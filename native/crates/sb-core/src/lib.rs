@@ -49,6 +49,7 @@ pub mod places;
 pub mod ports;
 pub mod quiet;
 pub mod request;
+pub mod said;
 pub mod search;
 pub mod servers;
 pub mod setup;
@@ -373,9 +374,10 @@ impl Core {
     pub fn start_asleep(&self, machine: &str, sid: &str, way: asleep::Way) -> Result<Option<String>, CoreError> {
         let r = self.client.wake(machine, sid, Some(way.how()))?;
         match r.job {
-            None if r.asleep != Some(false) => {
-                Err(CoreError::Bad("The server started it but didn't say which job it is.".into()))
-            }
+            None if r.asleep != Some(false) => Err(CoreError::Bad(
+                "The server started the task but didn't return its ID. Check the board before starting it again."
+                    .into(),
+            )),
             job => Ok(job),
         }
     }
@@ -697,6 +699,11 @@ impl Core {
         self.client.pull(machine, sid, fresh)
     }
 
+    /// Opens a pull request, for the person's own press.
+    pub fn open_pull(&self, body: &serde_json::Value) -> Result<changes::Opened, CoreError> {
+        self.client.open_pull(body)
+    }
+
     pub fn todo_act(
         &self,
         machine: &str,
@@ -720,6 +727,20 @@ impl Core {
     /// Turns one opt-in switch (server/options.py) on or off: POST /api/prefs {"<key>": true|false}.
     pub fn set_option(&self, key: &str, on: bool) -> Result<(), CoreError> {
         self.client.set_prefs(&api::option_body(key, on))
+    }
+
+    pub fn search_said(&self, q: &said::Query, before: Option<&str>) -> Result<said::Found, CoreError> {
+        self.client.search_said(q, before)
+    }
+
+    pub fn transcript_from(
+        &self,
+        machine: &str,
+        sid: &str,
+        what: &str,
+        o: u64,
+    ) -> Result<talk::ApiTranscript, CoreError> {
+        self.client.transcript_from(machine, sid, what, o)
     }
 
     pub fn browse(&self, query: &str) -> Result<api::ApiBrowse, CoreError> {
@@ -843,6 +864,10 @@ impl Core {
 
     pub fn continue_on(&self, req: ContinueRequest) -> Result<Option<String>, CoreError> {
         Ok(self.client.continue_session(&req)?.job)
+    }
+
+    pub fn continue_preview(&self, req: &ContinueRequest) -> Result<handover::Preview, CoreError> {
+        self.client.continue_preview(req)
     }
 
     pub fn poll_job(&self, id: &str) -> Result<api::ApiJob, CoreError> {

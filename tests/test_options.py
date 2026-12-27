@@ -66,7 +66,7 @@ class ServerOptionsTest(unittest.TestCase):
             self.assertIn(o['kind'], ('ai', 'setup'))
             for words in (o['label'], o['explain'], o['off']):
                 self.assertTrue(words and '\u2014' not in words, o)
-        self.assertIn('goes to Claude', next(o for o in p['options'] if o['key'] == 'ai_ask_cards')['explain'])
+        self.assertIn('to Claude', next(o for o in p['options'] if o['key'] == 'ai_ask_cards')['explain'])
         r = app.post('/api/prefs', {'ai_ask_cards': True, 'setup_explore_agent': True})
         self.assertTrue(r['ai_ask_cards'] and r['setup_explore_agent'] and not r['ai_chat_names'])
         p = app.get('/api/prefs')
@@ -294,7 +294,7 @@ class SetupOptionsTest(unittest.TestCase):
             self.assertEqual(self.on(app), set())
         app.post('/api/setup/options', {'ai_chat_names': True, 'notifications': True})
         self.assertEqual(self.on(app), {'ai_chat_names', 'notifications'})
-        self.assertTrue(all(app.prefs()['notify'].values()))
+        self.assertEqual(app.prefs()['notify'], {k: k in options.NOTIFY_DEFAULT_ON for k in options.NOTIFY_KEYS})
         app.post('/api/setup/options', {})
         self.assertEqual(self.on(self.start(cfg, state)), {'ai_chat_names', 'notifications'}, 'and after a restart')
 
@@ -332,8 +332,9 @@ class SetupOptionsTest(unittest.TestCase):
         self.assertEqual(self.on(self.start(cfg, state)), {'notifications'})
 
     def test_a_kind_of_notification_added_later_follows_the_choice(self):
-        self.assertTrue(all(options.notify_clean({}).values()))
-        self.assertTrue(options.notify_clean({'held': False, 'jobs': True})['budget'])
+        self.assertEqual(options.notify_clean({}), {k: k in options.NOTIFY_DEFAULT_ON for k in options.NOTIFY_KEYS})
+        self.assertTrue(options.notify_clean({'held': False, 'jobs': True})['ask'])
+        self.assertFalse(options.notify_clean({'held': False, 'jobs': True})['finished'])
         self.assertFalse(any(options.notify_clean({'held': False, 'jobs': False}).values()))
 
 

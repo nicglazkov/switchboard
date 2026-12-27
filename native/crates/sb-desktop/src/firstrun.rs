@@ -149,7 +149,7 @@ impl BoardView {
             .when_some(home, |d, l| d.child(trouble(&t, &l.text, l.fix.as_deref())))
             .when_some(using, |d, u| {
                 d.child(
-                    ui::wrap(format!("Trying {u}. To use a different address, type it here."))
+                    ui::wrap(format!("Trying {u}. Enter a different address here if needed."))
                         .text_size(px(12.5))
                         .text_color(t.faint),
                 )
@@ -158,17 +158,15 @@ impl BoardView {
             .when_some(self.server_err.clone(), |d, e| d.child(ui::wrap(e).text_size(px(12.5)).text_color(t.bad)))
             .when_some(never, |d, u| {
                 let shown = u.strip_prefix("http://").unwrap_or(&u).to_string();
-                d.child(
-                    ui::link(&t, "server-forget", format!("Remove {shown}, it has never answered"))
-                        .text_size(px(12.5))
-                        .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            let u = u.clone();
-                            this.app.update(cx, |s, cx| {
-                                s.remove_server(&u, cx);
-                                s.refresh(cx);
-                            });
-                        })),
-                )
+                d.child(ui::link(&t, "server-forget", format!("Forget {shown}")).text_size(px(12.5)).on_click(
+                    c.cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        let u = u.clone();
+                        this.app.update(cx, |s, cx| {
+                            s.remove_server(&u, cx);
+                            s.refresh(cx);
+                        });
+                    }),
+                ))
             })
             .child(
                 div()
@@ -179,7 +177,7 @@ impl BoardView {
                     .gap(px(14.))
                     .child(again)
                     .when(can_join, |d| {
-                        d.child(ui::link(&t, "server-join", "Join with a code").text_size(px(12.5)).on_click(
+                        d.child(ui::link(&t, "server-join", "Connect with a code").text_size(px(12.5)).on_click(
                             c.cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.join_view = true;
                                 this.join_field.update(cx, |f, cx| f.focus(window, cx));
@@ -188,7 +186,7 @@ impl BoardView {
                         ))
                     })
                     .child(
-                        ui::link(&t, "server-guide", "How to set up the computer that runs Switchboard")
+                        ui::link(&t, "server-guide", "Open the home computer setup guide")
                             .text_size(px(12.5))
                             .on_click(|_: &ClickEvent, _, cx| crate::state::open_link(cx, &guide())),
                     ),
@@ -198,9 +196,22 @@ impl BoardView {
             div().w_full().max_w(px(COL + 20.)).child(ui::setup_card(
                 &t,
                 "remote",
-                "Can't reach Switchboard",
+                "Can't reach the home computer",
                 // The usual reason starts with the same words as the title: say them once.
-                error.strip_prefix("Can't reach Switchboard. ").unwrap_or(error).to_string(),
+                {
+                    let detail = error
+                        .strip_prefix("Can't reach Switchboard. ")
+                        .or_else(|| error.strip_prefix("Can't reach your home computer. "))
+                        .or_else(|| error.strip_prefix("Can't reach the home computer. "))
+                        .unwrap_or(error);
+                    if detail.ends_with("try again.") {
+                        detail.to_string()
+                    } else if detail.is_empty() {
+                        "Check that it's awake and connected. Then try again.".to_string()
+                    } else {
+                        format!("{detail} Check that it's awake and connected. Then try again.")
+                    }
+                },
                 Some(action.into_any_element()),
             )),
         )
@@ -239,7 +250,7 @@ impl BoardView {
         // One width for all three labels, so the field beside it does not move when the label changes.
         let join = ui::primary_btn(&t, "join-go", 44.)
             .role(Role::Button)
-            .aria_label(if self.join.replaces() { "Replace" } else { "Join" })
+            .aria_label(if self.join.replaces() { "Replace connection" } else { "Connect" })
             .px(px(20.))
             .min_w(px(JOIN_BTN))
             .justify_center()
@@ -248,13 +259,13 @@ impl BoardView {
             .when(busy, |d| d.child(ui::spinner("join-spin", 14., t.on_accent)))
             .when(done, |d| d.child(ui::icon("check", 14., t.on_accent)))
             .child(if busy {
-                "Joining"
+                "Connecting"
             } else if done {
-                "Paired"
+                "Connected"
             } else if self.join.replaces() {
-                "Replace"
+                "Replace connection"
             } else {
-                "Join"
+                "Connect"
             })
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.join_now(cx)));
         let said = self.join.line().map(|(text, bad)| {
@@ -281,16 +292,16 @@ impl BoardView {
                 .gap(px(5.))
                 .text_size(px(13.))
                 .role(Role::Button)
-                .aria_label("Advanced")
+                .aria_label("More ways to connect")
                 .aria_expanded(adv)
-                .child("Advanced")
+                .child("More ways to connect")
                 .child(ui::icon(if adv { "up" } else { "down" }, 11., t.dim))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.adv_open = !this.adv_open;
                     cx.notify();
                 }));
             buttons.push(adv_btn.into_any_element());
-            let home = side_btn(&t, "join-run-here", "Make this the home computer")
+            let home = side_btn(&t, "join-run-here", "Set up this home computer")
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.run_here(cx)));
             buttons.push(home.into_any_element());
         } else if !done {
@@ -316,9 +327,9 @@ impl BoardView {
         self.first_screen(
             c,
             Strip {
-                title: "Join your home computer".into(),
-                sub: "On your home computer, open Settings, then Devices, and choose Add a device. Type the code it \
-                      shows, or paste the link."
+                title: "Connect to your home computer".into(),
+                sub: "On your home computer, open Settings > Devices > Add a device. Enter the code here or paste the \
+                      link."
                     .into(),
                 body: Some(body.into_any_element()),
                 buttons,
@@ -404,7 +415,8 @@ impl BoardView {
                     )
                     .child(
                         ui::wrap(
-                            "For a home computer that doesn't use codes yet. Its address works on the same network, or over Tailscale.",
+                            "Enter the address of your home computer. Both computers must be on the same network or \
+                             connected through Tailscale.",
                         )
                         .text_size(px(12.5))
                         .line_height(relative(1.45))
@@ -611,8 +623,8 @@ impl BoardView {
         };
         let strip = match show {
             Show::Searching(found) => Strip {
-                title: "Searching for local servers".into(),
-                sub: "Looking for the computer on this network that runs Switchboard.".into(),
+                title: "Looking for a home computer on this network".into(),
+                sub: String::new(),
                 body: Some(if found.is_empty() {
                     ui::loading(&t, "find-spin", "Searching this network").into_any_element()
                 } else {
@@ -623,7 +635,7 @@ impl BoardView {
             },
             Show::Connecting(f) => Strip {
                 title: format!("Connecting to {}", f.name),
-                sub: "Found one Switchboard server on this network.".into(),
+                sub: "Switchboard found one home computer on this network.".into(),
                 body: Some(self.server_list(c, std::slice::from_ref(&f), Some(&f.url))),
                 buttons,
                 ..Default::default()
@@ -631,8 +643,8 @@ impl BoardView {
             Show::Pick(found) => {
                 buttons.push(again());
                 Strip {
-                    title: format!("Found {} Switchboard servers", found.len()),
-                    sub: "Pick one. It's usually the computer that stays on at home.".into(),
+                    title: format!("Found {} home computers", found.len()),
+                    sub: "Choose the one you use for Switchboard.".into(),
                     body: Some(self.server_list(c, &found, None)),
                     buttons,
                     ..Default::default()
@@ -640,11 +652,16 @@ impl BoardView {
             }
             Show::None | Show::Error(_) | Show::Idle => {
                 let (title, sub) = match self.find.show() {
-                    Show::Error(e) => ("Couldn't search this network".to_string(), e),
+                    Show::Error(e) => (
+                        "Switchboard couldn't search this network".to_string(),
+                        format!(
+                            "{e} Check your network connection and search again, or enter the home computer's address."
+                        ),
+                    ),
                     _ => (
-                        "No Switchboard server on this network".to_string(),
-                        "Switchboard runs on one computer that stays on, and the apps on your computers and phones \
-                         connect to it."
+                        "Switchboard couldn't find a home computer".to_string(),
+                        "Check that it's awake and connected to this network. You can also enter its address or set \
+                         up this computer."
                             .to_string(),
                     ),
                 };
@@ -778,16 +795,16 @@ impl BoardView {
         let here = tile(
             "find-run-here",
             if os == sb_core::hostsetup::Os::Mac { "mac" } else { "desktop" },
-            "Run the server on this computer".into(),
-            &format!("Make {} the server, step by step. Best on a computer that stays on.", os.this_one()),
+            "Set up this home computer".into(),
+            "Use a computer you can leave on and awake. Your other devices will connect to it.",
             true,
         )
         .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| this.run_here(cx)));
         let typed = tile(
             "find-type",
             "globe",
-            "Type an address".into(),
-            "The server runs on another computer, at home or over Tailscale.",
+            "Connect by address".into(),
+            "Use the address of a home computer on your network or Tailscale.",
             false,
         )
         .on_click(c.cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -812,7 +829,12 @@ impl BoardView {
         let rx = match (self.finder)(ua) {
             Ok(rx) => rx,
             Err(e) => {
-                self.find.finish(run, Some(format!("Switchboard couldn't start the search ({e}).")));
+                self.find.finish(
+                    run,
+                    Some(format!(
+                        "Switchboard couldn't start the search. {e} Try again or enter the address yourself."
+                    )),
+                );
                 return;
             }
         };
@@ -892,7 +914,7 @@ impl BoardView {
             c,
             Strip {
                 title: format!("Connecting to {}", f.name),
-                sub: "The board shows up as soon as it answers.".into(),
+                sub: "The board will open when the home computer responds.".into(),
                 body: Some(self.server_list(c, std::slice::from_ref(f), Some(&f.url))),
                 ..Default::default()
             },
@@ -1045,7 +1067,13 @@ mod tests {
 
     #[gpui::test]
     fn the_first_run_lists_what_its_search_finds(cx: &mut gpui::TestAppContext) {
-        cx.update(crate::state::init_for_test);
+        let app = cx.update(crate::state::init_for_test);
+        // A first run has no address. The test scripts set a dead one (SWITCHBOARD_URL), so this test takes it away.
+        app.update(cx, |s, _| {
+            let core = sb_core::Core::new(sb_core::CoreConfig { cache_dir: s.core.cache_dir(), ..Default::default() });
+            core.set_discovery(false);
+            s.core = std::sync::Arc::new(core);
+        });
         let w = cx.add_window(|window, cx| {
             let mut v = BoardView::new(None, window, cx);
             v.finder = |_| {

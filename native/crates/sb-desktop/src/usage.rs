@@ -25,7 +25,7 @@ impl BoardView {
         let cx = c.cx;
         c.app.usage_shown.set(c.now);
         c.app.accounts_shown.set(c.now);
-        let accts = c.app.accounts();
+        let accts = c.app.accounts_all();
         let focus = self.focus_account(c);
         let rows = ac::popover_order(&accts, focus.as_deref());
         // The "This chat" tag only when a chat is in focus and its account is listed; on the bare board (or for a
@@ -124,6 +124,19 @@ impl BoardView {
                                 .on_click(|_: &ClickEvent, _, cx| cx.open_url("https://claude.ai/settings/usage")),
                         )
                     })
+                    .child(ui::link(&t, "usage-add", "Add account").flex().items_center().gap(px(4.)).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.plan_open = false;
+                            cx.notify();
+                            cx.defer(|cx| {
+                                crate::accounts::open_with(
+                                    None,
+                                    Some(crate::accounts::Show::Add(1, ac::Agent::Claude)),
+                                    cx,
+                                )
+                            });
+                        }),
+                    ))
                     .child(
                         ui::link(&t, "usage-accounts", "Open Accounts")
                             .flex()
@@ -177,19 +190,52 @@ impl BoardView {
         let now = c.now;
         let (hover, sel) = (t.hover, t.accent.alpha(if t.dark { 0.14 } else { 0.10 }));
         let id = a.id.clone();
+        let is_acp = a.agent.is_acp();
         let mut lines = div().flex().flex_col().gap(px(3.)).text_size(px(12.5)).text_color(t.ink2);
         match a.state_line() {
             Some(l) => lines = lines.child(div().text_color(if a.state.alarm() { t.bad } else { t.dim }).child(l)),
-            None if a.checking() => lines = lines.child(div().text_color(t.dim).child("Checking limits")),
             None if a.reports_nothing() => {
-                lines = lines.child(div().text_color(t.dim).child("No usage reported by its API"))
+                let msg = if matches!(a.agent, ac::Agent::OpenCode | ac::Agent::Copilot) {
+                    "Doesn't report usage"
+                } else {
+                    "No usage reported by its API"
+                };
+                lines = lines.child(div().text_color(t.dim).child(msg));
+            }
+            None if a.checking() => {
+                lines = lines.child(
+                    div()
+                        .text_color(if a.usage_error.is_some() { t.cold } else { t.dim })
+                        .child(a.usage_error.clone().unwrap_or_else(|| "Checking limits".into())),
+                );
             }
             None => {
                 if let Some(b) = &a.balance {
                     lines = lines.child(word_line(&t, "Balance", b.clone(), false));
                 }
+                let mut last_group: Option<&str> = None;
                 for w in &a.windows {
+                    if let Some(g) = w.group.as_deref()
+                        && last_group != Some(g)
+                    {
+                        last_group = Some(g);
+                        lines = lines.child(
+                            div()
+                                .pt(px(2.))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.dim)
+                                .child(g.to_string()),
+                        );
+                    }
                     lines = lines.child(word_line(&t, w.label(), w.line(now), w.hit(now)));
+                }
+                if let Some(age) = a.usage_age(now) {
+                    lines = lines.child(div().text_size(px(11.5)).text_color(t.dim).child(age));
+                }
+                if let Some(err) = &a.refresh_error {
+                    lines = lines
+                        .child(div().text_size(px(11.5)).text_color(t.cold).child(format!("Couldn't refresh: {err}")));
                 }
             }
         }
@@ -206,16 +252,59 @@ impl BoardView {
         if let Some((words, run)) = a.activity() {
             lines = lines.child(au::run_text(&t, words, run));
         }
+        let sign_in_machine = (a.state == ac::State::SignedOut)
+            .then(|| {
+                if is_acp {
+                    a.machines
+                        .first()
+                        .filter(|m| {
+                            c.app.snap.machine(&m.machine).is_some_and(|x| {
+                                x.online == Some(true) && x.acp(a.agent).is_some_and(|acp| acp.may_sign_in())
+                            })
+                        })
+                        .map(|m| m.machine.clone())
+                } else {
+                    a.sign_in_on(|m| c.app.snap.machine(m).is_some_and(|x| x.online == Some(true)))
+                }
+            })
+            .flatten();
         let mut gauges = div().flex_none().w(px(110.)).flex().flex_col().gap(px(6.));
-        if a.state.ok() && !a.checking() {
+        if let Some(m) = sign_in_machine {
+            let acct_clone = a.clone();
+            let agent = a.agent;
+            gauges = gauges.child(
+                ui::line_btn(&t, SharedString::from(format!("pop-signin-{}", a.id)), 26.).child("Sign in").on_click(
+                    c.cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.plan_open = false;
+                        cx.notify();
+                        if agent.is_acp() {
+                            let m = m.clone();
+                            cx.defer(move |cx| crate::agents_win::open(Some(agent), Some(m), cx));
+                        } else {
+                            let acct = acct_clone.clone();
+                            let m = m.clone();
+                            let method = (agent == ac::Agent::Codex).then_some("chatgpt");
+                            this.app.update(cx, |s, cx| s.start_sign_in(m, &acct, method, cx));
+                        }
+                    }),
+                ),
+            );
+        } else if a.state.ok() && !a.checking() && !a.reports_nothing() {
             // (a plan paid in money with no known allowance has no meter: its line says what is left)
             for (k, w) in a.windows.iter().enumerate().filter(|(_, w)| !(a.metered && w.pct.is_none())) {
+                let meter_label = match w.group.as_deref() {
+                    Some("Gemini Models") => format!("Gemini {}", w.label()),
+                    Some("Claude and GPT models") => format!("Claude/GPT {}", w.label()),
+                    Some(g) => format!("{g} {}", w.label()),
+                    None => w.label().to_string(),
+                };
                 gauges = gauges.child(
                     div()
                         .flex()
                         .flex_col()
                         .gap(px(3.))
-                        .child(div().text_size(px(11.)).text_color(t.dim).child(w.label()))
+                        .child(div().text_size(px(11.)).text_color(t.dim).child(meter_label))
                         .child(
                             div()
                                 .flex()
@@ -254,8 +343,8 @@ impl BoardView {
             .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.plan_open = false;
                 cx.notify();
-                let id = id.clone();
-                cx.defer(move |cx| crate::accounts::open(Some(id), cx));
+                let focus = (!is_acp).then(|| id.clone());
+                cx.defer(move |cx| crate::accounts::open(focus, cx));
             }))
             .child(au::acct_mark(&t, a, 26.))
             .child(

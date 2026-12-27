@@ -91,6 +91,9 @@ Routes:
 - `POST /api/machines {op: "roam"}`: turns "Anywhere in home" on or off.
 - `POST /api/machines {op: "claude_answers"}`: whether the questions of that computer's Claude chats may be answered from
   Switchboard. Off until a person turns it on in Settings. While it's on, the helper keeps a hook in Claude Code's settings there.
+- `POST /api/machines {op: "agy_free", machine, agy_free, understood: true}`: whether Antigravity sub-chats start and get messages on that
+  computer without a question. Only from an app (403 otherwise), and on only with `understood: true` and a helper with the feature `agy_free`.
+  `{op: "sub_max", machine, sub_max}`: that computer's own limit on chats that chats started, 0 for none, null for `sub_limits.computer`.
 - `POST /api/machines {op: "agy_answers"}`: whether the questions of that computer's Antigravity chats may be answered from
   Switchboard. `opencode_answers` is the same for its OpenCode chats and `copilot_answers` for its GitHub Copilot chats. Off until someone turns it on.
 - `POST /api/privacy_settings {machine}`: opens the Files and Folders pane on that Mac's screen.

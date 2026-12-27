@@ -26,24 +26,24 @@ folder, or a folder under a place that was added by name. The helper, the small 
 on each computer, turns that name into a real folder and refuses anything that falls outside the groups in the
 figure.
 
-## The Claude folder
+## The start folder {#the-claude-folder}
 
-The Claude folder is the folder on a computer where new chats start unless you pick another one. It's the first
-place in every list, and it's always open to the app.
+The start folder (called the Claude folder in older versions) is the folder on a computer where new chats start unless
+you pick another one. It's the first place in every list, and it's always open to the app.
 
 You pick it for each computer in **Settings**, under **Computers**, on that computer's page. Until you pick one,
-chats on that computer start in its home folder. A chat that starts inside the Claude folder starts without a
+chats on that computer start in its home folder. A chat that starts inside the start folder starts without a
 question.
 
-## Anywhere in home
+## Allow home folder access {#anywhere-in-home}
 
-**Anywhere in home** lets chats and Files use any folder in a computer's home folder, such as Documents, Desktop
-or iCloud Drive. It's on for each computer unless you turn it off, in **Settings**, under **Computers**, on that
-computer's page, in the group **Beyond the Claude folder**.
+**Allow home folder access** lets chats and Files use allowed folders in a computer's home folder, such as Documents,
+Desktop or iCloud Drive. Private folders remain blocked. It's on for each computer unless you turn it off, in
+**Settings**, under **Computers**, on that computer's page, in the group **Other folders**.
 
 With it on, the computer's places also include **Home**, **Desktop**, **Documents**, **Downloads**, the usual code
 folders (**Developer**, **Projects**, **Code**, **src** and **repos**) when they exist, and **iCloud Drive** on a
-Mac. With it off, chats and Files stay in the Claude folder and the places added at that computer.
+Mac. With it off, chats and Files stay in the start folder and the places added at that computer.
 
 Settings can already move the Claude folder to any folder in home, so the switch only saves you from moving it
 back and forth.

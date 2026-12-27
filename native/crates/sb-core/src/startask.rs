@@ -142,6 +142,7 @@ impl StartAsk {
             return None;
         }
         let word = |v: &Option<String>, other: &str| text(v.as_deref()).unwrap_or_else(|| other.to_string());
+        let lasts = a.lasts.unwrap_or(true);
         Some(StartAsk {
             id: q.id.clone(),
             tell,
@@ -152,9 +153,27 @@ impl StartAsk {
             name: text(a.name.as_deref()),
             task: text(a.task.as_deref()),
             why: a.why.clone(),
-            yes: word(&a.yes, if tell { "Send it anyway" } else { "Start it anyway" }),
-            no: word(&a.no, if tell { "Don't send" } else { "Don't start" }),
-            lasts: a.lasts.unwrap_or(true),
+            yes: word(
+                &a.yes,
+                if tell {
+                    "Allow message"
+                } else if lasts {
+                    "Allow matching sub-chats"
+                } else {
+                    "Allow sub-chat"
+                },
+            ),
+            no: word(
+                &a.no,
+                if tell {
+                    "Don't send"
+                } else if lasts {
+                    "Decline matching sub-chats"
+                } else {
+                    "Don't start sub-chat"
+                },
+            ),
+            lasts,
             also: a.also.iter().filter_map(|n| text(Some(n))).collect(),
             asked: q.asked.filter(|t| *t > 0.0).map(|t| t + offset).unwrap_or(0.0),
         })
@@ -171,31 +190,30 @@ impl StartAsk {
         }
     }
 
-    /// "Wants to start a Codex chat", under the name of the chat that wants it.
+    /// "Wants to start a sub-chat with Codex", under the name of the chat that wants it.
     pub fn title(&self) -> String {
         if self.tell {
             return match &self.name {
-                Some(n) => format!("Wants to write to its chat “{n}”"),
-                None => "Wants to write to another chat".into(),
+                Some(n) => format!("Wants to send a message to “{n}”"),
+                None => "Wants to send a message to another chat".into(),
             };
         }
-        let a = self.agent_word();
-        format!("Wants to start {} {a} chat", if a.starts_with('A') { "an" } else { "a" })
+        format!("Wants to start a sub-chat with {}", self.agent_word())
     }
 
-    /// "GPT-5.5", or "The default". None for a message: that chat has its model.
+    /// "GPT-5.5", or "Default model". None for a message: that chat has its model.
     pub fn model_line(&self) -> Option<String> {
         match &self.model {
             Some(m) if m.to_lowercase().starts_with("gpt-") => Some(format!("GPT-{}", &m[4..])),
             Some(m) => Some(crate::actions::model_word(m)),
             None if self.tell => None,
-            None => Some("The default".into()),
+            None => Some("Default model".into()),
         }
     }
 
     /// "work/site on Tower"
     pub fn place(&self) -> String {
-        let f = if self.folder.is_empty() { "The Claude folder" } else { &self.folder };
+        let f = if self.folder.is_empty() { "Default chat folder" } else { &self.folder };
         format!("{f} on {}", self.on)
     }
 
@@ -203,11 +221,11 @@ impl StartAsk {
     pub fn counts(&self) -> String {
         if self.lasts {
             format!(
-                "Your answer also counts for this chat's next {} chats, until its rules or the folder change.",
+                "Switchboard will remember your answer for this chat's requests to start {} sub-chats with the same rules and folder. If those change, it will ask again.",
                 self.agent_word()
             )
         } else {
-            "Your answer is for this message only.".into()
+            "Your answer applies only to this message.".into()
         }
     }
 
@@ -216,7 +234,7 @@ impl StartAsk {
         let names: Vec<String> = self.also.iter().map(|n| format!("“{n}”")).collect();
         let (last, rest) = names.split_last()?;
         let list = if rest.is_empty() { last.clone() } else { format!("{} and {last}", rest.join(", ")) };
-        Some(format!("Your answer is for {list} too."))
+        Some(format!("Your answer also applies to {list}."))
     }
 
     /// All of it in one go, for a screen reader.
@@ -256,7 +274,7 @@ mod tests {
     #[test]
     fn says_who_what_where_and_how_long() {
         let a = ask(row()).unwrap();
-        assert_eq!(a.title(), "Wants to start a Codex chat");
+        assert_eq!(a.title(), "Wants to start a sub-chat with Codex");
         assert_eq!((a.model_line().as_deref(), a.place().as_str()), (Some("GPT-5.5"), "work/site on Tower"));
         assert_eq!((a.asked, a.lasts), (105.0, true));
         assert!(a.say().contains("Bash(git push:*)") && a.say().contains(&a.counts()));
@@ -266,10 +284,10 @@ mod tests {
         v["about"]["folder"] = "".into();
         v["about"]["also"] = serde_json::json!(["One", "Two", "Three"]);
         let a = ask(v).unwrap();
-        assert_eq!(a.title(), "Wants to start an Antigravity chat");
-        assert_eq!(a.model_line().as_deref(), Some("The default"));
-        assert_eq!(a.place(), "The Claude folder on Tower");
-        assert_eq!(a.others().unwrap(), "Your answer is for “One”, “Two” and “Three” too.");
+        assert_eq!(a.title(), "Wants to start a sub-chat with Antigravity");
+        assert_eq!(a.model_line().as_deref(), Some("Default model"));
+        assert_eq!(a.place(), "Default chat folder on Tower");
+        assert_eq!(a.others().unwrap(), "Your answer also applies to “One”, “Two” and “Three”.");
     }
 
     #[test]
@@ -279,8 +297,8 @@ mod tests {
         v["about"]["lasts"] = false.into();
         v["about"]["model"] = serde_json::Value::Null;
         let a = ask(v).unwrap();
-        assert_eq!(a.title(), "Wants to write to its chat “Review the diff”");
-        assert_eq!((a.model_line(), a.counts().as_str()), (None, "Your answer is for this message only."));
+        assert_eq!(a.title(), "Wants to send a message to “Review the diff”");
+        assert_eq!((a.model_line(), a.counts().as_str()), (None, "Your answer applies only to this message."));
     }
 
     #[test]

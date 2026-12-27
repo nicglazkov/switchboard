@@ -295,7 +295,7 @@ const FILL: f32 = 0.15;
 const TURN: f32 = 0.35;
 
 /// The picture's name for a screen reader.
-const LABEL: &str = "The harbor. The arrow keys turn it, plus and minus zoom, and Home puts it back.";
+const LABEL: &str = "Harbor view. Use the arrow keys to rotate, plus and minus to zoom, and Home to reset the view.";
 
 /// Where a picture is painted in its space: x, y, width, height.
 type Place = (f32, f32, f32, f32);
@@ -730,7 +730,7 @@ impl Render for Picture {
         let t = Theme::get(cx);
         let front = self.turned.then(|| {
             div().absolute().left(px(12.)).top(px(12.)).child(
-                side_btn(&t, "picture-front", "Normal view")
+                side_btn(&t, "picture-front", "Reset view")
                     .bg(t.panel2)
                     .occlude()
                     .on_click(cx.listener(|p, _: &ClickEvent, _, cx| p.hand(Hand::Reset, cx))),

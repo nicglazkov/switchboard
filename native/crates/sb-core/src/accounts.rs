@@ -344,10 +344,6 @@ impl Agent {
             Agent::Silk | Agent::OpenCode | Agent::Copilot => Shape::Square,
         }
     }
-    /// Claude Code and Codex accounts can be added from the apps; the others come with their adapters.
-    pub fn ready(self) -> bool {
-        matches!(self, Agent::Claude | Agent::Codex | Agent::Silk)
-    }
     /// The vendor's install page, for "isn't on this Mac".
     pub fn install_url(self) -> &'static str {
         match self {
@@ -446,6 +442,9 @@ pub struct Win {
     pub pace: Option<f32>,
     /// "412 of 1,500 today, estimate"
     pub sub: Option<String>,
+    /// Model group name when an agent has separate limits per group (e.g. Antigravity's "Gemini Models" and
+    /// "Claude and GPT models"). None for single-group accounts.
+    pub group: Option<String>,
 }
 
 impl Win {
@@ -471,6 +470,7 @@ impl Win {
     }
     pub fn value(&self) -> String {
         match self.pct {
+            Some(p) if !self.absent && (99.5..100.0).contains(&p) => "99%".into(),
             Some(p) if !self.absent => format!("{}%", p.round() as i64),
             _ => "--".into(),
         }
@@ -494,8 +494,10 @@ impl Win {
         if self.absent {
             return "Not on this plan".into();
         }
-        let Some(p) = self.pct else { return "No numbers yet".into() };
-        format!("{}%, {}", p.round() as i64, self.reset_words(now))
+        if self.pct.is_none() {
+            return "No numbers yet".into();
+        }
+        format!("{}, {}", self.value(), self.reset_words(now))
     }
     /// "resets in 2h 10m", "resets Thu 9am", "resets at midnight", "resets Jan 1".
     pub fn reset_words(&self, now: f64) -> String {
@@ -668,6 +670,10 @@ pub struct Account {
     pub models_note: Option<String>,
     /// Why its limits or balance have never been read ("Silk Compute could not be reached."): None once a report came.
     pub usage_error: Option<String>,
+    /// Why the newest refresh failed while older numbers are kept.
+    pub refresh_error: Option<String>,
+    /// When the limits were last read (unix seconds on the server's clock), so old numbers say how old they are.
+    pub usage_at: Option<f64>,
     /// False: a stand-in for one that isn't in the list (`unlisted`).
     pub listed: bool,
 }
@@ -761,8 +767,11 @@ impl Account {
             a => a.into(),
         }
     }
-    /// "Max", "API key", or "plan unknown".
+    /// "Max", "API key", "Antigravity", or "plan unknown".
     pub fn plan_short(&self) -> String {
+        if self.agent.is_acp() {
+            return self.agent.name().into();
+        }
         if self.metered {
             return "Credits".into();
         }
@@ -796,10 +805,29 @@ impl Account {
             && self.windows.iter().all(|w| w.pct.is_none() || w.absent)
             && self.balance.is_none()
     }
-    /// An account on an API that reports no usage (Claude Code on a custom endpoint): no meters, no balance, and no
-    /// "checking" either. Its usage page stays empty.
+    /// An agent or API that reports no usage (OpenCode, GitHub Copilot, or Claude Code on a custom endpoint):
+    /// no meters, no balance, and no "checking" either.
     pub fn reports_nothing(&self) -> bool {
-        self.metered && self.agent != Agent::Silk && self.windows.is_empty() && self.balance.is_none()
+        matches!(self.agent, Agent::OpenCode | Agent::Copilot)
+            || (self.metered && self.agent != Agent::Silk && self.windows.is_empty() && self.balance.is_none())
+    }
+    /// How old the account's usage numbers are when older than 10 minutes ("As of 25m ago"). None when fresh or unknown.
+    pub fn usage_age(&self, now: f64) -> Option<String> {
+        let at = self.usage_at?;
+        let age = now - at;
+        (age >= 600.0).then(|| format!("As of {} ago", fmt::until(age)))
+    }
+    /// The live window closest to or at its limit, used for warning checks across multi-group accounts.
+    pub fn hottest(&self, now: f64) -> Option<&Win> {
+        self.windows
+            .iter()
+            .filter(|w| !w.absent && w.pct.is_some() && w.reset.is_none_or(|r| r > now))
+            .max_by(|a, b| a.pct.unwrap_or(0.0).total_cmp(&b.pct.unwrap_or(0.0)))
+            .or_else(|| self.main())
+    }
+    /// True when any live window is at 80% or higher (warn or bad tone).
+    pub fn near_limit(&self, now: f64) -> bool {
+        self.windows.iter().any(|w| !w.absent && w.reset.is_none_or(|r| r > now) && w.tone() != Tone::Ok)
     }
     /// Every computer where this account needs something, also when it works on another one.
     pub fn attention(&self) -> Vec<Attention> {
@@ -1195,6 +1223,15 @@ pub fn build(src: &Sources, now: f64) -> Vec<Account> {
                     .map(str::trim)
                     .filter(|e| !e.is_empty())
                     .map(str::to_string),
+                refresh_error: usage
+                    .filter(|u| u.at.is_some() && !quiet)
+                    .and_then(|u| u.error.as_deref())
+                    .map(str::trim)
+                    .filter(|e| !e.is_empty())
+                    .map(str::to_string),
+                usage_at: usage
+                    .and_then(|u| u.at)
+                    .or_else(|| if default { src.plan.updated } else { r.limits.as_ref().and_then(|l| l.updated) }),
                 listed: true,
             }
         })
@@ -1222,7 +1259,7 @@ fn windows_of(
             let sub = t.used.zip(t.cap).map(|(u, c)| {
                 format!("{} of {} today, estimate", thousands(u.round() as i64), thousands(c.round() as i64))
             });
-            vec![Win { kind: WinKind::Today, pct, absent: false, reset: None, pace: None, sub }]
+            vec![Win { kind: WinKind::Today, pct, absent: false, reset: None, pace: None, sub, group: None }]
         }
         Agent::Silk => {
             // The report (/v1/balance): a plan, when one is active, with what is left of it and when it renews.
@@ -1243,6 +1280,7 @@ fn windows_of(
                     reset: u.resets_at.filter(|_| on),
                     pace: None,
                     sub,
+                    group: None,
                 }];
             }
             let b = r.balance.clone().unwrap_or_default();
@@ -1254,6 +1292,7 @@ fn windows_of(
                 reset: b.plan_reset,
                 pace: None,
                 sub: pct.map(|p| format!("{}% of the plan left", (100.0 - p).round().max(0.0) as i64)),
+                group: None,
             }]
         }
         _ => {
@@ -1285,6 +1324,7 @@ fn windows_of(
                     reset: five_r,
                     pace: None,
                     sub: None,
+                    group: None,
                 },
                 Win {
                     kind: WinKind::Week,
@@ -1293,10 +1333,123 @@ fn windows_of(
                     reset: week_r,
                     pace: week_pace(week_r, now),
                     sub: None,
+                    group: None,
                 },
             ]
         }
     }
+}
+
+/// Converts an Antigravity usage report (`machines[].antigravity.usage`) into windows, keeping "Gemini Models"
+/// and "Claude and GPT models" apart. Each group keeps its own 5h and Week meters.
+pub fn agy_windows(usage: Option<&ApiAccount>, now: f64) -> Vec<Win> {
+    let Some(u) = usage else { return Vec::new() };
+    let live = |p: Option<f64>, reset: Option<f64>| p.filter(|_| reset.is_none_or(|x| x > now));
+    let mut out: Vec<Win> = u
+        .limits
+        .iter()
+        .filter_map(|r| {
+            let kind = match r.kind.as_str() {
+                "session_scoped" => WinKind::Five,
+                "weekly_scoped" => WinKind::Week,
+                _ => return None,
+            };
+            let group = r.label.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            let pace = if kind == WinKind::Week { week_pace(r.reset, now) } else { None };
+            Some(Win { kind, pct: live(r.pct, r.reset), absent: false, reset: r.reset, pace, sub: None, group })
+        })
+        .collect();
+    let group_rank = |g: Option<&str>| match g {
+        Some("Gemini Models") => 0u8,
+        Some("Claude and GPT models") => 1,
+        Some(_) => 2,
+        None => 3,
+    };
+    let kind_rank = |k: WinKind| if k == WinKind::Five { 0u8 } else { 1 };
+    out.sort_by(|a, b| {
+        group_rank(a.group.as_deref())
+            .cmp(&group_rank(b.group.as_deref()))
+            .then(a.group.cmp(&b.group))
+            .then(kind_rank(a.kind).cmp(&kind_rank(b.kind)))
+    });
+    out
+}
+
+/// One row per computer for each enabled ACP agent (Antigravity, OpenCode, GitHub Copilot) that is installed there,
+/// for the usage panel and header chip warning. Not-installed agents are skipped; installed signed-out agents say so.
+pub fn acp_rows(machines: &[Machine], enabled: impl Fn(Agent) -> bool, now: f64) -> Vec<Account> {
+    let mut out = Vec::new();
+    for agent in Agent::ACP {
+        if !enabled(agent) {
+            continue;
+        }
+        for m in machines {
+            let Some(a) = m.acp(agent) else { continue };
+            let state = match a.state() {
+                crate::talk::AgyState::Missing => continue,
+                crate::talk::AgyState::Ready => State::SignedIn,
+                crate::talk::AgyState::SignedOut => State::SignedOut,
+                crate::talk::AgyState::Old => {
+                    State::Error(a.why_not(agent, &m.label).unwrap_or_else(|| format!("{} is too old.", agent.name())))
+                }
+                crate::talk::AgyState::Unknown => State::Unknown,
+            };
+            let usage = (agent == Agent::Antigravity && state == State::SignedIn).then_some(()).and(a.usage.as_ref());
+            let windows = if agent == Agent::Antigravity { agy_windows(usage, now) } else { Vec::new() };
+            let running = m
+                .sessions
+                .iter()
+                .filter(|s| s.acp() == Some(agent) && s.alive && matches!(s.activity, Activity::Working))
+                .count() as u32;
+            let waiting = m
+                .sessions
+                .iter()
+                .filter(|s| s.acp() == Some(agent) && s.alive && matches!(s.activity, Activity::Held))
+                .count() as u32;
+            let any_hit = windows.iter().any(|w| w.hit(now));
+            out.push(Account {
+                id: format!("{}{}:{}", ACP_FOCUS, agent.key(), m.name),
+                name: m.label.clone(),
+                agent,
+                color: Color::Named(5),
+                default: false,
+                api_key: false,
+                plan: None,
+                state: state.clone(),
+                windows,
+                balance: None,
+                running,
+                waiting: if any_hit { waiting } else { 0 },
+                folders: Vec::new(),
+                machines: vec![OnMachine {
+                    machine: m.name.clone(),
+                    label: m.label.clone(),
+                    state,
+                    folders: Vec::new(),
+                }],
+                week_cost: None,
+                metered: false,
+                models: Vec::new(),
+                model_rows: Vec::new(),
+                models_note: a.models_note.clone(),
+                usage_error: usage
+                    .filter(|u| u.at.is_none())
+                    .and_then(|u| u.error.as_deref())
+                    .map(str::trim)
+                    .filter(|e| !e.is_empty())
+                    .map(str::to_string),
+                refresh_error: usage
+                    .filter(|u| u.at.is_some())
+                    .and_then(|u| u.error.as_deref())
+                    .map(str::trim)
+                    .filter(|e| !e.is_empty())
+                    .map(str::to_string),
+                usage_at: usage.and_then(|u| u.at),
+                listed: true,
+            });
+        }
+    }
+    out
 }
 
 pub fn thousands(n: i64) -> String {
@@ -1372,6 +1525,8 @@ pub fn unlisted(id: &str) -> Account {
         model_rows: Vec::new(),
         models_note: None,
         usage_error: None,
+        refresh_error: None,
+        usage_at: None,
         listed: false,
     }
 }
@@ -1412,20 +1567,30 @@ pub struct Chip {
 }
 
 impl Chip {
+    /// True when the focused account OR any other account is at its limit or in an alarm state.
     pub fn alarm(&self) -> bool {
-        matches!(self.body, ChipBody::Limit(_) | ChipBody::Alarm(_))
+        matches!(self.body, ChipBody::Limit(_) | ChipBody::Alarm(_)) || self.others.iter().any(|o| o.limit)
+    }
+    /// True when any account is close to its limit (80% or higher) and none is at 100% yet.
+    pub fn warn(&self) -> bool {
+        !self.alarm()
+            && (self.who.windows.iter().any(|w| !w.absent && matches!(w.tone(), Tone::Warn))
+                || self.others.iter().any(|o| matches!(o.tone, Tone::Warn)))
     }
     /// What a screen reader says for it, and its tooltip: the providers' names are nowhere else in it.
     pub fn label(&self) -> String {
-        if self.who.agent.is_acp() {
-            return format!("This chat runs on {}. Open usage", self.who.agent.name());
-        }
-        if self.body == ChipBody::Unlisted {
-            return format!("This chat runs on {}, an account not in the list. Open usage", self.who.name);
-        }
         let also: Vec<String> =
             self.others.iter().map(|o| format!("{} ({}) {}", o.name, o.runs.name(), o.value)).collect();
         let also = if also.is_empty() { String::new() } else { format!(" Also {}.", also.join(", ")) };
+        if self.who.agent.is_acp() {
+            let (agent, name) = (self.who.agent.name(), &self.who.name);
+            // (its row is named after the computer; one that isn't listed has only the agent's name)
+            let on = if name == agent { String::new() } else { format!(" on {name}") };
+            return format!("This chat runs on {agent}{on}.{also} Open usage");
+        }
+        if self.body == ChipBody::Unlisted {
+            return format!("This chat runs on {}, an account not in the list.{also} Open usage", self.who.name);
+        }
         let (who, plan) = (&self.who, self.who.plan_short());
         format!("This chat runs on {} ({}), {plan}.{also} Open usage", who.name, who.runs().name())
     }
@@ -1440,11 +1605,14 @@ pub fn chip(accts: &[Account], focus: Option<&str>, now: f64) -> Option<Chip> {
         None => (unlisted(focus.map(str::trim).filter(|f| !f.is_empty())?), false),
     };
     // (these have no accounts, so they are never in the list)
-    let who =
-        match Agent::known(Some(who.id.strip_prefix(ACP_FOCUS).unwrap_or(&who.id))).filter(|a| !listed && a.is_acp()) {
-            Some(agent) => Account { name: agent.name().into(), agent, ..who },
-            None => who,
-        };
+    let who = match Agent::known(Some(
+        who.id.strip_prefix(ACP_FOCUS).map_or(who.id.as_str(), |f| f.split(':').next().unwrap_or(f)),
+    ))
+    .filter(|a| !listed && a.is_acp())
+    {
+        Some(agent) => Account { name: agent.name().into(), agent, ..who },
+        None => who,
+    };
     let body = match &who.state {
         _ if !listed => ChipBody::Unlisted,
         State::SignedOut => ChipBody::SignedOut,
@@ -1460,16 +1628,17 @@ pub fn chip(accts: &[Account], focus: Option<&str>, now: f64) -> Option<Chip> {
         .filter(|a| a.id != who.id && a.state.ok())
         .filter_map(|a| {
             let limit = a.limit(now).is_some();
-            if !limit && a.running == 0 {
+            let near = a.near_limit(now);
+            if !limit && !near && a.running == 0 {
                 return None;
             }
-            let main = a.main();
+            let best = a.hottest(now);
             let value = if limit {
                 "Limit".into()
             } else if a.agent == Agent::Silk && a.balance.is_some() {
                 a.balance.clone().unwrap_or_default()
             } else {
-                main.map(|w| w.value()).unwrap_or_else(|| "--".into())
+                best.map(|w| w.value()).unwrap_or_else(|| "--".into())
             };
             Some(Other {
                 id: a.id.clone(),
@@ -1478,7 +1647,7 @@ pub fn chip(accts: &[Account], focus: Option<&str>, now: f64) -> Option<Chip> {
                 color: a.color,
                 value,
                 limit,
-                tone: if limit { Tone::Bad } else { main.map(|w| w.tone()).unwrap_or(Tone::Ok) },
+                tone: if limit { Tone::Bad } else { best.map(|w| w.tone()).unwrap_or(Tone::Ok) },
             })
         })
         .collect();
@@ -1496,7 +1665,7 @@ pub fn popover_order<'a>(accts: &'a [Account], focus: Option<&str>) -> Vec<&'a A
 
 /// A chat is in focus and its account is in the list: the popover's first row is tagged "This chat".
 pub fn focus_listed(accts: &[Account], focus: Option<&str>) -> bool {
-    focus.is_some_and(|f| accts.iter().any(|a| a.id == f))
+    focus.is_some_and(|f| focused(accts, Some(f)).is_some())
 }
 
 /// "1 on this Mac", "5 accounts".
@@ -1912,6 +2081,25 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_only_shows_full_when_nothing_remains() {
+        for (pct, value, tone, hit) in
+            [(99.6, "99%", Tone::Warn, false), (99.96, "99%", Tone::Warn, false), (100.0, "100%", Tone::Bad, true)]
+        {
+            let usage = serde_json::from_value(json!({
+                "at": NOW,
+                "limits": [{"kind": "weekly_scoped", "pct": pct, "label": "Gemini Models"}]
+            }))
+            .unwrap();
+            let windows = agy_windows(Some(&usage), NOW);
+            let w = &windows[0];
+            assert_eq!(w.value(), value);
+            assert!(w.line(NOW).starts_with(value));
+            assert_eq!(w.tone(), tone);
+            assert_eq!(w.hit(NOW), hit);
+        }
+    }
+
+    #[test]
     fn meters_turn_amber_at_80_and_red_at_100() {
         assert_eq!(tone(79.0), Tone::Ok);
         assert_eq!(tone(80.0), Tone::Warn);
@@ -1992,6 +2180,10 @@ mod tests {
         let c = chip(&a, Some("antigravity"), NOW).unwrap();
         assert_eq!((c.who.agent, c.who.name.as_str()), (Agent::Antigravity, "Antigravity"));
         assert_eq!(c.label(), "This chat runs on Antigravity. Open usage");
+        // a chat on a computer without a row yet: the agent's name, never another computer's numbers
+        let c = chip(&a, Some("acp:antigravity:desk"), NOW).unwrap();
+        assert_eq!((c.who.agent, c.who.name.as_str()), (Agent::Antigravity, "Antigravity"));
+        assert!(c.who.windows.is_empty());
         // somebody's own account named opencode is itself, and an OpenCode chat isn't on it
         let ms = [machine("desk", json!([{"id":"default","name":"Personal"},{"id":"opencode","name":"Mine"}]))];
         let own = build_from(&ms, None);
@@ -2162,5 +2354,130 @@ mod tests {
         assert!(!model_fits(&a, get("own"), "opus"));
         assert!(!model_fits(&a, get("default"), "kimi-k3"));
         assert!(model_fits(&a, get("default"), "opus"));
+    }
+
+    #[test]
+    fn antigravity_keeps_both_groups_apart_and_handles_missing_reset() {
+        let usage: ApiAccount = serde_json::from_value(json!({
+            "at": NOW - 120.0,
+            "limits": [
+                {"kind": "weekly_scoped", "pct": 10.0, "reset": NOW + 4.0 * 86400.0, "label": "Gemini Models"},
+                {"kind": "session_scoped", "pct": 39.0, "reset": NOW + 7200.0, "label": "Gemini Models"},
+                {"kind": "weekly_scoped", "pct": 0.0, "label": "Claude and GPT models"},
+                {"kind": "session_scoped", "pct": 85.0, "reset": NOW + 3600.0, "label": "Claude and GPT models"},
+                {"kind": "unknown_kind", "pct": 50.0, "label": "Ignored"}
+            ]
+        }))
+        .unwrap();
+        let ws = agy_windows(Some(&usage), NOW);
+        assert_eq!(ws.len(), 4);
+        assert_eq!(ws[0].group.as_deref(), Some("Gemini Models"));
+        assert_eq!((ws[0].kind, ws[0].pct), (WinKind::Five, Some(39.0)));
+        assert_eq!(ws[1].group.as_deref(), Some("Gemini Models"));
+        assert_eq!((ws[1].kind, ws[1].pct), (WinKind::Week, Some(10.0)));
+        assert_eq!(ws[2].group.as_deref(), Some("Claude and GPT models"));
+        assert_eq!((ws[2].kind, ws[2].pct), (WinKind::Five, Some(85.0)));
+        assert_eq!(ws[3].group.as_deref(), Some("Claude and GPT models"));
+        assert_eq!((ws[3].kind, ws[3].pct, ws[3].reset), (WinKind::Week, Some(0.0), None));
+    }
+
+    #[test]
+    fn antigravity_offline_keeps_old_numbers_with_age_and_signed_out_shows_no_limits() {
+        let mut studio = machine("studio", json!([]));
+        studio.online = Some(false);
+        studio.antigravity = Some(
+            serde_json::from_value(json!({
+                "state": "ok",
+                "signed_in": true,
+                "version": "1.6.4",
+                "usage": {
+                    "at": NOW - 7200.0,
+                    "error": "Antigravity took too long to answer",
+                    "limits": [
+                        {"kind": "weekly_scoped", "pct": 42.0, "reset": NOW + 86400.0, "label": "Gemini Models"}
+                    ]
+                }
+            }))
+            .unwrap(),
+        );
+        let mut laptop = machine("laptop", json!([]));
+        laptop.antigravity = Some(
+            serde_json::from_value(json!({
+                "state": "signed_out",
+                "signed_in": false,
+                "version": "1.6.4"
+            }))
+            .unwrap(),
+        );
+        let rows = acp_rows(&[studio, laptop], |a| a == Agent::Antigravity, NOW);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "STUDIO");
+        assert_eq!(rows[0].windows.len(), 1);
+        assert_eq!(rows[0].windows[0].pct, Some(42.0));
+        assert_eq!(rows[0].usage_age(NOW).as_deref(), Some("As of 2h ago"));
+        assert_eq!(rows[0].refresh_error.as_deref(), Some("Antigravity took too long to answer"));
+        assert_eq!(rows[1].name, "LAPTOP");
+        assert_eq!(rows[1].state, State::SignedOut);
+        assert!(rows[1].windows.is_empty());
+    }
+
+    #[test]
+    fn opencode_copilot_report_nothing_and_chip_warns_when_any_account_is_near_or_at_limit() {
+        let mut studio = machine("studio", json!([{"id": "default", "name": "Personal", "signed_in": true}]));
+        studio.antigravity = Some(
+            serde_json::from_value(json!({
+                "state": "ok",
+                "signed_in": true,
+                "version": "1.6.4",
+                "usage": {
+                    "at": NOW - 60.0,
+                    "limits": [
+                        {"kind": "weekly_scoped", "pct": 12.0, "reset": NOW + 86400.0, "label": "Gemini Models"},
+                        {"kind": "session_scoped", "pct": 88.0, "reset": NOW + 3600.0, "label": "Claude and GPT models"}
+                    ]
+                }
+            }))
+            .unwrap(),
+        );
+        studio.opencode = Some(serde_json::from_value(json!({"state": "ok", "signed_in": true})).unwrap());
+        studio.copilot = Some(serde_json::from_value(json!({"state": "ok", "signed_in": true})).unwrap());
+
+        let mut all = build_from(&[studio.clone()], None);
+        all.extend(acp_rows(&[studio.clone()], |_| true, NOW));
+        assert!(all.iter().find(|a| a.agent == Agent::OpenCode).unwrap().reports_nothing());
+        assert!(all.iter().find(|a| a.agent == Agent::Copilot).unwrap().reports_nothing());
+
+        // Antigravity is at 88% (close to limit) while Claude is at 58% -> chip warns!
+        let c = chip(&all, None, NOW).unwrap();
+        assert!(!c.alarm());
+        assert!(c.warn());
+        assert_eq!(c.others.len(), 1);
+        assert_eq!(c.others[0].value, "88%");
+        assert_eq!(c.others[0].tone, Tone::Warn);
+
+        // Two computers with different Antigravity usage stay separate and never swap numbers.
+        let mut laptop = machine("laptop", json!([]));
+        laptop.antigravity = Some(
+            serde_json::from_value(json!({
+                "state": "ok",
+                "signed_in": true,
+                "version": "1.6.4",
+                "usage": {
+                    "at": NOW - 60.0,
+                    "limits": [
+                        {"kind": "weekly_scoped", "pct": 100.0, "reset": NOW + 86400.0, "label": "Gemini Models"}
+                    ]
+                }
+            }))
+            .unwrap(),
+        );
+        let both = acp_rows(&[studio, laptop], |a| a == Agent::Antigravity, NOW);
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0].hottest(NOW).and_then(|w| w.pct), Some(88.0));
+        assert_eq!(both[1].hottest(NOW).and_then(|w| w.pct), Some(100.0));
+        let mut with_limit = build_from(&[machine("studio", json!([{"id": "default", "name": "Personal"}]))], None);
+        with_limit.extend(both);
+        let c2 = chip(&with_limit, None, NOW).unwrap();
+        assert!(c2.alarm());
     }
 }

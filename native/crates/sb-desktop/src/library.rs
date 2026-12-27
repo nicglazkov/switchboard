@@ -182,7 +182,7 @@ pub fn this_mac() -> Option<&'static str> {
 /// A secret as the agent takes it: 1 to 4096 printable characters on one line (agent/sb.py check_secret_value).
 pub fn check_secret_value(v: &str) -> Result<(), String> {
     if v.is_empty() || v.len() > 4096 || !v.chars().all(|c| (' '..='~').contains(&c)) {
-        return Err("A key is 1 to 4096 printable characters on one line.".into());
+        return Err("Enter an API key with 1 to 4,096 printable characters on one line.".into());
     }
     Ok(())
 }
@@ -204,7 +204,8 @@ fn keychain_set(tool: &str, name: &str, value: String) -> Result<(), String> {
         q(&value)
     );
     drop(value);
-    let run = |e: std::io::Error| format!("Couldn't run security: {e}");
+    let run =
+        |e: std::io::Error| format!("Couldn't open the Mac keychain. {e} Check your keychain access and try again.");
     let mut child = Command::new("security")
         .arg("-i")
         .stdin(Stdio::piped())
@@ -226,8 +227,8 @@ fn keychain_set(tool: &str, name: &str, value: String) -> Result<(), String> {
     if wrote.is_err() || !out.status.success() || !has {
         let why: String = String::from_utf8_lossy(&out.stderr).trim().chars().take(160).collect();
         return Err(format!(
-            "The keychain wouldn't save it: {}",
-            if why.is_empty() { "no reason given" } else { &why }
+            "The keychain couldn't save the key. {} Check that the keychain is unlocked and try again.",
+            if why.is_empty() { "No reason given." } else { &why }
         ));
     }
     Ok(())
@@ -235,7 +236,7 @@ fn keychain_set(tool: &str, name: &str, value: String) -> Result<(), String> {
 
 #[cfg(not(target_os = "macos"))]
 fn keychain_set(_: &str, _: &str, _: String) -> Result<(), String> {
-    Err("Only a Mac keeps keys from here.".into())
+    Err("This window can save keys only on a Mac. Use the terminal command shown for other computers.".into())
 }
 
 impl AppState {
@@ -323,7 +324,7 @@ impl AppState {
     /// Puts a tool's latest version on a machine, or takes it off.
     pub fn lib_connect(&mut self, tool: &str, machine: &str, on: bool, cx: &mut Context<Self>) {
         let label = self.label(machine);
-        let ok = if on { format!("{tool} is on {label}") } else { format!("{tool} is off {label}") };
+        let ok = if on { format!("{tool} enabled on {label}") } else { format!("{tool} disabled on {label}") };
         let (t, m) = (tool.to_string(), machine.to_string());
         self.lib_change(
             format!("connect:{tool}@{machine}"),
@@ -364,7 +365,7 @@ impl AppState {
         let t = tool.to_string();
         self.lib_change(
             format!("rollback:{tool}"),
-            Some(format!("{tool} v{version} is the latest again")),
+            Some(format!("Restored {tool} v{version} as the current version")),
             None,
             move |core| core.library_rollback(&t, version),
             cx,
@@ -445,7 +446,7 @@ impl AppState {
                         st.start_job(&jid, JobKind::Start, None, &label, &label, None, Some(name.clone()), cx);
                         st.toast(
                             format!("Building {name} on {label}"),
-                            Some("It goes into the library when it's done.".into()),
+                            Some("The tool will appear in the Library when the build finishes.".into()),
                             false,
                             cx,
                         );
@@ -529,7 +530,7 @@ impl AppState {
                         } else {
                             st.toast(
                                 "Tools saved",
-                                Some("The chat loads them the next time it starts.".into()),
+                                Some("The chat will load these tools the next time it starts.".into()),
                                 false,
                                 cx,
                             );

@@ -170,7 +170,7 @@ impl AppState {
         if let Some(state) = up::state_path()
             && let Err(e) = up::forget_bad(&state)
         {
-            self.toast("Couldn't note that", Some(e.to_string()), true, cx);
+            self.toast("Couldn't allow this version again. Try again.", Some(e.to_string()), true, cx);
             return;
         }
         self.rolled_back = None;
@@ -219,7 +219,8 @@ impl AppState {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let dir = download_dir().ok_or("There's no folder to download the update into.")?;
+                    let dir = download_dir()
+                        .ok_or("No download folder is available. Check your permissions and try again.")?;
                     let file = up::download(&o, &dir, &got, &total, &ua).map_err(|e| e.to_string())?;
                     stage(&file, &dir, &o)
                 })
@@ -262,7 +263,7 @@ impl AppState {
                     Upd::Idle
                 }
                 Err(e) => Upd::Failed(format!(
-                    "Version {} is installed, but it didn't open: {e}. Quit Switchboard and open it again.",
+                    "Version {} installed but couldn't open. {e} Quit and reopen Switchboard.",
                     st.offer.version
                 )),
             },
@@ -278,7 +279,7 @@ impl AppState {
         // The header may be all that shows of it (the popup closed during the download): say it failed.
         if let Upd::Failed(e) = &self.upd {
             let e = e.clone();
-            self.toast("The update wasn't installed", Some(e), true, cx);
+            self.toast("Couldn't install the update", Some(e), true, cx);
         }
         cx.notify();
     }
@@ -314,15 +315,15 @@ fn download_dir() -> Option<PathBuf> {
 
 /// What is replaced: the .app bundle on a Mac, the program elsewhere.
 fn this_app() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("Couldn't find this app: {e}"))?;
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("Couldn't find Switchboard. {e} Reopen the installed app and try again."))?;
     if cfg!(target_os = "macos") {
         // .../Switchboard.app/Contents/MacOS/Switchboard
-        exe.ancestors().nth(3).filter(|p| p.extension().is_some_and(|x| x == "app")).map(Path::to_path_buf).ok_or_else(
-            || {
-                "This copy isn't inside Switchboard.app, so it can't update itself. Download the new one from the page."
-                    .into()
-            },
-        )
+        exe.ancestors()
+            .nth(3)
+            .filter(|p| p.extension().is_some_and(|x| x == "app"))
+            .map(Path::to_path_buf)
+            .ok_or_else(|| "Open Switchboard.app to update, or download the latest release.".into())
     } else {
         Ok(exe)
     }
@@ -331,7 +332,7 @@ fn this_app() -> Result<PathBuf, String> {
 /// "Version 0.9.0 didn't start on this computer, so the one before it was put back."
 pub fn rolled_back_words(version: &str) -> String {
     let what = if version.is_empty() { "The new version".to_string() } else { format!("Version {version}") };
-    format!("{what} didn't start on this computer, so Switchboard went back to the one before it.")
+    format!("{what} couldn't start. Switchboard restored the previous version.")
 }
 
 /// Whether the update can go where `app` is: the new build is unpacked beside it and renamed over it, so its
@@ -346,11 +347,9 @@ fn can_replace(app: &Path) -> Result<(), String> {
             Ok(())
         }
         Err(e) => Err(format!(
-            "Switchboard can't update itself where it is: it can't write to {} ({}). Move Switchboard to a folder \
-             of your own{}, or download the new version from the page.",
+            "Switchboard can't write to {} ({}). Move it to a folder you can change or download the latest release.",
             folder.display(),
-            e.kind(),
-            if cfg!(target_os = "macos") { " (Applications is the usual place)" } else { "" }
+            e.kind()
         )),
     }
 }
@@ -361,7 +360,9 @@ fn stage(file: &Path, dir: &Path, o: &Offer) -> Result<Staged, String> {
     let target = this_app()?;
     let folder = target.parent().ok_or("No folder above the app")?.to_path_buf();
     let unpack = folder.join(".Switchboard-update");
-    let run = |cmd: &str, args: &[&str]| run(cmd, args).map_err(|e| format!("Couldn't unpack the update: {e}"));
+    let run = |cmd: &str, args: &[&str]| {
+        run(cmd, args).map_err(|e| format!("Couldn't unpack the update. {e} Download it again."))
+    };
     let (new, bin) = match up::kind() {
         up::Kind::Bundle => {
             up::remove_any(&unpack);
@@ -372,7 +373,8 @@ fn stage(file: &Path, dir: &Path, o: &Offer) -> Result<Staged, String> {
         }
         up::Kind::Exe => {
             up::remove_any(&unpack);
-            std::fs::create_dir_all(&unpack).map_err(|e| format!("Couldn't unpack the update: {e}"))?;
+            std::fs::create_dir_all(&unpack)
+                .map_err(|e| format!("Couldn't unpack the update. {e} Download it again."))?;
             run(&windows_tar(), &["-xf", &file.to_string_lossy(), "-C", &unpack.to_string_lossy()])?;
             let new = unpack.join("Switchboard.exe");
             (new.clone(), new)
@@ -380,7 +382,7 @@ fn stage(file: &Path, dir: &Path, o: &Offer) -> Result<Staged, String> {
         up::Kind::Bin => {
             // The download is the binary itself.
             let new = target.with_extension("new");
-            std::fs::copy(file, &new).map_err(|e| format!("Couldn't unpack the update: {e}"))?;
+            std::fs::copy(file, &new).map_err(|e| format!("Couldn't unpack the update. {e} Download it again."))?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -397,7 +399,7 @@ fn stage(file: &Path, dir: &Path, o: &Offer) -> Result<Staged, String> {
         m
     };
     if !bin.is_file() {
-        return Err(fail("The download has no Switchboard app in it.".into()));
+        return Err(fail("The downloaded file doesn't contain Switchboard. Download the release again.".into()));
     }
     starts(&bin, &o.version).map_err(fail)?;
     Ok(Staged { new, target, offer: o.clone(), scratch: vec![unpack, dir.to_path_buf()] })
@@ -405,7 +407,7 @@ fn stage(file: &Path, dir: &Path, o: &Offer) -> Result<Staged, String> {
 
 /// Runs `bin --version` and expects "Switchboard <version>" back within a few seconds.
 fn starts(bin: &Path, version: &str) -> Result<(), String> {
-    let bad = |why: &str| format!("The new version wouldn't start on this computer ({why}), so it wasn't installed.");
+    let bad = |why: &str| format!("The new version couldn't start. {why} Your current version is unchanged.");
     let mut cmd = std::process::Command::new(bin);
     // CREATE_NO_WINDOW, in case the new build is a console program.
     #[cfg(target_os = "windows")]
@@ -438,7 +440,7 @@ fn starts(bin: &Path, version: &str) -> Result<(), String> {
 /// The swap: the new build in place, the old one kept, update.json noting it (sb_core::update::swap_in). Answers where
 /// the app is, which may not be where it was when this was staged.
 fn swap(st: &Staged) -> Result<PathBuf, String> {
-    let state = up::state_path().ok_or("There's no settings folder to note the update in.")?;
+    let state = up::state_path().ok_or("Couldn't find the settings folder. Check your permissions and try again.")?;
     let from = up::this_build().unwrap_or_default();
     let target =
         if cfg!(target_os = "linux") { sb_core::linuxname::update_target(&st.target)? } else { st.target.clone() };
@@ -510,9 +512,9 @@ fn open_app(app: &Path) -> std::io::Result<()> {
 /// "Update Switchboard, from 0.8.4 to 0.9.0".
 pub fn offer_title(o: &Offer) -> String {
     if o.from == o.version {
-        format!("Update Switchboard, from {} to a newer {} build", o.from, o.version)
+        format!("Update Switchboard {} to a newer build", o.from)
     } else {
-        format!("Update Switchboard, from {} to {}", o.from, o.version)
+        format!("Update Switchboard from {} to {}", o.from, o.version)
     }
 }
 
@@ -562,11 +564,9 @@ impl BoardView {
         let built = o.built.map(|b| format!("Built {}. ", sb_core::fmt::md(b))).unwrap_or_default();
         let queued = matches!(c.app.upd, Upd::OnQuit(_));
         let note = if queued {
-            format!("{built}It installs when you quit Switchboard. Your chats keep running.")
+            format!("{built}The update will install when you quit. Your chats keep running.")
         } else {
-            format!(
-                "{built}Restart to update installs it now and opens Switchboard again. Install on quit waits until you quit. Your chats keep running."
-            )
+            format!("{built}Restart Switchboard to install now, or install when you quit. Your chats keep running.")
         };
         let btn = |id: &'static str, label: &'static str| {
             ui::ghost(&t, id, Some(label), None).h(px(32.)).px(px(10.)).text_size(px(13.))
@@ -580,9 +580,9 @@ impl BoardView {
                     .flex_col()
                     .gap(px(8.))
                     .child(div().text_size(px(13.)).text_color(t.ink2).child(match (f >= 1., then) {
-                        (false, _) => "Downloading the new version",
-                        (true, Then::Restart) => "Installing. Switchboard opens again in a moment.",
-                        (true, Then::OnQuit) => "Checking the new version",
+                        (false, _) => "Downloading update",
+                        (true, Then::Restart) => "Installing update. Switchboard will reopen.",
+                        (true, Then::OnQuit) => "Verifying update",
                     }))
                     .child(
                         div()
@@ -614,11 +614,11 @@ impl BoardView {
                             )
                         })
                         .child(if queued {
-                            btn("upd-cancel", "Don't install").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.app.update(cx, |s, cx| s.cancel_on_quit(cx))
-                            }))
+                            btn("upd-cancel", "Cancel scheduled update").on_click(cx.listener(
+                                |this, _: &ClickEvent, _, cx| this.app.update(cx, |s, cx| s.cancel_on_quit(cx)),
+                            ))
                         } else {
-                            btn("upd-later", "Later").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            btn("upd-later", "Close").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.update_open = false;
                                 cx.notify();
                             }))
@@ -635,7 +635,7 @@ impl BoardView {
                                 .px(px(14.))
                                 .text_size(px(13.))
                                 .child(ui::icon("update", 14., t.on_accent))
-                                .child("Restart to update")
+                                .child("Update and restart")
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.app.update(cx, |s, cx| s.run_update(Then::Restart, cx))
                                 })),
@@ -691,7 +691,7 @@ impl BoardView {
 fn chip_label(upd: &Upd) -> String {
     match upd {
         Upd::Idle => "Update ready".into(),
-        Upd::OnQuit(_) => "Installs on quit".into(),
+        Upd::OnQuit(_) => "Update on quit".into(),
         Upd::Failed(_) => "Update failed".into(),
         Upd::Getting { got, total, .. } => {
             let (g, n) = (got.load(Ordering::Relaxed), total.load(Ordering::Relaxed));
@@ -712,26 +712,31 @@ pub fn status_line(app: &AppState) -> String {
     if let (Some(v), None) = (&app.rolled_back, &app.update) {
         let last = if app.update_busy { " Checking now." } else { "" };
         return format!(
-            "{} Switchboard won't offer it again until you choose Try it again, but it will still offer later versions.{last}",
+            "{} Switchboard will skip this version unless you choose Offer this version again. You'll still see newer versions.{last}",
             rolled_back_words(v)
         );
     }
     let last = match app.update_at {
         _ if app.update_busy => "Checking now.".to_string(),
         Some(t) => format!("Last checked {}.", sb_core::fmt::md(t)),
-        None => "It checks a minute or two after it opens.".to_string(),
+        None => "Switchboard checks shortly after opening.".to_string(),
     };
     let found = match (&app.update, &app.upd) {
-        (Some(o), Upd::OnQuit(_)) => format!(" Version {} installs when you quit.", o.version),
-        (Some(o), _) => format!(" Version {} is ready: use Update ready in the header.", o.version),
+        (Some(o), Upd::OnQuit(_)) => format!(" Version {} will install when you quit.", o.version),
+        (Some(o), _) => format!(" Version {} is ready. Select Update ready at the top of the window.", o.version),
         (None, _) if app.update_busy => String::new(),
         (None, _) if app.update_err.is_some() => {
-            format!(" It couldn't look this time: {}", app.update_err.as_deref().unwrap_or_default())
+            format!(
+                " Couldn't check for updates. {} Choose Check now to try again.",
+                app.update_err.as_deref().unwrap_or_default()
+            )
         }
-        (None, _) if app.update_at.is_some() => " This is the newest version.".to_string(),
+        (None, _) if app.update_at.is_some() => " No update available.".to_string(),
         _ => String::new(),
     };
-    format!("Switchboard checks for a newer version once a day and asks before installing it. {last}{found}")
+    format!(
+        "Switchboard checks daily and asks before installing an update. It retries failed checks automatically. {last}{found}"
+    )
 }
 
 #[cfg(test)]
@@ -759,13 +764,13 @@ mod tests {
         assert_eq!(can_replace(&dir.join("Switchboard.app")), Ok(()));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "the probe file is gone");
         let e = can_replace(&dir.join("gone").join("Switchboard.app")).unwrap_err();
-        assert!(e.starts_with("Switchboard can't update itself where it is"), "{e}");
+        assert!(e.starts_with("Switchboard can't write to "), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_rolled_back_version_is_named_when_known() {
-        assert!(rolled_back_words("0.9.0").starts_with("Version 0.9.0 didn't start"));
-        assert!(rolled_back_words("").starts_with("The new version didn't start"));
+        assert!(rolled_back_words("0.9.0").starts_with("Version 0.9.0 couldn't start"));
+        assert!(rolled_back_words("").starts_with("The new version couldn't start"));
     }
 }

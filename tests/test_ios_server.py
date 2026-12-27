@@ -448,8 +448,8 @@ class PushTokensTest(unittest.TestCase):
         push.attach(app)
         r = app.post('/api/push/test', {})
         self.assertFalse(r['ok'])
-        self.assertIn('no phone has registered', r['why'])
-        self.assertIn('no phone has registered', app.get('/api/prefs')['push']['explain'])
+        self.assertIn('Open Switchboard on your iPhone and allow notifications', r['why'])
+        self.assertIn('Open Switchboard on your iPhone and allow notifications', app.get('/api/prefs')['push']['explain'])
 
     def test_a_broken_setup_is_named_and_picked_up_once_fixed(self):
         cfg = Path(mkdtemp())

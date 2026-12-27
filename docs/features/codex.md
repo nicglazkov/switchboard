@@ -20,7 +20,27 @@ limits and budget.
 - tmux (`brew install tmux` on a Mac). Codex has no background mode of its own, so Switchboard keeps each chat
   in a tmux session on its own socket. Your own tmux sessions are never touched.
 
-## Add a Codex account
+## The Default account
+
+If you already use Codex on a computer and it's signed in there, you have nothing to set up. Switchboard asks that Codex
+whether it's signed in, and lists it as the computer's **Default** Codex account. It's the Codex in your own `~/.codex`,
+so its chats use your own settings. Only `~/.codex` counts. If you set `CODEX_HOME` to another folder yourself, Switchboard
+doesn't look there.
+
+Switchboard doesn't write its settings into that folder. What it needs, such as its hooks and the trust for the folder a
+chat starts in, goes along with each chat it starts. Codex itself saves its chats there, as always. Chats you started
+outside Switchboard stay out of the lists unless you turn on [Show chats from your own Codex](history.md#codex-chats).
+
+Removing the Default account only takes it off Switchboard's list. The folder and its sign-in stay. Switchboard doesn't
+sign it out or put an API key on it either: use `codex logout` in a terminal, or add another account for a key.
+
+## When a computer can't start one
+
+With Codex picked, New chat lists every computer. Pick one that can't start a Codex chat and it says why: it's
+offline, it runs Windows, Codex isn't installed, or it isn't signed in there. **Install** or **Sign in** opens the steps
+for that computer. When Switchboard there is too old to say, New chat says it can't tell. This is in the desktop app.
+
+## Add another Codex account
 
 On the computer, run:
 
@@ -28,15 +48,14 @@ On the computer, run:
 python3 ~/.claude/switchboard/sb.py account add Personal --codex
 ```
 
-That makes a folder for the account, `~/.codex-personal`, and Codex uses it as its `CODEX_HOME`. Switchboard
-never changes your own `~/.codex`, and doesn't read the chats in it unless you turn on
-[Show chats from your own Codex](history.md#codex-chats). Then sign in with Codex's own login:
+That makes a folder for the account, `~/.codex-personal`, and Codex uses it as its `CODEX_HOME`. Then sign
+in with Codex's own login:
 
 ```
 CODEX_HOME=~/.codex-personal codex login
 ```
 
-Signing in to Codex in your own terminal doesn't sign in a Switchboard account, since each account has its own
+Signing in to Codex in your own terminal signs in the Default account only, since every account you add has its own
 folder. In the apps, Sign in on the account opens Codex's login for that folder. A chat on an account that
 isn't signed in doesn't start, and the apps say to sign it in first.
 
@@ -51,7 +70,7 @@ The key goes into the computer's keychain and nowhere else. Switchboard hands it
 `OPENAI_API_KEY` when a chat on that account starts. On Linux the key is in the Secret Service, so the
 computer needs a desktop sign-in and `secret-tool`.
 
-Switchboard never reads your sign-in. The account's config keeps it in a file inside the account folder, so two
+Switchboard never reads your sign-in. The config of an account you add keeps it in a file inside the account folder, so two
 accounts never share one, and Switchboard doesn't open that file. To see whether an account is signed in it runs
 `codex login status` and keeps only yes or no and the kind of sign-in.
 
@@ -59,7 +78,8 @@ accounts never share one, and Switchboard doesn't open that file. To see whether
 
 - The account the start names, when it names one.
 - Otherwise the Codex account the folder is tied to.
-- Otherwise the only Codex account on that computer. With more than one, you pick.
+- Otherwise the only Codex account you added on that computer, or the Default one if you added none. With more than one
+  added, you pick.
 
 A Codex chat is never moved to another account because of its limits.
 
@@ -85,7 +105,7 @@ whenever you refresh the account, so a model OpenAI adds shows up without a Swit
 only the efforts Codex lists for it.
 
 The first time a chat starts in a folder, Switchboard trusts that folder in the account's Codex config, the same
-as answering yes on Codex's "Trust this folder" screen. A folder outside your Claude folder asks you first.
+as answering yes on Codex's "Trust this folder" screen. On the Default account the trust counts for that chat only. A folder outside your Claude folder asks you first.
 
 ## Warm and cold
 

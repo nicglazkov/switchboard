@@ -21,11 +21,12 @@ use crate::ui;
 const W: f32 = 400.;
 const MAX_H: f32 = 540.;
 
-const CONTINUE: &str = "Continue at the reset";
+const CONTINUE: &str = "Resume when the limit resets";
 /// What a second start of the same work can mean, before it is asked for.
-const TWICE: &str = "It may be running already. If it is, this starts it a second time. Look through your chats first.";
+const TWICE: &str =
+    "The chat may already be running. Check the board first. Starting it again could create a second chat.";
 const TWICE_CHAT: &str =
-    "The message may have arrived already. If it did, this sends it a second time. Look in the chat first.";
+    "The message may already have arrived. Check the chat first. Sending again could duplicate it.";
 
 pub struct Waiting {
     app: Entity<AppState>,
@@ -134,8 +135,8 @@ impl Waiting {
                 Ok(Some(text)) => this.write_in(id, text, window, cx),
                 Ok(None) => {}
                 Err(e) => {
-                    let why = Some(e.to_string());
-                    this.app.update(cx, |s, cx| s.toast("Couldn't open that", why, true, cx))
+                    let why = Some(format!("{e} Check History and try again."));
+                    this.app.update(cx, |s, cx| s.toast("Couldn't open the scheduled chat.", why, true, cx))
                 }
             });
         })
@@ -240,7 +241,7 @@ impl Waiting {
         if it.can_edit() && edit.is_none() {
             let i = it.clone();
             let go = press(cx, move |this, _: &ClickEvent, window, cx| this.write(&i, window, cx));
-            acts.push(quiet("change", "Change").on_click(go).into_any_element());
+            acts.push(quiet("change", "Edit task").on_click(go).into_any_element());
         }
         if it.can("cancel") {
             acts.push(quiet("cancel", "Cancel").on_click(op("cancel")).into_any_element());
@@ -251,7 +252,7 @@ impl Waiting {
         let place = it.folder.as_deref().map(fmt::last_seg).filter(|f| !f.is_empty());
         let meta = std::iter::once(it.on().to_string()).chain(place).collect::<Vec<_>>().join(", ");
         let says = match it.by.as_deref() {
-            Some("claude") => format!("{} A chat sent this.", it.says()),
+            Some("claude") => format!("{} Another chat requested this task.", it.says()),
             _ => it.says(),
         };
         let ink = match it.state.as_str() {
@@ -344,7 +345,7 @@ impl Waiting {
                             })),
                     )
                     .child(
-                        ui::ghost(t, id("keep"), Some("Keep as it was"), None)
+                        ui::ghost(t, id("keep"), Some("Discard changes"), None)
                             .h(px(28.))
                             .role(Role::Button)
                             .on_click(no),
@@ -367,9 +368,9 @@ impl Waiting {
             };
             (w.title, w.body, w.yes)
         } else if it.chat.is_some() {
-            ("Send it again?".to_string(), TWICE_CHAT.to_string(), "Send again".to_string())
+            ("Send this message again?".to_string(), TWICE_CHAT.to_string(), "Send again".to_string())
         } else {
-            ("Start it again?".to_string(), TWICE.to_string(), "Start again".to_string())
+            ("Start this chat again?".to_string(), TWICE.to_string(), "Start again".to_string())
         };
         let mut retry = serde_json::json!({"op": "retry", "id": it.id});
         if trust {
@@ -414,7 +415,7 @@ impl Waiting {
         let items = &self.app.read(cx).snap.later;
         let (look, live, over) = later::parts(items);
         let mut rows: Vec<AnyElement> = Vec::new();
-        for (head, part) in [("Look at these", look), ("Waiting", live), ("Done", over)] {
+        for (head, part) in [("Needs your attention", look), ("Waiting", live), ("Done", over)] {
             for (n, it) in part.into_iter().enumerate() {
                 if n == 0 {
                     let line = !rows.is_empty();
@@ -435,9 +436,9 @@ impl Waiting {
             }
         }
         if rows.is_empty() {
-            rows.push(div().px(px(14.)).py(px(16.)).child(small(&t, "Nothing is waiting.")).into_any_element());
+            rows.push(div().px(px(14.)).py(px(16.)).child(small(&t, "No scheduled tasks.")).into_any_element());
         }
-        let title = "Starts later";
+        let title = "Scheduled work";
         let mut shadow = t.drop();
         shadow.push(Theme::ring(t.line2));
         let panel = div()
@@ -519,7 +520,7 @@ impl Render for Waiting {
         let rows: Vec<String> = rows.chain([self.open.to_string()]).collect();
         self.quiet.see(rows);
         let items = &self.app.read(cx).snap.later;
-        let word = later::button(items).or_else(|| self.open.then(|| "Starts later".to_string()));
+        let word = later::button(items).or_else(|| self.open.then(|| "Scheduled work".to_string()));
         let look = items.iter().any(|i| i.wants_look());
         let open = self.open;
         let size = window.viewport_size();
@@ -533,7 +534,7 @@ impl Render for Waiting {
                 .whitespace_nowrap()
                 .when(open, |d| d.bg(t.press))
                 .role(Role::Button)
-                .aria_label(format!("{w}. Work that starts later"))
+                .aria_label(format!("{w}. Show scheduled and waiting work"))
                 .aria_expanded(open)
                 .child(if look {
                     div().flex_none().size(px(7.)).rounded_full().bg(t.need).into_any_element()
@@ -543,7 +544,7 @@ impl Render for Waiting {
                 .child(w)
                 .child(ui::icon(if open { "up" } else { "down" }, 10., t.dim))
                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .when(!open, |d| d.tooltip(ui::tip("Work that starts later")))
+                .when(!open, |d| d.tooltip(ui::tip("Show scheduled and waiting work")))
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     let just = this.shut.take().is_some_and(|at| at.elapsed().as_millis() < 400);
                     if this.open {
@@ -580,9 +581,9 @@ pub fn limit_card(t: &Theme, app: &Entity<AppState>, st: &AppState, s: &Session,
             let says = i.says();
             let next =
                 a.at.filter(|at| i.state == "waiting" && st.snap.local(*at) > AppState::now()).and(when.as_deref());
-            ("Goes on by itself", next.map_or(says.clone(), |w| format!("{says} It resets {w}.")))
+            ("Resumes automatically", next.map_or(says.clone(), |w| format!("{says} It resets {w}.")))
         }
-        None => ("Stopped at a limit", a.says(when.as_deref())),
+        None => ("Paused at a usage limit", a.says(when.as_deref())),
     };
     let op = match it {
         Some(i) => serde_json::json!({"op": "cancel", "id": i.id}),

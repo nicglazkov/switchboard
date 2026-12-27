@@ -105,11 +105,11 @@ has none.
     `install-agent.ps1` for Windows, and run the file yourself. See
     [Commands](commands.md#install-agentsh-and-install-agentps1).
 
-### Pick its Claude folder
+### Pick its start folder {#pick-its-claude-folder}
 
-Each computer has a Claude folder, the folder where new chats and the folder picker start. Setup asks for it
-once the computer is linked. In the app, open **Settings**, select **Computers**, open the computer, and use
-**Choose** or **Type a path**.
+Each computer has a start folder (called the Claude folder in older versions), where new chats and the folder picker
+start. Setup asks for it once the computer is linked. In the app, open **Settings**, select **Computers**, open the
+computer, and use **Choose** or **Type a path**.
 
 See [Places and folders](concepts/places-and-folders.md).
 

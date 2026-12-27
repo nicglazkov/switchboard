@@ -522,7 +522,7 @@ impl BoardView {
             return wrap(
                 div().child(
                     ui::wrap(format!(
-                        "{} is offline. Once it's back, you can resume or start fresh from here.",
+                        "{} is offline. Reconnect it to see how you can continue this chat.",
                         s.machine_label
                     ))
                     .text_size(px(13.))
@@ -1188,7 +1188,7 @@ impl BoardView {
                 div()
                     .text_size(px(12.5))
                     .text_color(t.faint)
-                    .child("No tools in the library yet. Add some in Settings, Library."),
+                    .child("Your Library is empty. Open Settings > Library to add a tool."),
             );
         }
         let changed = {
@@ -1718,11 +1718,12 @@ impl BoardView {
         let mut list = div().mt(px(8.)).flex().flex_col();
         if earlier.is_empty() {
             list = list.child(match tv {
-                Some(v) if !v.loading && v.failed.is_some() => div()
-                    .py(px(6.))
-                    .text_size(px(12.))
-                    .text_color(t.faint)
-                    .child(format!("Couldn't load it: {}", v.failed.clone().unwrap_or_default())),
+                Some(v) if !v.loading && v.failed.is_some() => {
+                    div().py(px(6.)).text_size(px(12.)).text_color(t.faint).child(format!(
+                        "Couldn't load the earlier chats. {} Reopen the chat details to try again.",
+                        v.failed.clone().unwrap_or_default()
+                    ))
+                }
                 _ => ui::loading(&t, "ins-hist-load", "Loading the thread").py(px(6.)).text_size(px(12.)),
             });
         }

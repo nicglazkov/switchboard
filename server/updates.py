@@ -95,10 +95,10 @@ def helper_items(machines, nodes, version, build, notes, command=None):
         if not parts:
             continue
         on, line = bool(m.get('online')), command(m.get('os') or '') if command else None
-        do = 'Run the line on that computer.' if line else 'Install the new helper on that computer.'
+        do = 'Run this update command on that computer.' if line else 'Update the helper on that computer.'
         out.append({'id': f'helper:{m["name"]}', 'kind': 'helper', 'machine': m['name'], 'label': m.get('label') or m['name'],
                     'have': node, 'want': version or None, 'target': f'{version or "0"}+{build}', 'parts': parts, 'state': 'ready' if on else 'off',
-                    'can': False, 'why_not': do if on else "It's off or can't be reached. Update it when it's back.",
+                    'can': False, 'why_not': do if on else 'This computer is offline. Update its helper when it reconnects.',
                     'restarts': ['link'] if 'node' in parts else [], 'command': line,
                     'needs_code': 'node' in parts, 'notes': notes})
     return out

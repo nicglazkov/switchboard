@@ -1062,9 +1062,9 @@ impl BoardView {
     fn harbor_gone(&mut self, why: Lost, cx: &mut Context<Self>) {
         self.set_harbor(false, cx);
         let say = match why {
-            Lost::NoChip => "This computer can't draw the harbor, so here's the board.",
-            Lost::Slow => "The harbor couldn't keep up, so here's the board.",
-            Lost::Ended => "The harbor didn't open the last two times, so here's the board.",
+            Lost::NoChip => "This computer can't display the harbor. Switchboard opened the board instead.",
+            Lost::Slow => "The harbor was running slowly. Switchboard opened the board instead.",
+            Lost::Ended => "The harbor failed to open twice. Switchboard opened the board instead.",
         };
         let act = (why != Lost::NoChip).then_some(NoticeAct::Harbor);
         self.app.update(cx, |s, cx| s.toast_with(say, None, false, act, cx));
@@ -1146,7 +1146,7 @@ impl BoardView {
                 .role(Role::Button)
                 .aria_label(label)
                 .aria_selected(is)
-                .tooltip(ui::tip_text(format!("Board or harbor, {}", ui::mod_cap(&key))))
+                .tooltip(ui::tip_text(format!("Switch between Board and Harbor ({})", ui::mod_cap(&key))))
                 .child(ui::icon(icon, 13., if is { c.t.accent } else { c.t.dim }))
                 .child(label)
         };
@@ -1254,7 +1254,7 @@ impl BoardView {
             .gap(px(10.))
             .when(none, |d| {
                 d.child(
-                    ui::wrap("No chats yet. Start one here, and it sails out.")
+                    ui::wrap("No chats yet. Start a chat to see it here.")
                         .px(px(12.))
                         .py(px(6.))
                         .rounded(px(ui::R_CARD))
@@ -1375,26 +1375,26 @@ mod tests {
                 (s.toasts[0].title.clone(), matches!(s.toasts[0].act, Some(NoticeAct::Harbor)))
             })
             .unwrap();
-        assert!(title.ends_with("so here's the board."), "{title}");
+        assert!(title.ends_with("Switchboard opened the board instead."), "{title}");
         (w, title, again)
     }
 
     #[gpui::test]
     fn turned_off_it_is_the_board(cx: &mut TestAppContext) {
         let (_, title, again) = lost(Pretend { off: true, ..Default::default() }, None, cx);
-        assert!(title.contains("can't draw") && !again);
+        assert!(title.contains("can't display") && !again);
     }
 
     #[gpui::test]
     fn without_a_graphics_chip_it_is_the_board(cx: &mut TestAppContext) {
         let (_, title, again) = lost(Pretend::default(), Some(Why::NoChip("none".into())), cx);
-        assert!(title.contains("can't draw") && !again);
+        assert!(title.contains("can't display") && !again);
     }
 
     #[gpui::test]
     fn too_slow_it_is_the_board_and_try_again(cx: &mut TestAppContext) {
         let (w, title, again) = lost(Pretend::default(), Some(Why::Slow), cx);
-        assert!(title.contains("couldn't keep up") && again);
+        assert!(title.contains("running slowly") && again);
         // Closed with its X it goes to the notices, without the button: an older app couldn't read that one.
         w.update(cx, |v, _, cx| {
             v.app.update(cx, |s, cx| {
@@ -1442,7 +1442,7 @@ mod tests {
             std::mem::forget(setupscene::harbor_mark(&dir).expect("it may start"));
         }
         let (w, title, again) = lost(Pretend { dir: Some(dir.clone()), ..Default::default() }, None, cx);
-        assert!(title.contains("the last two times") && again);
+        assert!(title.contains("failed to open twice") && again);
         // The shortcut opens it too, and takes the line away.
         std::mem::forget(setupscene::harbor_mark(&dir).expect("one more try"));
         cx.simulate_keystrokes(w.into(), "secondary-shift-h");

@@ -14,6 +14,8 @@ pub enum Way {
     Paste { asks: &'static str },
     /// The program gives a code to type on the page, on the line after these words.
     Type { after: &'static str },
+    /// The program asks everything itself, in its terminal: that is what shows, with these words over it.
+    Own { how: &'static str },
 }
 
 /// How one agent signs in from another computer.
@@ -34,7 +36,7 @@ pub struct Far {
     pub feature: Option<&'static str>,
 }
 
-pub const ALL: [Far; 3] = [
+pub const ALL: [Far; 5] = [
     Far {
         agent: Agent::Claude,
         name: "Claude Code",
@@ -63,6 +65,28 @@ pub const ALL: [Far; 3] = [
         way: Way::Paste { asks: "Paste the authorization code" },
         host: "accounts.google.com",
         path: "/o/oauth2/",
+        feature: None,
+    },
+    Far {
+        agent: Agent::OpenCode,
+        name: "OpenCode",
+        cmd: "opencode auth login",
+        page: "",
+        way: Way::Own { how: "OpenCode's own sign-in. Pick a provider with the arrow keys, then do what it asks." },
+        host: "",
+        path: "",
+        feature: None,
+    },
+    Far {
+        agent: Agent::Copilot,
+        name: "GitHub Copilot",
+        cmd: "copilot login --device-code",
+        page: "",
+        way: Way::Own {
+            how: "GitHub Copilot's own sign-in. Open the address it shows in your browser and type the code there.",
+        },
+        host: "",
+        path: "",
         feature: None,
     },
 ];
@@ -101,7 +125,8 @@ impl Far {
         let path = tail.split(['?', '#']).next().unwrap_or("");
         let on_path = if self.path.ends_with('/') { path.starts_with(self.path) } else { path == self.path };
         let low = tail.to_ascii_lowercase();
-        host == self.host
+        !self.host.is_empty()
+            && host == self.host
             && on_path
             && !path.contains("..")
             && !path.contains(['%', '\\'])
@@ -115,6 +140,7 @@ impl Far {
     pub fn read(&self, lines: &[String]) -> Seen {
         let Some(link) = lines.iter().find_map(|l| first_link(l)) else { return Seen::Wait };
         match self.way {
+            Way::Own { .. } => Seen::Wait,
             Way::Paste { asks } => match lines.iter().filter(|l| l.contains(asks)).count() {
                 0 => Seen::Wait,
                 asked if self.is_theirs(link) => Seen::Ask(Ask { link: link.to_string(), code: None, asked }),
@@ -222,6 +248,15 @@ mod tests {
         let g = of(Agent::Antigravity).unwrap();
         for bad in ["https://accounts.google.com/o/oauth2/../../x", "https://accounts.google.com/o/oauth2/%2e%2e/x"] {
             assert!(!g.is_theirs(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_sign_in_that_asks_by_itself_opens_no_page_from_here() {
+        for agent in [Agent::OpenCode, Agent::Copilot] {
+            let f = of(agent).unwrap();
+            assert!(f.read(&lines("Open https://github.com/login/device\nCode: ABCD-1234")) == Seen::Wait);
+            assert!(!f.is_theirs("https://github.com/login/device") && !f.is_theirs("https://"));
         }
     }
 

@@ -9,7 +9,8 @@ use crate::actions::{self, ActionId};
 use crate::model::{Session, Snapshot};
 
 pub const TITLE: &str = "This chat is asleep";
-pub const ASK: &str = "Do you want to start it?";
+pub const ASK: &str = "How would you like to continue?";
+pub const ASK_ONE: &str = "Resume this chat?";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Way {
@@ -34,8 +35,8 @@ impl Way {
     /// The one line while it starts.
     pub fn starting(self) -> &'static str {
         match self {
-            Way::Whole => "Waking this chat up",
-            Way::Summary => "Starting it from a summary",
+            Way::Whole => "Resuming this chat",
+            Way::Summary => "Starting a new chat from a summary",
         }
     }
 }
@@ -137,17 +138,17 @@ impl From<ApiWake> for Answer {
             let label = words(o.label).unwrap_or_else(|| label(way, true).into());
             offers.push(Offer { way, label, why: words(o.why), best: o.recommended == Some(true) });
         }
-        let (title, ask) = words(w.question).map_or((TITLE.into(), ASK.into()), |q| split(&q));
+        let default_ask = if offers.len() > 1 { ASK } else { ASK_ONE };
+        let (title, ask) = words(w.question).map_or((TITLE.into(), default_ask.into()), |q| split(&q));
         // the reason is the recommended one's: without that one here, there is nothing it explains
         let why = words(w.why).filter(|_| offers.is_empty() || offers.iter().any(|o| o.best));
         Answer::Asleep(Card { title, ask, why, offers, message_wakes: w.message_wakes, told: true })
     }
 }
 
-fn label(way: Way, told: bool) -> &'static str {
+fn label(way: Way, _told: bool) -> &'static str {
     match way {
-        Way::Whole => "Yes",
-        Way::Summary if told => "Yes, from a summary",
+        Way::Whole => "Resume",
         Way::Summary => "Start fresh",
     }
 }
@@ -164,7 +165,8 @@ pub fn older(s: Option<&Session>, snap: &Snapshot, now: f64) -> Card {
         s.is_some_and(|s| actions::for_session(s, snap, now).iter().any(|a| a.id == ActionId::Fresh && !a.disabled));
     let offer = |way| Offer { way, label: label(way, false).into(), why: None, best: false };
     let offers = if fresh { vec![offer(Way::Whole), offer(Way::Summary)] } else { vec![offer(Way::Whole)] };
-    Card { title: TITLE.into(), ask: ASK.into(), why: None, offers, message_wakes: None, told: false }
+    let ask = if offers.len() > 1 { ASK } else { ASK_ONE };
+    Card { title: TITLE.into(), ask: ask.into(), why: None, offers, message_wakes: None, told: false }
 }
 
 #[cfg(test)]
@@ -185,10 +187,10 @@ mod tests {
 
     fn both(best: &str) -> serde_json::Value {
         json!({"ok": true, "asleep": true, "recommend": best,
-            "question": "This chat is asleep. Do you want to start it?", "why": " It holds 165k. ",
+            "question": "This chat is asleep. How would you like to continue?", "why": " It holds 165k. ",
             "offers": [
-                {"how": "whole", "label": "Yes", "why": "Goes on.", "recommended": best == "whole", "tokens": 275000},
-                {"how": "summary", "label": "Yes, from a summary", "why": "Starts a new chat.",
+                {"how": "whole", "label": "Resume", "why": "Goes on.", "recommended": best == "whole", "tokens": 275000},
+                {"how": "summary", "label": "Start fresh", "why": "Starts a new chat.",
                  "recommended": best == "summary", "tokens": null}]})
     }
 
@@ -196,7 +198,7 @@ mod tests {
     fn the_servers_offers_are_shown_as_it_says_them() {
         let c = card(both("summary"));
         assert_eq!((c.title.as_str(), c.ask.as_str(), c.why.as_deref()), (TITLE, ASK, Some("It holds 165k.")));
-        assert_eq!(c.offers.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), ["Yes", "Yes, from a summary"]);
+        assert_eq!(c.offers.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), ["Resume", "Start fresh"]);
         assert_eq!((c.main().unwrap().way, c.offers[1].why.as_deref()), (Way::Summary, Some("Starts a new chat.")));
         assert_eq!(card(both("whole")).main().unwrap().way, Way::Whole);
         assert!(c.told && c.shows());
@@ -229,7 +231,7 @@ mod tests {
             (older(snap.session("studio:a"), &snap, 1791782400.), older(None, &snap, 1791782400.))
         };
         let (c, gone) = of("claude");
-        assert_eq!(c.offers.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), ["Yes", "Start fresh"]);
+        assert_eq!(c.offers.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), ["Resume", "Start fresh"]);
         assert_eq!(
             (c.main().unwrap().way, c.why.is_none(), c.offers.iter().any(|o| o.best)),
             (Way::Whole, true, false)

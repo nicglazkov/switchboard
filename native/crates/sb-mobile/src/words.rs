@@ -124,10 +124,10 @@ mod tests {
             Err(LinkError::Input { text: message }) => message,
             other => panic!("{other:?}"),
         };
-        assert_eq!(says(""), "Type the code from your home computer, or paste its link.");
-        assert_eq!(says("ABCD"), "A code has 8 letters and digits. That was 4.");
-        assert!(says("ABCD-EFG0").starts_with("Codes never use 0, O, 1, I or L."));
-        assert!(says("https://example.com").starts_with("That isn't a Switchboard pairing link."));
+        assert_eq!(says(""), "Enter the code or paste the link from your home computer.");
+        assert_eq!(says("ABCD"), "Enter 8 letters and digits. You've entered 4.");
+        assert!(says("ABCD-EFG0").starts_with("Codes don't use 0, O, 1, I or L."));
+        assert!(says("https://example.com").starts_with("Invalid pairing link."));
     }
 
     #[test]
@@ -141,8 +141,8 @@ mod tests {
         assert!(matches!(pair_error(&PairError::WrongCode), LinkError::Code { .. }));
         assert!(matches!(pair_error(&PairError::Gone), LinkError::Code { .. }));
         assert!(matches!(pair_error(&PairError::Timeout), LinkError::Unreachable { .. }));
-        assert!(msg(PairError::WrongCode).starts_with("That code didn't match."));
-        assert!(msg(PairError::Gone).starts_with("That code has expired or was already used."));
+        assert!(msg(PairError::WrongCode).starts_with("Incorrect code."));
+        assert!(msg(PairError::Gone).starts_with("This invitation expired or was already used."));
         assert_eq!(msg(PairError::Refused(String::new())), "The other computer couldn't add this phone.");
     }
 }

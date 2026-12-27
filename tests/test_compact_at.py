@@ -36,7 +36,7 @@ class ServerValueTest(unittest.TestCase):
         req = app.fleet._list_req(app.fleet.machines['desk'])
         self.assertEqual((req['options']['setup_compact_window'], req['compact_at']), (True, 300_000))
         row = next(o for o in app.get('/api/prefs')['options'] if o['key'] == 'setup_compact_window')
-        self.assertEqual(row['label'], 'Compact long chats at 300k tokens')
+        self.assertEqual(row['label'], 'Summarize older messages at 300k tokens')
         self.assertIn('CLAUDE_CODE_AUTO_COMPACT_WINDOW=300000', row['explain'])
 
     def test_a_value_is_saved_sent_with_every_poll_and_survives_a_restart(self):
@@ -52,7 +52,7 @@ class ServerValueTest(unittest.TestCase):
         again.fleet.state['desk']['features'] = ['options_part']
         self.assertEqual(again.fleet._list_req(again.fleet.machines['desk'])['compact_at'], 500_000)
         row = next(o for o in again.get('/api/prefs')['options'] if o['key'] == 'setup_compact_window')
-        self.assertEqual(row['label'], 'Compact long chats at 500k tokens')  # an older app shows the switch, worded right
+        self.assertEqual(row['label'], 'Summarize older messages at 500k tokens')  # an older app shows the switch, worded right
         self.assertIn('=500000', row['explain'])
 
     def test_other_settings_keep_the_value_and_the_switch_keeps_it_too(self):

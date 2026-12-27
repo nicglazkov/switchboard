@@ -69,12 +69,14 @@ fn mb(n: u64) -> String {
 /// can take a while.
 fn read_file(p: &Path) -> Result<Vec<u8>, String> {
     if p.is_dir() {
-        return Err("Folders can't be attached. Pick the files inside it.".into());
+        return Err("You can't attach a folder. Choose the files inside it.".into());
     }
     match std::fs::metadata(p) {
-        Ok(m) if m.len() > MAX => Err(format!("That file is {}. Files up to 20 MB can be attached.", mb(m.len()))),
-        Ok(_) => std::fs::read(p).map_err(|e| format!("Couldn't read it: {e}")),
-        Err(e) => Err(format!("Couldn't read it: {e}")),
+        Ok(m) if m.len() > MAX => Err(format!("This file is {}. Choose a file no larger than 20 MB.", mb(m.len()))),
+        Ok(_) => std::fs::read(p).map_err(|e| {
+            format!("Couldn't read the file. {e} Check that it exists and you have permission to open it.")
+        }),
+        Err(e) => Err(format!("Couldn't read the file. {e} Check that it exists and you have permission to open it.")),
     }
 }
 
@@ -83,7 +85,7 @@ fn done_line(path: &str, pasted: bool) -> String {
     if pasted {
         format!("Pasted its path: {path}")
     } else {
-        format!("Not pasted, the terminal wasn't ready. Its path: {path}")
+        format!("The file arrived, but the terminal wasn't ready. Paste this path when it reconnects. {path}")
     }
 }
 
@@ -100,7 +102,10 @@ pub(crate) fn paste_step(live: bool, ticks: u32) -> ReplyStep {
 
 /// The notice when a pasted path never went in: its title, and the path to copy.
 pub(crate) fn not_pasted(path: &str) -> (&'static str, String) {
-    ("Not pasted, the terminal wasn't attached", format!("Its path: {}", path.trim()))
+    (
+        "The file arrived, but the terminal was disconnected. Reconnect and paste the file path.",
+        format!("Its path: {}", path.trim()),
+    )
 }
 
 /// What a reply that waits for its chat's tab does next.
@@ -180,13 +185,17 @@ impl TermTab {
 
     /// The connection went before the hub had all of a paste, and is back.
     pub(crate) fn paste_cut_note(&mut self, cx: &mut Context<Self>) {
-        self.note("Paste cut off", "The connection dropped, so the end may be missing. Check it before you send.", cx);
+        self.note(
+            "Paste cut off",
+            "The connection dropped while pasting. Check whether any text is missing before you send.",
+            cx,
+        );
     }
 
     /// Ctrl+C was pressed while the program wasn't reading, and the rest of a paste went with it (a terminal on this
     /// computer).
     pub(crate) fn paste_stopped_note(&mut self, cx: &mut Context<Self>) {
-        self.note("Paste cut off", "Ctrl+C stopped it, so the rest wasn't sent.", cx);
+        self.note("Paste cut off", "Ctrl+C stopped the paste. The remaining text wasn't sent.", cx);
     }
 
     /// A card with text the person wrote, over the terminal until they close it.
@@ -249,7 +258,7 @@ impl TermTab {
     /// Sends one file to the chat's machine, then pastes its path there into the chat.
     pub fn send_bytes(&mut self, name: String, bytes: Vec<u8>, cx: &mut Context<Self>) {
         if bytes.is_empty() {
-            return self.up_fail(name, "That file is empty.".into(), cx);
+            return self.up_fail(name, "This file is empty. Choose a file with content.".into(), cx);
         }
         self.up_seq += 1;
         let id = self.up_seq;
@@ -348,7 +357,10 @@ impl TermTab {
         let was_live = self.ready();
         self.replies += 1;
         if self.ahead.has_paste() {
-            self.not_pasted_note("Your reply went in instead. Paste it again.", cx);
+            self.not_pasted_note(
+                "Your reply took the place of the paste. Check the terminal before pasting again.",
+                cx,
+            );
         }
         self.ahead.clear();
         self.settling = None;
@@ -414,8 +426,17 @@ impl TermTab {
                 log::info!("file picker: {e:#}");
                 let _ = this.update(cx, |t, cx| {
                     t.up_seq += 1;
-                    let note = UpState::Note("No file picker here".into(), "This desktop has no file chooser (xdg-desktop-portal). Drag the files onto the terminal instead.".into());
-                    t.uploads.push(Upload { id: t.up_seq, name: String::new(), total: 0, sent: Arc::new(AtomicU64::new(0)), state: note });
+                    let note = UpState::Note(
+                        "Couldn't open the file picker".into(),
+                        "Drag files onto the terminal instead.".into(),
+                    );
+                    t.uploads.push(Upload {
+                        id: t.up_seq,
+                        name: String::new(),
+                        total: 0,
+                        sent: Arc::new(AtomicU64::new(0)),
+                        state: note,
+                    });
                     cx.notify();
                 });
             }
@@ -448,7 +469,7 @@ impl TermTab {
                     )
                 }
                 UpState::Done(p, pasted) => (format!("{} is on {label}", u.name), done_line(p, *pasted), t.warm, None),
-                UpState::Failed(e) => (format!("{} wasn't sent", u.name), e.clone(), t.bad, None),
+                UpState::Failed(e) => (format!("Couldn't send {}", u.name), e.clone(), t.bad, None),
                 UpState::Note(title, sub) => (title.clone(), sub.clone(), t.bad, None),
                 UpState::Wrote(_, title, sub, _) => (title.to_string(), sub.clone(), t.bad, None),
             };
@@ -566,7 +587,10 @@ mod quote_tests {
     #[test]
     fn a_path_not_pasted_says_so() {
         assert_eq!(done_line("/tmp/a.png", true), "Pasted its path: /tmp/a.png");
-        assert_eq!(done_line("/tmp/a.png", false), "Not pasted, the terminal wasn't ready. Its path: /tmp/a.png");
+        assert_eq!(
+            done_line("/tmp/a.png", false),
+            "The file arrived, but the terminal wasn't ready. Paste this path when it reconnects. /tmp/a.png"
+        );
     }
 
     #[test]
@@ -578,9 +602,9 @@ mod quote_tests {
         assert_eq!(read_file(&small).unwrap(), b"hello");
         let big = dir.join("big.bin");
         std::fs::File::create(&big).unwrap().set_len(MAX + 1).unwrap();
-        assert_eq!(read_file(&big).unwrap_err(), "That file is 20.0 MB. Files up to 20 MB can be attached.");
-        assert!(read_file(&dir).unwrap_err().starts_with("Folders can't be attached"));
-        assert!(read_file(&dir.join("missing")).unwrap_err().starts_with("Couldn't read it"));
+        assert_eq!(read_file(&big).unwrap_err(), "This file is 20.0 MB. Choose a file no larger than 20 MB.");
+        assert!(read_file(&dir).unwrap_err().starts_with("You can't attach a folder"));
+        assert!(read_file(&dir.join("missing")).unwrap_err().starts_with("Couldn't read the file"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
@@ -605,7 +629,7 @@ mod tests {
         assert_eq!(paste_step(true, 3), ReplyStep::Type);
         assert_eq!(paste_step(true, OPEN_WAIT_TICKS), ReplyStep::Type, "it made it just then");
         let (title, sub) = not_pasted("'/tmp/my file.txt' ");
-        assert_eq!(title, "Not pasted, the terminal wasn't attached");
+        assert_eq!(title, "The file arrived, but the terminal was disconnected. Reconnect and paste the file path.");
         assert_eq!(sub, "Its path: '/tmp/my file.txt'");
     }
 

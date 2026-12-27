@@ -85,7 +85,7 @@ fn boats(group: &mut [Ship], old: &HashSet<&String>, off: impl Fn(&str) -> bool)
     let mut rest: Vec<&mut Ship> = subs.iter_mut().filter(|s| s.drawn).skip(BOATS - 1).collect();
     rest.iter_mut().for_each(|s| s.drawn = false);
     let n = |b: Berth| rest.iter().filter(|s| s.berth == b).count();
-    let line = board::subs_line(rest.len(), n(Berth::Needs), n(Berth::Working));
+    let line = board::subs_line(rest.len(), n(Berth::Needs), n(Berth::Working), 0);
     let of = format!("more sub-chats of {}", ship.name.trim_end_matches('.'));
     let Some(first) = rest.iter().min_by_key(|s| (off(&s.machine), s.berth, !s.lit)) else { return };
     ship.rest = Some(Rest {
@@ -166,6 +166,8 @@ impl Harbor {
                 for s in cell.iter().filter(|k| !below.contains(k)).filter_map(|k| sessions.get(k)) {
                     let mut group = vec![ship(s, m, *col, None)];
                     let mut old = HashSet::new();
+                    let parked =
+                        b.under(&s.key).iter().filter_map(|k| snap.session(k)).filter(|x| x.parked(now)).count();
                     for k in b.under(&s.key) {
                         let Some(x) = snap.session(k) else { continue };
                         let Some(on) = snap.machine(&x.machine) else { continue };
@@ -176,7 +178,7 @@ impl Harbor {
                     }
                     if group.len() > 1 {
                         let n = |b: Berth| group[1..].iter().filter(|x| x.berth == b).count();
-                        let line = board::subs_line(group.len() - 1, n(Berth::Needs), n(Berth::Working));
+                        let line = board::subs_line(group.len() - 1, n(Berth::Needs), n(Berth::Working), parked);
                         group[0].subs = line;
                         boats(&mut group, &old, |m| snap.machine(m).is_some_and(Machine::is_offline));
                     }
@@ -239,7 +241,7 @@ fn line(s: &Session, b: Berth, now: f64, on: bool) -> String {
         Berth::Working if s.working_since > 0. => format!("For {}", fmt::mins((now - s.working_since).max(60.) as u64)),
         Berth::Working => String::new(),
         Berth::Still if !on => "Its computer is off".into(),
-        Berth::Still if s.lamp(now) == Lamp::Stall => format!("Nothing new for {}", fmt::sago(s.active, now)),
+        Berth::Still if s.lamp(now) == Lamp::Stall => format!("No activity for {}", fmt::sago(s.active, now)),
         Berth::Still => "It was working when Switchboard last heard from it".into(),
         Berth::Home if !s.parked(now) => format!("Last active {}", fmt::ago(s.active, now)),
         Berth::Home | Berth::Needs => s.phrase(now),

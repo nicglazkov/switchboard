@@ -23,7 +23,10 @@ pub fn begin(quiet: bool) {
         if !TEXT_ONLY.load(Ordering::Relaxed) {
             let p = info.payload();
             let what = p.downcast_ref::<&str>().copied().or_else(|| p.downcast_ref::<String>().map(String::as_str));
-            tell(&format!("The installer crashed while it was starting ({}).", what.unwrap_or("no reason given")));
+            tell(&format!(
+                "The installer stopped before it could open. {} Try opening it again.",
+                what.unwrap_or("No reason given.")
+            ));
         }
     }));
 }
@@ -58,7 +61,7 @@ fn tell(_why: &str) {}
 #[cfg_attr(not(windows), allow(dead_code))]
 fn words(why: &str, log: Option<&Path>) -> String {
     match log {
-        Some(l) => format!("{why}\n\nThe log is at {}", l.display()),
+        Some(l) => format!("{why}\n\nIf it stops again, check the log at {}.", l.display()),
         None => why.to_string(),
     }
 }

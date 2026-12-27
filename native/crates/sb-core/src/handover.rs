@@ -14,6 +14,8 @@ use crate::{fmt, setup, talk};
 
 /// What a computer's helper lists when it can hand a chat over.
 pub const FEATURE: &str = "handover";
+/// What a computer's helper and server list when they support choosing summary vs whole chat (#966).
+pub const MOVE_WHOLE: &str = "move_whole";
 
 /// The server's and the helper's word for: a chat can start under another one (#627).
 pub const SUB_FEATURE: &str = "sub_chats";
@@ -51,12 +53,38 @@ pub struct HandoverRequest {
     /// The person said yes to the new agent working in this folder (after a need "trust").
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub trust: bool,
+    /// "summary" or "whole". Left out, the server uses its default ("summary").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
     /// Only what would go over. Nothing starts.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub preview: bool,
 }
 
-/// What `preview` answers.
+/// One transfer choice ("Send a summary" or "Send the whole chat") returned by preview.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct MoveChoice {
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub line: String,
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default)]
+    pub recommended: bool,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    pub tokens_guess: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    pub context_pct: Option<f64>,
+    #[serde(default)]
+    pub delivery: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// What `preview` answers (for both /api/handover and /api/continue).
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct Preview {
     #[serde(default)]
@@ -65,6 +93,16 @@ pub struct Preview {
     pub messages: Option<f64>,
     #[serde(default, deserialize_with = "lenient_f64")]
     pub tokens_guess: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    pub context_limit: Option<f64>,
+    #[serde(default)]
+    pub recommended: Option<String>,
+    #[serde(default)]
+    pub choices: Vec<MoveChoice>,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    pub uncommitted: Option<f64>,
+    #[serde(default)]
+    pub native_file: bool,
     #[serde(default, deserialize_with = "lenient_strings")]
     pub carries: Vec<String>,
     #[serde(default, deserialize_with = "lenient_strings")]
@@ -72,6 +110,24 @@ pub struct Preview {
 }
 
 impl Preview {
+    /// The recommended available mode ("whole" or "summary"), falling back to the first available choice or "summary".
+    pub fn default_mode(&self) -> String {
+        if let Some(rec) = &self.recommended
+            && self.choices.iter().any(|c| c.mode == *rec && c.available)
+        {
+            return rec.clone();
+        }
+        if let Some(c) = self.choices.iter().find(|c| c.available) {
+            return c.mode.clone();
+        }
+        "summary".to_string()
+    }
+
+    /// True if at least one choice is available to send (or if an older server sent no choices list).
+    pub fn can_send(&self) -> bool {
+        self.choices.is_empty() || self.choices.iter().any(|c| c.available)
+    }
+
     /// "GPT-5.5 starts by reading the full transcript (84 messages, about 31k tokens) and this note." It never says
     /// the model remembers the chat.
     pub fn line(&self, model: &str) -> String {
@@ -83,7 +139,9 @@ impl Preview {
         });
         let size: Vec<String> = messages.into_iter().chain(tokens).collect();
         let size = if size.is_empty() { String::new() } else { format!(" ({})", size.join(", ")) };
-        format!("{model} starts by reading the full transcript{size} and this note.")
+        format!(
+            "{model} starts with your note and next message. It can look up earlier messages in a saved chat file{size}."
+        )
     }
 }
 
@@ -329,16 +387,15 @@ pub fn is_of(l: &ApiModels, agent: Agent) -> bool {
 
 fn login(a: &Account, at: f64) -> Login {
     let spent = a.limit(at).map(|w| match w.reset.filter(|r| *r > at) {
-        Some(r) => format!("Plan used up, back {}", fmt::when_exact(r, at)),
-        None => "Plan used up".into(),
+        Some(r) => format!("Usage limit reached. Resets {}.", fmt::when_exact(r, at)),
+        None => "Usage limit reached. Reset time unknown.".into(),
     });
     Login { id: a.id.clone(), name: a.name.clone(), spent }
 }
 
 /// Why no chat can be handed over on this computer. None: one can.
 pub fn too_old(m: &Machine) -> Option<String> {
-    (!m.features.iter().any(|f| f == FEATURE))
-        .then(|| format!("Update Switchboard on {} to switch between providers.", m.label))
+    (!m.features.iter().any(|f| f == FEATURE)).then(|| format!("Update Switchboard on {} to switch agents.", m.label))
 }
 
 /// Whether a chat of `agent` on `m` can be given a model. One over ACP only where the computer says so.
@@ -356,12 +413,12 @@ pub fn takes_model(m: &Machine, agent: Agent) -> bool {
 pub fn no_pick(m: &Machine, agent: Agent) -> String {
     let name = provider(agent);
     if m.os.as_deref() == Some("windows") {
-        return format!("{name}'s model can't be picked on Windows yet. Its own default runs there.");
+        return format!("On Windows, {name} uses its default model. You can't choose a different model here yet.");
     }
     let note = m.acp(agent).and_then(|a| a.models_note.clone());
     note.unwrap_or_else(|| {
         format!(
-            "There is no list of {name}'s models on {0} yet, so its own default runs. Press Check again beside {name} on {0}'s page in Settings, or update Switchboard there.",
+            "Switchboard hasn't received the model list for {name} on {0}. You can use the default model. To get the list, choose Check again in Settings > Computers or update Switchboard there.",
             m.label
         )
     })
@@ -369,7 +426,7 @@ pub fn no_pick(m: &Machine, agent: Agent) -> String {
 
 /// Said where the list didn't come.
 pub fn unread(agent: Agent) -> String {
-    format!("{}'s models couldn't be read. You can still use its default.", provider(agent))
+    format!("Couldn't load models for {}. Use the default model or choose Reload models.", provider(agent))
 }
 
 /// Why it can't be used there, and what helps.
@@ -410,9 +467,9 @@ fn codex(m: &Machine, accts: &[Account]) -> Option<Usable> {
     let installs = matches!(missing, Some((setup::Op::Install, _)));
     if installs || all.iter().any(|(_, s)| **s == State::NotInstalled) {
         let fix = installs.then_some(Fix::Install);
-        return Some((Some(format!("Codex isn't installed on {}.", m.label)), fix));
+        return Some((Some(format!("Install Codex on {} to use it here.", m.label)), fix));
     }
-    Some((Some(format!("Codex isn't signed in on {}.", m.label)), Some(Fix::SignIn)))
+    Some((Some(format!("Sign in to Codex on {} to use this account.", m.label)), Some(Fix::SignIn)))
 }
 
 fn claude(m: &Machine, accts: &[Account]) -> Option<Usable> {
@@ -421,7 +478,7 @@ fn claude(m: &Machine, accts: &[Account]) -> Option<Usable> {
     if all.is_empty() || all.iter().any(|(_, s)| s.ok()) {
         return Some((None, None));
     }
-    Some((Some(format!("Claude isn't signed in on {}.", m.label)), Some(Fix::SignIn)))
+    Some((Some(format!("Sign in to Claude Code on {} to use this account.", m.label)), Some(Fix::SignIn)))
 }
 
 /// What a model without a name of its own is called. OpenCode's keep the whole id: "opencode/claude-sonnet-5" and
@@ -587,7 +644,7 @@ mod tests {
         let g = on(&s, "a1");
         assert_eq!(g.iter().map(|g| g.agent).collect::<Vec<_>>(), [Agent::Antigravity, Agent::Claude]);
         assert_eq!((g[0].fix, g[0].models.len()), (Some(Fix::SignIn), 0));
-        assert_eq!(g[0].why.as_deref(), Some("Antigravity is signed out on Studio."));
+        assert_eq!(g[0].why.as_deref(), Some("Sign in to Antigravity on Studio."));
         let s = studio(serde_json::json!({
             "accounts": [{"id": "codex", "name": "Codex", "agent": "codex", "signed_in": false}]}));
         let g = on(&s, "a1");
@@ -614,6 +671,7 @@ mod tests {
                 absent: false,
                 pace: None,
                 sub: None,
+                group: None,
             }];
             a
         };
@@ -629,7 +687,7 @@ mod tests {
         };
         let g = on(&[]);
         assert_eq!((g[0].same, g[0].account.as_deref()), (true, Some("default")), "its own, even used up");
-        assert!(g[0].login().unwrap().spent.as_deref().unwrap().starts_with("Plan used up, back "));
+        assert!(g[0].login().unwrap().spent.as_deref().unwrap().starts_with("Usage limit reached. Resets "));
         assert_eq!((g[1].account.as_deref(), g[1].login().unwrap().spent.as_deref()), (Some("codex-2"), None));
         let g = on(&[(Agent::Claude, "work"), (Agent::Codex, "codex")]);
         assert_eq!((g[0].same, g[0].account.as_deref()), (false, Some("work")), "another account reads the transcript");
@@ -800,7 +858,7 @@ mod tests {
             groups(m, chat, &[], &lists, &HashMap::new(), 1791782400.).remove(0)
         };
         let note = |more, list| group(more, list).note.unwrap_or_default();
-        assert!(note(serde_json::json!({"os": "windows"}), None).contains("can't be picked on Windows"));
+        assert!(note(serde_json::json!({"os": "windows"}), None).contains("On Windows"));
         assert!(note(serde_json::json!({}), None).contains("Check again"));
         let why = serde_json::json!({"antigravity": {"state": "ok", "signed_in": true, "models_note": "Ask it once."}});
         assert_eq!(note(why, None), "Ask it once.");
@@ -841,9 +899,12 @@ mod tests {
     fn the_line_says_what_the_new_model_reads() {
         let raw = r#"{"ok": true, "note": "n", "messages": 84, "tokens_guess": 31000}"#;
         let p: Preview = serde_json::from_str(raw).unwrap();
-        let line = "GPT-5.5 starts by reading the full transcript (84 messages, about 31k tokens) and this note.";
+        let line = "GPT-5.5 starts with your note and next message. It can look up earlier messages in a saved chat file (84 messages, about 31k tokens).";
         assert_eq!(p.line("GPT-5.5"), line);
-        assert_eq!(Preview::default().line("Codex"), "Codex starts by reading the full transcript and this note.");
+        assert_eq!(
+            Preview::default().line("Codex"),
+            "Codex starts with your note and next message. It can look up earlier messages in a saved chat file."
+        );
     }
 
     #[test]
@@ -857,5 +918,41 @@ mod tests {
         };
         let want = serde_json::json!({"machine": "studio", "sid": "a1", "agent": "codex", "preview": true});
         assert_eq!(serde_json::to_value(&r).unwrap(), want);
+    }
+
+    #[test]
+    fn preview_choices_pick_recommended_available_mode() {
+        let raw = r#"{
+            "ok": true,
+            "note": "Short",
+            "messages": 10,
+            "tokens_guess": 12000,
+            "context_limit": 200000,
+            "recommended": "whole",
+            "native_file": true,
+            "uncommitted": 2,
+            "choices": [
+                {"mode": "summary", "label": "Send a summary", "line": "Short note", "available": true, "recommended": false, "tokens_guess": 800, "context_pct": 1, "delivery": "summary"},
+                {"mode": "whole", "label": "Send the whole chat", "line": "Moves the file", "available": true, "recommended": true, "tokens_guess": 12000, "context_pct": 6, "delivery": "native_file"}
+            ]
+        }"#;
+        let p: Preview = serde_json::from_str(raw).unwrap();
+        assert_eq!(p.default_mode(), "whole");
+        assert!(p.can_send());
+        assert!(p.native_file);
+        assert_eq!(p.uncommitted, Some(2.0));
+
+        let blocked = r#"{
+            "ok": true,
+            "recommended": "summary",
+            "choices": [
+                {"mode": "summary", "label": "Send a summary", "line": "Short note", "available": true, "recommended": true},
+                {"mode": "whole", "label": "Send the whole chat", "line": "Too long", "available": false, "recommended": false, "reason": "Too long for the new model."}
+            ]
+        }"#;
+        let p2: Preview = serde_json::from_str(blocked).unwrap();
+        assert_eq!(p2.default_mode(), "summary");
+        assert!(p2.can_send());
+        assert_eq!(p2.choices[1].reason.as_deref(), Some("Too long for the new model."));
     }
 }

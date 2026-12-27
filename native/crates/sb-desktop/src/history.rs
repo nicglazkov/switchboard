@@ -37,6 +37,15 @@ impl BoardView {
         cx.notify();
     }
 
+    /// History's Messages, looking for `text`.
+    pub fn look_for(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.view_history(cx);
+        self.ensure_history(window, cx);
+        if let Some(v) = self.hist.view.clone().filter(|_| self.main == Main::History) {
+            v.update(cx, |b, cx| b.look_for(text, window, cx));
+        }
+    }
+
     pub fn view_board(&mut self, cx: &mut Context<Self>) {
         self.main = Main::Board;
         self.tab = 0;

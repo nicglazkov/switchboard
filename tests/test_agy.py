@@ -1,5 +1,5 @@
 """Antigravity on a computer: where agy is, its version, whether it's signed in, and the server's switch. Against tests/fake_acp.py."""
-import io, os, time, unittest
+import contextlib, io, os, time, unittest
 from pathlib import Path
 from unittest import mock
 from tests.test_acp_chats import ChatBase, WIN
@@ -288,7 +288,7 @@ class SetupTest(RpcBase):
                 ('codex', 'old/codex', '0.127.9', None), ('codex', 'odd/codex', None, None)):
             self.put(agent, path, ver)
             self.assertEqual(self.argv(agent, 'update'), want, path)
-        self.assertIn("doesn't run", self.ask('agent_update', agent='codex')['error'])
+        self.assertIn("couldn't start", self.ask('agent_update', agent='codex')['error'])
         self.put('codex', 'old/codex', '0.127.9')
         self.assertIn("can't update itself", self.ask('agent_update', agent='codex')['error'])
 
@@ -382,10 +382,81 @@ class SetupTest(RpcBase):
             self.assertEqual([e.get('CODEX_NON_INTERACTIVE') for e in envs], ['1', None], 'an update runs as before')
             self.assertIn('This computer has Codex 0.180.0', out.getvalue())
 
+    def test_codex_on_windows_that_was_not_installed_says_why(self):
+        d = self.tmp / 'Programs' / 'OpenAI' / 'Codex' / 'bin'
+        d.mkdir(parents=True)
+        real = os.lstat
+
+        def end(code, ver=None):
+            out = io.StringIO()
+            run = lambda argv, **kw: self.have.update(codex=(str(d / 'codex.exe'), ver) if ver else (None, None)) or mock.Mock(returncode=code)
+            self.have['codex'] = (None, None)
+            got = self.sb.setup_term({'agent': 'codex', 'action': 'install'}, run=run, out=out)
+            return got, out.getvalue().strip().splitlines()[-1]
+        with mock.patch.object(self.sb, 'IS_WIN', True), mock.patch.dict(os.environ, LOCALAPPDATA=str(self.tmp), CODEX_INSTALL_DIR=''), \
+                mock.patch.object(self.sb.socket, 'getaddrinfo', return_value=[]) as look, \
+                mock.patch.object(self.sb.os, 'lstat', lambda p, **k: mock.Mock(st_file_attributes=0x10) if p == d else real(p, **k)):
+            self.assertEqual(end(0, '0.180.0'), (0, 'Switchboard: This computer has Codex 0.180.0.'))
+            code, said = end(0)
+            self.assertEqual(code, 1, "the app must not say that it's installed")
+            self.assertIn("Codex isn't on this computer", said)
+            self.assertIn('You stopped it', end(130)[1])
+            code, said = end(5)
+            self.assertEqual(code, 5)
+            self.assertIn('stopped with code 5', said)
+            (d / 'notes.txt').write_text('')
+            self.assertIn('other files in', end(1)[1])
+            (d / 'codex.exe').write_text('')
+            code, said = end(0)
+            self.assertEqual(code, 1)
+            self.assertIn("doesn't start", said)
+            look.side_effect = OSError('no such host')
+            self.assertIn('other files in', end(1)[1], 'behind a proxy the lookup fails too')
+            for p in d.iterdir():
+                p.unlink()
+            self.assertIn('may not be able to reach chatgpt.com', end(1)[1])
+
+    def test_a_codex_on_windows_that_is_slow_after_its_install_is_installed(self):
+        import subprocess
+        d, said = self.tmp / 'Programs' / 'OpenAI' / 'Codex' / 'bin', [None]
+
+        def probe(argv, **kw):
+            if said[0] is None:
+                raise subprocess.TimeoutExpired(argv, 15)
+            return mock.Mock(returncode=said[0], stdout='')
+
+        def install(argv, **kw):
+            d.mkdir(parents=True, exist_ok=True)
+            (d / 'codex.exe').write_text('')
+            return mock.Mock(returncode=0)
+        with mock.patch.object(self.sb, 'setup_look', self.look), mock.patch.object(self.sb, 'IS_WIN', True), \
+                mock.patch.dict(os.environ, LOCALAPPDATA=str(self.tmp), CODEX_INSTALL_DIR=''), mock.patch.object(self.sb.subprocess, 'run', probe):
+            for said[0], code, text in ((None, 0, 'too slow to say its version. Press Check again'), (3, 1, "doesn't start")):
+                out = io.StringIO()
+                self.assertEqual(self.sb.setup_term({'agent': 'codex', 'action': 'install'}, run=install, out=out), code)
+                self.assertIn(text, out.getvalue())
+
+    def test_codex_on_windows_in_a_folder_of_the_persons_choice(self):
+        usual, own = self.tmp / 'Programs' / 'OpenAI' / 'Codex' / 'bin', self.tmp / 'own'
+        for d in (usual, own):
+            d.mkdir(parents=True)
+            (d / 'codex.exe').write_text('')
+        (usual / 'rg.exe').write_text('')
+        real = os.lstat
+        mine = lambda: [p for p in self.sb._codex_candidates() if p.startswith(str(self.tmp))]
+        with mock.patch.object(self.sb, 'IS_WIN', True), mock.patch.dict(os.environ, LOCALAPPDATA=str(self.tmp), CODEX_INSTALL_DIR=str(own)), \
+                mock.patch.object(self.sb.os, 'lstat', lambda p, **k: mock.Mock(st_file_attributes=0x10) if p == usual else real(p, **k)):
+            self.assertEqual(mine(), [str(own / 'codex.exe'), str(usual / 'codex.exe')])
+            self.assertFalse(self.sb._codex_old_standalone((None, None)), 'the installer leaves the usual folder alone')
+            os.environ['CODEX_INSTALL_DIR'] = ' '
+            self.assertEqual(mine(), [str(usual / 'codex.exe')])
+            self.assertTrue(self.sb._codex_old_standalone((None, None)))
+
     def test_claude_code_is_gone_only_when_that_is_sure(self):
         exe = self.tmp / 'x-claude'
         here = lambda: self.sb.setup_or_nothing(time.time(), None, 'claude')['agent_setup']['claude']['here']
-        with mock.patch.object(self.sb, 'setup_look', self.look), mock.patch.object(self.sb, '_claude_exe', return_value=str(exe)):
+        with mock.patch.object(self.sb, 'setup_look', self.look), mock.patch.object(self.sb, '_claude_exe', return_value=str(exe)), \
+                mock.patch.dict(os.environ, PATH=str(self.tmp / 'nothing')):
             self.assertIs(here(), False)
             with mock.patch.object(self.sb.os, 'lstat', side_effect=PermissionError(13, 'no')):
                 self.assertIs(here(), True, "it couldn't be looked at")
@@ -402,6 +473,68 @@ class SetupTest(RpcBase):
             else:
                 (self.tmp / 'other' / 'claude').symlink_to(self.tmp / 'nowhere')
             self.assertIs(here(), True, 'in another folder of the PATH')
+
+    def refuse(self, *folders):
+        """Windows follows no folder link that a program made while someone is there over ssh: looking at anything in it fails."""
+        def look(real):
+            def f(p, *a, **kw):
+                if isinstance(p, (str, os.PathLike)) and any(Path(p).is_relative_to(d) for d in folders):
+                    e = OSError(22, 'The path cannot be traversed because it contains an untrusted mount point')
+                    e.winerror = 448
+                    raise e
+                return real(p, *a, **kw)
+            return f
+        many = contextlib.ExitStack()
+        for at, name in ((os, 'stat'), (os, 'lstat'), (os.path, 'realpath')):
+            many.enter_context(mock.patch.object(at, name, look(getattr(at, name))))
+        return many
+
+    def test_an_agent_behind_a_link_that_windows_refuses_is_not_called_gone(self):
+        codex, other, exe = self.tmp / 'Programs' / 'OpenAI' / 'Codex' / 'bin', self.tmp / 'other', self.tmp / 'x' / 'claude.exe'
+        there = lambda ver=None: self.sb.setup_or_nothing(time.time(), ver)['agent_setup']
+        gone, unsure = ({'here': x, 'version': None, 'update': None} for x in (False, True))
+        with mock.patch.object(self.sb, 'setup_look', self.look), mock.patch.object(self.sb, 'IS_WIN', True), \
+                mock.patch.object(self.sb, '_claude_exe', return_value=str(exe)), \
+                mock.patch.dict(os.environ, LOCALAPPDATA=str(self.tmp), CODEX_INSTALL_DIR='', PATH=str(other)):
+            for k in ('SB_CODEX_EXE', 'SB_AGY_EXE'):
+                os.environ.pop(k, None)
+            self.assertEqual(there(), {'claude': gone, 'codex': gone})
+            self.assertEqual(self.sb.codex_none(), self.sb.CODEX_MISSING)
+            with self.refuse(codex):
+                self.assertEqual(there(), {'claude': gone, 'codex': unsure}, 'one that the PATH does not name')
+                self.assertEqual((self.sb.codex_exe(), self.sb.codex_none()), (None, self.sb.CODEX_UNSEEN))
+                self.assertIn("doesn't start", self.sb._codex_win_why(0))
+                self.assertEqual(self.sb.agy_find(NOW), (None, None))
+                os.environ['PATH'] = os.pathsep.join((str(codex), str(other)))
+                self.assertEqual(there(), {'claude': unsure, 'codex': unsure}, 'Claude Code may be in there too')
+                self.put('claude', 'x/claude.exe', None)
+                self.assertEqual(there('2.1.300'), {'claude': {'here': True, 'version': '2.1.300', 'update': 'claude update'}, 'codex': unsure})
+                exe.unlink()
+            with self.refuse(codex, other, exe.parent, self.tmp / 'agy'):
+                self.assertEqual(there(), {'claude': unsure, 'codex': unsure})
+                self.assertRaises(self.sb.AgyUnseen, self.sb.agy_find, NOW)
+        log = self.sb.paths()['log']
+        self.assertNotIn('agent setup', log.read_text() if log.exists() else '')
+
+    def test_opencode_and_copilot_in_a_folder_that_cannot_be_looked_at_are_not_called_gone(self):
+        with mock.patch.dict(os.environ, PATH=str(self.tmp / 'none')):
+            for k in ('SB_OPENCODE_EXE', 'SB_COPILOT_EXE'):
+                os.environ.pop(k, None)
+            for find, own in ((self.sb.oc_find, '.opencode/bin'), (self.sb.cop_find, '.local/bin')):
+                self.assertEqual(find(NOW), (None, None))
+                with self.refuse(self.sb.user_home() / own):
+                    self.assertRaises(self.sb.AgyUnseen, find, NOW)
+
+    def test_one_agent_that_cannot_be_looked_at_leaves_the_other_on_the_list(self):
+        fine = {'here': True, 'version': '2.1.300', 'update': 'x update'}
+        for bad, good in (('codex', 'claude'), ('claude', 'codex')):
+            def look(agent, *a, **kw):
+                if agent == bad:
+                    raise OSError(22, 'no')
+                return str(self.tmp / 'x'), '2.1.300'
+            with self.subTest(bad), mock.patch.object(self.sb, 'setup_look', look):
+                self.assertEqual(self.sb.setup_or_nothing(time.time(), None)['agent_setup'],
+                                 {good: fine, bad: {'here': True, 'version': None, 'update': None}})
 
     def test_a_new_download_of_claude_or_codex_is_not_started_by_itself(self):
         self.sb = fresh_sb(self.tmp)  # with the real run_claude_cmd
@@ -455,7 +588,7 @@ class SetupTest(RpcBase):
             self.assertEqual(there(), {'claude': slow, 'codex': slow})
             said['codex'] = '0.180.0'
             self.assertEqual(there()['codex'], slow, 'not asked at every poll')
-            self.assertEqual(again('codex'), {'codex': {'here': True, 'version': '0.180.0', 'update': 'codex update'}})
+            self.assertEqual(again('codex'), {'codex': {'here': True, 'version': '0.180.0', 'update': 'codex update', 'signed_in': False}})  # (no ~/.codex)
             said['claude'] = 'it broke'
             self.assertEqual(again('claude'), {'claude': {'here': True, 'version': None, 'update': None}}, 'it answered, so it is not slow')
             said['claude'] = '2.1.300 (Claude Code)'

@@ -944,6 +944,8 @@ class Reaper:
             log(f'cleanup: looked at the scheduled task of {k}: {action}')
             if tell and not had and self.app.feat.started.hider()(k):
                 log(f'cleanup: no notification for {k}: Claude started it and such chats are hidden')
+            elif tell and not had and self.app._is_sub_chat(name, sid) and not self.app.prefs()['sub_notify']:
+                log(f'cleanup: no notification for {k}: sub-chat notifications are off')
             elif tell and not had:  # one notification for one thing to hear; a chat still saying it is not pushed again
                 self.app._push((str(title or '').strip() or 'A scheduled chat')[:80], text, f'/s/{name}/{sid}', 'jobs', f'check-{sid}')
             if tell != had:
@@ -2358,6 +2360,9 @@ class Auto:
 # ---------------------------------------------------------------- v2: dispatch (one session asks another machine for work)
 DISPATCH_KEEP, DISPATCH_MAX = 7 * 86400, 300  # tasks that are over: how long after their end, and how many. Others stay
 SUB_KEEP = 30 * 86400  # a chat's own sub-chats are written to for longer
+CODEX_TURN = 3600      # an open Codex turn that wrote nothing for this long is over (agent/sb.py CODEX_TURN_S). Others: fleet.CHILD_WORK
+CUT_NOTE = 'It was stopped before it finished. The report is the last thing it wrote.'
+CUT_OLD_NOTE = "It was stopped before it answered the last message. The report is from before that message, so it isn't an answer to it."
 OLD_REPORT_S = 900     # a message is taken this long after it was sent, or the last report is what there is
 DISPATCH_NOTE = 'You were sent this by a Claude Code session on {a}. Do the work here, then ' + subchats_mod.REPORT
 TASK_MAX = 18_000
@@ -2896,7 +2901,7 @@ class Dispatch:
     def _persons(rec, machines, now):
         """Is a task's question the person's to answer? Yes when the chat that sent it passed it on or is gone, or
         when that chat sat idle for a while without reading it: nothing would ever wake it up to look."""
-        if rec.get('passed_on') or rec.get('sub'):  # a sub-chat's question shows right away
+        if rec.get('passed_on'):
             return True
         src = rec.get('from') or {}
         m = next((m for m in machines if m['name'] == src.get('machine')), None)
@@ -2946,7 +2951,7 @@ class Dispatch:
     def decorate(self, snap):
         self.mark(snap['machines'])
         snap['origins'] = True  # rows say who sent them: an app need not guess from "(for <machine>)" names
-        snap['features'] = [subchats_mod.FEATURE, todo_mod.FEATURE]  # what an older server would leave out without a word
+        snap['features'] = [subchats_mod.FEATURE, todo_mod.FEATURE, 'move_whole']  # what an older server would leave out without a word
 
     # ---- after each poll: follow the tasks nobody is checking, and stop the ones that are finished
     def after_poll(self):
@@ -2960,11 +2965,13 @@ class Dispatch:
                 return  # a task whose job or place in the queue isn't known now would look lost
             self._settle(now)
             self.sent.removed(now)
+            machines = self.app.fleet.snapshot()['machines']
             with self.lock:
                 if self.omem.dirty:
                     self._save_origins()
+                early = {did for did, r in self.d.items() if r.get('state') == 'done' and r.get('sid') and self._too_early(r, machines)}  # (asked once: a poll may come in between)
                 todo = [(did, dict(r)) for did, r in self.d.items() if (r.get('sid') or r.get('bg_id')) and
-                        (r.get('state') in ('starting', 'working', 'asked', 'stopped') or (r.get('state') == 'done' and 'stopped' not in r))]
+                        (r.get('state') in ('starting', 'working', 'asked', 'stopped') or (r.get('state') == 'done' and ('stopped' not in r or did in early)))]
             # those on a computer that is away or gone come last: nothing is heard of them, and they'd hold up one that has finished
             up = lambda r: bool((self.app.fleet.state.get(r.get('machine')) or {}).get('online'))
             todo.sort(key=lambda x: (not up(x[1]), x[1].get('followed') or 0))
@@ -2978,7 +2985,9 @@ class Dispatch:
                     if rec.get('stop'):
                         if rec.get('sid'):
                             stops.append(did)
-                    elif rec.get('sid') and rec['state'] != 'done':
+                    elif rec.get('sid') and (rec['state'] != 'done' or did in early):
+                        if rec['state'] == 'done':
+                            self._reopen(rec)
                         self._follow(rec, now, nudge=False)
                     if rec['state'] == 'done':
                         self._stop_done(rec, now)
@@ -2990,7 +2999,7 @@ class Dispatch:
                         continue
                     if self._read_elsewhere(rec, was, cur):
                         continue
-                    if cur.get('state') == 'done':  # a check() got there first: what it read stands
+                    if cur.get('state') == 'done' and did not in early:  # a check() got there first: what it read stands
                         rec.update({k: cur[k] for k in ('state', 'report', 'report_end', 'note', 'done_at', 'read_at') if k in cur})
                         rec.pop('error', None)
                     self._same_ask(rec, cur)
@@ -3014,7 +3023,9 @@ class Dispatch:
     @staticmethod
     def _read_elsewhere(rec, was, cur):
         """This look couldn't read the report, and another one at the same time could: what that one read stands. So does an end that
-        came meanwhile (a stop), when this look still has it as open."""
+        came meanwhile (a stop), when this look still has it as open, and a report that was taken back or replaced meanwhile."""
+        if was.get('state') == 'done' and (cur.get('state'), cur.get('done_at')) != ('done', was.get('done_at')):
+            return True
         if cur.get('state') in ENDED and was.get('state') not in ENDED and rec.get('state') not in ENDED:
             return True
         return bool(rec.get('unread')) and any(cur.get(k) != was.get(k) for k in ('state', 'report', 'question'))
@@ -3023,7 +3034,9 @@ class Dispatch:
     def _same_ask(rec, cur):
         """Two passes can follow one task at once: who read its question or passed it on holds in both."""
         if rec.get('state') == cur.get('state') == 'asked' and rec.get('question') == cur.get('question'):
-            rec.update({k: cur[k] for k in ('asked_at', 'asked_read_at', 'passed_on') if k in cur})
+            rec.update({k: cur[k] for k in ('asked_at', 'asked_read_at', 'passed_on', 'ask_seq') if k in cur})
+        if cur.get('up_delivered'):
+            rec['up_delivered'] = list(dict.fromkeys([*(rec.get('up_delivered') or ()), *cur['up_delivered']]))[-20:]
 
     def _stop_done(self, rec, now):
         """Stop a finished task's process, unless someone has a use for it: it is open in a terminal or a tab, marked
@@ -3117,6 +3130,9 @@ class Dispatch:
             with self.lock:
                 rec = dict(self.d.get(did) or rec)
             was = dict(rec)
+        early = rec['state'] == 'done' and self._too_early(rec)
+        if early:
+            self._reopen(rec)
         if rec['state'] == 'queued':
             rec['note'] = self._line_note(rec)
         elif rec['state'] not in ('done', 'failed'):
@@ -3141,7 +3157,7 @@ class Dispatch:
                 elif did in self.d and self.d[did].get('job') == rec['job'] and (not was.get('sid') or self.d[did].get('sid') == was['sid']):
                     # (else it went back to the queue meanwhile, or was switched)
                     for k in ('stopped', 'stop_tries', 'stop_after', 'followed', 'stop'):  # what the pass after a poll wrote meanwhile
-                        if k in self.d[did] and not (k == 'stop' and rec['state'] in ENDED):
+                        if k in self.d[did] and not (k == 'stop' and rec['state'] in ENDED) and not (early and k.startswith('stop')):
                             rec[k] = self.d[did][k]
                     if self._origin(did, rec):
                         self._save_origins()
@@ -3157,9 +3173,17 @@ class Dispatch:
         if rec['state'] in ('done', 'stopped') and not rec.get('read_at'):  # the sender has its report now
             rec['read_at'] = now
             with self.lock:
-                if did in self.d:
+                if did in self.d and self.d[did].get('done_at') == rec.get('done_at'):  # (else it isn't this report any more)
                     self.d[did]['read_at'] = now
                     self._save()
+        if rec['state'] == 'failed' and rec.get('sub') and (src or {}).get('sid') and not rec.get('read_at'):
+            rec['read_at'] = now
+            with self.lock:
+                if did in self.d and self.d[did].get('done_at') == rec.get('done_at'):
+                    self.d[did]['read_at'] = now
+                    self._save()
+        if rec.get('sub') and self.subs and (src or {}).get('sid') and rec['state'] in ('done', 'stopped', 'failed', 'asked'):
+            self.subs.mark_read(did, rec)
         label = app._label(rec['machine'])
         out = {'ok': True, 'id': did, 'state': rec['state'], 'machine': rec['machine'], 'label': label, 'sid': rec.get('sid'),
                'url': rec.get('url'), 'report': rec.get('report') if rec['state'] in ('done', 'asked', 'stopped') else None,
@@ -3174,13 +3198,12 @@ class Dispatch:
         if rec['state'] == 'asked':
             blocked = bool(rec.get('blocked'))
             out.update(question=None if blocked else rec.get('question') or None, question_read=seen, asked=rec.get('asked'), **({'blocked': True} if blocked else {}))
-            out['note'] = (f'Waiting for an answer or a permission on {label}. The user sees it in Needs you.' if rec.get('asked') != 'report' else
+            out['note'] = (f'Waiting at a prompt on {label}. With tell_chat you can answer its question. At a permission prompt your text counts as a no, and it reads what you want instead. Only the user can approve.' if rec.get('asked') != 'report' else
                            self._blocked_note(rec, label) if blocked else
                            f"It ended with a question and is still open on {label}. " +
-                           ('The user was asked, so only they can answer it.' if rec.get('passed_on') and rec.get('sub') else
-                            'Answer it with tell_chat, or ask the user, who sees it in Needs you too.' if rec.get('sub') else
-                            'The user sees the question in Needs you.' if rec.get('passed_on') else
-                            "If you can't settle it, call check with pass_on and the user sees it in Needs you."))
+                           ('Answer it yourself with tell_chat whenever you can; passing it on to the user with pass_on is only a last resort.' if rec.get('sub') else
+                            'The user sees the question in Needs you, and you can still answer it with tell_chat.' if rec.get('passed_on') else
+                            "Answer it yourself with tell_chat whenever you can. Only as a last resort, if only the user can decide, call check with pass_on."))
         if rec.get('stop') and rec['state'] not in ENDED:
             out.update(stopping=True, note=self.sent.stopping_note(rec))
         if rec.get('switched'):
@@ -3192,10 +3215,9 @@ class Dispatch:
         """For the chat that sent it. Only what is known: `blocked` doesn't say if it wants something or couldn't do everything."""
         return (f'It stopped and is still open on {label}. It may want something, or it may not have finished: Claude Code only says that it is '
                 'blocked. Read the end of its report and decide. ' +
-                ('The user was told, so only they can answer it.' if rec.get('passed_on') and rec.get('sub') else
-                 "If it asks for something, answer it with tell_chat, or ask the user. If it doesn't, don't tell the user that it asked a question." if rec.get('sub') else
-                 'The user sees it in Needs you.' if rec.get('passed_on') else
-                 "If it asks for something that you can't settle, call check with pass_on and the user sees it in Needs you. If it doesn't, don't pass it on."))
+                ('The user sees it in Needs you, and you can still answer it with tell_chat.' if rec.get('passed_on') else
+                 "If it asks for something, answer it yourself with tell_chat whenever you can; only ask the user as a last resort. If it doesn't, don't tell the user that it asked a question." if rec.get('sub') else
+                 "Answer it yourself with tell_chat whenever you can. Only as a last resort, if only the user can decide, call check with pass_on. If it doesn't ask for anything, don't pass it on."))
 
     def _reader(self, did, src):
         """A chat reads what it started or sent itself. The apps, and helpers from before they said so, name no chat."""
@@ -3212,6 +3234,7 @@ class Dispatch:
             for k in ASK_KEYS:
                 rec.pop(k, None)
             rec['asked_at'] = now
+            rec['ask_seq'] = (rec.get('ask_seq') or 0) + 1
         rec.pop('unread', None)
         rec.pop('blocked', None)
         rec.update(state='asked', asked=kind, question=question, seen_use=use, **({'blocked': True} if blocked else {}))
@@ -3282,7 +3305,8 @@ class Dispatch:
                 and rec.get('asked') not in ('question', 'permission') and last_use(row) <= rec.get('seen_use', 0)):
             return  # nothing new since: its report is not read again
         rec.pop('note', None)
-        if rec['state'] != 'asked':
+        was = rec['state']
+        if was != 'asked':
             rec['state'] = 'working'
         if blind:  # its machine could not say what runs: a row without a status is not a chat that stopped
             poll_soon(rec['machine'])
@@ -3319,11 +3343,21 @@ class Dispatch:
                 self._unread(rec, e, now)
                 return
             rec.pop('unread', None)
-            old = rec.get('old')
-            if old and (r.get('text') or '') == old.get('text') and (r.get('at') or 0) <= (old.get('at') or 0) and now - rec['launched'] < OLD_REPORT_S:
+            if self._from_before(rec, r) and now - rec['launched'] < OLD_REPORT_S:
                 self._going_on(rec)  # what it said before the message it was sent since
                 rec['note'] = "It hasn't answered the message yet."
                 poll_soon(rec['machine'])
+                return
+            if status == 'idle' and r.get('open') is True and row.get('state') not in ('blocked', 'done', 'failed'):
+                # Its own record has no end of this turn, so what it said last is no report (#938). One that was stopped and only
+                # opened again stays stopped.
+                if not (was == 'stopped' and (r.get('text') or '') == (rec.get('report') or r.get('text') or '')) and not self._dead_turn(rec, row, now):
+                    self._going_on(rec)
+                    rec['note'] = "Its turn doesn't look finished, so it counts as working."
+                    poll_soon(rec['machine'])
+                    return
+                self._over(rec, 'stopped', rec.get('done_at') or now)
+                rec.update(report=r.get('text') or '', report_end=r.get('end'), seen_use=last_use(row), note=self._cut_note(rec, r))
                 return
             rec['report'], rec['report_end'] = r.get('text') or '', r.get('end')  # (its end, when the text was cut)
             if not rec['report']:
@@ -3332,6 +3366,38 @@ class Dispatch:
             return
         self._going_on(rec)
         poll_soon(rec['machine'])
+
+    @staticmethod
+    def _from_before(rec, r):
+        """Is this what it said before the message it was sent since?"""
+        old = rec.get('old')
+        return bool(old) and (r.get('text') or '') == old.get('text') and (r.get('at') or 0) <= (old.get('at') or 0)
+
+    def _cut_note(self, rec, r):
+        return CUT_OLD_NOTE if r.get('text') and self._from_before(rec, r) else CUT_NOTE
+
+    def _dead_turn(self, rec, row, now):
+        """Did an idle chat's open turn end without a word (its program was killed)? Only after a long silence and with nothing running
+        in it. What still runs then may be a long tool call, or a server left running: that one is waited for until it counts as stuck."""
+        quiet = now - max(last_use(row), rec.get('launched') or 0)
+        if quiet <= (CODEX_TURN if row.get('agent') == 'codex' else fleet_mod.CHILD_WORK):
+            return False
+        return quiet > fleet_mod.STALLED or not self.app.busy(rec['machine'], rec['sid'])['live']
+
+    def _reopen(self, rec):
+        """A task called done too early works again, and its next report is a new one."""
+        self._going_on(rec)
+        for k in ('stopped', 'stop_after', 'stop_tries'):
+            rec.pop(k, None)
+
+    def _too_early(self, rec, machines=None):
+        """Was this task called done in the middle of a turn? Its chat works, and on a turn that began before that. A turn that
+        began later is somebody else's message, and the report stands."""
+        for m in machines or self.app.fleet.snapshot()['machines']:
+            for s in m['sessions'] if m['name'] == rec['machine'] and m.get('online') and m.get('agents_ok') is not False else ():
+                if s.get('sid') == rec.get('sid') and s.get('status') in ('busy', 'waiting') and s.get('turn_started'):
+                    return s['turn_started'] + (m.get('skew') or 0) < (rec.get('done_at') or 0)
+        return False
 
     def _unread_note(self, rec):
         return (f"Its turn is over, but its last message couldn't be read from {self.app._label(rec['machine'])} yet. "
@@ -3373,7 +3439,7 @@ class Dispatch:
             rec['error'] = rec['report'] or f'It ended with an error on {self.app._label(rec["machine"])}.'
         elif cut:
             self._over(rec, 'stopped', now)
-            rec.update(seen_use=last_use(row), note='It was stopped before it finished. The report is the last thing it wrote.')
+            rec.update(seen_use=last_use(row), note=self._cut_note(rec, r))
         elif (closing_question(last) or (live and state == 'blocked')  # blocked: it wants something, or it couldn't do everything
               or (rec['state'] == 'asked' and rec.get('question') and last.strip().endswith(rec['question']))):
             told = row.get('needs') if row.get('agent') in fleet_mod.ACP and state == 'blocked' else None  # it was refused something
@@ -3630,8 +3696,9 @@ class Browse:
 
 # ---- search everything that was said
 SEARCH_WAIT = 8  # seconds a computer has to answer
-SEARCH_WHY = {'offline': '{} is off or out of reach.', 'old': 'Update Switchboard on {} to search its chats.',
-              'off': 'Search is turned off on {}.', 'error': '{} could not search its chats.'}
+SEARCH_WHY = {'offline': '{} is offline. Reconnect it and search again.', 'old': 'Update Switchboard on {} to search its chats.',
+              'off': 'Search is off on {}. Turn it on there to include its chats.',
+              'error': "Couldn't search chats on {}. Check its connection and try again."}
 
 
 class Search:
@@ -4090,6 +4157,11 @@ class Features:
         except Exception:
             log('sent tasks failed: ' + traceback.format_exc())
         try:
+            self.subs.collect_up()
+            self.subs.deliver_up()
+        except Exception:
+            log('sub-chat upward delivery failed: ' + traceback.format_exc())
+        try:
             self.changes.after_poll()
         except Exception:
             log('pull requests failed: ' + traceback.format_exc())
@@ -4198,6 +4270,8 @@ class Features:
             return self.todo.agent(body)
         if path == '/api/subchats':  # start_chat, from a chat
             return self.subs.start(body)
+        if path == '/api/subchats/tell_parent':  # tell_parent, from a sub-chat
+            return self.subs.tell_parent(body)
         m = re.fullmatch(r'/api/subchats/(d-[0-9a-f]{12})/tell', path)
         if m:
             return self.subs.tell(m.group(1), body)
@@ -4380,6 +4454,8 @@ class Features:
             log('job_done failed: ' + traceback.format_exc())
         try:
             self.subs.job_done(job)
+            if jid:
+                self.subs.up_job_done(jid, job)
         except Exception:
             log('job_done failed: ' + traceback.format_exc())
         try:

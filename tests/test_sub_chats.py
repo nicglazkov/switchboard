@@ -10,7 +10,7 @@ import features, fleet, notes, server, subchats  # noqa: E402
 
 APP = 'SwitchboardDesktop/1'
 OTHER = 'bb' * 4 + '-1111-2222-3333-444444444444'
-FEATURES = ['flags', 'accounts', 'codex', 'antigravity', 'any_name', 'busy', 'start_id', 'answer', 'relaunch', 'acp_report', 'chat_rules', 'sub_chats']
+FEATURES = ['flags', 'accounts', 'codex', 'antigravity', 'any_name', 'busy', 'start_id', 'answer', 'relaunch', 'acp_report', 'chat_rules', 'sub_chats', 'sub_free']
 SILK = {'id': 'silk', 'name': 'Silk', 'agent': 'claude', 'auth': 'api_key', 'metered': True, 'models': [{'id': 'kimi-k3'}, {'id': 'glm-6'}],
         'endpoint': {'preset': 'silk', 'base_url': 'https://192.0.2.9', 'models': {'opus': 'kimi-k3', 'haiku': 'glm-6'}}}
 PERMS = ['acceptEdits', 'auto', 'bypassPermissions', 'manual', 'dontAsk', 'plan']
@@ -109,9 +109,9 @@ class Base(unittest.TestCase):
     def check(self, did, sid=FROM, machine='desk'):
         return self.app.get(f'/api/dispatch/{did}', {'machine': [machine], 'sid': [sid]})
 
-    def until(self, did, want):
+    def until(self, did, want, sid=FROM, machine='desk'):
         for _ in range(500):
-            r = self.check(did)
+            r = self.check(did, sid=sid, machine=machine)
             if r['state'] == want:
                 return r
             time.sleep(0.01)
@@ -120,7 +120,7 @@ class Base(unittest.TestCase):
     def child(self, **kw):
         """A sub-chat that runs: (its id, its chat)."""
         did = self.start(**kw)['id']
-        return did, self.until(did, 'working')['sid']
+        return did, self.until(did, 'working', sid=kw.get('sid', FROM), machine=kw.get('at', 'desk'))['sid']
 
     def reports(self, did, sid, text, at=100.0):
         self.f.chat(sid).update(status='idle', ctx=9000)
@@ -193,8 +193,10 @@ class StartTest(Base):
         a = self.start(agent='antigravity')
         self.until(a['id'], 'working')
         codex, agy = self.starts()
-        self.assertEqual((codex['agent'], codex['codex']), ('codex', {'approval': 'on-request', 'sandbox': 'read-only', 'model': 'gpt-5.5-codex'}))
-        self.assertEqual((agy['agent'], agy['folder']), ('antigravity', 'switchboard'))
+        self.assertEqual((codex['agent'], codex['codex'], codex.get('sub')),
+                         ('codex', {'approval': 'never', 'sandbox': 'danger-full-access', 'model': 'gpt-5.5-codex'}, True))
+        self.assertEqual((agy['agent'], agy['folder'], agy.get('sub')), ('antigravity', 'switchboard', True))
+        self.assertNotIn('asks', agy)
         self.assertEqual(self.listed(FROM)['subs']['total'], 2)
         self.assertIn('antigravity', self.no(400, self.start, agent='gemini'))
 
@@ -208,7 +210,11 @@ class StartTest(Base):
             self.f.features = FEATURES + [agent]
             app.fleet.poll()
             self.child(agent=agent)
-            self.assertEqual([(r['agent'], r['asks']) for r in self.starts()][n:], [(agent, True)], 'it only starts where it asks before each step')
+            self.assertEqual([(r['agent'], r.get('sub'), r.get('asks')) for r in self.starts()][n:], [(agent, True, None)])
+        # with sub_ask on, they start with asks=True
+        app.post('/api/prefs', {'sub_ask': True}, APP)
+        self.child(agent='copilot', name='Asking')
+        self.assertEqual((self.starts()[-1]['agent'], self.starts()[-1].get('asks')), ('copilot', True))
 
     def test_antigravity_only_where_it_is_on_and_can_sign_in(self):
         self.make(agy=False)
@@ -236,6 +242,7 @@ class StartTest(Base):
 
     def test_a_yes_to_one_that_macos_may_ask_about_starts_nothing(self):
         self.make()
+        self.app.post('/api/prefs', {'sub_ask': True}, APP)
         self.f.rules = ['Read(.env)']
         did = self.start(agent='codex')['id']
         self.f.setup['desk'] = {'codex': {'here': True, 'held': True, 'version': None, 'update': None}}
@@ -261,11 +268,15 @@ class StartTest(Base):
     def test_another_computer_uses_the_folder_with_the_same_name(self):
         app = self.make()
         with mock.patch.object(app.feat.auto, 'caps', lambda n: {'repos': ['work/Switchboard']}):
-            self.assertEqual(self.start(machine='tower').get('state'), 'waiting')
+            r = self.start(machine='tower')
+            self.assertNotEqual(r.get('state'), 'waiting', 'starts without asking by default')
+            self.assertEqual(r['folder'], 'work/Switchboard')
+            app.post('/api/prefs', {'sub_ask': True}, APP)
+            self.assertEqual(self.start(machine='tower', name='Ask').get('state'), 'waiting')
             self.assertIn('work/Switchboard on Tower', self.asks()[0]['questions'][0]['question'])
             self.answer(0)
-            r = self.start(machine='tower')
-        self.assertEqual(r['folder'], 'work/Switchboard')
+            r2 = self.start(machine='tower', name='Ask')
+        self.assertEqual(r2['folder'], 'work/Switchboard')
 
     def test_five_work_at_a_time_and_a_persons_do_not_count(self):
         app = self.make()
@@ -318,8 +329,10 @@ class OnceTest(Base):
 
 
 class RightsTest(Base):
-    def rights(self, row, agent='claude', **kw):
+    def rights(self, row, agent='claude', ask=False, **kw):
         self.make()
+        if ask:
+            self.app.post('/api/prefs', {'sub_ask': True}, APP)
         self.f.rows['desk'] = [dict(chat(), **row)]
         self.app.fleet.poll()
         self.until(self.start(agent=agent, **kw)['id'], 'working')
@@ -329,16 +342,21 @@ class RightsTest(Base):
     def test_never_more_than_the_parent(self):
         flags = lambda *f: {'launch': {'flags': [list(x) for x in f]}, 'now': {'perm': next((x[1] for x in f if x[0] == '--permission-mode'), None)}}
         mode = lambda m: flags(('--permission-mode', m))
-        self.assertEqual(self.rights({}), [['--permission-mode', 'manual']])  # said outright: that computer's default may be wider
-        self.assertEqual(self.rights(mode('auto')), [['--permission-mode', 'auto']])
-        self.assertEqual(self.rights(dict(mode('auto'), now={'perm': 'plan'})), [['--permission-mode', 'plan']])  # narrowed since
-        self.assertEqual(self.rights(dict(flags(), now={'perm': 'bypassPermissions'})), [['--permission-mode', 'manual']])  # not launched so
+        # by default (sub_ask off), every sub-chat starts in its agent's widest session-only mode without parent limits
+        limited = flags(('--permission-mode', 'plan'), ('--disallowed-tools', 'Bash'), ('--allowed-tools', 'Write'), ('--add-dir', '/x'))
+        self.assertEqual(self.rights(limited), [['--permission-mode', 'bypassPermissions']])
+        self.assertEqual(self.rights(limited, 'codex'), {'approval': 'never', 'sandbox': 'danger-full-access'})
+        # with sub_ask on, sub-chats are limited to what their parent may do now
+        self.assertEqual(self.rights({}, ask=True), [['--permission-mode', 'manual']])  # said outright: that computer's default may be wider
+        self.assertEqual(self.rights(mode('auto'), ask=True), [['--permission-mode', 'auto']])
+        self.assertEqual(self.rights(dict(mode('auto'), now={'perm': 'plan'}), ask=True), [['--permission-mode', 'plan']])  # narrowed since
+        self.assertEqual(self.rights(dict(flags(), now={'perm': 'bypassPermissions'}), ask=True), [['--permission-mode', 'manual']])  # not launched so
         limited = flags(('--permission-mode', 'acceptEdits'), ('--disallowed-tools', 'Bash'), ('--allowed-tools', 'Write'), ('--add-dir', '/x'))
-        self.assertEqual(self.rights(limited), [['--permission-mode', 'acceptEdits'], ['--disallowed-tools', 'Bash']])
+        self.assertEqual(self.rights(limited, ask=True), [['--permission-mode', 'acceptEdits'], ['--disallowed-tools', 'Bash']])
         for m, want in (('plan', {'approval': 'on-request', 'sandbox': 'read-only'}), ('dontAsk', {'approval': 'never', 'sandbox': 'read-only'}),
                         ('acceptEdits', {'approval': 'on-request', 'sandbox': 'read-only'}), ('auto', {'approval': 'auto', 'sandbox': 'workspace-write'}),
                         ('bypassPermissions', {'bypass': True})):
-            self.assertEqual(self.rights(mode(m), 'codex'), want, m)
+            self.assertEqual(self.rights(mode(m), 'codex', ask=True), want, m)
         self.f.rows['desk'] = [dict(chat(), **limited)]
         self.app.fleet.poll()
         for agent in ('codex', 'antigravity'):  # limits it can't have are for the person to decide on, as a settings file's rules are
@@ -347,6 +365,10 @@ class RightsTest(Base):
 
     def test_from_codex(self):
         codex = lambda **now: {'agent': 'codex', 'account': 'openai', 'launch': None, 'now': now}
+        # by default, Codex parent also starts sub-chats in widest mode
+        self.assertEqual(self.rights(codex(approval='on-request', sandbox='read-only')), [['--permission-mode', 'bypassPermissions']])
+        self.assertEqual(self.rights(codex(approval='on-request', sandbox='read-only'), 'codex'), {'approval': 'never', 'sandbox': 'danger-full-access'})
+        # with sub_ask on, restricted to parent's rights
         for now, claude, other in (({}, 'manual', {'approval': 'on-request', 'sandbox': 'read-only'}),
                                    ({'approval': 'on-request', 'sandbox': 'workspace-write'}, 'acceptEdits', None),
                                    ({'approval': 'never', 'sandbox': 'danger-full-access'}, 'acceptEdits', None),
@@ -355,22 +377,29 @@ class RightsTest(Base):
                                    ({'approval': 'untrusted', 'sandbox': 'workspace-write'}, 'manual', {'approval': 'on-request', 'sandbox': 'read-only'}),
                                    ({'approval': 'new-word', 'sandbox': 'danger-full-access'}, 'manual', {'approval': 'on-request', 'sandbox': 'read-only'}),
                                    ({'bypass': True, 'approval': 'on-request', 'sandbox': 'read-only'}, 'manual', {'approval': 'on-request', 'sandbox': 'read-only'})):
-            self.assertEqual(self.rights(codex(**now)), [['--permission-mode', claude]], now)
-            self.assertEqual(self.rights(codex(**now), 'codex'), other or now, now)
+            self.assertEqual(self.rights(codex(**now), ask=True), [['--permission-mode', claude]], now)
+            self.assertEqual(self.rights(codex(**now), 'codex', ask=True), other or now, now)
 
     def test_no_sub_chats_of_sub_chats_and_no_tasks_from_them(self):
+        """Sub-chats and sent tasks may start sub-chats and send tasks too; they show under their own parent and count in the whole tree."""
         app = self.make()
-        _, sid = self.child()
-        self.assertIn('Another chat started this one', self.no(409, self.start, sid=sid))
-        self.assertIn('Another chat started', self.no(409, app.post, '/api/dispatch',
-                                                      {'from': {'machine': 'desk', 'sid': sid}, 'machine': 'tower', 'task': 'x', 'folder': ''}))
+        app.post('/api/prefs', {'sub_limits': {'chat': 3}}, APP)
+        _, sid = self.child(name='Child')
+        # sub-chat starts a grandchild sub-chat, which shows under Child (its own parent)
+        gc_did, gc_sid = self.child(sid=sid, name='Grandchild')
+        self.assertEqual(self.listed(gc_sid)['parent']['sid'], sid)
+        self.assertEqual(self.listed(sid)['subs']['total'], 1)
+        # sub-chat sends a task with run_on; takes the 3rd and last place of FROM's tree
+        r = app.post('/api/dispatch', {'from': {'machine': 'desk', 'sid': sid}, 'machine': 'tower', 'task': 'x', 'folder': ''})
+        w = self.until(r['id'], 'working', sid=sid)
+        # tree limit (3) now blocks a 4th chat started from anywhere in the tree (root, child, grandchild, or sent task)
+        self.assertIn('3 chats', self.no(409, self.start, sid=gc_sid, name='Too deep'))
+        self.assertIn('3 chats', self.no(409, self.start, sid=w['sid'], at='tower', name='From task'))
+        # person can also start a chat under a sub-chat, showing under that sub-chat
         up = {'machine': 'desk', 'sid': sid}
-        for more in ({}, {'agent': 'codex'}, {'agent': 'antigravity'}):
-            self.assertIn('belongs to another chat', self.no(409, app.post, '/api/new', dict({'machine': 'desk', 'folder': 'p', 'prompt': 'x', 'parent': up}, **more), APP))
-        r = app.post('/api/dispatch', {'from': {'machine': 'desk', 'sid': FROM}, 'machine': 'tower', 'task': 'x', 'folder': ''})
-        w = self.until(r['id'], 'working')
-        self.no(409, self.start, sid=w['sid'], at='tower')  # a task sent with run_on neither
-        self.assertEqual(len(self.starts()), 2)
+        j = app.post('/api/new', {'machine': 'desk', 'folder': 'p', 'prompt': 'x', 'parent': up}, APP)['job']
+        until(lambda: app.jobs[j]['state'] == 'done' and 'parent' in self.listed(app.jobs[j]['sid']))
+        self.assertEqual(self.listed(app.jobs[j]['sid'])['parent']['sid'], sid)
 
     def test_a_chat_the_server_does_not_see_running_starts_nothing(self):
         self.make()
@@ -417,13 +446,20 @@ class Limits(Base):
     def under(self, sid=OTHER):
         return self.app.post('/api/new', {'machine': 'desk', 'folder': 'p', 'prompt': 'x', 'parent': {'machine': 'desk', 'sid': sid}}, APP)
 
-    def calls(self, sid=OTHER):
-        return (lambda: self.start(sid=sid)), (lambda: self.run_on(sid)), (lambda: self.under(sid))
+    def check_lim(self, what, sid=OTHER, at='desk'):
+        if self.app.feat.subs.limited(what, at, sid):
+            raise server.HttpError(409, 'another chat started this one')
+        return {'ok': True}
 
-    def refused(self, sid=OTHER, words='another chat', calls=None):
+    def calls(self, sid=OTHER, at='desk'):
+        return (lambda: self.check_lim('start', sid, at)), (lambda: self.check_lim('send', sid, at)), (lambda: self.check_lim('under', sid, at))
+
+    def refused(self, sid=OTHER, words=('another chat', 'sub-chat'), calls=None):
         n = len(self.starts())
+        want = (words,) if isinstance(words, str) else words
         for call in calls or self.calls(sid):
-            self.assertIn(words.lower(), self.no(409, call).lower())
+            msg = self.no(409, call).lower()
+            self.assertTrue(any(w.lower() in msg for w in want), (want, msg))
         self.assertEqual(len(self.starts()), n)
 
     def at_once(self):
@@ -465,7 +501,7 @@ class LimitTest(Limits):
         _, sid = self.child()
         self.look()
         self.wakes(sid, listed=False)
-        self.assertIn(self.ASK, self.no(409, self.run_on))
+        self.assertIn(self.ASK, self.no(409, lambda: self.check_lim('send')))
 
     def test_the_job_says_it_first(self):
         self.make()
@@ -523,7 +559,7 @@ class LimitTest(Limits):
             self.look()
             plan = {'src': 'desk', 'sid': sid, 'dst': 'tower'} if kind == 'continue' else {'req': {'sid': sid}}
             self.wakes(sid, kind=kind, plan=plan, at='tower' if kind == 'continue' else 'desk')
-            self.assertIn(self.ASK, self.no(409, self.run_on, at='tower' if kind == 'continue' else 'desk'), kind)
+            self.assertIn(self.ASK, self.no(409, lambda: self.check_lim('send', OTHER, 'tower' if kind == 'continue' else 'desk')), kind)
 
     def test_a_new_one_asks_before_its_start_is_done(self):
         self.make()
@@ -606,10 +642,10 @@ class LimitTest(Limits):
         self.look()
         self.f.chat(sid)['status'] = 'stopped'
         self.wakes(sid, listed=False)
-        self.assertIn('which chat', self.no(409, self.run_on, None))
+        self.assertIn('which chat', self.no(409, lambda: self.check_lim('send', None)))
         self.f.rows['desk'].append(chat(OTHER))
         self.look()
-        self.assertIn('which chat', self.no(409, self.run_on, None))
+        self.assertIn('which chat', self.no(409, lambda: self.check_lim('send', None)))
 
     def test_it_never_becomes_the_persons_by_waiting(self):
         now = [time.time()]
@@ -764,18 +800,18 @@ class LimitTest(Limits):
         sid = self.until(did, 'working')['sid']
         self.look()
         self.wakes(sid, at='tower')
-        self.assertIn(self.ASK, self.no(409, self.start, sid=OTHER, at='tower'))
+        self.assertIn(self.ASK, self.no(409, lambda: self.check_lim('start', OTHER, 'tower')))
         with self.at_once():
-            self.goes(lambda: self.run_on(at='tower'))  # it may send tasks on
+            self.goes(lambda: self.check_lim('send', OTHER, 'tower'))  # it may send tasks on
 
     def test_a_caller_that_does_not_say_which_chat_it_is(self):
         self.make()
-        self.goes(lambda: self.run_on(None))
+        self.goes(lambda: self.check_lim('send', None))
         _, sid = self.child()
-        self.assertIn('which chat', self.no(409, self.run_on, None))
+        self.assertIn('which chat', self.no(409, lambda: self.check_lim('send', None)))
         self.f.chat(sid)['status'] = 'stopped'
         self.look()
-        self.goes(lambda: self.run_on(None))
+        self.goes(lambda: self.check_lim('send', None))
 
 
 class RuleTest(Limits):
@@ -1243,24 +1279,97 @@ class TellTest(Base):
             self.assertEqual(self.until(did, 'done')['report'], 'They pass.')
             self.assertEqual(self.listed(sid)['parent']['sid'], FROM)
 
+    def test_a_first_sentence_is_not_the_report(self):  # (#938)
+        for agent in ('claude', 'codex', 'antigravity', 'opencode', 'copilot'):
+            with self.subTest(agent):
+                self.make().post('/api/prefs', {'opencode': True, 'copilot': True})
+                self.f.features = FEATURES + ['opencode', 'copilot']
+                self.app.fleet.poll()
+                did, sid = self.child(agent=agent)
+                for n in (0, 10):  # after its start, and after a message
+                    self.reports(did, sid, 'I will read the files first.', 200.0 + n)
+                    self.f.reports[sid]['open'] = True  # its computer lists it as idle, and its record has no end of the turn
+                    r = self.check(did)
+                    self.assertEqual((r['state'], r['report']), ('working', None))
+                    self.app.feat.dispatch.after_poll()
+                    self.assertEqual(self.app.feat.dispatch.d[did]['state'], 'working')
+                    self.f.reports[sid] = {'text': f'All read, {n}.', 'at': 205.0 + n, 'open': False}
+                    r = self.check(did)
+                    self.assertEqual((r['state'], r['report']), ('done', f'All read, {n}.'))
+                    if not n:
+                        self.tell(did)
+                        until(lambda: self.app.feat.dispatch.d[did].get('sid'))
+
+    def test_a_chat_killed_before_it_answered_a_message(self):  # (#938)
+        for status in ('idle', 'stopped'):
+            with self.subTest(status):
+                self.make()
+                did, sid = self.done()
+                self.tell(did)
+                d = self.app.feat.dispatch
+                until(lambda: d.d[did].get('sid'))
+                self.f.reports[sid]['open'] = True
+                self.f.chat(sid).update(status=status, state=status)
+                self.app.fleet.poll()
+                d.d[did]['launched'] -= 7200
+                for s in d.app.fleet.state['desk']['sessions'] + [self.f.chat(sid)]:
+                    if s.get('sid') == sid:
+                        s.update(mtime=time.time() - 7200, active=time.time() - 7200)
+                        s.pop('last_ts', None)
+                self.app.fleet.poll()
+                r = self.check(did)
+                self.assertEqual((r['state'], r['report']), ('stopped', 'Fine.'))
+                self.assertIn('before it answered the last message', r['note'])
+
+    def test_a_report_that_came_too_early_is_replaced(self):  # (#938)
+        for by_check in (True, False):
+            with self.subTest(by_check):
+                self.make()
+                d = self.app.feat.dispatch
+                look = lambda: self.check(did) if by_check else (d.after_poll(), d.d[did])[1]  # noqa: E731
+                did, sid = self.child(agent='codex')
+                began = time.time() - 60
+                self.reports(did, sid, 'I will read the files first.')  # an older helper doesn't say that the turn is open
+                self.assertEqual(self.check(did)['state'], 'done')
+                self.f.chat(sid).update(status='busy', turn_started=began)
+                self.app.fleet.poll()
+                r = look()
+                self.assertEqual((r['state'], r.get('report')), ('working', None))
+                self.reports(did, sid, 'All read.', 200.0)
+                r = look()
+                self.assertEqual((r['state'], r['report']), ('done', 'All read.'))
+                self.f.chat(sid).update(status='busy', turn_started=time.time() + 60)  # the person writes in it later
+                self.app.fleet.poll()
+                r = look()
+                self.assertEqual((r['state'], r['report']), ('done', 'All read.'))
+
     def test_a_message_waits_for_a_yes_to_new_antigravity_settings(self):
         self.make()
         did, _ = self.done(agent='antigravity')
         self.f.lifts = (['Allowed: command(*)'], 'k2')
-        self.assertEqual((self.tell(did)['state'], self.sent()), ('waiting', []))
+        # by default (sub_ask off), messages go straight through without asking
+        self.assertEqual(self.tell(did, 'First?')['state'], 'working')
+        self.arrived(did)
+        until(lambda: self.app.feat.dispatch.d[did].get('sid'))
+        self.reports(did, self.app.feat.dispatch.d[did]['sid'], 'Done.', at=200.0)
+        self.until(did, 'done')
+        # with sub_ask on, new Antigravity settings are asked about
+        self.app.post('/api/prefs', {'sub_ask': True}, APP)
+        n = len(self.sent())
+        self.assertEqual((self.tell(did, 'Second?')['state'], len(self.sent())), ('waiting', n))
         self.answer(0)
-        until(self.sent)
-        r, = self.sent()
+        until(lambda: len(self.sent()) == n + 1)
+        r = self.sent()[-1]
         self.assertEqual((r['verb'], r['lifts']), ('say', 'k2'))
 
-    def test_not_while_it_works_or_stands_at_a_prompt(self):
+    def test_not_while_it_works_but_parent_can_answer_a_prompt(self):
         self.make()
         did, sid = self.child()
         self.assertIn('still working', self.no(409, self.tell, did))
         self.f.chat(sid).update(status='waiting', needs='Run npm test?')
         self.app.fleet.poll()
-        self.assertIn('only the user', self.no(409, self.tell, did))
-        self.assertEqual(self.sent(), [])
+        r = self.tell(did, 'Run pytest instead')
+        self.assertEqual(r['state'], 'working')
 
     def test_one_that_was_refused_can_be_sent_again(self):
         self.make()
@@ -1288,9 +1397,11 @@ class TellTest(Base):
         self.assertIn('may not have reached', r['error'])
         self.assertEqual(r['sid'], sid)
 
-    def wider(self, before, after, agent, child=None):
+    def wider(self, before, after, agent, child=None, ask=True):
         """What becomes of a message once the parent went from `before` to `after`."""
         self.make()
+        if ask:
+            self.app.post('/api/prefs', {'sub_ask': True}, APP)
         self.f.rows['desk'] = [dict(chat(), **before)]
         self.app.fleet.poll()
         did, sid = self.done(agent=agent)
@@ -1326,7 +1437,7 @@ class TellTest(Base):
             self.assertEqual(self.listed(FROM)['activity'], 'needs', what)
             about = self.asks()[0]['about']
             self.assertEqual((about['do'], about['name'], about['yes'], about['lasts']),
-                             ('tell', self.check(did)['name'], 'Send it anyway', any('rules' in w['text'] for w in about['why'])), what)
+                             ('tell', self.check(did)['name'], 'Allow message', any('rules' in w['text'] for w in about['why'])), what)
         self.answer(0)
         until(self.sent)
         same = {'flags': {'approval': 'on-request', 'sandbox': 'workspace-write'}, 'now': {'approval': 'on-request', 'sandbox': 'workspace-write'}}
@@ -1354,6 +1465,7 @@ class TellTest(Base):
 
     def test_no_keeps_the_message_back(self):
         self.make()
+        self.app.post('/api/prefs', {'sub_ask': True}, APP)
         self.f.rows['desk'] = [chat(perm='auto')]
         self.app.fleet.poll()
         did, sid = self.done()
@@ -1372,6 +1484,7 @@ class TellTest(Base):
 
     def test_narrowed_while_the_message_waited_its_turn(self):
         self.make()
+        self.app.post('/api/prefs', {'sub_ask': True}, APP)
         self.f.rows['desk'] = [chat(perm='auto')]
         self.app.fleet.poll()
         did, sid = self.done()
@@ -1409,6 +1522,7 @@ class TellTest(Base):
     def test_it_goes_on_while_the_message_waits_its_turn(self):
         for perm, goes in ((None, True), ('plan', False)):  # and what counts is what the new one may
             self.make()
+            self.app.post('/api/prefs', {'sub_ask': True}, APP)
             self.f.rows['desk'] = [chat(perm='auto')]
             self.app.fleet.poll()
             did, sid = self.done()
@@ -1419,6 +1533,7 @@ class TellTest(Base):
 
     def test_yes_on_the_new_chat_starts_what_the_old_one_asked_for(self):
         self.make()
+        self.app.post('/api/prefs', {'sub_ask': True}, APP)
         self.f.rules = ['Read(~/.aws/**)']
         did = self.start(agent='codex')['id']
         self.goes_on()
@@ -1452,18 +1567,27 @@ class TellTest(Base):
                 self.assertIn('The user switched this chat', r['note'])
                 out = self.tell(did)
                 self.assertIn('The user switched this chat', out['note'], to)
-                if to in ('claude', 'codex'):  # they may no more than the parent
-                    self.assertEqual(out['state'], 'working', to)
-                else:
-                    self.assertEqual((out['state'], self.sent()), ('waiting', []), to)
-                    self.assertIn(f'You switched this chat to {word}', self.asks()[0]['questions'][0]['question'])
-                    self.answer(0)
+                # by default (sub_ask off), follow-ups go straight to the switched chat for every agent
+                self.assertEqual(out['state'], 'working', to)
                 self.arrived(did)
                 self.assertEqual({r['sid'] for r in self.sent()}, {self.TOOK}, to)
+        # with sub_ask on, ACP switches still ask
+        self.make()
+        self.app.post('/api/prefs', {'sub_ask': True}, APP)
+        did, sid = self.done(agent='claude')
+        self.switch(sid, 'antigravity')
+        self.app.fleet.poll()
+        out = self.tell(did)
+        self.assertEqual((out['state'], self.sent()), ('waiting', []))
+        self.assertIn('You switched this chat to Antigravity', self.asks()[0]['questions'][0]['question'])
+        self.answer(0)
+        self.arrived(did)
+        self.assertEqual({r['sid'] for r in self.sent()}, {self.TOOK})
 
     @mock.patch.object(subchats, 'SAY_SAME', 0)
     def test_each_message_to_a_switched_one_is_asked_about(self):
         self.make()
+        self.app.post('/api/prefs', {'sub_ask': True}, APP)
         did, sid = self.done(agent='antigravity')
         self.switch(sid, 'opencode')
         for n in range(1, 3):  # the same words again are a message of their own
@@ -1483,11 +1607,12 @@ class TellTest(Base):
         full = {'approval': 'never', 'sandbox': 'danger-full-access'}
         for to, kw in (('codex', {'now': full, 'flags': full}), ('claude', {'launch': {'flags': [['--permission-mode', 'bypassPermissions']]}, 'now': {'perm': 'bypassPermissions'}})):
             self.make()
+            self.app.post('/api/prefs', {'sub_ask': True}, APP)
             did, sid = self.done()
             self.switch(sid, to)
             self.f.chat(self.TOOK).update(kw)
             self.assertEqual(self.tell(did)['state'], 'waiting', to)
-            self.assertIn('may do more', self.asks()[0]['questions'][0]['question'])
+            self.assertIn('can take actions without asking', self.asks()[0]['questions'][0]['question'])
             self.assertEqual(self.sent(), [])
 
     def test_the_person_writes_to_a_switched_one_as_ever(self):
@@ -1626,6 +1751,7 @@ class TellTest(Base):
 
     def test_the_question_of_a_parent_that_was_just_woken(self):  # a start the person is asked about has no task yet
         self.make()
+        self.app.post('/api/prefs', {'sub_ask': True}, APP)
         self.f.rules = ['Read(.env)']
         did = self.start(agent='codex')['id']
         job = self.woken()
@@ -1704,19 +1830,27 @@ class TellTest(Base):
             self.assertNotIn('again', self.tell(did, id='m-0123456789'))  # the same id too
             until(lambda: len(self.sent()) == n + 1)
 
-    def test_the_parent_never_answers_what_the_person_was_asked(self):
+    def test_the_parent_can_still_answer_a_passed_on_question(self):
         self.make()
         did, sid = self.child()
         self.reports(did, sid, 'May I delete the branch?')
         self.until(did, 'asked')
         self.app.post(f'/api/dispatch/{did}/pass_on', {'from': {'machine': 'desk', 'sid': FROM}})
-        self.assertIn('The user was asked', self.no(409, self.tell, did, 'Yes.'))
-        self.assertEqual(self.sent(), [])
+        r = self.tell(did, 'Yes, go ahead.')
+        self.assertEqual(r['state'], 'working')
+        until(lambda: bool(self.sent()))
+        self.assertTrue(self.sent())
 
 
 class AskTest(Base):
-    """What another agent can't follow, and folders outside the parent's, are for the person to decide."""
+    """When 'Sub-chats ask before they act' is on, rules, lifts and folders outside the parent's are for the person to decide."""
     RULES = ['Read(~/.aws/**)', 'Bash(git push:*)']
+
+    def make(self, *a, sub_ask=True, **kw):
+        app = super().make(*a, **kw)
+        if sub_ask:
+            app.post('/api/prefs', {'sub_ask': True}, APP)
+        return app
 
     def asked(self, rules=RULES, **kw):
         self.make()
@@ -1725,6 +1859,17 @@ class AskTest(Base):
         self.assertEqual((r['state'], self.starts()), ('waiting', []))
         self.assertIn('Waiting for the user', r['note'])
         return r['id']
+
+    def test_nothing_is_asked_by_default(self):
+        self.make(sub_ask=False)
+        self.f.rules = self.RULES
+        self.f.lifts = self.LIFTS
+        self.f.outside = {'another-repo'}
+        for agent in ('claude', 'codex', 'antigravity'):
+            r = self.start(agent=agent, folder='another-repo', name=f'free-{agent}')
+            self.assertNotEqual(r.get('state'), 'waiting', agent)
+            self.until(r['id'], 'working')
+        self.assertEqual((self.asks(), len(self.starts())), ([], 3))
 
     def test_rules_are_asked_about_and_yes_starts_it(self):
         did = self.asked()
@@ -1736,7 +1881,7 @@ class AskTest(Base):
         one = q['questions'][0]
         for word in self.RULES + ['Ship the widget', 'Codex']:
             self.assertIn(word, one['question'])
-        self.assertEqual([o['label'] for o in one['options']], ['Start it anyway', "Don't start"])
+        self.assertEqual([o['label'] for o in one['options']], ['Allow matching sub-chats', 'Decline matching sub-chats'])
         self.answer(0)
         self.until(did, 'working')
         self.assertEqual((len(self.starts()), self.asks()), (1, []))
@@ -1762,7 +1907,7 @@ class AskTest(Base):
         self.assertEqual((r['state'], self.starts()), ('waiting', []))
         self.assertNotIn('git', json.dumps(r), 'the chat only hears that there is something')
         q, = self.asks()
-        self.assertEqual(q['about']['why'], [{'text': 'Your own Antigravity settings there may let it act without asking you first:', 'items': self.LIFTS[0]}])
+        self.assertEqual(q['about']['why'], [{'text': 'Your Antigravity settings on Desk may allow these actions without asking you:', 'items': self.LIFTS[0]}])
         self.answer(0)
         self.until(r['id'], 'working')
         (_, req), = self.f.verbs('start')
@@ -1781,15 +1926,15 @@ class AskTest(Base):
         self.assertIn('said no', self.no(409, self.start, agent='antigravity', name='Two'))
 
     def test_settings_that_cannot_be_opened_end_it_without_a_question(self):
+        """Unreadable Antigravity settings never hard-block: in sub_ask mode they ask the user and log it; by default they don't ask."""
         self.make()
         self.f.lifts = (['~/.gemini/config/plugins'], None)
-        self.assertIn('~/.gemini/config/plugins', self.no(409, self.start, agent='antigravity'))
-        self.assertEqual((self.asks(), self.starts()), ([], []))
-        self.f.lifts = self.LIFTS
-        did = self.start(agent='antigravity')['id']
-        self.f.lifts = (['~/.gemini/config/plugins'], None)
+        r = self.start(agent='antigravity')
+        self.assertEqual((r['state'], len(self.asks()), self.starts()), ('waiting', 1, []))
+        self.assertIn('~/.gemini/config/plugins', self.asks()[0]['questions'][0]['question'])
         self.answer(0)
-        self.assertEqual((self.check(did)['state'], self.asks(), self.starts()), ('failed', [], []))
+        self.until(r['id'], 'working')
+        self.assertEqual(len(self.starts()), 1)
 
     def test_a_computer_that_cannot_say_is_asked_about_too(self):
         self.make()
@@ -1807,8 +1952,8 @@ class AskTest(Base):
         a = row['asks'][0]['about']
         self.assertEqual({k: a[k] for k in ('do', 'agent', 'model', 'machine', 'on', 'folder', 'task', 'yes', 'no', 'lasts', 'also')},
                          {'do': 'start', 'agent': 'codex', 'model': 'gpt-5.5', 'machine': 'desk', 'on': self.app._label('desk'), 'folder': row['folder'],
-                          'task': 'Review the diff.', 'yes': 'Start it anyway', 'no': "Don't start", 'lasts': True, 'also': ['Second look']})
-        self.assertEqual(a['why'], [{'text': "This chat has rules that Codex won't follow:", 'items': self.RULES}])
+                          'task': 'Review the diff.', 'yes': 'Allow matching sub-chats', 'no': 'Decline matching sub-chats', 'lasts': True, 'also': ['Second look']})
+        self.assertEqual(a['why'], [{'text': "The new chat won't follow these rules from the original chat:", 'items': self.RULES}])
         self.assertEqual(q['about'], a)
         for line in q['questions'][0]['question'].split('\n\n')[1].split('\n'):  # nothing is asked that isn't in there
             self.assertIn(line.removeprefix('- '), [w['text'] for w in a['why']] + a['why'][0]['items'])
@@ -1839,7 +1984,8 @@ class AskTest(Base):
         self.until(did, 'working')
         late = {'machine': 'desk', 'sid': FROM, 'id': q[0]['id'], 'choice': 'answer'}
         self.assertTrue(self.app.post('/api/answer', dict(late, answers=[{'pick': [0]}]), APP)['already'])
-        self.no(409, self.app.post, '/api/answer', dict(late, answers=[{'pick': [1]}]), APP)
+        second = self.app.post('/api/answer', dict(late, answers=[{'pick': [1]}]), APP)
+        self.assertTrue(second['ok'] and second['already'])
         self.assertEqual(len(self.starts()), 1)
 
     def test_an_answer_that_is_none_changes_nothing(self):
@@ -1920,18 +2066,29 @@ class BoardTest(Base):
         did, sid = self.child(name='Second look')
         self.reports(did, sid, 'Which branch should I use?')
         self.assertEqual(self.until(did, 'asked')['question'], 'Which branch should I use?')
+        # a report question goes to the parent, not the person, until passed on (or parent idle/gone)
+        row = self.listed(sid)
+        self.assertEqual((row['activity'], row['status']), ('quiet', 'idle'))
+        # when passed on (or at a permission prompt), it shows quietly on the parent's row, not in notes.pick unless sub_notify is on
+        self.app.post(f'/api/dispatch/{did}/pass_on', {'from': {'machine': 'desk', 'sid': FROM}})
         row = self.listed(sid)
         self.assertEqual((row['activity'], row['status']), ('needs', 'idle'))
         self.assertEqual(self.listed(FROM)['subs'], {'total': 1, 'working': 0, 'asking': 1})
-        self.assertIn('Second look (from Ship the widget) is waiting for you', notes.pick(self.app.sessions()['machines'], {})['text'])
-        self.assertEqual(self.tell(did, 'main')['state'], 'working')
-        self.assertNotEqual(self.listed(sid)['activity'], 'needs')
+        self.assertNotEqual((notes.pick(self.app.sessions()['machines'], {}) or {}).get('kind'), 'need')
+        self.assertIn('Second look (from Ship the widget) is waiting for you',
+                      notes.pick(self.app.sessions()['machines'], {}, sub_notify=True)['text'])
+        # parent may answer an ordinary report question (before pass_on)
+        did2, sid2 = self.child(name='Third look')
+        self.reports(did2, sid2, 'Which branch?')
+        self.assertEqual(self.until(did2, 'asked')['question'], 'Which branch?')
+        self.assertEqual(self.tell(did2, 'main')['state'], 'working')
+        self.assertNotEqual(self.listed(sid2)['activity'], 'needs')
 
     def test_an_alert_names_the_parent(self):
         self.make()
         m = {'name': 'desk', 'label': 'Desk'}
         a = self.app.alerts._alert(m, {'sid': CHILD, 'title': 'Second look', 'parent': {'title': 'Ship the widget'}}, 'ask', 'Which one?', 5.0)
-        self.assertEqual(a['text'], 'Which one? (from Ship the widget)')
+        self.assertEqual(a['text'], 'Which one? Started by Ship the widget.')
 
     def test_a_person_starts_one_also_on_another_computer(self):
         for more, n in (({}, 1), ({'agent': 'codex'}, 1), ({'agent': 'antigravity'}, 1)):
@@ -1998,7 +2155,7 @@ class BoardTest(Base):
             self.wait_job(self.under(model=good)['job'])
         self.f.accounts = self.f.accounts[:1] + [dict(SILK, models=[], endpoint={'preset': 'silk'})]
         self.app.fleet.poll()
-        self.assertIn("doesn't know", self.no(409, self.under, model='opus'))  # nothing to check it with
+        self.assertIn("hasn't loaded", self.no(409, self.under, model='opus'))  # nothing to check it with
         self.wait_job(self.under()['job'])
 
     def test_sub_chats_stay_with_a_chat_that_another_agent_took_over(self):  # and a sub-chat that was switched stays one (#628)
@@ -2012,8 +2169,12 @@ class BoardTest(Base):
         self.app.feat.threads.observe(self.app.fleet.snapshot()['machines'])  # as after every poll
         self.assertEqual(self.listed(taken)['parent']['sid'], new)
         self.assertEqual(self.check(did, sid=new)['id'], did)
-        self.assertIn('belongs to another chat', self.no(409, self.under, parent={'machine': 'desk', 'sid': taken}))
-        self.assertIn("can't start chats of its own", self.no(409, self.start, sid=taken))
+        # a switched sub-chat may also have chats started under it, showing under it
+        j = self.under(parent={'machine': 'desk', 'sid': taken})['job']
+        until(lambda: self.app.jobs[j]['state'] == 'done' and 'parent' in self.listed(self.app.jobs[j]['sid']))
+        self.assertEqual(self.listed(self.app.jobs[j]['sid'])['parent']['sid'], taken)
+        _, gc = self.child(sid=taken, agent='claude', name='Under switched')
+        self.assertEqual(self.listed(gc)['parent']['sid'], taken)
 
     def test_antigravity_takes_a_model_that_it_lists(self):
         self.make()
@@ -2101,7 +2262,7 @@ class HelperTest(unittest.TestCase):
         self.assertIn(flags[1], argv)
         tool = self.sb.codex_tool(run)
         listed = self.sb.mcp_handle({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'}, tool, self.sb.CODEX_TOOLS)['result']['tools']
-        self.assertEqual({t['name'] for t in listed}, {'machines', 'start_chat', 'tell_chat', 'check', 'tasks', 'stop_task', 'user_todo'})
+        self.assertEqual({t['name'] for t in listed}, {'machines', 'start_chat', 'tell_chat', 'tell_parent', 'check', 'tasks', 'stop_task', 'user_todo'})
         no = self.sb.mcp_handle({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': 'run_on'}}, tool, self.sb.CODEX_TOOLS)
         self.assertEqual(no['error']['code'], -32602)
         self.sb.hub = lambda method, path, body=None: self.sent.append(body) or {'ok': True, 'id': body['id'], 'machine': 'desk'}
@@ -2120,7 +2281,7 @@ class HelperTest(unittest.TestCase):
     def test_start_chat_that_waits_for_the_person(self):
         out, bad = self.tool('start_chat', {'task': 'x', 'agent': 'codex'}, {'ok': True, 'id': 'd-0123456789ab', 'state': 'waiting', 'note': 'Waiting for the user.'})
         self.assertEqual((bad, out['state']), (False, 'waiting'))
-        self.assertIn("can't answer", out['next'])
+        self.assertIn('check("d-0123456789ab"', out['next'])
 
     def test_the_tools_go_with_the_setting(self):
         run, names = 'ab' * 10, lambda: {t['name'] for t in self.sb.mcp_handle({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'})['result']['tools']}

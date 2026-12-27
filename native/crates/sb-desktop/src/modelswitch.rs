@@ -43,6 +43,8 @@ struct Hand {
     note: Entity<TextareaState>,
     /// The note as the person left it the last time, for when the server's own comes.
     kept: Option<String>,
+    /// "summary" or "whole". Filled from preview.default_mode() once preview arrives.
+    mode: Option<String>,
     pick: ui::Drop,
 }
 
@@ -111,12 +113,13 @@ struct Draft {
     acct: HashMap<Agent, String>,
     say: String,
     note: Option<String>,
+    mode: Option<String>,
     press: Press,
 }
 
 enum Step {
     List,
-    Hand(Hand),
+    Hand(Box<Hand>),
     Sub(Sub),
     /// The chat is open in a terminal Switchboard can't restart: what to run there.
     Command {
@@ -262,16 +265,19 @@ impl ModelSwitch {
         let (Some(key), Some(kind)) = (self.key.clone(), self.kind()) else { return };
         let (say, note) = (self.said(cx), self.own_note(cx));
         let press = std::mem::replace(&mut self.press, Press::new());
-        let (agent, account, model, name, acct) = match &self.step {
-            Step::Hand(h) => (h.agent, h.account.clone(), h.model.clone(), h.name.clone(), HashMap::new()),
-            Step::Sub(s) => (s.agent, None, s.model.clone(), s.name.clone(), s.acct.clone()),
+        let (agent, account, model, name, acct, mode) = match &self.step {
+            Step::Hand(h) => {
+                (h.agent, h.account.clone(), h.model.clone(), h.name.clone(), HashMap::new(), h.mode.clone())
+            }
+            Step::Sub(s) => (s.agent, None, s.model.clone(), s.name.clone(), s.acct.clone(), None),
             _ => return,
         };
         let effort = self.picked_effort().to_string();
         // (an error with nothing typed isn't worth coming back to, but its id is while nobody knows if it went)
         if !say.is_empty() || note.is_some() || press.sending || press.error.is_some() || press.trust.is_some() {
             self.last.insert(key.clone(), kind);
-            self.drafts.insert((key, kind), Draft { agent, account, model, effort, name, acct, say, note, press });
+            self.drafts
+                .insert((key, kind), Draft { agent, account, model, effort, name, acct, say, note, mode, press });
         }
     }
 
@@ -447,9 +453,11 @@ impl ModelSwitch {
         match &self.step {
             Step::Sub(sub) => handover::sub_groups(m, s, &accts, &self.lists, &sub.acct, now),
             // (the account this page switches to, whatever was picked in the list since)
-            Step::Hand(Hand { agent, account: Some(a), .. }) => {
+            Step::Hand(h) if h.account.is_some() => {
                 let mut picked = self.acct.clone();
-                picked.insert(*agent, a.clone());
+                if let Some(a) = &h.account {
+                    picked.insert(h.agent, a.clone());
+                }
                 handover::groups(m, s, &accts, &self.lists, &picked, now)
             }
             _ => handover::groups(m, s, &accts, &self.lists, &self.acct, now),
@@ -593,9 +601,9 @@ impl ModelSwitch {
         self.start_over();
         let mut to = (account, model, name);
         let draft = self.key.clone().and_then(|k| self.drafts.remove(&(k, Kind::Hand(agent))));
-        let (mut said, mut kept, mut effort) = (String::new(), None, String::new());
+        let (mut said, mut kept, mut effort, mut mode) = (String::new(), None, String::new(), None);
         if let Some(d) = draft {
-            (said, kept) = (d.say, d.note);
+            (said, kept, mode) = (d.say, d.note, d.mode);
             if d.press.sending {
                 to = (d.account.clone(), d.model.clone(), d.name);
             }
@@ -606,15 +614,16 @@ impl ModelSwitch {
                 self.press = d.press;
             }
         }
-        let note = self.field("A short note for the new model", (4, 9), window, cx);
-        let say = self.field("Carry on where this left off", (2, 6), window, cx);
+        let note = self.field("What the new agent needs to know", (4, 9), window, cx);
+        let say = self.field("What should the new chat do next?", (2, 6), window, cx);
         if !said.is_empty() {
             say.update(cx, |f, cx| f.set_value(said, window, cx));
         }
         self.say = Some(say);
         let (account, model, name) = to;
         let pick = ui::Drop::default();
-        self.step = Step::Hand(Hand { agent, account, model, effort, name, view: None, note, kept, pick });
+        self.step =
+            Step::Hand(Box::new(Hand { agent, account, model, effort, name, view: None, note, kept, mode, pick }));
         self.look(window, cx);
     }
 
@@ -641,6 +650,11 @@ impl ModelSwitch {
                     if let Ok(p) = &res {
                         let note = h.kept.take().unwrap_or_else(|| p.note.clone());
                         h.note.update(cx, |n, cx| n.set_value(note, window, cx));
+                        if h.mode.is_none()
+                            || !p.choices.iter().any(|c| Some(&c.mode) == h.mode.as_ref() && c.available)
+                        {
+                            h.mode = Some(p.default_mode());
+                        }
                     }
                     let came = res.is_ok();
                     h.view = Some(res.map_err(|e| e.to_string()));
@@ -659,9 +673,21 @@ impl ModelSwitch {
         self.say.as_ref().map(|f| f.read(cx).value().trim().to_string()).unwrap_or_default()
     }
 
+    fn use_mode(&mut self, mode: String, cx: &mut Context<Self>) {
+        if self.press.sending {
+            return;
+        }
+        if let Step::Hand(h) = &mut self.step {
+            h.mode = Some(mode);
+            self.press = Press::new();
+            cx.notify();
+        }
+    }
+
     fn request(&self, cx: &App) -> Option<HandoverRequest> {
         let (machine, sid) = self.key.as_deref()?.split_once(':')?;
         let Step::Hand(h) = &self.step else { return None };
+        let whole = h.mode.as_deref() == Some("whole");
         Some(HandoverRequest {
             machine: machine.into(),
             sid: sid.into(),
@@ -671,8 +697,9 @@ impl ModelSwitch {
             effort: self.effort(cx),
             say: self.said(cx),
             // only a note the person changed: the server's own may be newer by the time it goes
-            note: self.own_note(cx),
+            note: (!whole).then(|| self.own_note(cx)).flatten(),
             when: Some(if self.press.now { "now" } else { "idle" }.into()),
+            mode: h.mode.clone(),
             ..Default::default()
         })
     }
@@ -683,7 +710,8 @@ impl ModelSwitch {
         let sending = self.press.sending;
         match &mut self.step {
             // (what's on its way goes as it was: another account would be a second press)
-            Step::Sub(Sub { pick, .. }) | Step::Hand(Hand { pick, .. }) if sending => return pick.close(),
+            Step::Sub(Sub { pick, .. }) if sending => return pick.close(),
+            Step::Hand(h) if sending => return h.pick.close(),
             Step::Sub(s) => {
                 s.pick.close();
                 s.acct.insert(agent, id);
@@ -719,20 +747,23 @@ impl ModelSwitch {
             _ => false,
         };
         if gone {
-            return Err(("The account you picked can't be used here now. Pick another.".into(), false));
+            return Err((
+                "This account is unavailable on the selected computer. Choose another account.".into(),
+                false,
+            ));
         }
         let Some(model) = model else { return Ok(()) };
         if g.loading {
-            return Err(("Checking which models this account has.".into(), false));
+            return Err(("Loading models for this account".into(), false));
         }
         if g.models.iter().any(|m| m.id == *model) {
             return Ok(());
         }
         let on = g.login().map_or(provider(g.agent), |a| &a.name);
         if g.failed {
-            return Err((format!("The models of {on} couldn't be read."), true));
+            return Err((format!("Couldn't load models for {on}. Reload the list or choose another account."), true));
         }
-        Err((format!("{on} doesn't list {name}. {how}"), false))
+        Err((format!("{name} isn't available with {on}. {how}"), false))
     }
 
     /// Reads the lists again that didn't come.
@@ -775,7 +806,18 @@ impl ModelSwitch {
                         Ok(Some(job)) => a.handed_over(job, key, machine, label, title, talks, at == Landed::Here, cx),
                         Ok(None) => a.toast("Sent", None, false, cx),
                         Err(e) if at != Landed::Here => {
-                            a.toast(format!("{title} wasn't switched"), Some(told(&e, at)), true, cx)
+                            let unsure = matches!(talk::outcome(&Err::<(), _>(e.clone())), talk::Outcome::Unsure);
+                            let head = if unsure {
+                                format!("Couldn't confirm the switch for {title}.")
+                            } else {
+                                format!("Couldn't switch {title}.")
+                            };
+                            let detail = if unsure {
+                                format!("{} Check the board before trying again.", told(&e, at))
+                            } else {
+                                told(&e, at)
+                            };
+                            a.toast(head, Some(detail), true, cx)
                         }
                         Err(_) => {}
                     });
@@ -857,7 +899,7 @@ impl ModelSwitch {
                 (sub.model, sub.name) = (Some(m.id.clone()).filter(|v| !v.is_empty()), m.name.clone());
             }
         }
-        let say = self.field("What should it do?", (3, 8), window, cx);
+        let say = self.field("What should the sub-chat do?", (3, 8), window, cx);
         if !said.is_empty() {
             say.update(cx, |f, cx| f.set_value(said, window, cx));
         }
@@ -916,7 +958,20 @@ impl ModelSwitch {
                     if let Err(e) = res.as_ref()
                         && at != Landed::Here
                     {
-                        app.update(cx, |a, cx| a.toast("The sub-chat didn't start", Some(told(e, at)), true, cx));
+                        app.update(cx, |a, cx| {
+                            let unsure = matches!(talk::outcome(&Err::<(), _>(e.clone())), talk::Outcome::Unsure);
+                            let head = if unsure {
+                                "Couldn't confirm that the sub-chat started."
+                            } else {
+                                "Couldn't start the sub-chat."
+                            };
+                            let detail = if unsure {
+                                format!("{} Check the board before trying again.", told(e, at))
+                            } else {
+                                told(e, at)
+                            };
+                            a.toast(head, Some(detail), true, cx)
+                        });
                     }
                 },
                 cx,
@@ -992,7 +1047,7 @@ impl ModelSwitch {
                 }
             }
         };
-        [("Sub-chat of", &s.parent), ("Carried on from", &s.from), ("Carried on in", &s.went_to)]
+        [("Sub-chat of", &s.parent), ("Continued from", &s.from), ("Continued in", &s.went_to)]
             .into_iter()
             .filter_map(|(word, k)| known(k).map(|(name, key)| (word, name, key)))
             .collect()
@@ -1050,7 +1105,7 @@ impl ModelSwitch {
                 Some(k) => {
                     row.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.go(k.clone(), window, cx)))
                 }
-                None => row.cursor_default().tooltip(ui::tip_text("This one is in History.")),
+                None => row.cursor_default().tooltip(ui::tip_text("This chat is in History.")),
             }
         });
         let ties: Vec<_> = ties.collect();
@@ -1062,10 +1117,10 @@ impl ModelSwitch {
         let spent = mine.as_ref().is_some_and(|(a, _)| a.spent.is_some());
         let on_now = match mine {
             Some((a, many)) => {
-                let on = if many { format!("On {}", a.name) } else { "On this chat now".into() };
+                let on = if many { format!("Using {}", a.name) } else { "Current model".into() };
                 a.spent.map(|w| format!("{on}. {w}")).unwrap_or(on)
             }
-            None => "On this chat now".into(),
+            None => "Current model".into(),
         };
         let runs = app.runs(s);
         let name = handover::model_name(s, &runs, &app.accounts());
@@ -1089,16 +1144,16 @@ impl ModelSwitch {
             .child(
                 ui::line_btn(t, "ms-keep", 30.)
                     .role(Role::Button)
-                    .aria_label(format!("Keep going with {name}"))
+                    .aria_label(format!("Continue with {name}"))
                     .track_focus(&self.stop(cx))
                     .px(px(12.))
-                    .child("Keep going")
+                    .child("Continue this chat")
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.close(window, cx))),
             );
         let mut rows: Vec<AnyElement> = Vec::new();
         if working {
             rows.push(
-                ui::wrap("A switch waits until this reply is done.")
+                ui::wrap("The model will change after the current reply finishes.")
                     .mt(px(8.))
                     .px(px(8.))
                     .text_size(px(12.))
@@ -1196,8 +1251,8 @@ impl ModelSwitch {
                     .text_color(t.ink)
                     .role(Role::Button)
                     .aria_label(match on {
-                        true if soon => format!("{}, {name}. From the next message", m.name),
-                        true => format!("{}, {name}. On this chat now", m.name),
+                        true if soon => format!("{}, {name}. Next message", m.name),
+                        true => format!("{}, {name}. Current model", m.name),
                         false => format!("{}, {name}. {word}", m.name),
                     })
                     .aria_selected(on)
@@ -1256,11 +1311,12 @@ impl ModelSwitch {
         let app = self.app.read(cx);
         let subs = board::subs_of(&app.snap, AppState::now(), &app.hidden_set(), &s.key);
         let have = (!subs.is_empty()).then(|| {
-            let (need, run) = board::subs_count(subs.iter().copied(), AppState::now());
+            let (need, run, parked) = board::subs_count(subs.iter().copied(), AppState::now());
+            let line = board::subs_line(subs.len(), need, run, parked);
             let row = div()
                 .id("ms-subs")
                 .role(Role::Button)
-                .aria_label(board::subs_line(subs.len(), need, run))
+                .aria_label(line.clone())
                 .h(px(32.))
                 .px(px(8.))
                 .flex()
@@ -1268,7 +1324,7 @@ impl ModelSwitch {
                 .gap(px(10.))
                 .rounded(px(ui::R_ITEM))
                 .child(ui::icon("list", 15., t.ink2))
-                .child(ui::line(board::subs_line(subs.len(), need, run)).flex_1().text_size(px(13.5)).text_color(t.ink))
+                .child(ui::line(line).flex_1().text_size(px(13.5)).text_color(t.ink))
                 .child(ui::icon("chev", 11., t.dim).flex_none());
             let key = s.key.clone();
             ui::focusable_flat(row, t)
@@ -1287,7 +1343,7 @@ impl ModelSwitch {
             let row = div()
                 .id("ms-sub")
                 .role(Role::Button)
-                .aria_label("Start a sub-chat. It works beside this chat, and sits under it on the board")
+                .aria_label("Start a sub-chat. Runs alongside this chat and appears below it on the board")
                 .px(px(8.))
                 .py(px(7.))
                 .flex()
@@ -1301,7 +1357,7 @@ impl ModelSwitch {
                         .min_w_0()
                         .child(div().text_size(px(13.5)).text_color(t.ink).child("Start a sub-chat"))
                         .child(
-                            ui::wrap("Works beside this chat, and sits under it on the board.")
+                            ui::wrap("Runs alongside this chat and appears below it on the board.")
                                 .text_size(px(12.))
                                 .text_color(t.dim),
                         ),
@@ -1337,7 +1393,7 @@ impl ModelSwitch {
                 cx.notify();
             })
         };
-        let said = format!("Account for {}: {name}", self.whose(agent, cx).0);
+        let said = format!("{} account, {name}", self.whose(agent, cx).0);
         let trigger = if let Some(row) = row {
             ui::ghost(t, id.clone(), None, None)
                 .track_focus(&self.stop_in(row, cx))
@@ -1425,8 +1481,8 @@ impl ModelSwitch {
                 None => b,
             };
             b.role(Role::Button)
-                .aria_label(format!("Read the models of {} again", self.whose(g.agent, cx).0))
-                .child("Try again")
+                .aria_label(format!("Reload {} models", self.whose(g.agent, cx).0))
+                .child("Reload models")
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.again(cx)))
         });
         let say = ui::wrap(note).flex_1().text_size(px(12.5)).line_height(relative(1.35)).text_color(t.dim);
@@ -1462,17 +1518,17 @@ impl ModelSwitch {
         let on = self.session(cx).map(|s| s.machine_label.clone()).unwrap_or_default();
         let ask = self.press.trust.as_ref().map(|(f, own)| match step {
             a if Agent::ACP.contains(&a) => {
-                format!("Let {who} work in {f}? {}", crate::trust::acp_says(a, &on, own.as_deref()))
+                format!("Allow {who} to work in {f}? {}", crate::trust::acp_says(a, &on, own.as_deref()))
             }
-            _ => format!("{who} hasn't worked in {f} yet. Let it read and change files there?"),
+            _ => format!("Allow {who} to read and change files and run commands in {f}?"),
         });
         let trust = ask.is_some();
         let say = |text: String, ink| {
             crate::trust::lines(&text).text_size(px(12.5)).line_height(relative(1.4)).text_color(ink)
         };
         let word = match (self.press.sending, trust) {
-            (true, _) => "One moment".to_string(),
-            (_, true) => "Yes, go on".to_string(),
+            (true, _) => "Checking folder access".to_string(),
+            (_, true) => "Allow access and continue".to_string(),
             _ => label,
         };
         let b = ui::primary_btn(t, "ms-go", 34.).px(px(16.)).role(Role::Button).aria_label(word.clone()).child(word);
@@ -1491,17 +1547,17 @@ impl ModelSwitch {
                 div().flex().child(
                     ui::line_btn(t, "ms-other", 30.)
                         .role(Role::Button)
-                        .aria_label("Open that chat")
+                        .aria_label("Open the new chat")
                         .px(px(12.))
-                        .child("Open that chat")
+                        .child("Open the new chat")
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.go(k.clone(), window, cx))),
                 )
             }))
             .children(wait.filter(|_| !self.press.sending).map(|w| {
                 div().flex().flex_col().items_start().child(say(w.to_string(), t.dim)).children(ready.then(|| {
-                    ui::ghost(t, "ms-now", Some("Stop the reply and switch now"), None)
+                    ui::ghost(t, "ms-now", Some("Stop this reply and start the new chat"), None)
                         .role(Role::Button)
-                        .aria_label("Stop the reply and switch now")
+                        .aria_label("Stop this reply and start the new chat")
                         .ml(px(-6.))
                         .underline()
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -1521,7 +1577,7 @@ impl ModelSwitch {
         let bold =
             |w: &'static str| div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink2).child(w);
         let body = match &h.view {
-            None => div().h(px(60.)).flex().items_center().child(small("Reading this chat".into())),
+            None => div().h(px(60.)).flex().items_center().child(small("Preparing the handoff".into())),
             Some(Err(why)) => {
                 div().flex().flex_col().items_start().gap(px(8.)).child(small(why.clone()).text_color(t.bad)).child(
                     ui::line_btn(t, "ms-again", 30.)
@@ -1548,6 +1604,69 @@ impl ModelSwitch {
                             .children(points.iter().map(|p| small(p.clone()).text_color(t.dim)))
                     })
                 };
+                let picked = h.mode.as_deref().unwrap_or("summary");
+                let whole = picked == "whole";
+                let choices_ui = (!p.choices.is_empty()).then(|| {
+                    div().flex().flex_col().gap(px(6.)).children(p.choices.iter().enumerate().map(|(i, ch)| {
+                        let on = ch.available && ch.mode == picked;
+                        let mode_val = ch.mode.clone();
+                        let card = div()
+                            .id(SharedString::from(format!("ms-mode-{i}")))
+                            .p(px(10.))
+                            .rounded(px(ui::R_CTRL))
+                            .border_1()
+                            .border_color(if on { t.accent } else { t.line2 })
+                            .bg(if on { t.bg } else { t.panel2 })
+                            .when(!ch.available, |d| d.opacity(ui::OFF))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.ink)
+                                            .child(ch.label.clone()),
+                                    )
+                                    .when(ch.recommended, |d| {
+                                        d.child(
+                                            div()
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .rounded(px(99.))
+                                                .bg(t.accent.alpha(0.16))
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(t.accent)
+                                                .child("Recommended"),
+                                        )
+                                    })
+                                    .child(div().flex_1())
+                                    .when(on, |d| d.child(ui::icon("check", 13., t.accent))),
+                            )
+                            .child(
+                                ui::wrap(ch.line.clone())
+                                    .text_size(px(12.))
+                                    .line_height(relative(1.35))
+                                    .text_color(t.dim),
+                            )
+                            .children(ch.reason.as_ref().filter(|_| !ch.available).map(|why| {
+                                ui::wrap(why.clone()).text_size(px(12.)).line_height(relative(1.35)).text_color(t.bad)
+                            }));
+                        if ch.available && !self.press.sending {
+                            card.cursor_pointer().on_click(
+                                cx.listener(move |this, _: &ClickEvent, _, cx| this.use_mode(mode_val.clone(), cx)),
+                            )
+                        } else {
+                            card
+                        }
+                    }))
+                });
                 div()
                     .flex()
                     .flex_col()
@@ -1569,12 +1688,19 @@ impl ModelSwitch {
                     }))
                     .children(only)
                     .children(self.effort_row(t, bold("Effort"), cx))
-                    .child(small(p.line(&h.name)))
-                    .child(self.boxed(t, "Note", &h.note))
+                    .children(choices_ui)
+                    .when(p.choices.is_empty(), |d| d.child(small(p.line(&h.name))))
+                    .when(!whole, |d| d.child(self.boxed(t, "Handoff note", &h.note)))
                     .children(self.say.as_ref().map(|f| self.boxed(t, "What to do next", f)))
-                    .children(list("Doesn't carry over", &p.lost))
-                    .children(list("Carries over", &p.carries))
-                    .child(small("This chat stays as it is, and you can come back to it.".into()).text_color(t.dim))
+                    .children(list("What the new chat won't have", &p.lost))
+                    .children(list("What the new chat receives", &p.carries))
+                    .child(
+                        small(
+                            "Your original chat stays in History. Its current reply may stop if you switch immediately. You can return to it later."
+                                .into(),
+                        )
+                        .text_color(t.dim),
+                    )
             }
         };
         div()
@@ -1582,7 +1708,7 @@ impl ModelSwitch {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(self.head(t, Some(h.agent), format!("Switch to {}", h.name), cx).ml(px(-6.)))
+            .child(self.head(t, Some(h.agent), format!("Continue with {} in a new chat", h.name), cx).ml(px(-6.)))
             .child(body)
     }
 
@@ -1640,7 +1766,7 @@ impl ModelSwitch {
                 }
                 cx.notify();
             }));
-        let place = format!("On {}, in {}.", s.machine_label, s.folder);
+        let place = format!("Runs on {} in {}.", s.machine_label, s.folder);
         // (under a chat paid per use also a single account: both can have a model of the same name)
         let sure = handover::agent_of(s, &self.app.read(cx).accounts()) != Agent::Silk
             && self.app.read(cx).snap.machine(&s.machine).is_some_and(|m| handover::is_known(m, s));
@@ -1660,7 +1786,7 @@ impl ModelSwitch {
             .flex_col()
             .gap(px(12.))
             .child(self.head(t, None, "Start a sub-chat".into(), cx).ml(px(-6.)))
-            .children(self.say.as_ref().map(|f| self.boxed(t, "Its task", f)))
+            .children(self.say.as_ref().map(|f| self.boxed(t, "Task for the sub-chat", f)))
             .child(
                 div()
                     .flex()
@@ -1677,7 +1803,9 @@ impl ModelSwitch {
                 row.children(spent.map(|w| ui::line(w).flex_1().text_size(px(12.)).text_color(t.bad)))
             }))
             .child(
-                ui::wrap(format!("{place} It knows only what you write here."))
+                ui::wrap(format!(
+                    "{place} The sub-chat starts with your task in the same folder. It doesn't receive this chat's conversation. It can read files and instructions available to the selected agent."
+                ))
                     .text_size(px(12.5))
                     .line_height(relative(1.45))
                     .text_color(t.dim),
@@ -1692,7 +1820,7 @@ impl ModelSwitch {
             .flex_col()
             .items_start()
             .gap(px(10.))
-            .child(self.head(t, None, "Switch it in its own terminal".into(), cx).ml(px(-6.)))
+            .child(self.head(t, None, "Change the model in the chat's terminal".into(), cx).ml(px(-6.)))
             .child(ui::wrap(why.to_string()).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.ink2))
             .child(
                 ui::wrap(command.to_string())
@@ -1708,9 +1836,9 @@ impl ModelSwitch {
             .child(
                 ui::line_btn(t, "ms-copy", 30.)
                     .role(Role::Button)
-                    .aria_label("Copy the command")
+                    .aria_label("Copy command")
                     .child(ui::icon("copy", 12., t.dim))
-                    .child("Copy")
+                    .child("Copy command")
                     .on_click(move |_: &ClickEvent, _, cx| {
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()))
                     }),
@@ -1728,14 +1856,14 @@ impl ModelSwitch {
         let foot = match &self.step {
             Step::Hand(h) if matches!(h.view, Some(Ok(_))) => Some(self.foot(
                 &t,
-                format!("Switch to {}", h.name),
+                format!("Start new chat with {}", h.name),
                 !asks && unlisted.is_none(),
                 if unlisted.is_some() {
                     None
                 } else if asks {
-                    Some("This chat is asking something. Answer it first.")
+                    Some("Answer the current question before switching.")
                 } else {
-                    working.then_some("Switches when this reply is done.")
+                    working.then_some("The new chat will start after this reply finishes.")
                 },
                 |this, trust, now, window, cx| this.send_hand(trust, now, window, cx),
                 cx,
@@ -1770,7 +1898,7 @@ impl ModelSwitch {
             div()
                 .id("ms-panel")
                 .role(Role::Dialog)
-                .aria_label("Model and sub-chats")
+                .aria_label("Models and sub-chats")
                 .track_focus(&self.focus)
                 .key_context("Board ModelSwitch")
                 .on_action(cx.listener(|this, _: &crate::view::Next, window, cx| this.step_to(1, window, cx)))
@@ -1874,10 +2002,11 @@ fn answered(
 /// A failure in a notice, away from the page that could show the question.
 fn told(e: &CoreError, at: Landed) -> String {
     let (first, then) = match e {
-        CoreError::Trust { folder_shown, .. } => {
-            (format!("It needs your OK to work in {folder_shown}."), "Open the panel again to answer.")
-        }
-        e => (e.to_string(), "What you wrote is still in the panel."),
+        CoreError::Trust { folder_shown, .. } => (
+            format!("Permission is needed to work in {folder_shown}."),
+            "Reopen Models and sub-chats to review the request.",
+        ),
+        e => (e.to_string(), "Your draft is still in the panel. Reopen it to review or retry."),
     };
     if at == Landed::Left { format!("{first} {then}") } else { first }
 }
@@ -1885,9 +2014,9 @@ fn told(e: &CoreError, at: Landed) -> String {
 fn too_long(say: &str, note: Option<&str>) -> Option<String> {
     let over = |v: &str, max: usize| v.chars().count() > max;
     if over(say, handover::SAY_MAX) {
-        Some("What you wrote is too long. Shorten it to 18,000 characters.".into())
+        Some("Shorten your message to 18,000 characters or fewer.".into())
     } else if note.is_some_and(|n| over(n, handover::NOTE_MAX)) {
-        Some("The note is too long. Shorten it to 100,000 characters.".into())
+        Some("Shorten the handoff note to 100,000 characters or fewer.".into())
     } else {
         None
     }
@@ -1901,7 +2030,7 @@ impl Render for ModelSwitch {
         let app = self.app.read(cx);
         let runs = app.runs(s);
         let name = handover::model_name(s, &runs, &app.accounts());
-        let tip = format!("Runs on {}. Switch models or start a sub-chat", runs.name());
+        let tip = format!("Runs on {}. Change the model or agent, or start a sub-chat", runs.name());
         let busy = self.key.as_ref().is_some_and(|k| app.busy.contains(&format!("{k}:relaunch")));
         if self.open && self.press.sending && matches!(self.step, Step::List) && !busy {
             // the switch inside one provider was taken (or refused, with its reason in a toast)
@@ -1925,7 +2054,7 @@ impl Render for ModelSwitch {
             .text_color(t.ink)
             .cursor_pointer()
             .role(Role::Button)
-            .aria_label(format!("Model: {name}. Switch models or start a sub-chat"))
+            .aria_label(format!("Model: {name}. Change the model or agent, or start a sub-chat"))
             .aria_expanded(open)
             .hover(move |s| s.bg(hover))
             .child(au::outline_mark(&t, runs, 15., t.ink2))
@@ -1965,7 +2094,7 @@ impl Render for ModelSwitch {
 
 /// What happens to the chat when a model of this group is picked.
 fn keeps(g: &Group) -> &'static str {
-    if g.same { "Keeps the whole chat" } else { "Reads the transcript first" }
+    if g.same { "Keeps this chat's history" } else { "Starts a new chat with a note" }
 }
 
 #[cfg(test)]
@@ -2203,7 +2332,7 @@ mod tests {
             assert_eq!(on(s, Agent::Claude, cx).as_deref(), Some("work"));
             // signed out since: it doesn't go out on another one
             s.app.update(cx, |a, _| a.snap.machines[0].accounts.retain(|x| x.id != "work"));
-            assert!(s.lists_it(cx).unwrap_err().0.starts_with("The account you picked"));
+            assert!(s.lists_it(cx).unwrap_err().0.starts_with("This account is unavailable"));
             // a switch says the account too
             s.back(window, cx);
             let g = s.groups(cx).into_iter().find(|g| g.agent == Agent::Claude).unwrap();
@@ -2237,9 +2366,9 @@ mod tests {
     #[gpui::test]
     fn a_chat_whose_account_is_gone_reads_the_transcript_first(cx: &mut gpui::TestAppContext) {
         for (chat, word) in [
-            (serde_json::json!({}), "Keeps the whole chat"),
-            (serde_json::json!({"account": "gone"}), "Reads the transcript first"),
-            (serde_json::json!({"agent": "newagent"}), "Reads the transcript first"),
+            (serde_json::json!({}), "Keeps this chat's history"),
+            (serde_json::json!({"account": "gone"}), "Starts a new chat with a note"),
+            (serde_json::json!({"agent": "newagent"}), "Starts a new chat with a note"),
         ] {
             let w = open(chat, cx);
             w.update(cx, |s, window, cx| {
@@ -2341,9 +2470,9 @@ mod tests {
             let ok = |s: &ModelSwitch, cx: &App| s.lists_it(cx).map_err(|e| e.0);
             assert_eq!(ok(s, cx), Ok(()));
             s.use_account(Agent::Codex, "codex-2".into(), cx);
-            assert!(ok(s, cx).unwrap_err().starts_with("Checking"), "its list is on the way");
+            assert!(ok(s, cx).unwrap_err().starts_with("Loading models"), "its list is on the way");
             s.got_list((Agent::Codex, "codex-2".into()), Some(codex_list(&["gpt-6-luna"])));
-            assert!(ok(s, cx).unwrap_err().starts_with("codex-2 doesn't list"));
+            assert!(ok(s, cx).unwrap_err().contains("isn't available with codex-2"));
             s.lists.insert((Agent::Codex, "codex-2".into()), None);
             assert!(s.lists_it(cx).unwrap_err().1, "nobody knows what it has: that can be asked again");
             s.got_list((Agent::Codex, "codex-2".into()), Some(codex_list(&["gpt-6-luna"])));
@@ -2403,7 +2532,7 @@ mod tests {
             assert_eq!(gone, Landed::Gone);
             assert_eq!(
                 (told(&refused(), Landed::Left), told(&refused(), gone)),
-                ("No. What you wrote is still in the panel.".into(), "No.".into())
+                ("No. Your draft is still in the panel. Reopen it to review or retry.".into(), "No.".into())
             );
             assert!(s.open && s.said(cx) == "Second");
             s.back(window, cx);

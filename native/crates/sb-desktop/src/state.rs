@@ -58,7 +58,7 @@ pub enum SignInState {
 }
 
 /// Why a sign-in that did open came to nothing.
-pub const UNFINISHED: &str = "Sign-in didn't finish";
+pub const UNFINISHED: &str = "Sign-in didn't finish. Check the terminal and try again.";
 
 /// What a computer said when it was asked about its default account. The list leaves that account out where it's the
 /// only one, so this is the only place its sign-in shows.
@@ -642,7 +642,7 @@ pub enum AppEvent {
         account: String,
         /// The sign-in try it belongs to (0 for a sign-out).
         attempt: u64,
-        /// The window for several computers asked for it (agents_win.rs) and shows it: no tab opens.
+        /// The window Install & sign in asked for it (agents_win.rs) and shows it: no tab opens.
         far: bool,
     },
     /// From History: an Antigravity or OpenCode chat the board no longer has. Its page opens all the same.
@@ -795,6 +795,8 @@ pub enum BusyRetry {
     Continue {
         key: String,
         to: String,
+        mode: Option<String>,
+        request_id: String,
     },
     /// v2, the flags drawer: relaunch with this body (the plan's {model, effort, flags}).
     Relaunch {
@@ -816,7 +818,34 @@ pub struct TrustAsk {
 }
 
 pub enum TrustRetry {
-    Continue { key: String, to: String, when: Option<&'static str> },
+    Continue { key: String, to: String, when: Option<&'static str>, mode: Option<String>, request_id: String },
+}
+
+/// Choice dialog before moving a chat to another computer: "Send a summary" vs "Send the whole chat".
+pub struct MoveAsk {
+    pub key: String,
+    pub to: String,
+    pub src_label: String,
+    pub dst_label: String,
+    pub title: String,
+    pub preview: Option<Result<sb_core::handover::Preview, String>>,
+    pub mode: String,
+    pub request_id: String,
+}
+
+impl MoveAsk {
+    fn accepts(&self, id: &str) -> bool {
+        self.request_id == id && self.preview.is_none()
+    }
+
+    /// True only once preview has arrived and allows sending (or preview failed and fallback summary is offered).
+    /// Shared by both the button and the Enter key so Enter never submits before preview finishes.
+    pub fn can_send(&self) -> bool {
+        self.preview.as_ref().is_some_and(|r| match r {
+            Ok(p) => p.can_send(),
+            Err(_) => true,
+        })
+    }
 }
 
 impl BusyAsk {
@@ -896,6 +925,8 @@ pub struct AppState {
     pub busy_ask: Option<BusyAsk>,
     /// A move to a folder Claude was never let into: asked before it is sent again.
     pub trust_ask: Option<TrustAsk>,
+    /// Summary vs whole-chat choice before moving a chat to another computer (#966).
+    pub move_ask: Option<MoveAsk>,
     /// v2: the New sheet's memory (last used, presets) and the flags the server passes; fetched when the sheet opens.
     pub prefs: Option<ApiPrefs>,
     /// The models the machines' Claude Code takes (GET /api/models), read with the prefs; None from an older server.
@@ -907,7 +938,7 @@ pub struct AppState {
     pub settings_win: Option<gpui::AnyWindowHandle>,
     pub about_win: Option<gpui::AnyWindowHandle>,
     pub accounts_win: Option<gpui::AnyWindowHandle>,
-    /// The window that sets an agent up on several computers.
+    /// The window Install & sign in.
     pub agents_win: Option<gpui::AnyWindowHandle>,
     /// GET /api/accounts as last read (the signed-in states), why the last read failed, and when it was read.
     pub accounts_list: Option<sb_core::accounts::ApiAccounts>,
@@ -1079,6 +1110,33 @@ pub fn init_for_test(cx: &mut App) -> Entity<AppState> {
     AppState::init(cx)
 }
 
+/// A core whose server is a stand-in on this computer: `answer` gives the reply to a path.
+#[cfg(test)]
+pub fn core_for_test(answer: fn(&str) -> &'static str) -> Arc<Core> {
+    use std::io::{BufRead, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let mut r = std::io::BufReader::new(s);
+            let (mut first, mut line) = (String::new(), String::new());
+            let _ = r.read_line(&mut first);
+            while r.read_line(&mut line).is_ok_and(|n| n > 2) {
+                line.clear();
+            }
+            // (the app asks for this first, and takes it for a server by these counts)
+            let body = match first.split(' ').nth(1).unwrap_or_default() {
+                "/api/summary" => r#"{"sessions":0,"running":0,"cold":0,"online":0,"machines":0}"#,
+                path => answer(path),
+            };
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = r.get_mut().write_all((head + body).as_bytes());
+        }
+    });
+    let none = std::env::temp_dir().join("sb-desktop-tests-none").display().to_string();
+    Arc::new(Core::new(sb_core::CoreConfig { servers: vec![base], cache_dir: Some(none), user_agent: None }))
+}
+
 impl AppState {
     /// Builds the state from the disk cache (no network), installs it as a global and starts the refresh and tick loops.
     pub fn init(cx: &mut App) -> Entity<AppState> {
@@ -1161,6 +1219,7 @@ impl AppState {
                 tabs_sending: false,
                 busy_ask: None,
                 trust_ask: None,
+                move_ask: None,
                 prefs: None,
                 models: None,
                 browser_win: None,
@@ -1716,6 +1775,28 @@ impl AppState {
         self.settings.notify != Some(false)
     }
 
+    /// Whether notifications and badges include sub-chats (off by default).
+    pub fn sub_notify_on(&self) -> bool {
+        self.prefs.as_ref().and_then(|p| p.sub_notify).unwrap_or(self.snap.sub_notify)
+    }
+
+    /// Per-provider "Never ask me before using <provider>" (on by default when the server knows it).
+    pub fn never_ask_for(&self, agent: sb_core::accounts::Agent) -> Option<bool> {
+        self.prefs.as_ref()?.never_ask_for(agent.key())
+    }
+
+    /// Saves one provider's "Never ask me before using <provider>" choice to the server.
+    pub fn set_never_ask(&mut self, agent: sb_core::accounts::Agent, on: bool, cx: &mut Context<Self>) {
+        if self.needs_home(cx) {
+            return;
+        }
+        if let Some(p) = &mut self.prefs {
+            p.set_never_ask(agent.key(), on);
+        }
+        self.save_prefs(serde_json::json!({"never_ask": {agent.key(): on}}), None, cx);
+        cx.notify();
+    }
+
     /// Closing a chat's tab also stops the chat: only when the person turned it on (Settings > Terminal).
     pub fn close_stops_on(&self) -> bool {
         tab_close_stops(self.settings.close_stops)
@@ -1995,7 +2076,12 @@ impl AppState {
                         s.close_setup(&m, &id, cx);
                         s.toast("Fixed. New chats there get those tools", None, false, cx);
                     }
-                    Err(e) => s.toast("Couldn't fix it", Some(e.to_string()), true, cx),
+                    Err(e) => s.toast(
+                        "Couldn't repair the tools on this computer.",
+                        Some(format!("{e} Check the connection and try again.")),
+                        true,
+                        cx,
+                    ),
                 }
             });
         })
@@ -2053,7 +2139,12 @@ impl AppState {
                         }
                         s.refresh_in(Duration::from_millis(400), cx);
                     }
-                    Err(e) => s.toast("It already started", Some(e.to_string()), false, cx),
+                    Err(e) => s.toast(
+                        "Couldn't cancel the task.",
+                        Some(format!("{e} Check its status before trying again.")),
+                        true,
+                        cx,
+                    ),
                 }
                 cx.notify();
             });
@@ -2087,7 +2178,12 @@ impl AppState {
                         s.jobs.retain(|j| j.id != id);
                         s.act_when(act, &key, Some("now"), cx);
                     }
-                    Err(e) => s.toast("It already started", Some(e.to_string()), false, cx),
+                    Err(e) => s.toast(
+                        "Couldn't cancel the task.",
+                        Some(format!("{e} Check its status before trying again.")),
+                        true,
+                        cx,
+                    ),
                 }
                 cx.notify();
             });
@@ -2115,7 +2211,14 @@ impl AppState {
         self.asks_from = from;
         let Some(list) = &self.snap.alerts else { return };
         let now = Self::now();
-        let waits = self.snap.sessions().iter().filter(|s| s.needs_you(now)).map(|s| s.key.clone()).collect();
+        let sub_notify = self.sub_notify_on();
+        let waits = self
+            .snap
+            .sessions()
+            .iter()
+            .filter(|s| s.needs_you(now) && (sub_notify || s.parent.is_none()))
+            .map(|s| s.key.clone())
+            .collect();
         let step = self.alerts.step(list, from, own, &waits);
         for tag in &step.gone {
             cx.dismiss_system_notification(tag);
@@ -2124,14 +2227,16 @@ impl AppState {
             return;
         }
         for a in &step.new {
-            if self.is_hidden(&a.key()) {
+            if self.is_hidden(&a.key())
+                || (!sub_notify && self.snap.session(&a.key()).is_some_and(|s| s.parent.is_some()))
+            {
                 continue;
             }
             self.alerts.posted(a);
             cx.show_system_notification(SystemNotification {
                 tag: a.key().into(),
                 title: a.title.clone().into(),
-                body: format!("{}: {}", a.on, a.text).into(),
+                body: format!("{} · {}", a.text, a.on).into(),
                 actions: vec![],
             });
         }
@@ -2145,12 +2250,14 @@ impl AppState {
     /// spell: a chat that drops out of "needs you" for a poll and comes back has nothing new to say.
     fn notify_needs(&mut self, cx: &mut Context<Self>) {
         let now = Self::now();
+        let sub_notify = self.sub_notify_on();
         let current: HashSet<String> = self
             .snap
             .sessions()
             .into_iter()
             // Parked chats (waiting more than a day) neither count nor notify.
-            .filter(|s| !s.stale && !self.is_hidden(&s.key) && s.needs_you(now))
+            // Sub-chats do not notify unless "Notify me about sub-chats too" is on.
+            .filter(|s| !s.stale && !self.is_hidden(&s.key) && s.needs_you(now) && (sub_notify || s.parent.is_none()))
             .filter(|s| !self.asks_from || s.lamp(now) == sb_core::Lamp::Held)
             .map(|s| s.key.clone())
             .collect();
@@ -2180,9 +2287,9 @@ impl AppState {
             let Some(s) = self.snap.session(key) else { continue };
             // A sent task says so first: it is not a chat the person started, and they may not know its name.
             let (title, body) = if s.is_sent() {
-                ("A task Claude sent is waiting".to_string(), format!("{}, on {}", s.topic, s.machine_label))
+                ("A sub-chat needs you".to_string(), format!("{} on {}", s.topic, s.machine_label))
             } else {
-                (s.topic.clone(), format!("{}, on {}", s.phrase(now), s.machine_label))
+                (s.topic.clone(), format!("{} on {}", s.phrase(now), s.machine_label))
             };
             cx.show_system_notification(SystemNotification {
                 tag: key.clone().into(),
@@ -2290,7 +2397,9 @@ impl AppState {
         let Some(w) = when else { return };
         match ask.retry {
             BusyRetry::Act { id, key } => self.act_when(id, &key, Some(w), cx),
-            BusyRetry::Continue { key, to } => self.continue_when(&key, &to, Some(w), cx),
+            BusyRetry::Continue { key, to, mode, request_id } => {
+                self.continue_when(&key, &to, Some(w), mode, request_id, cx)
+            }
             BusyRetry::Relaunch { key, body } => self.relaunch(&key, body, Some(w), cx),
         }
     }
@@ -2458,7 +2567,12 @@ impl AppState {
                 match talk::outcome(&res) {
                     Outcome::Done => {}
                     Outcome::Refused(why) => st.toast(why, None, true, cx),
-                    Outcome::Unsure => st.toast("Switchboard can't tell if it stopped.", None, true, cx),
+                    Outcome::Unsure => st.toast(
+                        "Switchboard couldn't confirm that the chat stopped. Check the chat before trying again.",
+                        None,
+                        true,
+                        cx,
+                    ),
                 }
                 st.refresh_in(Duration::from_millis(600), cx);
                 cx.notify();
@@ -2692,7 +2806,7 @@ impl AppState {
         self.setup_run_for(machine, agent, op, anyway, false, cx)
     }
 
-    /// `far`: for the window for several computers, which shows what comes of it itself. Every answer carries the mark
+    /// `far`: for the window Install & sign in, which shows what comes of it itself. Every answer carries the mark
     /// of its own request, so two that are on their way at once can't be mixed up.
     fn setup_run_for(
         &mut self,
@@ -2745,7 +2859,7 @@ impl AppState {
         );
     }
 
-    /// Install or Update for the window for several computers. `again`: the last try's link dropped, so that computer
+    /// Install or Update for the window Install & sign in. `again`: the last try's link dropped, so that computer
     /// says first which version it has. False when it's open already, somewhere else.
     pub fn far_run(
         &mut self,
@@ -2767,15 +2881,15 @@ impl AppState {
         true
     }
 
-    /// A sign-in for the window for several computers: its page opens in the browser here. False when one is open
+    /// A sign-in for the window Install & sign in: its page opens in the browser here. False when one is open
     /// already, somewhere else.
     pub fn far_sign_in(&mut self, machine: &str, a: &sb_core::accounts::Account, cx: &mut Context<Self>) -> bool {
-        let agy = a.agent == Agent::Antigravity;
-        if if agy { self.acp_signing(machine, a.agent) } else { self.sign_in_waiting(machine, &a.id) } {
+        let acp = a.agent.is_acp();
+        if if acp { self.acp_signing(machine, a.agent) } else { self.sign_in_waiting(machine, &a.id) } {
             return false;
         }
-        if agy {
-            self.acp_sign_in(machine.to_string(), Agent::Antigravity, true, cx);
+        if acp {
+            self.acp_sign_in(machine.to_string(), a.agent, true, cx);
         } else {
             self.start_sign_in_for(machine.to_string(), a, Some("device"), true, cx);
         }
@@ -2971,7 +3085,7 @@ impl AppState {
                             let topic = title.as_deref().map(|t| names::split(t).0.to_string());
                             st.start_job(&jid, JobKind::Compact, Some(key), &label, &label, title, topic, cx)
                         }
-                        None => st.toast("Compacting didn't start. Try again in a moment.", None, true, cx),
+                        None => st.toast("Couldn't start the summary. Wait a moment and try again.", None, true, cx),
                     },
                     Err(e) => st.toast(e.to_string(), None, true, cx),
                 }
@@ -3026,6 +3140,17 @@ impl AppState {
             default_usage: self.usage.as_ref().and_then(|u| u.account.as_ref()),
         };
         sb_core::accounts::build(&src, Self::now())
+    }
+
+    /// Every account for the top-right usage chip and its panel: Claude, Codex, Silk Compute, plus any enabled
+    /// Antigravity, OpenCode and GitHub Copilot rows installed on the computers.
+    pub fn accounts_all(&self) -> Vec<sb_core::accounts::Account> {
+        let mut all = self.accounts();
+        let enabled = |agent: sb_core::accounts::Agent| {
+            self.acp_chats(agent).unwrap_or_else(|| self.snap.machines.iter().any(|m| m.acp(agent).is_some()))
+        };
+        all.extend(sb_core::accounts::acp_rows(&self.snap.machines, enabled, Self::now()));
+        all
     }
 
     /// What a chat of the board runs on: whose icon it shows.
@@ -3959,7 +4084,12 @@ impl AppState {
                         st.snap.budget = Some(b);
                         st.edits += 1;
                     }
-                    Err(e) => st.toast("Couldn't change the budget", Some(e.to_string()), true, cx),
+                    Err(e) => st.toast(
+                        "Couldn't save the budget change.",
+                        Some(format!("{e} Check the current budget before trying again.")),
+                        true,
+                        cx,
+                    ),
                 }
                 cx.notify();
             },
@@ -3999,7 +4129,12 @@ impl AppState {
                         st.settle_limits();
                         st.edits += 1;
                     }
-                    Err(e) => st.toast("Couldn't change that", Some(e.to_string()), true, cx),
+                    Err(e) => st.toast(
+                        "Couldn't update the scheduled task.",
+                        Some(format!("{e} Check the task and try again.")),
+                        true,
+                        cx,
+                    ),
                 }
                 st.refresh(cx);
                 cx.notify();
@@ -4059,7 +4194,7 @@ impl AppState {
                         st.group_waiting.clear();
                         let back = st.groups_server.clone();
                         st.snap.regroup(back);
-                        st.toast("The tab group change didn't save", Some(e.to_string()), true, cx);
+                        st.toast("Couldn't save the tab group.", Some(format!("{e} Try again.")), true, cx);
                         st.refresh_in(Duration::from_millis(200), cx);
                     }
                 }
@@ -4252,7 +4387,8 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         let Some(s) = self.snap.session(key) else {
-            return cx.defer(move |cx| done(Err("This chat isn't in the list anymore.".into()), cx));
+            let msg = "This chat is no longer on the board. Look for it in History.";
+            return cx.defer(move |cx| done(Err(msg.into()), cx));
         };
         let (machine, sid) = (s.machine.clone(), s.sid.clone());
         let busy = format!("{key}:link");
@@ -4318,13 +4454,94 @@ impl AppState {
         );
     }
 
-    /// Continue on another machine: a handoff here, then a new chat there in its Claude folder.
+    /// Continue on another machine: opens the Summary vs Whole chat chooser and previews context size first.
     pub fn continue_on(&mut self, key: &str, to: &str, cx: &mut Context<Self>) {
-        self.continue_when(key, to, None, cx)
+        let Some(s) = self.snap.session(key) else { return };
+        if !self.snap.features.iter().any(|f| f == sb_core::handover::MOVE_WHOLE) {
+            self.toast("Update Switchboard on your home computer before moving a chat.", None, true, cx);
+            return;
+        }
+        let preview_id = sb_core::talk::new_id();
+        let dst_label = self.snap.label_of(to).unwrap_or_else(|| to.to_string());
+        self.move_ask = Some(MoveAsk {
+            key: key.to_string(),
+            to: to.to_string(),
+            src_label: s.machine_label.clone(),
+            dst_label,
+            title: s.title.clone(),
+            preview: None,
+            mode: "summary".to_string(),
+            request_id: preview_id.clone(),
+        });
+        let req = ContinueRequest {
+            machine: s.machine.clone(),
+            sid: s.sid.clone(),
+            to: to.to_string(),
+            folder: String::new(),
+            create: false,
+            when: None,
+            trust: false,
+            mode: None,
+            preview: true,
+            request_id: None,
+        };
+        let key_s = key.to_string();
+        let to_s = to.to_string();
+        cx.notify();
+        self.call(
+            cx,
+            move |core| core.continue_preview(&req),
+            move |st, res, cx| {
+                if let Some(ask) = &mut st.move_ask
+                    && ask.key == key_s
+                    && ask.to == to_s
+                    && ask.accepts(&preview_id)
+                {
+                    match res {
+                        Ok(p) => {
+                            ask.mode = p.default_mode();
+                            ask.preview = Some(Ok(p));
+                        }
+                        Err(e) => ask.preview = Some(Err(e.to_string())),
+                    }
+                    cx.notify();
+                }
+            },
+        );
     }
 
-    pub fn continue_when(&mut self, key: &str, to: &str, when: Option<&'static str>, cx: &mut Context<Self>) {
-        self.continue_with(key, to, when, false, cx)
+    pub fn pick_move_mode(&mut self, mode: String, cx: &mut Context<Self>) {
+        if let Some(ask) = &mut self.move_ask {
+            ask.mode = mode;
+            cx.notify();
+        }
+    }
+
+    pub fn cancel_move(&mut self, cx: &mut Context<Self>) {
+        self.move_ask = None;
+        cx.notify();
+    }
+
+    pub fn confirm_move(&mut self, cx: &mut Context<Self>) {
+        let Some(ask) = self.move_ask.take() else { return };
+        if !ask.can_send() {
+            self.move_ask = Some(ask);
+            return;
+        }
+        let mode = Some(ask.mode);
+        self.continue_with(&ask.key, &ask.to, None, false, mode, ask.request_id, cx);
+    }
+
+    pub fn continue_when(
+        &mut self,
+        key: &str,
+        to: &str,
+        when: Option<&'static str>,
+        mode: Option<String>,
+        request_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.continue_with(key, to, when, false, mode, request_id, cx)
     }
 
     /// The user's answer to a need "trust": yes sends the move again with `trust: true`; no (None) drops it.
@@ -4335,11 +4552,23 @@ impl AppState {
             return;
         }
         match ask.retry {
-            TrustRetry::Continue { key, to, when } => self.continue_with(&key, &to, when, true, cx),
+            TrustRetry::Continue { key, to, when, mode, request_id } => {
+                self.continue_with(&key, &to, when, true, mode, request_id, cx)
+            }
         }
     }
 
-    fn continue_with(&mut self, key: &str, to: &str, when: Option<&'static str>, trust: bool, cx: &mut Context<Self>) {
+    #[allow(clippy::too_many_arguments)]
+    fn continue_with(
+        &mut self,
+        key: &str,
+        to: &str,
+        when: Option<&'static str>,
+        trust: bool,
+        mode: Option<String>,
+        request_id: String,
+        cx: &mut Context<Self>,
+    ) {
         let Some(s) = self.snap.session(key) else { return };
         let busy = format!("{key}:continue");
         if !self.busy.insert(busy.clone()) {
@@ -4353,6 +4582,9 @@ impl AppState {
             create: false,
             when: when.map(str::to_string),
             trust,
+            mode: mode.clone(),
+            preview: false,
+            request_id: Some(request_id.clone()),
         };
         let to_s = to.to_string();
         let src = s.machine_label.clone();
@@ -4372,15 +4604,19 @@ impl AppState {
                         st.start_job(&jid, JobKind::Continue, Some(key), &dst, &src, Some(title), Some(name), cx);
                     }
                     Ok(None) => st.toast("Sent", None, false, cx),
-                    Err(CoreError::Busy { message, busy }) => {
-                        st.ask_busy("Move it", message, busy, BusyRetry::Continue { key, to: to_s }, cx)
-                    }
+                    Err(CoreError::Busy { message, busy }) => st.ask_busy(
+                        "Move it",
+                        message,
+                        busy,
+                        BusyRetry::Continue { key, to: to_s, mode, request_id },
+                        cx,
+                    ),
                     Err(CoreError::Trust { folder_shown, declined, .. }) => {
                         st.trust_ask = Some(TrustAsk {
                             shown: folder_shown,
                             declined,
                             on: dst,
-                            retry: TrustRetry::Continue { key, to: to_s, when },
+                            retry: TrustRetry::Continue { key, to: to_s, when, mode, request_id },
                         });
                     }
                     Err(e) => st.toast(e.to_string(), None, true, cx),
@@ -4428,7 +4664,9 @@ impl AppState {
                             cx.emit(AppEvent::Relaunching { key });
                         }
                         None => st.toast(
-                            r.error.unwrap_or_else(|| "Switchboard couldn't relaunch it.".into()),
+                            r.error.unwrap_or_else(|| {
+                                "Switchboard couldn't restart the chat. Check its terminal before trying again.".into()
+                            }),
                             None,
                             true,
                             cx,
@@ -4581,7 +4819,9 @@ impl AppState {
                     return core.start_asleep(&machine, &sid, way);
                 }
                 match core.act(&machine, verb, &sid, None)? {
-                    None => Err(CoreError::Bad("The server started it but didn't say which job it is.".into())),
+                    None => Err(CoreError::Bad(
+                        "The server started the task but didn't return its ID. Check the board before starting it again.".into(),
+                    )),
                     job => Ok(job),
                 }
             },
@@ -5245,6 +5485,93 @@ mod list_tests {
             assert_eq!(look(s, serde_json::Value::Null, Some(true)), (false, 1), "the home computer is away");
             assert_eq!(look(s, serde_json::json!([]), Some(true)), (true, 0), "back, and not listed yet");
             assert!(s.alerts.heard().contains("studio:a"));
+        });
+    }
+
+    #[gpui::test]
+    fn sub_chats_do_not_notify_on_desktop_unless_sub_notify_is_on(cx: &mut TestAppContext) {
+        let app = cx.update(init_for_test);
+        app.update(cx, |s, cx| {
+            let mk = |sub_notify: Option<bool>| {
+                let raw = serde_json::json!({
+                    "prefs": {"sub_notify": sub_notify},
+                    "machines": [{"name": "studio", "label": "Studio", "online": true, "sessions": [
+                        {"sid": "p1", "title": "Parent", "kind": "background", "status": "idle", "activity": "quiet",
+                         "active": AppState::now() - 60.},
+                        {"sid": "c1", "title": "Sub", "kind": "background", "status": "waiting", "activity": "needs",
+                         "active": AppState::now() - 60., "parent": {"machine": "studio", "sid": "p1"}}
+                    ]}]
+                });
+                sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), AppState::now())
+            };
+            s.snap = mk(None);
+            s.prefs = None;
+            s.notify_needs(cx);
+            assert_eq!(s.needs.as_ref().map_or(0, |n| n.len()), 0, "sub-chat ignored by default");
+            s.snap = mk(Some(false));
+            s.prefs = Some(serde_json::from_str(r#"{"sub_notify": false}"#).unwrap());
+            s.notify_needs(cx);
+            assert_eq!(s.needs.as_ref().map_or(0, |n| n.len()), 0, "still ignored when off");
+            s.snap = mk(Some(true));
+            s.prefs = Some(serde_json::from_str(r#"{"sub_notify": true}"#).unwrap());
+            s.notify_needs(cx);
+            assert_eq!(s.needs.as_ref().map_or(0, |n| n.len()), 1, "notifies when turned on");
+        });
+    }
+
+    #[gpui::test]
+    fn old_server_never_receives_a_move_preview(cx: &mut TestAppContext) {
+        let app = cx.update(init_for_test);
+        app.update(cx, |s, cx| {
+            s.snap = waiting(serde_json::json!([]));
+            s.continue_on("studio:a", "laptop", cx);
+            assert!(s.move_ask.is_none());
+            assert!(s.busy.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn enter_cannot_submit_move_before_preview_finishes(cx: &mut TestAppContext) {
+        let app = cx.update(init_for_test);
+        app.update(cx, |s, cx| {
+            let ask = MoveAsk {
+                key: "studio:a".into(),
+                to: "laptop".into(),
+                src_label: "Studio".into(),
+                dst_label: "Laptop".into(),
+                title: "Lights".into(),
+                preview: None,
+                mode: "summary".into(),
+                request_id: "move-req-1234".into(),
+            };
+            assert!(!ask.accepts("earlier-dialog"));
+            assert!(ask.accepts("move-req-1234"));
+            assert!(!ask.can_send(), "pending preview must block send");
+            s.move_ask = Some(ask);
+            s.confirm_move(cx);
+            assert!(s.move_ask.is_some(), "confirm_move (Enter) must not submit before preview finishes");
+            let blocked: sb_core::handover::Preview = serde_json::from_value(serde_json::json!({
+                "ok": true,
+                "choices": [
+                    {"mode": "summary", "title": "Send a summary", "detail": "x", "available": false, "reason": "Offline"},
+                    {"mode": "whole", "title": "Send the whole chat", "detail": "x", "available": false, "reason": "Offline"}
+                ]
+            })).unwrap();
+            s.move_ask.as_mut().unwrap().preview = Some(Ok(blocked));
+            assert!(!s.move_ask.as_ref().unwrap().can_send());
+            s.confirm_move(cx);
+            assert!(s.move_ask.is_some(), "blocked preview must keep dialog open");
+            let ready: sb_core::handover::Preview = serde_json::from_value(serde_json::json!({
+                "ok": true,
+                "choices": [
+                    {"mode": "summary", "title": "Send a summary", "detail": "x", "available": true},
+                    {"mode": "whole", "title": "Send the whole chat", "detail": "x", "available": true}
+                ]
+            })).unwrap();
+            s.move_ask.as_mut().unwrap().preview = Some(Ok(ready));
+            assert!(s.move_ask.as_ref().unwrap().can_send());
+            s.move_ask.as_mut().unwrap().preview = Some(Err("older server".into()));
+            assert!(s.move_ask.as_ref().unwrap().can_send());
         });
     }
 }

@@ -99,6 +99,8 @@ pub struct View {
     epoch: u64,
     files: UniformListScrollHandle,
     lines: UniformListScrollHandle,
+    /// The form to open a pull request was on screen when this was drawn last.
+    formed: bool,
     _line: Subscription,
 }
 
@@ -122,6 +124,7 @@ impl View {
             epoch: 0,
             files: UniformListScrollHandle::new(),
             lines: UniformListScrollHandle::new(),
+            formed: false,
             _line,
         };
         v.refresh(cx);
@@ -264,6 +267,13 @@ impl View {
         cx.notify();
     }
 
+    /// The arrows go through the files, but not while the person writes in the form.
+    fn keyed(&mut self, window: &Window, cx: &mut Context<Self>, f: impl Fn(&mut Self, &mut Context<Self>)) {
+        if !self.line.read(cx).form(cx).is_some_and(|p| p.read(cx).focus.contains_focused(window, cx)) {
+            f(self, cx);
+        }
+    }
+
     // ---------- drawing ----------
 
     fn head(&self, t: &Theme, w: f32, cx: &mut Context<Self>) -> Div {
@@ -330,8 +340,8 @@ impl View {
                 false => div().flex_none().child(
                     ui::icon_btn(t, "changes-again", "relaunch", 28.)
                         .role(Role::Button)
-                        .aria_label("Look again")
-                        .tooltip(ui::tip("Look again"))
+                        .aria_label("Refresh changes")
+                        .tooltip(ui::tip("Refresh changes"))
                         .on_click(cx.listener(|v, _: &ClickEvent, window, cx| {
                             // (the spinner takes the button's place: the keys stay with the view)
                             window.focus(&v.focus, cx);
@@ -359,13 +369,26 @@ impl View {
                 .text_size(px(12.5))
                 .text_color(t.dim)
         };
+        let ask = |cx: &mut Context<Self>| {
+            ui::line_btn(t, "changes-ask", 26.)
+                .debug_selector(|| "changes-ask".into())
+                .role(Role::Button)
+                .child("Open a pull request")
+                .on_click(cx.listener(|v, _: &ClickEvent, window, cx| {
+                    v.line.update(cx, |l, cx| l.ask(window, cx));
+                    if let Some(f) = v.line.read(cx).form(cx) {
+                        f.update(cx, |f, cx| f.focus(window, cx));
+                    }
+                }))
+        };
         let known = line.pull();
         let Some(pr) = line.pr(cx) else {
             if let Some(e) = known.and_then(|p| p.error.clone()) {
                 return Some(row().child(ui::wrap(format!("Pull request: {e}"))).into_any_element());
             }
-            return None;
+            return line.can_ask(cx).then(|| row().child("No pull request yet.").child(ask(cx)).into_any_element());
         };
+        let can = line.can_ask(cx);
         let url = pr.link().map(str::to_string);
         let title = if pr.title.is_empty() { "Pull request".to_string() } else { pr.title.clone() };
         let full = known.and_then(|p| p.pr.as_ref()).filter(|p| p.number == pr.number);
@@ -375,7 +398,7 @@ impl View {
                 .font_weight(FontWeight::SEMIBOLD)
                 .role(Role::Link)
                 .aria_label(format!("Open pull request {} on GitHub", pr.number))
-                .tooltip(ui::tip("Open it on GitHub"))
+                .tooltip(ui::tip("Open pull request on GitHub"))
                 .when_some(url, |d, u| d.on_click(move |_: &ClickEvent, _, cx| open_link(cx, &u))),
         );
         d = d.child(ui::line(title).max_w(px(520.)).text_color(t.ink));
@@ -406,7 +429,7 @@ impl View {
                 d = d.child(format!("{} passed", checks.passed));
             }
         }
-        Some(d.into_any_element())
+        Some(d.when(can, |d| d.child(ask(cx))).into_any_element())
     }
 
     fn file_list(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -581,7 +604,7 @@ impl View {
             };
         };
         if !c.repo {
-            let text = c.text.clone().unwrap_or_else(|| "This chat isn't in a project with Git history.".into());
+            let text = c.text.clone().unwrap_or_else(|| "This folder has no Git history to show.".into());
             return say(text).into_any_element();
         }
         if c.files.is_empty() {
@@ -676,17 +699,27 @@ impl Render for View {
         let w = f32::from(window.viewport_size().width);
         let head = self.head(&t, w, cx);
         let pull = self.pull(&t, cx);
+        let form = self.line.read(cx).form(cx);
+        if let Some(f) = &form {
+            f.update(cx, |f, cx| f.fit(window, cx));
+        }
+        if std::mem::replace(&mut self.formed, form.is_some()) && form.is_none() {
+            window.focus(&self.focus, cx); // (it had the keyboard)
+        }
         let notes = self.notes(cx);
         div()
             .id("changes-view")
             .debug_selector(|| "changes-view".into())
             .key_context("Changes")
             .track_focus(&self.focus)
-            .on_action(cx.listener(|_, _: &CloseChanges, _, cx| cx.emit(ChangesEvent::Close { esc: true })))
-            .on_action(cx.listener(|v, _: &NextFile, _, cx| v.step(1, cx)))
-            .on_action(cx.listener(|v, _: &PrevFile, _, cx| v.step(-1, cx)))
-            .on_action(cx.listener(|v, _: &PageDown, _, cx| v.page(true, cx)))
-            .on_action(cx.listener(|v, _: &PageUp, _, cx| v.page(false, cx)))
+            .on_action(cx.listener(|v, _: &CloseChanges, _, cx| match v.line.read(cx).form(cx).is_some() {
+                true => v.line.update(cx, |l, cx| l.unask(cx)),
+                false => cx.emit(ChangesEvent::Close { esc: true }),
+            }))
+            .on_action(cx.listener(|v, _: &NextFile, window, cx| v.keyed(window, cx, |v, cx| v.step(1, cx))))
+            .on_action(cx.listener(|v, _: &PrevFile, window, cx| v.keyed(window, cx, |v, cx| v.step(-1, cx))))
+            .on_action(cx.listener(|v, _: &PageDown, window, cx| v.keyed(window, cx, |v, cx| v.page(true, cx))))
+            .on_action(cx.listener(|v, _: &PageUp, window, cx| v.keyed(window, cx, |v, cx| v.page(false, cx))))
             .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
             .on_action(|_: &FocusPrev, window, cx| window.focus_prev(cx))
             .size_full()
@@ -696,6 +729,7 @@ impl Render for View {
             .text_color(t.ink)
             .child(head)
             .children(pull)
+            .children(form)
             .children(notes.into_iter().map(|(text, warn)| {
                 let c = if warn { t.cold } else { t.dim };
                 div()
@@ -808,6 +842,32 @@ mod tests {
             v.loaded(v.epoch, Err(CoreError::Unreachable), cx);
             assert!(matches!(v.read.get("b.py"), Some(Read::Going)));
         });
+    }
+
+    #[gpui::test]
+    fn the_form_has_the_keys_while_it_is_open_and_esc_closes_only_it(cx: &mut TestAppContext) {
+        let (v, cx) = view(cx);
+        let line = v.read_with(cx, |v, _| v.line.clone());
+        v.update(cx, |v, cx| v.loaded(v.epoch, files(&["a.py", "b.py"]), cx));
+        line.update(cx, |l, cx| {
+            l.show(Some("studio:a1".into()), None, cx);
+            l.took("studio:a1", files(&["a.py"]).unwrap(), cx);
+            let p = json!({"repo": true, "branch": "fix", "github": "ada/shop", "from": "ada/shop:fix", "base": "main",
+                "head": "c1", "sent": "c1", "account": "ada", "confirm": "This opens it.", "gh": "ok", "pushed": "yes"});
+            l.know(serde_json::from_value(p).unwrap(), cx);
+        });
+        cx.run_until_parked();
+        let at = cx.debug_bounds("changes-ask").expect("there is a button").center();
+        cx.simulate_click(at, gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("pull-form").is_some());
+        cx.simulate_keystrokes("down");
+        assert_eq!(cur(&v, cx).as_deref(), Some("a.py"), "the person is writing");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("pull-form").is_none() && cx.debug_bounds("changes-view").is_some());
+        cx.simulate_keystrokes("down");
+        assert_eq!(cur(&v, cx).as_deref(), Some("b.py"), "the files have the keys again");
     }
 
     #[gpui::test]

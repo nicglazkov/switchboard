@@ -33,6 +33,9 @@ pub struct ApiSetup {
     /// not seen, never that there is none.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub key_set: Option<bool>,
+    /// Codex: signed in at its normal place there. Not said means it can't be told.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub signed_in: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -80,7 +83,11 @@ pub enum Reply {
 /// The server's question when chats of that agent run there (`need: "running"`), whatever the HTTP status is.
 pub fn running(raw: &[u8]) -> Option<String> {
     let r: crate::accounts::ApiAccountReply = serde_json::from_slice(raw).ok()?;
-    (r.need.as_deref() == Some("running")).then(|| r.error.unwrap_or_else(|| "Chats are running there.".into()))
+    (r.need.as_deref() == Some("running")).then(|| {
+        r.error.unwrap_or_else(|| {
+            "Chats are running on this computer. Wait for them to finish, or continue while they're running.".into()
+        })
+    })
 }
 
 /// POST /api/accounts for one agent on one computer. `anyway`: the person said to go on while its chats run.
@@ -117,18 +124,86 @@ impl ApiSetup {
     /// How it stands there, in a sentence.
     pub fn line(&self) -> String {
         if self.slow() {
-            return self.why.clone().unwrap_or_else(|| "Installed, but it didn't answer in time.".into());
+            return self
+                .why
+                .clone()
+                .unwrap_or_else(|| "Installed, but the version check timed out. Check again.".into());
         }
         if let (Some(why), None) = (&self.why, &self.action) {
             return self.version.iter().map(|v| format!("Version {v}. ")).chain([why.clone()]).collect();
         }
         match (&self.version, self.action.as_deref()) {
-            (_, Some("install")) => "Not installed, or it doesn't start.".into(),
+            (_, Some("install")) => "The agent is missing or couldn't start. Check its installation.".into(),
             (Some(v), Some("update")) => format!("Version {v}."),
             (None, Some("update")) => "Installed.".into(),
-            (Some(v), _) => format!("Version {v}. Its instructions say how to update it."),
-            (None, _) => "Switchboard can't install or update it there. Its instructions say how.".into(),
+            (Some(v), _) => format!("Version {v}. Open Instructions to update it manually."),
+            (None, _) => "Install or update this agent manually. Open Instructions for help.".into(),
         }
+    }
+}
+
+/// Whether a Codex chat can start on a computer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CodexThere {
+    /// On this account of it.
+    Ready(String),
+    /// Why not, and whether setting Codex up there helps: the word on the button.
+    No(String, Option<&'static str>),
+}
+
+/// Codex on `m`, for account `want` when that one is there. What nobody could find out is never called missing.
+pub fn codex_there(m: &crate::Machine, want: Option<&str>) -> CodexThere {
+    use crate::accounts::{State, state_of};
+    let at = &m.label;
+    let no = |why: String, fix| CodexThere::No(why, fix);
+    if m.is_offline() {
+        return no(format!("{at} is offline."), None);
+    }
+    if m.os.as_deref() == Some("windows") {
+        return no("Codex chats don't run on Windows yet.".into(), None);
+    }
+    if m.features.is_empty() {
+        return no(format!("Can't tell yet whether Codex chats run on {at}. It hasn't said."), None);
+    }
+    let has = |f: &str| m.features.iter().any(|x| x == f);
+    if !has("codex") {
+        return no(format!("Switchboard on {at} is too old for Codex chats. Update it there."), None);
+    }
+    let rows = || m.accounts.iter().filter(|a| Agent::known(a.agent.as_deref()) == Some(Agent::Codex));
+    let ready = |a: &&crate::accounts::ApiAccountRow| state_of(a).ok();
+    let wanted = rows().find(|a| Some(a.id.as_str()) == want);
+    if let Some(a) = wanted.filter(ready).or_else(|| rows().find(ready)) {
+        return CodexThere::Ready(a.id.clone());
+    }
+    let setup = m.agent_setup.as_ref().and_then(|s| s.get("codex"));
+    let missing = setup.is_some_and(|s| !s.slow() && s.version.is_none() && s.action.as_deref() == Some("install"));
+    let row = wanted.or_else(|| rows().next()).map(state_of);
+    if missing || row == Some(State::NotInstalled) {
+        return no(format!("Codex isn't installed on {at}."), Some("Install"));
+    }
+    match row {
+        Some(State::Error(e)) => return no(format!("Codex on {at}: {e}"), Some("Sign in")),
+        Some(State::NoKey | State::KeyRejected) => {
+            return no(format!("Codex's API key on {at} is missing or was refused."), None);
+        }
+        Some(_) => return no(format!("Codex isn't signed in on {at}."), Some("Sign in")),
+        None => {}
+    }
+    match setup {
+        Some(s) if s.slow() => no(format!("Codex on {at}: {}", s.line()), None),
+        Some(s) if s.version.is_some() => match s.signed_in {
+            Some(true) => {
+                no(format!("Codex is signed in on {at}, but isn't one of its accounts here."), Some("Set up"))
+            }
+            Some(false) => no(format!("Codex isn't signed in on {at}."), Some("Sign in")),
+            None if !has("codex_default") => no(
+                format!("Can't tell whether Codex is signed in on {at}. Update Switchboard there, or sign in here."),
+                Some("Sign in"),
+            ),
+            None => no(format!("Can't tell whether Codex is signed in on {at}."), Some("Sign in")),
+        },
+        Some(s) => no(format!("Codex on {at}: {}", s.line()), None),
+        None => no(format!("Can't tell whether Codex is on {at}."), None),
     }
 }
 
@@ -153,11 +228,15 @@ mod tests {
         let s = |v: serde_json::Value| serde_json::from_value::<ApiSetup>(v).unwrap();
         let slow =
             s(serde_json::json!({"state": "unknown", "version": null, "action": "install", "command": "get it"}));
-        assert!(slow.slow() && slow.line() == "Installed, but it didn't answer in time.", "{}", slow.line());
+        assert!(
+            slow.slow() && slow.line() == "Installed, but the version check timed out. Check again.",
+            "{}",
+            slow.line()
+        );
         let held = s(serde_json::json!({"state": "unknown", "why": "Run claude once."}));
         assert!(held.slow() && held.line() == "Run claude once." && held.action().is_none());
         let gone = s(serde_json::json!({"version": null, "action": "install", "command": "get it"}));
-        assert!(!gone.slow() && gone.line().starts_with("Not installed"));
+        assert!(!gone.slow() && gone.line().starts_with("The agent is missing"));
     }
 
     #[test]
@@ -190,5 +269,52 @@ mod tests {
         let b = body("studio", Agent::Codex, Op::Update, false);
         assert_eq!(b, serde_json::json!({"op": "update", "machine": "studio", "agent": "codex"}));
         assert_eq!(body("studio", Agent::Codex, Op::Update, true)["anyway"], true);
+    }
+
+    #[test]
+    fn why_a_codex_chat_cant_start_somewhere() {
+        let on = |v: serde_json::Value, want: Option<&str>| {
+            let mut m = serde_json::json!({"name": "laptop", "label": "Laptop", "online": true, "os": "mac",
+                "sessions": [], "features": ["codex", "codex_default"]});
+            m.as_object_mut().unwrap().extend(v.as_object().unwrap().clone());
+            let raw = serde_json::json!({"machines": [m]});
+            let snap = crate::model::normalize(&serde_json::from_value(raw).unwrap(), 1791782400.);
+            codex_there(&snap.machines[0], want)
+        };
+        let row = |id: &str, signed_in: Option<bool>| serde_json::json!({"id": id, "name": id, "agent": "codex", "signed_in": signed_in});
+        let has = |setup: serde_json::Value| serde_json::json!({"agent_setup": {"codex": setup}});
+        let no = |why: &str, fix| CodexThere::No(why.into(), fix);
+
+        let two = serde_json::json!({"accounts": [row("codex-default", Some(true)), row("work", None)]});
+        assert_eq!(on(two.clone(), None), CodexThere::Ready("codex-default".into()));
+        assert_eq!(on(two.clone(), Some("work")), CodexThere::Ready("work".into()));
+        assert_eq!(on(two, Some("elsewhere")), CodexThere::Ready("codex-default".into()));
+        let out = serde_json::json!({"accounts": [row("work", Some(false))]});
+        assert_eq!(on(out, Some("work")), no("Codex isn't signed in on Laptop.", Some("Sign in")));
+
+        let absent = serde_json::json!({"version": null, "action": "install", "command": "get it"});
+        assert_eq!(on(has(absent), None), no("Codex isn't installed on Laptop.", Some("Install")));
+        let v = |signed_in: serde_json::Value| has(serde_json::json!({"version": "0.179.0", "signed_in": signed_in}));
+        assert_eq!(on(v(false.into()), None), no("Codex isn't signed in on Laptop.", Some("Sign in")));
+        let unsure = |x: CodexThere| matches!(x, CodexThere::No(why, _) if why.starts_with("Can't tell"));
+        assert!(unsure(on(v(serde_json::Value::Null), None)));
+        assert!(unsure(on(serde_json::json!({}), None)));
+        // an older helper is never read as Codex not being there
+        let mut old = v(serde_json::Value::Null);
+        old["features"] = serde_json::json!(["codex"]);
+        assert!(unsure(on(old, None)));
+
+        // before its first answer nothing is known, and it isn't called too old
+        for more in [serde_json::json!({"online": null, "features": []}), serde_json::json!({"features": []})] {
+            assert!(unsure(on(more, None)));
+        }
+        let too_old = on(serde_json::json!({"features": ["files"]}), None);
+        assert!(matches!(too_old, CodexThere::No(why, None) if why.contains("too old")));
+
+        // Windows and off come first, whatever its accounts say
+        let win = serde_json::json!({"os": "windows", "accounts": [row("work", Some(true))]});
+        assert_eq!(on(win, None), no("Codex chats don't run on Windows yet.", None));
+        let off = serde_json::json!({"online": false, "accounts": [row("work", Some(true))]});
+        assert_eq!(on(off, None), no("Laptop is offline.", None));
     }
 }

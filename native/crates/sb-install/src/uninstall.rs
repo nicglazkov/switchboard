@@ -43,14 +43,14 @@ pub enum What {
 impl What {
     pub fn label(self) -> &'static str {
         match self {
-            What::App => "The app",
-            What::LoginItem => "Opening it when you sign in",
-            What::Dock => "Its icon in the Dock",
-            What::Shortcuts => "Its shortcuts",
-            What::Registry => "Its entry in Settings > Apps",
-            What::Caches => "Caches, logs and saved window state",
-            What::Data => "Your settings and saved layout",
-            What::Node => "This computer's link to the server",
+            What::App => "Switchboard",
+            What::LoginItem => "Open at login",
+            What::Dock => "Dock icon",
+            What::Shortcuts => "Shortcuts",
+            What::Registry => "Settings > Apps entry",
+            What::Caches => "Cached files, logs and window positions",
+            What::Data => "Settings and saved layout",
+            What::Node => "This computer's connection to the home computer",
         }
     }
 }
@@ -146,10 +146,10 @@ mod tests {
         assert_eq!(whats(&p.keep), [What::Data, What::Data]);
         assert_eq!(
             Plan::labels(&p.remove),
-            ["The app", "Opening it when you sign in", "Its icon in the Dock", "Caches, logs and saved window state"],
+            ["Switchboard", "Open at login", "Dock icon", "Cached files, logs and window positions"],
             "one line per kind"
         );
-        assert_eq!(Plan::labels(&p.keep), ["Your settings and saved layout"]);
+        assert_eq!(Plan::labels(&p.keep), ["Settings and saved layout"]);
     }
 
     #[test]
@@ -165,7 +165,10 @@ mod tests {
         let p = plan(&l, false, |_| true);
         assert_eq!(whats(&p.keep), [What::Data, What::Data, What::Node]);
         assert!(!whats(&p.remove).contains(&What::Node));
-        assert_eq!(Plan::labels(&p.keep), ["Your settings and saved layout", "This computer's link to the server"]);
+        assert_eq!(
+            Plan::labels(&p.keep),
+            ["Settings and saved layout", "This computer's connection to the home computer"]
+        );
         let p = plan(&l, true, |_| true);
         assert_eq!(whats(&p.remove).last(), Some(&What::Node));
         assert!(p.keep.is_empty());
@@ -205,9 +208,6 @@ mod tests {
         let p = plan(&l, false, |p| !p.starts_with("desktop"));
         assert_eq!(whats(&p.remove), [What::App, What::LoginItem, What::Shortcuts, What::Registry, What::Caches]);
         assert_eq!(p.remove[2].path, PathBuf::from("start/Switchboard.lnk"));
-        assert_eq!(
-            Plan::labels(&p.remove)[1..4],
-            ["Opening it when you sign in", "Its shortcuts", "Its entry in Settings > Apps"]
-        );
+        assert_eq!(Plan::labels(&p.remove)[1..4], ["Open at login", "Shortcuts", "Settings > Apps entry"]);
     }
 }

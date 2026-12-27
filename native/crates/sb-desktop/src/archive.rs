@@ -88,7 +88,7 @@ impl BoardView {
                         .py(px(18.))
                         .text_size(px(13.))
                         .text_color(t.faint)
-                        .child(if tab == ArcTab::Older { "No older chats." } else { "Nothing was replaced." }),
+                        .child(if tab == ArcTab::Older { "No older chats." } else { "No replaced chats." }),
                 )
                 .into_any_element()
         } else {
@@ -182,15 +182,22 @@ impl BoardView {
                             .flex()
                             .flex_col()
                             .gap(px(4.))
-                            .child(div().text_size(px(15.)).font_weight(FontWeight::BOLD).text_color(t.ink).child("Archive"))
                             .child(
                                 div()
-                                    .text_size(px(12.))
-                                    .text_color(t.faint)
-                                    .child("Nothing here was deleted. Chats come back on their own when Claude replies there again."),
-                            ),
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(t.ink)
+                                    .child("Archive"),
+                            )
+                            .child(div().text_size(px(12.)).text_color(t.faint).child(
+                                "These chats haven't been deleted. A chat returns to the board when its agent \
+                                         replies again.",
+                            )),
                     )
-                    .child(ui::icon_btn(&t, "arc-close", "x", 26.).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.close_overlay(window, cx)))),
+                    .child(
+                        ui::icon_btn(&t, "arc-close", "x", 26.)
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.close_overlay(window, cx))),
+                    ),
             )
             .child(
                 div()
@@ -206,10 +213,20 @@ impl BoardView {
                             .flex()
                             .flex_col()
                             .child(div().flex_none().pt(px(10.)).px(px(14.)).pb(px(8.)).flex().child(tabs))
-                            .child(div().flex_none().px(px(16.)).pb(px(8.)).text_size(px(12.)).text_color(t.faint).child(note))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px(px(16.))
+                                    .pb(px(8.))
+                                    .text_size(px(12.))
+                                    .text_color(t.faint)
+                                    .child(note),
+                            )
                             .child(rows_el),
                     )
-                    .child(div().flex_none().w(px(320.)).h_full().min_h_0().border_l_1().border_color(t.rule).child(ins)),
+                    .child(
+                        div().flex_none().w(px(320.)).h_full().min_h_0().border_l_1().border_color(t.rule).child(ins),
+                    ),
             )
             .into_any_element()
     }

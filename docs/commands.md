@@ -354,7 +354,7 @@ python3 ~/.claude/switchboard/sb.py places [list | add PATH [--name NAME] | remo
 - `list`: prints each place, its folder and its state. This is the default.
 - `add PATH`: adds a folder. `--name NAME` sets its name, which defaults to the folder's own name.
 - `remove NAME`: removes a place.
-- `roam on|off`: turns **Anywhere in home** on or off for this computer.
+- `roam on|off`: turns **Allow home folder access** on or off for this computer.
 
 See [Places and folders](concepts/places-and-folders.md).
 

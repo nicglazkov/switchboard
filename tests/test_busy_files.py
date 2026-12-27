@@ -378,7 +378,7 @@ class AppStoresTest(StoreBase):
             with contextlib.redirect_stdout(io.StringIO()), self.assertRaises((server.HttpError, durable.Broken)) as e:
                 fn(*a, **k)
             self.assertEqual(getattr(e.exception, 'code', 503), 503, e.exception)
-            self.assertIn('Try again in a moment', str(e.exception))
+            self.assertRegex(str(e.exception), 'ry again in a moment|Wait a moment and try again')
 
     def test_the_persons_mark_stands_over_a_guess(self):
         def meanwhile(app):

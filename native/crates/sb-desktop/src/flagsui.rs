@@ -958,7 +958,7 @@ impl BoardView {
         let changes = d.plan.as_ref().map(|p| p.changes.clone()).unwrap_or_default();
         let mut pend = div().flex().flex_col();
         if changes.is_empty() {
-            pend = pend.child(div().text_size(px(13.)).text_color(t.faint).child("Nothing yet. Pick a change above."));
+            pend = pend.child(div().text_size(px(13.)).text_color(t.faint).child("Choose a setting to change."));
         }
         for ch in &changes {
             let what = match (&ch.from, &ch.to) {
@@ -1022,7 +1022,7 @@ impl BoardView {
             })
             .when(!v.complete, |e| {
                 e.child(
-                    ui::wrap("Switchboard on that computer doesn't report every flag yet. Update it to see them all.")
+                    ui::wrap("Update Switchboard on that computer to see all the chat's options.")
                         .mt(px(6.))
                         .text_size(px(12.))
                         .text_color(t.dim),
@@ -1155,7 +1155,7 @@ impl BoardView {
                 div()
                     .flex()
                     .justify_end()
-                    .child(ui::line_btn(&t, "fl-none", 34.).px(px(14.)).opacity(0.6).child("Nothing to apply yet")),
+                    .child(ui::line_btn(&t, "fl-none", 34.).px(px(14.)).opacity(0.6).child("No changes to apply")),
             ),
             Stage::Load | Stage::Edit => {
                 let p = plan.cloned().unwrap_or_default();
@@ -1305,7 +1305,9 @@ pub fn computer_use_blocker(m: Option<&sb_core::model::Machine>) -> Option<Strin
     }
     match &m.computer_use {
         Some(cu) if cu.supported => None,
-        Some(cu) => Some(cu.why.clone().unwrap_or_else(|| format!("Computer use isn't available on {}.", m.label))),
+        Some(cu) => Some(cu.why.clone().unwrap_or_else(|| {
+            format!("Computer use is unavailable on {}. Turn it off or choose a computer that supports it.", m.label)
+        })),
         // Not measured yet: a Mac has it built in; a PC says once its agent has looked.
         None if m.os.as_deref() == Some("mac") => None,
         None => Some(format!("Update Switchboard on {} to turn computer use on from here.", m.label)),

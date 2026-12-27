@@ -71,6 +71,7 @@ impl AppState {
         }
         // (the question may have gone under the click)
         let Some(s) = self.snap.session(key).filter(|s| s.starts.iter().any(|a| a.id == id)) else { return };
+        let tell = s.starts.iter().find(|a| a.id == id).is_some_and(|a| a.tell);
         let (m, sid) = (s.machine.clone(), s.sid.clone());
         self.start_sent.insert(id.to_string(), Sent::Going);
         let (id, id2) = (id.to_string(), id.to_string());
@@ -89,7 +90,8 @@ impl AppState {
                     st.refresh(cx); // (the chat leaves Needs you)
                 }
                 if let Ok(Some(note)) = &res {
-                    st.toast("Nothing was started", Some(why_not(note)), true, cx);
+                    let title = if tell { "Couldn't send the message" } else { "Couldn't start the sub-chat" };
+                    st.toast(title, Some(why_not(note)), true, cx);
                 }
                 cx.notify();
             },
@@ -123,9 +125,9 @@ pub fn start_card(t: &Theme, app: &Entity<AppState>, st: &AppState, s: &Session,
         .when(at == At::Page, |d| {
             let (app, qid) = (app.clone(), a.id.clone());
             d.child(
-                ui::ghost(t, id("fold"), Some(if shut { "Show" } else { "Hide" }), None)
+                ui::ghost(t, id("fold"), Some(if shut { "Show question" } else { "Hide question" }), None)
                     .role(Role::Button)
-                    .aria_label(if shut { "Show the question" } else { "Hide the question" })
+                    .aria_label(if shut { "Show question" } else { "Hide question" })
                     .aria_expanded(!shut)
                     .on_click(move |_: &ClickEvent, _, cx| {
                         app.update(cx, |s, cx| {
@@ -197,7 +199,7 @@ pub fn start_card(t: &Theme, app: &Entity<AppState>, st: &AppState, s: &Session,
                 }))
                 .when(long, |d| {
                     let (app, qid) = (app.clone(), a.id.clone());
-                    let word = if folded > 0 { format!("Show {folded} more") } else { "Show fewer".to_string() };
+                    let word = if folded > 0 { format!("Show {folded} more rules") } else { "Show fewer".to_string() };
                     d.child(
                         div().flex().child(
                             ui::ghost(t, id(&format!("all{n}")), Some(&word), None)
@@ -242,9 +244,10 @@ pub fn start_card(t: &Theme, app: &Entity<AppState>, st: &AppState, s: &Session,
             })
     };
     let trouble = match sent {
-        Some(Sent::Unsure) => {
-            Some("Switchboard can't tell if your answer arrived. The same answer again counts once.".to_string())
-        }
+        Some(Sent::Unsure) => Some(
+            "Switchboard couldn't confirm your answer. You can send the same answer again. It will only count once."
+                .to_string(),
+        ),
         Some(Sent::Refused(why)) => Some(why.clone()),
         _ => None,
     };
@@ -261,9 +264,9 @@ pub fn start_card(t: &Theme, app: &Entity<AppState>, st: &AppState, s: &Session,
         .children(trouble.map(|w| small(w).text_color(t.bad)))
         .when(more > 0, |d| {
             d.child(small(if more == 1 {
-                "One more question after this.".into()
+                "One question left after this.".into()
             } else {
-                format!("{more} more questions after this.")
+                format!("{more} questions left after this.")
             }))
         });
 

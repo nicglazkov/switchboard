@@ -9,7 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 /// What a run the user stopped ends with.
-pub const STOPPED: &str = "You stopped it before anything was changed.";
+pub const STOPPED: &str = "Installation stopped. Your installed app hasn't changed.";
 
 /// The file operations a swap needs. `Disk` is the real one; tests use a stand-in that fails on purpose.
 pub trait Fs {
@@ -76,15 +76,29 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Stopped => write!(f, "{STOPPED}"),
-            Error::Untouched(Step::Copy, e) => write!(f, "Couldn't copy the app ({e}). Nothing was changed."),
-            Error::Untouched(Step::Verify, e) => {
-                write!(f, "The copied app didn't pass its check ({e}). Nothing was changed.")
-            }
-            Error::Untouched(_, e) => write!(f, "Couldn't move the old app aside ({e}). Nothing was changed."),
-            Error::RolledBack(e) => write!(f, "Couldn't put the new app in place ({e}). The old one was put back."),
+            Error::Untouched(Step::Copy, e) => write!(
+                f,
+                "Couldn't copy Switchboard. {e} Check that you have enough space and can write to the installation folder. \
+                 Then try again. Your installed app hasn't changed."
+            ),
+            Error::Untouched(Step::Verify, e) => write!(
+                f,
+                "The copy of Switchboard failed its checks. {e} Download a new installer and try again. \
+                 Your installed app hasn't changed."
+            ),
+            Error::Untouched(_, e) => write!(
+                f,
+                "Couldn't move Switchboard into place. {e} Close the app and check that you can change its folder. \
+                 Then try again."
+            ),
+            Error::RolledBack(e) => write!(
+                f,
+                "Couldn't install the new version. {e} Your previous version is back in place. \
+                 Check the folder permissions and try again."
+            ),
             Error::Stranded { err, backup } => write!(
                 f,
-                "Couldn't put the new app in place ({err}), and the old one couldn't be moved back. It's at {}.",
+                "The update failed. {err} Your previous copy is at {}. Move it back to its original folder before trying again.",
                 backup.display()
             ),
         }
@@ -456,7 +470,7 @@ mod tests {
         assert!(matches!(e, Error::RolledBack(_)), "{e:?}");
         assert_eq!(fs.at(DEST).as_deref(), Some("old"));
         assert_eq!(fs.paths(), [DEST, SRC]);
-        assert!(e.to_string().contains("old one was put back"));
+        assert!(e.to_string().contains("previous version is back in place"));
     }
 
     #[test]

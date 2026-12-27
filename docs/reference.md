@@ -156,7 +156,7 @@ When there is no good copy either, the server falls back to the safest choice:
 | File | Until you fix it |
 |---|---|
 | `server.json` | The server answers its own computer only. Put a good file back, or delete the file and its `.bad` copies to start from the defaults, then restart. |
-| `fleet.json` | Each of your computers is kept to its Claude folder, and **Anywhere in home** is off. If the file is only locked, each keeps the setting it has. |
+| `fleet.json` | Each of your computers is kept to its start folder, and **Allow home folder access** is off. If the file is only locked, each keeps the setting it has. |
 | `prefs.json` | Settings are at their defaults, the ones you turn on yourself are off, and Switchboard doesn't put chats to sleep. |
 | `library.json` | The Library is empty, and the tools on your computers stay there. |
 | `keep.json`, `tabs.json` | Switchboard doesn't put chats to sleep. |
@@ -208,7 +208,9 @@ API works the same way, with the name of its preset. In lists of that API's mode
 model when there is a file for it. Add `-dark` to a name for the dark look and `-small` for small sizes (`codex-dark.png`, `antigravity-small.png`,
 `antigravity-small-dark.png`). A file can be up to 512 x 512 pixels and 256 KB, best with a clear background. The app
 reads the folder when it starts, and again when its window comes to the front and a file has changed. One that can't be
-used is noted in the log, and the shape stays.
+used is noted in the log, and the shape stays. Put the same PNG files in `~/.local/share/switchboard/provider-icons` on
+the home computer (or `provider-icons` in `SWITCHBOARD_STATE_DIR`) for the iPhone and Android apps to use them. They
+download new or changed files when they connect and keep them in their cache for offline use.
 
 The settings file is `settings.json`. The log is `Switchboard.log`. Past 2 MB it becomes `Switchboard.log.1`, and
 five files are kept. A crash also writes `crash-<time>.txt` beside it, and the ten newest are kept. The log writes

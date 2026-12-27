@@ -293,10 +293,9 @@ impl SettingsView {
                         v.srv.waiting = None;
                         if late && !done {
                             v.srv.error = Some(if v.srv.away {
-                                "The server hasn't come back yet. Give it a minute, then check the computer it runs on."
-                                    .into()
+                                "The server hasn't restarted yet. Wait a minute, then check your home computer.".into()
                             } else {
-                                "The update is taking longer than it should. Its log may say why.".into()
+                                "The update is taking longer than usual. Check the update log.".into()
                             });
                         }
                         let ver = v.srv.info.as_ref().and_then(|i| i.as_ref().ok()).map(|i| i.version.clone());
@@ -339,15 +338,21 @@ impl SettingsView {
     pub(super) fn server(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
         let now = AppState::now();
         let addr = self.app.read(cx).core.server().unwrap_or_default();
-        let sub = "The computer that runs Switchboard for all your devices. Your chats run on your own computers, so \
-                   updating or restarting it never stops them.";
+        let sub = "The server runs on your home computer and connects your devices. Chats run on their own computers. \
+                   Restarting the server briefly interrupts connections. Your chats normally keep running.";
         let page = div().child(Self::head(t, "Server", sub));
         let info = match &self.srv.info {
-            None => return page.child(ui::loading(t, "srv-loading", "Asking the server")).into_any_element(),
+            None => return page.child(ui::loading(t, "srv-loading", "Checking the server")).into_any_element(),
             Some(Err(_)) if self.srv.old => return page.child(self.server_old(t, &addr, cx)).into_any_element(),
             Some(Err(e)) => {
                 return page
-                    .child(self.server_banner(t, "warn", t.bad, "Can't reach the server", e))
+                    .child(self.server_banner(
+                        t,
+                        "warn",
+                        t.bad,
+                        "Can't reach the server. Check that your home computer is on and connected, then try again.",
+                        e,
+                    ))
                     .child(
                         div().mt(px(12.)).child(
                             ui::line_btn(t, "srv-retry", 32.)
@@ -374,8 +379,8 @@ impl SettingsView {
             .aria_label("Run setup again")
             .child("Run setup again")
             .on_click(|_: &ClickEvent, _, cx| crate::state::open_setup_in_board(cx));
-        let note = "Go through the optional settings, your accounts, your phone and your other computers. What's \
-                    already set up stays as it is.";
+        let note = "Review optional settings, accounts, your phone and your other computers. Your current setup stays \
+                    in place unless you change it.";
         let row = Self::crow(t, "Run setup again", Some(note.into()), Some(run.into_any_element()));
         Self::group(t, "Setup", None, vec![row])
     }
@@ -431,7 +436,7 @@ impl SettingsView {
         } else if hub_ok && i.downloads.running {
             ("check", t.warm, "Running".to_string())
         } else {
-            ("warn", t.need, "Running, with a part stopped".to_string())
+            ("warn", t.need, "Some server services aren't running".to_string())
         };
         let mut note = vec![];
         if !i.host.is_empty() {
@@ -448,9 +453,12 @@ impl SettingsView {
             div().flex().items_center().gap(px(8.)).text_size(px(13.)).text_color(t.ink2).child(dot(on)).child(text)
         };
         let hub_text = if !i.hub.installed {
-            "Not installed: no terminals in the app, and no computers linked with a code".to_string()
+            "The terminal service isn't installed. In-app terminals and computers linked through this service are \
+             unavailable."
+                .to_string()
         } else if !i.hub.running {
-            "Not running: terminals and linked computers are down. Restart the server.".to_string()
+            "The terminal service has stopped. Restart the server to reconnect terminals and linked computers."
+                .to_string()
         } else {
             let open = match i.hub.open {
                 0 => "no terminals open".to_string(),
@@ -486,12 +494,16 @@ impl SettingsView {
             ),
             Self::crow(
                 t,
-                "Add a computer downloads",
+                "Downloads for adding computers",
                 None,
                 Some(
                     part(
                         i.downloads.running,
-                        if i.downloads.running { "Running".into() } else { "Not running. Restart the server.".into() },
+                        if i.downloads.running {
+                            "Running".into()
+                        } else {
+                            "The download service has stopped. Restart the server.".into()
+                        },
                     )
                     .into_any_element(),
                 ),
@@ -502,7 +514,11 @@ impl SettingsView {
             rows.push(Self::crow(
                 t,
                 "Disk space",
-                low.then(|| "Running low: history and logs need room to grow.".to_string()),
+                low.then(|| {
+                    "Disk space is low. Free some space on your home computer so Switchboard can save History and \
+                     logs."
+                        .to_string()
+                }),
                 Some(
                     div()
                         .text_size(px(13.))
@@ -516,12 +532,12 @@ impl SettingsView {
             .flex()
             .flex_col()
             .child(self.server_banner(t, ic, c, &title, &note.join(" · ")))
-            .child(Self::group(t, "Parts", None, rows))
+            .child(Self::group(t, "Server services", None, rows))
             .into_any_element()
     }
 
     fn server_updates(&self, t: &Theme, i: &ApiServer, now: f64, cx: &Context<Self>) -> AnyElement {
-        let ver = if i.version.is_empty() { "an older version".to_string() } else { i.version.clone() };
+        let ver = if i.version.is_empty() { "unknown".to_string() } else { i.version.clone() };
         let up = i.update.as_ref();
         let running = up.is_some_and(|u| u.ok.is_none()) || self.srv.waiting.is_some_and(|(k, _)| k == Kind::Update);
         let mut rows: Vec<AnyElement> = vec![];
@@ -552,12 +568,7 @@ impl SettingsView {
                     .into_any_element(),
             );
         }
-        Self::group(
-            t,
-            "Updates",
-            Some("New versions of the server come from the same signed releases as this app."),
-            rows,
-        )
+        Self::group(t, "Updates", Some("Server updates use the same signed releases as the app."), rows)
     }
 
     fn server_offer_row(&self, t: &Theme, ver: &str, cx: &Context<Self>) -> AnyElement {
@@ -600,8 +611,8 @@ impl SettingsView {
                     t,
                     format!("Version {} is ready", o.version),
                     Some(format!(
-                        "This server has {ver}. Updating takes about a minute: your chats keep running, and open \
-                         terminals reconnect on their own."
+                        "The server is on {ver}. Updating takes about a minute. Chats keep running and terminals \
+                         reconnect automatically."
                     )),
                     Some(ctl.into_any_element()),
                 )
@@ -610,19 +621,19 @@ impl SettingsView {
                 t,
                 format!("Version {ver}"),
                 Some(if sb_core::update::key().is_none() {
-                    "This build of the app can't check releases, so it can't offer server updates.".into()
+                    "This app can't verify server updates. Install a release with update support.".into()
                 } else {
-                    "This is the newest version.".into()
+                    "No server update available.".into()
                 }),
                 Some(check.into_any_element()),
             ),
             Some(Err(e)) => Self::crow(
                 t,
                 format!("Version {ver}"),
-                Some(format!("Couldn't look for a newer one: {e}")),
+                Some(format!("Couldn't check for server updates. {e} Try again.")),
                 Some(check.into_any_element()),
             ),
-            None => Self::crow(t, format!("Version {ver}"), Some("Looking for a newer version".into()), None),
+            None => Self::crow(t, format!("Version {ver}"), Some("Checking for updates".into()), None),
         }
     }
 
@@ -663,10 +674,10 @@ impl SettingsView {
             .filter(|u| u.step == "downloading" && u.total > 0)
             .map(|u| (u.got as f32 / u.total as f32).clamp(0.02, 1.));
         let note = match at {
-            0 => "Downloading the new server from the release.".to_string(),
-            1 => "Checking it matches the release's file.".to_string(),
-            2 => "Putting it in place.".to_string(),
-            _ => "Starting it again. The app reconnects on its own.".to_string(),
+            0 => "Downloading the server update".to_string(),
+            1 => "Verifying the download".to_string(),
+            2 => "Installing the server update".to_string(),
+            _ => "Restarting the server. The app will reconnect.".to_string(),
         };
         div()
             .flex()
@@ -698,7 +709,11 @@ impl SettingsView {
                 format!("Updated from {} to {}", u.from, u.version)
             }
         } else {
-            format!("The update to {} didn't finish: {}", u.version, u.error.clone().unwrap_or_default())
+            format!(
+                "Couldn't finish updating to {}. {} Check the server log.",
+                u.version,
+                u.error.clone().unwrap_or_default()
+            )
         };
         div()
             .flex()
@@ -736,14 +751,14 @@ impl SettingsView {
             .child(
                 ui::line_btn(t, "srv-copy-line", 32.)
                     .child(ui::icon("copy", 13., t.dim))
-                    .child("Copy")
+                    .child("Copy command")
                     .on_click(move |_, _, cx| crate::state::copy_text(cx, copy.clone())),
             )
             .into_any_element()
     }
 
     /// A server from before 0.8.11: it can't say its version or update itself, so it is updated once by hand.
-    fn server_old(&self, t: &Theme, addr: &str, cx: &Context<Self>) -> AnyElement {
+    fn server_old(&self, t: &Theme, _addr: &str, cx: &Context<Self>) -> AnyElement {
         let line = install_line();
         div()
             .flex()
@@ -752,14 +767,11 @@ impl SettingsView {
                 t,
                 "update",
                 t.accent,
-                "This server needs one update by hand",
-                &format!(
-                    "The server at {addr} is from before version 0.8.11, so it can't update itself yet. Run this line \
-                     once in a terminal on that computer. It keeps your computers, settings and history, and from then \
-                     on updates are a click here."
-                ),
+                "Update this server manually",
+                "This server is older than 0.8.11. Run this command once on your home computer to keep your settings, \
+                 computers and History. Later updates can run here if supported.",
             ))
-            .child(Self::group(t, "Update it", None, vec![self.server_line_row(t, &line)]))
+            .child(Self::group(t, "Update command", None, vec![self.server_line_row(t, &line)]))
             .child(
                 div().mt(px(14.)).flex().gap(px(8.)).child(
                     ui::line_btn(t, "srv-recheck", 32.)
@@ -780,7 +792,7 @@ impl SettingsView {
                 .when(armed, |d| d.text_color(t.bad))
                 .when(busy, |d| d.opacity(0.5))
                 .child(ui::icon("relaunch", 13., if armed { t.bad } else { t.dim }))
-                .child(if armed { "Click again to restart" } else { "Restart" });
+                .child(if armed { "Confirm restart" } else { "Restart" });
             let btn = if busy {
                 btn
             } else {
@@ -789,11 +801,7 @@ impl SettingsView {
             rows.push(Self::crow(
                 t,
                 "Restart the server",
-                Some(
-                    "Fixes most problems. It takes a few seconds; open terminals reconnect on their own and chats keep \
-                     running."
-                        .into(),
-                ),
+                Some("Connections pause briefly while the server restarts. Terminals reconnect automatically.".into()),
                 Some(btn.into_any_element()),
             ));
         }
@@ -801,7 +809,7 @@ impl SettingsView {
         rows.push(Self::crow(
             t,
             "Logs",
-            Some("What the server has been doing, for when something isn't right.".into()),
+            Some("Check recent server activity and errors.".into()),
             Some(
                 ui::line_btn(t, "srv-logs", 32.)
                     .child(ui::icon(if open { "up" } else { "down" }, 12., t.dim))
@@ -824,11 +832,16 @@ impl SettingsView {
         rows.push(Self::crow(
             t,
             "Details for a bug report",
-            Some(format!("Version, system and how it runs ({}).", mode_text(&i.mode))),
+            Some(
+                "Copy server details for a bug report. These include the server address, computer name, system, \
+                 versions, how the server runs, service status and the last update, when available. Review them \
+                 before sharing."
+                    .into(),
+            ),
             Some(
                 ui::line_btn(t, "srv-copy", 32.)
                     .child(ui::icon("copy", 13., t.dim))
-                    .child("Copy details")
+                    .child("Copy server details")
                     .on_click(move |_, _, cx| crate::state::copy_text(cx, details.clone()))
                     .into_any_element(),
             ),
@@ -846,7 +859,7 @@ impl SettingsView {
                     .into_any_element(),
             ),
         ));
-        Self::group(t, "Care", None, rows)
+        Self::group(t, "Maintenance", None, rows)
     }
 
     fn server_log_view(&self, t: &Theme, l: &Logs, cx: &Context<Self>) -> AnyElement {
@@ -876,10 +889,10 @@ impl SettingsView {
             _ => String::new(),
         };
         let body = match &l.text {
-            None => ui::loading(t, "srv-log-loading", "Reading the log").into_any_element(),
+            None => ui::loading(t, "srv-log-loading", "Loading the log").into_any_element(),
             Some(Err(e)) => div().text_size(px(12.5)).text_color(t.bad).child(e.clone()).into_any_element(),
             Some(Ok(s)) if s.trim().is_empty() => {
-                div().text_size(px(12.5)).text_color(t.faint).child("Nothing in this log yet.").into_any_element()
+                div().text_size(px(12.5)).text_color(t.faint).child("No log entries yet.").into_any_element()
             }
             Some(Ok(s)) => div()
                 .font_family(NUM)
@@ -906,7 +919,7 @@ impl SettingsView {
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.server_logs(part, cx))),
                     )
                     .child(
-                        ui::ghost(t, "srv-log-copy", Some("Copy"), Some("copy"))
+                        ui::ghost(t, "srv-log-copy", Some("Copy log"), Some("copy"))
                             .h(px(28.))
                             .on_click(move |_, _, cx| crate::state::copy_text(cx, text.clone())),
                     ),

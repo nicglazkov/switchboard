@@ -122,15 +122,17 @@ def clean_machine(m):
         out['root'] = m['root']
     if isinstance(m.get('roam'), bool):  # may chats start anywhere in home, or only in the Claude folder. Missing: nobody chose it on this server
         out['roam'] = m['roam']
-    for k in ANSWERS:  # the questions of its chats with that agent may be answered from Switchboard. Missing: off
+    for k in GRANTS:  # what the person allowed for this one computer. Missing: off
         if m.get(k) is True:
             out[k] = True
+    if type(m.get('sub_max')) is int and 0 <= m['sub_max'] <= 1000:  # its own limit for chats that chats start (subchats.py). Missing: the one for all
+        out['sub_max'] = m['sub_max']
     return out
 
 
 def limited(m):
     """A machine from a copy that may be old: what someone may have turned off since then is off."""
-    m = {k: v for k, v in m.items() if k not in ANSWERS}
+    m = {k: v for k, v in m.items() if k not in GRANTS}
     return dict(m, roam=False) if 'roam' in m else m
 
 
@@ -238,6 +240,7 @@ class FleetConfig:
             log('fleet.json could not be read: its last good copy is in use, and the damaged file is kept beside it. '
                 'Computers with "Anywhere in home" set here are kept to their Claude folder until you turn it on again in Settings. '
                 'Answering the questions of Claude, Antigravity and OpenCode chats is off on every computer until you turn it on again there. '
+                'Antigravity sub-chats ask first again on every computer. '
                 'Changes made to the file by hand since that copy are not in use: set them again in Settings.')
             try:
                 self.save(rows)  # written down, so a restart does not turn it back on
@@ -602,8 +605,8 @@ class Fleet:
         return True
 
     def set_answers(self, name, key, on, by_user=True):
-        """Whether the questions of the machine's chats of one agent (key: one of ANSWERS) may be answered from Switchboard. Off until
-        a person turns it on for that one machine and agent."""
+        """One of GRANTS: whether the questions of the machine's chats of one agent may be answered from Switchboard, or Antigravity
+        sub-chats start there without asking. Off until a person turns it on for that one machine. True when it changed."""
         if not isinstance(on, bool):
             raise FleetError(f'{key} is true or false')
         with self.lock:
@@ -613,6 +616,18 @@ class Fleet:
             new = {k: v for k, v in old.items() if k != key}
             self.machines = dict(self.machines, **{name: dict(new, **{key: True}) if on else new})
         self._saved(by_user)
+        return True
+
+    def set_sub_max(self, name, n):
+        """How many chats that other chats started may work on this machine: 0 for no limit, None for the same as everywhere."""
+        if n is not None and not (type(n) is int and 0 <= n <= 1000):
+            raise FleetError('sub_max is 1 to 1000, 0 for no limit, or null for the same as on the others.')
+        with self.lock:
+            old = self.machines.get(name) or {}
+            if not old or old.get('sub_max') == n:
+                return False
+            self.machines = dict(self.machines, **{name: dict({k: v for k, v in old.items() if k != 'sub_max'}, **({} if n is None else {'sub_max': n}))})
+        self._saved()
         return True
 
     def _edit(self, name, **kw):
@@ -670,6 +685,22 @@ class Fleet:
         if isinstance(m.get('roam'), bool):  # nobody chose it here: the computer keeps the limit it has (#597)
             req['roam'] = m['roam']
         req.update({k: True for k in ANSWERS if m.get(k) is True})  # a helper that isn't told so has it off
+        never_ask = getattr(self, 'never_ask', None)
+        sub_ask = getattr(self, 'sub_ask', None)
+        if isinstance(never_ask, dict):
+            req['never_ask'] = dict(never_ask)
+            req['sub_ask'] = not all(never_ask.values())
+            if never_ask.get('antigravity', True) and AGY_FREE in ((self.state.get(m['name']) or {}).get('features') or []):
+                req[AGY_FREE] = True  # an older helper knows only agy_free: let Antigravity sub-chats run without asking
+        elif isinstance(sub_ask, bool):
+            req['sub_ask'] = sub_ask
+            if not sub_ask and AGY_FREE in ((self.state.get(m['name']) or {}).get('features') or []):
+                req[AGY_FREE] = True
+        elif m.get(AGY_FREE) is True:
+            req[AGY_FREE] = True
+        most = getattr(self, 'sub_limits', None)
+        if most:  # the numbers its tools name to a chat (agent/sb.py limits_say). The server is what holds chats to them
+            req['sub_limits'] = {'chat': most['chat'], 'computer': m.get('sub_max', most['computer']), 'all': most['all']}
         port = getattr(self, 'port', 8130)
         if port != 8130 and m.get('target') != f'node:{self.own_machine()}':
             port = 8130  # not this home computer: 8130 is what its node listens on, whatever port the server has here
@@ -1262,6 +1293,13 @@ class Fleet:
                 at = max(self._asked_at(n, x.get('usage')) for n, x in rows)
                 seen = max(self._replied(n, x.get('limits'), aid) for n, x in rows)
                 out[aid] = ACCOUNT_EVERY if seen > at + REPLY_SLACK else ACCOUNT_IDLE
+            agy = st.get(AGY)
+            if isinstance(agy, dict) and agy.get('state') == 'ok' and agy.get('signed_in') is True:
+                at = self._asked_at(name, agy.get('usage'))
+                skew = st.get('skew') or 0
+                seen = max(((_num(s.get('last_ts')) or 0) + skew for s in st.get('sessions') or []
+                            if s.get('agent') == AGY and _num(s.get('last_ts'))), default=0)
+                out[AGY] = ACCOUNT_EVERY if seen > at + REPLY_SLACK else ACCOUNT_IDLE
             return out or None
 
     def summary(self):
@@ -1521,6 +1559,9 @@ NOT_WINDOWS = (OPENCODE, COPILOT)  # their chats run on macOS and Linux for now
 # The switch for answering each agent's questions from Switchboard, and what the computer's helper has to know for it
 CAN_ANSWER = {'claude_answers': 'claude_answers', **{a['answers']: a['can_answer'] for a in ACP.values()}}
 ANSWERS = tuple(CAN_ANSWER)
+AGY_FREE = 'agy_free'  # Antigravity sub-chats start and get messages there without a question to the person. Also the helper's feature for it
+SUB_FREE = 'sub_free'  # a helper that runs sub-chats without extra permission questions unless sub_ask is on
+GRANTS = ANSWERS + (AGY_FREE,)
 AGENTS_ARE = 'agent is claude, codex, antigravity, opencode or copilot'
 OPTIONS_PART = 'options_part'  # a helper that leaves the opt-in settings a poll doesn't name as they are
 AGY_FAR = "Windows doesn't let Antigravity use a sign-in over SSH. Link that computer with the Switchboard node first."  # = talk.rs NO_SIGN_IN
@@ -1547,7 +1588,9 @@ def clean_acp(d, agent):
               and isinstance(m.get('id'), str) and ACP_MODEL_RE[agent].fullmatch(m['id']) and isinstance(m.get('label'), str)][:ACP_MODELS_MAX[agent]] \
         if isinstance(d.get('models'), list) else []
     far = d['state'] == 'ok' and d.get('can_sign_in') is False and d.get('signed_in') is not True  # (an older helper calls that ok)
-    return {**({'models': models} if models else {'models_why': 'prompt'} if d.get('models_why') == 'prompt' else {}), **({'held': True} if d['state'] == 'unknown' and d.get('held') is True else {}), 'state': 'signed_out' if far else d['state'], 'signed_in': d['signed_in'] if isinstance(d.get('signed_in'), bool) else None, 'checked': _num(d.get('checked')),
+    state = 'signed_out' if far else d['state']
+    usage = clean_account(d.get('usage'), agent=agent) if state == 'ok' and d.get('signed_in') is True else None
+    return {**({'models': models} if models else {'models_why': 'prompt'} if d.get('models_why') == 'prompt' else {}), **({'held': True} if d['state'] == 'unknown' and d.get('held') is True else {}), **({'usage': usage} if usage else {}), 'state': state, 'signed_in': d['signed_in'] if isinstance(d.get('signed_in'), bool) else None, 'checked': _num(d.get('checked')),
             'version': ver(d.get('version')), 'need': ver(d.get('need')),
             'brew': d['brew'] if isinstance(d.get('brew'), str) and re.fullmatch(r'brew upgrade --(cask|formula) [a-z0-9][a-z0-9@._+-]{0,80}', d['brew']) else None,
             'can_sign_in': d.get('can_sign_in') is not False}
@@ -1570,14 +1613,16 @@ def clean_setup(d):
         x = d.get(agent) if isinstance(d, dict) else None
         if isinstance(x, dict) and isinstance(x.get('here'), bool):
             out[agent] = {'here': x['here'], 'slow': x.get('slow') is True, 'held': x.get('held') is True, 'old_copy': x.get('old_copy') is True, 'version': x['version'] if isinstance(x.get('version'), str) and re.fullmatch(r'[0-9][0-9A-Za-z.+-]{0,31}', x['version']) else None,
-                          'update': x['update'] if isinstance(x.get('update'), str) and SETUP_UPDATE_RE.fullmatch(x['update']) else None, 'key_set': x.get('key_set') is True}
+                          'update': x['update'] if isinstance(x.get('update'), str) and SETUP_UPDATE_RE.fullmatch(x['update']) else None, 'key_set': x.get('key_set') is True,
+                          **({'signed_in': x['signed_in']} if agent == 'codex' and isinstance(x.get('signed_in'), bool) else {})}
     return out
 
 
 def setup_view(d, os):
     """clean_setup's answer for the apps. action: what can be done there, with the command it runs. None: only what `page` says.
     state 'unknown': it's there and was too slow to say its version. 'unsupported': the helper there is from
-    before Switchboard installed Codex on Windows (#613) and doesn't look for it."""
+    before Switchboard installed Codex on Windows (#613) and doesn't look for it.
+    signed_in (Codex): what it last said of its normal folder there, ~/.codex. Left out when nobody can say (#915)."""
     out = {'codex': {'version': None, 'action': None, 'command': None, 'page': SETUP_PAGES['codex'], 'state': 'unsupported',
                       'why': 'Update Switchboard there first. Then Codex can be installed from here.'}} if d and os == 'windows' else {}
     for agent, x in (d or {}).items():
@@ -1593,13 +1638,20 @@ def setup_view(d, os):
         command = x['update'] if there else (SETUP_PS if os == 'windows' else SETUP_SH).get(agent)
         out[agent] = {'version': x['version'], 'action': ('update' if there else 'install') if command else None, 'command': command, 'page': SETUP_PAGES[agent],
                       **({'state': 'unknown'} if x['here'] and not x['version'] and x.get('slow') else {}),
+                      **({'signed_in': x['signed_in']} if there and 'signed_in' in x else {}),
                       **({'key_set': True} if x.get('key_set') else {})}
     return out
 
 
-def acp_view(d, os, agent):
+def acp_view(d, os, agent, skew=0.0):
     """clean_acp's answer for the apps, with the command that Install or Update would run there."""
     out = {k: v for k, v in (d or {}).items() if k not in ('brew', 'models', 'models_why', 'held')}  # (models: GET /api/models has them)
+    if isinstance(out.get('usage'), dict) and skew:
+        u = dict(out['usage'])
+        for k in ('at', 'tried'):
+            if _num(u.get(k)):
+                u[k] = round(u[k] + skew, 1)
+        out['usage'] = u
     if (d or {}).get('models_why'):
         out['models_note'] = AGY_NO_ASK
     if (d or {}).get('held'):
@@ -1634,7 +1686,7 @@ def clean_endpoint(ep):
     return out or None
 
 
-def clean_account(a):
+def clean_account(a, *, agent=None):
     """A machine's account usage report (agent/sb.py account_report) with only what has the right shape, so one
     machine's odd answer never reaches the apps: percents 0 to 100, short strings, money as {minor, currency, exp}.
     None when it is not a report."""
@@ -1652,6 +1704,8 @@ def clean_account(a):
                 'exp': exp if isinstance(exp, int) and not isinstance(exp, bool) and 0 <= exp <= 4 else 2}
     out = {'at': num(a.get('at')), 'tried': num(a.get('tried')), 'error': text(a.get('error'), 160),
            'plan': text(a.get('plan'), 32), 'available': a.get('available') is not False, 'limits': [], 'extra': None, 'products': None}
+    if (agent == AGY or a.get('agent') == AGY) and out['error'] and out['error'] != 'Antigravity took too long to answer':
+        out['error'] = 'Antigravity usage could not be read'
     for r in a.get('limits') if isinstance(a.get('limits'), list) else []:
         if isinstance(r, dict) and text(r.get('kind')) and pct(r.get('pct')) is not None:
             out['limits'].append({'kind': text(r['kind']), 'pct': pct(r['pct']), 'reset': num(r.get('reset')), 'label': text(r.get('label')),

@@ -92,8 +92,12 @@ impl NewSheet {
         });
         let maybe = sb_core::talk::MAYBE_STARTED;
         let said = match &self.error {
-            Some(_) if self.unsure => Some(maybe.to_string()),
-            Some(e) => Some(format!("Didn't start. {e}")),
+            Some(e) if self.unsure => Some(if e == maybe {
+                e.clone()
+            } else {
+                format!("Switchboard couldn't confirm that the chat started. {e} Check the board before trying again.")
+            }),
+            Some(e) => Some(format!("Couldn't start the chat. {e} Check the computer and agent, then try again.")),
             None => (agy.is_some() && doubt && !self.sending).then(|| maybe.to_string()),
         };
         let start = ui::primary_btn(&t, "hb-start", 32.)
@@ -111,8 +115,8 @@ impl NewSheet {
             .min_w_0()
             .flex_shrink(1.)
             .role(gpui::Role::Button)
-            .aria_label(format!("{place}. Change the computer, the folder and more"))
-            .tooltip(ui::tip_text("Change the computer, the folder and more"))
+            .aria_label(format!("{place}. Choose computer, folder and more"))
+            .tooltip(ui::tip_text("Choose computer, folder and more"))
             .child(ui::line(place).text_color(if bad { t.bad } else { t.dim }))
             .child(ui::icon("down", 11., t.faint))
             .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {

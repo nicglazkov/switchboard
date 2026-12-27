@@ -95,7 +95,10 @@ impl BoardView {
                 sub: Some(i.text.clone()),
                 at: None,
                 new: false,
-                act: i.fix.clone().map(|fix| ("Fix", RowAct::Fix { machine: m.clone(), id: i.id.clone(), fix })),
+                act: i
+                    .fix
+                    .clone()
+                    .map(|fix| ("Repair tools", RowAct::Fix { machine: m.clone(), id: i.id.clone(), fix })),
                 ignore: RowIgnore::Setup { machine: m, id: i.id },
             })
             .collect();
@@ -141,7 +144,7 @@ impl BoardView {
                         .px(px(10.))
                         .text_size(px(12.5))
                         .text_color(t.bad)
-                        .child("Confirm clear all")
+                        .child("Clear all notices")
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                             if this.ignore_armed.as_deref() == Some("all") {
                                 this.ignore_armed = None;
@@ -187,7 +190,7 @@ impl BoardView {
                     .py(px(18.))
                     .text_size(px(12.5))
                     .text_color(t.faint)
-                    .child("Nothing here. What you close in the corner waits here until you ignore it."),
+                    .child("No notices. Closed alerts appear here until you act on them or dismiss them."),
             );
         }
         list = list.children(optional);
@@ -282,7 +285,7 @@ impl BoardView {
                                         .px(px(10.))
                                         .text_size(px(12.5))
                                         .when(fixing, |d| d.opacity(0.6))
-                                        .child(if fixing { "Fixing" } else { label })
+                                        .child(if fixing { "Repairing tools" } else { label })
                                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                             if fixing {
                                                 return;
@@ -309,7 +312,7 @@ impl BoardView {
                                     .px(px(10.))
                                     .text_size(px(12.5))
                                     .text_color(t.bad)
-                                    .child("Confirm ignore")
+                                    .child("Dismiss notice")
                                     .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
                                         if this.ignore_armed.as_deref() == Some(key.as_str()) {
                                             this.ignore_armed = None;
@@ -335,7 +338,7 @@ impl BoardView {
                                     .px(px(10.))
                                     .text_size(px(12.5))
                                     .text_color(t.dim)
-                                    .child("Ignore")
+                                    .child("Dismiss")
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         this.ignore_armed = Some(k.clone());
                                         cx.notify();

@@ -130,13 +130,16 @@ pub fn reveal(span: (f32, f32), at: f32, view: f32, tail: f32, grid: f32) -> f32
 /// The machine column's narrowest width that still fits a name beside its two buttons.
 const NAME_ROOM: f32 = 160.;
 
+/// The widest the chats under an offline computer's sentence get: they have the whole row, not a column.
+const OFF_W: f32 = 420.;
+
 /// Column names as the board heads say them.
 pub fn col_name(c: Column) -> &'static str {
     match c {
         Column::Need => "Needs you",
         Column::Run => "Working",
-        Column::Warm => "Warm now",
-        Column::Cold => "Gone cold",
+        Column::Warm => "Ready to resume",
+        Column::Cold => "Cache expired",
         Column::Quiet => "Quiet",
     }
 }
@@ -152,27 +155,6 @@ fn os_name(os: Option<&str>) -> String {
         "linux" => "Linux".into(),
         o => o.to_string(),
     }
-}
-
-/// Quiet rows shown per machine (the column grows to fit them, it never scrolls): the newest QUIET_KEEP idle chats,
-/// however old. Past that they are in History.
-pub const QUIET_CAP: usize = sb_core::board::QUIET_KEEP;
-
-/// A Quiet cell's rows, newest first: the ones it shows, and how many are left to History (past QUIET_CAP). A lane in
-/// its own window shows them all.
-pub fn quiet_rows<'a>(
-    snap: &'a sb_core::model::Snapshot,
-    _now: f64,
-    keys: &[String],
-    all: bool,
-) -> (Vec<&'a Session>, usize) {
-    // (the board has them in order already: newest first, a chat as new as its newest sub-chat)
-    let mut rows: Vec<&Session> = keys.iter().filter_map(|k| snap.session(k)).collect();
-    let rest = if all { 0 } else { rows.len().saturating_sub(QUIET_CAP) };
-    if !all {
-        rows.truncate(QUIET_CAP);
-    }
-    (rows, rest)
 }
 
 impl BoardView {
@@ -218,15 +200,14 @@ impl BoardView {
                         &t,
                         "plus",
                         "No computers yet",
-                        "Switchboard is running. Add the computers where Claude Code runs, this one too, and their \
-                         chats show up here.",
+                        "Add a computer to see its chats here. You can add this computer or another one you use.",
                         Some(add.into_any_element()),
                     )))
                     .into_any_element();
             }
             let (title, sub) = (
-                "Connecting to Switchboard".to_string(),
-                "The board shows up as soon as the computer that runs Switchboard answers.".to_string(),
+                "Connecting to your home computer".to_string(),
+                "The board will open when your home computer responds.".to_string(),
             );
             return div()
                 .flex_1()
@@ -272,7 +253,7 @@ impl BoardView {
                         .justify_center()
                         .text_size(px(13.))
                         .text_color(t.dim)
-                        .child("No chats yet. Press N to start one on any of these computers."),
+                        .child("No chats yet. Press N to start your first chat."),
                 )
             });
         let lanes =
@@ -506,7 +487,7 @@ impl BoardView {
         let label = (g.label > 0.).then(|| self.machine_cell(c, &lane.machine, lane, g, shut));
         let cells: Vec<AnyElement> = if offline {
             let name = m.map(|m| m.label.clone()).unwrap_or_else(|| lane.machine.clone());
-            let n: usize = lane.cells.iter().map(|c| c.len()).sum();
+            let n = b.in_sentence(lane);
             vec![
                 div()
                     .py(px(14.))
@@ -517,11 +498,18 @@ impl BoardView {
                         // (the home computer is away: why this one's chats are not among those showing)
                         why.sentence()
                     } else if n > 0 {
-                        format!("{name} is offline. Its {} will show here when it's back.", plural(n, "chat"))
+                        format!("{name} is offline. Its {} will appear when it reconnects.", plural(n, "chat"))
                     } else {
                         format!("{name} is offline.")
                     })
-                    .children(self.waiting_line(c, lane))
+                    .children(self.waiting_line(c, b, lane, shut))
+                    .when(!shut && !lane.trees.is_empty(), |d| {
+                        let rows = lane.trees.iter().filter_map(|k| c.app.snap.session(k));
+                        let rows = rows.map(|s| self.lane_tree(c, b, s, self.quiet_row(c, s)));
+                        d.child(
+                            div().mt(px(8.)).ml(px(-6.)).max_w(px(OFF_W)).flex().flex_col().gap(px(2.)).children(rows),
+                        )
+                    })
                     .into_any_element(),
             ]
         } else if shut {
@@ -546,11 +534,7 @@ impl BoardView {
                 })
                 .collect()
         } else {
-            lane.cells
-                .iter()
-                .enumerate()
-                .map(|(i, keys)| self.cell(c, b, &lane.machine, Column::ALL[i], keys))
-                .collect()
+            lane.cells.iter().enumerate().map(|(i, keys)| self.cell(c, b, lane, Column::ALL[i], keys)).collect()
         };
         let row = if offline {
             let mut r = div().flex().flex_row().items_start().gap(px(10.));
@@ -623,11 +607,14 @@ impl BoardView {
                 out = out.child(self.sent_row(c, s));
             }
             out = out.child(
-                ui::wrap("A finished task moves to History 10 minutes after its report is read, or after a day.")
-                    .px(px(6.))
-                    .pt(px(4.))
-                    .text_size(px(12.))
-                    .text_color(t.faint),
+                ui::wrap(
+                    "Finished tasks move to History 10 minutes after you read their reports, or after a day if you \
+                     don't.",
+                )
+                .px(px(6.))
+                .pt(px(4.))
+                .text_size(px(12.))
+                .text_color(t.faint),
             );
         }
         Some(out.into_any_element())
@@ -868,10 +855,14 @@ impl BoardView {
             .into_any_element()
     }
 
-    /// "2 need you", under an offline computer's sentence: a click shows one of them, the next click the next.
-    fn waiting_line(&self, c: &Ctx, lane: &board::Lane) -> Option<AnyElement> {
+    /// "2 need you", under an offline computer's sentence: a click shows one of them, the next click the next. Folded, it
+    /// has the ones that are only rows under its chats too.
+    fn waiting_line(&self, c: &Ctx, b: &board::Board, lane: &board::Lane, shut: bool) -> Option<AnyElement> {
         let t = c.t;
-        let keys = lane.waiting.clone();
+        let mut keys = lane.waiting.clone();
+        if shut {
+            keys.extend(b.asking_rows(&c.app.snap, lane, c.now));
+        }
         let text = match keys.len() {
             0 => return None,
             1 => "1 needs you".to_string(),
@@ -903,8 +894,23 @@ impl BoardView {
         )
     }
 
-    fn cell(&self, c: &Ctx, b: &board::Board, machine: &str, col: Column, keys: &[String]) -> AnyElement {
+    fn lane_tree(&self, c: &Ctx, b: &board::Board, s: &Session, row: AnyElement) -> AnyElement {
+        let tree = self.with_subs(c, b, s, row);
+        if self.solo.as_deref().is_some_and(|m| m != s.machine) {
+            div()
+                .flex()
+                .flex_col()
+                .child(div().text_size(px(12.)).text_color(c.t.dim).child(format!("On {}", s.machine_label)))
+                .child(tree)
+                .into_any_element()
+        } else {
+            tree
+        }
+    }
+
+    fn cell(&self, c: &Ctx, b: &board::Board, lane: &board::Lane, col: Column, keys: &[String]) -> AnyElement {
         let t = c.t;
+        let machine = lane.machine.as_str();
         let mut cell = div()
             .py(px(10.))
             .px(px(if c.card_w < 160. { 4. } else { 6. }))
@@ -913,12 +919,12 @@ impl BoardView {
             .gap(px(if col.quiet() { 2. } else { 6. }))
             .min_w_0();
         if col.quiet() {
-            // Quiet keeps a computer's newest idle chats (QUIET_CAP), however old, one line each; the rest are in History.
-            let (rows, rest) = quiet_rows(&c.app.snap, c.now, keys, self.solo.is_some());
-            for s in rows {
-                cell = cell.child(self.with_subs(c, b, s, self.quiet_row(c, s)));
+            // One line each: the ones the board keeps (board::QUIET_KEEP). The rest are in History.
+            let rest = keys.len() - lane.quiet_shown;
+            for s in keys[..lane.quiet_shown].iter().filter_map(|k| c.app.snap.session(k)) {
+                cell = cell.child(self.lane_tree(c, b, s, self.quiet_row(c, s)));
             }
-            if rest > 0 && self.solo.is_none() {
+            if rest > 0 {
                 let hover = t.ink;
                 cell = cell.child(
                     div()
@@ -942,10 +948,10 @@ impl BoardView {
         } else {
             for k in keys {
                 if let Some(s) = c.app.snap.session(k) {
-                    cell = cell.child(self.with_subs(c, b, s, self.card(c, s, col)));
+                    cell = cell.child(self.lane_tree(c, b, s, self.card(c, s, col)));
                 }
             }
-            if let Some(lane) = b.lane(machine).filter(|_| col == Column::Need) {
+            if col == Column::Need {
                 cell = cell.children(lane.more.iter().filter_map(|(p, n)| self.asks_more(c, machine, p, *n)));
             }
         }
@@ -992,13 +998,13 @@ impl BoardView {
                 Column::Cold => match &s.cost {
                     Some(c) => (
                         format!(
-                            "Resume {}, fresh {}",
+                            "Resume {} · Start fresh {}",
                             fmt::k(c.resume.cold.round() as u64),
                             fmt::k(c.fresh.total.round() as u64)
                         ),
                         t.cold,
                     ),
-                    None => (format!("Re-reads {}", s.ctx_label()), t.cold),
+                    None => (format!("Resuming reads {} again", s.ctx_label()), t.cold),
                 },
                 Column::Quiet if live.kind == sb_core::live::LiveKind::Cold => (cap(&live.detail), t.dim),
                 Column::Quiet => (s.phrase(now), t.dim),
@@ -1320,7 +1326,7 @@ impl BoardView {
         let key = s.key.clone();
         Some(
             crate::foryou::chip(&c.t, format!("list-{}", s.key), &n, small)
-                .tooltip(ui::tip("Open what it needs from you"))
+                .tooltip(ui::tip("See what this chat needs"))
                 .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
                     cx.stop_propagation();
                     this.open_list(key.clone(), cx);
@@ -1454,10 +1460,10 @@ fn cost_fits(card_w: f32, state: &str, badge: &str, stale: bool) -> bool {
 
 /// The board's check box that also lists the chats Claude started, and what its tooltip says.
 const SHOW_ALL: &str = "Show all chats";
-const SHOW_ALL_HINT: &str = "Including chats started by Claude";
+const SHOW_ALL_HINT: &str = "Include chats started by agents";
 
 /// The tag on a chat Claude started, and the width it takes on a card's state line with the gap before it.
-const CLAUDE_TAG: &str = "Claude";
+const CLAUDE_TAG: &str = "Sub-chat";
 const CLAUDE_TAG_W: f32 = 58.;
 
 /// Whether the "Claude" tag fits on a card's state line beside the whole state. Where it does not, the state is
@@ -1475,7 +1481,7 @@ fn state_short(state: &str) -> Option<String> {
     if let Some(left) = state.strip_prefix("Cache good for ") {
         return Some(format!("Good for {left}"));
     }
-    let (resume, fresh) = state.split_once(", fresh ")?;
+    let (resume, fresh) = state.split_once(" · Start fresh ")?;
     (resume.starts_with("Resume ") && !fresh.is_empty()).then(|| resume.to_string())
 }
 
@@ -1514,7 +1520,7 @@ mod tests {
         use super::state_short;
         // What matters stays: a warm chat's countdown, a cold one's cost to resume.
         assert_eq!(state_short("Cache good for 40:59").as_deref(), Some("Good for 40:59"));
-        assert_eq!(state_short("Resume 287k, fresh 149k").as_deref(), Some("Resume 287k"));
+        assert_eq!(state_short("Resume 287k · Start fresh 149k").as_deref(), Some("Resume 287k"));
         // ...and both then fit beside the tag on cards of a 1280 and a 1440 window (197 and 221 wide).
         for w in [197., 221.] {
             assert!(!claude_fits(w, "Cache good for 40:59", false), "{w}");

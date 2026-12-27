@@ -1166,10 +1166,6 @@ impl BoardView {
         board::build(&app.snap, AppState::now(), &app.hidden_set(), self.solo.as_deref())
     }
 
-    pub fn cap_for(&self, c: Column) -> usize {
-        if c.quiet() { crate::lanes::QUIET_CAP } else { self.cap }
-    }
-
     fn order(&self, cx: &App) -> Vec<String> {
         let b = self.board(cx);
         let app = self.app.read(cx);
@@ -1178,17 +1174,15 @@ impl BoardView {
         } else {
             (self.open.clone(), app.settings.shut.iter().cloned().collect())
         };
-        // Board::order, with Quiet in the order it shows: newest first, QUIET_CAP at most.
-        let now = AppState::now();
+        // Board::order, with the Quiet rows that show.
         let mut keys = Vec::new();
         for lane in b.lanes.iter().filter(|l| !shut.contains(&l.machine)) {
             for (ci, cell) in lane.cells.iter().enumerate() {
                 let col = Column::ALL[ci];
                 if col.quiet() {
-                    let (rows, _) = crate::lanes::quiet_rows(&app.snap, now, cell, self.solo.is_some());
-                    keys.extend(rows.iter().map(|s| s.key.clone()));
+                    keys.extend(cell[..lane.quiet_shown].iter().cloned());
                 } else {
-                    let n = if open.contains(&lane.machine) { cell.len() } else { cell.len().min(self.cap_for(col)) };
+                    let n = if open.contains(&lane.machine) { cell.len() } else { cell.len().min(self.cap) };
                     keys.extend(cell[..n].iter().cloned());
                 }
             }
@@ -1233,7 +1227,7 @@ impl BoardView {
                 if self.solo.is_none() && self.app.read(cx).is_shut(&machine) {
                     self.app.update(cx, |s, cx| s.set_shut(&machine, false, cx));
                 }
-                if row >= self.cap_for(col) {
+                if row >= if col.quiet() { b.lanes[li].quiet_shown } else { self.cap } {
                     self.open.insert(machine);
                 }
                 self.show_sub(k, &b, cx);
@@ -1339,6 +1333,10 @@ impl BoardView {
         }
         // It came up while someone typed in a terminal: that Enter was for the program, so it answers nothing.
         if self.asked_over.is_some_and(|at| at.elapsed() < ASKED_JUST_NOW) {
+            return;
+        }
+        if self.app.read(cx).move_ask.is_some() {
+            self.app.update(cx, |s, cx| s.confirm_move(cx));
             return;
         }
         if self.app.read(cx).trust_ask.is_some() {
@@ -1489,6 +1487,8 @@ impl BoardView {
         {
             let sheet = sheet.clone();
             sheet.update(cx, |s, cx| s.answer_trust(false, cx));
+        } else if self.app.read(cx).move_ask.is_some() {
+            self.app.update(cx, |s, cx| s.cancel_move(cx));
         } else if self.app.read(cx).trust_ask.is_some() {
             self.app.update(cx, |s, cx| s.answer_trust(false, cx));
         } else if self.app.read(cx).busy_ask.is_some() {
@@ -1635,8 +1635,8 @@ impl BoardView {
         let c = Confirm {
             title: "Close setup?".into(),
             body: unsaved(saving).into(),
-            ok: if saving { "Close" } else { "Close without saving" }.into(),
-            cancel: "Go back".into(),
+            ok: if saving { "Close while saving" } else { "Close without saving" }.into(),
+            cancel: "Return to setup".into(),
         };
         self.confirm = Some((String::new(), c));
         self.confirm_chrome = false;
@@ -2160,7 +2160,7 @@ impl BoardView {
     /// Otherwise the Enter meant for the question would answer whatever the program asks.
     fn question_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let app = self.app.read(cx);
-        if self.confirm.is_some() || app.busy_ask.is_some() || app.trust_ask.is_some() {
+        if self.confirm.is_some() || app.busy_ask.is_some() || app.trust_ask.is_some() || app.move_ask.is_some() {
             let has = |t: &Entity<TermTab>| t.read(cx).focus.contains_focused(window, cx);
             let list = self.foryou.read(cx).focus().contains_focused(window, cx);
             if list || self.tabs.iter().chain(&self.float).any(has) {
@@ -2396,7 +2396,7 @@ impl BoardView {
                 || self.type_open
                 || self.foryou.read(cx).is_open()
                 || self.waiting.read(cx).is_open(),
-            asking: self.setup.is_some() || app.trust_ask.is_some() || app.busy_ask.is_some(),
+            asking: self.setup.is_some() || app.trust_ask.is_some() || app.busy_ask.is_some() || app.move_ask.is_some(),
             float: self.float.is_some(),
             machines: !app.snap.machines.is_empty(),
         }
@@ -2611,6 +2611,8 @@ impl BoardView {
                     }
                 }
                 "history" => self.view_history(cx),
+                // said=<text>: History's Messages with that search.
+                "said" => self.look_for(arg.to_string(), window, cx),
                 // harbor: the harbor; harbor=<machine>/<chat> with its card; harbor=box with the box typed into.
                 "harbor" => {
                     self.show_harbor(true, window, cx);
@@ -2685,7 +2687,13 @@ impl BoardView {
                             shown: "~/Documents/Papers".into(),
                             declined: arg == "1",
                             on: "Studio".into(),
-                            retry: crate::state::TrustRetry::Continue { key, to: "studio".into(), when: None },
+                            retry: crate::state::TrustRetry::Continue {
+                                key,
+                                to: "studio".into(),
+                                when: None,
+                                mode: None,
+                                request_id: "req1".into(),
+                            },
                         });
                         cx.notify();
                     });
@@ -2743,7 +2751,7 @@ impl BoardView {
                 }
                 // about: the About window.
                 "about" => cx.defer(crate::about::open),
-                // accounts: the Accounts window; accounts=<id> with its details, accounts=add/<step> (addcodex/<step>,
+                // accounts: the Accounts window; accounts=<id> with its details, accounts=add/<step> (addcodex/<step>, addagy/1,
                 // addsilk/<step>), accounts=key/<id> (Replace key), accounts=remove/<id>.
                 "accounts" => {
                     let (focus, show) = match arg.split_once('/') {
@@ -2754,6 +2762,13 @@ impl BoardView {
                         Some(("addcodex", n)) => (
                             None,
                             Some(crate::accounts::Show::Add(n.parse().unwrap_or(1), sb_core::accounts::Agent::Codex)),
+                        ),
+                        Some(("addagy", n)) => (
+                            None,
+                            Some(crate::accounts::Show::Add(
+                                n.parse().unwrap_or(1),
+                                sb_core::accounts::Agent::Antigravity,
+                            )),
                         ),
                         Some(("addsilk", n)) => (
                             None,
@@ -2768,8 +2783,8 @@ impl BoardView {
                     };
                     cx.defer(move |cx| crate::accounts::open_with(focus, show, cx));
                 }
-                // agents=<step>: the window that sets an agent up on several computers, at that step with made-up
-                // progress (pick, codexpick, install, sign, code, refused, done).
+                // agents=<step>: Install & sign in, at that step with made-up
+                // progress (pick, opencode, copilot, install, sign, code, refused, done).
                 #[cfg(feature = "shots")]
                 "agents" => {
                     let step = arg.to_string();
@@ -3672,6 +3687,9 @@ impl Render for BoardView {
         if let Some(ask) = &c.app.trust_ask {
             root = root.child(self.trust_box(&c, ask));
         }
+        if let Some(ask) = &c.app.move_ask {
+            root = root.child(self.move_box(&c, ask));
+        }
         // Jobs and toasts stay above every layer, so an error from the New sheet is readable while it stays open.
         // ...and beside whatever holds the right side (the flags drawer, the details panel), never on top of its
         // bottom, where they would hide each other. A window too narrow for both keeps them on screen.
@@ -3883,6 +3901,165 @@ impl BoardView {
                             ),
                     ),
             )
+    }
+
+    /// Choice dialog before moving a chat to another computer: "Send a summary" vs "Send the whole chat".
+    fn move_box(&self, c: &Ctx, ask: &crate::state::MoveAsk) -> impl IntoElement {
+        let t = c.t;
+        let cx = c.cx;
+        let can_send = ask.can_send();
+        let body: AnyElement = match &ask.preview {
+            None => div()
+                .py(px(14.))
+                .text_size(px(13.))
+                .text_color(t.dim)
+                .child(format!("Checking this chat on {}...", ask.src_label))
+                .into_any_element(),
+            Some(Err(why)) => div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(ui::wrap(why.clone()).text_size(px(12.5)).text_color(t.bad))
+                .child(ui::wrap("You can still try moving with a summary.").text_size(px(12.)).text_color(t.dim))
+                .into_any_element(),
+            Some(Ok(p)) => {
+                let picked = ask.mode.as_str();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .children(p.choices.iter().enumerate().map(|(i, ch)| {
+                        let on = ch.available && ch.mode == picked;
+                        let mode_val = ch.mode.clone();
+                        let card = div()
+                            .id(SharedString::from(format!("mv-mode-{i}")))
+                            .p(px(10.))
+                            .rounded(px(ui::R_CTRL))
+                            .border_1()
+                            .border_color(if on { t.accent } else { t.line2 })
+                            .bg(if on { t.bg } else { t.panel2 })
+                            .when(!ch.available, |d| d.opacity(ui::OFF))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.ink)
+                                            .child(ch.label.clone()),
+                                    )
+                                    .when(ch.recommended, |d| {
+                                        d.child(
+                                            div()
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .rounded(px(99.))
+                                                .bg(t.accent.alpha(0.16))
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(t.accent)
+                                                .child("Recommended"),
+                                        )
+                                    })
+                                    .child(div().flex_1())
+                                    .when(on, |d| d.child(ui::icon("check", 13., t.accent))),
+                            )
+                            .child(
+                                ui::wrap(ch.line.clone())
+                                    .text_size(px(12.))
+                                    .line_height(relative(1.35))
+                                    .text_color(t.dim),
+                            )
+                            .children(ch.reason.as_ref().filter(|_| !ch.available).map(|why| {
+                                ui::wrap(why.clone()).text_size(px(12.)).line_height(relative(1.35)).text_color(t.bad)
+                            }));
+                        if ch.available {
+                            card.cursor_pointer().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.app.update(cx, |s, cx| s.pick_move_mode(mode_val.clone(), cx));
+                            }))
+                        } else {
+                            card
+                        }
+                    }))
+                    .children(p.lost.first().map(|note| {
+                        ui::wrap(note.clone())
+                            .pt(px(2.))
+                            .text_size(px(12.))
+                            .line_height(relative(1.35))
+                            .text_color(t.dim)
+                    }))
+                    .into_any_element()
+            }
+        };
+        let go_btn = ui::primary_btn(&t, "mv-go", 32.).px(px(14.)).child(format!("Move to {}", ask.dst_label));
+        let go_btn = if can_send {
+            go_btn.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.app.update(cx, |s, cx| s.confirm_move(cx));
+            }))
+        } else {
+            go_btn.opacity(ui::OFF)
+        };
+        let card = div()
+            .id("move-ask")
+            .w(px(440.))
+            .max_w(relative(0.92))
+            .p(px(18.))
+            .rounded(px(ui::R_POP))
+            .border_1()
+            .border_color(t.line2)
+            .bg(t.panel2)
+            .shadow(t.drop())
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.ink)
+                            .child(format!("Move to {}", ask.dst_label)),
+                    )
+                    .child(ui::line(ask.title.clone()).text_size(px(12.5)).text_color(t.dim)),
+            )
+            .child(body)
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(ui::line_btn(&t, "mv-cancel", 32.).px(px(12.)).child("Cancel").on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.app.update(cx, |s, cx| s.cancel_move(cx));
+                        },
+                    )))
+                    .child(go_btn),
+            );
+        div()
+            .absolute()
+            .inset_0()
+            .bg(t.scrim)
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.app.update(cx, |s, cx| s.cancel_move(cx))),
+            )
+            .child(card)
     }
 
     /// Asked when a move would take a chat into a folder Claude was never let into (need "trust").
@@ -4692,9 +4869,9 @@ fn restart_confirm(busy: &[String]) -> Option<Confirm> {
 /// What happens to changed switches when setup closes. `saving`: they're on their way, and may have got there.
 fn unsaved(saving: bool) -> &'static str {
     if saving {
-        "The switches you changed are being saved right now. If you don't wait, they may have been saved or not."
+        "Switchboard is saving your changes. If you leave now, you may need to check which settings were saved."
     } else {
-        "The switches you changed aren't saved yet."
+        "Your changes haven't been saved. Closing setup will discard them."
     }
 }
 

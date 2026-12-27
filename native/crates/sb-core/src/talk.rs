@@ -58,6 +58,9 @@ pub struct ApiAcp {
     /// Why there is no list of its models, and what to do about it.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub models_note: Option<String>,
+    /// Antigravity's own usage report (limits per model group, with `at` and `error`).
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub usage: Option<crate::api::ApiAccount>,
 }
 
 /// Whether Windows computers are offered for Antigravity. The real one has been tried there (#603). With false the apps
@@ -79,7 +82,7 @@ pub fn held_back(agent: Agent, os: Option<&str>) -> bool {
 }
 
 /// Said when nobody can tell whether a start arrived.
-pub const MAYBE_STARTED: &str = "It may have started. Look on the board first.";
+pub const MAYBE_STARTED: &str = "The chat may already have started. Check the board before trying again.";
 
 /// Why a job that starts an Antigravity chat failed: the server's reason, and what to do when it may have worked.
 pub fn start_failed(why: &str, maybe: bool) -> String {
@@ -88,7 +91,7 @@ pub fn start_failed(why: &str, maybe: bool) -> String {
 
 /// Said in place of Sign in, and before a chat starts, where that can't work (`can_sign_in`).
 pub const NO_SIGN_IN: &str =
-    "Windows doesn't let Antigravity use a sign-in over SSH. Link that computer with the Switchboard node first.";
+    "Antigravity can't sign in over SSH on Windows. Connect this computer with the Switchboard helper first.";
 
 /// What runs in a terminal tab for such an agent on one computer, only ever after a press.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -155,15 +158,23 @@ impl ApiAcp {
         let name = agent.name();
         Some(match self.state() {
             AgyState::Ready => return None,
-            AgyState::SignedOut if !self.may_sign_in() => format!("{name} can't start on {label} yet."),
-            AgyState::SignedOut => format!("{name} is signed out on {label}."),
-            AgyState::Missing => format!("{name} isn't installed on {label}."),
+            AgyState::SignedOut if !self.may_sign_in() => {
+                format!(
+                    "Switchboard couldn't verify that {name} can run on {label}. Check the agent in Settings > Computers."
+                )
+            }
+            AgyState::SignedOut => format!("Sign in to {name} on {label}."),
+            AgyState::Missing => format!("Install {name} on {label}."),
             AgyState::Old => match (&self.version, &self.need) {
-                (Some(v), Some(n)) => format!("{name} {v} on {label} is too old. It needs {n} or newer."),
-                _ => format!("{name} on {label} is too old."),
+                (Some(v), Some(n)) => format!("Update {name} on {label} to {n} or newer. You have {v}."),
+                _ => format!("Update {name} on {label}."),
             },
             AgyState::Unknown if self.why.is_some() => self.why.clone()?,
-            AgyState::Unknown => format!("Switchboard doesn't know yet if {name} works on {label}."),
+            AgyState::Unknown => {
+                format!(
+                    "Switchboard couldn't verify that {name} can run on {label}. Check the agent in Settings > Computers."
+                )
+            }
         })
     }
 }
@@ -366,7 +377,9 @@ pub fn job_outcome(j: &crate::api::ApiJob) -> Option<Outcome> {
     match j.state.as_deref() {
         Some("done") => Some(Outcome::Done),
         Some("error") if j.maybe_sent == Some(true) => Some(Outcome::Unsure),
-        Some("error") => Some(Outcome::Refused(j.error.clone().unwrap_or_else(|| "It wasn't sent.".into()))),
+        Some("error") => Some(Outcome::Refused(
+            j.error.clone().unwrap_or_else(|| "Your message wasn't sent. Check the chat and try again.".into()),
+        )),
         _ => None,
     }
 }
@@ -387,7 +400,7 @@ pub struct Sending {
 pub const SAME_MESSAGE: f64 = 23. * 3600.;
 
 /// Said when that time is over.
-pub const TOO_OLD: &str = "It may have arrived. Look at the chat before you send it again.";
+pub const TOO_OLD: &str = "Your message may have arrived. Check the chat before sending it again.";
 
 /// A message nobody can call sent or refused yet, kept with its id outside the page: a closed tab or app must not
 /// turn it into a new message.
@@ -439,6 +452,11 @@ pub struct Page {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Row<'a> {
     You(&'a str),
+    /// What the person pasted into the message written at `o`. It follows what they typed.
+    Pasted {
+        o: Option<u64>,
+        text: &'a str,
+    },
     Said(&'a str),
     Thought(&'a str),
     Tool {
@@ -476,6 +494,12 @@ impl Page {
     /// Where older messages end, when there are any.
     pub fn before(&self) -> Option<u64> {
         (self.loaded && self.more).then_some(self.start)
+    }
+
+    /// The message written at `o`.
+    pub fn said_at(&self, o: u64) -> Option<&str> {
+        let i = self.items.iter().find(|i| i.o == Some(o) && matches!(i.k.as_str(), "user" | "text"))?;
+        i.text.as_deref()
     }
 
     /// What of the chat is here: from where, to where, and how many things. The same again: nothing new was read.
@@ -620,6 +644,7 @@ impl Page {
         let mut out = Vec::new();
         for i in &self.items {
             let text = i.text.as_deref().filter(|t| !t.trim().is_empty());
+            let paste = i.paste.as_deref().filter(|t| i.k == "user" && !t.trim().is_empty());
             match (i.k.as_str(), text) {
                 ("user", Some(t)) => out.push(Row::You(t)),
                 ("text", Some(t)) => out.push(Row::Said(t)),
@@ -657,17 +682,18 @@ impl Page {
                 }
                 _ => {}
             }
+            out.extend(paste.map(|text| Row::Pasted { o: i.o, text }));
         }
         out
     }
 }
 
 /// Said when nothing can be read or sent because the home computer is out of reach.
-pub const AWAY: &str = "Switchboard can't reach your home computer, so nothing can be sent right now.";
+pub const AWAY: &str = "Can't reach your home computer. Check its connection before sending another message.";
 
 /// Said when the chat's own computer is out of reach.
 pub fn computer_away(label: &str) -> String {
-    format!("{label} is offline. You can write again when it's back.")
+    format!("{label} is offline. You can send messages when it reconnects.")
 }
 
 #[cfg(test)]
@@ -906,7 +932,12 @@ mod tests {
         assert_eq!(a(serde_json::json!({"state": "signed_out", "can_sign_in": false})).fix(), None);
         let far = a(serde_json::json!({"state": "ok", "can_sign_in": false}));
         assert_eq!((far.state(), far.fix()), (AgyState::SignedOut, None));
-        assert_eq!(far.why_not(Agent::Antigravity, "Tower").as_deref(), Some("Antigravity can't start on Tower yet."));
+        assert_eq!(
+            far.why_not(Agent::Antigravity, "Tower").as_deref(),
+            Some(
+                "Switchboard couldn't verify that Antigravity can run on Tower. Check the agent in Settings > Computers."
+            )
+        );
         assert_eq!(
             a(serde_json::json!({"state": "ok", "can_sign_in": false, "signed_in": true})).state(),
             AgyState::Ready
@@ -933,11 +964,11 @@ mod tests {
         let a =
             |v: serde_json::Value| serde_json::from_value::<ApiAcp>(v).unwrap().why_not(Agent::Antigravity, "Studio");
         assert_eq!(a(serde_json::json!({"state": "ok", "signed_in": null})), None);
-        assert_eq!(a(serde_json::json!({"state": "signed_out"})).unwrap(), "Antigravity is signed out on Studio.");
-        assert_eq!(a(serde_json::json!({"state": "missing"})).unwrap(), "Antigravity isn't installed on Studio.");
+        assert_eq!(a(serde_json::json!({"state": "signed_out"})).unwrap(), "Sign in to Antigravity on Studio.");
+        assert_eq!(a(serde_json::json!({"state": "missing"})).unwrap(), "Install Antigravity on Studio.");
         assert_eq!(
             a(serde_json::json!({"state": "old", "version": "1.5.0", "need": "1.5.28"})).unwrap(),
-            "Antigravity 1.5.0 on Studio is too old. It needs 1.5.28 or newer."
+            "Update Antigravity on Studio to 1.5.28 or newer. You have 1.5.0."
         );
         assert_eq!(a(serde_json::json!({"state": "unknown", "why": "Run agy once."})).unwrap(), "Run agy once.");
         assert!(a(serde_json::json!({"state": "later"})).is_some() && a(serde_json::json!({})).is_some());

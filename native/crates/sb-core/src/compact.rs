@@ -161,7 +161,7 @@ impl Choice {
     pub fn sentence(self) -> String {
         let cost = |n: u64| {
             format!(
-                "about {} of usage on the 1-hour cache, {} on the 5-minute one",
+                "about {} with a 1-hour cache or {} with a 5-minute cache",
                 k((n as f64 * WRITE_1H) as u64),
                 k((n as f64 * WRITE_5M) as u64)
             )
@@ -169,13 +169,14 @@ impl Choice {
         match self {
             Choice::At(v) => {
                 let mut s = format!(
-                    "A chat keeps everything word for word up to {}. Past that, Claude Code replaces the older part with a summary. Coming back to a cold chat that size re-reads all of it: {}.",
+                    "Claude Code keeps up to {} tokens before summarizing older messages. Once the cache expires, \
+                     continuing a chat this size can cost {} to reread it.",
                     k(v),
                     cost(v)
                 );
                 if v > SMALL_WINDOW {
                     s.push_str(&format!(
-                        " A model with a {} window still compacts at {}.",
+                        " A model with a {} window summarizes older messages at {}.",
                         k(SMALL_WINDOW),
                         k(SMALL_WINDOW)
                     ));
@@ -183,7 +184,9 @@ impl Choice {
                 s
             }
             Choice::Default => format!(
-                "Switchboard doesn't set anything. Today's models then compact at about {}, so a chat can keep nearly a million tokens word for word, and coming back to a cold one that size costs {}. Pick this if you'd rather set a window per model yourself, with /autocompact in Claude Code.",
+                "Switchboard removes its own limit. Claude Code then uses the model's limit or one you set yourself. \
+                 A chat near {} tokens can cost {} to reread after its cache expires. Use /autocompact in Claude Code \
+                 to set a limit for an individual model.",
                 k(DEFAULT_ABOUT),
                 cost(DEFAULT_ABOUT)
             ),
@@ -197,19 +200,22 @@ impl Choice {
                 (format!("{}, or the model's window when that's smaller", k(v)), k(near(v)))
             }
             Choice::At(v) => (k(v), k(near(v))),
-            Choice::Default => ("The model's window".into(), "Nine tenths of the model's window".into()),
+            Choice::Default => ("The model's window".into(), "90% of the model's window".into()),
         };
-        [("Context meters fill at", fill), ("Start fresh is suggested from", fresh)]
+        [("Context meters fill at", fill), ("Switchboard suggests Start fresh at", fresh)]
     }
 
     /// Exactly what the choice does on each computer.
     pub fn writes(self) -> String {
         match self {
             Choice::At(v) => format!(
-                "Writes CLAUDE_CODE_AUTO_COMPACT_WINDOW={} to the Claude Code settings on each computer. A chat picks it up the next time it starts.",
+                "Sets CLAUDE_CODE_AUTO_COMPACT_WINDOW={} in ~/.claude/settings.json on computers without their own \
+                 limit. Chats use it the next time they start.",
                 clamp(v)
             ),
-            Choice::Default => "Removes only the value Switchboard wrote from the Claude Code settings on each computer. A chat picks it up the next time it starts.".into(),
+            Choice::Default => "Removes the limit only if it still matches the value Switchboard added. Chats use the \
+                                remaining Claude Code settings the next time they start."
+                .into(),
         }
     }
 }
@@ -254,32 +260,54 @@ pub fn machine_line(
     if !knows {
         // an older helper: on means 300000 there, and it does not say what the computer has
         return match choice {
-            Choice::At(v) if v == RECOMMENDED => {
-                ("300k. Its helper is older and doesn't report back.".into(), Tone::Ok)
-            }
+            Choice::At(v) if v == RECOMMENDED => (
+                "This helper supports only 300k and can't confirm the current setting. Update Switchboard on this \
+                 computer to check."
+                    .into(),
+                Tone::Ok,
+            ),
             Choice::At(v) => (
-                format!("300k, not {}: its helper is older and only knows 300k. Update Switchboard there.", k(v)),
+                format!(
+                    "This helper supports only 300k, not {}, and can't confirm the current setting. Update \
+                     Switchboard on this computer to check.",
+                    k(v)
+                ),
                 Tone::Older,
             ),
-            Choice::Default => {
-                ("Nothing set by Switchboard. Its helper is older and doesn't report back.".into(), Tone::Ok)
-            }
+            Choice::Default => (
+                "This helper is older and can't confirm the current setting. Update Switchboard on this computer to \
+                 check."
+                    .into(),
+                Tone::Ok,
+            ),
         };
     }
     let Some(seen) = seen else {
-        return ("Its Claude Code settings couldn't be read, so nothing was changed there.".into(), Tone::Unread);
+        return (
+            "Couldn't read Claude Code's settings on this computer. Nothing changed. Check ~/.claude/settings.json \
+             and try again."
+                .into(),
+            Tone::Unread,
+        );
     };
-    let theirs = |what: String| (format!("Set on this computer: {what}, left alone."), Tone::Theirs);
+    let theirs = |what: String| (format!("This computer keeps its own setting of {what}."), Tone::Theirs);
     if seen.set && !seen.own {
-        return theirs(match (seen.value, seen.raw.as_deref()) {
+        return match (seen.value, seen.raw.as_deref()) {
             // the words as written only when they do not read as the value ("200", held to 100k)
             (Some(v), Some(raw)) if raw.trim() != v.to_string() && !raw.trim().eq_ignore_ascii_case(&k(v)) => {
-                format!("{} (written as {})", k(v), raw.trim())
+                theirs(format!("{} (written as {})", k(v), raw.trim()))
             }
-            (Some(v), _) => k(v),
-            (None, Some(raw)) => format!("\"{}\", which Claude Code ignores", raw.trim()),
-            (None, None) => "a value of its own".into(),
-        });
+            (Some(v), _) => theirs(k(v)),
+            (None, Some(raw)) => (
+                format!(
+                    "This computer keeps its own setting of \"{}\". Claude Code ignores this value. Check the setting \
+                     on this computer.",
+                    raw.trim()
+                ),
+                Tone::Theirs,
+            ),
+            (None, None) => theirs("a value of its own".into()),
+        };
     }
     if !seen.set {
         match seen.other.as_deref() {
@@ -288,8 +316,9 @@ pub fn machine_line(
             _ => {}
         }
     }
-    let wait =
-        |s: &str| (if off { format!("Offline. {s} when it's back.") } else { format!("{s}\u{2026}") }, Tone::Wait);
+    let wait = |s: &str| {
+        (if off { format!("Offline. {s} when this computer reconnects.") } else { format!("{s}\u{2026}") }, Tone::Wait)
+    };
     match (choice, seen.set, seen.value) {
         (Choice::At(v), true, Some(have)) if have == v => (format!("{}, set by Switchboard.", k(v)), Tone::Ok),
         (Choice::At(v), true, _) => wait(&format!("Changing to {}", k(v))),
@@ -431,19 +460,19 @@ mod tests {
     #[test]
     fn the_sentence_uses_the_apps_cost_weights() {
         let s = Choice::At(300_000).sentence();
-        assert!(s.contains("word for word up to 300k"), "{s}");
-        assert!(s.contains("about 600k of usage on the 1-hour cache, 375k on the 5-minute one"), "{s}");
-        assert!(s.contains("A model with a 200k window still compacts at 200k."), "{s}");
+        assert!(s.contains("keeps up to 300k tokens"), "{s}");
+        assert!(s.contains("about 600k with a 1-hour cache or 375k with a 5-minute cache"), "{s}");
+        assert!(s.contains("A model with a 200k window summarizes older messages at 200k."), "{s}");
         let s = Choice::At(150_000).sentence();
-        assert!(s.contains("about 300k of usage on the 1-hour cache, 188k on the 5-minute one"), "{s}");
-        assert!(!s.contains("still compacts"), "nothing to say about smaller windows at or under 200k: {s}");
-        assert!(!Choice::At(200_000).sentence().contains("still compacts"));
+        assert!(s.contains("about 300k with a 1-hour cache or 188k with a 5-minute cache"), "{s}");
+        assert!(!s.contains("200k window"), "nothing to say about smaller windows at or under 200k: {s}");
+        assert!(!Choice::At(200_000).sentence().contains("200k window"));
         let s = Choice::At(500_000).sentence();
-        assert!(s.contains("about 1M of usage on the 1-hour cache, 625k on the 5-minute one"), "{s}");
+        assert!(s.contains("about 1M with a 1-hour cache or 625k with a 5-minute cache"), "{s}");
         let s = Choice::Default.sentence();
-        assert!(s.starts_with("Switchboard doesn't set anything."), "{s}");
-        assert!(s.contains("about 967k") && s.contains("/autocompact"), "{s}");
-        assert!(s.contains("about 1.9M of usage on the 1-hour cache, 1.2M on the 5-minute one"), "{s}");
+        assert!(s.starts_with("Switchboard removes its own limit."), "{s}");
+        assert!(s.contains("near 967k tokens") && s.contains("/autocompact"), "{s}");
+        assert!(s.contains("about 1.9M with a 1-hour cache or 1.2M with a 5-minute cache"), "{s}");
     }
 
     #[test]
@@ -484,36 +513,37 @@ mod tests {
         for c in [Choice::At(300_000), Choice::At(500_000), Choice::Default] {
             assert_eq!(
                 machine_line(c, Some(&theirs), true, Some(true)),
-                ("Set on this computer: 500k, left alone.".into(), Tone::Theirs)
+                ("This computer keeps its own setting of 500k.".into(), Tone::Theirs)
             );
         }
         let k = seen(true, false, Some(200_000), Some("200k"), None);
         assert_eq!(
             machine_line(Choice::At(300_000), Some(&k), true, None).0,
-            "Set on this computer: 200k, left alone."
+            "This computer keeps its own setting of 200k."
         );
         let low = seen(true, false, Some(100_000), Some("200"), None);
         assert_eq!(
             machine_line(Choice::At(300_000), Some(&low), true, None).0,
-            "Set on this computer: 100k (written as 200), left alone."
+            "This computer keeps its own setting of 100k (written as 200)."
         );
         let odd = seen(true, false, None, Some("lots"), None);
         assert_eq!(
             machine_line(Choice::At(300_000), Some(&odd), true, None).0,
-            "Set on this computer: \"lots\", which Claude Code ignores, left alone."
+            "This computer keeps its own setting of \"lots\". Claude Code ignores this value. Check the setting on \
+             this computer."
         );
         let setting = seen(false, false, None, None, Some("setting"));
         assert_eq!(
             machine_line(Choice::At(300_000), Some(&setting), true, None),
             (
-                "Set on this computer: a window in Claude Code's settings (autoCompactWindow), left alone.".into(),
+                "This computer keeps its own setting of a window in Claude Code's settings (autoCompactWindow).".into(),
                 Tone::Theirs
             )
         );
         let models = seen(false, false, None, None, Some("models"));
         assert_eq!(
             machine_line(Choice::Default, Some(&models), true, None).0,
-            "Set on this computer: its own window per model (/autocompact), left alone."
+            "This computer keeps its own setting of its own window per model (/autocompact)."
         );
     }
 
@@ -526,7 +556,7 @@ mod tests {
         );
         assert_eq!(
             machine_line(Choice::At(500_000), Some(&old), true, Some(false)),
-            ("Offline. Changing to 500k when it's back.".into(), Tone::Wait)
+            ("Offline. Changing to 500k when this computer reconnects.".into(), Tone::Wait)
         );
         assert_eq!(
             machine_line(Choice::Default, Some(&old), true, Some(true)).0,
@@ -546,7 +576,12 @@ mod tests {
     fn an_older_helper_only_knows_300k() {
         assert_eq!(
             machine_line(Choice::At(500_000), None, false, Some(true)),
-            ("300k, not 500k: its helper is older and only knows 300k. Update Switchboard there.".into(), Tone::Older)
+            (
+                "This helper supports only 300k, not 500k, and can't confirm the current setting. Update Switchboard \
+                 on this computer to check."
+                    .into(),
+                Tone::Older
+            )
         );
         assert_eq!(machine_line(Choice::At(300_000), None, false, Some(true)).1, Tone::Ok);
         assert_eq!(machine_line(Choice::Default, None, false, Some(true)).1, Tone::Ok);
@@ -561,21 +596,21 @@ mod tests {
             Choice::At(300_000).follows(),
             [
                 ("Context meters fill at", "300k, or the model's window when that's smaller".to_string()),
-                ("Start fresh is suggested from", "270k".to_string())
+                ("Switchboard suggests Start fresh at", "270k".to_string())
             ]
         );
         assert_eq!(Choice::At(150_000).follows()[0].1, "150k");
         assert_eq!(Choice::At(500_000).follows()[1].1, "450k");
         assert_eq!(
             Choice::Default.follows().map(|f| f.1),
-            ["The model's window".to_string(), "Nine tenths of the model's window".to_string()]
+            ["The model's window".to_string(), "90% of the model's window".to_string()]
         );
     }
 
     #[test]
     fn what_is_written_is_said_in_full() {
-        assert!(Choice::At(500_000).writes().starts_with("Writes CLAUDE_CODE_AUTO_COMPACT_WINDOW=500000 to"));
-        assert!(Choice::Default.writes().starts_with("Removes only the value Switchboard wrote"));
+        assert!(Choice::At(500_000).writes().starts_with("Sets CLAUDE_CODE_AUTO_COMPACT_WINDOW=500000 in"));
+        assert!(Choice::Default.writes().starts_with("Removes the limit only if it still matches"));
     }
 
     #[test]

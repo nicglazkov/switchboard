@@ -537,10 +537,10 @@ class HttpTest(unittest.TestCase):
     def test_each_kind_of_notification_can_be_turned_off(self):
         st, b = self.req('/api/prefs')
         self.assertEqual([n['key'] for n in json.loads(b)['notify_kinds']], ['ask', 'finished', 'held', 'jobs', 'budget'])
-        self.assertTrue(all(n['on'] for n in json.loads(b)['notify_kinds']))
+        self.assertEqual([n['key'] for n in json.loads(b)['notify_kinds'] if n['on']], ['ask', 'held'], 'only what a chat of yours waits for')
         st, b = self.req('/api/prefs', {'notify': {'held': False}})
         self.assertEqual(st, 200, b)
-        self.assertEqual(json.loads(b)['notify'], {'ask': True, 'finished': True, 'held': False, 'jobs': True, 'budget': True})
+        self.assertEqual(json.loads(b)['notify'], {'ask': True, 'finished': False, 'held': False, 'jobs': False, 'budget': False})
         self.assertEqual(self.req('/api/prefs', {'notify': {'held': 'no'}})[0], 400)
         self.assertEqual(self.req('/api/prefs', {'notify': {'spam': True}})[0], 400)
         try:
@@ -738,7 +738,7 @@ class OddBodiesTest(unittest.TestCase):
              '/api/action': ['machine', 'verb', 'sid', 'when', 'flags', 'name', 'to', 'on'],
              '/api/new': ['machine', 'folder', 'model', 'mode', 'effort', 'flags', 'other', 'tools', 'chrome_machine', 'name', 'prompt'],
              '/api/continue': ['machine', 'to', 'sid', 'folder', 'model'],
-             '/api/prefs': ['chrome_machine', 'presets', 'last', 'appearance', 'notify', 'quiet_hours', 'hide_alert_text'],
+             '/api/prefs': ['chrome_machine', 'presets', 'last', 'appearance', 'notify', 'quiet_hours', 'hide_alert_text', 'sub_limits'],
              '/api/alerts': ['dismiss', 'machine', 'sid'],
              '/api/event': ['machine', 'session_id', 'event', 'why', 'ctx', 'ts', 'cache_expires_at', 'title', 'idle'],
              '/api/term': ['machine', 'sid', 'bg'], '/api/setup_fix': ['machine', 'fix'], '/api/chrome': ['machine', 'sid', 'chrome_machine'],
@@ -749,7 +749,7 @@ class OddBodiesTest(unittest.TestCase):
              '/api/library/update': ['tool', 'auto', 'when'], '/api/live': ['job', 'token'], '/api/job/cancel': ['job'],
              '/api/flags': ['machine', 'sid', 'want'], '/api/devices': ['token', 'name'], '/api/widget-token': ['token', 'name'],
              '/api/privacy_settings': ['machine'],
-             '/api/machines': ['op', 'machine', 'label', 'root', 'names', 'name', 'target', 'roam', 'claude_answers', 'agy_answers', 'opencode_answers', 'copilot_answers', 'os']}
+             '/api/machines': ['op', 'machine', 'label', 'root', 'names', 'name', 'target', 'roam', 'claude_answers', 'agy_answers', 'opencode_answers', 'copilot_answers', 'agy_free', 'sub_max', 'os']}
 
     def test_no_wrong_type_is_a_server_error(self):
         sid = 'aa' * 4 + '-1111-2222-3333-444444444444'

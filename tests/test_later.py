@@ -184,7 +184,7 @@ class Later(unittest.TestCase):
         lid = self.cut_off()
         it = self.item(lid)
         self.assertEqual((it['state'], it['can']), ('unclear', ['retry', 'clear']))
-        self.assertIn('it may have started', it['error'])
+        self.assertIn('before it could confirm the chat started', it['error'])
         for _ in range(3):
             self.back()
         self.assertEqual(self.starts(), [])
@@ -271,6 +271,7 @@ class Later(unittest.TestCase):
         return start
 
     def test_a_computer_that_cannot_say_gets_one_start_that_may_have_arrived(self):
+        self.app.post('/api/prefs', {'notify': {'jobs': True}})  # off unless the person turns it on (#965)
         lid = self.new(by='you')['later']
         starts = self.answers(self.over_ssh(self.ODD), features=())
         it = self.passes(lid)
@@ -363,8 +364,8 @@ class Later(unittest.TestCase):
         self.assertFalse((self.app.fleet.state['desk']).get('updated'))
         lid = self.send(account='default')['later']
         for kw in ({'account': 'work'}, {'flags': [['--permission-mode', 'plan']]}):
-            self.assertIn("hasn't heard from Desk yet", self.refused(409, self.new, **kw))
-        self.assertIn("hasn't heard from Desk yet", self.refused(409, self.send, account='work'))
+            self.assertIn("Desk hasn't responded yet", self.refused(409, self.new, **kw))
+        self.assertIn("Desk hasn't responded yet", self.refused(409, self.send, account='work'))
         self.f.extra = self.ABOUT
         self.back()
         self.until(lid, 'started')
@@ -424,7 +425,7 @@ class Later(unittest.TestCase):
     def test_the_plans_reset(self):
         self.f.down.clear()
         self.app.fleet.poll()
-        self.assertIn('Pick a time instead', self.refused(400, self.new, when={'kind': 'reset'}))
+        self.assertIn('Choose a specific time instead', self.refused(400, self.new, when={'kind': 'reset'}))
         self.app.fleet.usage = lambda account=None: {'five': {'reset': T0 + 900}, 'week': {'reset': T0 + 9000}}
         a, b = self.new(when={'kind': 'reset'})['later'], self.new(when={'kind': 'reset', 'window': 'week'})['later']
         self.assertEqual([self.item(x)['waiting'] for x in (a, b)],

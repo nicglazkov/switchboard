@@ -10,6 +10,7 @@ use gpui::{
 };
 use gpui_base::input::{InputEvent, InputState};
 use sb_core::accounts::{self as ac, Account, Agent, COLORS, Color, State, WinKind};
+use sb_core::setup::Op;
 
 use crate::acct_ui as au;
 use crate::state::{AppState, SignInState};
@@ -20,6 +21,15 @@ const INSPECTOR_W: f32 = 380.;
 
 /// An account on an API Switchboard reads no usage from (a custom endpoint): what stands in for its limits.
 pub(crate) const QUIET_LINE: &str = "Its API doesn't report a balance or limits, so there is nothing to show here.";
+
+/// What Add account offers: the accounts a computer can have several of, and the agents with one sign-in for each
+/// computer (Agent::ACP).
+const OFFERED: [Agent; 6] =
+    [Agent::Claude, Agent::Codex, Agent::Antigravity, Agent::OpenCode, Agent::Copilot, Agent::Silk];
+
+/// What Remove does to the person's own Codex.
+const HIDES: &str = "Switchboard stops using it and takes it off the list. Codex itself stays signed in, and its folder, \
+                     settings and chats stay as they are.";
 
 /// Opens Accounts (with one account's details open), or brings it forward and shows that account.
 pub fn open(focus: Option<String>, cx: &mut App) {
@@ -225,28 +235,39 @@ impl AccountsView {
         cx.notify();
     }
 
-    /// The machines Accounts can add to: online, with a helper that knows accounts (and runs Codex, for a Codex
+    /// The machines Accounts can add to: online, with a helper that knows accounts (and runs Codex chats, for a Codex
     /// account).
     fn add_machines(&self, cx: &App) -> Vec<(String, String)> {
-        let codex = self.add.as_ref().is_some_and(|f| f.agent == Agent::Codex);
-        self.machines_for(codex, cx)
+        self.machines_for(self.add.as_ref().map_or(Agent::Claude, |f| f.agent), cx)
     }
 
-    fn machines_for(&self, codex: bool, cx: &App) -> Vec<(String, String)> {
+    fn machines_for(&self, agent: Agent, cx: &App) -> Vec<(String, String)> {
         let app = self.app.read(cx);
-        let can = |name: &str| {
-            app.accounts_list
-                .as_ref()
-                .map(|l| l.machines.iter().any(|m| m.machine == name && m.can == Some(true)))
-                .unwrap_or(false)
-        };
-        app.snap
-            .machines
-            .iter()
-            .filter(|m| !m.is_offline() && can(&m.name))
-            .filter(|m| !codex || m.features.iter().any(|f| f == "codex"))
-            .map(|m| (m.name.clone(), m.label.clone()))
-            .collect()
+        let can = app.snap.machines.iter().filter(|m| cant_add(app, m, agent).is_none());
+        can.map(|m| (m.name.clone(), m.label.clone())).collect()
+    }
+
+    /// Next goes on in Install & sign in: the agent has one sign-in for each computer, or none can take an account of
+    /// it, and that window says why for each.
+    fn goes_on_there(&self, agent: Agent, cx: &App) -> bool {
+        // (while the list isn't here nobody knows if one can: the name step waits for it)
+        let read = self.app.read(cx).accounts_list.is_some();
+        agent.is_acp() || (agent == Agent::Codex && read && self.machines_for(agent, cx).is_empty())
+    }
+
+    /// From Add account's first step.
+    fn next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(agent) = self.add.as_ref().map(|f| f.agent) else { return };
+        if self.goes_on_there(agent, cx) {
+            self.add = None;
+            crate::agents_win::open(Some(agent), None, cx);
+        } else {
+            if let Some(f) = self.add.as_mut() {
+                f.step = Step::Name;
+            }
+            self.name.update(cx, |n, cx| n.focus(window, cx));
+        }
+        cx.notify();
     }
 
     fn start_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -348,6 +369,10 @@ impl AccountsView {
     /// Replace key: the Key step for an account that runs on an API key. The key goes to every computer the
     /// account is on (each keeps its own copy in its keychain), and the step says which.
     fn ask_key(&mut self, a: &Account, window: &mut Window, cx: &mut Context<Self>) {
+        // (the person's own Codex has no key)
+        let app = self.app.read(cx);
+        let takes = a.machines.iter().filter(|m| !own_codex_on(app, a, &m.machine)).cloned().collect();
+        let a = &Account { machines: takes, ..a.clone() };
         let Some(m) = self.machine_for(a, cx) else { return };
         // (the computers that can take it now: online ones; an offline one gets it when Replace key runs again)
         let snap = &self.app.read(cx).snap;
@@ -429,6 +454,74 @@ impl AccountsView {
     }
 }
 
+/// Why there is no computer to pick for a new account, and whether something is wrong.
+fn none_can(app: &AppState) -> (String, bool) {
+    match (&app.accounts_list, &app.accounts_err) {
+        (None, _) if app.accounts_loading => ("Checking which computers can take it".into(), false),
+        (None, Some(e)) => (format!("The list of accounts couldn't be read. {}", crate::term::ensure_stop(e)), true),
+        _ => ("No computer can take it right now.".into(), true),
+    }
+}
+
+/// The person's own Codex, on a computer the account is on (agents_win::own_codex).
+fn own_codex_on(app: &AppState, a: &Account, machine: &str) -> bool {
+    app.snap.machine(machine).is_some_and(|m| crate::agents_win::own_codex(m, &a.id))
+}
+
+/// ... and on every computer it's on: then there is no key to replace and no folder to delete.
+fn only_own_codex(app: &AppState, a: &Account) -> bool {
+    !a.machines.is_empty() && a.machines.iter().all(|m| own_codex_on(app, a, &m.machine))
+}
+
+/// What Remove does. `own`: the computers where the account is the person's own Codex.
+fn remove_line(own: &[&str], everywhere: bool) -> String {
+    match own {
+        _ if everywhere => HIDES.into(),
+        [] => "Switchboard stops using it on every computer. Its chats stay in its folder unless you delete that too."
+            .into(),
+        _ => format!(
+            "Switchboard stops using it on every computer. On {} it's your own Codex: that stays signed in, and its \
+             folder, settings and chats stay as they are. Elsewhere its chats stay in its folder unless you delete that too.",
+            crate::agents_win::names(own)
+        ),
+    }
+}
+
+/// Why no account of this agent can be added on that computer, in a sentence.
+fn cant_add(app: &AppState, m: &sb_core::Machine, agent: Agent) -> Option<String> {
+    let knows = app
+        .accounts_list
+        .as_ref()
+        .is_some_and(|l| l.machines.iter().any(|x| x.machine == m.name && x.can == Some(true)));
+    if m.is_offline() {
+        Some(format!("{} is away.", m.label))
+    } else if agent == Agent::Codex && m.os.as_deref() == Some("windows") {
+        Some(format!("{}: {}", m.label, crate::agents_win::CODEX_WINDOWS))
+    } else if !knows || (agent == Agent::Codex && !m.features.iter().any(|f| f == "codex")) {
+        Some(format!("{}: Update Switchboard there first.", m.label))
+    } else {
+        None
+    }
+}
+
+/// The program an account of this agent needs isn't on that computer: how it stands, and the command that installs it.
+fn missing(m: &sb_core::Machine, agent: Agent) -> Option<(String, Option<String>)> {
+    let s = m.agent_setup.as_ref()?.get(program(agent).key())?;
+    if s.slow() {
+        return None;
+    }
+    match s.action() {
+        Some((Op::Install, cmd)) => Some((s.line(), Some(cmd.to_string()))),
+        None if s.version.is_none() => Some((s.line(), None)),
+        _ => None,
+    }
+}
+
+/// Silk Compute runs in Claude Code.
+fn program(agent: Agent) -> Agent {
+    if agent == Agent::Silk { Agent::Claude } else { agent }
+}
+
 /// A field to paste an API key into: masked, empty.
 fn key_field(window: &mut Window, cx: &mut Context<AccountsView>) -> Entity<InputState> {
     let key = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("Paste the key"));
@@ -464,6 +557,8 @@ pub(crate) fn blank(id: &str) -> Account {
         model_rows: Vec::new(),
         models_note: None,
         usage_error: None,
+        refresh_error: None,
+        usage_at: None,
         listed: true,
     }
 }
@@ -524,15 +619,14 @@ impl Render for AccountsView {
                         this.app.update(cx, |s, cx| s.refresh_accounts(cx));
                     })),
             )
-            .when(self.app.read(cx).snap.machines.len() > 1, |d| {
-                d.child(
-                    ui::line_btn(&t, "acct-many", 32.)
-                        .px(px(12.))
-                        .text_size(px(13.))
-                        .child("Several computers")
-                        .on_click(|_: &ClickEvent, _, cx| crate::agents_win::open(None, None, cx)),
-                )
-            })
+            .child(
+                ui::line_btn(&t, "acct-many", 32.)
+                    .px(px(12.))
+                    .text_size(px(13.))
+                    .child(crate::agents_win::TITLE)
+                    .tooltip(ui::tip(crate::agents_win::ABOUT))
+                    .on_click(|_: &ClickEvent, _, cx| crate::agents_win::open(None, None, cx)),
+            )
             .child(
                 ui::primary_btn(&t, "acct-add", 32.)
                     .child(ui::icon("plus", 13., t.on_accent))
@@ -577,6 +671,9 @@ impl Render for AccountsView {
                 ));
                 i += 1;
             }
+        }
+        for agent in Agent::ACP {
+            table = table.children(self.acp_group(&t, agent, narrow, cx));
         }
         if accts.len() <= 1 {
             table = table.child(self.empty_card(&t, cx));
@@ -664,6 +761,191 @@ impl AccountsView {
         row.into_any_element()
     }
 
+    /// The agents without accounts of their own: a row for each computer that has one, with how its sign-in stands.
+    fn acp_group(&self, t: &Theme, agent: Agent, narrow: bool, cx: &App) -> Option<AnyElement> {
+        let app = self.app.read(cx);
+        if app.acp_chats(agent) != Some(true) {
+            return None;
+        }
+        let now = AppState::now();
+        // (from the State column to the end)
+        let w = cols(narrow, self.spend);
+        let span = w.iter().map(|c| c.1).sum::<f32>() + 12. * (w.len() - 1) as f32;
+        let on = app.snap.machines.iter().filter_map(|m| Some((m, crate::agents_win::stands(m, agent)?)));
+        let rows: Vec<AnyElement> = on
+            .map(|(m, (line, press))| {
+                let name = m.name.clone();
+                let version = m.acp(agent).and_then(|a| a.version.clone()).map(|v| format!("Version {v}"));
+                let agy_usage = (agent == Agent::Antigravity)
+                    .then(|| {
+                        m.acp(agent)
+                            .and_then(|a| (a.state() == sb_core::talk::AgyState::Ready).then_some(a.usage.as_ref()))
+                            .flatten()
+                    })
+                    .flatten();
+                let agy_wins = ac::agy_windows(agy_usage, now);
+                let agy_age = agy_usage
+                    .and_then(|u| u.at)
+                    .map(|at| now - at)
+                    .filter(|age| *age >= 600.0)
+                    .map(|age| format!("As of {} ago", sb_core::fmt::until(age)));
+                let agy_err = agy_usage
+                    .and_then(|u| u.error.as_deref())
+                    .map(str::trim)
+                    .filter(|e| !e.is_empty())
+                    .map(str::to_string);
+                let right = if !agy_wins.is_empty() {
+                    let mut col = div().flex_1().min_w_0().flex().flex_col().gap(px(6.));
+                    let mut last_group: Option<&str> = None;
+                    for (k, win) in agy_wins.iter().enumerate() {
+                        if let Some(g) = win.group.as_deref()
+                            && last_group != Some(g)
+                        {
+                            last_group = Some(g);
+                            col = col.child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.dim)
+                                    .child(g.to_string()),
+                            );
+                        }
+                        col = col.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(div().w(px(36.)).text_size(px(11.5)).text_color(t.dim).child(win.label()))
+                                .child(div().w(px(90.)).child(au::win_meter(
+                                    t,
+                                    format!("acct-agy-{name}-{k}"),
+                                    self.epoch,
+                                    0,
+                                    win,
+                                    5.,
+                                )))
+                                .child(div().w(px(36.)).flex().justify_end().child(au::value(
+                                    t,
+                                    win.value(),
+                                    win.tone(),
+                                    11.5,
+                                )))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(11.5))
+                                        .text_color(t.dim)
+                                        .child(win.reset_words(now)),
+                                ),
+                        );
+                    }
+                    if let Some(age) = agy_age {
+                        col = col.child(div().text_size(px(11.5)).text_color(t.dim).child(age));
+                    }
+                    if let Some(err) = agy_err {
+                        col = col.child(
+                            div().text_size(px(11.5)).text_color(t.cold).child(format!("Couldn't refresh: {err}")),
+                        );
+                    }
+                    col.into_any_element()
+                } else {
+                    let text = if matches!(agent, Agent::OpenCode | Agent::Copilot) && press.is_none() {
+                        format!("{line}. Doesn't report usage.")
+                    } else if let Some(err) = agy_err {
+                        format!("{line}. {err}")
+                    } else {
+                        line
+                    };
+                    ui::wrap(text).flex_1().text_size(px(12.5)).text_color(t.dim).into_any_element()
+                };
+                div()
+                    .min_h(px(56.))
+                    .px(px(14.))
+                    .py(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .border_b_1()
+                    .border_color(t.line)
+                    .child(au::mark(t, agent, Color::Named(5), 28.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                ui::line(m.label.clone())
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.ink),
+                            )
+                            .children(version.map(|v| ui::line(v).text_size(px(12.)).text_color(t.dim))),
+                    )
+                    .child(div().flex_none().w(px(span)).flex().items_center().gap(px(12.)).child(right).children(
+                        press.map(|label| {
+                            ui::line_btn(t, SharedString::from(format!("acct-{}-{name}", agent.key())), 28.)
+                                .child(label)
+                                .on_click(move |_: &ClickEvent, _, cx| {
+                                    crate::agents_win::open(Some(agent), Some(name.clone()), cx)
+                                })
+                        }),
+                    ))
+                    .into_any_element()
+            })
+            .collect();
+        (!rows.is_empty()).then(|| div().child(group_row(t, agent)).children(rows).into_any_element())
+    }
+
+    /// Add account's second step, where the agent isn't on the picked computer yet: what would install it, in a terminal
+    /// tab of the main window.
+    fn install_first(&self, t: &Theme, machine: &str, agent: Agent, cx: &App) -> Option<AnyElement> {
+        let app = self.app.read(cx);
+        let m = app.snap.machine(machine)?;
+        let (line, cmd) = missing(m, agent)?;
+        let agent = program(agent);
+        let small = |s: String| ui::wrap(s).text_size(px(12.5)).line_height(relative(1.4)).text_color(t.ink2);
+        let asked = app.setup_asks(machine, agent).map(|a| (a.op.anyway(), a.why.clone()));
+        let why = app.setup_why(machine, agent).filter(|_| asked.is_none()).map(str::to_string);
+        let (opening, tab) = (app.setup_opening(machine, agent), app.setup_tab(machine, agent));
+        let mut card = div().p(px(12.)).rounded(px(ui::R_CARD)).bg(t.bg2).flex().flex_col().gap(px(10.));
+        card = card.child(small(match &cmd {
+            Some(_) => format!(
+                "{} isn't on {} yet, or it doesn't start. Install it first. This runs there, in a terminal tab in the \
+                 main window:",
+                agent.name(),
+                m.label
+            ),
+            None => format!("{} on {}: {line}", agent.name(), m.label),
+        }));
+        if let Some(cmd) = cmd {
+            let (name, anyway) = (machine.to_string(), asked.is_some());
+            let st = self.app.clone();
+            let label = match &asked {
+                _ if opening => "Opening",
+                _ if tab => "In a tab",
+                Some((go, _)) => *go,
+                None => "Install",
+            };
+            let b = ui::line_btn(t, "add-install", 28.).child(label);
+            let b = if opening || tab {
+                b.opacity(ui::OFF).cursor_default()
+            } else {
+                b.on_click(move |_: &ClickEvent, _, cx| {
+                    st.update(cx, |s, cx| s.setup_run(name.clone(), agent, Op::Install, anyway, cx))
+                })
+            };
+            card = card
+                .child(ui::wrap(cmd).font_family(NUM).text_size(px(12.)).text_color(t.ink))
+                .children(asked.map(|(_, why)| small(why)))
+                .children(why.map(|w| small(w).text_color(t.bad)))
+                .child(div().flex().child(b));
+        }
+        Some(card.into_any_element())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn acct_row(
         &self,
@@ -729,7 +1011,7 @@ impl AccountsView {
         if let Some(line) = a.state_line() {
             let action = match a.state {
                 State::SignedOut => a.sign_in_on(|m| self.is_on(m, cx)).map(|_| "Sign in"),
-                State::NoKey | State::KeyRejected => Some("Replace key"),
+                State::NoKey | State::KeyRejected if !only_own_codex(self.app.read(cx), a) => Some("Replace key"),
                 State::NotInstalled => Some("Get it"),
                 _ => None,
             };
@@ -845,6 +1127,13 @@ impl AccountsView {
     fn sign_in(&self, a: &Account, machine: String, cx: &mut Context<Self>) {
         let method = (a.agent == Agent::Codex).then_some("chatgpt");
         self.app.update(cx, |s, cx| s.start_sign_in(machine, a, method, cx));
+    }
+
+    /// Sign in or Sign out in the details. The person's own Codex is only signed out by themselves, in a terminal.
+    fn sign_button(&self, a: &Account, cx: &App) -> Option<(&'static str, String)> {
+        let app = self.app.read(cx);
+        let out = |m: &str| a.machines.iter().any(|x| x.machine == m && x.state == State::SignedOut);
+        a.sign_button(|m| self.is_on(m, cx) && (out(m) || !own_codex_on(app, a, m)))
     }
 
     fn is_on(&self, machine: &str, cx: &App) -> bool {
@@ -1163,7 +1452,7 @@ impl AccountsView {
             .flex()
             .items_center()
             .gap(px(8.));
-        if let Some((word, on)) = a.sign_button(|m| self.is_on(m, cx)) {
+        if let Some((word, on)) = self.sign_button(a, cx) {
             let out = word == "Sign out";
             let b = ui::line_btn(t, if out { "ins-signout" } else { "ins-signin" }, 30.).px(px(12.)).child(word);
             foot = foot.child(b.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1463,11 +1752,11 @@ impl AccountsView {
             Step::Agent => {
                 body = body.child(div().text_size(px(13.)).text_color(t.dim).child("Which agent is the account for?"));
                 let mut grid = div().flex().flex_wrap().gap(px(10.));
-                let codex_here = !self.machines_for(true, cx).is_empty();
-                for agent in Agent::SHOWN {
+                let codex_here = !self.goes_on_there(Agent::Codex, cx);
+                let app = self.app.read(cx);
+                // (an older server doesn't know the newer agents)
+                for agent in OFFERED.into_iter().filter(|a| !a.is_acp() || app.acp_chats(*a).is_some()) {
                     let on = f.agent == agent;
-                    // (a Codex account needs a computer that runs Codex)
-                    let ready = agent.ready() && (agent != Agent::Codex || codex_here);
                     let accent = t.accent;
                     let hover = t.hover;
                     let tile = div()
@@ -1484,7 +1773,6 @@ impl AccountsView {
                         } else {
                             Theme::ring(t.line2)
                         }])
-                        .when(!ready, |d| d.opacity(0.5))
                         .child(au::mark(t, agent, Color::Named(if on { 0 } else { 5 }), 26.))
                         .child(
                             div()
@@ -1501,38 +1789,29 @@ impl AccountsView {
                                 .child(div().text_size(px(11.5)).text_color(t.dim).child(match agent {
                                     Agent::Claude => "Its own sign-in",
                                     Agent::Codex if codex_here => "ChatGPT or an API key",
-                                    Agent::Codex => "No computer here runs it yet",
+                                    Agent::Codex => "See what each computer needs",
                                     Agent::Silk => "Claude Code with an API key",
-                                    _ => "Coming soon",
+                                    a if app.acp_chats(a) == Some(false) => "Turned off in Settings",
+                                    Agent::OpenCode => "Works without a sign-in",
+                                    _ => "One sign-in per computer",
                                 })),
                         );
-                    grid = grid.child(if ready {
-                        tile.cursor_pointer()
-                            .hover(move |s| s.bg(hover))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                if let Some(f) = this.add.as_mut() {
-                                    f.agent = agent;
-                                    // (Silk Compute takes an API key, never a sign-in)
-                                    f.how = if agent == Agent::Silk { How::Key } else { How::Plan };
-                                }
-                                cx.notify();
-                            }))
-                            .into_any_element()
-                    } else {
-                        tile.into_any_element()
-                    });
+                    grid = grid.child(tile.cursor_pointer().hover(move |s| s.bg(hover)).on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            if let Some(f) = this.add.as_mut() {
+                                f.agent = agent;
+                                // (Silk Compute takes an API key, never a sign-in)
+                                f.how = if agent == Agent::Silk { How::Key } else { How::Plan };
+                            }
+                            cx.notify();
+                        },
+                    )));
                 }
                 body = body.child(grid);
                 foot = foot.child(ui::spacer()).child(cancel_btn(t, cx)).child(
-                    ui::primary_btn(t, "add-next", 30.).child("Next").on_click(cx.listener(
-                        |this, _: &ClickEvent, window, cx| {
-                            if let Some(f) = this.add.as_mut() {
-                                f.step = Step::Name;
-                            }
-                            this.name.update(cx, |n, cx| n.focus(window, cx));
-                            cx.notify();
-                        },
-                    )),
+                    ui::primary_btn(t, "add-next", 30.)
+                        .child("Next")
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.next(window, cx))),
                 );
             }
             Step::Name => {
@@ -1595,7 +1874,8 @@ impl AccountsView {
                     );
                 }
                 body = body.child(sw);
-                if machines.len() > 1 {
+                // (one of several can take it: which one is said too)
+                if !machines.is_empty() && self.app.read(cx).snap.machines.len() > 1 {
                     let mut seg = ui::seg_box(t);
                     for (name, label) in machines.iter().cloned() {
                         let on = picked == name;
@@ -1612,12 +1892,22 @@ impl AccountsView {
                     }
                     body = body.child(field_lbl(t, "Computer")).child(seg);
                 } else if machines.is_empty() {
-                    body = body.child(
-                        ui::wrap("No computer can add accounts yet. Update Switchboard on one first.")
-                            .text_size(px(12.5))
-                            .text_color(t.bad),
+                    let (why, bad) = none_can(self.app.read(cx));
+                    let c = if bad { t.bad } else { t.dim };
+                    body = body.child(ui::wrap(why).text_size(px(12.5)).text_color(c));
+                }
+                // The computers that aren't there to pick, and why. (Not before the list is here: nobody knows yet.)
+                let app = self.app.read(cx);
+                let agent = f.agent;
+                if app.accounts_list.is_some() {
+                    let out = app.snap.machines.iter().filter_map(|m| cant_add(app, m, agent));
+                    body = body.children(
+                        out.map(|w| ui::wrap(w).text_size(px(12.)).line_height(relative(1.4)).text_color(t.dim)),
                     );
                 }
+                let install = self.install_first(t, &picked, agent, cx);
+                let there = install.is_none();
+                body = body.children(install);
                 if f.agent == Agent::Codex {
                     let mut seg = ui::seg_box(t);
                     for how in [How::Plan, How::Device, How::Key] {
@@ -1653,6 +1943,43 @@ impl AccountsView {
                         .text_color(t.faint),
                     );
                 }
+                if let Some(na_on) = self.app.read(cx).never_ask_for(f.agent) {
+                    let agent = f.agent;
+                    let label = format!("Never ask me before using {}", agent.name());
+                    let note = format!(
+                        "On: sub-chats with {} can run any command and change any file without asking.",
+                        agent.name()
+                    );
+                    let sw = ui::switch(t, SharedString::from(format!("add-na-{}", agent.key())), na_on, false)
+                        .role(gpui::Role::Switch)
+                        .aria_label(label.clone())
+                        .aria_toggled(if na_on { gpui::Toggled::True } else { gpui::Toggled::False })
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.app.update(cx, |s, cx| s.set_never_ask(agent, !na_on, cx));
+                        }));
+                    body = body.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(div().text_size(px(13.)).text_color(t.ink).child(label))
+                                    .child(
+                                        ui::wrap(note)
+                                            .text_size(px(11.5))
+                                            .line_height(relative(1.4))
+                                            .text_color(t.faint),
+                                    ),
+                            )
+                            .child(sw),
+                    );
+                }
                 // a preview of the row it makes
                 let preview = Account {
                     name: if typed.is_empty() { "Work".into() } else { typed.clone() },
@@ -1672,7 +1999,7 @@ impl AccountsView {
                         .child(format!("{} on {}", preview.name, f.agent.name())),
                 );
                 let busy = self.app.read(cx).acct_busy > 0;
-                let can = !typed.is_empty() && !taken && !machines.is_empty() && !busy;
+                let can = !typed.is_empty() && !taken && !machines.is_empty() && !busy && there;
                 if let Some(e) = self.app.read(cx).acct_err.clone() {
                     body = body.child(ui::wrap(e).text_size(px(12.5)).text_color(t.bad));
                 }
@@ -1855,10 +2182,22 @@ impl AccountsView {
         self.scrim(t, card, cx)
     }
 
+    /// The computers Remove goes to, and whether it takes the folder there too: when that's asked for, and never the
+    /// person's own Codex.
+    fn removes(&self, a: &Account, asked: bool, cx: &App) -> Vec<(String, bool)> {
+        let app = self.app.read(cx);
+        a.machines.iter().map(|m| (m.machine.clone(), asked && !own_codex_on(app, a, &m.machine))).collect()
+    }
+
     fn remove_sheet(&self, t: &Theme, a: &Account, delete: bool, cx: &Context<Self>) -> AnyElement {
         let busy = self.app.read(cx).acct_busy > 0;
         let err = self.app.read(cx).acct_err.clone();
         let acct = a.clone();
+        let app = self.app.read(cx);
+        let everywhere = only_own_codex(app, a);
+        let own: Vec<_> = a.machines.iter().filter(|m| own_codex_on(app, a, &m.machine)).map(|m| &*m.label).collect();
+        let line = remove_line(&own, everywhere);
+        let machines = self.removes(a, delete, cx);
         let check = div()
             .id("rm-delete")
             .flex()
@@ -1908,14 +2247,15 @@ impl AccountsView {
                     )
                     .child(
                         ui::wrap(format!(
-                            "Switchboard stops using it on every computer. Its chats stay in its folder unless you delete that too.{}",
+                            "{}{}",
+                            line,
                             if a.running > 0 { " Stop its running chats first." } else { "" }
                         ))
                         .text_size(px(13.))
                         .line_height(relative(1.45))
                         .text_color(t.dim),
                     )
-                    .child(check)
+                    .when(!everywhere, |d| d.child(check))
                     .children(err.map(|e| ui::wrap(e).text_size(px(12.5)).text_color(t.bad))),
             )
             .child(
@@ -1941,12 +2281,12 @@ impl AccountsView {
                                 if this.app.read(cx).acct_busy > 0 {
                                     return;
                                 }
-                                let machines: Vec<String> = acct.machines.iter().map(|m| m.machine.clone()).collect();
+                                let machines = machines.clone();
                                 let id = acct.id.clone();
                                 // The sheet closes once every computer has answered, and stays with the error if one failed.
                                 let left = std::rc::Rc::new(std::cell::Cell::new(machines.len()));
                                 let failed = std::rc::Rc::new(std::cell::Cell::new(false));
-                                for m in machines {
+                                for (m, delete) in machines {
                                     let body = serde_json::json!({"op": "remove", "machine": m, "account": id, "delete": delete});
                                     let me = cx.entity().downgrade();
                                     let id2 = id.clone();
@@ -2039,6 +2379,177 @@ mod tests {
             assert_eq!(typed(v, cx), None);
         })
         .unwrap();
+    }
+
+    fn pc(v: serde_json::Value) -> sb_core::Machine {
+        let mut m = serde_json::json!({"name": "studio", "label": "Studio", "online": true, "os": "mac", "sessions": [],
+                                       "features": ["codex"]});
+        m.as_object_mut().unwrap().extend(v.as_object().unwrap().clone());
+        let raw = serde_json::from_value(serde_json::json!({"machines": [m]})).unwrap();
+        sb_core::model::normalize(&raw, 1791782400.).machines.remove(0)
+    }
+
+    /// Both computers can take accounts, and the settings of Agent::ACP are as given.
+    fn with(cx: &mut TestAppContext, prefs: serde_json::Value) -> Entity<AppState> {
+        let app = cx.update(crate::state::init_for_test);
+        app.update(cx, |s, _| {
+            let tower = serde_json::json!({"name": "tower", "label": "Tower", "os": "windows"});
+            s.snap.machines = vec![pc(serde_json::json!({})), pc(tower)];
+            s.prefs = serde_json::from_value(prefs).ok();
+            let can = |m: &str| serde_json::json!({"machine": m, "can": true, "accounts": []});
+            let list = serde_json::json!({"machines": [can("studio"), can("tower")], "accounts": []});
+            s.accounts_list = Some(serde_json::from_value(list).unwrap());
+        });
+        app
+    }
+
+    #[gpui::test]
+    fn a_computer_that_cant_take_an_account_says_why(cx: &mut TestAppContext) {
+        let app = with(cx, serde_json::json!({}));
+        app.read_with(cx, |s, _| {
+            let why = |i: usize, a| cant_add(s, &s.snap.machines[i], a);
+            assert_eq!((why(0, Agent::Codex), why(1, Agent::Claude), why(1, Agent::Silk)), (None, None, None));
+            assert_eq!(
+                why(1, Agent::Codex).as_deref(),
+                Some(format!("Tower: {}", crate::agents_win::CODEX_WINDOWS).as_str())
+            );
+            let old = pc(serde_json::json!({"features": []}));
+            assert!(cant_add(s, &old, Agent::Codex).unwrap().contains("Update Switchboard there first"));
+            let away = pc(serde_json::json!({"online": false}));
+            assert_eq!(cant_add(s, &away, Agent::Claude).as_deref(), Some("Studio is away."));
+        });
+    }
+
+    #[gpui::test]
+    fn codex_waits_for_the_list_of_accounts(cx: &mut TestAppContext) {
+        let app = with(cx, serde_json::json!({}));
+        let w = cx.add_window(AccountsView::new);
+        let next = |cx: &mut TestAppContext| {
+            w.update(cx, |v, window, cx| {
+                v.start_add(window, cx);
+                v.add.as_mut().unwrap().agent = Agent::Codex;
+                assert!(!v.goes_on_there(Agent::Codex, cx));
+                v.next(window, cx);
+                (v.add.as_ref().is_some_and(|f| f.step == Step::Name), none_can(v.app.read(cx)))
+            })
+            .unwrap()
+        };
+        app.update(cx, |s, _| (s.accounts_list, s.accounts_loading) = (None, true));
+        assert_eq!(next(cx), (true, ("Checking which computers can take it".into(), false)));
+        app.update(cx, |s, _| (s.accounts_err, s.accounts_loading) = (Some("No answer".into()), false));
+        assert_eq!(next(cx), (true, ("The list of accounts couldn't be read. No answer.".into(), true)));
+    }
+
+    #[gpui::test]
+    fn the_persons_own_codex_is_only_taken_off_the_list(cx: &mut TestAppContext) {
+        let app = with(cx, serde_json::json!({}));
+        let w = cx.add_window(AccountsView::new);
+        let at = |features: &[&str], home: &str, signed: bool, cx: &mut TestAppContext| {
+            let row = serde_json::json!({"id": "codex-default", "name": "Default", "agent": "codex", "auth": "plan",
+                                         "home": home, "signed_in": signed});
+            app.update(cx, |s, _| {
+                s.snap.machines = vec![pc(serde_json::json!({"features": features, "accounts": [row]}))];
+                s.accounts_list = None;
+            });
+            w.read_with(cx, |v, cx| {
+                let all = v.app.read(cx).accounts();
+                let a = all.iter().find(|a| a.id == "codex-default").unwrap();
+                (v.sign_button(a, cx).map(|b| b.0), v.removes(a, true, cx)[0].1)
+            })
+            .unwrap()
+        };
+        let new = ["codex", "codex_default"];
+        assert_eq!(at(&new, "/Users/you/.codex", true, cx), (None, false));
+        assert_eq!(at(&new, "/Users/you/.codex", false, cx), (Some("Sign in"), false));
+        // an older helper doesn't know that Codex, whatever the folder is called
+        assert_eq!(at(&["codex"], "/Users/you/.codex", true, cx), (Some("Sign out"), true));
+    }
+
+    #[gpui::test]
+    fn the_own_codex_is_told_by_its_computer_and_not_by_its_folder(cx: &mut TestAppContext) {
+        let app = with(cx, serde_json::json!({}));
+        let w = cx.add_window(AccountsView::new);
+        let row = |id: &str, home: &str| serde_json::json!({"id": id, "name": id, "agent": "codex", "auth": "plan", "home": home, "signed_in": true});
+        let own = row("codex-default", "/Users/you/.codex");
+        app.update(cx, |s, _| {
+            let studio = serde_json::json!({"features": ["codex", "codex_default"],
+                                            "accounts": [own, row("work", "/Users/you/work/.codex")]});
+            let laptop = serde_json::json!({"name": "laptop", "label": "Laptop", "accounts": [own]});
+            s.snap.machines = vec![pc(studio), pc(laptop)];
+            s.accounts_list = None;
+        });
+        let of =
+            |v: &AccountsView, id: &str, cx: &App| v.app.read(cx).accounts().into_iter().find(|a| a.id == id).unwrap();
+        w.update(cx, |v, window, cx| {
+            // an added account keeps everything, in a folder of that name too
+            let work = of(v, "work", cx);
+            assert_eq!(v.sign_button(&work, cx), Some(("Sign out", "studio".into())));
+            assert_eq!(v.removes(&work, true, cx), [("studio".into(), true)]);
+            v.ask_key(&work, window, cx);
+            assert!(v.add.take().is_some());
+            // the same id on two computers, and only one of them says it's the person's own
+            let both = of(v, "codex-default", cx);
+            assert_eq!(v.sign_button(&both, cx), Some(("Sign out", "laptop".into())));
+            assert_eq!(v.removes(&both, true, cx), [("studio".into(), false), ("laptop".into(), true)]);
+            assert!(!only_own_codex(v.app.read(cx), &both));
+            v.ask_key(&both, window, cx);
+            let (on, ..) = v.add.take().unwrap().key_for.unwrap();
+            assert_eq!(on, [("laptop".into(), "Laptop".into())]);
+        })
+        .unwrap();
+        assert!(remove_line(&["Studio"], false).contains("On Studio it's your own Codex"));
+        assert!(!remove_line(&[], false).contains("your own Codex"));
+        // with the one computer left there is no key to ask for
+        app.update(cx, |s, _| s.snap.machines.truncate(1));
+        w.update(cx, |v, window, cx| {
+            let a = of(v, "codex-default", cx);
+            assert!(only_own_codex(v.app.read(cx), &a));
+            v.ask_key(&a, window, cx);
+            assert!(v.add.is_none());
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn an_agent_that_isnt_there_is_installed_first() {
+        let of = |v: serde_json::Value| pc(serde_json::json!({"agent_setup": {"claude": v}}));
+        let none = of(serde_json::json!({"version": null, "action": "install", "command": "get it"}));
+        assert_eq!(missing(&none, Agent::Claude).unwrap().1.as_deref(), Some("get it"));
+        assert!(missing(&none, Agent::Silk).is_some(), "Silk Compute runs in Claude Code");
+        assert!(missing(&none, Agent::Codex).is_none(), "nothing is known of Codex there");
+        let by_hand = of(serde_json::json!({"version": null, "action": null}));
+        assert_eq!(missing(&by_hand, Agent::Claude).unwrap().1, None, "said, with nothing to press");
+        for there in [
+            serde_json::json!({"version": "2.1.4", "action": "update", "command": "claude update"}),
+            serde_json::json!({"version": null, "state": "unknown", "action": "install", "command": "get it"}),
+        ] {
+            assert!(missing(&of(there.clone()), Agent::Claude).is_none(), "{there}");
+        }
+    }
+
+    #[gpui::test]
+    fn an_agent_with_one_sign_in_for_a_computer_goes_on_in_install_and_sign_in(cx: &mut TestAppContext) {
+        let app = with(cx, serde_json::json!({"antigravity": true, "opencode": false}));
+        let w = cx.add_window(AccountsView::new);
+        let mut next = |agent| {
+            w.update(cx, |v, window, cx| {
+                v.start_add(window, cx);
+                v.add.as_mut().unwrap().agent = agent;
+                let there = v.goes_on_there(agent, cx);
+                if !there {
+                    v.next(window, cx);
+                    assert!(v.add.as_ref().is_some_and(|f| f.step == Step::Name));
+                }
+                there
+            })
+            .unwrap()
+        };
+        assert_eq!(Agent::ACP.map(&mut next), [true; 3]);
+        assert_eq!([Agent::Claude, Agent::Codex, Agent::Silk].map(&mut next), [false; 3]);
+        // only a Windows computer is left: Codex can be installed there, and an account can't be added
+        app.update(cx, |s, _| s.snap.machines.remove(0));
+        w.read_with(cx, |v, cx| assert!(v.goes_on_there(Agent::Codex, cx) && !v.goes_on_there(Agent::Claude, cx)))
+            .unwrap();
     }
 
     #[gpui::test]

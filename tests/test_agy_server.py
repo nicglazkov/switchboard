@@ -345,7 +345,8 @@ class AgyServerTest(unittest.TestCase):
         self.assertEqual(self.m.got('resume'), [])
         self.m.row['status'] = 'waiting'
         app.fleet.poll()
-        self.fails(app, 409, '/api/message', machine='desk', sid=SID, text='x', id='message-3')
+        self.wait(app, self.send(app, 'x', 'message-3'))  # a question never locks a chat (#965)
+        self.assertEqual([r['text'] for r in self.m.got('say')][-1], 'x')
 
     def test_sent_again_after_an_error_it_goes_under_the_same_id(self):
         app = self.app()
@@ -458,6 +459,11 @@ class AgyServerTest(unittest.TestCase):
         self.assertEqual(self.desk(app)['agent_setup']['codex']['action'], 'install')
         self.assertEqual(app.post('/api/accounts', dict(body, op='install'))['need'], 'running')
         self.assertEqual(self.m.got('agent_install'), [])
+
+    def test_whether_codex_is_signed_in_at_its_normal_place(self):
+        for yes in (True, False, None):  # (#915) None: nobody can say
+            x = fleet.setup_view(fleet.clean_setup({'codex': {'here': True, 'version': '0.179.0', 'update': None, **({} if yes is None else {'signed_in': yes})}}), 'macos')
+            self.assertIs(x['codex'].get('signed_in'), yes)
 
     def test_codex_installs_on_windows(self):
         said = lambda **x: fleet.setup_view(fleet.clean_setup({'codex': dict({'here': False, 'version': None, 'update': None}, **x)}), 'windows')['codex']

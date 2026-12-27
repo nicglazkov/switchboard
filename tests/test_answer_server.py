@@ -80,8 +80,11 @@ class AnswerServerTest(unittest.TestCase):
 
     def test_an_older_helper_or_a_codex_chat_is_refused(self):
         app = self.chat(agent='codex')
-        for path in ('/api/answer', '/api/message', '/api/interrupt'):
+        for path in ('/api/answer', '/api/interrupt'):
             self.assertIn('Codex', self.fails(409, app, path, {'machine': 'desk', 'sid': SID}))
+        # Writing to a Codex chat is always allowed
+        r = app.post('/api/message', {'machine': 'desk', 'sid': SID, 'text': 'Keep going'}, APP)
+        self.assertTrue(r['ok'])
         app.fleet.state['desk']['features'] = []
         self.assertIn('Update Switchboard', self.fails(409, app, '/api/answer', {'machine': 'desk', 'sid': SID}))
 
@@ -116,7 +119,18 @@ class AnswerServerTest(unittest.TestCase):
         self.assertEqual(self.m.got('resume'), [])
         self.wait(app, app.post('/api/message', dict(body, when='now'))['job'])
         self.assertTrue(self.m.got('resume')[0]['cut'])
-        self.assertIn('asking something', self.fails(409, self.chat(status='waiting'), '/api/message', body))
+        # Typing while waiting answers the open prompt (permission -> deny with message, never yes)
+        wapp = self.chat(status='waiting')
+        self.m.said['asks'] = {'asks': [{'id': QID, 'kind': 'permission', 'choices': ['allow', 'deny']}]}
+        r = wapp.post('/api/message', body, APP)
+        self.assertTrue(r['ok'] and r['answered'])
+        self.assertEqual(self.m.got('answer')[0]['choice'], 'deny')
+        self.assertEqual(self.m.got('answer')[0]['message'], 'Hello')
+        # Second answer after already answered returns friendly already and forwards text as a message
+        self.m.said['answer'] = {'ok': False, 'error': 'That was already answered from Phone. Nothing was changed.'}
+        r2 = wapp.post('/api/answer', {'machine': 'desk', 'sid': SID, 'id': QID, 'choice': 'deny', 'message': 'Also check tests'}, APP)
+        self.assertTrue(r2['ok'] and r2['already'])
+        self.assertIn('Already answered', r2['note'])
         self.assertEqual(self.chat(kind='interactive').post('/api/message', body)['need'], 'terminal')
 
     def test_interrupt(self):

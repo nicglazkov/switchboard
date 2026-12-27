@@ -326,7 +326,8 @@ class NewWithFlagsTest(ServerBase):
             with self.subTest(bad=bad), self.assertRaises(server.HttpError):
                 self.app.post('/api/prefs', bad)
         self.assertEqual({k: v for k, v in self.app.sessions()['prefs'].items() if k != 'appearance'}, {'chrome_machine': 'tower', 'summary_model': 'opus', 'auto_stop_h': 0.5, 'cmd_stop_h': 24, 'show_claude_procs': False, 'show_all_chats': False, 'antigravity': False, 'opencode': False, 'copilot': False,
-                          'chat_starts': True, 'compact_at': 300_000, 'ai_ask_cards': False, 'ai_chat_names': False,
+                          'chat_starts': True, 'sub_ask': False, 'sub_notify': False, 'chat_notify': False,
+                          'never_ask': dict.fromkeys(server.subchats_mod.PROVIDERS, True), 'sub_limits': {'chat': 5, 'computer': 5, 'all': 12, 'line': 20, 'lines': 80}, 'compact_at': 300_000, 'ai_ask_cards': False, 'ai_chat_names': False,
                           'ai_auto_machine': False, 'ai_stop_check': False, 'setup_subagent_rule': False, 'setup_explore_agent': False,
                           'setup_compact_window': False, 'setup_shared_context': False, 'setup_own_codex': False,
                           'continue_at_reset': False, 'hide_alert_text': False})

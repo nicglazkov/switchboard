@@ -6,59 +6,66 @@ import datetime, re, sys
 # One description of each, for Settings, the setup screens and the terminal installer: (key, kind, label, what it does,
 # what it sends or changes, what it uses of a plan or '' for nothing, what happens when it's off). Shown as written.
 # People agree to these words, so they name everything a request holds: tests/test_options_sends.py builds each one.
-PLAN = 'Uses your Claude plan.'
+PLAN = 'This uses your Claude plan.'
 OPTIONS = (
     ('ai_ask_cards', 'ai', 'Summarize waiting chats',
-     'Sums up what a waiting chat is asking.',
-     "The chat's last message goes to Claude, with the command it's waiting to run and what the chat says it needs.", PLAN,
+     'Show a short explanation of what a chat needs.',
+     "Switchboard sends the chat's last message, the command waiting for permission and what the chat says it needs to Claude.",
+     PLAN,
      "When off, the card shows the chat's own words."),
     ('ai_chat_names', 'ai', 'Name new chats',
-     'Names a new chat from its first message.',
-     'That message goes to Claude.', PLAN,
-     'When off, a new chat is named from its first few words.'),
-    ('ai_auto_machine', 'ai', 'Let Claude pick for Auto',
-     'Picks a computer for tasks you send to Auto.',
-     "The task and the folder you picked go to Claude, with what it can choose from: each computer's name, system, "
-     'processor, graphics card, total and free memory, tools, connected phones, repo folders, how many chats are working '
-     'on it, and what you wrote that it can do.', PLAN,
-     'When off, Auto goes by the tools the task needs, then a repo it names, then free memory.'),
-    ('ai_stop_check', 'ai', 'Check before putting a chat to sleep',
-     "Has a small model check if a leftover command is still in use, or if a chat with a scheduled task needs you, "
-     'before Switchboard puts the chat to sleep.',
-     'This goes to Claude, at most once a day for each chat. For a leftover command: how long the chat has been idle, '
-     "and each running program's number, command line, running time, processor use and open ports, with the names and last "
-     "lines of the output files. For a scheduled task: its text, schedule and past runs, when the chat started, the chat's "
-     'last messages and its recent tool errors.', PLAN,
-     'When off, a chat held by a leftover command or a scheduled task is left running, and nothing is checked.'),
-    ('setup_subagent_rule', 'setup', 'Subagent model rule',
-     'Tells Claude which model to give its subagents: Haiku for single lookups, Sonnet for search and reading, and the '
-     'default model for design and code.',
-     'Adds a short rule to ~/.claude/CLAUDE.md on each computer.', '',
-     'When off, Switchboard removes only the rule it added. Anything you wrote stays.'),
-    ('setup_explore_agent', 'setup', 'Explore agent on Sonnet',
-     'Runs the Explore agent on Sonnet, and only lets it read.',
-     "Writes ~/.claude/agents/Explore.md on each computer. If you wrote your own, it's left alone.", '',
-     'When off, Switchboard deletes the file only if it wrote it.'),
+     'Suggest a name for a new chat from its first message.',
+     'Switchboard sends the first message of a new chat to Claude.', PLAN,
+     'When off, Switchboard uses the first few words of the message.'),
+    ('ai_auto_machine', 'ai', 'Let Claude choose a computer for Auto',
+     'Choose a computer for tasks you send to Auto.',
+     "Switchboard sends Claude the first 4,000 characters of your task and the folder you chose. For each available choice, "
+     "it also sends the computer's ID and display name, operating system, processor, graphics card, total and free memory, "
+     'available tools, connected phones, up to 40 repository folders, the number of working chats and the capabilities you '
+     'added.', PLAN,
+     "When off, or if Claude can't choose, Auto checks the tools the task needs, matching repositories and free memory."),
+    ('ai_stop_check', 'ai', 'Check unused commands and scheduled tasks',
+     'A small Claude model checks whether a command is still in use or a scheduled task needs your attention. Each kind of '
+     'check runs at most once a day for a chat.',
+     "For commands, Switchboard sends Claude how long the chat has been idle, the idle limit, each running program's ID, "
+     'command line, running time, processor use and open ports, plus output file names, when they last changed and their '
+     'last lines. For scheduled tasks, it sends the current time, task text, schedule, creation time, whether the task '
+     'repeats, past runs, when the chat started, recent messages and tool errors with their times. Switchboard can put a '
+     'chat to sleep if its command is no longer in use. It leaves scheduled tasks running and tells you if they need '
+     'attention.', PLAN,
+     'When off, neither check runs and these chats stay open.'),
+    ('setup_subagent_rule', 'setup', 'Choose models for Claude Code subagents',
+     'Add a rule to ~/.claude/CLAUDE.md on each computer. It asks Claude Code to use Haiku for single lookups, Sonnet for '
+     'searches, reading and summaries, and the default model for design, judgment and code.',
+     'Switchboard leaves your own rule alone.',
+     'Applying this setting sends no chat text to a model and uses none of your plan. Running subagents uses your account as usual.',
+     'When off, Switchboard removes only the rule it added.'),
+    ('setup_explore_agent', 'setup', "Use Sonnet for Claude Code's Explore agent",
+     'Switchboard adds ~/.claude/agents/Explore.md on each computer unless you already have one.',
+     'It asks Explore to search and read without making changes, and disables several editing tools.',
+     'Saving this setting sends no chat text to a model and uses none of your plan. Running Explore uses your Claude account.',
+     "When off, Switchboard removes the file only if it added it and you haven't changed it."),
     # {k} and {n} are the value picked in Settings (compact_at), as "300k" and "300000": filled() puts them in
-    ('setup_compact_window', 'setup', 'Compact long chats at {k} tokens',
-     'Long chats compact at about {k} tokens.',
-     'Sets CLAUDE_CODE_AUTO_COMPACT_WINDOW={n} in ~/.claude/settings.json on each computer. A computer where you set a '
-     'compact window yourself is left alone.', '',
-     "When off, Switchboard removes the setting only if it's still the value Switchboard set, and Claude Code "
-     'compacts where it does by default.'),
-    ('setup_shared_context', 'setup', 'Share context between Claude and Codex',
-     "A Codex chat starts with what a Claude chat in the same folder would know: CLAUDE.md files, "
-     "~/.claude/CLAUDE.md, Claude's memory for the folder and your Claude skills. A Claude chat starts with Codex's: "
-     'AGENTS.md files, ~/.codex/AGENTS.md and your Codex skills.',
-     "They go to that chat's model the way its own instructions do. Nothing is copied or changed, and MCP servers "
-     'are not shared.', 'Each chat uses a bit more of its plan.',
-     'When off, each agent reads only its own files.'),
-    ('setup_own_codex', 'setup', 'Show chats from your own Codex',
-     'Lists the Codex chats you started outside Switchboard (~/.codex on each computer) in History, where you can read '
-     'them.',
-     'Reads ~/.codex and never changes it. The text and details of those chats go to your home computer and the apps '
-     'connected to it.', '',
-     "When off, Switchboard doesn't read the chats in ~/.codex. Chats from your Codex accounts in Switchboard are always listed."),
+    ('setup_compact_window', 'setup', 'Summarize older messages at {k} tokens',
+     'Switchboard sets CLAUDE_CODE_AUTO_COMPACT_WINDOW={n} in ~/.claude/settings.json on each computer without its own '
+     'limit. Models with smaller windows summarize earlier.',
+     'Applying the setting sends no chat text to a model and uses none of your plan.',
+     'Summarizing and rereading a chat can use your plan.',
+     'When off, Switchboard removes only the unchanged value it added. Claude Code then follows its remaining settings.'),
+    ('setup_shared_context', 'setup', 'Share instructions between Claude Code and Codex',
+     'When a Codex chat starts, Switchboard can send its model your Claude Code instructions, including CLAUDE.md files, '
+     'their imports, .claude/rules, ~/.claude/CLAUDE.md, memory for the folder and information about available skills. A '
+     'Claude Code chat can receive Codex instructions from AGENTS.md files and ~/.codex/AGENTS.md, plus information about '
+     'Codex and .agents skills. The chat can read relevant skill files when needed.',
+     "Large files and long instructions may be shortened or left out. Switchboard doesn't copy or change the source files "
+     'or share MCP servers.', "The extra text uses more of the receiving account's plan or API credit.",
+     'When off, each agent uses its own instructions and skills.'),
+    ('setup_own_codex', 'setup', 'Show other Codex chats in History',
+     'Read chats you started outside Switchboard from ~/.codex on each computer.',
+     "Their text and details go to your home computer and the apps connected to it. Switchboard doesn't change those chats.",
+     'Reading them uses none of your plan.',
+     'When off, Switchboard removes those outside chats from its History. Chats started through your Switchboard Codex '
+     'accounts remain available, including those stored in the same folder.'),
 )
 KEYS = tuple(o[0] for o in OPTIONS)
 MIGRATION = 'opt-in-2026-10'  # recorded in prefs.json "migrations" once it has run, so it never runs again
@@ -70,7 +77,8 @@ LATER_KEYS = tuple(k for _, keys in LATER for k in keys)
 # Options that start off on every server, new or not: an install only has one once the user turns it on.
 OFF_KEYS = ('setup_shared_context', 'setup_own_codex')
 SENT = KEYS + ('antigravity', 'opencode', 'copilot', 'compact_at', 'summary_model', 'chat_starts')  # what a poll tells the computers
-MIGRATIONS = (MIGRATION,) + tuple(name for name, _ in LATER)
+NOTIFY_QUIET_MIGRATION = 'notify-quiet-2026-12'
+MIGRATIONS = (MIGRATION,) + tuple(name for name, _ in LATER) + (NOTIFY_QUIET_MIGRATION,)
 # In prefs.json: true where whatever is on was chosen, because the settings started off or the person was asked. Installs
 # from before #276 was fixed don't have it, and are asked once whether to keep what that bug turned on (asked).
 UNSENT = 'options_unsent'  # in prefs.json: the names in SENT nobody chose on this server yet, so no computer is told of them
@@ -81,19 +89,20 @@ ANSWERS = ('keep', 'off')
 
 # Setup asks about notifications too, as one switch over all the kinds in NOTIFY (each has its own in Settings).
 NOTIFY_ALL = ('notifications', 'notify', 'Phone notifications',
-              'Tells your phone about a held message, a finished task and the other kinds listed in Settings.',
-              "Chat names, computer names and a short line about each go through Apple's push service. It also needs a "
-              'push key on this computer.', '',
-              'When off, nothing is sent to your phone.')
+              'Send iPhone alerts for held messages, finished tasks and the other types chosen in Settings.',
+              "Alert text is sent through Apple's push service or a configured notification gateway. Requires a "
+              'notification setup in ~/.config/switchboard/apns.json on your home computer.',
+              'Notifications use none of your plan.',
+              'When off, Switchboard sends no alerts to your phone.')
 SETUP = OPTIONS + (NOTIFY_ALL,)  # what setup asks about, in this order
 SETUP_KEYS = tuple(o[0] for o in SETUP)
 # The settings there were when setup began to ask. prefs.json "options_seen" lists the ones a person has been told
 # about; a server from before it was kept knew these. One added later is off everywhere and is mentioned once.
 SEEN_FIRST = ('ai_ask_cards', 'ai_chat_names', 'ai_auto_machine', 'ai_stop_check', 'setup_subagent_rule',
               'setup_explore_agent', 'setup_compact_window', 'setup_shared_context', 'notifications')
-WHERE = {'ai': 'Settings, AI and your Claude setup', 'setup': 'Settings, AI and your Claude setup',
-         'notify': 'Settings, Notifications'}
-WHERE_KEY = {'setup_compact_window': 'Settings, Context window'}
+WHERE = {'ai': 'Settings > AI and agent settings', 'setup': 'Settings > AI and agent settings',
+         'notify': 'Settings > Notifications'}
+WHERE_KEY = {'setup_compact_window': 'Settings > Context window'}
 
 # Compact long chats at (setup_compact_window is its switch): the tokens a chat may reach before Claude Code
 # compacts it. Claude Code takes 100k to 1M and holds a bigger value to the model's own window. A server that had
@@ -132,23 +141,36 @@ def _k(n):
 
 # Notifications, one setting for each kind: (key, label, what it sends). All on unless turned off.
 NOTIFY = (
-    ('ask', 'Questions', 'When a chat asks you something or needs a permission. One per question.'),
-    ('finished', 'Finished chats', 'When a chat finishes working after five minutes or more. Not for chats that other chats sent.'),
-    ('held', 'Held messages', 'When a message you typed into a big, cold chat gets held. One per message.'),
-    ('jobs', 'Finished tasks', "When something you started from the app finishes or fails while you're not looking at it."),
-    ('budget', 'Hard limit', 'When the daily usage budget stops new chats.'),
+    ('ask', 'Questions',
+     'Get one alert when a chat asks a question or needs permission. Switchboard waits about 10 seconds first. This '
+     'setting also controls when questions reach your computers.'),
+    ('finished', 'Finished chats',
+     'Get an alert when a chat you started finishes after five minutes or more. This also enables finished-chat alerts '
+     'on your computers. Sub-chats are excluded.'),
+    ('held', 'Held messages',
+     'Get one alert for each message Switchboard holds before sending it to a long chat whose cache has expired.'),
+    ('jobs', 'Finished tasks',
+     "Get an alert when a task you started finishes or fails while you're away. You can also get an alert when a check "
+     'finds that a scheduled task needs you.'),
+    ('budget', 'Hard limit',
+     'Get an alert when a daily or 5-hour hard limit blocks new messages. It tells you which limit you reached and '
+     'whether Switchboard could stop your working background chats.'),
 )
 NOTIFY_KEYS = tuple(n[0] for n in NOTIFY)
+NOTIFY_DEFAULT_ON = ('ask', 'held')  # only when a chat the person started cannot go on without them
+NOTIFY_DEFAULT_OFF = tuple(k for k in NOTIFY_KEYS if k not in NOTIFY_DEFAULT_ON)
 NOTIFY_OLD = ('cleanup',)  # not sent any more (#645). An older app may still turn it on or off, and nothing comes of it
 
 
 def notify_clean(d):
-    """{kind: bool} for every kind of notification; only an explicit false turns one off. A kind the file doesn't know
-    yet is on, or off where every kind it does know is off (as on a new server)."""
+    """{kind: bool} for every kind of notification. Only kinds where a chat the person started cannot go on without
+    them ('ask', 'held') default to on; 'finished', 'jobs' and 'budget' default to off unless explicitly turned on.
+    Where every saved kind is off (a fresh server before setup), all stay off."""
     d = d if isinstance(d, dict) else {}
     known = [d[k] for k in NOTIFY_KEYS if isinstance(d.get(k), bool)]
-    missing = any(known) or not known
-    return {k: d.get(k, missing) is not False for k in NOTIFY_KEYS}
+    default_on = any(known) or not known
+    return {k: (d[k] is True if isinstance(d.get(k), bool) else (default_on and k in NOTIFY_DEFAULT_ON))
+            for k in NOTIFY_KEYS}
 
 
 # What a phone shows instead of the names and words while "Hide text in alerts" is on. The server can't know whether a
@@ -194,15 +216,15 @@ def quiet_now(q, now, tz=None):
     return a <= at < b if a < b else at >= a or at < b
 
 
-PUSH_ON = ('Notifications go through Apple. The server sends each one (chat names, computer names, short '
-           'status lines and what a chat asks you) to Apple\'s push service, which delivers it to your iPhone.')
-PUSH_OFF = ('This home computer is not set up to send notifications yet. It needs an APNs key and '
-            '~/.config/switchboard/apns.json. After that, each one (chat names, computer names, short status lines and what a chat asks you) '
-            'goes through Apple\'s push service.')
-PUSH_BROKEN = ('Notifications are not being sent. {why} Fix it on the home computer; Switchboard there picks the '
-               'change up within a minute.')
-PUSH_NO_PHONE = ('The home computer is ready to send notifications, but no phone has registered with it. Open the app on '
-                 'the phone and allow notifications.')
+PUSH_ON = ('Apple delivers notifications to your iPhone. With direct delivery, Apple receives chat and computer names, '
+           'short status messages, questions and links to chats. With a notification gateway, Switchboard encrypts the '
+           "alert for your phone when it has the phone's key. Otherwise the gateway sends a general alert. Hide text "
+           'leaves names and question text out of alerts. Notifications use none of your plan.')
+PUSH_OFF = ('Your home computer needs a notification setup in ~/.config/switchboard/apns.json. You can use your own '
+            'Apple push key or a notification gateway. Open the setup guide to choose one.')
+PUSH_BROKEN = ("Couldn't send notifications. {why} Check the notification settings on your home computer. Switchboard "
+               'checks for changes within a minute.')
+PUSH_NO_PHONE = 'Your home computer is ready. Open Switchboard on your iPhone and allow notifications.'
 
 
 def push_view(ready, state=None):
@@ -354,11 +376,11 @@ def setup_changes(raw, body):
     out = dict(body)
     on = out.pop('notifications', None)
     if on is not None and on != any(notify_clean(raw.get('notify')).values()):
-        out['notify'] = {k: on for k in NOTIFY_KEYS}
+        out['notify'] = {k: (k in NOTIFY_DEFAULT_ON if on else False) for k in NOTIFY_KEYS}
     return out
 
 
-NOT_CHOSEN = 'Not chosen here yet, so your computers keep what they have. '
+NOT_CHOSEN = "You haven't chosen this setting yet. Each computer keeps its current setting until you do. "
 
 
 def view(opts, push_ready, notify=None, compact=None, push=None, wait=()):

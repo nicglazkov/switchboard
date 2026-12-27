@@ -317,14 +317,11 @@ class Hidden(Base):
         self.make()
         self.new()
         self.assertEqual(self.pushes, [])
-        self.app.post('/api/prefs', {'show_all_chats': True})
+        self.app.post('/api/prefs', {'show_all_chats': True, 'notify': {'jobs': True}})
         self.app.feat.started.d.clear()
         self.new()
-        for _ in range(300):  # the push follows the record on the job's thread
-            if self.pushes:
-                break
-            time.sleep(0.01)
-        self.assertEqual(len(self.pushes), 1, 'with every chat shown, its start is said like any other')
+        time.sleep(0.3)  # the push would follow the record on the job's thread
+        self.assertEqual(self.pushes, [], 'nor with every chat shown: chats working together send no alerts (#965)')
 
     def test_history_and_the_link_picker_leave_them_out(self):
         app = self.both()

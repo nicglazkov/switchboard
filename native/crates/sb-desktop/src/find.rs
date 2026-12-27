@@ -569,15 +569,18 @@ impl FindBar {
     fn note(&self) -> Option<(String, bool)> {
         self.query()?;
         if self.reading.error.is_some() {
-            return Some(("Couldn't read the older messages.".into(), true));
+            return Some(("Couldn't load older messages. Choose Try again to search them.".into(), true));
         }
         if self.is_reading() {
-            return Some(("Looking through older messages".into(), false));
+            return Some(("Searching older messages".into(), false));
         }
         if self.reading.deep {
-            return Some(("Only the newest part of this chat was searched.".into(), false));
+            return Some((
+                "Only recent messages were searched. Earlier messages may contain more matches.".into(),
+                false,
+            ));
         }
-        (self.reading.left_out || self.cut).then(|| ("Some very long texts were only partly searched.".into(), false))
+        (self.reading.left_out || self.cut).then(|| ("Some long messages were only partly searched.".into(), false))
     }
 
     /// How tall it is now, so what it lies on can keep the current match out from under it.
@@ -658,7 +661,13 @@ impl FindBar {
         }
         let open = self.is_unfolded();
         let page = self.source.as_ref().is_some_and(|s| s.page.is_some());
-        let words = if page { format!("{n} earlier in this chat") } else { format!("{n} not on the screen") };
+        let words = if page {
+            format!("{n} earlier in this chat")
+        } else if n == 1 {
+            "1 match outside this view".into()
+        } else {
+            format!("{n} matches outside this view")
+        };
         let t = *t;
         let list = open.then(|| {
             let rows = gpui::uniform_list(
@@ -868,7 +877,7 @@ mod tests {
         let count = |cx: &TestAppContext| b.read_with(cx, |b, _| find::count(&b.found));
         b.update(cx, |b, cx| {
             b.took(&s, false, None, said(500, true, &["a walrus here"]), cx);
-            assert_eq!(b.note().unwrap().0, "Looking through older messages");
+            assert_eq!(b.note().unwrap().0, "Searching older messages");
         });
         cx.run_until_parked();
         assert_eq!(count(cx), "1 of 1", "it can be used while the rest is looked through");
@@ -910,7 +919,7 @@ mod tests {
             b.text = "zebra".into();
             b.asked(cx);
             assert_eq!(b.pieces.len(), 1);
-            assert_eq!(b.note().unwrap().0, "Some very long texts were only partly searched.");
+            assert_eq!(b.note().unwrap().0, "Some long messages were only partly searched.");
         });
         cx.run_until_parked();
         b.read_with(cx, |b, _| assert_eq!(find::count(&b.found), "1 of 1"));

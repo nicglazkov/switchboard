@@ -4,7 +4,7 @@
 //! last answer, read from the transcript on its machine) with what brings it back: Resume, Open in Claude, a
 //! terminal, and a name.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use gpui::{
@@ -159,9 +159,103 @@ fn merged(parts: &[Vec<ApiBrowseRow>], totals: &[u64], done: &[bool]) -> (Vec<Ap
     };
     (rows, total)
 }
+
+type Children = HashMap<String, Vec<ApiBrowseRow>>;
+
+fn tree_activity(head: &ApiBrowseRow, children: &Children) -> f64 {
+    children
+        .get(&key(&head.machine, &head.sid))
+        .into_iter()
+        .flatten()
+        .filter_map(row_at)
+        .fold(row_at(head).unwrap_or(0.), f64::max)
+}
+
+/// The selected chat may be an earlier part of a sub-chat's thread.
+fn selected_thread<'a>(head: &'a ApiBrowseRow, subs: &'a [ApiBrowseRow], selected: &str) -> &'a ApiBrowseRow {
+    let matches = |r: &ApiBrowseRow| key(&r.machine, &r.sid) == selected;
+    subs.iter().find(|s| matches(s) || s.history.iter().any(matches)).unwrap_or(head)
+}
+
+fn from_board(s: &sb_core::model::Session) -> ApiBrowseRow {
+    let state = match s.status.as_deref() {
+        Some("busy" | "waiting" | "idle") => "live",
+        Some("stopped") => "stopped",
+        _ => "quiet",
+    };
+    ApiBrowseRow {
+        machine: s.machine.clone(),
+        label: Some(s.machine_label.clone()),
+        sid: s.sid.clone(),
+        title: Some(s.raw_title.clone()),
+        folder: Some(s.folder_addr.clone()),
+        agent: s.agent.clone(),
+        model: Some(s.model.clone()),
+        last: Some(s.active),
+        state: Some(state.into()),
+        ..Default::default()
+    }
+}
+
+/// Group after merging pages. Keep raw offsets and thread history intact. A child can arrive
+/// pages before its parent, so use the board's row until History supplies the full one.
+fn trees(
+    rows: Vec<ApiBrowseRow>,
+    snap: &sb_core::model::Snapshot,
+    hidden: &HashSet<String>,
+    now: f64,
+) -> (Vec<ApiBrowseRow>, Children) {
+    let roots = sb_core::board::tree_roots(snap, now, hidden);
+    let mut heads = Vec::new();
+    let mut children = Children::new();
+    let mut positions = HashMap::new();
+    for r in rows {
+        let k = key(&r.machine, &r.sid);
+        if let Some(p) = roots.get(&k) {
+            // The server already filtered the page. A matching child brings its parent too.
+            if !positions.contains_key(p) {
+                let Some(parent) = snap.session(p) else {
+                    heads.push(r);
+                    continue;
+                };
+                positions.insert(p.clone(), heads.len());
+                heads.push(from_board(parent));
+            }
+            children.entry(p.clone()).or_default().push(r);
+        } else if let Some(&i) = positions.get(&k) {
+            heads[i] = r;
+        } else {
+            positions.insert(k, heads.len());
+            heads.push(r);
+        }
+    }
+    // An older child may not have a page yet either. Replace these rows on the next merge.
+    let loaded: HashSet<_> = heads
+        .iter()
+        .chain(children.values().flatten())
+        .flat_map(|r| std::iter::once(r).chain(&r.history))
+        .map(|r| key(&r.machine, &r.sid))
+        .collect();
+    for s in snap.machines.iter().flat_map(|m| &m.sessions) {
+        if let Some(p) = roots.get(&s.key)
+            && positions.contains_key(p)
+            && !loaded.contains(&s.key)
+        {
+            children.entry(p.clone()).or_default().push(from_board(s));
+        }
+    }
+    (heads, children)
+}
+
 /// Whose chats: the person's own, or tasks a chat sent with run_on. Shown once the server marks them.
 const BY: [(&str, &str); 3] = [("", "All chats"), ("you", "Your chats"), ("claude", sb_core::model::SENT_BY)];
 const PAGE: usize = 200;
+/// Messages can be narrowed to one agent, and to what was said lately (days).
+const AGENTS: [(&str, &str); 3] = [("", "All agents"), ("claude", "Claude Code"), ("codex", "Codex")];
+const SINCE: [(&str, &str); 5] =
+    [("", "Any time"), ("1", "Last 24 hours"), ("7", "Last 7 days"), ("30", "Last 30 days"), ("365", "Last year")];
+const NAMES_HINT: &str = "Search chat names, folders and prompts";
+const SAID_HINT: &str = "Search messages in Claude Code and Codex chats";
 
 /// Opens the browser, or brings it forward when it is open.
 pub fn open(cx: &mut App) {
@@ -224,7 +318,13 @@ pub struct BrowserView {
     by: &'static str,
     can_by: bool,
     threads: bool,
+    /// Messages in place of the chats: what was said in them (said.rs), and its own two filters.
+    in_said: bool,
+    said: Entity<crate::said::SaidView>,
+    agent: &'static str,
+    since: &'static str,
     rows: Vec<ApiBrowseRow>,
+    children: Children,
     total: u64,
     loading: bool,
     /// What each of the filter's requests (`states_asked`) has brought so far, what it says it has in all, and
@@ -259,6 +359,34 @@ fn acp(r: &ApiBrowseRow) -> Option<sb_core::accounts::Agent> {
     sb_core::accounts::Agent::known(r.agent.as_deref()).filter(|a| a.is_acp())
 }
 
+/// Opens a chat in a tab of the board window: attached when it runs, else to read, with the question whether to start it.
+pub fn open_chat(app: &Entity<AppState>, r: &ApiBrowseRow, cx: &mut App) {
+    let k = key(&r.machine, &r.sid);
+    let on_board = app.read(cx).snap.session(&k).map(|s| s.alive);
+    if let Some(agent) = acp(r) {
+        // its page: nothing is brought back, whether the board has it or not
+        let label = r.label.clone().unwrap_or_else(|| r.machine.clone());
+        let title = r.title.clone().unwrap_or_else(|| "Untitled".into());
+        let ev = match on_board {
+            Some(_) => AppEvent::OpenTerm { key: k, resume: false },
+            None => AppEvent::OpenTalk { agent, machine: r.machine.clone(), sid: r.sid.clone(), label, title },
+        };
+        return app.update(cx, |_, cx| cx.emit(ev));
+    }
+    match on_board {
+        Some(alive) => app.update(cx, |_, cx| cx.emit(AppEvent::OpenTerm { key: k, resume: !alive })),
+        None => {
+            let chat = Asleep {
+                machine: r.machine.clone(),
+                sid: r.sid.clone(),
+                title: r.title.clone().unwrap_or_else(|| "Untitled".into()),
+                label: r.label.clone().unwrap_or_else(|| r.machine.clone()),
+            };
+            app.update(cx, |_, cx| cx.emit(AppEvent::OpenAsleep(chat)))
+        }
+    }
+}
+
 impl BrowserView {
     /// History, inside the main window.
     pub fn embedded(window: &mut Window, cx: &mut Context<Self>) -> BrowserView {
@@ -269,7 +397,7 @@ impl BrowserView {
 
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> BrowserView {
         let app = crate::state::app(cx);
-        let q = cx.new(|cx| InputState::new(window, cx).placeholder("Search names, folders, prompts"));
+        let q = cx.new(|cx| InputState::new(window, cx).placeholder(NAMES_HINT));
         let rn = cx.new(|cx| InputState::new(window, cx).placeholder("A name for this chat"));
         let subs = vec![
             cx.observe(&app, |_, _, cx| cx.notify()),
@@ -282,8 +410,14 @@ impl BrowserView {
         ];
         let focus = cx.focus_handle();
         q.update(cx, |q, cx| q.focus(window, cx));
+        let said = cx.new(|cx| crate::said::SaidView::new(app.clone(), cx));
+        cx.observe(&said, |_, _, cx| cx.notify()).detach();
         let mut v = BrowserView {
             app,
+            in_said: false,
+            said,
+            agent: "",
+            since: "",
             embedded: false,
             folder: String::new(),
             folders: Vec::new(),
@@ -297,6 +431,7 @@ impl BrowserView {
             can_by: false,
             threads: true,
             rows: Vec::new(),
+            children: Children::new(),
             total: 0,
             loading: false,
             parts: Vec::new(),
@@ -323,8 +458,10 @@ impl BrowserView {
     fn load_soon(&mut self, cx: &mut Context<Self>) {
         self.seq += 1;
         let seq = self.seq;
+        // (each search of the messages starts a program on every computer)
+        let wait = Duration::from_millis(if self.in_said { 300 } else { 220 });
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(220)).await;
+            cx.background_executor().timer(wait).await;
             let _ = this.update(cx, |s, cx| {
                 if s.seq == seq {
                     s.load(false, cx);
@@ -336,9 +473,29 @@ impl BrowserView {
 
     /// History came back on screen: a list read a while ago is read again, so yesterday's is not shown as today's.
     pub fn shown_again(&mut self, cx: &mut Context<Self>) {
+        if self.in_said {
+            return self.said.update(cx, |s, cx| s.shown_again(cx));
+        }
         if !self.loading && is_old(self.loaded_at, AppState::now()) {
             self.load(false, cx);
         }
+    }
+
+    /// The chats, or what was said in them.
+    fn show_said(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.in_said = on;
+        self.drop.close();
+        self.q.update(cx, |q, cx| {
+            q.set_placeholder(if on { SAID_HINT } else { NAMES_HINT }, window, cx);
+            q.focus(window, cx);
+        });
+        self.load(false, cx);
+    }
+
+    /// Looks for `text` in every message.
+    pub fn look_for(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.q.update(cx, |q, cx| q.set_value(text, window, cx));
+        self.show_said(true, window, cx);
     }
 
     fn load(&mut self, more: bool, cx: &mut Context<Self>) {
@@ -346,6 +503,19 @@ impl BrowserView {
         self.seq += 1;
         let seq = self.seq;
         let text = self.q.read(cx).value().trim().to_string();
+        if self.in_said {
+            // (an answer about the chats that is still on its way counts for nothing now)
+            self.loading = false;
+            let query = sb_core::said::Query {
+                text,
+                machine: self.machine.clone(),
+                folder: self.folder.clone(),
+                agent: self.agent.into(),
+                from: self.since.parse::<f64>().ok().map(|d| AppState::now() - d * 86_400.),
+                limit: 0,
+            };
+            return self.said.update(cx, |s, cx| s.ask(query, cx));
+        }
         let mut query = format!("thread={}&limit={PAGE}", if self.threads { 1 } else { 0 });
         if !text.is_empty() {
             query.push_str(&format!("&q={}", enc(&text)));
@@ -383,6 +553,12 @@ impl BrowserView {
                 .spawn(async move { queries.iter().map(|q| core.browse(q)).collect::<Result<Vec<_>, _>>() })
                 .await;
             let _ = this.update(cx, |s, cx| {
+                // (they are the same whatever was looked for, and Messages needs them too)
+                if let Some(f) = res.as_ref().ok().and_then(|p| p.first()?.facets.as_ref()) {
+                    s.folders = f.folders.clone();
+                    s.can_by = f.sent.is_some();
+                    cx.notify();
+                }
                 if s.seq != seq {
                     return;
                 }
@@ -399,10 +575,6 @@ impl BrowserView {
                         s.error = None;
                         s.loaded_at = AppState::now();
                         for (i, p) in pages.into_iter().enumerate() {
-                            if let Some(f) = p.facets.as_ref().filter(|_| i == 0) {
-                                s.folders = f.folders.clone();
-                                s.can_by = f.sent.is_some();
-                            }
                             let came = p.rows.len();
                             s.parts[i].extend(p.rows);
                             let have = s.parts[i].len() as u64;
@@ -412,6 +584,15 @@ impl BrowserView {
                         }
                         // Everything brought so far, merged again: a second page never lands above the first's rows.
                         let (rows, total) = merged(&s.parts, &s.totals, &s.done);
+                        let raw = rows.len();
+                        let (rows, children) = if s.threads {
+                            let app = s.app.read(cx);
+                            trees(rows, &app.snap, &app.hidden_set(), AppState::now())
+                        } else {
+                            (rows, Children::new())
+                        };
+                        let total = total.saturating_sub((raw - rows.len()) as u64);
+                        s.children = children;
                         let below = more
                             && rows.len() >= s.rows.len()
                             && s.rows.iter().zip(&rows).all(|(a, b)| a.machine == b.machine && a.sid == b.sid);
@@ -422,12 +603,9 @@ impl BrowserView {
                         s.rows = rows;
                         s.total = total;
                         // The chat on the right is drawn from its own copy of the row: give it the new one.
-                        if let Some(fresh) = s
-                            .sel_row
-                            .as_ref()
-                            .map(|r| key(&r.machine, &r.sid))
-                            .and_then(|k| s.rows.iter().find(|r| key(&r.machine, &r.sid) == k))
-                        {
+                        if let Some(fresh) = s.sel_row.as_ref().map(|r| key(&r.machine, &r.sid)).and_then(|k| {
+                            s.rows.iter().chain(s.children.values().flatten()).find(|r| key(&r.machine, &r.sid) == k)
+                        }) {
                             s.sel_row = Some(fresh.clone());
                         }
                         let still =
@@ -460,6 +638,7 @@ impl BrowserView {
                         // A new search or filter that failed: the rows under the error would be the old one's.
                         if !more {
                             s.rows.clear();
+                            s.children.clear();
                             s.parts.clear();
                             s.total = 0;
                             s.list.reset(0);
@@ -603,33 +782,8 @@ impl BrowserView {
         self.load(false, cx);
     }
 
-    /// The chat in a tab of the board window: attached when it runs, else to read, with the question whether to start it.
     fn terminal(&mut self, r: &ApiBrowseRow, cx: &mut Context<Self>) {
-        let k = key(&r.machine, &r.sid);
-        let app = self.app.clone();
-        let on_board = app.read(cx).snap.session(&k).map(|s| s.alive);
-        if let Some(agent) = acp(r) {
-            // its page: nothing is brought back, whether the board has it or not
-            let label = r.label.clone().unwrap_or_else(|| r.machine.clone());
-            let title = r.title.clone().unwrap_or_else(|| "Untitled".into());
-            let ev = match on_board {
-                Some(_) => AppEvent::OpenTerm { key: k, resume: false },
-                None => AppEvent::OpenTalk { agent, machine: r.machine.clone(), sid: r.sid.clone(), label, title },
-            };
-            return app.update(cx, |_, cx| cx.emit(ev));
-        }
-        match on_board {
-            Some(alive) => app.update(cx, |_, cx| cx.emit(AppEvent::OpenTerm { key: k, resume: !alive })),
-            None => {
-                let chat = Asleep {
-                    machine: r.machine.clone(),
-                    sid: r.sid.clone(),
-                    title: r.title.clone().unwrap_or_else(|| "Untitled".into()),
-                    label: r.label.clone().unwrap_or_else(|| r.machine.clone()),
-                };
-                app.update(cx, |_, cx| cx.emit(AppEvent::OpenAsleep(chat)))
-            }
-        }
+        open_chat(&self.app.clone(), r, cx)
     }
 
     fn save_name(&mut self, cx: &mut Context<Self>) {
@@ -652,7 +806,8 @@ impl BrowserView {
                     let _ = me.update(cx, |b, cx| {
                         if ok {
                             b.renaming = false;
-                            for row in b.rows.iter_mut().chain(b.sel_row.iter_mut()) {
+                            let rows = b.rows.iter_mut().chain(b.children.values_mut().flatten());
+                            for row in rows.chain(b.sel_row.iter_mut()) {
                                 if row.machine == r.machine && row.sid == r.sid && !n2.is_empty() {
                                     row.title = Some(n2.clone());
                                 }
@@ -703,7 +858,7 @@ impl BrowserView {
         }
         let app = self.app.read(cx);
         if let Some(p) = app.snap.session(&k).and_then(|s| app.parent_name(s)) {
-            meta.insert(0, format!("Under {p}"));
+            meta.insert(0, format!("Sub-chat of {p}"));
         }
         let runs = match app.snap.session(&k) {
             Some(s) => app.runs(s),
@@ -712,6 +867,9 @@ impl BrowserView {
                 sb_core::accounts::past_runs(r.agent.as_deref(), r.model.as_deref(), rows)
             }
         };
+        if let Some(subs) = self.children.get(&k) {
+            meta.insert(0, sb_core::board::subs_line(subs.len(), 0, 0, 0));
+        }
         let n_older = r.history_count.unwrap_or(r.history.len() as u64);
         let hover = t.hover;
         let r2 = r.clone();
@@ -811,7 +969,7 @@ impl BrowserView {
                     .font_family(NUM)
                     .text_size(px(11.5))
                     .text_color(t.faint)
-                    .child(fmt::sago(row_at(r).unwrap_or(0.), now)),
+                    .child(fmt::sago(tree_activity(r, &self.children), now)),
             )
             .into_any_element()
     }
@@ -885,7 +1043,7 @@ impl BrowserView {
         };
         let row = o.clone();
         div()
-            .id(SharedString::from(format!("br-h-{}", o.sid)))
+            .id(SharedString::from(format!("br-h-{ok}")))
             .p(px(10.))
             .flex()
             .flex_col()
@@ -937,10 +1095,26 @@ impl BrowserView {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(div().flex().items_center().gap(px(7.)).child(ui::icon("fresh", 14., t.accent)).child(div().text_size(px(13.5)).font_weight(FontWeight::BOLD).text_color(t.ink).child("Compact into one fresh chat")))
-            .child(ui::wrap(format!(
-                "Writes one summary of all {n} chats in this thread, then opens a new chat from it. It uses each chat's own summary if it has one, or else a condensed transcript. The old chats stay here."
-            )).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.dim));
+            .child(
+                div().flex().items_center().gap(px(7.)).child(ui::icon("fresh", 14., t.accent)).child(
+                    div()
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(t.ink)
+                        .child("Start one chat from a summary"),
+                ),
+            )
+            .child(
+                ui::wrap(
+                    "Switchboard combines the available chats into one summary and starts a new chat. It uses \
+                     existing summaries where available. Otherwise, it reads a shortened copy of each chat. Your \
+                     original chats stay in History.",
+                )
+                .text_size(px(12.5))
+                .line_height(relative(1.45))
+                .text_color(t.dim),
+            );
+        let _ = n;
         let h2 = head.clone();
         card = match ask {
             None => card.child(
@@ -952,8 +1126,9 @@ impl BrowserView {
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.compact_cost(&h2, cx))),
                 ),
             ),
-            Some(None) => card
-                .child(div().text_size(px(12.5)).text_color(t.faint).child("Working out the cost on each computer...")),
+            Some(None) => {
+                card.child(div().text_size(px(12.5)).text_color(t.faint).child("Estimating the cost on each computer"))
+            }
             Some(Some(Err(e))) => card.child(ui::wrap(e).text_size(px(12.5)).text_color(t.bad)).child(
                 div().flex().child(
                     ui::line_btn(t, "br-compact-retry", 30.)
@@ -968,16 +1143,16 @@ impl BrowserView {
                 let mut note = cost.text.clone();
                 if c.found < c.chats {
                     note.push_str(&format!(
-                        " {} of the {} chats couldn't be read (their computer is offline), so they're left out.",
+                        " Switchboard couldn't read {} of {} chats. They won't be included in the summary.",
                         c.chats - c.found,
                         c.chats
                     ));
                 }
                 if c.notes > 0 {
                     note.push_str(&format!(
-                        " {} already {} a summary, used as it is.",
+                        " Switchboard will use {} existing {}.",
                         c.notes,
-                        if c.notes == 1 { "has" } else { "have" }
+                        if c.notes == 1 { "summary" } else { "summaries" }
                     ));
                 }
                 let (m, sid, title, label) = (
@@ -997,7 +1172,7 @@ impl BrowserView {
                                 .text_size(px(13.))
                                 .when(busy, |d| d.opacity(0.6))
                                 .child(ui::icon("fresh", 14., t.on_accent))
-                                .child(if busy { "Starting" } else { "Compact into one chat" })
+                                .child(if busy { "Starting" } else { "Start chat from summary" })
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     let (m, sid, title, label) = (m.clone(), sid.clone(), title.clone(), label.clone());
                                     this.app.update(cx, |s, cx| s.compact_thread(&m, &sid, title, label, cx));
@@ -1023,11 +1198,8 @@ impl BrowserView {
 
     fn detail(&self, t: &Theme, now: f64, focused: bool, cx: &Context<Self>) -> AnyElement {
         let Some(r) = self.sel_row.clone() else {
-            let msg = if self.loading {
-                "Looking through every computer..."
-            } else {
-                "Pick a chat to see what it was about."
-            };
+            let msg =
+                if self.loading { "Loading chat history" } else { "Choose a chat to see its messages and details." };
             return div()
                 .size_full()
                 .flex()
@@ -1206,13 +1378,13 @@ impl BrowserView {
         let ctx_note = r
             .ctx
             .filter(|c| *c > 0.)
-            .map(|c| format!("Re-reads {}", fmt::k(c as u64)))
-            .unwrap_or_else(|| "The same chat".into());
+            .map(|c| format!("Resuming reads {} again", fmt::k(c as u64)))
+            .unwrap_or_else(|| "Resume this chat".into());
         let mut acts = div().flex().flex_wrap().gap(px(8.));
         acts = acts.child(
             // Opening is the one step: a chat that is not running is brought back on the way (as in the inspector).
             if agy {
-                big("br-term", "reply", "Open chat", "Its messages, and a box to write".into(), true)
+                big("br-term", "reply", "Open chat", "Read the messages and reply.".into(), true)
             } else {
                 big("br-term", "term", "Open terminal", if alive { "It's running".into() } else { ctx_note }, true)
             }
@@ -1226,7 +1398,7 @@ impl BrowserView {
                 "br-fresh",
                 "fresh",
                 if fresh_busy { "Starting" } else { "Start fresh" },
-                "New chat from a handoff".into(),
+                "Start a new chat from a summary.".into(),
                 false,
             )
             .when(fresh_busy, |d| d.opacity(0.6))
@@ -1255,10 +1427,10 @@ impl BrowserView {
                 .px(px(8.))
                 .text_size(px(12.5))
                 .child(ui::icon("copy", 13., t.dim))
-                .child("Copy its id")
+                .child("Copy chat ID")
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     copy_text(cx, sid.clone());
-                    this.app.update(cx, |s, cx| s.toast("Copied the chat's id", None, false, cx));
+                    this.app.update(cx, |s, cx| s.toast("Chat ID copied", None, false, cx));
                 })),
         );
 
@@ -1283,7 +1455,7 @@ impl BrowserView {
                 let recent: Vec<_> =
                     sum.recent.iter().filter(|x| x.text.as_deref().is_some_and(|s| !s.trim().is_empty())).collect();
                 for (i, x) in recent.iter().rev().take(3).rev().enumerate() {
-                    let label = if i == 0 { "Lately" } else { "" };
+                    let label = if i == 0 { "Recent messages" } else { "" };
                     body = body.child(Self::said(
                         t,
                         label,
@@ -1292,17 +1464,15 @@ impl BrowserView {
                     ));
                 }
                 if let Some(a) = sum.answer.clone().filter(|x| !x.trim().is_empty()) {
-                    let head = format!("{}'s last answer", acp.map_or("Claude", |a| a.name()));
+                    let head = format!("Last reply from {}", acp.map_or("Claude Code", |a| a.name()));
                     body = body.child(Self::said(t, &head, &a, None));
                 }
             }
             Some(Err(e)) => {
-                body = body.child(
-                    div()
-                        .text_size(px(12.5))
-                        .text_color(t.faint)
-                        .child(format!("Couldn't read the chat on {label}. {e}")),
-                )
+                body = body.child(div().text_size(px(12.5)).text_color(t.faint).child(format!(
+                    "Couldn't load this chat from {label}. {e} Check that the computer is online, then open \
+                             the chat again."
+                )))
             }
             None => {
                 body = body.child(match (&r.first_prompt, &r.last_prompt) {
@@ -1310,10 +1480,10 @@ impl BrowserView {
                         div().text_size(px(12.5)).text_color(t.faint).child(format!("First: {f}"))
                     }
                     (_, Some(l)) if !l.is_empty() => {
-                        div().text_size(px(12.5)).text_color(t.faint).child(format!("Lately: {l}"))
+                        div().text_size(px(12.5)).text_color(t.faint).child(format!("Recent messages: {l}"))
                     }
                     _ if agy => div(),
-                    _ => ui::loading(t, "br-read", format!("Reading it on {label}")).text_size(px(12.5)),
+                    _ => ui::loading(t, "br-read", format!("Loading the chat from {label}")).text_size(px(12.5)),
                 })
             }
         }
@@ -1323,9 +1493,11 @@ impl BrowserView {
                 Some(Ok(text)) => {
                     ui::wrap(text.clone()).text_size(px(12.5)).line_height(relative(1.5)).text_color(t.ink2)
                 }
-                Some(Err(e)) => ui::wrap(format!("Couldn't read the summary on {label}. {e}"))
-                    .text_size(px(12.5))
-                    .text_color(t.faint),
+                Some(Err(e)) => {
+                    ui::wrap(format!("Couldn't load the summary from {label}. {e} Check the connection and try again."))
+                        .text_size(px(12.5))
+                        .text_color(t.faint)
+                }
                 None => ui::loading(t, "br-note", format!("Reading the summary on {label}")).text_size(px(12.5)),
             };
             body = body.child(
@@ -1345,10 +1517,20 @@ impl BrowserView {
             );
         }
         // The thread: compact it, and every earlier chat, newest first.
-        let head_row =
-            self.head.as_ref().and_then(|h| self.rows.iter().find(|x| key(&x.machine, &x.sid) == *h)).cloned();
-        if let Some(head) = head_row.filter(|h| !h.history.is_empty()) {
-            body = body.child(self.compact_card(t, &head, cx));
+        let root = self.head.as_ref().and_then(|h| self.rows.iter().find(|x| key(&x.machine, &x.sid) == *h));
+        let subs = self.head.as_ref().and_then(|h| self.children.get(h)).map(Vec::as_slice).unwrap_or_default();
+        let thread = root.map(|r| selected_thread(r, subs, &k));
+        if let Some(head) = root.filter(|_| !subs.is_empty()) {
+            body = body.child(ui::lbl("Sub-chats", t.faint));
+            if thread.is_some_and(|s| !std::ptr::eq(s, head)) {
+                body = body.child(self.older_card(t, head, "Parent", &k, cx));
+            }
+            for sub in subs {
+                body = body.child(self.older_card(t, sub, "", &k, cx));
+            }
+        }
+        if let Some(head) = thread.filter(|h| !h.history.is_empty()) {
+            body = body.child(self.compact_card(t, head, cx));
             let hk = key(&head.machine, &head.sid);
             let n = head.history_count.unwrap_or(head.history.len() as u64);
             let mut list = div().flex().flex_col().gap(px(8.)).child(
@@ -1365,8 +1547,8 @@ impl BrowserView {
                             .child(format!("{n} earlier {}", if n == 1 { "chat" } else { "chats" })),
                     ),
             );
-            if k != hk {
-                list = list.child(self.older_card(t, &head, "Newest", &k, cx));
+            if k != hk && self.head.as_deref() == Some(hk.as_str()) {
+                list = list.child(self.older_card(t, head, "Newest", &k, cx));
             }
             for o in &head.history {
                 list = list.child(self.older_card(t, o, "", &k, cx));
@@ -1464,6 +1646,50 @@ impl BrowserView {
                 cx,
             )
         };
+        let in_said = self.in_said;
+        let agents = in_said.then(|| {
+            ui::choice(
+                &t,
+                cx,
+                "br-agent",
+                self.drop.is_open("br-agent"),
+                &AGENTS,
+                self.agent,
+                false,
+                None,
+                |v| &mut v.drop,
+                |v, a, cx| {
+                    v.agent = a;
+                    v.load(false, cx);
+                },
+            )
+        });
+        let since = in_said.then(|| {
+            ui::choice(
+                &t,
+                cx,
+                "br-since",
+                self.drop.is_open("br-since"),
+                &SINCE,
+                self.since,
+                false,
+                None,
+                |v| &mut v.drop,
+                |v, d, cx| {
+                    v.since = d;
+                    v.load(false, cx);
+                },
+            )
+        });
+        let mut what = ui::seg_box(&t);
+        for (said, label) in [(false, "Chats"), (true, "Messages")] {
+            let id = if said { "br-said" } else { "br-chats" };
+            what = what.child(
+                ui::seg_btn(&t, id, in_said == said, false)
+                    .child(label)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.show_said(said, window, cx))),
+            );
+        }
         let sseg = ui::choice(
             &t,
             cx,
@@ -1476,7 +1702,7 @@ impl BrowserView {
             |v| &mut v.drop,
             |v, st, cx| v.set_filter(None, Some(st), cx),
         );
-        let byseg = self.can_by.then(|| {
+        let byseg = (self.can_by && !in_said).then(|| {
             ui::choice(
                 &t,
                 cx,
@@ -1563,8 +1789,10 @@ impl BrowserView {
             },
             cx,
         );
-        let count = if self.loading && self.rows.is_empty() {
-            "Looking...".to_string()
+        let count = if in_said {
+            self.said.read(cx).count()
+        } else if self.loading && self.rows.is_empty() {
+            "Searching".to_string()
         } else {
             format!(
                 "{} {}",
@@ -1581,16 +1809,31 @@ impl BrowserView {
 
         // The list's lines: a day heading before each day's first chat, the chats, then Show more.
         let mut lines: Vec<HistLine> = Vec::new();
+        let filtered = !self.q.read(cx).value().trim().is_empty()
+            || !self.machine.is_empty()
+            || !self.folder.is_empty()
+            || !self.state.is_empty()
+            || !self.by.is_empty();
         if let Some(e) = &self.error {
-            lines.push(HistLine::Note(format!("Couldn't load the chats. {e}"), true));
-        } else if self.rows.is_empty() && !self.loading {
-            lines.push(HistLine::Note("No chats match.".into(), false));
-        } else if self.rows.is_empty() {
+            lines.push(HistLine::Note(
+                format!("Couldn't load your chat history. {e} Check the connection and open History again."),
+                true,
+            ));
+        } else if self.rows.is_empty() && !self.loading && self.total == 0 {
+            lines.push(HistLine::Note(
+                if filtered {
+                    "No matching chats. Try fewer words or clear a filter.".into()
+                } else {
+                    "No chats in History yet. Start a chat on the board.".into()
+                },
+                false,
+            ));
+        } else if self.rows.is_empty() && self.loading {
             lines.push(HistLine::Loading);
         }
         let mut group = String::new();
         for (i, r) in self.rows.iter().enumerate() {
-            let g = fmt::day_heading(row_at(r).unwrap_or(0.), now);
+            let g = fmt::day_heading(tree_activity(r, &self.children), now);
             if g != group {
                 lines.push(HistLine::Day(g.clone()));
                 group = g;
@@ -1599,6 +1842,8 @@ impl BrowserView {
         }
         if (self.rows.len() as u64) < self.total {
             lines.push(HistLine::More);
+        } else if !self.loading && self.error.is_none() && !self.q.read(cx).value().trim().is_empty() {
+            lines.push(HistLine::Said);
         }
         let n = lines.len();
         let had = self.list.item_count();
@@ -1648,6 +1893,14 @@ impl BrowserView {
                             })
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.load(true, cx))),
                     ),
+                    Some(HistLine::Said) => div().py(px(14.)).px(px(12.)).flex().child(
+                        ui::line_btn(&t, "br-said-too", 30.)
+                            .px(px(12.))
+                            .text_size(px(12.5))
+                            .child(ui::icon("search", 13., t.dim))
+                            .child("Search the messages too")
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.show_said(true, window, cx))),
+                    ),
                     None => div(),
                 };
                 div().px(px(10.)).child(line).into_any_element()
@@ -1685,6 +1938,7 @@ impl BrowserView {
                             .items_center()
                             .gap(px(12.))
                             .child(div().flex_none().text_size(px(17.)).font_weight(FontWeight::BOLD).child("History"))
+                            .child(what)
                             .child(search)
                             .child(div().flex_1())
                             .child(div().flex_none().text_size(px(12.5)).text_color(t.faint).child(count))
@@ -1704,12 +1958,16 @@ impl BrowserView {
                             .gap(px(10.))
                             .child(mseg)
                             .child(folder_btn)
-                            .child(sseg)
+                            .children(agents)
+                            .children(since)
+                            .when(!in_said, |d| d.child(sseg))
                             .children(byseg)
-                            .child(thread_btn),
+                            .when(!in_said, |d| d.child(thread_btn)),
                     ),
             )
-            .child(
+            .child(if in_said {
+                div().flex_1().min_h_0().child(self.said.clone())
+            } else {
                 div().flex_1().min_h_0().flex().child(div().flex_1().min_w_0().flex().flex_col().child(list)).child(
                     div()
                         .flex_none()
@@ -1720,8 +1978,8 @@ impl BrowserView {
                         .border_color(t.rule)
                         .bg(t.panel)
                         .child(self.detail(&t, now, rn_focused, cx)),
-                ),
-            )
+                )
+            })
     }
 }
 
@@ -1735,6 +1993,8 @@ enum HistLine {
     /// A chat: its index in the loaded rows.
     Row(usize),
     More,
+    /// After a search of the chats: the same in their messages.
+    Said,
 }
 
 #[cfg(test)]
@@ -1744,6 +2004,47 @@ mod tests {
 
     fn row(sid: &str, last: f64, state: &str) -> ApiBrowseRow {
         ApiBrowseRow { sid: sid.into(), last: Some(last), state: Some(state.into()), ..Default::default() }
+    }
+
+    #[test]
+    fn history_keeps_a_tree_together_across_pages() {
+        let raw = serde_json::json!({
+            "now": 1000, "machines": [
+                {"name":"a", "sessions":[{"sid":"p", "title":"Parent", "active":1}]},
+                {"name":"b", "sessions":[
+                    {"sid":"c", "activity":"working", "active":5, "parent":{"machine":"a","sid":"p"}},
+                    {"sid":"q", "activity":"needs", "active":4, "parent":{"machine":"b","sid":"c"}},
+                    {"sid":"i", "activity":"quiet", "active":3, "parent":{"machine":"a","sid":"p"}}
+                ]}
+            ]
+        });
+        let snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), 1000.);
+        let chat = |sid: &str| {
+            let (machine, at) = if sid == "p" { ("a", 1.) } else { ("b", 5.) };
+            ApiBrowseRow { machine: machine.into(), ..row(sid, at, "quiet") }
+        };
+        for page in [
+            vec![chat("q")],
+            vec![chat("p")],
+            vec![chat("c"), chat("q"), chat("i")],
+            vec![chat("c"), chat("p")],
+            vec![chat("p"), chat("c")],
+        ] {
+            let (heads, kids) = super::trees(page, &snap, &Default::default(), 1000.);
+            assert_eq!(heads.len(), 1);
+            assert_eq!(heads[0].sid, "p");
+            let mut ids: Vec<_> = kids["a:p"].iter().map(|r| r.sid.as_str()).collect();
+            ids.sort_unstable();
+            assert_eq!(ids, ["c", "i", "q"]);
+            assert_eq!(super::tree_activity(&heads[0], &kids), 5.);
+            assert!(heads[0].history.is_empty());
+        }
+        let mut child = chat("c");
+        child.history.push(chat("old"));
+        let (heads, kids) = super::trees(vec![child, chat("p")], &snap, &Default::default(), 1000.);
+        for (selected, expected) in [("b:old", "c"), ("b:c", "c"), ("a:p", "p")] {
+            assert_eq!(super::selected_thread(&heads[0], &kids["a:p"], selected).sid, expected);
+        }
     }
 
     #[test]
@@ -1883,5 +2184,38 @@ mod answers_tests {
         }
         assert_eq!(a.0.len(), KEPT);
         assert!(a.get("0").is_none() && a.get("1").is_some());
+    }
+
+    #[gpui::test]
+    fn the_same_words_and_filters_go_on_into_the_messages(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::state::init_for_test);
+        let (v, cx) = cx.add_window_view(super::BrowserView::new);
+        v.update_in(cx, |v, window, cx| {
+            v.machine = "studio".into();
+            v.since = "7";
+            v.look_for("header".into(), window, cx);
+            let q = v.said.read(cx).query.clone();
+            assert!(v.in_said && !v.loading);
+            assert_eq!((q.text.as_str(), q.machine.as_str(), q.from.is_some()), ("header", "studio", true));
+            v.show_said(false, window, cx);
+            assert!(!v.in_said && v.loading, "the chats are looked for again");
+        });
+    }
+
+    #[gpui::test]
+    fn messages_opened_first_have_the_folders_too(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        let core = crate::state::core_for_test(|path| match path.starts_with("/api/browse") {
+            true => r#"{"ok":true,"total":0,"rows":[],"facets":{"folders":["~/code/site"]}}"#,
+            false => r#"{"ok":true}"#,
+        });
+        app.update(cx, |s, _| s.core = core);
+        let (v, cx) = cx.add_window_view(super::BrowserView::new);
+        v.update_in(cx, |v, window, cx| v.look_for("header".into(), window, cx));
+        cx.run_until_parked();
+        v.read_with(cx, |v, _| {
+            assert!(v.in_said && !v.loading);
+            assert_eq!(v.folders, ["~/code/site"]);
+        });
     }
 }

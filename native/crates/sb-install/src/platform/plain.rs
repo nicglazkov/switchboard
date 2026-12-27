@@ -16,11 +16,11 @@ impl Platform for Plain {
     }
 
     fn set_login_item(&self, _app: &Path, _on: bool) -> io::Result<Applied> {
-        Ok(Applied::Skipped("login items aren't supported on this system yet".into()))
+        Ok(Applied::Skipped("This system doesn't support this login option.".into()))
     }
 
     fn set_in_dock(&self, _app: &Path, _on: bool) -> io::Result<Applied> {
-        Ok(Applied::Skipped("there's no Dock on this system".into()))
+        Ok(Applied::Skipped("This system doesn't have a Dock.".into()))
     }
 
     fn open_app(&self, _app: &Path) -> io::Result<()> {

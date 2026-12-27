@@ -215,12 +215,13 @@ impl HeldDevice {
     }
 }
 
-pub const HELD_TITLE: &str = "While the home computer is away";
-pub const HELD_NONE: &str =
-    "This computer doesn't have a list of devices yet. It gets one the first time it reaches the home computer.";
-pub const HELD_STALE: &str = "The home computer's list of devices is more than 7 days old, so this computer won't answer any device until it reaches the home computer again.";
+pub const HELD_TITLE: &str = "When your home computer is offline";
+pub const HELD_NONE: &str = "No saved device list yet. Connect to your home computer to get one.";
+pub const HELD_STALE: &str = "This device list is over seven days old. Reconnect to your home computer before other \
+                              devices can connect here.";
 /// Under the rows: what Block does and does not do.
-pub const BLOCK_EXPLAINS: &str = "Block stops this computer from answering a device. It applies only here, and only until the home computer's list changes. To remove a device everywhere, remove it on the home computer.";
+pub const BLOCK_EXPLAINS: &str = "Block stops a device connecting here until the home computer's list changes. To \
+                                  remove access everywhere, remove the device on your home computer.";
 
 /// The card's sentence: how old this computer's copy of the list is.
 pub fn held_line(list: &HeldList, now: f64) -> String {
@@ -228,7 +229,7 @@ pub fn held_line(list: &HeldList, now: f64) -> String {
         (None, _) => HELD_NONE.to_string(),
         (Some(_), Some(e)) if e <= now => HELD_STALE.to_string(),
         (Some(at), _) => format!(
-            "This computer answers the devices on the home computer's list. Its copy was signed {}.",
+            "This computer accepts devices on the saved list. Your home computer signed it {}.",
             fmt::ago(at, now)
         ),
     }
@@ -371,9 +372,8 @@ impl ListNotes {
     }
 }
 
-pub const CHECK_LINE: &str = "The home computer was brought back from a backup. Check this list and remove any device \
-                              that doesn't belong here. Then run this on the home computer: switchboard-node home \
-                              checked";
+pub const CHECK_LINE: &str = "Your home computer was restored from a backup. Remove any devices you don't \
+                              recognize, then run switchboard-node home checked on your home computer.";
 
 /// `{"removing": ["Laptop"]}` in the same answer: computers that were removed and that the hub has not forgotten
 /// yet. Nothing from a server or a node that does not say.
@@ -384,9 +384,10 @@ pub fn read_removing(v: &Value) -> Vec<String> {
 
 /// The line under Devices while a removal is not complete.
 pub fn removing_line(names: &[String]) -> Option<String> {
-    let (first, more) = names.split_first()?;
-    let who = if more.is_empty() { format!("{first} is") } else { format!("{} are", names.join(", ")) };
-    Some(format!("{who} removed, but the home computer hasn't finished yet. This completes by itself."))
+    if names.is_empty() {
+        return None;
+    }
+    Some(format!("Access revoked. Your home computer is finishing the removal of {}.", names.join(", ")))
 }
 
 /// The node's `GET /roster`: the home computer's list of devices as this computer holds it.
@@ -1066,12 +1067,12 @@ impl Keys {
 // ---------------------------------------------------------------------------------------------------------------
 
 /// Under the Devices heading: what the page lists, or while keys are off, what it will list once they are on.
-pub const DEVICES_INTRO: &str = "The computers and phones paired with your home computer. Each one has its own key, so it connects from any network without an address.";
-pub const DEVICES_INTRO_OFF: &str = "Keys are off, so nothing is paired yet. Once they're on, the computers and phones you pair with your home computer are listed here.";
+pub const DEVICES_INTRO: &str = "Each paired computer or phone has its own key. It can connect wherever it can reach \
+                                 your home computer.";
+pub const DEVICES_INTRO_OFF: &str = "Device keys are off. Turn them on to pair computers and phones.";
 
 /// Under the heading on a computer that joined a home, while the home computer cannot be asked for its list.
-pub const DEVICES_INTRO_AWAY: &str =
-    "The home computer keeps the list of devices, and it isn't answering right now. This computer's copy is below.";
+pub const DEVICES_INTRO_AWAY: &str = "Can't reach your home computer. This computer's saved device list is below.";
 
 /// The line under the Devices heading.
 pub fn devices_intro(keys_on: bool) -> &'static str {
@@ -1079,12 +1080,13 @@ pub fn devices_intro(keys_on: bool) -> &'static str {
 }
 
 /// The card in Devices' place while keys are off, on the home computer.
-pub const TURN_ON_TITLE: &str = "Connect your computers with keys";
-pub const TURN_ON_BODY: &str = "Each computer pairs with this home computer once, with a code, and then connects with its own key from any network, with no address to set up. Connecting by address keeps working, and you can turn keys off again.";
-pub const TURN_ON_BUTTON: &str = "Turn keys on";
-pub const TURN_ON_BUSY: &str = "Turning keys on";
+pub const TURN_ON_TITLE: &str = "Pair your devices";
+pub const TURN_ON_BODY: &str = "Pair each device once using a link or code. Each device gets its own key. Connections \
+                                by address still work until you turn them off. Pairing uses none of your plan.";
+pub const TURN_ON_BUTTON: &str = "Turn on device keys";
+pub const TURN_ON_BUSY: &str = "Turning on device keys";
 /// Said while the server restarts with the new setting.
-pub const RESTARTING: &str = "Switchboard is restarting on the home computer. This takes a few seconds.";
+pub const RESTARTING: &str = "Restarting the server on your home computer. This usually takes a few seconds.";
 
 /// The server said no to a change of mode (its 409), in its own words.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -1144,11 +1146,13 @@ pub struct RelayLine {
 }
 
 /// What Change is for, under its field.
-pub const RELAY_HINT: &str =
-    "The relay can't read anything sent through it. Leave the field empty if you don't have a relay of your own.";
+pub const RELAY_HINT: &str = "The relay carries encrypted connections. It can see connection information, but can't \
+                              read your chats. Leave this blank to use the available default.";
 /// What a relay is for: the card's first line, with a relay and without one.
-pub const RELAY_LABEL: &str = "The relay helps computers on other networks find this one.";
-pub const RELAY_LABEL_NONE: &str = "A relay helps computers on other networks find this one.";
+pub const RELAY_LABEL: &str =
+    "A relay helps your devices connect across networks. It also enables short pairing codes.";
+pub const RELAY_LABEL_NONE: &str =
+    "A relay helps your devices connect across networks. It also enables short pairing codes.";
 pub const RELAY_PLACEHOLDER: &str = "https://relay.example.com";
 
 /// A relay's address as it is shown: without the scheme and a trailing slash.
@@ -1167,17 +1171,16 @@ pub fn relay_line(n: &NodeStatus) -> Option<RelayLine> {
     let Some(url) = n.relay.as_deref() else {
         return Some(RelayLine {
             label: RELAY_LABEL_NONE.into(),
-            value: "None set".into(),
-            note: "Short codes need a relay. Without one, a computer pairs with the link and this computer's address."
-                .into(),
+            value: "No relay configured".into(),
+            note: "Without a relay, use a pairing link and your home computer's address.".into(),
             tone: Tone::Quiet,
             can_change,
         });
     };
     let from = match source {
-        "settings" => "Set on this computer",
-        "environment" => "Set where Switchboard starts, so change it there",
-        "built in" => "The one Switchboard comes with",
+        "settings" => "Set here",
+        "environment" => "Set at startup. Change it in Switchboard's startup settings.",
+        "built in" => "Default relay",
         "home" => "From the home computer",
         _ => "",
     };
@@ -1207,7 +1210,7 @@ pub fn relay_input(typed: &str) -> Result<String, String> {
     let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"));
     let host = rest.map(|r| r.split('/').next().unwrap_or("")).unwrap_or("");
     if host.is_empty() || host.contains(char::is_whitespace) || !host.contains(|c: char| c.is_ascii_alphanumeric()) {
-        return Err("That isn't a relay address. It looks like https://relay.example.com".into());
+        return Err("Enter a relay address such as https://relay.example.com.".into());
     }
     Ok(url)
 }
@@ -1231,7 +1234,7 @@ pub fn address_input(typed: &str) -> Result<String, String> {
         _ if t.is_empty() => {
             Err("Type your home computer's address. It's shown there, in Settings, under Devices.".into())
         }
-        _ => Err("That isn't an address with a port. It looks like 192.0.2.20:41641".into()),
+        _ => Err("Enter an address and port, such as 192.0.2.20:41641.".into()),
     }
 }
 
@@ -1281,9 +1284,10 @@ pub fn device_rows(devices: &[Device], now: f64, own: Option<&NodeStatus>) -> Ve
             let paired =
                 if d.paired > 0. { format!("Paired {}{how}", fmt::ago(d.paired, now)) } else { "Paired".to_string() };
             let seen = match d.last_seen {
-                _ if connected => "Connected".to_string(),
+                _ if d.path.is_some() => "Connected".to_string(),
+                _ if connected => "Recently connected".to_string(),
                 Some(t) => format!("Last seen {}", fmt::ago(t, now)),
-                None => "Not connected yet".to_string(),
+                None => "No connection recorded".to_string(),
             };
             let here = own_id.is_some_and(|id| id == d.id)
                 || (own_id.is_none() && !phone && own_machine.is_some() && d.machine.as_deref() == own_machine);
@@ -1308,16 +1312,15 @@ pub fn device_rows(devices: &[Device], now: f64, own: Option<&NodeStatus>) -> Ve
 /// What removing a device does, said before it is done.
 pub fn remove_explains(row: &DeviceRow) -> String {
     let base = format!(
-        "Removing {} turns its key off. It loses its connection to this home computer right away and needs a new \
-         code to come back.",
+        "Remove {} and disable its key immediately. To reconnect, pair it again with a new link or code.",
         row.name
     );
     if row.here {
-        format!("{base} This is the computer you're using, so this app disconnects too.")
+        format!("{base} You're using this computer. Removing it disconnects this app too.")
     } else if row.phone {
-        base
+        format!("{base} This phone will also stop receiving its registered notifications.")
     } else {
-        format!("{base} Chats running on it aren't stopped.")
+        format!("{base} Its running chats keep going.")
     }
 }
 
@@ -1360,7 +1363,7 @@ pub fn offer_line(left: f64) -> String {
 /// The countdown in its two parts, so the clock can be set in the number font and not jump about as it counts:
 /// ("Works once, for", Some("9:41")), then ("Expired", None).
 pub fn offer_parts(left: f64) -> (&'static str, Option<String>) {
-    if left > 0. { ("Works once, for", Some(fmt::clock(left.ceil() as u64))) } else { ("Expired", None) }
+    if left > 0. { ("Expires in", Some(fmt::clock(left.ceil() as u64))) } else { ("Expired", None) }
 }
 
 /// What the Add a device card shows.
@@ -1384,8 +1387,8 @@ pub fn offer_view(offer: &PairOffer, paired: Option<&str>, now: f64) -> OfferVie
 }
 
 /// Said under the code: where to type it.
-pub const OFFER_HOW: &str = "On the other computer, open Switchboard. It asks for this code the first time it starts. \
-                             You can paste the link there instead.";
+pub const OFFER_HOW: &str = "Open Switchboard on the other device. Enter this code, paste the link or scan the QR \
+                             code where available. Keep these private.";
 
 /// The device that was not there when the code was made: the one that just joined with it.
 pub fn newly_paired<'a>(known: &[String], devices: &'a [Device]) -> Option<&'a Device> {
@@ -1416,17 +1419,17 @@ pub enum InputProblem {
 impl InputProblem {
     pub fn says(&self) -> String {
         match self {
-            InputProblem::Empty => "Type the code from your home computer, or paste its link.".into(),
+            InputProblem::Empty => "Enter the code or paste the link from your home computer.".into(),
             InputProblem::Length(n) => {
-                format!("A code has {CODE_LEN} letters and digits. That was {n}.")
+                format!("Enter {CODE_LEN} letters and digits. You've entered {n}.")
             }
             InputProblem::Letter(c) if matches!(c.to_ascii_uppercase(), '0' | 'O' | '1' | 'I' | 'L') => {
-                format!("Codes never use 0, O, 1, I or L. Check the \u{201c}{c}\u{201d}.")
+                format!("Codes don't use 0, O, 1, I or L. Check \u{201c}{c}\u{201d} and try again.")
             }
-            InputProblem::Letter(c) => format!("A code has only letters and digits. Check the \u{201c}{c}\u{201d}."),
-            InputProblem::NotALink => "That isn't a Switchboard pairing link. Copy it again from Add a device on your \
-                                       home computer."
-                .into(),
+            InputProblem::Letter(c) => format!("Use only letters and digits. Check \u{201c}{c}\u{201d} and try again."),
+            InputProblem::NotALink => {
+                "Invalid pairing link. Copy it again from Add a device on your home computer.".into()
+            }
         }
     }
 }
@@ -1526,12 +1529,11 @@ pub enum JoinProblem {
 }
 
 /// What to do when the home computer has removed this one.
-pub const REFUSED_FIX: &str = "It was removed there. On your home computer, open Settings, then Devices, choose Add a \
-                               device, and join again here with the new code.";
+pub const REFUSED_FIX: &str = "Your home computer removed this device. Choose Add a device there, then pair again \
+                               with the new link or code.";
 
 /// Said in place of the code when the home computer has no relay.
-pub const NO_CODE: &str = "Short codes need a relay, and this home computer has none set. Use the link or the QR code: \
-                           they work on the same network or over Tailscale.";
+pub const NO_CODE: &str = "Short codes need a relay. Use the link or QR code on the same network or over Tailscale.";
 
 /// What to do about macOS keeping the node off the local network (amendment 1).
 pub const LOCAL_NETWORK_FIX: &str = "macOS is blocking Switchboard from the local network on this Mac. Open System \
@@ -1545,31 +1547,29 @@ pub const LOCAL_NETWORK_STEPS: &str = "Open System Settings > Privacy & Security
 impl JoinProblem {
     pub fn says(&self) -> String {
         match self {
-            JoinProblem::WrongCode => {
-                "That code didn't match. Check it against the one on your home computer and try again.".into()
+            JoinProblem::WrongCode => "Incorrect code. Check the code on your home computer and try again.".into(),
+            JoinProblem::Expired => "This invitation expired or was already used. Choose Add a device on your home \
+                                     computer to get another."
+                .into(),
+            JoinProblem::TriesUsedUp => {
+                "Too many attempts. Get a new code from Add a device on your home computer.".into()
             }
-            JoinProblem::Expired => "That code has expired or was already used. On your home computer, choose Add a \
-                                     device to get a new one."
+            JoinProblem::HomeUnreachable => "Can't reach your home computer. Check that it's online and try again, or \
+                                             paste the pairing link."
                 .into(),
-            JoinProblem::TriesUsedUp => "That code was tried too many times and no longer works. On your home \
-                                         computer, choose Add a device to get a new one."
-                .into(),
-            JoinProblem::HomeUnreachable => "Couldn't reach your home computer. Check that it's on and online, then \
-                                             try again. If the code keeps failing, paste the link instead."
-                .into(),
-            JoinProblem::Busy => "Another device is pairing with that code right now. Try again in a moment.".into(),
+            JoinProblem::Busy => "Another device is using this invitation. Try again in a moment.".into(),
             JoinProblem::LocalNetwork => LOCAL_NETWORK_FIX.into(),
-            JoinProblem::NeedsLink => "A short code finds your home computer through a relay, and this computer has \
-                                       none set. Paste the link instead."
+            JoinProblem::NeedsLink => {
+                "This computer has no relay for short codes. Paste the pairing link instead.".into()
+            }
+            JoinProblem::NeedsAddress => "This link also needs your home computer's address. Find it in Settings \
+                                          under Devices on your home computer."
                 .into(),
-            JoinProblem::NeedsAddress => "That link has no relay in it, so this computer needs your home computer's \
-                                          address as well. It's shown on the home computer, in Settings, under Devices."
-                .into(),
-            JoinProblem::NoNode => "The Switchboard node on this computer isn't running, so it can't join with a \
-                                    code. Restart this computer, or connect by address."
-                .into(),
-            JoinProblem::OtherHome => "This computer is paired with another home computer already, so nothing was \
-                                       changed. To pair it with this one instead, choose Replace."
+            JoinProblem::NoNode => {
+                "Switchboard's connection service isn't running. Restart this computer or connect by address.".into()
+            }
+            JoinProblem::OtherHome => "This computer is already paired with another home computer. Choose Replace \
+                                       pairing to disconnect from it and pair here."
                 .into(),
             JoinProblem::Other(s) => s.clone(),
         }
@@ -1869,9 +1869,8 @@ pub struct Moving {
 }
 
 /// What the button that closes the network port does, said next to it.
-pub const CLOSE_EXPLAINS: &str = "Closing the network port means this home computer answers paired devices only. \
-                                  Connecting by address stops working, and so does the board in a browser on other \
-                                  devices. Paired devices aren't interrupted.";
+pub const CLOSE_EXPLAINS: &str = "Only paired devices will be able to connect. Connections by address and the browser \
+                                  board on other devices will stop working. Paired devices keep their access.";
 
 /// THE SWITCH THAT CLOSES THE NETWORK PORT, and the one that turns keys on. The server route that sets "keys":
 /// `POST /api/keys/mode {"keys": "off" | "both" | "only"}` (server.py `keys_mode`). A server says it has the route
@@ -1881,13 +1880,13 @@ pub const CLOSE_PORT_ROUTE: Option<&str> = Some("/api/keys/mode");
 
 /// The button's label, and its label after the first click (it asks twice).
 pub const CLOSE_BUTTON: &str = "Close the network port";
-pub const CLOSE_BUTTON_ARMED: &str = "Click again to close the port";
+pub const CLOSE_BUTTON_ARMED: &str = "Confirm closing port";
 
 /// Shown in place of the button for a server that has no route for the switch.
-pub const CLOSE_BY_HAND: &str = "The server on your home computer is too old to close the port from the app. Update \
-                                 it, or run there: switchboard keys only";
+pub const CLOSE_BY_HAND: &str =
+    "Update the server to close the port here, or run switchboard keys only on your home computer.";
 /// Said under the button once the server took the switch.
-pub const CLOSING: &str = "Closing the network port. Switchboard is restarting on the home computer.";
+pub const CLOSING: &str = "Closing the port and restarting the server.";
 
 /// The card, when the server connects both ways. None with keys off (nothing has started) and with keys only
 /// (it is done).
@@ -1900,7 +1899,7 @@ pub fn moving(r: &Readiness, now: f64) -> Option<Moving> {
             ready: true,
             title: "Ready to close the network port",
             body: format!(
-                "Every computer connects with its key, and nothing has connected by address for {} days.",
+                "Every listed computer has used its key. No connections by address were recorded for {} days.",
                 r.days
             ),
             left: Vec::new(),
@@ -1908,10 +1907,8 @@ pub fn moving(r: &Readiness, now: f64) -> Option<Moving> {
     }
     Some(Moving {
         ready: false,
-        title: "Moving to keys",
-        body: "Paired devices already connect with their keys. When nothing connects by address any more, this home \
-               computer can stop answering on the network."
-            .into(),
+        title: "Switching to device keys",
+        body: "Paired devices can use their keys now. Close the port once no devices still need an address.".into(),
         left: left_lines(r, now),
     })
 }
@@ -1927,18 +1924,18 @@ fn left_lines(r: &Readiness, now: f64) -> Vec<String> {
     };
     match names(false).as_slice() {
         [] => {}
-        [one] => out.push(format!("{one} isn't paired yet. Update Switchboard on it, or add it with a code.")),
+        [one] => out.push(format!("{one} isn't paired. Update its helper or pair it with a link or code.")),
         many => out.push(format!(
-            "{} computers aren't paired yet: {}. Update Switchboard on them, or add them with a code.",
+            "{} computers aren't paired: {}. Update their helpers or pair them with a link or code.",
             many.len(),
             and_list(many)
         )),
     }
     match names(true).as_slice() {
         [] => {}
-        [one] => out.push(format!("{one} is paired but hasn't connected with its key yet.")),
+        [one] => out.push(format!("{one} is paired. Connect it with its key before closing the port.")),
         many => out.push(format!(
-            "{} computers are paired but haven't connected with their keys yet: {}.",
+            "{} computers are paired: {}. Connect them with their keys before closing the port.",
             many.len(),
             and_list(many)
         )),
@@ -1960,13 +1957,12 @@ fn left_lines(r: &Readiness, now: f64) -> Vec<String> {
             ("direct", Some("web")) => out.push(format!("A browser opened the board by address {when}.")),
             ("direct", _) => out.push(format!("Another program connected by address {when}.")),
             ("watching", _) => out.push(format!(
-                "Connections by address have been watched for {} of {} days.",
+                "Checking for connections by address. {} of {} days complete.",
                 b.watched_days.unwrap_or(0),
                 r.days
             )),
-            ("node", _) => out.push(
-                "The node on the home computer isn't answering, so paired computers can't be checked.".to_string(),
-            ),
+            ("node", _) => out
+                .push("Can't check paired computers. Check the connection service on your home computer.".to_string()),
             // "settings", "mode" and anything newer: the server's own sentence.
             _ if !b.text.is_empty() => out.push(b.text.clone()),
             _ => {}
@@ -1982,10 +1978,10 @@ mod tests {
     #[test]
     fn with_keys_off_the_devices_page_says_what_keys_will_do() {
         // Nothing is paired while keys are off: the line does not describe devices that are not there.
-        assert!(devices_intro(true).starts_with("The computers and phones paired with your home computer."));
+        assert!(devices_intro(true).starts_with("Each paired computer or phone has its own key."));
         let off = devices_intro(false);
-        assert!(off.starts_with("Keys are off"), "{off}");
-        assert!(off.contains("are listed here") && !off.contains("has its own key"), "{off}");
+        assert!(off.starts_with("Device keys are off."), "{off}");
+        assert!(off.contains("Turn them on") && !off.contains("has its own key"), "{off}");
     }
 
     /// A sentence written over two source lines once reached the screen with the indentation in it.
@@ -2048,11 +2044,18 @@ mod tests {
         assert!(read_removing(&json!({"devices": []})).is_empty());
         let one = read_removing(&json!({"devices": [], "removing": ["Laptop", 5]}));
         assert_eq!(one, ["Laptop"]);
-        assert!(removing_line(&[]).is_none() && removing_line(&one).unwrap().starts_with("Laptop is removed"));
-        assert!(removing_line(&["Laptop".into(), "Tower".into()]).unwrap().starts_with("Laptop, Tower are removed"));
+        assert!(removing_line(&[]).is_none());
+        assert_eq!(
+            removing_line(&one).as_deref(),
+            Some("Access revoked. Your home computer is finishing the removal of Laptop.")
+        );
+        assert_eq!(
+            removing_line(&["Laptop".into(), "Tower".into()]).as_deref(),
+            Some("Access revoked. Your home computer is finishing the removal of Laptop, Tower.")
+        );
         assert!(ListNotes::read(&json!({"devices": [], "check": "yes"})).lines().is_empty());
         let both = ListNotes::read(&json!({"devices": [], "check": true, "removing": ["Laptop"]})).lines();
-        assert!(both.len() == 2 && both[0] == CHECK_LINE && both[1].starts_with("Laptop is removed"));
+        assert!(both.len() == 2 && both[0] == CHECK_LINE && both[1].starts_with("Access revoked."));
     }
 
     #[test]
@@ -2335,8 +2338,11 @@ mod tests {
         assert_eq!(rows[1].seen, "Last seen 2h ago");
         assert_eq!(rows[1].path, None, "a path is only said while it is connected");
         assert_eq!(rows[2].paired, "Paired just now automatically");
-        assert_eq!(rows[2].seen, "Not connected yet");
+        assert_eq!(rows[2].seen, "No connection recorded");
         assert!(rows.iter().all(|r| !r.here));
+        let recent = dev("d", "Tablet", "phone", Some(NOW - 10.), None);
+        let recent_rows = device_rows(&[recent], NOW, None);
+        assert_eq!(recent_rows[0].seen, "Recently connected");
     }
 
     /// A computer that holds its connection open and sends nothing for a while is still connected: the home
@@ -2370,12 +2376,12 @@ mod tests {
         assert!(!device_rows(&devices, NOW, Some(&home))[0].here);
 
         let here = remove_explains(&rows[0]);
-        assert!(here.starts_with("Removing Netbook turns its key off."));
-        assert!(here.contains("this app disconnects too"));
+        assert!(here.starts_with("Remove Netbook and disable its key immediately."));
+        assert!(here.contains("disconnects this app too"));
         let other = remove_explains(&device_rows(&devices, NOW, None)[0]);
-        assert!(other.ends_with("Chats running on it aren't stopped."));
+        assert!(other.ends_with("Its running chats keep going."));
         let phone = remove_explains(&rows[1]);
-        assert!(phone.ends_with("needs a new code to come back."), "{phone}");
+        assert!(phone.ends_with("stop receiving its registered notifications."), "{phone}");
         assert_eq!(device_count(0), "No devices yet");
         assert_eq!(device_count(1), "1 device");
         assert_eq!(device_count(4), "4 devices");
@@ -2392,12 +2398,12 @@ mod tests {
         assert_eq!(group_code(""), "");
         let offer = PairOffer { code: "ABCD-EFGH".into(), link: String::new(), expires: NOW + 581. };
         assert_eq!(offer_left(&offer, NOW), 581.);
-        assert_eq!(offer_line(581.), "Works once, for 9:41");
-        assert_eq!(offer_line(600.), "Works once, for 10:00");
-        assert_eq!(offer_line(0.4), "Works once, for 0:01");
+        assert_eq!(offer_line(581.), "Expires in 9:41");
+        assert_eq!(offer_line(600.), "Expires in 10:00");
+        assert_eq!(offer_line(0.4), "Expires in 0:01");
         assert_eq!(offer_left(&offer, NOW + 900.), 0.);
         assert_eq!(offer_line(0.), "Expired");
-        assert_eq!(offer_parts(581.), ("Works once, for", Some("9:41".to_string())));
+        assert_eq!(offer_parts(581.), ("Expires in", Some("9:41".to_string())));
         assert_eq!(offer_view(&offer, None, NOW), OfferView::Waiting(581.));
         assert_eq!(offer_view(&offer, None, NOW + 581.), OfferView::Expired);
         assert_eq!(offer_view(&offer, Some("Tower"), NOW), OfferView::Paired("Tower".into()));
@@ -2441,9 +2447,9 @@ mod tests {
         assert_eq!(read_input("ABCD-EFGH-J"), Err(InputProblem::Length(9)));
         assert_eq!(read_input("ABCD-EFG0"), Err(InputProblem::Letter('0')));
         assert_eq!(read_input("ABCD-EFG!"), Err(InputProblem::Letter('!')));
-        assert!(InputProblem::Letter('0').says().contains("never use 0, O, 1, I or L"));
+        assert!(InputProblem::Letter('0').says().contains("don't use 0, O, 1, I or L"));
         assert!(InputProblem::Letter('!').says().contains("only letters and digits"));
-        assert_eq!(InputProblem::Length(7).says(), "A code has 8 letters and digits. That was 7.");
+        assert_eq!(InputProblem::Length(7).says(), "Enter 8 letters and digits. You've entered 7.");
     }
 
     #[test]
@@ -2784,8 +2790,8 @@ mod tests {
         assert!(bad);
         assert_eq!(
             said,
-            "This computer is paired with another home computer already, so nothing was changed. To pair it with \
-             this one instead, choose Replace."
+            "This computer is already paired with another home computer. Choose Replace pairing to disconnect from \
+             it and pair here."
         );
         // Replace: the same thing again, and this time the node is told
         let (run, input) = j.start("ABCD-EFGH").unwrap();
@@ -2831,7 +2837,7 @@ mod tests {
         for s in [TURN_ON_TITLE, TURN_ON_BODY, TURN_ON_BUTTON, TURN_ON_BUSY, RESTARTING, CLOSING, RELAY_HINT] {
             assert!(!s.contains('\u{2014}') && !s.contains('!'), "{s}");
         }
-        assert_eq!(TURN_ON_BODY.matches(". ").count() + 1, 2, "two sentences");
+        assert_eq!(TURN_ON_BODY.matches(". ").count() + 1, 4, "four sentences");
     }
 
     #[test]
@@ -2916,20 +2922,23 @@ mod tests {
         let l = relay_line(&home(Some("https://relay.example.com/"), "settings", Some(true))).unwrap();
         assert_eq!(
             (l.value.as_str(), l.note.as_str(), l.tone, l.can_change),
-            ("relay.example.com", "Set on this computer", Tone::Quiet, true)
+            ("relay.example.com", "Set here", Tone::Quiet, true)
         );
         let l = relay_line(&home(Some("https://relay.example.com"), "built in", Some(false))).unwrap();
-        assert_eq!((l.note.as_str(), l.tone), ("The one Switchboard comes with. Not connected", Tone::Bad));
+        assert_eq!((l.note.as_str(), l.tone), ("Default relay. Not connected", Tone::Bad));
         // It leads with what a relay is for; the address comes second.
-        assert_eq!(l.label, "The relay helps computers on other networks find this one.");
+        assert_eq!(l.label, "A relay helps your devices connect across networks. It also enables short pairing codes.");
         let l = relay_line(&home(Some("http://10.0.0.5:3340"), "environment", None)).unwrap();
         assert!(!l.can_change && l.value == "10.0.0.5:3340");
         // Set where Switchboard starts: no Change here, and the line says where it is changed.
-        assert_eq!(l.note, "Set where Switchboard starts, so change it there");
+        assert_eq!(l.note, "Set at startup. Change it in Switchboard's startup settings.");
         let none = relay_line(&home(None, "none", Some(false))).unwrap();
-        assert_eq!((none.value.as_str(), none.tone, none.can_change), ("None set", Tone::Quiet, true));
-        assert_eq!(none.label, "A relay helps computers on other networks find this one.");
-        assert!(none.note.contains("Short codes need a relay"));
+        assert_eq!((none.value.as_str(), none.tone, none.can_change), ("No relay configured", Tone::Quiet, true));
+        assert_eq!(
+            none.label,
+            "A relay helps your devices connect across networks. It also enables short pairing codes."
+        );
+        assert!(none.note.contains("Without a relay"));
         // Under the open field: what the label has said already is not said again.
         assert!(!RELAY_HINT.contains("helps computers"));
         // Only on the home computer.
@@ -3109,13 +3118,13 @@ mod tests {
         };
         let m = moving(&r, NOW).unwrap();
         assert!(!m.ready);
-        assert_eq!(m.title, "Moving to keys");
+        assert_eq!(m.title, "Switching to device keys");
         assert_eq!(
             m.left,
             vec![
-                "2 computers aren't paired yet: Tower and Mini. Update Switchboard on them, or add them with a code.",
-                "Netbook is paired but hasn't connected with its key yet.",
-                "Connections by address have been watched for 3 of 7 days.",
+                "2 computers aren't paired: Tower and Mini. Update their helpers or pair them with a link or code.",
+                "Netbook is paired. Connect it with its key before closing the port.",
+                "Checking for connections by address. 3 of 7 days complete.",
                 "An iPhone connected by address 1m ago. Pair it with the home computer in the app first.",
                 "A desktop app connected by address 2h ago.",
                 "An Android phone connected by address 2h ago. A paired phone has connected with its key since.",
@@ -3129,7 +3138,7 @@ mod tests {
         };
         assert_eq!(
             moving(&one, NOW).unwrap().left,
-            vec!["Tower isn't paired yet. Update Switchboard on it, or add it with a code."]
+            vec!["Tower isn't paired. Update its helper or pair it with a link or code."]
         );
         for line in m.left.iter().chain([&m.body]) {
             assert!(!line.contains('\u{2014}') && !line.contains('!'), "{line}");
@@ -3145,7 +3154,7 @@ mod tests {
         assert!(m.body.contains("7 days"));
         assert_eq!(moving(&Readiness { keys: Mode::Only, ready: true, ..Default::default() }, NOW), None);
         assert_eq!(moving(&Readiness { keys: Mode::Off, ..Default::default() }, NOW), None);
-        assert!(CLOSE_EXPLAINS.contains("paired devices only"));
+        assert!(CLOSE_EXPLAINS.contains("Only paired devices"));
         assert!(CLOSE_BY_HAND.contains("switchboard keys only") && !CLOSE_BY_HAND.contains("server.json"));
     }
 }

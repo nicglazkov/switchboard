@@ -72,6 +72,7 @@ pub trait Platform: Send + Sync {
     fn also_adds(&self) -> Option<String> {
         None
     }
+    #[allow(dead_code)]
     /// Where people change login items and the like later: "System Settings" on a Mac.
     fn settings_app(&self) -> &'static str {
         "System Settings"
@@ -165,11 +166,14 @@ pub fn mac_choice_text(c: Choice) -> (String, String) {
     let name = crate::brand::NAME;
     let (a, b) = match c {
         Choice::OpenAtLogin => (
-            format!("Open {name} when you log in"),
-            "Adds a login item that opens the app. Nothing else runs in the background.",
+            format!("Open {name} at login"),
+            "Adds a login item that opens the app when you sign in. This setting sends nothing to anyone and uses none of your plan.",
         ),
-        Choice::Dock => (format!("Add {name} to the Dock"), "Puts its icon at the end of the Dock."),
-        Choice::DesktopShortcut => (format!("Put a {name} shortcut on the desktop"), "Only made on Windows."),
+        Choice::Dock => (
+            format!("Add {name} to the Dock"),
+            "Puts its icon at the end of the Dock. This setting sends nothing to anyone and uses none of your plan.",
+        ),
+        Choice::DesktopShortcut => ("Add a desktop shortcut".into(), "Only made on Windows."),
     };
     (a, b.to_string())
 }

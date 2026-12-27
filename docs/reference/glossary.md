@@ -9,11 +9,11 @@ description: Short definitions of the words Switchboard uses, from board and cha
 This page defines the words that Switchboard and these docs use, in alphabetical order. Other pages link here
 for a definition. A word in **bold** is spelled the way the app spells it.
 
-## Anywhere in home
+## Allow home folder access {#anywhere-in-home}
 
-**Anywhere in home** is a switch for each computer that lets chats and Files use any folder in its home folder,
-not only the Claude folder. It's on unless you turn it off. See
-[Places and folders](../concepts/places-and-folders.md).
+**Allow home folder access** (formerly **Anywhere in home**) is a switch for each computer that lets chats and Files
+use allowed folders in its home folder, not only the start folder. Private folders remain blocked. It's on unless you
+turn it off. See [Places and folders](../concepts/places-and-folders.md).
 
 ## Archived
 
@@ -56,10 +56,10 @@ cost.
 A chat is one Claude Code conversation, running on one computer in one folder. The app always says chat, where
 Claude Code itself says session.
 
-## Claude folder
+## Start folder {#claude-folder}
 
-The Claude folder is the folder on a computer where new chats start unless you pick another one. Each computer
-has its own, and it's always open to the app.
+The start folder (formerly the Claude folder) is the folder on a computer where new chats start unless you pick
+another one. Each computer has its own, and it's always open to the app.
 
 ## Claude in Chrome
 
@@ -123,10 +123,10 @@ a **5-hour cap** can warn you before it fills.
 
 A floating sheet is a terminal shown over the board, not in a tab or a window of its own.
 
-## Gone cold
+## Cache expired {#gone-cold}
 
-**Gone cold** is the board's column for quiet chats that are cold and large, 150k tokens or more. A reply to one
-of them reads all of it again.
+**Cache expired** (formerly **Gone cold**) is the board's column for quiet chats that are cold and large, 150k tokens
+or more. A reply to one of them reads all of it again.
 
 ## Guard
 
@@ -226,10 +226,10 @@ A private folder is one that Switchboard never lists or opens: any folder whose 
 cold before it puts the chat to sleep. It's 30 minutes unless you change it, and a sleeping chat wakes up when
 you open it or reply to it.
 
-## Quiet
+## Ready to resume {#quiet}
 
-**Quiet** is the board's column for chats that need nothing and cost little: small chats that have gone cold,
-chats whose cache isn't known yet, and chats that are asleep.
+**Ready to resume** (formerly **Quiet**) is the board's column for chats that need nothing and cost little: small
+chats that have gone cold, chats whose cache isn't known yet, and chats that are asleep.
 
 ## Relay
 
@@ -251,10 +251,10 @@ A cold one reads all of its context again.
 A saved setup is a combination of model, effort, mode and flags that you saved when starting a chat, so you can
 pick it again in one click.
 
-## Sent by Claude
+## Started by another chat {#sent-by-claude}
 
-**Sent by Claude** marks a task that one of your chats sent to another computer. It reports to the chat that
-sent it, not to you. See [Chats sent by Claude](../features/chats-sent-by-claude.md).
+**Started by another chat** (formerly **Sent by Claude**) marks a task that one of your chats sent to another
+computer. It reports to the chat that sent it, not to you. See [Chats sent by Claude](../features/chats-sent-by-claude.md).
 
 ## Stalled
 

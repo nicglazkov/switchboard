@@ -107,10 +107,11 @@ impl AppState {
             }
             match how {
                 Sent::Unsure => news.push((
-                    "Switchboard can't tell if your answer counted",
-                    "The question is closed now. Look at the chat.".to_string(),
+                    "Switchboard couldn't confirm your answer.",
+                    "The question has closed. Open the chat to see what happened.".to_string(),
                 )),
-                Sent::Refused(why) => news.push(("Your answer didn't count", why.clone())),
+                Sent::Refused(why) => news
+                    .push(("The chat rejected your answer.", format!("{why} Check the chat before answering again."))),
                 _ => {}
             }
             false
@@ -152,7 +153,10 @@ impl AppState {
         // Closed there, and still in the list here: the next list says so. Asking again at once would never stop.
         let full = &self.requests.full;
         if self.snap.session(&key).is_some_and(|s| s.requests.iter().any(|r| !full.contains_key(&r.id))) {
-            self.requests.failed.insert(key, (Self::now(), "It may be closed already.".into()));
+            self.requests.failed.insert(
+                key,
+                (Self::now(), "The question may have closed. Check the chat for its latest status.".into()),
+            );
         } else {
             self.requests.failed.remove(&key);
         }
@@ -264,10 +268,14 @@ impl BoardView {
         let mut typed = Vec::new();
         for (i, q) in r.questions.iter().enumerate() {
             let was = old(carry.as_ref().and_then(|f| f.typed.get(i)), cx);
-            typed.push(make(was, if q.multi == Some(true) { "Anything else..." } else { "Or type it..." }, cx));
+            typed.push(make(
+                was,
+                if q.multi == Some(true) { "Add another answer" } else { "Type your own answer" },
+                cx,
+            ));
         }
         let was = old(carry.as_ref().map(|f| &f.say), cx);
-        let say = make(was, "Tell Claude what to do instead (optional)", cx);
+        let say = make(was, "Tell the agent what to do instead (optional)", cx);
         self.ask_focus = false;
         let picks = carry.map_or_else(|| vec![Vec::new(); r.questions.len()], |f| f.picks);
         self.request = Some(RequestForm { id: r.id, win, picks, typed, say, _subs: subs });
@@ -313,9 +321,10 @@ impl BoardView {
         let (text, bad) = match c.app.requests.sent.get(&r.id)? {
             Sent::Going => ("Sending your answer".to_string(), false),
             Sent::Done => return None,
-            Sent::Unsure => {
-                ("Switchboard can't tell if your answer arrived. The same answer again counts once.".to_string(), true)
-            }
+            Sent::Unsure => (
+                "Switchboard couldn't confirm your answer. You can send the same answer again. It will only count once.".to_string(),
+                true,
+            ),
             Sent::Refused(why) => (why.clone(), true),
         };
         Some(small(&t, text).when(bad, |d| d.text_color(t.bad)).into_any_element())
@@ -341,7 +350,7 @@ impl BoardView {
         let col = div().w_full().min_w_0().flex().flex_col().gap(px(6.));
         let (r, more) = match c.app.stand(s) {
             Stand::Other => return None,
-            Stand::Sent => return Some(small(&t, "Your answer went in.").into_any_element()),
+            Stand::Sent => return Some(small(&t, "Answer sent.").into_any_element()),
             Stand::Terminal { why, open: can, .. } => {
                 let what = s.needs.clone().map(|n| ui::wrap(n).text_size(px(12.5)).line_clamp(2).text_ellipsis());
                 return Some(
@@ -363,7 +372,7 @@ impl BoardView {
         // A short form without its yes, or a question: the whole of it is one click away.
         let whole = !offers.iter().any(|c| matches!(c, Choice::Allow | Choice::Approve));
         let key = s.key.clone();
-        let word = if r.kind.as_deref() == Some("question") { "Answer..." } else { "Read it all" };
+        let word = if r.kind.as_deref() == Some("question") { "Answer question" } else { "Review full request" };
         let line = r.line.clone().filter(|l| !l.trim().is_empty());
         let mono = r.kind.as_deref() == Some("permission");
         Some(
@@ -421,16 +430,25 @@ impl BoardView {
             .gap(px(10.));
         let (short, more) = match c.app.stand(s) {
             Stand::Other => return None,
-            Stand::Sent => return Some(card.child(small(&t, "Your answer went in.")).into_any_element()),
+            Stand::Sent => return Some(card.child(small(&t, "Answer sent.")).into_any_element()),
             Stand::Terminal { why, open, switch } => {
                 let on = s.machine.clone();
+                let label_on = s.machine_label.clone();
                 return Some(
-                    card.child(heading(&t, s.needs.clone().unwrap_or_else(|| "It waits for your answer".into()), 13.5))
+                    card.child(
+                        heading(
+                            &t,
+                            s.needs.clone().unwrap_or_else(|| "The chat is waiting for your answer.".into()),
+                            13.5,
+                        ),
+                    )
                         .child(small(&t, why).text_color(t.ink2))
                         .when(switch, |d| {
                             d.child(small(
                                 &t,
-                                "To answer the next ones here, turn on “Answer Claude's questions” for that computer.",
+                                format!(
+                                    "To answer future questions here, turn on \u{201c}Answer Claude Code questions\u{201d} for {label_on}."
+                                ),
                             ))
                         })
                         .child(
@@ -472,10 +490,15 @@ impl BoardView {
                 ),
         );
         if full.is_none() {
-            let failed = c.app.requests.failed.get(&s.key).map(|f| format!("Couldn't load all of it yet. {}", f.1));
+            let failed = c.app.requests.failed.get(&s.key).map(|f| {
+                format!(
+                    "Couldn't load the full request. {} Open the terminal to review it, or wait for Switchboard to try again.",
+                    f.1
+                )
+            });
             card = card
                 .children(r.line.clone().map(|l| exact(&t, l)))
-                .child(small(&t, failed.unwrap_or_else(|| "Loading all of it".into())));
+                .child(small(&t, failed.unwrap_or_else(|| "Loading the full request".into())));
         }
         for d in r.detail.iter().flatten() {
             card = card.child(
@@ -509,7 +532,7 @@ impl BoardView {
                     if words.chars().count() > request::SAY_MAX {
                         request::TOO_LONG.to_string()
                     } else {
-                        format!("This goes along with “{}”. To say yes, empty the box.", n.label())
+                        format!("Your message will be sent with \u{201c}{}\u{201d}. Clear the message to approve the request.", n.label())
                     },
                 ))
             }));
@@ -535,7 +558,7 @@ impl BoardView {
         Some(
             card.child(row)
                 .when(offline, |d| {
-                    d.child(small(&t, format!("{} is offline, so you can't answer right now.", s.machine_label)))
+                    d.child(small(&t, format!("{} is offline. Reconnect it to send your answer.", s.machine_label)))
                 })
                 .children(self.request_news(c, r))
                 .children(waiting(&t, more))
@@ -586,7 +609,7 @@ impl BoardView {
         block
             .children(q.header.clone().filter(|h| !h.trim().is_empty()).map(|h| small(&t, h)))
             .child(heading(&t, q.question.clone(), 13.))
-            .when(multi, |d| d.child(small(&t, "Pick one or more.")))
+            .when(multi, |d| d.child(small(&t, "Choose one or more answers.")))
             .child(opts)
             .children(f.typed.get(qi).map(|e| field(&t, e)))
             .when(own.chars().count() > request::SAY_MAX, |d| d.child(small(&t, request::TOO_LONG).text_color(t.bad)))
@@ -596,8 +619,8 @@ impl BoardView {
 fn waiting(t: &Theme, more: usize) -> Option<gpui::Div> {
     match more {
         0 => None,
-        1 => Some(small(t, "One more question after this.")),
-        n => Some(small(t, format!("{n} more questions after this."))),
+        1 => Some(small(t, "One question left after this.")),
+        n => Some(small(t, format!("{n} questions left after this."))),
     }
 }
 
@@ -695,7 +718,7 @@ mod tests {
             assert_eq!(s.requests.sent.get("q-1"), Some(&Sent::Unsure), "nothing went again by itself");
             assert!(s.toasts.is_empty(), "the card says it");
             show(s, &[], cx);
-            assert!(s.toasts.iter().any(|t| t.bad && t.title.contains("can't tell")));
+            assert!(s.toasts.iter().any(|t| t.bad && t.title.contains("couldn't confirm")));
             assert!(s.requests.sent.is_empty());
         });
     }

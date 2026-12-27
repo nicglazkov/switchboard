@@ -134,8 +134,9 @@ def sync(fleet, hub=None):
         if str(m.get('target') or '').startswith(PREFIX) and name not in want:
             seen.pop(name, None)  # so it is asked at once when the hub lists it again
             st = fleet.state.get(name) or {}
-            for k in fleet_mod.ANSWERS:
-                fleet.set_answers(name, k, False, by_user=False)  # what is linked under this name next may be another computer
+            for k in fleet_mod.GRANTS:  # what is linked under this name next may be another computer
+                if fleet.set_answers(name, k, False, by_user=False) and k == fleet_mod.AGY_FREE:
+                    fleet_mod.log(f'{name}: Antigravity sub-chats ask first again, because it is no longer linked')
             if name not in gone or st.get('online') is not False or st.get('error') != NOT_LINKED:
                 gone.add(name)
                 fleet.store(name, {'online': False, 'error': NOT_LINKED})

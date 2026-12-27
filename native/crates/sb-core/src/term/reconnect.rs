@@ -116,7 +116,14 @@ mod tests {
         assert!(after_close(&lost, None, true), "a dropped link while attached");
         assert!(!after_close(&lost, None, false), "never attached: show why instead");
         assert!(
-            after_close(&Closed::Failed("Couldn't reach the terminal hub.".into()), None, true),
+            after_close(
+                &Closed::Failed(
+                    "Couldn't reach the terminal hub. Check that your home computer is online and the hub is running."
+                        .into()
+                ),
+                None,
+                true,
+            ),
             "the hub is away for a moment"
         );
         assert!(after_close(&lost, Some(Some(255)), true), "ssh lost the computer");

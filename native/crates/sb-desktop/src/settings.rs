@@ -27,6 +27,8 @@ mod library_ui;
 mod phones_ui;
 #[path = "settings_server.rs"]
 mod server_ui;
+#[path = "settings_subs.rs"]
+mod subs_ui;
 
 use crate::settings_context::ContextPage;
 use crate::state::{AppState, ListSave};
@@ -70,7 +72,7 @@ impl Section {
             Section::Budget => ("Budget", "gauge"),
             Section::Updates => ("Updates", "update"),
             Section::Server => ("Server", "tower"),
-            Section::Privacy => ("AI and your Claude setup", "spark"),
+            Section::Privacy => ("AI and agent settings", "spark"),
         }
     }
 }
@@ -81,7 +83,7 @@ impl Section {
 const NAV: [(&str, &[Section]); 5] = [
     ("General", &[Section::Appearance, Section::Notifications]),
     ("Chats", &[Section::NewSessions, Section::Context, Section::Terminal, Section::Budget]),
-    ("Claude", &[Section::Library, Section::Chrome, Section::Privacy]),
+    ("Agents and tools", &[Section::Library, Section::Chrome, Section::Privacy]),
     ("Home computer", &[Section::Devices, Section::Server]),
     ("Computers", &[Section::Machines]),
 ];
@@ -123,24 +125,35 @@ const NAV_FOOT: [Section; 1] = [Section::Updates];
 /// Stop idle chats: the waits offered, in hours (0 is never). The wait counts from when the chat's cache went cold.
 pub(crate) const IDLE_STOP_CHOICES: [(f64, &str); 5] =
     [(0., "Never"), (0.5, "30 minutes"), (2., "2 hours"), (6., "6 hours"), (24., "1 day")];
-const IDLE_STOP_NOTE: &str = "Every computer. A finished chat that has gone cold sleeps after this long. Open it to start it again. Chats that are working, starred, set to Keep running or in the tab in front don't sleep.";
+const IDLE_STOP_NOTE: &str = "Choose how long finished chats stay open after the cache expires. They can sleep sooner \
+    when memory is low.";
 
 /// Stop chats held by a leftover command: the waits offered, in hours (0 is never). The server's default is a day.
 pub(crate) const CMD_STOP_CHOICES: [(f64, &str); 5] =
     [(0., "Never"), (6., "6 hours"), (24., "1 day"), (72., "3 days"), (168., "1 week")];
-const CMD_STOP_NOTE: &str = "Every computer. A chat kept up only by a command it left running, such as a dev server, sleeps after this long. Switchboard checks first and skips a chat whose command is still busy.";
+const CMD_STOP_NOTE: &str = "Requires the optional Claude check, which uses your plan. Chats stay open if the command \
+    is busy or the check fails.";
 
-const CHAT_STARTS: &str = "Let chats start other chats";
-const CHAT_STARTS_NOTE: &str =
-    "A sub-chat uses its account's plan like any other chat, and you can always start one yourself.";
+const CHAT_STARTS: &str = "Let chats start sub-chats";
+const CHAT_STARTS_NOTE: &str = "A chat can send a task to another chat. The task goes to the chosen computer and its \
+    agent. The sub-chat uses its own account's plan or API credit. Turning this off still lets you start chats yourself.";
 
-const AT_RESET: &str = "Continue every chat at the reset";
-const AT_RESET_NOTE: &str =
-    "A chat of yours that stops at a plan limit goes on by itself once the limit has reset. Your budget still counts.";
+const SUB_NOTIFY: &str = "Notify me about sub-chats too";
+const SUB_NOTIFY_NOTE: &str = "Off by default: sub-chats report to their parent chat without phone alerts, desktop notifications or badges. \
+     Prompts only you can answer still show quietly on the parent's row.";
+
+const CHAT_NOTIFY: &str = "Messages between chats";
+const CHAT_NOTIFY_NOTE: &str = "Off unless you turn it on. Sends an alert each time one chat writes to another.";
+const CHAT_NOTIFY_CONFIRM: &str = "Confirm, I want to enable";
+
+const AT_RESET: &str = "Continue my chats after a plan limit resets";
+const AT_RESET_NOTE: &str = "After a known plan reset, Switchboard can message chats you started to continue. Your \
+    budget still applies and the message uses your account.";
 
 const MODEL_NOTES: &str = "Keep model notes up to date";
-const MODEL_NOTES_NOTE: &str =
-    "Once a day, your home computer looks at one public file on GitHub. Nothing about you is sent.";
+const MODEL_NOTES_NOTE: &str = "Your home computer checks GitHub daily for model notes. The request identifies \
+    Switchboard and exposes the connection's IP address, but sends no chat text, computer names or model choices. This \
+    uses none of your plan.";
 
 /// The choice a saved wait lights up: its own, or none for a wait set elsewhere to something not offered.
 pub(crate) fn wait_choice(choices: &[(f64, &str)], hours: f64) -> Option<usize> {
@@ -194,7 +207,7 @@ fn pct_steps(x: f64, step: f64) -> (f64, f64) {
 /// Why a tool's "When to use" line can't be saved (the server takes up to 300 characters), if it can't.
 fn when_problem(line: &str) -> Option<String> {
     let n = line.chars().count();
-    (n > 300).then(|| format!("\u{201c}When to use\u{201d} can be up to 300 characters. This is {n}."))
+    (n > 300).then(|| format!("When to use is limited to 300 characters. You've entered {n}. Shorten it to save."))
 }
 
 /// Opens Settings, or brings it forward.
@@ -306,6 +319,9 @@ enum Edit {
     Root(String),
     /// A library tool's "When to use" line.
     When(String),
+    /// A limit on chats that chats start, by its key, and one computer's own (settings_subs.rs).
+    Limit(&'static str),
+    SubMax(String),
 }
 
 /// The Claude folder picker: one level of a machine's home folder at a time.
@@ -338,6 +354,7 @@ pub struct SettingsView {
     agent_ask: Option<(String, sb_core::accounts::Agent)>,
     /// Turning this agent's chats off waits for a word, because there are some.
     agy_off_ask: Option<sb_core::accounts::Agent>,
+    subs_ui: subs_ui::SubsUi,
     adding: bool,
     add_os: &'static str,
     field: Entity<InputState>,
@@ -347,6 +364,12 @@ pub struct SettingsView {
     error: Option<String>,
     /// "Let chats start other chats" is being saved.
     starts_saving: bool,
+    /// "Notify me about sub-chats too" is being saved.
+    sub_notify_saving: bool,
+    /// "Messages between chats" is being saved.
+    chat_notify_saving: bool,
+    /// Second confirmation step is open before enabling "Messages between chats".
+    chat_notify_confirming: bool,
     reset_saving: bool,
     /// "Keep model notes up to date" is being saved.
     notes_saving: bool,
@@ -390,19 +413,18 @@ pub struct SettingsView {
     _subs: Vec<Subscription>,
 }
 
-const QUIET_NOTE: &str = "No notifications on iPhones between two times, by the home computer's clock. A question that \
-    still waits afterwards comes then. While Questions is on for iPhones, questions wait on your computers too.";
-const HIDE_NOTE: &str = "Notifications on iPhones don't name the chat or the computer, or say what it wants. Notifications \
-    on your computers still do.";
+const QUIET_NOTE: &str = "Pause iPhone alerts using your home computer's time zone. Pending questions wait until quiet \
+    hours end, including on your computers when Questions is on.";
+const HIDE_NOTE: &str = "Remove names and question text before sending iPhone alerts. Computer alerts still show them.";
 
 impl SettingsView {
     pub fn new(section: Section, window: &mut Window, cx: &mut Context<Self>) -> SettingsView {
         let app = crate::state::app(cx);
         let field = cx.new(|cx| InputState::new(window, cx));
-        let add_id = cx.new(|cx| InputState::new(window, cx).placeholder("studio"));
-        let add_label = cx.new(|cx| InputState::new(window, cx).placeholder("Studio"));
-        let add_target = cx.new(|cx| InputState::new(window, cx).placeholder("you@studio.local"));
-        let extra = cx.new(|cx| InputState::new(window, cx).placeholder("Something else it can do"));
+        let add_id = cx.new(|cx| InputState::new(window, cx).placeholder("work"));
+        let add_label = cx.new(|cx| InputState::new(window, cx).placeholder("Work"));
+        let add_target = cx.new(|cx| InputState::new(window, cx).placeholder("user@192.0.2.10"));
+        let extra = cx.new(|cx| InputState::new(window, cx).placeholder("Describe a capability"));
         let lib_name = cx.new(|cx| InputState::new(window, cx).placeholder("my-tool"));
         let lib_brief = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -410,7 +432,7 @@ impl SettingsView {
                 .auto_grow(3, 8)
         });
         let lib_secret = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("Paste the value"));
-        let addr = cx.new(|cx| InputState::new(window, cx).placeholder("192.0.2.10:8130 or studio.local"));
+        let addr = cx.new(|cx| InputState::new(window, cx).placeholder("192.0.2.10:8130"));
         let dev_relay = cx.new(|cx| InputState::new(window, cx).placeholder(sb_core::keys::RELAY_PLACEHOLDER));
         let subs = vec![
             cx.subscribe_in(&addr, window, |this, _, ev: &InputEvent, window, cx| match ev {
@@ -467,6 +489,7 @@ impl SettingsView {
             removing: None,
             agent_ask: None,
             agy_off_ask: None,
+            subs_ui: subs_ui::SubsUi::new(window),
             addr,
             dev_relay,
             addr_err: None,
@@ -480,6 +503,9 @@ impl SettingsView {
             add_target,
             error: None,
             starts_saving: false,
+            sub_notify_saving: false,
+            chat_notify_saving: false,
+            chat_notify_confirming: false,
             reset_saving: false,
             notes_saving: false,
             scroll: ScrollHandle::new(),
@@ -672,7 +698,7 @@ impl SettingsView {
                         }
                         let e = e.to_string();
                         v.error = Some(e.clone());
-                        v.app.update(cx, |s, cx| s.toast("That change wasn't saved", Some(e), true, cx));
+                        v.app.update(cx, |s, cx| s.toast("Couldn't save this change. Try again.", Some(e), true, cx));
                     }
                 }
                 cx.notify();
@@ -750,6 +776,7 @@ impl SettingsView {
         match self.edit.clone() {
             Some(Edit::Name(n)) => self.send(serde_json::json!({"op": "rename", "machine": n, "label": v}), cx),
             Some(Edit::Root(n)) => self.send(serde_json::json!({"op": "root", "machine": n, "root": v}), cx),
+            Some(e @ (Edit::Limit(_) | Edit::SubMax(_))) => self.save_own_number(e, &v, cx),
             Some(Edit::When(tool)) => {
                 // The field stays open, with what was typed, until the line is one the server takes and it is
                 // on its way.
@@ -757,10 +784,10 @@ impl SettingsView {
                     let auto =
                         self.app.read(cx).lib().and_then(|l| l.tool(&tool)).and_then(|x| x.auto).unwrap_or(false);
                     let sent = self.app.update(cx, |s, cx| s.lib_auto(&tool, auto, &v, cx));
-                    (!sent).then(|| "The last change to this tool is still being saved. Try again in a moment.".into())
+                    (!sent).then(|| "Still saving your previous change. Try again in a moment.".into())
                 });
                 match why {
-                    Some(e) => self.app.update(cx, |s, cx| s.toast("Not saved yet", Some(e), true, cx)),
+                    Some(e) => self.app.update(cx, |s, cx| s.toast("Waiting to save", Some(e), true, cx)),
                     None => self.edit = None,
                 }
                 cx.notify();
@@ -885,19 +912,15 @@ impl SettingsView {
             .child(Self::head(
                 t,
                 "Appearance",
-                if ui::MAC {
-                    "How Switchboard looks. Synced, so your other Macs and the phone app match."
-                } else {
-                    "How Switchboard looks. Synced, so your other computers and the phone app match."
-                },
+                "Shared across your devices. System follows each device's appearance.",
             ))
             .child(Self::row(
                 t,
                 "Theme",
                 Some(if ui::MAC {
-                    "Also in the header, and ⌘⇧L switches light and dark."
+                    "You can also change the theme at the top of the window. Press ⌘⇧L to switch between light and dark."
                 } else {
-                    "Also in the header, and Ctrl+Shift+L switches light and dark."
+                    "You can also change the theme at the top of the window. Press Ctrl+Shift+L to switch between light and dark."
                 }),
                 seg.into_any_element(),
             ))
@@ -1019,34 +1042,70 @@ impl SettingsView {
         });
         let shell = div().relative().flex_none().child(trigger).children(menu).into_any_element();
         div()
-            .child(Self::head(t, "Terminal", "Claude Code draws for a dark terminal, so the terminal keeps its own colors. Hover a scheme to preview it in every open terminal."))
+            .child(Self::head(
+                t,
+                "Terminal",
+                "Choose terminal colors separately from the app. Point to a color scheme to preview it in every open \
+                 terminal. Your home computer shares the color scheme, cursor and blink settings with your other \
+                 computers. These settings use none of your plan.",
+            ))
             .child(grid)
             .child(div().h(px(10.)))
             .child(Self::row(
                 t,
-                "Default terminal",
-                Some(&format!("This computer only. The shell {} opens here. Every shell is also in the menu beside \"+\" and in {}.", ui::term_cap("T"), ui::mod_cap("K"))),
+                "Default shell",
+                Some(&format!(
+                    "This computer only. Press {} to open this shell. Choose another shell from the menu beside + or \
+                     from the command palette with {}.",
+                    ui::term_cap("T"),
+                    ui::mod_cap("K")
+                )),
                 shell,
             ))
             .child(Self::row(
                 t,
                 "Text size",
-                Some(&format!("This computer only, since screens differ. {} and {} in a terminal.", ui::mod_cap("+"), ui::mod_cap("-"))),
-                div().flex().items_center().gap(px(8.)).child(step("st-smaller", "zoomout", false)).child(div().w(px(32.)).flex().justify_center().font_family(NUM).text_size(px(14.)).text_color(t.ink).child(size.to_string())).child(step("st-bigger", "zoomin", true)).into_any_element(),
+                Some(&format!(
+                    "This computer only. Press {} or {} in a terminal to change the text size.",
+                    ui::mod_cap("+"),
+                    ui::mod_cap("-")
+                )),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(step("st-smaller", "zoomout", false))
+                    .child(
+                        div()
+                            .w(px(32.))
+                            .flex()
+                            .justify_center()
+                            .font_family(NUM)
+                            .text_size(px(14.))
+                            .text_color(t.ink)
+                            .child(size.to_string()),
+                    )
+                    .child(step("st-bigger", "zoomin", true))
+                    .into_any_element(),
             ))
             .child(Self::row(t, "Cursor", None, cursors.into_any_element()))
             .child(Self::row(
                 t,
-                "Blink",
+                "Blink cursor",
                 None,
                 ui::switch(t, "st-blink", blink, false)
-                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| crate::theme::save_look(cx, |s| s.term_blink = Some(!blink))))
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        crate::theme::save_look(cx, |s| s.term_blink = Some(!blink))
+                    }))
                     .into_any_element(),
             ))
             .child(Self::row(
                 t,
-                "Stop a chat when its tab closes",
-                Some("This computer only. Off: closing a tab leaves its chat running, and Stop on the chat's card ends it. On: the chat stops with its tab, once its reply is done. Chats set to Keep running are never stopped this way."),
+                "Stop a chat when its last tab closes",
+                Some(
+                    "Stop supported background chats after their last tab closes and their reply finishes. Keep \
+                     running and chats open elsewhere are excluded.",
+                ),
                 ui::switch(t, "st-close-stops", close_stops, false)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.app.update(cx, |s, cx| {
@@ -1101,7 +1160,7 @@ impl SettingsView {
             }
             rows.push(Self::crow_under(
                 t,
-                "Put chats with a leftover command to sleep",
+                "Put chats with unused commands to sleep",
                 CMD_STOP_NOTE,
                 seg.into_any_element(),
             ));
@@ -1118,7 +1177,134 @@ impl SettingsView {
             .aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False })
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_chat_starts(!on, cx)));
         let row = Self::crow(t, CHAT_STARTS, Some(CHAT_STARTS_NOTE.into()), Some(sw.into_any_element()));
-        Some(Self::group(t, "Sub-chats", None, vec![row]))
+        let limits = self.limit_rows(t, cx);
+        let sub = (!limits.is_empty()).then_some(subs_ui::MANY);
+        let mut rows = vec![row];
+        rows.extend(self.never_ask_rows(t, cx));
+        rows.extend(limits);
+        Some(Self::group(t, "Sub-chats", sub, rows))
+    }
+
+    /// "Notify me about sub-chats too" and "Messages between chats" (both off by default).
+    /// Hidden when the server does not know either setting.
+    fn sub_notify_row(&self, t: &Theme, cx: &Context<Self>) -> Option<AnyElement> {
+        let prefs = self.app.read(cx).prefs.as_ref()?;
+        let mut rows = Vec::new();
+        if let Some(on) = prefs.sub_notify {
+            let sw = ui::switch(t, "st-sub-notify", on, self.sub_notify_saving)
+                .role(gpui::Role::Switch)
+                .aria_label(SUB_NOTIFY)
+                .aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False })
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_sub_notify(!on, cx)));
+            rows.push(Self::crow(t, SUB_NOTIFY, Some(SUB_NOTIFY_NOTE.into()), Some(sw.into_any_element())));
+        }
+        if let Some(on) = prefs.chat_notify {
+            let sw = ui::switch(t, "st-chat-notify", on, self.chat_notify_saving)
+                .role(gpui::Role::Switch)
+                .aria_label(CHAT_NOTIFY)
+                .aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False })
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if on {
+                        this.set_chat_notify(false, cx);
+                    } else {
+                        this.request_chat_notify_on(cx);
+                    }
+                }));
+            let mut row = div().flex().flex_col().gap(px(10.)).child(Self::crow(
+                t,
+                CHAT_NOTIFY,
+                Some(CHAT_NOTIFY_NOTE.into()),
+                Some(sw.into_any_element()),
+            ));
+            if self.chat_notify_confirming && !on {
+                let confirm = div()
+                    .pt(px(8.))
+                    .border_t_1()
+                    .border_color(t.line)
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        ui::primary_btn(t, "st-chat-notify-confirm", 30.)
+                            .px(px(12.))
+                            .text_size(px(12.5))
+                            .child(CHAT_NOTIFY_CONFIRM)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.confirm_chat_notify_on(cx))),
+                    )
+                    .child(
+                        ui::ghost(t, "st-chat-notify-cancel", Some("Cancel"), None)
+                            .h(px(30.))
+                            .px(px(10.))
+                            .text_size(px(12.5))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_chat_notify_confirm(cx))),
+                    );
+                row = row.child(confirm);
+            }
+            rows.push(row.into_any_element());
+        }
+        if rows.is_empty() {
+            return None;
+        }
+        Some(Self::group(t, "Sub-chats", None, rows))
+    }
+
+    fn set_sub_notify(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.save_switch("sub_notify", on, |v| &mut v.sub_notify_saving, |p| &mut p.sub_notify, cx)
+    }
+
+    fn request_chat_notify_on(&mut self, cx: &mut Context<Self>) {
+        if self.chat_notify_saving {
+            return;
+        }
+        self.chat_notify_confirming = true;
+        cx.notify();
+    }
+
+    fn cancel_chat_notify_confirm(&mut self, cx: &mut Context<Self>) {
+        self.chat_notify_confirming = false;
+        cx.notify();
+    }
+
+    fn confirm_chat_notify_on(&mut self, cx: &mut Context<Self>) {
+        self.chat_notify_confirming = false;
+        self.set_chat_notify(true, cx);
+    }
+
+    fn set_chat_notify(&mut self, on: bool, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.chat_notify_saving, true) {
+            return;
+        }
+        self.chat_notify_confirming = false;
+        let put = |s: &mut AppState, val: Option<bool>| {
+            s.prefs.as_mut().and_then(|p| std::mem::replace(&mut p.chat_notify, val))
+        };
+        let was = self.app.update(cx, |s, _| put(s, Some(on)));
+        let (app, core) = (self.app.clone(), self.app.read(cx).core.clone());
+        cx.spawn(async move |this, cx| {
+            let body = if on {
+                serde_json::json!({ "chat_notify": true, "chat_notify_confirm": true })
+            } else {
+                serde_json::json!({ "chat_notify": false })
+            };
+            let res = cx.background_executor().spawn(async move { core.set_prefs(&body) }).await;
+            app.update(cx, |s, cx| {
+                match res {
+                    Ok(()) => s.load_prefs(|_, _| {}, cx),
+                    Err(e) => {
+                        put(s, was);
+                        s.toast("That change wasn't saved", Some(e.to_string()), true, cx);
+                    }
+                }
+                cx.notify();
+            });
+            let _ = this.update(cx, |v, cx| {
+                v.chat_notify_saving = false;
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// Whether every chat that stops at a plan limit goes on by itself. Not shown for a server that does not know it.
@@ -1182,7 +1368,7 @@ impl SettingsView {
                     Ok(()) => s.load_prefs(|_, _| {}, cx),
                     Err(e) => {
                         put(s, was);
-                        s.toast("That change wasn't saved", Some(e.to_string()), true, cx);
+                        s.toast("Couldn't save this change. Try again.", Some(e.to_string()), true, cx);
                     }
                 }
                 cx.notify();
@@ -1261,7 +1447,7 @@ impl SettingsView {
             (Some(true), Some(u)) => format!("Online, checked {}", sb_core::fmt::ago(u, AppState::now())),
             (Some(true), None) => "Online".into(),
             (Some(false), _) => "Offline".into(),
-            _ => "Not checked yet".into(),
+            _ => "Status unknown".into(),
         }
     }
 
@@ -1272,7 +1458,7 @@ impl SettingsView {
             parts.push(format!("Claude Code {c}"));
         }
         if let Some(a) = &v.agent {
-            parts.push(format!("Switchboard agent {a}"));
+            parts.push(format!("Helper {a}"));
         }
         (!parts.is_empty()).then(|| parts.join(", "))
     }
@@ -1327,14 +1513,22 @@ impl SettingsView {
         if let Some(m) = self.machine.as_deref().and_then(|n| self.row_of(n)) {
             return self.machine_page(t, m, window, cx);
         }
-        let mut body = div().child(Self::head(t, "Computers", "Every computer Switchboard watches, in board order. Open one to set its Claude folder, or to see what it can do and its MCP servers."));
+        let mut body = div().child(Self::head(
+            t,
+            "Computers",
+            "Your computers appear in board order. Choose one to manage its agents, folders, tools and capabilities.",
+        ));
         let list = match &self.machines {
             None => {
-                return body.child(ui::loading(t, "st-m-load", "Loading the computers")).into_any_element();
+                return body.child(ui::loading(t, "st-m-load", "Loading computers")).into_any_element();
             }
             Some(Err(e)) => {
                 return body
-                    .child(ui::wrap(format!("Couldn't load the computers. {e}")).text_size(px(13.)).text_color(t.bad))
+                    .child(
+                        ui::wrap(format!("Couldn't load computers. {e} Check your home computer and try again."))
+                            .text_size(px(13.))
+                            .text_color(t.bad),
+                    )
                     .into_any_element();
             }
             Some(Ok(m)) => m.machines.clone(),
@@ -1348,7 +1542,7 @@ impl SettingsView {
             let os = Self::os_name(m.os.as_deref());
             let open = m.name.clone();
             let (up, down) = (m.name.clone(), m.name.clone());
-            let folder = m.root_shown.clone().unwrap_or_else(|| "Its home folder".into());
+            let folder = m.root_shown.clone().unwrap_or_else(|| "Home folder".into());
             card = card.child(
                 div()
                     .id(SharedString::from(format!("st-m-{}", m.name)))
@@ -1403,9 +1597,7 @@ impl SettingsView {
                                     } else {
                                         format!("{os}, {}", m.name)
                                     }))
-                                    .when(m.needs_root, |d| {
-                                        d.child(ui::note_tag(t, "folder", "Pick its Claude folder"))
-                                    }),
+                                    .when(m.needs_root, |d| d.child(ui::note_tag(t, "folder", "Choose start folder"))),
                             )
                             .child(
                                 div()
@@ -1502,14 +1694,26 @@ impl SettingsView {
                     .flex()
                     .flex_col()
                     .gap(px(12.))
-                    .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink).child("Add a computer over SSH"))
-                    .child(ui::wrap("Switchboard connects the way you would, over ssh with your keys already set up. Then you pick its Claude folder.").text_size(px(12.5)).text_color(t.dim))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.ink)
+                            .child("Add a computer over SSH"),
+                    )
+                    .child(
+                        ui::wrap(
+                            "Switchboard uses your existing SSH keys. After connecting, choose where new chats start.",
+                        )
+                        .text_size(px(12.5))
+                        .text_color(t.dim),
+                    )
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .gap(px(12.))
-                            .child(labeled("Short id", field(&self.add_id, 140.).into_any_element()))
+                            .child(labeled("Short ID", field(&self.add_id, 140.).into_any_element()))
                             .child(labeled("Name", field(&self.add_label, 180.).into_any_element()))
                             .child(labeled("Address", field(&self.add_target, 220.).into_any_element())),
                     )
@@ -1519,11 +1723,23 @@ impl SettingsView {
                             .flex()
                             .justify_end()
                             .gap(px(8.))
-                            .child(ui::ghost(t, "st-add-x", Some("Cancel"), None).h(px(32.)).px(px(10.)).text_size(px(13.)).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.adding = false;
-                                cx.notify();
-                            })))
-                            .child(ui::primary_btn(t, "st-add-go", 32.).px(px(14.)).text_size(px(13.)).child("Add it").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.add(cx)))),
+                            .child(
+                                ui::ghost(t, "st-add-x", Some("Cancel"), None)
+                                    .h(px(32.))
+                                    .px(px(10.))
+                                    .text_size(px(13.))
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.adding = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                ui::primary_btn(t, "st-add-go", 32.)
+                                    .px(px(14.))
+                                    .text_size(px(13.))
+                                    .child("Add computer")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.add(cx))),
+                            ),
                     ),
             );
         } else {
@@ -1542,14 +1758,12 @@ impl SettingsView {
                             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| crate::files::open_pair(cx))),
                     )
                     .child(
-                        ui::line_btn(t, "st-ssh", 34.)
-                            .px(px(14.))
-                            .text_size(px(13.))
-                            .child("Add one over SSH")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        ui::line_btn(t, "st-ssh", 34.).px(px(14.)).text_size(px(13.)).child("Add over SSH").on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.adding = true;
                                 cx.notify();
-                            })),
+                            }),
+                        ),
                     ),
             );
         }
@@ -1560,7 +1774,7 @@ impl SettingsView {
     /// Remove, and a field to type one more.
     fn server_group(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
         use gpui::AnimationExt;
-        let sub = "This computer only. How this app finds the computer that runs Switchboard. Learned addresses come from the server, so it still connects when you're away from home. The app tries the last one that worked first.";
+        let sub = "This computer tries the last working address first. Remote access needs an address it can reach.";
         let app = self.app.read(cx);
         let saved = &app.settings.saved;
         let in_use = app.core.server().map(|u| sb_core::servers::key(&u));
@@ -1596,24 +1810,27 @@ impl SettingsView {
                         ui::line_btn(t, "st-srv-add", 32.)
                             .px(px(12.))
                             .text_size(px(13.))
-                            .child("Add")
+                            .child("Add address")
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.add_address(window, cx))),
                     ),
             )
             .child(match &self.addr_err {
                 Some(e) => ui::wrap(e.clone()).text_size(px(12.)).text_color(t.bad),
-                None => {
-                    ui::wrap("Type an address the app should also try, like a Tailscale name for when you're away.")
-                        .text_size(px(12.))
-                        .text_color(t.faint)
-                }
+                None => ui::wrap(
+                    "Enter another address for your home computer. You can use its Tailscale address when you're away.",
+                )
+                .text_size(px(12.))
+                .text_color(t.faint),
             })
             .into_any_element();
         if saved.servers.is_empty() {
-            let row = ui::wrap("No saved addresses yet. The app looks for the server on your local network and saves the addresses it learns once it connects.")
-                .text_size(px(13.))
-                .text_color(t.faint)
-                .into_any_element();
+            let row = ui::wrap(
+                "No saved addresses yet. Switchboard looks for your home computer on the local network and saves its \
+                 addresses when it connects.",
+            )
+            .text_size(px(13.))
+            .text_color(t.faint)
+            .into_any_element();
             return Self::group(t, "Server addresses", Some(sub), vec![row, add_row]);
         }
         let mut rows: Vec<AnyElement> = saved
@@ -1625,20 +1842,23 @@ impl SettingsView {
                 let learned = note.is_some_and(|n| n.learned);
                 let mut words = vec![if learned {
                     match note.and_then(|n| n.kind.as_deref()) {
-                        Some("lan") => "Learned: local network".to_string(),
-                        Some("bonjour") => "Learned: local network name".to_string(),
-                        Some("tailscale") => "Learned: Tailscale".to_string(),
-                        Some("magicdns") => "Learned: Tailscale name".to_string(),
+                        Some("lan") => "Local network address".to_string(),
+                        Some("bonjour") => "Local network name".to_string(),
+                        Some("tailscale") => "Tailscale address".to_string(),
+                        Some("magicdns") => "Tailscale name".to_string(),
                         _ => "Learned".to_string(),
                     }
                 } else {
-                    "Typed by you".to_string()
+                    "Added by you".to_string()
                 }];
                 let using = in_use.as_deref() == Some(sb_core::servers::key(url).as_str());
                 let armed = self.addr_removing.as_ref().filter(|(u, _)| u == url).map(|(_, at)| *at);
                 let arming = armed.is_some_and(|at| now - at < ARM_FOR);
                 if using && arming {
-                    words = vec!["The app is connected through this one. Click the X again to remove it.".to_string()];
+                    words = vec![
+                        "Switchboard is using this address. Select Remove again to delete it from the saved list."
+                            .to_string(),
+                    ];
                 } else if using {
                     words.push("in use now".into());
                 } else if let Some(f) = note.and_then(|n| n.failing_since) {
@@ -1649,6 +1869,7 @@ impl SettingsView {
                 let shown = url.strip_prefix("http://").unwrap_or(url).to_string();
                 let gone = url.clone();
                 let ctl = ui::icon_btn(t, SharedString::from(format!("st-srv-x-{i}")), "x", 26.)
+                    .aria_label("Remove")
                     .when(arming, |d| d.bg(t.bad.alpha(0.14)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         let u = gone.clone();
@@ -1737,15 +1958,15 @@ impl SettingsView {
 
         // About
         let how = if m.via.as_deref() == Some("link") {
-            "Linked with switchboard-node".to_string()
+            "Connected through Switchboard".to_string()
         } else {
-            format!("Over SSH, {}", m.target.clone().unwrap_or_default())
+            format!("SSH connection to {}", m.target.clone().unwrap_or_default())
         };
         let v = m.versions.clone().unwrap_or_default();
         let unknown = if m.online == Some(true) {
-            "Its agent doesn't say yet. Update Switchboard there."
+            "Version unavailable. Update the helper on this computer."
         } else {
-            "Shows up once it's online."
+            "Available when this computer reconnects."
         };
         let mut about = vec![
             Self::crow(
@@ -1756,14 +1977,14 @@ impl SettingsView {
                     div()
                         .text_size(px(13.))
                         .text_color(t.dim)
-                        .child(if os.is_empty() { "Not known yet".to_string() } else { os.to_string() })
+                        .child(if os.is_empty() { "Unknown".to_string() } else { os.to_string() })
                         .into_any_element(),
                 ),
             ),
             Self::crow(
                 t,
-                "Id",
-                Some("Switchboard's own name for it. It never changes.".into()),
+                "ID",
+                Some("This ID stays the same when you rename the computer.".into()),
                 Some(
                     div().font_family(NUM).text_size(px(13.)).text_color(t.dim).child(name.clone()).into_any_element(),
                 ),
@@ -1771,11 +1992,11 @@ impl SettingsView {
             Self::crow(t, "Connection", Some(how), None),
             Self::crow(
                 t,
-                "Switchboard agent",
+                "Switchboard helper",
                 if v.agent.is_none() {
                     Some(unknown.into())
                 } else {
-                    Some("The build running there, to compare computers.".into())
+                    Some("The helper version on this computer.".into())
                 },
                 v.agent
                     .clone()
@@ -1793,6 +2014,7 @@ impl SettingsView {
 
         // Install, Update, Sign in
         body = body.children(self.agents_group(t, &name, cx));
+        body = body.children(self.subs_group(t, &m, cx));
         // Claude folder
         body = body.child(self.folder_group(t, &m, focused, cx));
         // Beyond it: Anywhere in home
@@ -1813,14 +2035,17 @@ impl SettingsView {
             vec![Self::crow(
                 t,
                 "Remove this computer",
-                Some("Switchboard stops watching it. Its chats and files stay on it, and you can add it again.".into()),
+                Some(
+                    "Remove this computer from the board. Its chats and files stay on it. You can add it again later."
+                        .into(),
+                ),
                 Some(
                     ui::line_btn(t, "st-rm", 30.)
                         .px(px(12.))
                         .text_size(px(13.))
                         .text_color(t.bad)
                         .when(arming, |d| d.bg(t.bad.alpha(0.12)))
-                        .child(if arming { "Click again to remove" } else { "Remove" })
+                        .child(if arming { "Confirm removal" } else { "Remove" })
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             let now = AppState::now();
                             let armed = this.removing.as_ref().filter(|(n, _)| *n == n3).map(|(_, at)| *at);
@@ -1854,13 +2079,10 @@ impl SettingsView {
                 let name = m.name.clone();
                 ui::option_row(
                     t,
-                    "Anywhere in home",
-                    "Chats and Files can use any folder in its home folder, like Documents, Desktop or iCloud Drive. Claude asks you before it works in a folder for the first time.",
-                    if on {
-                        "Off keeps chats and Files in its Claude folder and the places added there."
-                    } else {
-                        "Off now: chats and Files stay in its Claude folder and the places added there."
-                    },
+                    "Allow home folder access",
+                    "Let chats and Files use allowed folders in this computer's home folder. Private locations remain \
+                     blocked. Claude Code can still ask for permission in a new folder.",
+                    "When off, chats and Files can use the start folder and any places you've added.",
                     ui::switch(t, "st-roam", on, false)
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.send(serde_json::json!({"op": "roam", "machine": name, "roam": !on}), cx)
@@ -1871,20 +2093,25 @@ impl SettingsView {
             }
             _ if m.online == Some(true) => Self::crow(
                 t,
-                "Anywhere in home",
-                Some(format!("Update Switchboard on {} to let chats and Files go beyond its Claude folder.", m.label)),
+                "Allow home folder access",
+                Some(format!("Update the helper on {} to allow other folders.", m.label)),
                 None,
             ),
-            _ => Self::crow(t, "Anywhere in home", Some("Shows up once it's online.".into()), None),
+            _ => Self::crow(
+                t,
+                "Allow home folder access",
+                Some("Reconnect this computer to check folder access.".into()),
+                None,
+            ),
         };
-        Self::group(t, "Beyond the Claude folder", None, vec![row])
+        Self::group(t, "Other folders", None, vec![row])
     }
 
     fn folder_group(&self, t: &Theme, m: &ApiMachineRow, focused: bool, cx: &Context<Self>) -> AnyElement {
         let name = m.name.clone();
         let shown = match &m.root_shown {
             Some(r) => sb_core::fmt::os_path(r, m.os.as_deref() == Some("windows")),
-            None => "Its home folder".into(),
+            None => "Home folder".into(),
         };
         let mut rows = vec![];
         if m.needs_root {
@@ -1908,16 +2135,32 @@ impl SettingsView {
                                     .flex()
                                     .flex_col()
                                     .gap(px(3.))
-                                    .child(ui::wrap("Where does Claude work on this computer?").text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink))
-                                    .child(ui::wrap(format!("No Claude folder is picked yet, so chats start in its home folder. {sug} looks right.")).text_size(px(12.5)).line_height(relative(1.4)).text_color(t.dim)),
+                                    .child(
+                                        ui::wrap("Where should new chats start?")
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.ink),
+                                    )
+                                    .child(
+                                        ui::wrap(format!(
+                                            "Chats currently start in the home folder. Suggested start folder is {sug}."
+                                        ))
+                                        .text_size(px(12.5))
+                                        .line_height(relative(1.4))
+                                        .text_color(t.dim),
+                                    ),
                             ),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(8.))
-                            .child(ui::primary_btn(t, "st-root-sug", 30.).px(px(12.)).text_size(px(13.)).child(format!("Use {sug}")).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.use_folder(n1.clone(), s1.clone(), cx)))),
+                        div().flex().flex_wrap().gap(px(8.)).child(
+                            ui::primary_btn(t, "st-root-sug", 30.)
+                                .px(px(12.))
+                                .text_size(px(13.))
+                                .child(format!("Use {sug}"))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.use_folder(n1.clone(), s1.clone(), cx)
+                                })),
+                        ),
                     )
                     .into_any_element(),
             );
@@ -1930,9 +2173,9 @@ impl SettingsView {
                     .gap(px(8.))
                     .child(
                         ui::wrap(if m.os.as_deref() == Some("windows") {
-                            "A full path, like ~/Claude or C:\\Users\\you\\Claude."
+                            "Enter a folder path, such as C:\\Users\\you\\Work."
                         } else {
-                            "A full path, like ~/Claude or /Users/you/Claude."
+                            "Enter a folder path, such as ~/Work."
                         })
                         .text_size(px(12.5))
                         .text_color(t.faint),
@@ -1948,7 +2191,9 @@ impl SettingsView {
             rows.push(Self::crow(
                 t,
                 shown.clone(),
-                Some("New chats start here or in a folder under it, and stay in it. Files opens here too.".into()),
+                Some(
+                    "New chats and Files start here. Other allowed folders are available when you choose them.".into(),
+                ),
                 Some(
                     div()
                         .flex()
@@ -1980,10 +2225,8 @@ impl SettingsView {
         }
         Self::group(
             t,
-            "Claude folder",
-            Some(
-                "Every chat on this computer starts in this folder or one inside it. Nothing you give a chat can point outside it.",
-            ),
+            "Start folder",
+            Some("New chats start here unless you choose another allowed folder. Files opens here too."),
             rows,
         )
     }
@@ -2029,17 +2272,17 @@ impl SettingsView {
             .overflow_y_scroll()
             .track_scroll(&self.dir_scroll);
         match &p.dirs {
-            None => list = list.child(ui::loading(t, "st-dirs-load", "Looking at its folders").py(px(10.))),
+            None => list = list.child(ui::loading(t, "st-dirs-load", "Loading folders").py(px(10.))),
             Some(Err(e)) => {
                 list = list.child(
-                    ui::wrap(format!("Couldn't list its folders. {e}"))
+                    ui::wrap(format!("Couldn't load folders. {e} Check access or enter a path."))
                         .py(px(10.))
                         .text_size(px(13.))
                         .text_color(t.bad),
                 )
             }
             Some(Ok(d)) if d.folders.is_empty() => {
-                list = list.child(div().py(px(10.)).text_size(px(13.)).text_color(t.faint).child("No folders in here."))
+                list = list.child(div().py(px(10.)).text_size(px(13.)).text_color(t.faint).child("No subfolders"))
             }
             Some(Ok(d)) => {
                 for (i, f) in d.folders.iter().enumerate() {
@@ -2073,7 +2316,7 @@ impl SettingsView {
                             .py(px(8.))
                             .text_size(px(12.))
                             .text_color(t.faint)
-                            .child("Showing the first 400 folders. For one that isn't here, use Type a path."),
+                            .child("Showing the first 400 folders. Choose Type a path for another folder."),
                     );
                 }
             }
@@ -2093,7 +2336,7 @@ impl SettingsView {
                     .items_center()
                     .gap(px(8.))
                     .child(
-                        ui::wrap("Open a folder to look inside, then use the one you're in.")
+                        ui::wrap("Open a folder, then choose Use this folder.")
                             .flex_1()
                             .min_w(px(180.))
                             .text_size(px(12.5))
@@ -2113,7 +2356,7 @@ impl SettingsView {
                         ui::primary_btn(t, "st-pick-use", 30.)
                             .px(px(12.))
                             .text_size(px(13.))
-                            .child(format!("Use {pick}"))
+                            .child("Use this folder")
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.use_folder(m3.clone(), pick2.clone(), cx)
                             })),
@@ -2124,14 +2367,15 @@ impl SettingsView {
 
     fn caps_group(&self, t: &Theme, m: &ApiMachineRow, window: &Window, cx: &Context<Self>) -> AnyElement {
         let name = m.name.clone();
-        let sub = "What Switchboard found on this computer. The Auto computer pick only counts what's switched on here, plus anything you add.";
+        let sub = "Auto uses enabled tools, available memory, repositories and capabilities you add. If Claude chooses \
+                   for Auto, these details go to Claude and use your Claude plan.";
         let c = match self.caps.get(&name) {
             None => {
                 return Self::group(
                     t,
                     "Capabilities",
                     Some(sub),
-                    vec![ui::loading(t, "st-caps-load", "Asking the computer").into_any_element()],
+                    vec![ui::loading(t, "st-caps-load", "Checking capabilities").into_any_element()],
                 );
             }
             Some(Err(e)) => {
@@ -2140,7 +2384,7 @@ impl SettingsView {
                     "Capabilities",
                     Some(sub),
                     vec![
-                        ui::wrap(format!("Couldn't ask it. {e}"))
+                        ui::wrap(format!("Couldn't check this computer. {e} Check that it's online and try again."))
                             .text_size(px(13.))
                             .text_color(t.bad)
                             .into_any_element(),
@@ -2156,9 +2400,12 @@ impl SettingsView {
             t,
             "Let Auto send work here",
             Some(if on {
-                c.can.clone().map(|x| format!("Auto sees: {x}")).unwrap_or_else(|| "Auto counts it in.".into())
+                c.can
+                    .clone()
+                    .map(|x| format!("Available to Auto: {x}"))
+                    .unwrap_or_else(|| "Auto can choose this computer.".into())
             } else {
-                "Auto leaves this computer out.".into()
+                "Auto won't choose this computer.".into()
             }),
             Some(
                 ui::switch(t, "st-auto", on, false)
@@ -2171,19 +2418,19 @@ impl SettingsView {
         match &c.tools {
             None => rows.push(Self::crow(
                 t,
-                "Nothing found yet",
+                "Capabilities unknown",
                 Some(
                     c.error
                         .clone()
-                        .map(|e| format!("The computer didn't answer: {e}"))
-                        .unwrap_or_else(|| "Shows up once the computer answers.".into()),
+                        .map(|e| format!("This computer didn't respond. {e} Check its connection."))
+                        .unwrap_or_else(|| "Waiting for this computer to respond.".into()),
                 ),
                 None,
             )),
             Some(tools) if tools.is_empty() => rows.push(Self::crow(
                 t,
                 "No developer tools found",
-                Some("Auto still counts its free memory and its repos.".into()),
+                Some("Auto can still use its free memory and repositories.".into()),
                 None,
             )),
             Some(tools) => {
@@ -2217,11 +2464,13 @@ impl SettingsView {
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .child(div().text_size(px(13.5)).text_color(t.ink).child("This computer can also do"))
+                .child(div().text_size(px(13.5)).text_color(t.ink).child("Other capabilities"))
                 .child(
-                    ui::wrap("Anything detection missed, in your own words. Auto reads these too.")
-                        .text_size(px(12.5))
-                        .text_color(t.faint),
+                    ui::wrap(
+                        "Describe anything Switchboard missed. Auto uses these descriptions when choosing a computer.",
+                    )
+                    .text_size(px(12.5))
+                    .text_color(t.faint),
                 ),
         );
         for (i, line) in c.extra.iter().enumerate() {
@@ -2273,7 +2522,7 @@ impl SettingsView {
                     ui::line_btn(t, "st-extra-add", 32.)
                         .px(px(12.))
                         .text_size(px(13.))
-                        .child("Add")
+                        .child("Add capability")
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.add_extra(window, cx))),
                 ),
         );
@@ -2282,11 +2531,14 @@ impl SettingsView {
     }
 
     fn mcp_group(&self, t: &Theme, m: &ApiMachineRow, cx: &Context<Self>) -> AnyElement {
-        let sub = "Read from Claude Code's settings on this computer: your own, this Claude folder's, and plugins'. Only names and commands show here, and secrets never leave the computer. Add to library makes one a tool any chat can use.";
+        let sub = "Switchboard reads Claude Code's personal, project and plugin settings. Your home computer receives \
+                   server names, commands, filtered arguments and addresses, plus environment variable and header \
+                   names. Saved key values stay on this computer. Adding a tool to the Library can also copy its \
+                   code. This uses none of your plan.";
         let app = self.app.read(cx);
         let lib = app.lib();
         let rows: Vec<AnyElement> = match self.mcp.get(&m.name) {
-            None => vec![ui::loading(t, "st-mcp-load", "Asking the computer").into_any_element()],
+            None => vec![ui::loading(t, "st-mcp-load", "Loading MCP servers").into_any_element()],
             Some(Err(e)) => vec![
                 ui::wrap(e.clone())
                     .text_size(px(13.))
@@ -2294,7 +2546,7 @@ impl SettingsView {
                     .into_any_element(),
             ],
             Some(Ok(x)) if x.servers.is_empty() => vec![
-                ui::wrap("No MCP servers are set up in Claude Code here.")
+                ui::wrap("No MCP servers found in Claude Code's settings.")
                     .text_size(px(13.))
                     .text_color(t.faint)
                     .into_any_element(),
@@ -2305,10 +2557,10 @@ impl SettingsView {
                     .map(|s| {
                         let mut uses = vec![];
                         if !s.env.is_empty() {
-                            uses.push(format!("Uses {}", s.env.join(", ")));
+                            uses.push(format!("Environment variables: {}", s.env.join(", ")));
                         }
                         if !s.headers.is_empty() {
-                            uses.push(format!("Sends {}", s.headers.join(", ")));
+                            uses.push(format!("Header names: {}", s.headers.join(", ")));
                         }
                         let info =
                             div()
@@ -2358,9 +2610,9 @@ impl SettingsView {
                                 .child(if busy {
                                     "Adding"
                                 } else if have {
-                                    "Update in library"
+                                    "Update Library tool"
                                 } else {
-                                    "Add to library"
+                                    "Add to Library"
                                 })
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     if !busy {
@@ -2417,7 +2669,7 @@ impl SettingsView {
             setups.push(Self::crow(
                 t,
                 "No saved setups yet",
-                Some("Save one from the New sheet: a model, effort, mode and flags you use often.".into()),
+                Some("In New chat, save the model, effort, mode and flags you want to use again.".into()),
                 None,
             ));
         }
@@ -2438,12 +2690,12 @@ impl SettingsView {
             setups.push(Self::crow(
                 t,
                 p.name.clone().unwrap_or_else(|| "Setup".into()),
-                Some(if bits.is_empty() { "The defaults".into() } else { bits.join(", ") }),
+                Some(if bits.is_empty() { "Defaults".into() } else { bits.join(", ") }),
                 Some(
                     ui::ghost(
                         t,
                         SharedString::from(format!("st-preset-x-{i}")),
-                        Some(if arming == Some(i) { "Click again to remove" } else { "Remove" }),
+                        Some(if arming == Some(i) { "Remove saved setup" } else { "Remove" }),
                         None,
                     )
                     .h(px(28.))
@@ -2476,14 +2728,36 @@ impl SettingsView {
             ));
         }
         div()
-            .child(Self::head(t, "Chats", "What new chats start with, who writes the summary when a chat starts fresh or a thread is compacted, and when an idle chat goes to sleep."))
-            .child(Self::group(t, "Summaries", None, vec![Self::crow(
+            .child(Self::head(
                 t,
-                "Who writes them",
-                Some("Opus writes the most careful summaries. Sonnet is quicker and costs less of your plan.".into()),
-                Some(seg.into_any_element()),
-            )]))
-            .child(Self::group(t, "Saved setups", Some("The New sheet offers these, along with Defaults and Last used."), setups))
+                "Chats",
+                "Choose how new chats start, how Switchboard writes summaries and when idle chats go to sleep. You can \
+                 also set limits for sub-chats.",
+            ))
+            .child(Self::group(
+                t,
+                "Summaries",
+                None,
+                vec![Self::crow(
+                    t,
+                    "Summary model",
+                    Some(
+                        "Switchboard sends a shortened conversation to Claude for a summary. This uses your Claude \
+                         plan."
+                            .into(),
+                    ),
+                    Some(seg.into_any_element()),
+                )],
+            ))
+            .child(Self::group(
+                t,
+                "Saved setups",
+                Some(
+                    "Choose a saved setup in New chat, or use Defaults or Last used. Your home computer saves these \
+                     choices. Saving a setup uses none of your plan.",
+                ),
+                setups,
+            ))
             .children(self.chat_starts_row(t, cx))
             .children(self.idle_stop_row(t, cx))
             .into_any_element()
@@ -2536,7 +2810,7 @@ impl SettingsView {
                 let word = |s: &'static str| div().text_size(px(12.5)).text_color(t.dim).child(s);
                 let both =
                     div().flex().items_center().gap(px(8.)).child(word("From")).child(from).child(word("to")).child(to);
-                rows.push(Self::crow(t, "Quiet between", None, Some(both.into_any_element())));
+                rows.push(Self::crow(t, "Quiet hours", None, Some(both.into_any_element())));
             }
         }
         if let Some(hide) = p.hide_alert_text {
@@ -2553,10 +2827,11 @@ impl SettingsView {
         let on = self.app.read(cx).notify_on();
         let mac = Self::crow(
             t,
-            "When a chat needs you",
+            "Show notifications on this computer",
             Some(
-                "Shows the chat's name, the computer and what it wants. Click it to open that chat. Chats that finish after \
-                 five minutes or more come too, while Finished chats is on for iPhones."
+                "See the chat's name, its computer and what it needs. Select a notification to go to the chat. You can \
+                 also get results from tasks you started. Turn on Finished chats under iPhone notifications to hear \
+                 when a chat finishes after five minutes or more."
                     .into(),
             ),
             Some(
@@ -2576,8 +2851,8 @@ impl SettingsView {
             None => vec![ui::loading(t, "st-n-kinds", "Asking the server").into_any_element()],
             Some(p) if p.notify.is_empty() => vec![Self::crow(
                 t,
-                "Which ones come",
-                Some("Update Switchboard on the server to pick the kinds of iPhone notifications.".into()),
+                "Notification types",
+                Some("Update the server on your home computer to choose which notifications you get.".into()),
                 None,
             )],
             Some(p) => p
@@ -2613,22 +2888,23 @@ impl SettingsView {
             .child(Self::head(
                 t,
                 "Notifications",
-                if ui::MAC {
-                    "What reaches you, here on this Mac and on your iPhone. Each is its own switch."
-                } else {
-                    "What reaches you, here on this computer and on your iPhone. Each is its own switch."
-                },
+                "Choose which notifications you get on this computer and your iPhone. Some iPhone settings also affect \
+                 notifications on your computers.",
             ))
             .child(Self::group(
                 t,
                 if ui::MAC { "On this Mac" } else { "On this computer" },
-                Some("This app shows them while it's open."),
+                Some("This computer only. Alerts appear while Switchboard is open in the background."),
                 vec![mac],
             ))
+            .children(self.sub_notify_row(t, cx))
             .child(Self::group(
                 t,
                 "On your iPhone",
-                Some("Sent by the server to iPhones signed in to Switchboard, even when the app is closed."),
+                Some(
+                    "Your home computer sends these alerts to every iPhone registered for notifications, even when \
+                     Switchboard is closed on the phone. They use none of your plan.",
+                ),
                 phone,
             ))
             .children(self.phones_group(t, cx))
@@ -2654,7 +2930,7 @@ impl SettingsView {
             .gap(px(6.))
             .text_size(px(12.5))
             .text_color(t.ink2)
-            .child("Set up on the server:")
+            .child("Configuration file on your home computer")
             .child(
                 div()
                     .px(px(6.))
@@ -2672,17 +2948,15 @@ impl SettingsView {
         let action = div().flex().flex_col().gap(px(10.)).child(setup).child(div().flex().child(if card {
             ui::setup_btn(t, guide, "Open the setup guide").on_click(open_guide)
         } else {
-            ui::link(t, guide, "Setup guide").text_size(px(12.5)).on_click(open_guide)
+            ui::link(t, guide, "Open the setup guide").text_size(px(12.5)).on_click(open_guide)
         }));
         if card {
-            return ui::setup_card(
-                t,
-                "bolt",
-                "iPhone notifications aren't set up",
-                push.explain,
-                Some(action.into_any_element()),
-            )
-            .into_any_element();
+            let title = if push.state.as_deref() == Some("broken") {
+                "Couldn't send iPhone notifications"
+            } else {
+                "Set up iPhone notifications"
+            };
+            return ui::setup_card(t, "bolt", title, push.explain, Some(action.into_any_element())).into_any_element();
         }
         div()
             .flex()
@@ -2697,8 +2971,9 @@ impl SettingsView {
     fn privacy(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
         let head = Self::head(
             t,
-            "AI and your Claude setup",
-            "Each switch says what it sends or changes. A newly set up server starts with all of them off.",
+            "AI and agent settings",
+            "These options start off on a new home computer. Each one explains what it shares or changes and whether \
+             it uses your plan.",
         );
         let prefs = self.app.read(cx).prefs.clone();
         let Some(prefs) = prefs.filter(|p| !p.options.is_empty()) else {
@@ -2706,8 +2981,8 @@ impl SettingsView {
                 ui::setup_card(
                     t,
                     "info",
-                    "This server has no switches yet",
-                    "Update the server to choose what Switchboard sends to Claude and what it changes on each computer.",
+                    "These settings need a newer server",
+                    "Update the server on your home computer to manage these options.",
                     None,
                 )
                 .into_any_element()
@@ -2739,19 +3014,22 @@ impl SettingsView {
                 })
                 .collect();
             if kind == "setup" && prefs.option("setup_compact_window").is_some() {
-                let note = "Also written to each computer's Claude Code settings. It has its own page: Context window.";
-                rows.push(Self::crow(t, "Where long chats are compacted", Some(note.into()), None));
+                let note = "Choose when Claude Code summarizes older messages on the Context window page.";
+                rows.push(Self::crow(t, "Context window", Some(note.into()), None));
             }
             (!rows.is_empty()).then(|| Self::group(t, title, None, rows))
         };
         div()
             .child(head)
-            .children(group("ai", "Sends chat text to Claude"))
-            .children(group("setup", "Changes to each computer's Claude setup"))
+            .children(group("ai", "Features that use your Claude plan"))
+            .children(group("setup", "Agent settings and shared information"))
             .child(Self::group(
                 t,
                 "iPhone notifications",
-                Some("The same switch as on the Notifications page: turning it on sends a line about the chat to your iPhone."),
+                Some(
+                    "Manage iPhone alerts in Notifications. That page explains what is sent, who receives it and \
+                     which alerts you can turn on.",
+                ),
                 vec![self.push_block(t, "st-pv-push", false, cx)],
             ))
             .into_any_element()
@@ -2820,19 +3098,21 @@ impl SettingsView {
         let head = Self::head(
             t,
             "Budget",
-            "A daily share of your weekly limit. Switchboard tells you when a day goes over it, and can stop chats.",
+            "Set warnings and limits for your account's usage. Switchboard uses the usage figures your account reports \
+             to your home computer. Changing these settings uses none of your plan. A hard limit can block new \
+             messages and ask working background chats to stop.",
         );
         let Some(b) = app.snap.budget.clone() else {
             return div()
                 .child(head)
                 .child(Self::group(
                     t,
-                    "Not on this server yet",
+                    "Budget settings need a newer server",
                     None,
                     vec![Self::crow(
                         t,
-                        "The server has no budget",
-                        Some("Update Switchboard on the server to set one.".into()),
+                        "Budget unavailable",
+                        Some("Update the server on your home computer to set a budget.".into()),
                         None,
                     )],
                 ))
@@ -2845,9 +3125,9 @@ impl SettingsView {
         // A plan that reports no 5-hour window gives a 5-hour cap nothing to check: say so, or it would never fire
         // without a word.
         let five_help = if app.snap.plan.five_unreported(AppState::now()) {
-            "Your plan reports no 5-hour window right now, so this can't be checked."
+            "Your account hasn't reported a 5-hour limit. Switchboard can't check this setting until it does."
         } else {
-            "Percent of the 5-hour window. Off unless you set one."
+            "Choose a percentage of your 5-hour allowance. This starts off."
         };
         let mut body = div().child(head);
 
@@ -2880,22 +3160,29 @@ impl SettingsView {
                                     .child("Lifted until midnight"),
                             )
                             .child(
-                                ui::wrap("The hard limit won't stop anything else today.")
-                                    .text_size(px(12.5))
-                                    .text_color(t.faint),
+                                ui::wrap(
+                                    "New messages can go through until midnight. Your account's own limits still \
+                                     apply.",
+                                )
+                                .text_size(px(12.5))
+                                .text_color(t.faint),
                             ),
                     )
-                    .child(ui::line_btn(t, "bud-unlift", 30.).px(px(12.)).text_size(px(13.)).child("Undo").on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.app.update(cx, |s, cx| s.budget_op(serde_json::json!({"op": "unlift"}), cx))
-                        }),
-                    )),
+                    .child(
+                        ui::line_btn(t, "bud-unlift", 30.)
+                            .px(px(12.))
+                            .text_size(px(13.))
+                            .child("Restore hard limit")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.app.update(cx, |s, cx| s.budget_op(serde_json::json!({"op": "unlift"}), cx))
+                            })),
+                    ),
             );
         } else if st.over_hard() {
             let why = if st.hard_reason.as_deref() == Some("five_hour") {
-                "The 5-hour window is past its hard limit."
+                "You've reached your 5-hour hard limit."
             } else {
-                "Today is past its hard limit."
+                "You've reached today's hard limit."
             };
             body = body.child(
                 div()
@@ -2925,7 +3212,8 @@ impl SettingsView {
                             )
                             .child(
                                 ui::wrap(format!(
-                                    "{why} New messages are blocked, and background chats that were working got stopped."
+                                    "{why} New messages are blocked. Check the board for background chats that \
+                                     couldn't be stopped."
                                 ))
                                 .text_size(px(12.5))
                                 .line_height(relative(1.4))
@@ -2936,7 +3224,7 @@ impl SettingsView {
                         ui::primary_btn(t, "bud-lift", 32.)
                             .px(px(14.))
                             .text_size(px(13.))
-                            .child("Lift for today")
+                            .child("Lift hard limit until midnight")
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.app.update(cx, |s, cx| s.budget_op(serde_json::json!({"op": "lift"}), cx))
                             })),
@@ -2956,12 +3244,16 @@ impl SettingsView {
         body = body.child(Self::group(
             t,
             "Budget",
-            Some("Over budget: a chat tells you once a day."),
+            Some("When you're over budget, each chat can warn you once a day."),
             vec![
                 Self::crow(
                     t,
                     "Daily budget",
-                    Some("Percent of the week per day. 14.3% spreads the week evenly over 7 days.".into()),
+                    Some(
+                        "Choose how much of your weekly allowance to use each day. 14.3% spreads it evenly over seven \
+                         days."
+                            .into(),
+                    ),
                     Some(self.pct_ctl(
                         t,
                         "bud-daily",
@@ -2993,7 +3285,10 @@ impl SettingsView {
         let mut hard_rows = vec![Self::crow(
             t,
             "Hard limit",
-            Some("Blocks new messages and stops running background chats. You can resume them.".into()),
+            Some(
+                "Block new messages and try to stop working background chats once a day. Some chats may keep running."
+                    .into(),
+            ),
             Some(
                 ui::switch(t, "bud-hard-sw", hard_on, busy)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -3008,7 +3303,7 @@ impl SettingsView {
             hard_rows.push(Self::crow(
                 t,
                 "Daily limit",
-                Some("Percent of the week per day.".into()),
+                Some("Block new messages when today's usage reaches this percentage of your weekly allowance.".into()),
                 Some(self.pct_ctl(
                     t,
                     "bud-hdaily",
@@ -3036,7 +3331,7 @@ impl SettingsView {
                 )),
             ));
         }
-        body.child(Self::group(t, "Hard limit", Some("Off unless you turn it on."), hard_rows))
+        body.child(Self::group(t, "Hard limit", Some("Starts off. Turn it on to enforce the limits below."), hard_rows))
             .children(self.at_reset_row(t, cx))
             .into_any_element()
     }
@@ -3048,10 +3343,12 @@ impl SettingsView {
         let mut list = div().flex().flex_col();
         for m in &app.snap.machines {
             let (state, ok) = match &m.chrome {
-                Some(c) if c.connected => ("Claude in Chrome is ready", true),
-                Some(c) if c.connector => ("Claude in Chrome is set up, not connected right now", true),
-                Some(c) if c.installed => ("Chrome is there, but not the extension", false),
-                _ => ("No Claude in Chrome there", false),
+                Some(c) if c.connected => ("Claude in Chrome is connected", true),
+                Some(c) if c.connector => ("The Chrome connector is installed. No connection detected.", true),
+                Some(c) if c.installed => {
+                    ("Chrome is installed. Switchboard couldn't find the Claude Code connector.", false)
+                }
+                _ => ("Chrome status unavailable", false),
             };
             list = list.child(
                 div()
@@ -3077,17 +3374,25 @@ impl SettingsView {
             div().mb(px(14.)).child(ui::setup_card(
                 t,
                 "globe",
-                "Claude in Chrome isn't set up",
-                "None of your computers has the Claude in Chrome extension. Install it in Chrome on a computer, and that computer shows up here.",
+                "No Chrome connector found",
+                "No Chrome connector found. Check that the computer is online or open the setup guide.",
                 Some(
                     ui::setup_btn(t, "st-chrome-guide", "Open the guide")
-                        .on_click(|_, _, cx| crate::state::open_link(cx, &sb_core::brand::docs("settings/#chrome-machine")))
+                        .on_click(|_, _, cx| {
+                            crate::state::open_link(cx, &sb_core::brand::docs("settings/#chrome-machine"))
+                        })
                         .into_any_element(),
                 ),
             ))
         });
         div()
-            .child(Self::head(t, "Chrome", "Each chat picks its own Chrome computer: in the New sheet's Chrome line, or in the chat's details. Start fresh and Continue keep it."))
+            .child(Self::head(
+                t,
+                "Chrome",
+                "Choose which computer a Claude Code chat uses for Chrome in New chat or in the chat's details. \
+                 Start fresh and Continue keep that choice. This page only checks Chrome's status. It doesn't read \
+                 your browser history, cookies or sign-ins, or use your plan.",
+            ))
             .children(card)
             .child(list)
             .into_any_element()
@@ -3101,7 +3406,7 @@ impl SettingsView {
         let app = self.app.read(cx);
         let off = sb_core::update::off_reason().is_some();
         let ctl = if off {
-            ui::ghost(t, "st-upd-how", Some("How builds get updates"), None)
+            ui::ghost(t, "st-upd-how", Some("How updates work"), None)
                 .h(px(32.))
                 .px(px(10.))
                 .text_size(px(13.))
@@ -3124,9 +3429,13 @@ impl SettingsView {
                 .items_center()
                 .gap(px(6.))
                 .child(
-                    ui::line_btn(t, "st-upd-retry", 32.).px(px(12.)).text_size(px(13.)).child("Try it again").on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| this.app.update(cx, |s, cx| s.retry_rolled_back(cx))),
-                    ),
+                    ui::line_btn(t, "st-upd-retry", 32.)
+                        .px(px(12.))
+                        .text_size(px(13.))
+                        .child("Offer this version again")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.app.update(cx, |s, cx| s.retry_rolled_back(cx))
+                        })),
                 )
                 .child(ctl)
                 .into_any_element()
@@ -3137,10 +3446,7 @@ impl SettingsView {
             .child(Self::head(
                 t,
                 "Updates",
-                &format!(
-                    "Switchboard {}. Updates never change your settings or what you chose when you set it up.",
-                    sb_core::version()
-                ),
+                &format!("Switchboard {}. Updating keeps your saved settings and setup choices.", sb_core::version()),
             ))
             .child(Self::row(t, "New versions", Some(&crate::update::status_line(app)), ctl))
             .children(self.model_notes_row(t, cx))
@@ -3442,12 +3748,9 @@ mod tests {
         assert_eq!(c.map(|(_, l)| l), ["Never", "30 minutes", "2 hours", "6 hours", "1 day"]);
         // the note says the new rule in plain words
         let n = super::IDLE_STOP_NOTE;
-        assert!(n.contains("gone cold") && n.contains("start it again"));
+        assert!(n.contains("cache expires") && n.contains("memory is low"));
         assert!(n.len() <= 200, "two lines at most, not a wall of text");
         assert!(!n.contains('\u{2014}') && !n.contains('\u{2013}'), "no dashes");
-        // 0.9.6: a tab behind others no longer keeps a chat up, and a chat that asked is stopped with its question
-        assert!(n.contains("tab in front"));
-        assert!(!n.contains("open in a tab") && !n.contains("waiting on you"));
     }
 
     #[test]
@@ -3480,7 +3783,7 @@ mod tests {
         assert_eq!(super::wait_choice(&super::IDLE_STOP_CHOICES, 0.5), Some(1));
         let n = super::CMD_STOP_NOTE;
         assert!(!n.contains('\u{2014}') && !n.contains('\u{2013}'), "no dashes");
-        assert!(super::CMD_STOP_NOTE.contains("Switchboard checks first"));
+        assert!(super::CMD_STOP_NOTE.contains("optional Claude check"));
         assert!(super::CMD_STOP_NOTE.len() <= 210, "two lines at most");
     }
 
@@ -3603,7 +3906,7 @@ mod tests {
     #[test]
     fn when_to_use_fits_what_the_server_takes() {
         assert_eq!(when_problem(&"x".repeat(300)), None);
-        assert!(when_problem(&"\u{e9}".repeat(301)).unwrap().ends_with("This is 301."));
+        assert!(when_problem(&"\u{e9}".repeat(301)).unwrap().contains("entered 301."));
     }
 }
 
@@ -3667,8 +3970,71 @@ mod view_tests {
         w.update(cx, |v, _, cx| {
             let s = v.app.read(cx);
             assert_eq!(s.prefs.as_ref().unwrap().chat_starts, Some(true));
-            assert!(s.toasts.iter().any(|t| t.title.contains("wasn't saved")));
+            assert!(s.toasts.iter().any(|t| t.title.contains("Couldn't save")));
             assert!(!v.starts_saving);
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn the_switch_for_sub_chat_notifications_goes_back_when_it_is_not_saved(cx: &mut TestAppContext) {
+        let w = settings(Section::Notifications, cx);
+        w.update(cx, |v, _, cx| {
+            let t = Theme::get(cx);
+            for (sent, shown) in [("{}", false), (r#"{"sub_notify": false}"#, true), (r#"{"sub_notify": true}"#, true)]
+            {
+                v.app.update(cx, |s, _| s.prefs = serde_json::from_str(sent).ok());
+                assert_eq!(v.sub_notify_row(&t, cx).is_some(), shown, "{sent}");
+            }
+            v.app.update(cx, |s, _| s.prefs = serde_json::from_str(r#"{"sub_notify": false}"#).ok());
+            v.set_sub_notify(true, cx);
+            assert_eq!(v.app.read(cx).prefs.as_ref().unwrap().sub_notify, Some(true), "it moves at once");
+            assert!(v.sub_notify_saving);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        w.update(cx, |v, _, cx| {
+            assert_eq!(v.app.read(cx).prefs.as_ref().unwrap().sub_notify, Some(false));
+            assert!(!v.sub_notify_saving);
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn messages_between_chats_requires_two_step_confirmation_before_saving(cx: &mut TestAppContext) {
+        let w = settings(Section::Notifications, cx);
+        w.update(cx, |v, _, cx| {
+            let t = Theme::get(cx);
+            for (sent, shown) in
+                [("{}", false), (r#"{"chat_notify": false}"#, true), (r#"{"chat_notify": true}"#, true)]
+            {
+                v.app.update(cx, |s, _| s.prefs = serde_json::from_str(sent).ok());
+                assert_eq!(v.sub_notify_row(&t, cx).is_some(), shown, "{sent}");
+            }
+            v.app.update(cx, |s, _| s.prefs = serde_json::from_str(r#"{"chat_notify": false}"#).ok());
+            // Step 1: clicking the switch opens confirmation without saving or flipping the pref
+            v.request_chat_notify_on(cx);
+            assert!(v.chat_notify_confirming);
+            assert!(!v.chat_notify_saving, "nothing is saved before Confirm");
+            assert_eq!(v.app.read(cx).prefs.as_ref().unwrap().chat_notify, Some(false));
+            // Cancel closes the second step without saving
+            v.cancel_chat_notify_confirm(cx);
+            assert!(!v.chat_notify_confirming);
+            assert!(!v.chat_notify_saving);
+            assert_eq!(v.app.read(cx).prefs.as_ref().unwrap().chat_notify, Some(false));
+            // Step 2: Confirm starts saving with chat_notify_confirm
+            v.request_chat_notify_on(cx);
+            v.confirm_chat_notify_on(cx);
+            assert!(!v.chat_notify_confirming);
+            assert!(v.chat_notify_saving);
+            assert_eq!(v.app.read(cx).prefs.as_ref().unwrap().chat_notify, Some(true));
+        })
+        .unwrap();
+        // No server in test: save fails and rolls back cleanly
+        cx.run_until_parked();
+        w.update(cx, |v, _, cx| {
+            assert_eq!(v.app.read(cx).prefs.as_ref().unwrap().chat_notify, Some(false));
+            assert!(!v.chat_notify_saving);
         })
         .unwrap();
     }
@@ -3716,7 +4082,7 @@ mod view_tests {
         w.update(cx, |v, _, cx| {
             let s = v.app.read(cx);
             assert_eq!(s.prefs.as_ref().unwrap().model_notes_updates, Some(true));
-            assert!(s.toasts.iter().any(|t| t.title.contains("wasn't saved")));
+            assert!(s.toasts.iter().any(|t| t.title.contains("Couldn't save")));
             assert!(!v.notes_saving);
         })
         .unwrap();

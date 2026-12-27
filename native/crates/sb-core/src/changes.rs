@@ -278,10 +278,10 @@ impl Diff {
     /// What to say instead of lines, or None when there are lines.
     pub fn instead(&self) -> Option<&'static str> {
         if self.secret {
-            return Some("This file may hold a key or a password, so its text isn't shown.");
+            return Some("This file may contain a key or password. Switchboard has hidden its contents.");
         }
         if self.binary {
-            return Some("This isn't a text file, so there are no lines to show.");
+            return Some("This file has no text preview.");
         }
         if !self.patch.is_empty() {
             return None;
@@ -293,14 +293,14 @@ impl Diff {
             (Some("renamed"), _) => "Only its name changed.",
             (Some("new"), _) => "This is a new, empty file.",
             (Some("deleted"), _) => "This was an empty file.",
-            _ => "There's nothing to show for this file.",
+            _ => "No changes to show for this file.",
         })
     }
 
     fn mode_word(&self) -> Option<&'static str> {
         match self.mode.as_ref().map(|(a, b)| (a.ends_with("755"), b.ends_with("755")))? {
             (false, true) => Some("It can be run as a program now."),
-            (true, false) => Some("It can't be run as a program any more."),
+            (true, false) => Some("This file is no longer executable."),
             _ => Some("The kind of file changed."),
         }
     }
@@ -313,7 +313,7 @@ impl Diff {
         }
         match (self.left, self.more) {
             (0, false) => {}
-            (0, true) => out.push("The file goes on. The rest isn't shown here.".into()),
+            (0, true) => out.push("This preview shows only part of the file.".into()),
             (1, false) => out.push("1 more line isn't shown here.".into()),
             (n, more) => {
                 let least = if more { "At least " } else { "" };
@@ -410,10 +410,99 @@ pub struct Pull {
     pub pr: Option<Pr>,
 }
 
+impl Pull {
+    /// It is open on GitHub now.
+    pub fn open(&self) -> bool {
+        self.pr.as_ref().is_some_and(|p| p.state == "open")
+    }
+
+    /// One can be opened from here: everything the person has to be shown first is known.
+    pub fn ready(&self) -> bool {
+        let said = |s: &Option<String>| s.as_ref().is_some_and(|s| !s.is_empty());
+        let all = [&self.github, &self.from, &self.branch, &self.base, &self.head, &self.account, &self.confirm];
+        self.repo && !self.default && !self.open() && self.gh.as_deref() == Some("ok") && all.into_iter().all(said)
+    }
+
+    /// What POST /api/pr gets: all of it as this answer, the one on screen, has it. None: nothing can be opened. When
+    /// the newest commits aren't on GitHub, this opens it without them, which the button then says.
+    pub fn request(&self, m: &str, sid: &str, title: &str, body: &str, draft: bool) -> Option<serde_json::Value> {
+        let pushed = self.pushed.as_deref()?;
+        if !self.ready() || !matches!(pushed, "yes" | "behind") {
+            return None;
+        }
+        let mut v = serde_json::json!({"machine": m, "sid": sid, "title": title.trim(), "body": body, "draft": draft,
+            "github": self.github, "from": self.from, "branch": self.branch, "base": self.base, "head": self.head,
+            "account": self.account});
+        if pushed == "behind" {
+            v["partial"] = true.into();
+            v["sent"] = self.sent.clone()?.into();
+        }
+        Some(v)
+    }
+}
+
+/// Why a pull request can't be sent like this. The server's own limits.
+pub fn title_wrong(title: &str) -> Option<&'static str> {
+    match title.trim() {
+        "" => Some("Give it a title."),
+        t if t.chars().count() > 256 => Some("The title can be up to 256 characters."),
+        t if t.chars().any(char::is_control) => Some("The title has to be one line."),
+        _ => None,
+    }
+}
+
+pub fn text_wrong(text: &str) -> Option<&'static str> {
+    (text.chars().count() > 60_000).then_some("The description can be up to 60,000 characters.")
+}
+
+/// What POST /api/pr did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Opened {
+    /// `existed`: the branch had one already.
+    Pr { pr: Pr, existed: bool },
+    /// Nothing was opened, because something isn't as the person saw it. Look again, and ask again.
+    Look(String),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_pull_request_is_sent_as_it_was_shown_or_not_at_all() {
+        let mut all = json!({"repo": true, "branch": "fix", "github": "ada/shop", "from": "ada/shop:fix", "base": "main",
+            "head": "c1", "sent": "c0", "account": "ada", "confirm": "This opens it.", "gh": "ok", "pushed": "yes"});
+        let p = |v: &serde_json::Value| serde_json::from_value::<Pull>(v.clone()).unwrap();
+        let ask = |p: &Pull| p.request("studio", "a1", " Round down ", "Why", false);
+        let sent = ask(&p(&all)).unwrap();
+        for k in ["github", "from", "branch", "base", "head", "account"] {
+            assert_eq!(sent[k], all[k]);
+        }
+        assert_eq!((&sent["title"], &sent["draft"]), (&json!("Round down"), &json!(false)));
+        assert!(sent.get("partial").is_none());
+        all["pushed"] = "behind".into();
+        let part = ask(&p(&all)).unwrap();
+        assert_eq!((&part["partial"], &part["sent"]), (&json!(true), &json!("c0")));
+        all["pushed"] = "no".into();
+        assert!(p(&all).ready() && ask(&p(&all)).is_none(), "the form shows, and says what's missing");
+        all["pushed"] = "yes".into();
+        for (k, v) in
+            [("confirm", json!(null)), ("account", json!("")), ("gh", json!("limit")), ("default", json!(true))]
+        {
+            let mut less = all.clone();
+            less[k] = v;
+            assert!(!p(&less).ready() && ask(&p(&less)).is_none(), "{k}");
+        }
+        for (state, ready) in [("open", false), ("merged", true)] {
+            all["pr"] = json!({"number": 4, "url": "https://github.com/ada/shop/pull/4", "state": state});
+            assert_eq!(p(&all).ready(), ready);
+        }
+        assert!(
+            title_wrong("  ").is_some() && title_wrong("a\nb").is_some() && title_wrong(&"x".repeat(257)).is_some()
+        );
+        assert!(title_wrong("Round down").is_none() && text_wrong("a\nb").is_none());
+    }
 
     fn pr(v: serde_json::Value) -> Vec<&'static str> {
         let mut o = json!({"number": 4, "url": "https://github.com/ada/shop/pull/4", "state": "open"});

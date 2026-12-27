@@ -128,11 +128,9 @@ pub fn parse_key(b64: &str) -> Option<VerifyingKey> {
 /// Why this build never offers updates, in words for Settings, or None when it does.
 pub fn off_reason() -> Option<&'static str> {
     if key().is_none() {
-        Some(
-            "Updates are off in this build. It was made without an update key, so it can't check that a new version is genuine.",
-        )
+        Some("This build can't verify updates. Install a signed release to enable them.")
     } else if this_build().is_none() {
-        Some("Updates are off in this build. It's a development build, with no build number to compare.")
+        Some("This development build has no build number. Install a release to enable updates.")
     } else {
         None
     }
@@ -141,11 +139,19 @@ pub fn off_reason() -> Option<&'static str> {
 /// Checks `sig` (base64) against `manifest` and reads the list. Anything that does not check out is an error, so a
 /// tampered or unsigned list is never offered.
 pub fn verify(key: &VerifyingKey, manifest: &str, sig: Option<&str>) -> Result<Latest, String> {
-    let sig = sig.map(str::trim).filter(|s| !s.is_empty()).ok_or("The update list isn't signed.")?;
-    let raw =
-        base64::engine::general_purpose::STANDARD.decode(sig).map_err(|_| "The update signature is unreadable.")?;
-    let sig = Signature::from_slice(&raw).map_err(|_| "The update signature is unreadable.")?;
-    key.verify_strict(manifest.as_bytes(), &sig).map_err(|_| "The update list's signature doesn't match.")?;
+    let sig = sig
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("Couldn't verify the update list (missing signature). Nothing was installed. Check again later.")?;
+    let raw = base64::engine::general_purpose::STANDARD.decode(sig).map_err(
+        |_| "Couldn't verify the update list (unreadable signature). Nothing was installed. Check again later.",
+    )?;
+    let sig = Signature::from_slice(&raw).map_err(
+        |_| "Couldn't verify the update list (unreadable signature). Nothing was installed. Check again later.",
+    )?;
+    key.verify_strict(manifest.as_bytes(), &sig).map_err(
+        |_| "Couldn't verify the update list (signature mismatch). Nothing was installed. Check again later.",
+    )?;
     serde_json::from_str(manifest).map_err(|e| format!("The update list is unreadable: {e}"))
 }
 
@@ -271,7 +277,7 @@ pub fn offer(
     };
     // A list with nowhere to download from is not "up to date": say the look failed.
     let Some(base) = app.base.as_deref().map(str::trim).filter(|b| !b.is_empty()) else {
-        return Err(CoreError::Bad("The server didn't say where its download page is.".into()));
+        return Err(CoreError::Bad("No download address was reported. Check the server and try again.".into()));
     };
     let latest = verify(key, &feed.manifest, feed.sig.as_deref()).map_err(CoreError::Bad)?;
     let page = app.page.as_ref().filter(|p| p.starts_with("https://") && !p.contains(char::is_whitespace));
@@ -343,7 +349,7 @@ pub fn fetch_feed(base: &str, user_agent: &str) -> Result<ApiApp, CoreError> {
                 r.body_mut().with_config().limit(200_000).read_to_string().map(Some).map_err(|_| CoreError::Unreachable)
             }
             404 => Ok(None),
-            s => Err(CoreError::Bad(format!("The update feed answered {s}."))),
+            s => Err(CoreError::Bad(format!("Update check failed ({s}). Try again later."))),
         }
     };
     let Some(manifest) = get("latest.json")? else { return Ok(ApiApp::default()) };
@@ -382,10 +388,11 @@ pub fn download(
     total: &AtomicU64,
     user_agent: &str,
 ) -> Result<PathBuf, CoreError> {
-    let save = |e: std::io::Error| CoreError::Bad(format!("Couldn't save the update: {e}"));
+    let save =
+        |e: std::io::Error| CoreError::Bad(format!("Couldn't save the update. {e} Check disk space and permissions."));
     let unreachable = || CoreError::Bad("Couldn't reach the download page. Try again later.".into());
     let mismatch =
-        || CoreError::Bad("The download didn't match the signed list of files, so it wasn't installed.".into());
+        || CoreError::Bad("The download failed verification. Nothing was installed. Download it again.".into());
     total.store(o.size, Ordering::Relaxed);
     std::fs::create_dir_all(dir).map_err(save)?;
     let path = dir.join(&o.file);
@@ -429,7 +436,7 @@ pub fn download(
             206 => {
                 let from = r.headers().get("content-range").and_then(|v| v.to_str().ok()).and_then(range_start);
                 if from != Some(have) {
-                    return Err(CoreError::Bad("The download page sent the wrong part of the file.".into()));
+                    return Err(CoreError::Bad("The download was incomplete. Try downloading it again.".into()));
                 }
                 true
             }
@@ -439,7 +446,7 @@ pub fn download(
                 have = 0;
                 continue;
             }
-            s => return Err(CoreError::Bad(format!("The download page answered {s}."))),
+            s => return Err(CoreError::Bad(format!("Download failed ({s}). Try again later."))),
         };
         let mut out = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&part).map_err(save)?;
         if !resumed {
@@ -807,7 +814,8 @@ fn move_in(kind: Kind, new: &Path, target: &Path, old: &Path) -> std::io::Result
 /// install that could not be rolled back.
 pub fn swap_in(kind: Kind, new: &Path, target: &Path, state: &Path, o: &Offer, from_build: &str) -> Result<(), String> {
     let old = old_path(kind, target);
-    put_in(kind, new, target, &old).map_err(|e| format!("Couldn't put the new version in place: {e}"))?;
+    put_in(kind, new, target, &old)
+        .map_err(|e| format!("Couldn't install the new version. {e} Check your permissions and try again."))?;
     let p = Pending {
         target: target.to_path_buf(),
         old,
@@ -822,7 +830,7 @@ pub fn swap_in(kind: Kind, new: &Path, target: &Path, state: &Path, o: &Offer, f
     st.pending = Some(p.clone());
     if let Err(e) = save_state(state, &st) {
         let _ = put_back(kind, &p);
-        return Err(format!("Couldn't save a note about the update, so it was undone: {e}"));
+        return Err(format!("Couldn't save the update record. The update was reversed. {e}"));
     }
     Ok(())
 }
@@ -830,9 +838,9 @@ pub fn swap_in(kind: Kind, new: &Path, target: &Path, state: &Path, o: &Offer, f
 /// Puts the old build back where the new one is. The new one is deleted, except a running Windows program, which
 /// is left as Switchboard.failed.exe for the next start to sweep.
 pub fn put_back(kind: Kind, p: &Pending) -> Result<(), String> {
-    let err = |e: std::io::Error| format!("Couldn't put the previous version back: {e}");
+    let err = |e: std::io::Error| format!("Couldn't restore the previous version. {e} Reinstall Switchboard.");
     if !p.old.exists() {
-        return Err("The previous version isn't there anymore.".into());
+        return Err("The previous version is missing. Reinstall Switchboard.".into());
     }
     match kind {
         Kind::Bundle => {
@@ -1365,7 +1373,7 @@ mod tests {
         let o = offer_for(&b, url);
         let dir = tmp("tampered");
         let err = download(&o, &dir, &AtomicU64::new(0), &AtomicU64::new(0), "t").unwrap_err();
-        assert!(err.to_string().contains("didn't match"), "{err}");
+        assert!(err.to_string().contains("failed verification"), "{err}");
         assert!(!dir.join("Switchboard-mac.zip").exists() && !partial(&o, &dir).exists());
 
         // A partial file whose start was changed is caught at the end too.

@@ -40,7 +40,10 @@ impl SettingsView {
                 }
                 match res {
                     Ok(list) => v.phones.list = list,
-                    Err(e) => v.phones.error = Some(format!("Couldn't read which phones aren't paired. {e}")),
+                    Err(e) => {
+                        v.phones.error =
+                            Some(format!("Couldn't load unpaired phones. {e} Reopen Notifications to try again."))
+                    }
                 }
                 cx.notify();
             });
@@ -70,7 +73,7 @@ impl SettingsView {
                         }
                         v.phones.list.retain(|p| p.id != id);
                     }
-                    Err(e) => v.phones.error = Some(format!("Couldn't remove it. {e}")),
+                    Err(e) => v.phones.error = Some(format!("Couldn't remove this registration. {e} Try again.")),
                 }
                 cx.notify();
             });
@@ -89,10 +92,10 @@ impl SettingsView {
         }
         Some(Self::group(
             t,
-            "Phones that aren't paired",
+            "Unpaired phones",
             Some(
-                "They still get notifications or widget updates. Remove one you no longer have. If you remove a phone \
-                 that still uses Switchboard, it signs up again the next time its app opens.",
+                "These phones still receive notifications or widget updates. Remove each registration separately. A \
+                 phone still using Switchboard registers again when the app opens.",
             ),
             rows,
         ))
@@ -105,9 +108,9 @@ impl SettingsView {
             let yes = ui::line_btn(t, SharedString::from(format!("st-ph-yes-{i}")), 28.)
                 .text_color(t.bad)
                 .when(busy, |d| d.opacity(0.6))
-                .child(if busy { "Removing" } else { "Remove it" })
+                .child(if busy { "Removing" } else { "Remove registration" })
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.phones_remove(id.clone(), cx)));
-            let no = ui::ghost(t, SharedString::from(format!("st-ph-no-{i}")), Some("Keep it"), None)
+            let no = ui::ghost(t, SharedString::from(format!("st-ph-no-{i}")), Some("Cancel"), None)
                 .h(px(28.))
                 .px(px(8.))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {

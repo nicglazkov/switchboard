@@ -220,7 +220,7 @@ impl Todos {
                     Some(State::Answered) => "This was answered on another device.",
                     Some(State::Done) => "This was ticked on another device.",
                     Some(State::Dismissed) => "This was dismissed on another device.",
-                    _ => "The agent doesn't need this anymore.",
+                    _ => "The agent no longer needs this.",
                 };
                 l.late.insert(old.id.clone(), Late { item: old.clone(), why });
                 say.push(format!("{why} What you typed is still here."));
@@ -356,7 +356,7 @@ impl Todos {
                 let left = todo::left(self.count(key, cx).open);
                 match &act {
                     Act::Done => format!("Done. {left}"),
-                    Act::Answer(a) => format!("Answer saved: {a}. {left}"),
+                    Act::Answer(a) => format!("Answer saved. {a} {left}"),
                     Act::Dismiss => format!("Dismissed. {left}"),
                     Act::Reopen => "Open again.".into(),
                 }
@@ -460,7 +460,9 @@ impl Todos {
                 let why = match cx.background_executor().spawn(async move { c.poll_job(&j) }).await {
                     Ok(j) => match JobState::parse(j.state.as_deref().unwrap_or_default()) {
                         JobState::Done => None,
-                        JobState::Error => Some(j.error.unwrap_or_else(|| "It didn't reach the chat.".into())),
+                        JobState::Error => Some(j.error.unwrap_or_else(|| {
+                            "The answer didn't reach the chat. Check the connection and send it again.".into()
+                        })),
                         _ => continue,
                     },
                     Err(CoreError::Unreachable | CoreError::Timeout) => continue,
@@ -477,14 +479,14 @@ impl Todos {
         if let Some(l) = self.lists.get_mut(key) {
             l.seen = None;
         }
-        match why.map(|w| format!("Not sent. {w}")) {
+        match why.map(|w| format!("Couldn't send your answers. {w} Check the chat before trying again.")) {
             Some(w) => self.sent(key, Sending::Failed(w.clone()), &w, cx),
             None => self.sent(key, Sending::No, "Sent.", cx),
         }
     }
 }
 
-const WAITS: &str = "Sent. It waits until this answer is done.";
+const WAITS: &str = "Sent. The chat will receive it after the current reply finishes.";
 
 fn split(key: &str) -> Option<(String, String)> {
     key.split_once(':').map(|(m, s)| (m.to_string(), s.to_string()))
@@ -732,7 +734,7 @@ impl ForYou {
         } else if self.count(cx).any() {
             self.show(window, cx)
         } else {
-            self.say("Nothing for you here.".into(), cx)
+            self.say("This chat has no tasks for you.".into(), cx)
         }
     }
 
@@ -1297,7 +1299,7 @@ impl ForYou {
                     .text_size(px(12.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.need)
-                    .child("It can't go on without this"),
+                    .child("The chat needs this before it can continue."),
             )
         })
         .children(it.command.as_ref().map(|c| {
@@ -1318,7 +1320,7 @@ impl ForYou {
         }))
         .when(
             it.command.as_ref().is_some_and(|c| c.lines().map(|l| 1 + l.chars().count() / 44).sum::<usize>() > 7),
-            |d| d.child(small(t, "There's more of it. Scroll to read it all before you copy it.").mt(px(4.))),
+            |d| d.child(small(t, "Scroll to read the full command before copying it.").mt(px(4.))),
         )
         .children(it.no_copy.map(|why| small(t, why).mt(px(4.))))
         .when(!ctl.is_empty(), |d| {
@@ -1361,7 +1363,7 @@ impl ForYou {
     fn panel(&self, (win_w, win_h): (f32, f32), window: &Window, cx: &Context<Self>) -> AnyElement {
         let t = Theme::get(cx);
         let all = self.scope == Some(Scope::All);
-        let title = if all { "What your agents need you for" } else { "This is what your agent needs you for" };
+        let title = if all { "Tasks for you" } else { "What this chat needs" };
         let close = self
             .stop(ui::icon_btn(&t, "close", "close", 26.), "close", None, cx)
             .aria_label("Close the list")
@@ -1468,27 +1470,31 @@ impl ForYou {
         let error = keys.iter().find_map(|k| todos.lists.get(k)?.error.clone());
         let d = div().px(px(14.)).py(px(16.)).flex().items_start().gap(px(8.));
         if !self.count(cx).any() {
-            return d.child(small(t, "Nothing left.")).into_any_element();
+            return d.child(small(t, "All tasks complete.")).into_any_element();
         }
         let Some(e) = error else {
             return d.child(ui::loading(t, "fy-load", "Loading the list")).into_any_element();
         };
-        d.child(small(t, format!("The list couldn't be loaded. {e}")).flex_1().text_color(t.bad))
-            .child(
-                self.stop(ui::line_btn(t, "reload", 28.).bg(t.panel), "reload", Some(0), cx)
-                    .child("Try again")
-                    .on_click(self.press(false, cx, move |this, _, cx| {
-                        this.todos.update(cx, |t, cx| {
-                            for k in &keys {
-                                if let Some(l) = t.lists.get_mut(k) {
-                                    l.again = None;
-                                }
+        d.child(
+            small(t, format!("Couldn't load your tasks. {e} Check the connection and reopen the list."))
+                .flex_1()
+                .text_color(t.bad),
+        )
+        .child(
+            self.stop(ui::line_btn(t, "reload", 28.).bg(t.panel), "reload", Some(0), cx).child("Try again").on_click(
+                self.press(false, cx, move |this, _, cx| {
+                    this.todos.update(cx, |t, cx| {
+                        for k in &keys {
+                            if let Some(l) = t.lists.get_mut(k) {
+                                l.again = None;
                             }
-                            cx.notify();
-                        })
-                    })),
-            )
-            .into_any_element()
+                        }
+                        cx.notify();
+                    })
+                }),
+            ),
+        )
+        .into_any_element()
     }
 
     /// How what was ticked and answered gets to the agent.
@@ -1624,12 +1630,12 @@ impl ForYou {
             .text_size(px(12.5))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(if it.open() { t.need } else { t.ink2 })
-            .child(ui::line(if it.open() { "Waits for this".to_string() } else { it.result() }).max_w(px(320.)));
+            .child(ui::line(if it.open() { "Waiting for you".to_string() } else { it.result() }).max_w(px(320.)));
         let after = self.line_end(&t, &s, cx);
         let fold = self
             .stop(ui::icon_btn(&t, "l-fold", "up", 26.), "l-fold", None, cx)
-            .aria_label("Fold this line away")
-            .tooltip(ui::tip_text("Fold this line away"))
+            .aria_label("Collapse this item")
+            .tooltip(ui::tip_text("Collapse this item"))
             .on_click(self.press(true, cx, move |this, window, cx| this.fold(window, cx)));
         let mark = self.mark(&t, &s, None, cx);
         let row = || div().min_w_0().flex().items_center().gap(px(10.));
@@ -1707,7 +1713,7 @@ impl ForYou {
             Sending::Failed(w) => (w.clone(), t.bad),
             Sending::Waits => (WAITS.to_string(), t.ink2),
             Sending::Next => ("It goes with your next message.".into(), t.ink2),
-            _ => ("It goes on once this is sent.".into(), t.ink2),
+            _ => ("The chat can continue after you send this.".into(), t.ink2),
         };
         out.push(small(t, say).text_color(ink).into_any_element());
         if !matches!(how, Sending::Going | Sending::Waits) {

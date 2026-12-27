@@ -29,7 +29,7 @@ import carryon
 import durable
 
 FILE = 'later.json'
-MAX_WAITING = 100
+MAX_WAITING = 100                # of the person's own. What chats sent has limits of its own (subchats.line_full)
 KEEP, KEEP_MAX = 7 * 86400, 50   # items that are over: how long they are listed, and how many
 AHEAD = 366 * 86400              # the furthest a start time can be
 RESET_SLACK = 60                 # the plan's numbers can trail its reset by a moment
@@ -104,7 +104,7 @@ class Later:
 
     def need(self):
         if not self.ready():
-            raise self.HttpError(503, "What waits to start (later.json) can't be read right now, so nothing was changed. Try again in a moment.")
+            raise self.HttpError(503, "Couldn't load scheduled work (later.json). Nothing changed. Wait a moment and try again.")
 
     # ---- keeping it
     def _save(self):  # caller holds lock; an OSError is the caller's: nothing starts on a write that failed
@@ -127,7 +127,7 @@ class Later:
             except OSError:
                 self.items, self.seen = json.loads(before), seen
                 log('could not save later.json: ' + traceback.format_exc(limit=1))
-                raise self.HttpError(500, "Switchboard couldn't save that, so nothing was changed.")
+                raise self.HttpError(500, "Couldn't save the scheduled task. Nothing changed. Check the home computer's storage and try again.")
             except Exception:
                 self.items, self.seen = json.loads(before), seen
                 raise
@@ -137,7 +137,7 @@ class Later:
     def _get(self, lid):  # caller holds lock
         it = next((x for x in self.items if x['id'] == lid), None) if isinstance(lid, str) else None
         if it is None:
-            raise self.HttpError(404, "That isn't in the queue anymore.")
+            raise self.HttpError(404, "This task is no longer scheduled. Check the latest task list.")
         return it
 
     # ---- the rule
@@ -170,7 +170,7 @@ class Later:
             u = self.app.fleet.usage(account=account) if account else self.app.fleet.usage()
             at = (u.get(window) or {}).get('reset')
             if not num(at) or at <= now:
-                raise bad(f"Switchboard doesn't know when the {WINDOWS[window]} limit resets. Pick a time instead.")
+                raise bad(f"The reset time for the {WINDOWS[window]} limit is unknown. Choose a specific time instead.")
             return {'kind': 'reset', 'window': window, 'at': at + RESET_SLACK}
         raise bad('when is now, on, at or reset')
 
@@ -243,7 +243,7 @@ class Later:
             it['dispatch'] = dispatch
 
         def put():
-            if sum(1 for x in self.items if x['state'] == 'waiting') >= MAX_WAITING:
+            if not dispatch and self._full():
                 raise self.HttpError(409, f'{MAX_WAITING} chats are waiting already. Cancel one first.')
             self.items.append(it)
         self._change(put)
@@ -264,10 +264,10 @@ class Later:
                 return old
             s, _ = self.carry.row(name, sid)
             if s is None:
-                raise self.HttpError(404, "That chat isn't on the list anymore.")
+                raise self.HttpError(404, "Look for this chat in History.")
             w = self.carry.stop_of(name, s, now)
             if w is None:
-                raise self.HttpError(409, "This chat isn't stopped at a plan limit that resets.")
+                raise self.HttpError(409, "This chat isn't paused at a usage limit with a reset time. Choose a specific time instead.")
             if self._full():
                 raise self.HttpError(409, f'{MAX_WAITING} chats are waiting already. Cancel one first.')
             return self._put_chat(name, s, w, 'you', now)
@@ -278,7 +278,7 @@ class Later:
             return {'ok': True, 'later': lid, 'item': self.view(it) if it else None, 'items': self.all()}
 
     def _full(self):
-        return sum(1 for x in self.items if x['state'] == 'waiting') >= MAX_WAITING
+        return sum(1 for x in self.items if x['state'] == 'waiting' and not x.get('dispatch')) >= MAX_WAITING
 
     def _of_chat(self, name, sid):  # caller holds lock
         return next((x for x in self.items if x.get('chat') and x['state'] in LIVE and x['machine'] == name and x['chat']['sid'] == sid), None)
@@ -366,7 +366,7 @@ class Later:
         r = self.app.message({'machine': it['machine'], 'sid': chat['sid'], 'text': it['plan']['req']['prompt'], 'when': 'idle'}, 'queue', None,
                              queue={'jid': it['job'], 'start_id': it['want'], 'still': chat['hit'] if it['when']['window'] != 'day' else None})
         if not r.get('ok'):
-            raise self.HttpError(409, r.get('error') or "This chat can't take a message now.")
+            raise self.HttpError(409, r.get('error') or "This chat can't accept a message right now. Open it to check whether it needs an answer.")
 
     def _pick(self, now, places, go, lost):
         """Write down what starts now (go) and what never will (lost)."""
@@ -447,7 +447,7 @@ class Later:
             if j and j.get('state') not in ('done', 'error'):
                 continue  # its launch is still followed (App._rewatch)
             self.finished(jid, j or {'state': 'error', 'unclear': True,
-                                     'error': f'Switchboard restarted while this was starting, so it may have started. {MAYBE}'})
+                                     'error': 'Switchboard restarted before it could confirm the chat started. Check the board before trying again.'})
 
     def _tell(self, it):
         if it.get('dispatch') and self.dispatch:
@@ -546,7 +546,7 @@ class Later:
         if it['state'] == 'starting':
             raise self.HttpError(409, "It's already starting.")
         if it['state'] != 'waiting':
-            raise self.HttpError(409, "It isn't waiting anymore.")
+            raise self.HttpError(409, "This task is no longer waiting. Check its current status.")
 
     def _cancel(self, it, body):
         if it['state'] != 'cancelled':

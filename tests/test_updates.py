@@ -55,7 +55,7 @@ class ItemsTest(unittest.TestCase):
                          [('laptop', ['agent'], 'ready'), ('tower', ['node'], 'ready'), ('off', ['agent'], 'off')])
         self.assertEqual([i['restarts'] for i in got], [[], ['link'], []])
         self.assertEqual([i['needs_code'] for i in got], [False, True, False])
-        self.assertIn("It's off", got[2]['why_not'])
+        self.assertIn('offline', got[2]['why_not'])
         self.assertEqual(got[0]['command'], 'line for linux')
 
     def test_later_holds_until_a_newer_version(self):

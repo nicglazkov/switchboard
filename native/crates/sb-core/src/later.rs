@@ -110,9 +110,12 @@ impl Item {
         match self.state.as_str() {
             "waiting" => of(&self.waiting, "Waiting to start."),
             "starting" => of(&self.waiting, "Starting."),
-            "unclear" => of(&self.error, "Switchboard can't tell whether this started."),
-            "failed" => of(&self.error, "This didn't start."),
-            "started" if self.chat.is_some() => "Carried on.".into(),
+            "unclear" => of(
+                &self.error,
+                "Switchboard couldn't confirm whether this started. Check the board before trying again.",
+            ),
+            "failed" => of(&self.error, "Couldn't start the chat. Check the task details and retry."),
+            "started" if self.chat.is_some() => "Chat resumed.".into(),
             "started" => "Started.".into(),
             "cancelled" => "Cancelled.".into(),
             _ => of(&self.waiting, ""),
@@ -229,7 +232,7 @@ mod tests {
         assert_eq!(button(&l[..2]).as_deref(), Some("2 waiting"));
         assert_eq!(button(&l[3..4]), None);
         assert_eq!(l[0].says(), "Waiting for Studio to come online.");
-        assert_eq!(l[4].says(), "This didn't start.");
+        assert_eq!(l[4].says(), "Couldn't start the chat. Check the task details and retry.");
     }
 
     #[test]

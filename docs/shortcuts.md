@@ -90,7 +90,7 @@ copies the selection, or pastes when nothing is selected. See [Terminals](termin
 | ++option+backspace++ | ++ctrl+backspace++ | Delete a word |
 | ++cmd+backspace++ | None | Delete to the start of the line |
 | ++cmd+plus++, ++cmd+minus++, ++cmd+0++ | ++ctrl+plus++, ++ctrl+minus++, ++ctrl+0++ | Make the text bigger, smaller or its usual size |
-| ++cmd+shift+r++ | ++ctrl+shift+r++ | Redraw the terminal |
+| ++cmd+shift+r++ | ++ctrl+shift+r++ | Redraw terminal |
 
 ## In the find bar
 

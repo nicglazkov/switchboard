@@ -32,12 +32,12 @@ pub enum Choice {
 impl Choice {
     pub const ALL: [Choice; 3] = [Choice::OpenAtLogin, Choice::Dock, Choice::DesktopShortcut];
 
-    /// How the welcome screen names it in "... start off".
+    /// How the welcome screen names it in "... are off".
     pub fn phrase(self) -> &'static str {
         match self {
-            Choice::OpenAtLogin => "Opening at login",
-            Choice::Dock => "the Dock icon",
-            Choice::DesktopShortcut => "a desktop shortcut",
+            Choice::OpenAtLogin => "Open at login",
+            Choice::Dock => "Dock icon",
+            Choice::DesktopShortcut => "Desktop shortcut",
         }
     }
 

@@ -65,23 +65,25 @@ def _week_rate(sm, now):
     return float(week) - float(ago[-1]), float(week) / hours
 
 
-def pick(machines, sm, now=None, held=lambda m, sid: False):
+def pick(machines, sm, now=None, held=lambda m, sid: False, sub_notify=False):
     """machines: the snapshot's machines (sessions marked with stale, stalled); sm: the fleet summary."""
     now = time.time() if now is None else now
     every = [(m, s) for m in machines for s in m.get('sessions') or [] if not s.get('stale')]
     live = [(m, s) for m, s in every if m.get('online') is not False]
     # 1. Something needs you: Claude asked a question less than a day ago, or a message is held at the cold-chat guard.
-    # The count is the apps' red number, so chats on an offline computer are in it. One of those leads the line only when
+    # The count is the apps' red number, so chats on an offline computer are in it. Sub-chats stay quiet unless
+    # sub_notify ("Notify me about sub-chats too") is on. One on an offline computer leads the line only when
     # nothing that can be answered now waits, and then only before the plain pace.
-    need, off = [(m, s) for m, s in every if _waiting(s) or held(m['name'], s.get('sid'))], None
+    quiet_sub = lambda s: bool(s.get('started_by') == 'chat' or (s.get('parent') and s.get('started_by') != 'you'))
+    need, off = [(m, s) for m, s in every if (sub_notify or not quiet_sub(s)) and (_waiting(s) or held(m['name'], s.get('sid')))], None
     if need:
         # the person's own chats first: a sent task leads the line only when nothing of theirs waits
         m, s = max(need, key=lambda x: (x[0].get('online') is not False, not x[1].get('sent'), x[1].get('active') or 0))
         more = len(need) - 1
         if held(m['name'], s.get('sid')) and not _waiting(s):
-            text = f'A message to {_title(s)} is waiting for your OK.'
+            text = f'Review the held message in {_title(s)}.'
         elif s.get('sent'):
-            text = f'A task Claude sent is waiting on {m.get("label") or m["name"]}: {_title(s)}.'
+            text = f'A sub-chat needs you. {_title(s)} on {m.get("label") or m["name"]}.'
         else:
             of = f" (from {_title(s['parent'])})" if (s.get('parent') or {}).get('title') else ''
             text = f'{_title(s)}{of} is waiting for you on {m.get("label") or m["name"]}.'
@@ -105,8 +107,8 @@ def pick(machines, sm, now=None, held=lambda m, sid: False):
     if cooling:
         left, m, s = min(cooling, key=lambda x: x[0])
         k = f'{round((s.get("ctx") or 0) / 1000)}k'
-        return {'kind': 'cooling', 'tone': 'warm', 'text': f'{_title(s)} goes cold in {_left(left)}. Reply soon to keep it cheap. '
-                f'After that, the next reply re-reads all {k}.',
+        return {'kind': 'cooling', 'tone': 'warm', 'text': f'The cache for {_title(s)} expires in about {_left(left)}. '
+                f'After that, the next message may need to read {k} tokens again.',
                 'machine': m['name'], 'sid': s.get('sid')}
     week, five, proj = sm.get('seven_day'), sm.get('five_hour'), sm.get('week_projected')
     reset, five_reset = sm.get('seven_day_reset'), sm.get('five_hour_reset')
@@ -115,32 +117,31 @@ def pick(machines, sm, now=None, held=lambda m, sid: False):
     age = now - seen if isinstance(seen, (int, float)) and seen > 0 else None
     old = age is not None and age > OLD_LIMITS
     if week is not None and reset and reset <= now:
-        return off or {'kind': 'pace', 'tone': 'ok', 'text': "Your week has reset. You'll see new numbers once a chat replies."}
+        return off or {'kind': 'pace', 'tone': 'ok', 'text': 'Your weekly limit has reset. Usage will update after a chat replies.'}
     aged = (lambda text: f'{text} (Updated {_left(age)} ago.)') if old else (lambda text: text)
     # 3. Usage is climbing much faster than this week's usual.
     rate = _week_rate(sm, now)
     if rate and rate[0] >= BURN_MIN and rate[0] >= BURN_TIMES * rate[1]:
-        return {'kind': 'burn', 'tone': 'warn', 'text': aged(f'You used {round(rate[0])}% of the week in the last hour, '
-                f'about {round(rate[0] / max(rate[1], 0.1))} times your usual pace.')}
+        return {'kind': 'burn', 'tone': 'warn', 'text': aged(f'You used {round(rate[0])}% of your weekly allowance in the last hour. '
+                f"That's about {round(rate[0] / max(rate[1], 0.1))} times your usual rate.")}
     # 4. The plan: the 5-hour window nearly full, or the week on pace to run out.
     if five is not None and five >= 80 and five_reset and five_reset > now:
         return {'kind': 'five', 'tone': 'bad' if five >= 95 else 'warn',
-                'text': aged(f'Your 5-hour window is at {round(five)}%. It frees up in {_left(five_reset - now)}.')}
+                'text': aged(f"You've used {round(five)}% of your five-hour allowance. It resets in {_left(five_reset - now)}.")}
     if proj is not None and proj > 100 and reset and reset > now:
         # At this pace the week is used up 100/proj of the way through it; the rest of the week is the shortfall.
         short = min((reset - max(reset - WEEK, sm.get('week_since') or 0)) * (1 - 100 / proj), reset - now)
-        return {'kind': 'week', 'tone': 'bad', 'text': aged(f"At this rate you'll run out {_left(short)} before the week resets. "
-                'Lighter chats make it last.')}
+        return {'kind': 'week', 'tone': 'bad', 'text': aged(f'At your current rate, you may reach your weekly limit {_left(short)} before it resets.')}
     if proj is not None and proj > 85:
-        return {'kind': 'week', 'tone': 'warn', 'text': aged(f"At this rate you'll end the week around {proj}%, so there's not much room for long runs.")}
+        return {'kind': 'week', 'tone': 'warn', 'text': aged(f"At your current rate, you'll use about {proj}% of your weekly allowance.")}
     # 5. Something needs you on a computer that is offline, else plain pace, or nothing.
     if off:
         return off
     if week is None:
-        return {'kind': 'pace', 'tone': 'ok', 'text': 'Usage shows up once a chat replies.'}
+        return {'kind': 'pace', 'tone': 'ok', 'text': 'Usage will appear after a chat replies.'}
     if proj is not None:
-        return {'kind': 'pace', 'tone': 'ok', 'text': aged(f"At this rate you'll end the week around {proj}%." + (' Plenty of room.' if proj <= 60 else ''))}
+        return {'kind': 'pace', 'tone': 'ok', 'text': aged(f"At your current rate, you'll use about {proj}% of your weekly allowance.")}
     if old:  # too old for a pace (fleet.PACE_OLD): say how old, and what keeps new ones away
         why = sm.get('limits_why')
-        return {'kind': 'pace', 'tone': 'ok', 'text': f'Your usage numbers are from {_left(age)} ago.' + (f' {why}' if why else '')}
+        return {'kind': 'pace', 'tone': 'ok', 'text': f'Usage was last updated {_left(age)} ago.' + (f' {why}' if why else '')}
     return None

@@ -283,8 +283,8 @@ def readiness(mode, machines, devices, direct, now, days=READY_DAYS, home=None, 
         if mine or devices is None or removed:
             continue
         if d is None:
-            block('machine', f'{label} is not paired with this home computer. Pair it with a code first, or it '
-                             'loses its connection.', machine=name, label=label, paired=False)
+            block('machine', f'Pair {label} with a link or code before closing the port, or it will lose access.',
+                  machine=name, label=label, paired=False)
         elif seen is None:
             block('machine', f'{label} is paired but has not connected with its key yet.',
                   machine=name, label=label, paired=True)

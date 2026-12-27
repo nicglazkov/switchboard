@@ -124,8 +124,8 @@ class PreviewTest(Old, RpcBase):
             self.assertIn(part, r['note'])
         self.assertEqual(r['messages'], 3)
         self.assertGreater(r['tokens_guess'], 1000)
-        self.assertIn("hasn't seen this chat", r['lost'][0])
-        self.assertTrue(any('look like keys' in x for x in r['lost']) and any('very long' in x for x in r['lost']))
+        self.assertIn("doesn't automatically receive the previous conversation", r['lost'][0])
+        self.assertTrue(any('possible key' in x for x in r['lost']) and any('long message' in x for x in r['lost']))
         self.assertFalse((self.sb.SB_HOME / 'handovers').exists() and self.files())
         self.assertEqual(self.calls.count('stop'), 0)
 
@@ -241,7 +241,7 @@ class ClaudeTest(Old, Chats):
         if self.sb.IS_WIN:
             self.skipTest('Codex chats run on macOS and Linux')
         r = self.ask('start', ok=False, agents=busy, job=JOB, agent='codex', handover={'sid': SID})
-        self.assertIn('nothing was started', r['error'])
+        self.assertIn('No new chat started', r['error'])
         self.assertEqual((ends, self.files()), ([], []))
         self.ask('start', agents=busy, job=JOB, agent='codex', handover={'sid': SID, 'cut': True})
         self.assertEqual(ends, ['abcdef12', 'start'])
@@ -281,7 +281,7 @@ class ClaudeTest(Old, Chats):
         self.sb.stop_bg = stop
         self.sb.codex_launch = lambda rec, now, runner=None, wait_sid=0, jid=None: self.sb.came_before(jid) or self.ends.append('start')
         self.ask('start', agents=BUSY, job=JOB, agent='codex', handover={'sid': SID, 'cut': True})
-        self.assertEqual((seen, self.ends), ([{'ok': True, 'state': 'running'}], ['start']))
+        self.assertEqual((seen, self.ends), ([{'ok': True, 'state': 'running', 'step': 'reading'}], ['start']))
 
     def test_one_that_was_called_off_stops_nothing(self):
         self.claude_chat()
@@ -301,7 +301,7 @@ class ClaudeTest(Old, Chats):
         self.ask('start', agents=BUSY, job=JOB, agent='codex', handover={'sid': SID, 'cut': True})
         r = self.result()
         self.assertEqual((r['state'], r['stopped'], self.ends), ('error', True, ['abcdef12']), r)
-        self.assertEqual(r['error'], "Couldn't start Codex on this computer. The old chat was stopped and nothing is lost. Resume it to go on.")
+        self.assertEqual(r['error'], "Couldn't start Codex on this computer. The original chat stopped. Its history is available. Choose Resume to continue there.")
         self.assertEqual(list(self.sb.paths_q()['queue'].glob(f'{JOB}.json')), [])
         self.sb.handover_apart(SID, NOW, [])  # and it can be resumed
 
@@ -358,7 +358,7 @@ class ClaudeTest(Old, Chats):
         self.own_terminal(status='busy')
         r = self.ask('busy', sid=SID_X)
         self.assertEqual((r['live'], r['summary']), (True, 'Codex is still replying in a terminal on that computer.'))
-        self.assertIn('nothing was started', self.ask('start', ok=False, job=JOB, handover={'sid': SID_X})['error'])
+        self.assertIn('No new chat started', self.ask('start', ok=False, job=JOB, handover={'sid': SID_X})['error'])
         self.ask('start', job=JOB, handover={'sid': SID_X, 'cut': True})
         r = self.result()
         self.assertEqual((r['state'], r.get('stopped')), ('error', None), 'it cannot be stopped from here')
@@ -403,7 +403,7 @@ class ClaudeTest(Old, Chats):
         self.write(self.items_chat())
         kw = {'verb': 'start', 'job': JOB, 'handover': {'sid': SID_X}}
         r = self.sb.rpc(kw, NOW, agents=[])
-        self.assertIn('nothing changed', r['error'])
+        self.assertIn('Nothing changed', r['error'])
         self.assertEqual((self.files(), self.result()['state']), ([], 'error'))
 
     def test_an_idle_one_there_is_a_warning(self):
@@ -605,7 +605,7 @@ class LineTest(Old, Chats):
         self.gone(first)
         os.unlink(self.sb.SB_HOME / 'handovers' / f'{1:012x}' / 'chat.md')
         r = self.ask('handover', sid=second, preview=True, agent='claude')
-        self.assertTrue(any('Chat 1 of the 2' in x for x in r['lost']), r)
+        self.assertTrue(any('Chat 1 of 2' in x for x in r['lost']), r)
         for note in (None, 'My own note'):
             _, chat, got = self.switch(2 if note else 3, second, 'claude', note=note)
             self.assertIn('# Chat 1: Codex', chat)
@@ -1018,8 +1018,8 @@ class LineTest(Old, Chats):
         self.assertEqual(r['messages'], 4)
         self.assertGreater(r['tokens_guess'], 800)
         self.assertIn('The box is blue.', r['note'])
-        self.assertTrue(any('Both chats in one file' in x for x in r['carries']), r)
-        self.assertIn("hasn't seen these chats", r['lost'][0])
+        self.assertTrue(any('available messages from 2 chats' in x for x in r['carries']), r)
+        self.assertIn("doesn't automatically receive the previous conversation", r['lost'][0])
         self.assertEqual(self.ask('handover', sid=second, preview=True, same=True)['messages'], 2, 'the same chat goes on with its own')
 
     def test_pasted_text_and_output_never_become_headings_or_rules(self):
@@ -1774,6 +1774,389 @@ class NewChatTest(Old, ChatBase, Chats):
                 self.sb.agy_signed_put(True, in_file=own)
                 self.sb._agy_quiet, self.sb._agy_linux = lambda: quiet, lambda: linux
                 self.assertEqual(self.agy_now(), want)
+
+
+class MoveWholeAgentTest(Old, Chats):
+    """Issue #966: whole-chat handover across agents and native/text export+import between computers."""
+
+    def setUp(self):
+        super().setUp()
+        (self.cdir / 'projects' / 'p1').mkdir(parents=True)
+
+    def codex(self):
+        if self.sb.IS_WIN:
+            self.skipTest('Codex chats run on macOS and Linux')
+        self.sb.codex_folder_trusted = lambda *a: True
+        self.ends = []
+        self.sb.stop_bg = lambda bg: self.ends.append(bg) or self.rows.clear()
+
+    def test_whole_chat_handover_to_codex_inline_and_file(self):
+        self.claude_chat()
+        self.codex()
+        sent = []
+
+        def fake_launch(rec, now, runner=None, wait_sid=0, jid=None):
+            if self.sb.came_before(jid):
+                return {'ok': True, 'job': str(jid)}
+            sent.append(rec)
+            return {'ok': True, 'job': str(jid)}
+        self.sb.codex_launch = fake_launch
+        self.ask('start', job=JOB, agent='codex', prompt='Next step', handover={'sid': SID, 'mode': 'whole'})
+        self.assertEqual(len(sent), 1)
+        prompt = sent[0]['prompt']
+        self.assertIn('Fix the total.', prompt)
+        self.assertNotIn(WORD, prompt)
+        self.assertNotIn(KEY, prompt)
+        self.assertIn('Next step', prompt)
+        self.assertIn('\n\n    Fix the total.', prompt)
+
+    def test_whole_chat_handover_to_claude_and_acp_inline(self):
+        self.claude_chat()
+        # ACP target receives full conversation inline when under ACP_WHOLE_MAX
+        self.sb.option = lambda key: True
+        self.sb.agy_wire = lambda now: {'state': 'ok', 'can_sign_in': True}
+        acp_sent = []
+        orig_acp_start = self.sb.acp_start
+
+        def fake_acp_start(req, now):
+            if not getattr(req.get('job'), 'only', False):
+                acp_sent.append(req)
+            return {'ok': True, 'job': str(req.get('job') or JOB)}
+        self.sb.acp_start = fake_acp_start
+        self.sb.ACP_AGENTS['antigravity'].sure = lambda now, ask=True, tried=True: None
+        self.sb.ACP_AGENTS['antigravity'].pick = lambda model, effort: {}
+        self.sb.ACP_AGENTS['antigravity'].tried = lambda cwd: None
+        self.sb.acp_folder_ask = lambda who, cwd, yes: None
+        try:
+            self.ask('start', job='111122223333', agent='antigravity', prompt='Continue please',
+                     handover={'sid': SID, 'mode': 'whole'})
+        finally:
+            self.sb.acp_start = orig_acp_start
+        self.assertEqual(len(acp_sent), 1)
+        self.assertIn('Fix the total.', acp_sent[0]['prompt'])
+        self.assertTrue(acp_sent[0].get('whole_limit'))
+        self.assertNotIn(WORD, acp_sent[0]['prompt'])
+
+    def test_move_preview_claude_and_uncommitted(self):
+        self.claude_chat()
+        r = self.ask('move_preview', sid=SID, to_agent='claude')
+        self.assertEqual(r['agent'], 'claude')
+        self.assertTrue(r['native_ok'])
+        self.assertEqual(r['uncommitted'], 1)
+        self.assertGreater(r['whole_tokens'], r['summary_tokens'])
+        # Cross-agent preview has native_ok False
+        r2 = self.ask('move_preview', sid=SID, to_agent='codex')
+        self.assertFalse(r2['native_ok'])
+
+    def test_export_and_import_native_claude_jsonl_rewrites_sid_and_cwd_and_is_idempotent(self):
+        self.claude_chat()
+        dst_dir = self.root / 'destproj'
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        # Export in small chunks to verify chunking works end-to-end
+        exp1 = self.ask('export_chat', sid=SID, kind='native', offset=0, chunk_size=65536)
+        self.assertTrue(exp1['done'])
+        self.assertEqual(exp1['agent'], 'claude')
+        self.assertEqual(exp1['src_sid'], SID)
+        self.assertEqual(exp1['uncommitted'], 1)
+        # Import on destination
+        imp = self.ask('import_chat', stage='finish', kind='native', agent='claude', folder='destproj',
+                       job='abcdef012345', offset=0, data=exp1['data'], sha256=exp1['sha256'],
+                       src_sid=exp1['src_sid'], src_cwd=exp1['src_cwd'], from_label='Desk', topic='Lights')
+        self.assertEqual(imp['job'], 'abcdef012345')
+        qjob = json.loads((self.sb.paths_q()['queue'] / 'abcdef012345.json').read_text(encoding='utf-8'))
+        self.assertEqual(qjob['verb'], 'resume')
+        self.assertNotEqual(qjob['sid'], SID)
+        self.assertEqual(qjob['cwd'], str(dst_dir))
+        new_tp = Path(qjob['transcript'])
+        self.assertTrue(new_tp.is_file())
+        if os.name != 'nt':
+            self.assertEqual(new_tp.stat().st_mode & 0o777, 0o600)
+        lines = [json.loads(x) for x in new_tp.read_text(encoding='utf-8').splitlines() if x.strip()]
+        self.assertTrue(all(x['sessionId'] == qjob['sid'] for x in lines))
+        self.assertTrue(all(x['cwd'] == str(dst_dir) for x in lines))
+        # Calling import_chat again with the same job id is idempotent and does not create a second file
+        before_files = list((self.cdir / 'projects').rglob('*.jsonl'))
+        imp2 = self.ask('import_chat', stage='finish', kind='native', agent='claude', folder='destproj',
+                        job='abcdef012345', offset=0, data=exp1['data'], sha256=exp1['sha256'],
+                        src_sid=exp1['src_sid'], src_cwd=exp1['src_cwd'], topic='Lights')
+        self.assertEqual(imp2['job'], 'abcdef012345')
+        self.assertEqual(len(list((self.cdir / 'projects').rglob('*.jsonl'))), len(before_files))
+
+    def test_whole_export_preserves_middle_and_masks_it(self):
+        import base64, gzip
+        message = 'a ' * 9000 + 'middle line\nAPI_KEY=' + WORD + '\n' + 'b ' * 9000
+        self.claude_chat([user(_iso(NOW), message)])
+        exp = self.ask('export_chat', sid=SID, kind='whole_text')
+        body = gzip.decompress(base64.b64decode(exp['data'])).decode()
+        self.assertIn('middle line', body)
+        self.assertNotIn(WORD, body)
+        self.assertFalse(getattr(self.sb._CHAT_WHOLE, 'on', False))
+
+    def test_history_failure_after_queue_returns_existing_launch(self):
+        self.claude_chat()
+        exp = self.ask('export_chat', sid=SID, kind='native')
+        put = self.sb._jput
+
+        def fail_history(path, *args, **kwargs):
+            if path.name == 'info.json':
+                raise OSError('disk full')
+            return put(path, *args, **kwargs)
+
+        self.sb._jput = fail_history
+        result = self.ask('import_chat', stage='finish', kind='native', agent='claude', folder='proj',
+                          job=JOB, data=exp['data'], sha256=exp['sha256'], src_sid=SID, src_cwd=self.cwd)
+        self.assertEqual(result['job'], JOB)
+        self.assertTrue((self.sb.paths_q()['queue'] / f'{JOB}.json').exists())
+
+    def test_expired_resume_removes_only_unstarted_import(self):
+        source = self.claude_chat()
+        exp = self.ask('export_chat', sid=SID, kind='native')
+        self.ask('import_chat', kind='native', agent='claude', folder='proj', job=JOB, data=exp['data'],
+                 sha256=exp['sha256'], src_sid=SID, src_cwd=self.cwd)
+        q = self.sb.paths_q()['queue']
+        dest = Path(self.sb._jget(q / f'{JOB}.json')['transcript'])
+        self.sb._expire_job(q, JOB, 'expired', NOW)
+        self.sb.handover_tidy(NOW)
+        self.assertFalse(dest.exists())
+        self.assertTrue(Path(source).exists())
+        self.assertFalse((self.sb._handover_dir(JOB) / 'info.json').exists())
+
+    def test_export_cleanup_ignores_unrelated_directories_and_links(self):
+        root = self.sb._exports_dir()
+        unrelated = root / 'unrelated'
+        unrelated.mkdir()
+        other = root / '123456789abc'
+        other.mkdir()
+        (other / 'notes').write_text('mine')
+        self.sb._exports_tidy(time.time() + 7200)
+        self.assertTrue(unrelated.exists())
+        self.assertTrue((other / 'notes').exists())
+        if os.name != 'nt':
+            root.rename(root.with_name('original'))
+            root.symlink_to(self.root, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                self.sb._exports_dir('123456789abc')
+
+    def test_import_chat_rejects_bad_sha_and_cleans_up_on_error(self):
+        self.claude_chat()
+        (self.root / 'destproj').mkdir(parents=True, exist_ok=True)
+        exp = self.ask('export_chat', sid=SID, kind='native', offset=0)
+        r = self.ask('import_chat', ok=False, stage='finish', kind='native', agent='claude', folder='destproj',
+                     job='fedcba543210', offset=0, data=exp['data'], sha256='0' * 64,
+                     src_sid=SID, src_cwd=exp['src_cwd'])
+        self.assertIn('damaged', r['error'])
+        part = self.sb._handover_dir('fedcba543210') / 'import.gz.part'
+        self.assertFalse(part.exists())
+        part.write_bytes(b'partial')
+        self.sb.handover_tidy(part.stat().st_mtime + self.sb.MOVE_EXPORT_TTL + 1)
+        self.assertFalse(part.exists())
+
+    def test_export_and_import_native_codex_rollout(self):
+        self.codex()
+        self.sb.signed_in_now = lambda *a: True
+        cwd = str(self.root / 'proj')
+        dst_dir = self.root / 'destcx'
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        cx = self.sb.codex_accounts()[0]
+        codex_home = Path(cx['home'])
+        rollout = codex_home / 'sessions' / '2026' / '12' / '01' / f'rollout-2026-12-01T00-00-01-{SID_X}.jsonl'
+        rollout.parent.mkdir(parents=True, exist_ok=True)
+        rollout.write_text('\n'.join(json.dumps(x) for x in (
+            meta(SID_X, cwd), msg('user', 'Check the build'), msg('assistant', 'Build is green.')
+        )) + '\n', encoding='utf-8')
+        exp = self.ask('export_chat', sid=SID_X, kind='native', offset=0)
+        self.assertEqual(exp['agent'], 'codex')
+        self.assertTrue(exp['done'])
+        launched, trusted = [], []
+        self.sb.codex_folder_trusted = lambda *a: bool(trusted)
+        self.sb.codex_trust_folder = lambda home, folder: trusted.append(folder)
+        self.sb.codex_launch = lambda rec, now, runner=None, wait_sid=0, jid=None: (launched.append(rec), {'ok': True, 'job': jid})[1]
+        imp = self.ask('import_chat', stage='finish', kind='native', agent='codex', account=cx['id'], folder='destcx',
+                       job='a1b2c3d4e5f6', offset=0, data=exp['data'], sha256=exp['sha256'],
+                       src_sid=SID_X, src_cwd=cwd, topic='Build')
+        self.assertEqual(imp['job'], 'a1b2c3d4e5f6')
+        self.assertEqual(trusted, [str(dst_dir)])
+        self.assertEqual(len(launched), 1)
+        new_sid = launched[0]['resume']
+        self.assertNotEqual(new_sid, SID_X)
+        self.assertEqual(launched[0]['cwd'], str(dst_dir))
+        found = list((codex_home / 'sessions').rglob(f'*{new_sid}.jsonl'))
+        self.assertEqual(len(found), 1)
+        first_line = json.loads(found[0].read_text(encoding='utf-8').splitlines()[0])
+        self.assertEqual(first_line['payload']['id'], new_sid)
+        self.assertEqual(first_line['payload']['cwd'], str(dst_dir))
+
+    def test_import_chat_gzip_cap_and_corrupt_streams(self):
+        import base64, gzip
+        self.claude_chat()
+        # Incremental gzip cap blocks compressed bombs without unpacking past the limit
+        bomb_gz = gzip.compress(b'A' * (300 * 1024))
+        p = self.root / 'bomb.gz'
+        p.write_bytes(bomb_gz)
+        with self.assertRaisesRegex(ValueError, 'too large'):
+            self.sb._gunzip_file_capped(p, 64 * 1024)
+        # Truncated gzip (EOFError) and corrupt zlib bytes (zlib.error) both fail cleanly
+        trunc = self.root / 'trunc.gz'
+        trunc.write_bytes(bomb_gz[:-12])
+        with self.assertRaisesRegex(ValueError, 'could not be unpacked'):
+            self.sb._gunzip_file_capped(trunc, 512 * 1024)
+        bad = self.root / 'bad.gz'
+        bad.write_bytes(b'\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03' + b'\xff' * 40)
+        with self.assertRaisesRegex(ValueError, 'could not be unpacked'):
+            self.sb._gunzip_file_capped(bad, 512 * 1024)
+        # End-to-end import_chat refuses corrupt gzip cleanly
+        (self.root / 'destbomb').mkdir(parents=True, exist_ok=True)
+        r = self.ask('import_chat', ok=False, stage='finish', kind='whole_text', agent='claude', folder='destbomb',
+                     job='bb1122334455', offset=0, data=base64.b64encode(trunc.read_bytes()).decode('ascii'))
+        self.assertIn('could not be unpacked', r['error'])
+
+    def test_export_chat_immutable_snapshot_and_cleanup(self):
+        import base64, gzip, hashlib
+        p = Path(self.claude_chat())
+        # Grow transcript past 64 KB compressed so export spans multiple chunks
+        filler = [dict(user(_iso(NOW - 400 + i), f'entry {i} ' + os.urandom(90).hex()), cwd=self.cwd, sessionId=SID)
+                  for i in range(600)]
+        with open(p, 'a', encoding='utf-8') as f:
+            for row in filler:
+                f.write(json.dumps(row) + '\n')
+        exp1 = self.ask('export_chat', sid=SID, kind='native', offset=0, chunk_size=65536)
+        self.assertFalse(exp1['done'])
+        eid = exp1['export_id']
+        self.assertTrue(eid)
+        # Mutate the live transcript after chunk 1
+        with open(p, 'a', encoding='utf-8') as f:
+            f.write(json.dumps(dict(user(_iso(NOW), 'appended during transfer'), cwd=self.cwd, sessionId=SID)) + '\n')
+        parts = [base64.b64decode(exp1['data'])]
+        cur = exp1
+        while not cur['done']:
+            cur = self.ask('export_chat', export_id=eid, offset=cur['next_offset'], chunk_size=65536)
+            parts.append(base64.b64decode(cur['data']))
+        raw = gzip.decompress(b''.join(parts))
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), exp1['sha256'])
+        self.assertNotIn(b'appended during transfer', raw)
+        # Cleanup deletes the export snapshot directory
+        self.assertTrue((self.sb.SB_HOME / 'exports' / eid).is_dir())
+        self.ask('export_chat', export_id=eid, cleanup=True)
+        self.assertFalse((self.sb.SB_HOME / 'exports' / eid).exists())
+        # Expiry tidy removes stale snapshots
+        stale = self.sb.SB_HOME / 'exports' / 'ab12cd34ef56'
+        stale.mkdir(parents=True, exist_ok=True)
+        self.sb._jput(stale / 'meta.json', {'export_id': stale.name, 'created': NOW - self.sb.MOVE_EXPORT_TTL - 10})
+        self.sb._exports_tidy(NOW)
+        self.assertFalse(stale.exists())
+
+    def test_rewrite_codex_jsonl_preserves_parent_ids_and_rejects_mismatch(self):
+        parent_sid = '11111111-2222-4333-8444-555555555555'
+        new_sid = '99999999-8888-4777-8666-555555555555'
+        cwd, dst = str(self.root / 'proj'), str(self.root / 'dest')
+        raw = ('\n'.join(json.dumps(x) for x in (
+            meta(parent_sid, cwd),
+            meta(SID_X, cwd),
+            msg('user', 'Keep going'),
+        )) + '\n').encode('utf-8')
+        rewritten = self.sb._rewrite_codex_jsonl(raw, SID_X, new_sid, cwd, dst)
+        lines = [json.loads(x) for x in rewritten.decode('utf-8').splitlines() if x.strip()]
+        self.assertEqual(lines[0]['payload']['id'], parent_sid, 'ancestor session_meta id must stay intact')
+        self.assertEqual(lines[1]['payload']['id'], new_sid)
+        self.assertEqual(lines[1]['payload']['cwd'], dst)
+        # Missing source id or no match in file must be rejected
+        with self.assertRaises(ValueError):
+            self.sb._rewrite_codex_jsonl(raw, '00000000-0000-4000-8000-000000000000', new_sid, cwd, dst)
+        with self.assertRaises(ValueError):
+            self.sb._rewrite_codex_jsonl(raw, '', new_sid, cwd, dst)
+
+    def test_export_chat_native_refuses_wrong_expect_agent(self):
+        self.codex()
+        cwd = str(self.root / 'proj')
+        cx = self.sb.codex_accounts()[0]
+        rollout = Path(cx['home']) / 'sessions' / '2026' / '12' / '01' / f'rollout-2026-12-01T00-00-01-{SID_X}.jsonl'
+        rollout.parent.mkdir(parents=True, exist_ok=True)
+        rollout.write_text('\n'.join(json.dumps(x) for x in (meta(SID_X, cwd), msg('user', 'Hi'))) + '\n', encoding='utf-8')
+        r = self.ask('export_chat', ok=False, sid=SID_X, kind='native', expect_agent='claude')
+        self.assertEqual(r.get('need'), 'native_unsupported')
+
+    def test_codex_launch_timeout_is_not_a_refusal(self):
+        import subprocess
+        self.codex()
+        self.sb.signed_in_now = lambda *a: True
+
+        def timeout(*a, **kw):
+            raise subprocess.TimeoutExpired('tmux', 20)
+
+        self.sb.codex_launch({'account': 'personal', 'cwd': self.cwd, 'opts': {}, 'prompt': 'hello'},
+                             NOW, runner=timeout, jid=JOB)
+        result = self.sb._jget(self.sb.paths_q()['queue'] / f'{JOB}.result.json')
+        self.assertTrue(result['unclear'])
+        self.assertFalse(result.get('unstarted'))
+
+    def test_folder_check_uses_selected_claude_account(self):
+        (self.home / 'outside').mkdir()
+        self.sb.resolve_account = lambda asked, cwd: asked
+        self.sb.trust_state = lambda p: 'yes' if self.sb.current_account() == 'default' else 'no'
+        check = self.ask('folder_check', agent='claude', folder='~/outside', account='work')
+        self.assertEqual(check['trust'], 'no')
+        self.assertEqual(self.sb.current_account(), 'default')
+
+    def test_folder_check_per_agent_codex_vs_claude(self):
+        self.codex()
+        outside = self.home / 'outside_proj'
+        outside.mkdir(parents=True, exist_ok=True)
+        # Even if Claude already trusts the folder, Codex check still asks
+        self.sb.trust_state = lambda p: 'yes'
+        r_claude = self.ask('folder_check', folder='~/outside_proj', agent='claude')
+        self.assertEqual(r_claude['trust'], 'yes')
+        r_codex = self.ask('folder_check', folder='~/outside_proj', agent='codex')
+        self.assertEqual(r_codex['agent'], 'codex')
+        self.assertEqual(r_codex['trust'], 'ask')
+
+    def test_long_claude_project_path_returns_native_unsupported(self):
+        self.claude_chat()
+        segs = ['a' * 50, 'b' * 50, 'c' * 50, 'd' * 50, 'e' * 50]
+        deep = self.root.joinpath(*segs)
+        deep.mkdir(parents=True, exist_ok=True)
+        self.assertIsNone(self.sb._claude_project_slug(deep))
+        exp = self.ask('export_chat', sid=SID, kind='native', offset=0)
+        rel = '/'.join(segs)
+        r = self.ask('import_chat', ok=False, stage='finish', kind='native', agent='claude', folder=rel,
+                     job='cc1122334455', offset=0, data=exp['data'], sha256=exp['sha256'],
+                     src_sid=SID, src_cwd=exp['src_cwd'])
+        self.assertEqual(r.get('need'), 'native_unsupported', r)
+        self.assertFalse((self.sb._handover_dir('cc1122334455') / 'info.json').exists())
+
+    def test_import_chat_cleanup_only_when_surely_unstarted(self):
+        self.codex()
+        self.sb.signed_in_now = lambda *a: True
+        cwd = str(self.root / 'proj')
+        (self.root / 'destcx2').mkdir(parents=True, exist_ok=True)
+        cx = self.sb.codex_accounts()[0]
+        codex_home = Path(cx['home'])
+        rollout = codex_home / 'sessions' / '2026' / '12' / '01' / f'rollout-2026-12-01T00-00-01-{SID_X}.jsonl'
+        rollout.parent.mkdir(parents=True, exist_ok=True)
+        rollout.write_text('\n'.join(json.dumps(x) for x in (meta(SID_X, cwd), msg('user', 'Hi'))) + '\n', encoding='utf-8')
+        exp = self.ask('export_chat', sid=SID_X, kind='native', offset=0)
+        before = set((codex_home / 'sessions').rglob('*.jsonl'))
+        # Case 1: launch fails before claiming .start -> neither rollout file nor info.json left behind
+        def fail_before(rec, now, runner=None, wait_sid=0, jid=None):
+            raise ValueError('bad option')
+        self.sb.codex_launch = fail_before
+        self.ask('import_chat', ok=False, stage='finish', kind='native', agent='codex', account=cx['id'],
+                 folder='destcx2', job='dd1122334455', offset=0, data=exp['data'], sha256=exp['sha256'],
+                 src_sid=SID_X, src_cwd=cwd)
+        self.assertEqual(set((codex_home / 'sessions').rglob('*.jsonl')), before)
+        self.assertFalse((self.sb._handover_dir('dd1122334455') / 'info.json').exists())
+        # Case 2: launch claims .start and then raises an unclear error -> created rollout file is NOT removed
+        def fail_unclear(rec, now, runner=None, wait_sid=0, jid=None):
+            self.sb._jput(self.sb.paths_q()['queue'] / f'{jid}.result.json', {'state': 'error', 'unclear': True})
+            (self.sb.paths_q()['queue'] / f'{jid}.start').write_text('start')
+            raise RuntimeError('lost contact after launch')
+        self.sb.codex_launch = fail_unclear
+        result = self.sb.rpc_import_chat({'stage': 'finish', 'kind': 'native', 'agent': 'codex', 'account': cx['id'],
+                                     'folder': 'destcx2', 'job': 'ee1122334455', 'offset': 0, 'data': exp['data'],
+                                     'sha256': exp['sha256'], 'src_sid': SID_X, 'src_cwd': cwd}, NOW)
+        self.assertEqual(result['job'], 'ee1122334455')
+        after = set((codex_home / 'sessions').rglob('*.jsonl'))
+        self.assertEqual(len(after - before), 1, 'file whose chat may have started must never be deleted')
+        self.assertFalse((self.sb._handover_dir('ee1122334455') / 'info.json').exists())
 
 
 if __name__ == '__main__':

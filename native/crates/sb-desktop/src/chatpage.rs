@@ -33,9 +33,9 @@ const CALM_LOOKS: u32 = 8;
 const JOB_LOOKS: u32 = 150;
 const COLUMN: f32 = 760.;
 /// Said over a box with more than is written down (typed.rs), as soon as it has.
-const TOO_LONG: &str = "This text is too long to be kept. It's lost if you quit Switchboard before you send it.";
+const TOO_LONG: &str = "This draft is too long to save. Copy it somewhere safe before quitting Switchboard.";
 /// While a sleeping chat starts.
-const STARTING: &str = "It's starting. What you type goes into its box when it's awake.";
+const STARTING: &str = "The chat is starting. Your text will appear in the message box when it's ready.";
 
 /// Above the messages while the find bar is open, so it covers none for good.
 const UNDER_BAR: f32 = 52.;
@@ -316,7 +316,7 @@ impl ChatPage {
             return if r.going { Some(STARTING.into()) } else { r.no_message.map(str::to_string) };
         }
         if !self.asks.is_empty() || self.asking(cx) {
-            return Some("Answer its question first.".into());
+            return Some("Answer the chat's question before sending another message.".into());
         }
         None
     }
@@ -496,7 +496,11 @@ impl ChatPage {
             for (n, row) in self.page.rows().iter().enumerate() {
                 let n = n as i64 * PARTS;
                 match row {
-                    Row::You(t) | Row::Said(t) | Row::Thought(t) | Row::Note { text: t, .. } => hay.text(n + TEXT, t),
+                    Row::You(t)
+                    | Row::Said(t)
+                    | Row::Thought(t)
+                    | Row::Pasted { text: t, .. }
+                    | Row::Note { text: t, .. } => hay.text(n + TEXT, t),
                     Row::Tool { what, cmd, out, .. } => {
                         hay.text(n + TEXT, first_line(what));
                         // (the command is often the line itself)
@@ -628,7 +632,7 @@ impl ChatPage {
             return;
         }
         if self.typed.trim().chars().count() > talk::SAY_MAX {
-            self.error = Some(format!("This message is too long. {} characters is the most.", talk::SAY_MAX));
+            self.error = Some(format!("Shorten your message to {} characters or fewer.", talk::SAY_MAX));
             return cx.notify();
         }
         if self.rest.as_ref().is_some_and(|r| r.ask) && !self.typed.trim().is_empty() {
@@ -732,7 +736,7 @@ impl ChatPage {
     fn was_sent(&mut self, id: &str, how: Outcome, cx: &mut Context<Self>) {
         if let Some((text, why)) = self.page.sent(id, how) {
             self.give_back(&text, cx);
-            self.error = Some(format!("Not sent. {why}"));
+            self.error = Some(format!("Your message wasn't sent. {why} Check the message and try again."));
         }
         self.drop_settled(cx);
         self.read(cx);
@@ -758,16 +762,20 @@ impl ChatPage {
         let (m, sid) = (self.machine.clone(), self.sid.clone());
         cx.spawn(async move |this, cx| {
             let res = cx.background_executor().spawn(async move { core.interrupt(&m, &sid) }).await;
-            let _ = this.update(cx, |p, cx| {
-                p.stopping = false;
-                match talk::outcome(&res) {
-                    Outcome::Done => {}
-                    Outcome::Refused(why) => p.error = Some(why),
-                    Outcome::Unsure => p.error = Some("Switchboard can't tell if it stopped.".into()),
-                }
-                p.read(cx);
-                cx.notify();
-            });
+            let _ =
+                this.update(cx, |p, cx| {
+                    p.stopping = false;
+                    match talk::outcome(&res) {
+                        Outcome::Done => {}
+                        Outcome::Refused(why) => p.error = Some(why),
+                        Outcome::Unsure => p.error = Some(
+                            "Switchboard couldn't confirm that the chat stopped. Check the chat before trying again."
+                                .into(),
+                        ),
+                    }
+                    p.read(cx);
+                    cx.notify();
+                });
         })
         .detach();
         cx.notify();
@@ -1042,13 +1050,16 @@ impl ChatPage {
                     );
                 }
                 if buttons.is_empty() {
-                    row = row.child(small(t, "This version can't answer it. Update Switchboard here."));
+                    row = row.child(small(
+                        t,
+                        "This version of Switchboard can't answer this question. Update the app on this computer.",
+                    ));
                 }
             }
         }
         let trouble = match how {
             Some(Answer::Unsure) => {
-                Some("Switchboard can't tell if your answer arrived. The same answer again counts once.".to_string())
+                Some("Switchboard couldn't confirm your answer. You can send the same answer again. It will only count once.".to_string())
             }
             Some(Answer::Refused(why)) => Some(why.clone()),
             _ => None,
@@ -1113,7 +1124,7 @@ impl ChatPage {
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.send_again(cx))),
                         )
                         .child(
-                            ui::ghost(t, "chat-back", Some("Put it back in the box"), None)
+                            ui::ghost(t, "chat-back", Some("Restore message to draft"), None)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.back_to_box(cx))),
                         )
                     }),
@@ -1135,7 +1146,7 @@ impl ChatPage {
         for (n, row) in rows.iter().enumerate() {
             let part = n as i64 * PARTS + TEXT;
             col = match row {
-                Row::You(text) => col.child(self.you(t, self.marked(t, part, text))),
+                Row::You(text) | Row::Pasted { text, .. } => col.child(self.you(t, self.marked(t, part, text))),
                 Row::Said(text) => {
                     let copy = text.to_string();
                     col.child(
@@ -1190,14 +1201,14 @@ impl ChatPage {
             col = col.child(self.card(t, r, cx));
         }
         if self.asks.is_empty() && self.asking(cx) {
-            col = col.child(small(t, self.asks_why.clone().unwrap_or_else(|| "It asks something. Loading it.".into())));
+            col = col.child(small(t, self.asks_why.clone().unwrap_or_else(|| "Loading the chat's question".into())));
         }
         for s in self.page.out().iter().filter(|s| !s.seen) {
             col = col.child(self.on_its_way(t, s, cx));
         }
         if self.page.is_empty() {
             let word = match &self.read_error {
-                _ if self.page.loaded => "Nothing here yet. Write to it below.".to_string(),
+                _ if self.page.loaded => "No messages yet. Send a message to get started.".to_string(),
                 Some(e) => e.clone(),
                 None => "Loading the chat".to_string(),
             };
@@ -1214,9 +1225,11 @@ impl ChatPage {
             (_, Some(e), _) => Some((e.clone(), t.bad)),
             (Some(b), _, _) => Some((b.clone(), t.dim)),
             (_, _, Some(e)) if self.page.loaded => Some((e.clone(), t.bad)),
-            _ if self.working(cx) => {
-                Some(("What you send waits until this answer is done. Stop ends it first.".to_string(), t.dim))
-            }
+            _ if self.working(cx) => Some((
+                "Your message will wait until the current reply finishes. Choose Stop to end that reply now."
+                    .to_string(),
+                t.dim,
+            )),
             _ => None,
         };
         // A sleeping chat: what stands in a message's way is said once there is one, and with none the button starts it.
@@ -1501,15 +1514,19 @@ mod tests {
             p.typed = "more".into();
             p.was_sent(&id, Outcome::Refused("No.".into()), cx);
             assert!(p.page.out().is_empty());
-            assert_eq!((p.typed.as_str(), p.error.as_deref()), ("hello\n\nmore", Some("Not sent. No.")));
+            assert_eq!(
+                (p.typed.as_str(), p.error.as_deref()),
+                ("hello\n\nmore", Some("Your message wasn't sent. No. Check the message and try again."))
+            );
         });
     }
 
     #[gpui::test]
     fn nothing_goes_to_a_computer_that_is_away_or_past_a_question(cx: &mut TestAppContext) {
-        for (online, status, why) in
-            [(false, "idle", talk::computer_away("Studio")), (true, "waiting", "Answer its question first.".into())]
-        {
+        for (online, status, why) in [
+            (false, "idle", talk::computer_away("Studio")),
+            (true, "waiting", "Answer the chat's question before sending another message.".into()),
+        ] {
             let p = page(online, status, cx);
             p.update(cx, |p, cx| {
                 assert_eq!(p.blocked(cx), Some(why));
@@ -1582,7 +1599,10 @@ mod tests {
         cx.run_until_parked();
         p.update(cx, |p, _| {
             assert!(p.page.out().is_empty());
-            assert_eq!((p.typed.as_str(), p.error.as_deref()), ("hello", Some("Not sent. No.")));
+            assert_eq!(
+                (p.typed.as_str(), p.error.as_deref()),
+                ("hello", Some("Your message wasn't sent. No. Check the message and try again."))
+            );
         });
         assert!(app.update(cx, |a, _| a.settings.unsent.is_empty()));
         // so long ago that the computer may take the id again: it goes back to the box

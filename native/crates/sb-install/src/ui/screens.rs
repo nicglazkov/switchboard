@@ -12,7 +12,6 @@ use gpui::{
 use super::theme::{BRAND, NUM, R_CARD, R_CTRL, Theme, UI, mix};
 use super::{Installer, RowState, Screen};
 use crate::brand::NAME;
-use crate::flow::lowercase_first;
 use crate::record::Choice;
 use crate::version::Kind;
 
@@ -22,22 +21,18 @@ const FOOTER: f32 = 68.;
 
 /// The tour: screenshot (packaging/tour), title, one line.
 const TOUR: [(&str, &str, &str); 4] = [
-    (
-        "1-board",
-        "Every chat on one board",
-        "Chats from all your computers, in columns by what they need: you, work, or nothing.",
-    ),
+    ("1-board", "Every chat on one board", "See which chats need you, which are working and which have finished."),
     (
         "2-inspector",
-        "Know what picking up a chat costs",
-        "Each chat shows what resuming it would read again, and offers a fresh start from its summary when that's cheaper.",
+        "See what it costs to resume a chat",
+        "See how much of the chat your agent would read again. When it costs less, you can start a new chat from a summary.",
     ),
     (
         "3-new",
         "Start a chat on any computer",
-        "Pick the computer, the folder and the model, and Claude Code starts there.",
+        "Choose a computer, a folder, an agent and a model. The chat runs on that computer.",
     ),
-    ("4-history", "Find any chat again", "Search every chat by name, folder or prompt, and reopen it where it ran."),
+    ("4-history", "Find a chat", "Search by chat name, folder or prompt. Reopen a chat on the computer where it ran."),
 ];
 
 impl Render for Installer {
@@ -377,7 +372,7 @@ impl Installer {
                 let downgrade = self.setup.as_ref().is_ok_and(|s| matches!(s.kind, Kind::Downgrade { .. }));
                 if installed {
                     left.push(
-                        quiet(t, "to-uninstall", "Uninstall")
+                        quiet(t, "to-uninstall", "Review uninstall options")
                             .on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.go(Screen::Uninstall, cx)))
                             .into_any_element(),
                     );
@@ -393,7 +388,15 @@ impl Installer {
                                 .into_any_element(),
                         );
                     }
-                    let label = if update { "Update" } else { "Continue" };
+                    let label = if !update {
+                        "Take the tour"
+                    } else if self.setup.as_ref().is_ok_and(|s| !s.chosen_before()) {
+                        "Review installation options"
+                    } else if self.setup.as_ref().is_ok_and(|s| matches!(s.kind, Kind::Reinstall)) {
+                        "Reinstall"
+                    } else {
+                        "Update"
+                    };
                     let go = primary(t, "continue", label);
                     let go = if update {
                         go.on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.after_tour(cx)))
@@ -406,8 +409,20 @@ impl Installer {
             Screen::Tour(i) => {
                 let i = *i;
                 left.push(self.dots(t, i, cx));
+                let chosen = self.setup.as_ref().is_ok_and(|s| s.chosen_before());
+                let reinstall = self.setup.as_ref().is_ok_and(|s| matches!(s.kind, Kind::Reinstall));
+                let is_update = self.setup.as_ref().is_ok_and(|s| s.is_update());
+                let skip_label = if !chosen {
+                    "Skip to options"
+                } else if reinstall {
+                    "Skip and reinstall"
+                } else if is_update {
+                    "Skip and update"
+                } else {
+                    "Skip and install"
+                };
                 right.push(
-                    quiet(t, "skip", "Skip the tour")
+                    quiet(t, "skip", skip_label)
                         .on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.after_tour(cx)))
                         .into_any_element(),
                 );
@@ -419,8 +434,19 @@ impl Installer {
                         .into_any_element(),
                 );
                 let last = i + 1 == TOUR.len();
+                let next_label = if !last {
+                    "Next"
+                } else if !chosen {
+                    "Review installation options"
+                } else if reinstall {
+                    "Reinstall"
+                } else if is_update {
+                    "Update"
+                } else {
+                    "Install"
+                };
                 right.push(
-                    primary(t, "next", if last { "Continue" } else { "Next" })
+                    primary(t, "next", next_label)
                         .on_click(cx.listener(
                             move |v, _: &ClickEvent, _, cx| {
                                 if last { v.after_tour(cx) } else { v.go(Screen::Tour(i + 1), cx) }
@@ -440,7 +466,13 @@ impl Installer {
                         .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.go(back.clone(), cx)))
                         .into_any_element(),
                 );
-                let label = if self.setup.as_ref().is_ok_and(|s| s.is_update()) { "Update" } else { "Install" };
+                let label = if self.setup.as_ref().is_ok_and(|s| matches!(s.kind, Kind::Reinstall)) {
+                    "Reinstall"
+                } else if self.setup.as_ref().is_ok_and(|s| s.is_update()) {
+                    "Update"
+                } else {
+                    "Install"
+                };
                 right.push(
                     primary(t, "install", label)
                         .on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.start_install(cx)))
@@ -453,7 +485,7 @@ impl Installer {
                         .text_size(px(12.5))
                         .text_color(t.faint)
                         .child(if self.closing {
-                            "Closing as soon as it's safe to stop."
+                            "The installer will close when it's safe to stop."
                         } else {
                             "Keep this window open until it finishes."
                         })
@@ -461,8 +493,15 @@ impl Installer {
                 );
             }
             Screen::Done => {
+                let done_label = if self.uninstalling {
+                    "Close uninstaller"
+                } else if self.open_after {
+                    "Open Switchboard"
+                } else {
+                    "Close installer"
+                };
                 right.push(
-                    primary(t, "done", "Done")
+                    primary(t, "done", done_label)
                         .on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.finish(cx)))
                         .into_any_element(),
                 );
@@ -478,7 +517,7 @@ impl Installer {
                         .into_any_element(),
                 );
                 right.push(
-                    danger(t, "uninstall", "Uninstall")
+                    danger(t, "uninstall", format!("Uninstall {NAME}"))
                         .on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.start_uninstall(cx)))
                         .into_any_element(),
                 );
@@ -548,7 +587,7 @@ impl Installer {
                             t,
                             "info",
                             t.accent,
-                            format!("To update, download {NAME} again from its home page."),
+                            format!("Download the latest installer from the {NAME} website."),
                             vec![crate::brand::HOMEPAGE.to_string()],
                         )
                         .px(px(16.)),
@@ -558,18 +597,16 @@ impl Installer {
         }
         let update = s.installed.is_some();
         let lead = if update {
-            "Your settings, chats and choices stay as they are. Only the app is replaced.".to_string()
+            format!("Your chats and settings stay as they are. {NAME} keeps your previous installation choices.")
         } else {
-            format!(
-                "{NAME} puts every Claude Code chat from all of your computers on one board, so you can see which ones need you."
-            )
+            "See your coding chats from all your computers in one place. See which chats need an answer and which are still working.".to_string()
         };
         let place = if update && s.why_dir.is_none() {
             format!("Replaces the copy in {}", s.dir.label)
         } else {
-            format!("Installs into {}", s.dir.label)
+            format!("Installs in {}", s.dir.label)
         };
-        let mut more: Vec<String> = s.why_dir.iter().map(|w| format!("{w}.")).collect();
+        let mut more: Vec<String> = s.why_dir.iter().cloned().collect();
         more.push(s.dest.display().to_string());
         let mut facts = vec![
             fact(t, "folder", t.accent, place, more),
@@ -577,20 +614,24 @@ impl Installer {
                 t,
                 "lock",
                 t.warm,
-                "No admin password, and nothing else is installed".into(),
+                "You don't need an administrator password.".into(),
                 self.p.also_adds().into_iter().collect(),
             ),
         ];
         // A warning needs the room, and the options screen asks about the choices anyway.
-        if !update && s.warnings.is_empty() {
+        if !update && !s.chosen_before() && s.warnings.is_empty() {
             let names: Vec<&str> = self.p.choices().iter().map(|c| c.phrase()).collect();
-            facts.push(fact(
-                t,
-                "user",
-                t.ink2,
-                format!("{} start off", names.join(" and ")),
-                vec!["You choose after the tour.".into()],
-            ));
+            let off_line = if names.len() == 1 {
+                format!("{} is off.", names[0])
+            } else {
+                format!("{} are off.", names.join(" and "))
+            };
+            let turn_on = if names.len() == 1 {
+                "You can turn it on after the tour."
+            } else {
+                "You can turn them on after the tour."
+            };
+            facts.push(fact(t, "user", t.ink2, off_line, vec![turn_on.into()]));
         }
         for w in &s.warnings {
             // The first sentence says what is wrong, the rest what fixes it.
@@ -601,7 +642,13 @@ impl Installer {
             facts.push(fact(t, "warn", t.cold, line, more));
         }
         if s.running {
-            facts.push(fact(t, "warn", t.cold, format!("{NAME} is open. It will be asked to quit first."), vec![]));
+            facts.push(fact(
+                t,
+                "warn",
+                t.cold,
+                format!("{NAME} is open. The installer will ask it to quit before replacing it."),
+                vec![],
+            ));
         }
         div()
             .flex()
@@ -676,27 +723,16 @@ impl Installer {
                 },
             )));
         }
-        let count = match offered.len() {
-            1 => "One choice, off unless you turn it on".to_string(),
-            2 => "Two choices, both off unless you turn them on".to_string(),
-            n => format!("{n} choices, all off unless you turn them on"),
-        };
         let place = match &s.why_dir {
-            Some(why) => format!("It goes in {}, since {}.", s.dir.label, lowercase_first(why)),
-            None => format!("It goes in {}.", s.dir.label),
+            Some(why) => format!("{NAME} will be installed in {}. {why}", s.dir.label),
+            None => format!("{NAME} will be installed in {}.", s.dir.label),
         };
         div()
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(title(t, count))
-            .child(sub(
-                t,
-                format!(
-                    "These are asked once. Later updates leave them as you set them, and you can change them any time in {}.",
-                    self.p.settings_app()
-                ),
-            ))
+            .child(title(t, "Installation options"))
+            .child(sub(t, "These options start off. Updates keep your choices. You can change them later."))
             .child(div().mt(px(12.)).child(rows))
             .child(
                 div()
@@ -717,6 +753,7 @@ impl Installer {
         } else {
             match self.setup.as_ref().map(|s| (&s.kind, &s.version)) {
                 Ok((Kind::Update { .. } | Kind::Unknown, v)) => format!("Updating {NAME} to {v}"),
+                Ok((Kind::Reinstall, v)) => format!("Reinstalling {NAME} {v}"),
                 Ok((_, v)) => format!("Installing {NAME} {v}"),
                 Err(_) => format!("Installing {NAME}"),
             }
@@ -790,21 +827,31 @@ impl Installer {
                 .child(div().flex().items_center().gap(px(10.)).child(icon("warn", 17., t.cold)).child(
                     div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(format!("{NAME} didn't quit")),
                 ))
-                .child(div().text_size(px(13.)).line_height(relative(1.45)).text_color(t.ink2).child(
-                    "It may be waiting on something, such as a question it asked. Switch to it and quit it, or \
-                         stop it now. Stopping it closes it without asking.",
-                ))
+                .child(div().text_size(px(13.)).line_height(relative(1.45)).text_color(t.ink2).child(format!(
+                    "Switch to {NAME} and check for an open question. Quit the app there, or force it to quit here. \
+                     You may lose unsaved work if you force it to quit."
+                )))
                 .child(
                     div()
                         .flex()
                         .gap(px(10.))
                         .child(
-                            danger(t, "force", "Stop it now")
+                            danger(t, "force", format!("Force quit {NAME}"))
                                 .on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.answer_force(true, cx))),
                         )
                         .child(
-                            secondary(t, "noforce", "Cancel")
-                                .on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.answer_force(false, cx))),
+                            secondary(
+                                t,
+                                "noforce",
+                                if self.uninstalling {
+                                    "Cancel uninstall"
+                                } else if self.setup.as_ref().is_ok_and(|s| s.is_update()) {
+                                    "Cancel update"
+                                } else {
+                                    "Cancel installation"
+                                },
+                            )
+                            .on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.answer_force(false, cx))),
                         ),
                 )
         });
@@ -825,7 +872,7 @@ impl Installer {
             (
                 format!("{NAME} is uninstalled"),
                 if kept {
-                    "Your settings are kept, so installing it again picks up where you left off.".to_string()
+                    "Your settings are saved for the next install.".to_string()
                 } else {
                     "Your settings were removed too.".to_string()
                 },
@@ -834,11 +881,11 @@ impl Installer {
             match &self.setup {
                 Ok(s) => (
                     match &s.kind {
-                        Kind::Update { .. } | Kind::Unknown => format!("{NAME} is updated to {}", s.version),
+                        Kind::Update { .. } | Kind::Unknown => format!("{NAME} {} is installed", s.version),
                         Kind::Reinstall => format!("{NAME} {} is reinstalled", s.version),
                         _ => format!("{NAME} is installed"),
                     },
-                    format!("It's in {}.", s.dir.label),
+                    format!("Installed in {}.", s.dir.label),
                 ),
                 Err(e) => (String::new(), e.clone()),
             }
@@ -867,8 +914,8 @@ impl Installer {
                     t,
                     "open-now",
                     "chev",
-                    &format!("Open {NAME} now"),
-                    "Starts it once this window closes.",
+                    &format!("Open {NAME} when I finish"),
+                    "Opens the app once. This choice sends nothing to anyone and uses none of your plan.",
                     check(t, self.open_after),
                 )
                 .on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
@@ -884,8 +931,9 @@ impl Installer {
                         t,
                         "eject",
                         "archive",
-                        "Eject the disk image and move it to the Trash",
-                        "It isn't needed once the app is installed.",
+                        "Eject the disk image",
+                        "After the installer closes, it will also move the downloaded disk image to the Trash if it can find it. \
+                         This choice sends nothing to anyone and uses none of your plan.",
                         check(t, self.eject_after),
                     )
                     .on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
@@ -960,15 +1008,15 @@ impl Installer {
             ))
             .child(sub(
                 t,
-                format!("From {place}. Your Claude Code chats, and the {NAME} server on any computer, aren't touched."),
+                format!("Remove {NAME} from {place}. Your agent chats and {NAME} servers stay where they are."),
             ))
             .child(
                 div()
                     .mt(px(12.))
                     .flex()
                     .gap(px(12.))
-                    .child(list("Removed", "x", t.bad, removed))
-                    .child(list("Kept", "lock", t.warm, kept)),
+                    .child(list("Will be removed", "x", t.bad, removed))
+                    .child(list("Will be kept", "lock", t.warm, kept)),
             )
             .child(
                 card(t).mt(px(12.)).overflow_hidden().child(
@@ -976,8 +1024,9 @@ impl Installer {
                         t,
                         "remove-data",
                         "archive",
-                        "Also remove your settings and saved layout",
-                        "Off keeps them for a later install.",
+                        "Also remove settings and the saved layout",
+                        "If this computer has a Switchboard helper, this also removes its connection to the home computer. \
+                         Leave this off to keep them. This choice sends no chat text to an agent and uses none of your plan.",
                         switch(t, self.remove_data),
                     )
                     .on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
@@ -990,7 +1039,15 @@ impl Installer {
     }
 
     fn error(&self, t: &Theme, e: &str) -> AnyElement {
-        let head = if self.uninstalling { "Uninstall stopped".to_string() } else { format!("{NAME} wasn't installed") };
+        let head = if self.uninstalling {
+            "Uninstall stopped"
+        } else if self.setup.as_ref().is_ok_and(|s| matches!(s.kind, Kind::Reinstall)) {
+            "Reinstallation didn't finish"
+        } else if self.setup.as_ref().is_ok_and(|s| s.is_update()) {
+            "Update didn't finish"
+        } else {
+            "Installation didn't finish"
+        };
         div()
             .flex()
             .items_start()

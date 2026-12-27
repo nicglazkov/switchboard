@@ -20,7 +20,7 @@ network. Where the two differ, this page says so.
   your computers that runs Switchboard itself.
 - The app's log stays on the computer it runs on. It records what the app does, not what your chats say, and
   your home folder is written as `~`. Nothing is sent unless you copy it out yourself with **About**, **Copy
-  diagnostics**.
+  diagnostics and logs**.
 - The file browser hides dot files and private folders. A file that looks like a key or a secret is listed but
   never opened: **This looks like a key or a secret, so Switchboard won't open it.**
 - Before Claude works in a folder it hasn't been in, Switchboard asks you the same question Claude Code would
@@ -82,22 +82,22 @@ A paired phone keeps these in the app. The phone apps that pair are not released
 | What | Goes to | When |
 |---|---|---|
 | The newest release's list of builds, and the builds | GitHub. The home computer fetches them | An app checks for updates, at most every 5 minutes, or downloads one. See [Updates](updates.md#where-updates-come-from) |
-| A request for the newest model notes, the short texts on what each model is good and bad at. It says nothing about you, your computers or the models you use | GitHub. The home computer fetches one file | Once a day, unless you [turn it off](settings.md#model-notes) |
+| A request for the newest model notes, the short texts on what each model is good and bad at. It identifies Switchboard and GitHub can see the connection's IP address, but it sends no chat text, computer names or model selections | GitHub. The home computer fetches one file | Normally once a day (retrying after an hour if no answer arrives), unless you [turn it off](settings.md#model-notes) |
 | A request for the helper's programs | GitHub. The new computer fetches them | You add a computer with the app's line while your home computer has no downloads of its own |
 | iPhone notifications: chat names, computer names, short status lines and what a chat asks you | Apple's push service | Only once you add an Apple push key to the home computer. Each kind has its own switch |
 | A waiting chat's last message, the command it's waiting to run and what it says it needs | Claude, on your own plan | Only with **Summarize waiting chats** on |
 | A new chat's first message | Claude, on your own plan | Only with **Name new chats** on |
-| A task sent to Auto and its folder, and each computer's name, system, processor, graphics card, memory, tools, connected phones, repo folders, how many chats are working, and what you wrote that it can do | Claude, on your own plan | Only with **Let Claude pick for Auto** on |
-| What a leftover command is doing, or a chat's scheduled task, last messages and recent tool errors | Claude, on your own plan | Only with **Check before putting a chat to sleep** on, at most once a day for each chat |
+| A task sent to Auto and its folder, and each computer's ID, display name, system, processor, graphics card, memory, tools, connected phones, up to 40 repo folders, how many chats are working, and what you wrote that it can do | Claude, on your own plan | Only with **Let Claude choose a computer for Auto** on |
+| What an unused command is doing, or a chat's scheduled task, last messages and recent tool errors | Claude, on your own plan | Only with **Check unused commands and scheduled tasks** on, at most once a day per chat for each kind of check |
 | A condensed copy of a chat | Claude, on your own plan | When you use **Start fresh**, **Continue** or **Compact into one chat**, which write a summary |
 | Encrypted traffic between two of your computers | The relay | Only with device keys, a relay set, and no direct path between the two |
 
-The four switches are in **Settings**, **AI and your Claude setup**, and use Haiku. Summaries use Opus, or
+The four switches are in **Settings**, **AI and agent settings**, and use Haiku. Summaries use Opus, or
 Sonnet if you pick it. All of them run Claude Code on your own computers, on your own plan.
 
 !!! note ""
     The AI features and the setup changes below are off for a new home computer. One that was already running
-    before October 2026 turned them all on once, so check **Settings**, **AI and your Claude setup** if you'd
+    before October 2026 turned them all on once, so check **Settings**, **AI and agent settings** if you'd
     rather have them off.
 
 ## What crosses the network
@@ -177,15 +177,15 @@ gateway address that doesn't start with `https://`.
 
 ## Changes to your Claude setup
 
-These settings are in **Settings**, **AI and your Claude setup**, and are off until you turn them on, there or
+These settings are in **Settings**, **AI and agent settings**, and are off until you turn them on, there or
 in setup. Each applies to every computer:
 
 | Setting | What it changes | Turning it off |
 |---|---|---|
-| **Subagent model rule** | Adds a short rule to `~/.claude/CLAUDE.md`: Haiku for single lookups, Sonnet for search and reading, the default model for design and code | Removes only the lines it added, after making a dated copy of the file. Anything you wrote around or between them stays |
-| **Explore agent on Sonnet** | Writes `~/.claude/agents/Explore.md`, so the Explore agent runs on Sonnet and only reads. One you wrote yourself is left alone | Deletes the file only if Switchboard wrote it |
-| **Share context between Claude and Codex** | Changes no file. A Codex chat's start includes your Claude Code instructions, Claude's memory for the folder and a list of your Claude skills, and those go to OpenAI with the chat. A Claude chat's start includes your Codex instructions and skills. MCP servers and their keys aren't shared. See [Shared context](features/shared-context.md) | The next chat starts with only its own agent's files |
-| **Show chats from your own Codex** | Changes no file. Reads the chats in your own `~/.codex` on each computer, to list and show them in [History](features/history.md#codex-chats) | The home computer forgets those chats' titles, folders and messages at once, and each computer does the next time it hears from the home computer. They aren't read again. A name you gave one in Switchboard stays on its computer |
+| **Choose models for Claude Code subagents** | Adds a short rule to `~/.claude/CLAUDE.md`: Haiku for single lookups, Sonnet for search, reading and summaries, the default model for design, judgment and code | Removes only the lines it added, after making a dated copy of the file. Anything you wrote around or between them stays |
+| **Use Sonnet for Claude Code's Explore agent** | Writes `~/.claude/agents/Explore.md`, asking Explore to run on Sonnet and search and read without editing while disabling several editing tools. One you wrote yourself is left alone | Deletes the file only if Switchboard wrote it and you haven't changed it |
+| **Share instructions between Claude Code and Codex** | Changes no file. A Codex chat's start includes your Claude Code instructions, Claude's memory for the folder and a list of your Claude skills, and those go to OpenAI with the chat. A Claude chat's start includes your Codex instructions and skills. MCP servers and their keys aren't shared. See [Shared context](features/shared-context.md) | The next chat starts with only its own agent's files |
+| **Show other Codex chats in History** | Changes no file. Reads the chats in your own `~/.codex` on each computer, to list and show them in [History](features/history.md#codex-chats) | The home computer forgets those outside chats' titles, folders and messages at once, and each computer does the next time it hears from the home computer. Switchboard's own Codex accounts remain available. A name you gave one in Switchboard stays on its computer |
 | **Compact long chats at** (**Settings**, **Context window**) | Sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW` to the value you pick in `~/.claude/settings.json`, such as 300000 for 300k. A computer where you chose a compact window yourself is left alone | On **Default**, removes it only if it's still the value Switchboard wrote |
 
 ## No passwords, on purpose

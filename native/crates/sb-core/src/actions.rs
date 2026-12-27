@@ -99,6 +99,11 @@ fn a(id: ActionId, title: &str, note: &str, icon: &str) -> Action {
     }
 }
 
+fn can_move_any(s: &Session, snap: &Snapshot) -> bool {
+    let has_feat = |m: &crate::model::Machine| m.features.iter().any(|f| f == crate::handover::MOVE_WHOLE);
+    snap.machine(&s.machine).is_some_and(has_feat) && snap.other_machines(&s.machine).into_iter().any(has_feat)
+}
+
 /// An Antigravity or OpenCode chat has no terminal, cache or saved notes, and nobody sees it start or stop: it opens as a page
 /// with its messages (`Terminal` is the one way in, whether it runs or not), and Stop ends only its answer.
 fn for_acp(s: &Session, snap: &Snapshot, now: f64) -> Vec<Action> {
@@ -106,6 +111,12 @@ fn for_acp(s: &Session, snap: &Snapshot, now: f64) -> Vec<Action> {
     open.primary = true;
     open.key = Some("Enter".into());
     let mut items = vec![open];
+    if can_move_any(s, snap) {
+        let mut cont =
+            a(ActionId::Continue, "Continue on another computer", "Choose a summary or the whole chat", "cont");
+        cont.key = Some("C".into());
+        items.push(cont);
+    }
     if matches!(s.lamp(now), Lamp::Run | Lamp::Stall | Lamp::Wait) {
         let mut stop = a(ActionId::Stop, "Stop", "Ends its answer. You can write to it again right away.", "stop");
         stop.danger = true;
@@ -259,7 +270,8 @@ pub fn for_session(s: &Session, snap: &Snapshot, now: f64) -> Vec<Action> {
         items.push(a(ActionId::Keep, title, note, "pin"));
     }
     if bg && alive {
-        let mut stop = a(ActionId::Stop, "Stop", "Ends the background session. It wakes up when you open it", "stop");
+        let mut stop =
+            a(ActionId::Stop, "Stop", "Stops the chat and keeps its history. Open it later to resume.", "stop");
         stop.danger = true;
         items.push(stop);
     }
@@ -310,9 +322,10 @@ pub fn for_session(s: &Session, snap: &Snapshot, now: f64) -> Vec<Action> {
     }
     if s.is_codex() {
         // Codex chats do not do these yet (agent/sb.py answers "Codex chats do not do that yet"), and a claude.ai link
-        // is not theirs. Fork is `codex fork` (helper feature "codex_fork").
+        // is not theirs. Fork is `codex fork` (helper feature "codex_fork"). Move works when both computers support move_whole.
         use ActionId::*;
-        items.retain(|x| !matches!(x.id, Fresh | Continue | Handoff | Attach | Keep | Open));
+        let move_ok = can_move_any(s, snap);
+        items.retain(|x| !matches!(x.id, Fresh | Handoff | Attach | Keep | Open) && (move_ok || x.id != Continue));
         if !snap.can_fork_chat(s) {
             items.retain(|x| x.id != Fork); // an older helper: `codex fork` is not there to ask for
         }
@@ -638,7 +651,10 @@ pub fn suggest(s: &Session, now: f64) -> Suggest {
     let left = s.cache_left(now);
     let kk = s.ctx_label();
     let resume_cost = if left > 0 {
-        format!("Pays only for your new message while warm ({} left)", crate::fmt::clock(left))
+        format!(
+            "The cache should last about {}. Resuming now can reduce how much the agent reads again.",
+            crate::fmt::clock(left)
+        )
     } else if s.ctx > 0 {
         format!("Your next message re-reads {kk}")
     } else {
@@ -649,7 +665,7 @@ pub fn suggest(s: &Session, now: f64) -> Suggest {
         // Codex chats only resume (no summary to start fresh from yet).
         _ if s.is_codex() && left > 0 => (
             Some(Pick::Resume),
-            format!("It's still warm for {}, so resuming only pays for your new message.", crate::fmt::mins(left)),
+            format!("The cache should last about {}. Resuming now may use less of your plan.", crate::fmt::mins(left)),
         ),
         _ if s.is_codex() => (Some(Pick::Resume), "Codex chats pick up where they left off.".to_string()),
         _ if s.held => (
@@ -658,12 +674,12 @@ pub fn suggest(s: &Session, now: f64) -> Suggest {
         ),
         _ if left > 0 => (
             Some(Pick::Resume),
-            format!("It's still warm for {}, so resuming only pays for your new message.", crate::fmt::mins(left)),
+            format!("The cache should last about {}. Resuming now may use less of your plan.", crate::fmt::mins(left)),
         ),
         _ if s.ctx >= crate::compact::near(s.limit()) => (
             Some(Pick::Fresh),
             format!(
-                "At {kk} it's close to the {} point where Claude squeezes the chat down.",
+                "This chat has {kk} tokens. Claude Code starts summarizing older messages at about {}.",
                 crate::compact::k(s.limit())
             ),
         ),
@@ -679,10 +695,14 @@ pub fn suggest(s: &Session, now: f64) -> Suggest {
             let band = s.band();
             let pick = s.cost_pick(now).unwrap_or(if band == Band::Small { Pick::Resume } else { Pick::Fresh });
             let why = match (pick, band) {
-                (_, Band::Small) => format!("It's small ({kk}), so going back is cheap even with the cache cold."),
+                (_, Band::Small) => {
+                    format!(
+                        "This chat has {kk} tokens. Resuming should cost relatively little even though the cache has expired."
+                    )
+                }
                 (Pick::Fresh, Band::Big) => format!("{went} and holds {kk}. Resuming re-reads all of it."),
                 (Pick::Fresh, Band::Medium) => format!(
-                    "{went}. Resuming re-reads all {kk}, so Start fresh is cheaper if you don't need the history."
+                    "{went}. Resuming reads {kk} tokens again. Start fresh is estimated to cost less if you don't need the full history."
                 ),
                 (Pick::Resume, _) => {
                     format!("{went}, but resuming its {kk} still costs less than writing a summary and starting over.")

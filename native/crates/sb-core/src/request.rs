@@ -56,7 +56,7 @@ impl Reply {
 
 /// The most characters the chat's computer takes as a message or a typed answer.
 pub const SAY_MAX: usize = 4_000;
-pub const TOO_LONG: &str = "That's too long. 4,000 characters is the most.";
+pub const TOO_LONG: &str = "Shorten your answer to 4,000 characters or fewer.";
 
 /// One of a row's `asks`, when it is the chat's own.
 pub fn short(q: &ApiQuestion) -> Option<ApiRequest> {
@@ -147,19 +147,21 @@ impl ApiRequest {
     /// What it's called on the card.
     pub fn heading(&self) -> String {
         let said = self.title.as_deref().map(str::trim).filter(|t| !t.is_empty());
-        said.unwrap_or("Claude asks something").to_string()
+        said.unwrap_or("The chat needs your answer").to_string()
     }
 
     /// Why there is no yes although it would have one. None: there is one, or nothing to say.
     pub fn no_yes(&self) -> Option<&'static str> {
         if self.kind.as_deref() == Some("question") {
-            return (self.hidden == Some(true)).then_some("This text has characters that don't show.");
+            return (self.hidden == Some(true)).then_some("This text contains hidden characters.");
         }
         if self.cut == Some(true) {
-            Some("It's too long to show whole, so you can only say no here. To allow it, use the chat's terminal.")
+            Some(
+                "The full request is too long to display here. You can decline it here. To approve it, review the complete request in the chat's terminal.",
+            )
         } else if self.hidden == Some(true) {
             Some(
-                "It has characters that don't show, so you can only say no here. To allow it, use the chat's terminal.",
+                "This request contains hidden characters. You can decline it here. Review it in the chat's terminal before approving it.",
             )
         } else {
             None
@@ -171,12 +173,12 @@ impl ApiRequest {
 pub fn input_name(name: &str) -> &str {
     match name {
         "command" => "Command",
-        "description" => "What Claude says it does",
+        "description" => "Agent's description",
         "file_path" | "notebook_path" | "path" => "File",
-        "old_string" => "Take out",
-        "new_string" => "Put in",
-        "replace_all" => "Change every match",
-        "content" => "Text of the file",
+        "old_string" => "Remove",
+        "new_string" => "Replace with",
+        "replace_all" => "Replace every match",
+        "content" => "File contents",
         "plan" => "Plan",
         "url" => "Address",
         n => n,
@@ -208,14 +210,16 @@ impl Session {
         let on = &self.machine_label;
         let own = self.asks_why.as_deref() == Some("terminal");
         let why = match self.asks_why.as_deref() {
-            _ if self.is_codex() => {
-                "Codex questions can't be answered from here yet. Answer it in the chat's terminal.".into()
-            }
+            _ if self.is_codex() => "Answer this Codex question in the chat's terminal.".into(),
             Some("terminal") => format!("This chat is open in a terminal on {on}. Answer it there."),
             Some("off") => {
-                format!("Answering Claude's questions here is off for {on}. Answer it in the chat's terminal.")
+                format!(
+                    "Answering Claude Code questions is off on {on}. Use the chat's terminal or enable answers for that computer."
+                )
             }
-            Some("unshown") => "Switchboard couldn't show this question. Answer it in the chat's terminal.".into(),
+            Some("unshown") => {
+                "Switchboard couldn't display the question. Open the chat's terminal to read and answer it.".into()
+            }
             _ => "This can only be answered in the chat's terminal.".into(),
         };
         Some(Prompt::Terminal { why, open: !own && self.background() })
@@ -307,9 +311,9 @@ mod tests {
             p => panic!("{p:?}"),
         };
         let off = why(json!({"asks_why": "off"}));
-        assert!(off.0.contains("off for Studio") && off.1);
+        assert!(off.0.contains("off on Studio") && off.1);
         assert!(!why(json!({"asks_why": "terminal", "kind": "interactive"})).1, "somebody's own terminal");
-        assert!(why(json!({"agent": "codex"})).0.starts_with("Codex"));
+        assert!(why(json!({"agent": "codex"})).0.contains("Codex"));
         assert_eq!(chat(json!({"agent": "antigravity", "asks": ask})).prompt(true), None, "it has its own page");
         assert_eq!(chat(json!({"status": "idle"})).prompt(true), None, "a turn that ended with a question");
     }

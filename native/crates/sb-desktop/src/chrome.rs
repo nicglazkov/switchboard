@@ -31,7 +31,7 @@ impl BoardView {
                 if app.error.is_some() { t.cold } else { t.faint },
             )
         } else if app.error.is_some() {
-            (format!("Offline, from {}", fmt::ago(app.synced, c.now)), t.cold)
+            (format!("Offline. Showing the board from {}.", fmt::ago(app.synced, c.now)), t.cold)
         } else if !app.live {
             (format!("Saved {}", fmt::ago(app.synced, c.now)), t.faint)
         } else {
@@ -256,26 +256,26 @@ impl BoardView {
             .child(rule())
             .child(item("am-settings", "gear", "Settings", ui::mod_cap(","), || Box::new(crate::view::Settings)))
             .child(item("am-history", "history", "History", ui::term_cap("B"), || Box::new(crate::view::Browse)))
-            .child(item("am-harbor", "ship", "Board or harbor", ui::mod_cap("Shift H"), || {
+            .child(item("am-harbor", "ship", "Switch between Board and Harbor", ui::mod_cap("Shift H"), || {
                 Box::new(crate::view::ToggleHarbor)
             }))
-            .child(item("am-theme", "contrast", "Switch light and dark", ui::mod_cap("Shift L"), || {
+            .child(item("am-theme", "contrast", "Switch appearance", ui::mod_cap("Shift L"), || {
                 Box::new(crate::view::ToggleTheme)
             }))
             .child(rule())
-            .child(term_row(item("am-find", "search", "Find in this chat", ui::term_cap("F"), || {
+            .child(term_row(item("am-find", "search", "Find in chat or terminal", ui::term_cap("F"), || {
                 Box::new(crate::find::FindInChat)
             })))
-            .child(term_row(item("am-bigger", "zoomin", "Bigger terminal text", ui::mod_cap("+"), || {
+            .child(term_row(item("am-bigger", "zoomin", "Increase text size", ui::mod_cap("+"), || {
                 Box::new(crate::term::TermBigger)
             })))
-            .child(term_row(item("am-smaller", "zoomout", "Smaller terminal text", ui::mod_cap("-"), || {
+            .child(term_row(item("am-smaller", "zoomout", "Decrease text size", ui::mod_cap("-"), || {
                 Box::new(crate::term::TermSmaller)
             })))
-            .child(term_row(item("am-actual", "fit", "Actual size", ui::mod_cap("0"), || {
+            .child(term_row(item("am-actual", "fit", "Reset text size", ui::mod_cap("0"), || {
                 Box::new(crate::term::TermSizeReset)
             })))
-            .child(term_row(item("am-redraw", "fresh", "Redraw the terminal", ui::mod_cap("Shift R"), || {
+            .child(term_row(item("am-redraw", "fresh", "Redraw terminal", ui::mod_cap("Shift R"), || {
                 Box::new(crate::term::TermRedraw)
             })))
             .child(rule())
@@ -1191,27 +1191,28 @@ impl BoardView {
         let s = c.app.snap.session(&key)?;
         // (somebody's own account may be called opencode, and this chat isn't on it)
         Some(match s.acp() {
-            Some(agent) => format!("{}{}", sb_core::accounts::ACP_FOCUS, agent.key()),
+            Some(agent) => format!("{}{}:{}", sb_core::accounts::ACP_FOCUS, agent.key(), s.machine),
             None => sb_core::accounts::account_of(s).to_string(),
         })
     }
 
     /// The usage chip: who the focused chat runs on (mark, name, plan), that account's windows as labeled meters,
-    /// then any other account that is busy or at its limit. It opens the usage panel.
+    /// then any other account that is busy, close to its limit, or at its limit. It opens the usage panel.
     fn week_chip(&self, c: &Ctx) -> AnyElement {
         use crate::acct_ui as au;
         use sb_core::accounts::{self as ac, ChipBody, WinKind};
         let t = c.t;
-        let accts = c.app.accounts();
+        let accts = c.app.accounts_all();
         let focus = self.focus_account(c);
         let Some(chip) = ac::chip(&accts, focus.as_deref(), c.now) else { return div().into_any_element() };
         let w = self.win_w;
         let show_others = w >= 1180.;
         let show_five = w >= 900.;
-        // The daily budget stopping chats is an alarm too.
+        // The daily budget stopping chats is an alarm too; any account at 80%+ warns in amber.
         let st = c.app.snap.budget.as_ref().map(|b| b.status()).unwrap_or_default();
         let alarm = chip.alarm() || st.blocking();
-        let old = c.app.snap.plan.limits_old(c.now) && chip.who.default;
+        let warn = !alarm && chip.warn();
+        let old = (c.app.snap.plan.limits_old(c.now) && chip.who.default) || chip.who.usage_age(c.now).is_some();
         let who = &chip.who;
         let mut row = div().flex().items_center().gap(px(10.)).child(
             div().flex().items_center().gap(px(7.)).child(au::color_mark(&t, who.runs(), who.color, 18.)).child(
@@ -1231,21 +1232,51 @@ impl BoardView {
                 if let Some(b) = who.balance.clone() {
                     row = row.child(au::value(&t, b, sb_core::Tone::Ok, 12.));
                 }
-                for (i, win) in who.windows.iter().enumerate() {
-                    if win.kind == WinKind::Five && (!show_five || win.absent) {
-                        continue;
+                let grouped = who.windows.iter().any(|w| w.group.is_some());
+                let chip_wins: Vec<(String, &ac::Win)> = if grouped {
+                    // Multi-group accounts (Antigravity): show one compact meter per group, using its highest live window.
+                    let mut groups: Vec<&str> = Vec::new();
+                    for w in &who.windows {
+                        if let Some(g) = w.group.as_deref()
+                            && !groups.contains(&g)
+                        {
+                            groups.push(g);
+                        }
                     }
-                    // (a plan paid in money with no known allowance: the balance says it, no meter)
-                    if who.metered && win.pct.is_none() {
-                        continue;
-                    }
+                    groups
+                        .into_iter()
+                        .filter_map(|g| {
+                            let best = who
+                                .windows
+                                .iter()
+                                .filter(|w| w.group.as_deref() == Some(g) && !w.absent && w.pct.is_some())
+                                .max_by(|a, b| a.pct.unwrap_or(0.0).total_cmp(&b.pct.unwrap_or(0.0)))?;
+                            let short = match g {
+                                "Gemini Models" => "Gemini",
+                                "Claude and GPT models" => "Claude/GPT",
+                                other => other,
+                            };
+                            Some((short.to_string(), best))
+                        })
+                        .collect()
+                } else {
+                    who.windows
+                        .iter()
+                        .filter(|win| {
+                            !(win.kind == WinKind::Five && (!show_five || win.absent))
+                                && !(who.metered && win.pct.is_none())
+                        })
+                        .map(|win| (win.label().to_string(), win))
+                        .collect()
+                };
+                for (i, (label, win)) in chip_wins.into_iter().enumerate() {
                     row = row.child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(6.))
                             .when(old, |d| d.opacity(0.7))
-                            .child(div().text_size(px(11.5)).text_color(t.dim).child(win.label()))
+                            .child(div().text_size(px(11.5)).text_color(t.dim).child(label))
                             .child(div().w(px(40.)).child(au::win_meter(
                                 &t,
                                 format!("chip-{}-{i}", who.id),
@@ -1294,6 +1325,7 @@ impl BoardView {
         }
         let open = self.plan_open;
         let bad = t.bad;
+        let cold = t.cold;
         // A keyboard stop like the buttons beside it: Tab reaches it, Enter or Space opens Usage.
         ui::focusable(div().id("week"), &t)
             .flex_none()
@@ -1305,16 +1337,32 @@ impl BoardView {
             .rounded(px(ui::R_CTRL))
             .text_size(px(13.))
             .whitespace_nowrap()
-            .bg(if alarm { bad.alpha(0.07) } else { t.panel })
+            .bg(if alarm {
+                bad.alpha(0.07)
+            } else if warn {
+                cold.alpha(0.07)
+            } else {
+                t.panel
+            })
             .shadow(vec![if open {
                 gpui::BoxShadow { spread_radius: px(2.), ..Theme::ring(t.accent) }
             } else if alarm {
                 Theme::ring(bad.alpha(0.65))
+            } else if warn {
+                Theme::ring(cold.alpha(0.65))
             } else {
                 Theme::ring(t.line2)
             }])
             .cursor_pointer()
-            .hover(move |s| s.bg(if alarm { bad.alpha(0.11) } else { t.hover }))
+            .hover(move |s| {
+                s.bg(if alarm {
+                    bad.alpha(0.11)
+                } else if warn {
+                    cold.alpha(0.11)
+                } else {
+                    t.hover
+                })
+            })
             .when_some(c.app.away_reason(), |d, why| d.opacity(ui::OFF).tooltip(ui::tip_text(why)))
             .when(c.app.away_reason().is_none(), |d| d.tooltip(ui::tip_text(chip.label())))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

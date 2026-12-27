@@ -28,7 +28,7 @@ whichever computer it runs on.</figcaption>
 4. The longer a chat goes without a reply from you or Claude, the further right it moves, from **Working** to
    **Warm now**, and then to **Gone cold** or **Quiet**.
 
-The figure leaves out the top line above the grid and the **Sent by Claude** line under a row.
+The figure leaves out the top line above the grid and the **Started by another chat** line under a row.
 
 ### The columns
 
@@ -37,8 +37,8 @@ The figure leaves out the top line above the grid and the **Sent by Claude** lin
 | <span class="sb-pill need">Needs you</span> | Claude has been waiting for your answer for less than a day, or Switchboard is holding a message you sent to a big cold chat. |
 | <span class="sb-pill run">Working</span> | Claude is working. A chat with no progress for 6 hours says **Stalled**. |
 | <span class="sb-pill warm">Warm now</span> | The chat is idle and a reply is still cheap. The chat that goes cold soonest is first. |
-| <span class="sb-pill cold">Gone cold</span> | The chat is idle, a reply would read the whole chat again, and the chat is big (150k tokens or more). |
-| <span class="sb-pill">Quiet</span> | Everything else, one line each, newest first: small chats that have gone cold, chats whose cost isn't known yet, and chats Switchboard has put to sleep. |
+| <span class="sb-pill cold">Cache expired</span> | The chat is idle, a reply would read the whole chat again, and the chat is big (150k tokens or more). |
+| <span class="sb-pill">Ready to resume</span> | Everything else, one line each, newest first: small chats that have gone cold, chats whose cost isn't known yet, and chats Switchboard has put to sleep. |
 
 A chat in **Needs you** stays there when it goes cold, and its card then says what your answer costs. After a day
 it moves to **Quiet**, or to **Gone cold** when it's big and cold, and its row says **Waiting 2 days**.
@@ -47,7 +47,7 @@ Each computer lists every chat that is still running, and its 60 newest chats th
 off only when you clear it or a newer chat takes its place.
 
 The **Quiet** column keeps each computer's 8 newest idle chats, however old they are. Older ones are in History,
-and a link under the column says **N more in History**.
+and a link under the column says **N more in History**. A starred or parked chat stays on top of those 8.
 
 ### A card
 
@@ -60,7 +60,7 @@ A card in the first four columns shows:
 - One line for where the chat stands, for example "Waiting 14m", "Message on hold", "Cache good for 4:12",
   "Resume 290k, fresh 91k" or "Working".
 - The chat's size in tokens, replaced by **expensive** on a chat of 150k tokens or more, or by
-  **re-reads 312k** once that chat is cold.
+  **Resuming reads 312k** once that chat is cold.
 - **3 for you** when its agent needs something from you, with a red dot when it can't go on without it. Click it to
   open the list. See [What your agent needs from you](chats.md#what-your-agent-needs-from-you).
 - The flags button at the right edge, with the number of launch flags the chat runs with. Click it to change
@@ -82,7 +82,8 @@ chat. They show under the chat they belong to, joined to it by thin lines, one r
 chat's name and how it's doing. In a narrow column a dot stands in for the word "working".
 
 At most three show: first the ones that need you, then the ones at work, then the newest. In a small window it's one.
-The line above them has the counts and folds the group, and the board remembers that for each chat. Once none of them
+The line above them has the counts, such as **3 sub-chats, 1 working, 1 parked**, and folds the group. The board remembers
+that for each chat. Once none of them
 needs you or works, they fold on their own.
 
 **Show all** opens a list of all of them beside the board. Search it, or choose **Needs you**, **Working** or
@@ -93,17 +94,23 @@ list.
 
 A sub-chat that asks you something also gets a card in **Needs you**, with a line saying which chat it came from.
 Click that line to go to that chat. When the chat above needs you too, the sub-chat has only that card. When more than
-two from the same chat ask, two have a card, and a line such as **18 more from Release notes** opens the list with the
-rest. One on a computer that's offline has no card: it's part of that line, or a row under its chat.
+two from the same chat ask, two have a card, and a line such as **18 more sub-chats from Release notes** opens the list with the
+rest. One on a computer that's offline has no card: it's part of that line, or a row under its chat, and the
+offline computer's row says **1 needs you**.
 
-When a chat wants a sub-chat that wouldn't follow its rules, or that would work outside its folder, Switchboard asks
+A chat starts sub-chats without asking you. If you turned that off for a provider in **Settings**, Switchboard asks
 you first. The chat's card in **Needs you** says which agent, model and folder it would be and why you're asked, and
-has the buttons **Start it anyway** and **Don't start**. The same question shows in the chat's details and at the top
+has the buttons **Allow matching sub-chats** and **Decline matching sub-chats** (or **Allow sub-chat** and **Don't
+start sub-chat** for one-time requests). The same question shows in the chat's details and at the top
 of the open chat. The chat can keep working while it waits for your answer. Once you've answered on one computer,
 the question is gone from the others too. See [what a sub-chat may do](features/chats-sent-by-claude.md).
 
-A sub-chat can run on another computer than its parent. If the parent isn't on the board anymore, the sub-chat
-shows as a chat of its own.
+A chat and its sub-chats stay together. While all of them are quiet, they count as one of the eight chats that **Quiet**
+keeps for the computer of the chat above, and then go to History together. When one of them works, needs you, is warm,
+starred or parked, they all stay on the board.
+
+A sub-chat can run on another computer than its parent. When the parent's computer is offline, the parent stays with
+its sub-chats, under the line that says so. If you hide the parent, each sub-chat shows as a chat of its own.
 
 ### The top line
 
@@ -122,13 +129,13 @@ The lines about your plan have no button. The details are under the **Week** met
 the window and in **Settings**, under **Budget**. When none applies, the line says "Nothing needs you right
 now."
 
-### Work that starts later
+### Scheduled work
 
-When something waits to start, a button such as **3 waiting** shows at the right of the top line. It opens a list of
-tasks for a computer that's off and of chats that carry on at a reset. Each one says what it waits for.
+When something waits to start, a button such as **3 waiting** shows at the right of the top line. It opens **Scheduled
+work**, a list of tasks for a computer that's off and of chats that carry on at a reset. Each one says what it waits for.
 
 - **Cancel** takes it off, so it never starts.
-- **Change** opens its text. A task that another chat wrote can't be changed.
+- **Edit task** opens its text. A task that another chat wrote can't be changed.
 - **Move up** starts it before the one above it.
 - **Clear** removes one that is over.
 
@@ -148,7 +155,7 @@ The label at the left of a row shows:
 - The tools the computer reports, when it reports any.
 - **New terminal**, which starts a new chat on that computer.
 
-Under a row, the line **Sent by Claude** holds the chats that Claude started there from another chat. They stay
+Under a row, the line **Started by another chat** holds the chats that Claude started there from another chat. They stay
 out of the columns. See [Chats sent by Claude](features/chats-sent-by-claude.md).
 
 The board shows the chats you started. A chat that Claude started, from another chat or from a script that
@@ -214,6 +221,6 @@ The state on the card is the last one known.
 ### A chat I expect is missing
 
 1. Look in the **Quiet** column for the link **N more in History**, and open it.
-2. Look under the computer's row for **Sent by Claude**. A chat that Claude started from another chat is
+2. Look under the computer's row for **Started by another chat**. A chat that Claude started from another chat is
    listed there, not in the columns.
 3. Check that the computer's row isn't folded.

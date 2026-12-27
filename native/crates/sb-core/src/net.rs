@@ -155,7 +155,8 @@ impl std::fmt::Display for CoreError {
             CoreError::Unreachable => {
                 write!(
                     f,
-                    "Can't reach Switchboard. Check that the computer running it is on and that this one can reach it."
+                    "Can't reach your home computer. Check that it's awake and connected to the network. Then try \
+                     again."
                 )
             }
             CoreError::Timeout => {
@@ -460,7 +461,7 @@ impl Serialize for Tools {
 }
 
 /// POST /api/continue
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct ContinueRequest {
     pub machine: String,
     pub sid: String,
@@ -473,6 +474,15 @@ pub struct ContinueRequest {
     /// The user said yes to Claude working in the folder (after a need "trust"). Sent only when true.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub trust: bool,
+    /// "summary" or "whole". Left out, the server uses its default ("summary").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Only what would move (choices, context fill, uncommitted warning). Nothing starts.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub preview: bool,
+    /// Stable client id for an unresolved move so retries after a lost answer never start a second chat.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1044,7 +1054,10 @@ impl Client {
             let u: crate::api::ApiUpload =
                 serde_json::from_slice(&out).map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))?;
             if u.path.is_empty() {
-                return Err(CoreError::Bad("The computer didn't say where it put the file.".into()));
+                return Err(CoreError::Bad(
+                    "The computer didn't return the file's location. Check for the file before uploading it again."
+                        .into(),
+                ));
             }
             Ok(u)
         })
@@ -1608,6 +1621,22 @@ impl Client {
         self.get_json(&format!("/api/transcript/{}/{}{at}", enc(machine), enc(sid)))
     }
 
+    /// The same from one place in the chat: `what` is "at" (with some of what came before), "from" or "before".
+    pub fn transcript_from(
+        &self,
+        machine: &str,
+        sid: &str,
+        what: &str,
+        o: u64,
+    ) -> Result<crate::talk::ApiTranscript, CoreError> {
+        self.get_json(&format!("/api/transcript/{}/{}?{what}={o}", enc(machine), enc(sid)))
+    }
+
+    /// GET /api/search: where something was said, in every chat.
+    pub fn search_said(&self, q: &crate::said::Query, before: Option<&str>) -> Result<crate::said::Found, CoreError> {
+        self.get_json(&q.path(before))
+    }
+
     /// The same, only what holds this text, out of the whole chat (a computer with `transcript_find`).
     pub fn find_in_chat(
         &self,
@@ -1676,6 +1705,31 @@ impl Client {
         self.get_json(&format!("/api/pr/{}/{}{q}", enc(machine), enc(sid)))
     }
 
+    /// POST /api/pr. Public for others, so only ever for the person's own press, and never sent a second time by itself.
+    pub fn open_pull(&self, body: &serde_json::Value) -> Result<crate::changes::Opened, CoreError> {
+        use crate::changes::{Opened, Pr};
+        #[derive(Default, serde::Deserialize)]
+        #[serde(default)]
+        struct Reply {
+            need: Option<String>,
+            error: Option<String>,
+            existed: bool,
+            pr: Option<Pr>,
+        }
+        self.with_base(|base| {
+            let (status, raw) = self.post_raw(base, "/api/pr", body)?;
+            let r: Reply = serde_json::from_slice(&raw).unwrap_or_default();
+            if status == 409 && matches!(r.need.as_deref(), Some("look" | "push")) {
+                return Ok(Opened::Look(
+                    r.error.unwrap_or_else(|| "The chat changed before it could open. Select it again.".into()),
+                ));
+            }
+            check(status, &raw)?;
+            let pr = r.pr.ok_or_else(|| CoreError::Bad("The answer has no pull request in it.".into()))?;
+            Ok(Opened::Pr { pr, existed: r.existed })
+        })
+    }
+
     /// GET /api/asks/<machine>/<sid>
     pub fn requests(&self, machine: &str, sid: &str) -> Result<crate::talk::ApiRequests, CoreError> {
         self.get_json(&format!("/api/asks/{}/{}", enc(machine), enc(sid)))
@@ -1730,6 +1784,14 @@ impl Client {
 
     pub fn continue_session(&self, req: &ContinueRequest) -> Result<ApiPostReply, CoreError> {
         self.with_base(|base| parse_reply(&self.post_json(base, "/api/continue", req)?))
+    }
+
+    pub fn continue_preview(&self, req: &ContinueRequest) -> Result<crate::handover::Preview, CoreError> {
+        self.with_base(|base| {
+            let (status, out) = self.post_raw_as(base, "/api/continue", req, None)?;
+            check(status, &out)?;
+            serde_json::from_slice(&out).map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))
+        })
     }
 }
 
@@ -1851,7 +1913,9 @@ fn check(status: u16, body: &[u8]) -> Result<(), CoreError> {
     let reply: Option<ApiPostReply> = serde_json::from_slice(body).ok();
     let failed = !(200..300).contains(&status) || reply.as_ref().and_then(|r| r.ok) == Some(false);
     if failed {
-        let message = reply.and_then(|r| r.error).unwrap_or_else(|| format!("Request failed ({status})"));
+        let message = reply.and_then(|r| r.error).unwrap_or_else(|| {
+            format!("The request failed with status {status}. Check your connection and try again.")
+        });
         return Err(CoreError::Server { status, message });
     }
     Ok(())
@@ -1879,11 +1943,9 @@ fn trust_of(body: &[u8]) -> Option<CoreError> {
         return None;
     }
     let folder_shown = v.get("folder_shown").and_then(|f| f.as_str()).unwrap_or("").to_string();
-    let message = v
-        .get("error")
-        .and_then(|e| e.as_str())
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("Claude hasn't worked in {folder_shown} yet."));
+    let message = v.get("error").and_then(|e| e.as_str()).map(str::to_string).unwrap_or_else(|| {
+        format!("Claude Code needs permission to work in {folder_shown}. Review the folder before allowing access.")
+    });
     Some(CoreError::Trust {
         message,
         folder_shown,
@@ -2141,6 +2203,41 @@ mod tests {
         assert_eq!(n.load(Ordering::SeqCst), 3, "a GET is still asked again");
     }
 
+    #[test]
+    fn a_pull_request_that_was_not_opened_says_why_and_is_not_sent_again() {
+        use crate::changes::Opened;
+        use std::io::{Read, Write};
+        let (base, n) = hangs_up();
+        let body = serde_json::json!({"title": "Round down"});
+        assert!(matches!(client_at(&base).open_pull(&body), Err(CoreError::Unreachable)));
+        assert_eq!(n.load(Ordering::SeqCst), 1);
+        let answer = |status: &'static str, body: &'static str| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", l.local_addr().unwrap());
+            let t = thread::spawn(move || {
+                let (mut s, _) = l.accept().unwrap();
+                let mut got = String::new();
+                while !got.contains("Round down") {
+                    let mut b = [0u8; 4096];
+                    let n = s.read(&mut b).unwrap();
+                    got.push_str(&String::from_utf8_lossy(&b[..n]));
+                }
+                let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                s.write_all((head + body).as_bytes()).unwrap();
+            });
+            let r = client_at(&base).open_pull(&serde_json::json!({"title": "Round down"}));
+            t.join().unwrap();
+            r
+        };
+        let look = r#"{"ok":false,"error":"The branch is at another commit now.","need":"look"}"#;
+        assert_eq!(answer("409 Conflict", look), Ok(Opened::Look("The branch is at another commit now.".into())));
+        let going = r#"{"ok":false,"error":"That pull request is already being opened."}"#;
+        assert!(matches!(answer("409 Conflict", going), Err(CoreError::Server { status: 409, .. })));
+        assert!(matches!(answer("200 OK", r#"{"ok":true,"opened":true}"#), Err(CoreError::Bad(_))));
+        let done = r#"{"ok":true,"existed":true,"pr":{"number":4,"url":"https://github.com/ada/shop/pull/4"}}"#;
+        assert!(matches!(answer("200 OK", done), Ok(Opened::Pr { existed: true, pr }) if pr.number == 4));
+    }
+
     fn gz(b: &[u8]) -> Vec<u8> {
         use std::io::Write;
         let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
@@ -2378,7 +2475,13 @@ mod tests {
             check(400, br#"{"ok":false,"error":"bad session id"}"#),
             Err(CoreError::Server { status: 400, message: "bad session id".into() })
         );
-        assert_eq!(check(500, b"oops"), Err(CoreError::Server { status: 500, message: "Request failed (500)".into() }));
+        assert_eq!(
+            check(500, b"oops"),
+            Err(CoreError::Server {
+                status: 500,
+                message: "The request failed with status 500. Check your connection and try again.".into()
+            })
+        );
         assert_eq!(
             check(200, br#"{"ok":false,"error":"machine is offline"}"#).unwrap_err().to_string(),
             "machine is offline"
@@ -2451,7 +2554,10 @@ mod tests {
         // Only the words: still a trust question.
         let bare = br#"{"ok": false, "need": "trust", "folder_shown": "~/x"}"#;
         let e = check(409, bare).unwrap_err();
-        assert_eq!(e.to_string(), "Claude hasn't worked in ~/x yet.");
+        assert_eq!(
+            e.to_string(),
+            "Claude Code needs permission to work in ~/x. Review the folder before allowing access."
+        );
         // A plain 409 (an old agent) stays a server error.
         let old =
             br#"{"ok": false, "error": "Update Switchboard on Studio to start chats outside its Claude folder."}"#;
@@ -2469,12 +2575,17 @@ mod tests {
             sid: "s".into(),
             to: "laptop".into(),
             folder: "~/Documents/site".into(),
-            create: false,
-            when: None,
-            trust: false,
+            ..Default::default()
         };
         assert!(serde_json::to_value(&c).unwrap().get("trust").is_none());
+        assert!(serde_json::to_value(&c).unwrap().get("mode").is_none());
+        assert!(serde_json::to_value(&c).unwrap().get("preview").is_none());
+        assert!(serde_json::to_value(&c).unwrap().get("request_id").is_none());
         c.trust = true;
+        c.mode = Some("whole".into());
+        c.request_id = Some("move-12345678".into());
         assert_eq!(serde_json::to_value(&c).unwrap()["trust"], serde_json::json!(true));
+        assert_eq!(serde_json::to_value(&c).unwrap()["mode"], serde_json::json!("whole"));
+        assert_eq!(serde_json::to_value(&c).unwrap()["request_id"], serde_json::json!("move-12345678"));
     }
 }

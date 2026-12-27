@@ -137,11 +137,9 @@ impl Places {
 
     /// Said before installing when there is no desktop to put a shortcut on.
     pub fn no_desktop(&self) -> Option<String> {
-        self.desktop.is_none().then(|| {
-            format!(
-                "Windows can't find your Desktop folder, so there's no desktop shortcut. {NAME} goes in the Start menu."
-            )
-        })
+        self.desktop
+            .is_none()
+            .then(|| format!("Windows can't find your Desktop folder. You can still open {NAME} from the Start menu."))
     }
 }
 
@@ -149,19 +147,24 @@ impl Places {
 pub fn choice_text(c: Choice) -> (String, String) {
     match c {
         Choice::OpenAtLogin => (
-            format!("Open {NAME} when you sign in"),
-            "Starts the app when you sign in to Windows. Nothing else runs in the background.".into(),
+            format!("Open {NAME} at login"),
+            "Opens the app when you sign in to Windows. This setting sends nothing to anyone and uses none of your plan."
+                .into(),
         ),
-        Choice::DesktopShortcut => {
-            (format!("Put a {NAME} shortcut on the desktop"), "The Start menu shortcut is added either way.".into())
-        }
+        Choice::DesktopShortcut => (
+            "Add a desktop shortcut".into(),
+            format!(
+                "Puts {NAME} on your desktop. You get a Start menu shortcut either way. \
+                 This setting sends nothing to anyone and uses none of your plan."
+            ),
+        ),
         Choice::Dock => super::mac_choice_text(c),
     }
 }
 
 /// What every Windows install adds besides the app's folder, said on the welcome screen.
 pub fn also_adds() -> String {
-    "Adds a Start menu shortcut, and an entry in Settings > Apps to uninstall it from.".into()
+    format!("{NAME} adds a Start menu shortcut. You can uninstall it from Settings > Apps.")
 }
 
 /// A registry value as the Settings > Apps entry holds it.
@@ -244,12 +247,12 @@ impl Graphics {
         match self {
             Graphics::Hardware => None,
             Graphics::SoftwareOnly => Some(format!(
-                "Only Windows' basic display driver is working, so {NAME} will draw slowly. \
-                 Installing the driver for your graphics card fixes that."
+                "Windows is using its basic display driver. {NAME} may feel slow. \
+                 Install the driver from your computer or graphics card maker."
             )),
             Graphics::None => Some(format!(
-                "{NAME} draws its window with DirectX 11, and no graphics driver here supports it, so it won't \
-                 open yet. Install or update the graphics driver from your PC or graphics card maker, then open it."
+                "{NAME} needs DirectX 11. Your current graphics driver doesn't support it. \
+                 Install or update the driver from your computer or graphics card maker, then try again."
             )),
         }
     }
@@ -320,7 +323,11 @@ mod real {
                 return if p.join(exe_name()).is_file() {
                     Ok(p.to_path_buf())
                 } else {
-                    Err(format!("{} has no {} in it.", p.display(), exe_name()))
+                    Err(format!(
+                        "{} is missing from {}. Download a new installer and try again.",
+                        exe_name(),
+                        p.display()
+                    ))
                 };
             }
             if let Some(p) = self.unpacked.lock().ok().and_then(|u| u.clone()) {
@@ -328,7 +335,7 @@ mod real {
             }
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let missing =
-                || format!("This installer has no copy of {NAME} attached. Download {NAME}-Setup again and open that.");
+                || format!("The installer is missing {NAME}. Download {NAME}-Setup again and open the new copy.");
             if !crate::pack::attached(&exe).map_err(|e| e.to_string())?.is_some() {
                 return Err(missing());
             }
@@ -336,7 +343,7 @@ mod real {
             let _ = crate::swap::remove_tree(&dir);
             if let Err(e) = crate::pack::extract(&exe, &dir) {
                 let _ = crate::swap::remove_tree(dir.parent().unwrap_or(&dir));
-                return Err(format!("Couldn't unpack {NAME} from the installer ({e}). Download it again."));
+                return Err(format!("Couldn't unpack {NAME}. {e} Download the installer again and retry."));
             }
             if let Ok(mut u) = self.unpacked.lock() {
                 *u = Some(dir.clone());
@@ -493,7 +500,7 @@ mod real {
                     Applied::Done
                 }
                 Left::Folder(e) => Applied::Skipped(format!(
-                    "The app is gone, but its empty folder is still there: {} ({e}). Close what's open in it, then delete it.",
+                    "{NAME} is gone. Its empty folder is still at {}. {e} Close anything using that folder, then delete it.",
                     app.display()
                 )),
             })
@@ -918,6 +925,6 @@ mod tests {
     fn graphics_messages() {
         assert_eq!(Graphics::Hardware.warning(), None);
         assert!(Graphics::None.warning().unwrap().contains("DirectX 11"));
-        assert!(Graphics::SoftwareOnly.warning().unwrap().contains("draw slowly"));
+        assert!(Graphics::SoftwareOnly.warning().unwrap().contains("may feel slow"));
     }
 }

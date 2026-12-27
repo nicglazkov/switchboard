@@ -11,13 +11,14 @@ from tests.test_rpc import RpcBase, NOW, SID_A
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
 import options  # noqa: E402
 
-CARD = {'the last message': "chat's last message", 'the call it waits on': "command it's waiting to run", 'needs': 'what the chat says it needs'}
-AUTO = {'name': 'name', 'label': 'name', 'os': 'system', 'cpu': 'processor', 'ram_gb': 'total and free memory',
-        'ram_free_gb': 'total and free memory', 'gpu': 'graphics card', 'tools': 'tools, connected phones',
-        'running_chats': 'how many chats are working', 'repos': 'repo folders', 'also': 'what you wrote that it can do'}
-COMMAND = ('how long the chat has been idle', 'number', 'command line', 'running time', 'processor use', 'open ports',
-           'names and last lines of the output files')
-SCHEDULED = ('text', 'schedule', 'past runs', 'when the chat started', 'last messages', 'recent tool errors')
+CARD = {'the last message': "chat's last message", 'the call it waits on': 'command waiting for permission', 'needs': 'what the chat says it needs'}
+AUTO = {'name': 'ID', 'label': 'display name', 'os': 'operating system', 'cpu': 'processor', 'ram_gb': 'total and free memory',
+        'ram_free_gb': 'total and free memory', 'gpu': 'graphics card', 'tools': 'available tools, connected phones',
+        'running_chats': 'number of working chats', 'repos': 'repository folders', 'also': 'capabilities you added'}
+COMMAND = ('how long the chat has been idle', 'idle limit', 'ID', 'command line', 'running time', 'processor use', 'open ports',
+           'output file names, when they last changed and their last lines')
+SCHEDULED = ('current time', 'task text', 'schedule', 'creation time', 'whether the task repeats', 'past runs',
+             'when the chat started', 'recent messages', 'tool errors with their times')
 
 
 def ts(t):
@@ -53,7 +54,7 @@ class WhatIsSent(RpcBase):
         sent = []
         self.sb.prompt_title('Fix the lights', runner=lambda text: sent.append(text) or 'Fix the lights')
         self.assertEqual(sent, ['<message>\nFix the lights\n</message>'])
-        self.named('ai_chat_names', ['That message goes to Claude'])
+        self.named('ai_chat_names', ['first message of a new chat to Claude'])
 
     def test_a_task_sent_to_auto(self):
         t = ta.AutoServer()
@@ -64,7 +65,7 @@ class WhatIsSent(RpcBase):
         head, rows, folder, task = sent[0].split('\n', 1)[0], sent[0].split('\n')[1], *sent[0].split('\n\n')[1:]
         self.assertEqual((head, folder, task), ('Machines:', 'Folder the user chose: garden-app', 'Task:\nFix the lights'))
         self.assertEqual(set(json.loads(rows)[0]), set(AUTO))
-        self.named('ai_auto_machine', ['The task and the folder you picked', *AUTO.values()])
+        self.named('ai_auto_machine', ['your task and the folder you chose', *AUTO.values()])
 
     def test_a_leftover_command(self):
         sb, now = fresh_sb(self.tmp) if hasattr(self, 'tmp') else self.sb, 1_790_000_000

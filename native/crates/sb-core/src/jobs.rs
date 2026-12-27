@@ -85,16 +85,16 @@ impl JobKind {
     pub fn ready(self) -> &'static str {
         match self {
             JobKind::Fresh => "The new chat is ready.",
-            JobKind::Start => "The session is ready.",
-            JobKind::Resume => "It's open again.",
-            JobKind::Continue => "It's running there.",
+            JobKind::Start => "The chat is ready.",
+            JobKind::Resume => "Chat resumed.",
+            JobKind::Continue => "The chat is running on that computer.",
             JobKind::Handoff => "The handoff is saved.",
-            JobKind::Auto => "The session is ready.",
-            JobKind::Relaunch => "Relaunched with the new flags. The chat picked up where it left off.",
+            JobKind::Auto => "The chat is ready.",
+            JobKind::Relaunch => "The chat restarted with the new options and resumed where it left off.",
             JobKind::Compact => "The new chat is ready.",
             JobKind::Stop => "Stopped.",
-            JobKind::Fork => "The copy is ready. The chat it came from is as it was.",
-            JobKind::Switch => "The new model is reading the transcript.",
+            JobKind::Fork => "The copy is ready. The original chat hasn't changed.",
+            JobKind::Switch => "The new chat is ready. It has your note and can look up earlier messages.",
         }
     }
     /// The steps shown while it runs. `label` is the machine doing the work.
@@ -123,14 +123,14 @@ impl JobKind {
             }
             JobKind::Auto if label == AUTO => {
                 vec![
-                    "Claude picks the computer".into(),
+                    "Auto is choosing a computer.".into(),
                     "Sent to that computer".into(),
                     "Naming and starting it".into(),
                     "Ready".into(),
                 ]
             }
             JobKind::Auto => vec![
-                format!("Claude picked {label}"),
+                format!("Auto chose {label}."),
                 format!("Sent to {label}"),
                 "Naming and starting it".into(),
                 "Ready".into(),
@@ -312,15 +312,19 @@ impl Job {
             }
         }
         if self.state == JobState::Error {
-            self.error = Some(j.error.clone().unwrap_or_else(|| "Something went wrong.".into()));
+            self.error = Some(j.error.clone().unwrap_or_else(|| {
+                "The task didn't finish. Check its computer and open the task details before trying again.".into()
+            }));
             if self.error.as_deref().is_some_and(|e| e.starts_with("Cancelled")) {
                 self.cancelled = true;
             }
         }
-        if self.kind == JobKind::Switch {
+        if matches!(self.kind, JobKind::Switch | JobKind::Continue) {
             let said = j.note.clone().filter(|n| !n.trim().is_empty());
             self.note = said.filter(|_| self.state == JobState::Done);
-            self.stopped = j.stopped.as_ref().and_then(|c| c.key()).filter(|_| self.state == JobState::Error);
+            if self.kind == JobKind::Switch {
+                self.stopped = j.stopped.as_ref().and_then(|c| c.key()).filter(|_| self.state == JobState::Error);
+            }
         }
         if self.state.finished() && self.ended.is_none() {
             self.ended = Some(now);
@@ -386,8 +390,14 @@ impl Job {
             }
         } else if self.kind == JobKind::Continue {
             match self.step.as_deref() {
-                None | Some("handoff") | Some("sent") => 0,
+                None | Some("handoff") | Some("reading") | Some("transfer") | Some("sent") => 0,
                 _ => 1,
+            }
+        } else if self.kind == JobKind::Switch {
+            match self.step.as_deref() {
+                None | Some("sent") => 0,
+                Some("reading") => 1,
+                _ => 2,
             }
         } else if self.kind == JobKind::Fresh && self.state == JobState::Running && el > 50.0 {
             2
@@ -407,9 +417,9 @@ impl Job {
         }
         if self.label == AUTO {
             return (!self.state.finished())
-                .then(|| ("Auto".to_string(), "Claude is reading what each computer can do.".to_string()));
+                .then(|| ("Auto".to_string(), "Checking which computer can run this task.".to_string()));
         }
-        let who = if self.by.as_deref() == Some("rules") { "Picked by the rules" } else { "Claude picked" };
+        let who = if self.by.as_deref() == Some("rules") { "Chosen by rules" } else { "Chosen by Claude" };
         let what = match &self.why {
             Some(w) => format!("{}. {w}", self.label),
             None => self.label.clone(),
@@ -421,7 +431,8 @@ impl Job {
     pub fn headline(&self) -> String {
         match self.state {
             JobState::Error if self.cancelled && self.kind == JobKind::Stop => "Kept running".into(),
-            JobState::Error if self.cancelled => format!("{} called off", self.kind.label()),
+            JobState::Error if self.cancelled => format!("{} cancelled", self.kind.label()),
+            JobState::Done if self.kind == JobKind::Continue => format!("The chat is running on {}", self.label),
             JobState::Done => self.kind.ready().trim_end_matches('.').to_string(),
             JobState::Error => format!("{} didn't finish", self.kind.label()),
             _ if self.waiting.is_some() => self.kind.queued().to_string(),
@@ -436,10 +447,12 @@ impl Job {
                 Some(t) => format!("{t}. Nothing was changed."),
                 None => "Nothing was changed.".into(),
             },
-            JobState::Error => self.error.clone().unwrap_or_else(|| "Something went wrong.".into()),
+            JobState::Error => self.error.clone().unwrap_or_else(|| {
+                "The task didn't finish. Check its computer and open the task details before trying again.".into()
+            }),
             JobState::Done if self.kind == JobKind::Stop => match self.source_topic() {
-                Some(t) => format!("{t}, on {}. It wakes up when you open it.", self.label),
-                None => format!("On {}. It wakes up when you open it.", self.label),
+                Some(t) => format!("{t}, on {}. Open the chat to read it or resume it.", self.label),
+                None => format!("On {}. Open the chat to read it or resume it.", self.label),
             },
             JobState::Done if self.note.is_some() => self.note.clone().unwrap_or_default(),
             JobState::Done => {
@@ -459,7 +472,15 @@ impl Job {
                 }
                 if self.step.as_deref() == Some("retrying") {
                     let who = if self.kind == JobKind::Continue { &self.src } else { &self.label };
-                    return format!("{who} isn't answering yet. Still trying.");
+                    return format!("Waiting for {who} to respond. Switchboard is still trying.");
+                }
+                if self.kind == JobKind::Continue {
+                    match self.step.as_deref() {
+                        Some("reading") => return format!("Reading the chat on {}", self.src),
+                        Some("transfer") => return format!("Sending the chat to {}", self.label),
+                        Some("starting") => return format!("Starting on {}", self.label),
+                        _ => {}
+                    }
                 }
                 let steps = self.kind.steps(&self.label);
                 steps[self.at(now).min(steps.len() - 1)].clone()
@@ -577,7 +598,7 @@ mod tests {
         );
         assert_eq!(j.waiting, None);
         assert_eq!(j.detail(1330.0), "Topic. Nothing was changed.");
-        assert_eq!(j.headline(), "Start fresh called off");
+        assert_eq!(j.headline(), "Start fresh cancelled");
     }
 
     #[test]
@@ -606,7 +627,7 @@ mod tests {
         let mut kept = j.clone();
         j.update(&ApiJob { state: Some("done".into()), ..Default::default() }, 1050.0);
         assert_eq!(j.headline(), "Stopped");
-        assert_eq!(j.detail(1050.0), "Soap, on Studio. It wakes up when you open it.");
+        assert_eq!(j.detail(1050.0), "Soap, on Studio. Open the chat to read it or resume it.");
         kept.call_off(1010.0);
         assert!(kept.cancelled);
         assert_eq!(kept.headline(), "Kept running");
@@ -649,7 +670,7 @@ mod tests {
         j.update(&ApiJob { state: Some("running".into()), step: Some("start".into()), ..Default::default() }, 2.0);
         assert_eq!(j.detail(2.0), "Starting on Laptop");
         j.update(&ApiJob { state: Some("running".into()), step: Some("retrying".into()), ..Default::default() }, 3.0);
-        assert_eq!(j.detail(3.0), "Studio isn't answering yet. Still trying.");
+        assert_eq!(j.detail(3.0), "Waiting for Studio to respond. Switchboard is still trying.");
         j.update(
             &ApiJob { state: Some("error".into()), error: Some("Laptop is offline".into()), ..Default::default() },
             4.0,
@@ -661,8 +682,8 @@ mod tests {
     #[test]
     fn auto_job_follows_the_pick() {
         let mut j = Job::new("s-2", JobKind::Auto, None, AUTO, AUTO, None, Some("Topic".into()), 0.0);
-        assert_eq!(j.detail(1.0), "Claude picks the computer");
-        assert_eq!(j.pick(), Some(("Auto".into(), "Claude is reading what each computer can do.".into())));
+        assert_eq!(j.detail(1.0), "Auto is choosing a computer.");
+        assert_eq!(j.pick(), Some(("Auto".into(), "Checking which computer can run this task.".into())));
         j.update(
             &ApiJob {
                 state: Some("queued".into()),
@@ -687,10 +708,13 @@ mod tests {
             3.0,
         );
         assert_eq!(j.detail(3.0), "Sent to Laptop");
-        assert_eq!(j.pick(), Some(("Claude picked".into(), "Laptop. Has Xcode 26 and your iPhone connected.".into())));
+        assert_eq!(
+            j.pick(),
+            Some(("Chosen by Claude".into(), "Laptop. Has Xcode 26 and your iPhone connected.".into()))
+        );
         j.update(&ApiJob { state: Some("running".into()), by: Some("rules".into()), ..Default::default() }, 4.0);
         assert_eq!(j.detail(4.0), "Naming and starting it");
-        assert_eq!(j.pick().unwrap().0, "Picked by the rules");
+        assert_eq!(j.pick().unwrap().0, "Chosen by rules");
         j.update(
             &ApiJob {
                 state: Some("done".into()),

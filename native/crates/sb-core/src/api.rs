@@ -48,6 +48,20 @@ pub struct ApiSessions {
     /// What is news about the chats, newest first (#158). None from an older server, and while the home computer is away.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub alerts: Option<Vec<ApiAlert>>,
+    /// Subset of prefs mirrored on /api/sessions (e.g. sub_ask, sub_notify). None from an older server.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub prefs: Option<ApiSessionPrefs>,
+}
+
+/// Subset of server prefs mirrored on GET /api/sessions.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ApiSessionPrefs {
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub sub_ask: Option<bool>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub sub_notify: Option<bool>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub chat_notify: Option<bool>,
 }
 
 /// A chat asks something, or finished a long turn. It leaves the list when that is over or was dismissed on any device.
@@ -131,7 +145,7 @@ impl ApiAway {
 }
 
 /// Said of one thing that needs the home computer while it is away (the stand-in's own refusal).
-pub const AWAY_REASON: &str = "The home computer is away. This needs the home computer.";
+pub const AWAY_REASON: &str = "Reconnect your home computer to use this.";
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ApiAwayHome {
@@ -162,8 +176,10 @@ impl ApiAwayComputer {
             Some("needs_update") => {
                 format!("{label} needs an update before it can answer while the home computer is away.")
             }
-            Some("refused") => format!("{label} isn't answering this device."),
-            _ => format!("{label} can't be reached right now."),
+            Some("refused") => {
+                format!("{label} refused the connection. Check this device's access on your home computer.")
+            }
+            _ => format!("Can't reach {label}. Check its connection and try again."),
         }
     }
     /// The same in a word or two, under the computer's name.
@@ -569,6 +585,21 @@ pub struct ApiPrefs {
     /// Whether chats may start other chats on their own (#627). None from a server that does not know the setting.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub chat_starts: Option<bool>,
+    /// "Sub-chats ask before they act", off by default (kept for older servers/apps; `never_ask` replaces it).
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub sub_ask: Option<bool>,
+    /// Per-provider "Never ask me before using this provider" (all true by default). None from an older server.
+    #[serde(default, deserialize_with = "lenient_bool_map")]
+    pub never_ask: Option<std::collections::BTreeMap<String, bool>>,
+    /// "Notify me about sub-chats too", off by default. None from an older server.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub sub_notify: Option<bool>,
+    /// "Messages between chats", off by default; requires explicit confirmation to enable. None from an older server.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub chat_notify: Option<bool>,
+    /// How many chats that other chats started may work at a time (#914). None from a server that does not say.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub sub_limits: Option<ApiSubLimits>,
     /// Whether every chat that stops at a plan limit carries on by itself (#166). None from an older server.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub continue_at_reset: Option<bool>,
@@ -650,6 +681,28 @@ impl ApiPrefs {
             n.on = on;
         }
     }
+
+    /// Whether "Never ask me before using <provider>" is on for `provider`. Falls back to `!sub_ask` on older servers.
+    pub fn never_ask_for(&self, provider: &str) -> Option<bool> {
+        if let Some(map) = &self.never_ask {
+            return Some(map.get(provider).copied().unwrap_or(true));
+        }
+        self.sub_ask.map(|ask| !ask)
+    }
+
+    /// Updates one provider's `never_ask` choice locally before the server answers.
+    pub fn set_never_ask(&mut self, provider: &str, on: bool) {
+        self.never_ask.get_or_insert_with(Default::default).insert(provider.to_string(), on);
+    }
+}
+
+/// Deserializes an optional `{key: bool}` map leniently: bad entries are ignored, non-object yields None.
+fn lenient_bool_map<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<std::collections::BTreeMap<String, bool>>, D::Error> {
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(v.and_then(|v| v.as_object().cloned())
+        .map(|obj| obj.into_iter().filter_map(|(k, v)| v.as_bool().map(|b| (k, b))).collect()))
 }
 
 /// The POST /api/prefs body that turns one kind of iPhone notification on or off; the others stay as they are.
@@ -823,6 +876,8 @@ pub struct ApiPush {
     pub explain: String,
     #[serde(default)]
     pub setup: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
 }
 
 /// One model the picker offers (GET /api/models): `id` goes to --model ("opus", or a full id for a family no alias
@@ -916,6 +971,33 @@ mod about_tests {
         assert!(new.usable(), "a model nobody can judge yet still says so");
         let m: ApiModel = serde_json::from_str(r#"{"id": "x", "about": 7}"#).unwrap();
         assert_eq!(m.about, None);
+    }
+
+    #[test]
+    fn sub_ask_and_sub_notify_deserialize_leniently() {
+        let p: ApiPrefs =
+            serde_json::from_str(r#"{"sub_ask": false, "sub_notify": true, "chat_notify": false}"#).unwrap();
+        assert_eq!((p.sub_ask, p.sub_notify, p.chat_notify), (Some(false), Some(true), Some(false)));
+        let old: ApiPrefs = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!((old.sub_ask, old.sub_notify, old.chat_notify), (None, None, None));
+        let bad: ApiPrefs =
+            serde_json::from_str(r#"{"sub_ask": "yes", "sub_notify": 1, "chat_notify": "yes"}"#).unwrap();
+        assert_eq!((bad.sub_ask, bad.sub_notify, bad.chat_notify), (None, None, None));
+        let s: ApiSessions = serde_json::from_str(
+            r#"{"machines": [], "prefs": {"sub_ask": true, "sub_notify": false, "chat_notify": true}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            s.prefs,
+            Some(ApiSessionPrefs { sub_ask: Some(true), sub_notify: Some(false), chat_notify: Some(true) })
+        );
+        let per: ApiPrefs =
+            serde_json::from_str(r#"{"never_ask": {"claude": true, "codex": false, "silk": "bad"}}"#).unwrap();
+        assert_eq!(per.never_ask_for("claude"), Some(true));
+        assert_eq!(per.never_ask_for("codex"), Some(false));
+        assert_eq!(per.never_ask_for("silk"), Some(true), "invalid entry falls back to true");
+        let leg: ApiPrefs = serde_json::from_str(r#"{"sub_ask": true}"#).unwrap();
+        assert_eq!(leg.never_ask_for("codex"), Some(false), "falls back to !sub_ask on older servers");
     }
 }
 
@@ -2127,6 +2209,12 @@ pub struct ApiJob {
     /// A failed switch of models: the old chat's reply was stopped, and it doesn't go on by itself.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub stopped: Option<ApiChatRef>,
+    /// What came along when a move finished.
+    #[serde(default, deserialize_with = "lenient_strings")]
+    pub carried: Vec<String>,
+    /// What stayed behind when a move finished (e.g. uncommitted files).
+    #[serde(default, deserialize_with = "lenient_strings")]
+    pub not_carried: Vec<String>,
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
@@ -2473,6 +2561,12 @@ pub struct ApiMachineRow {
     /// The same for its Claude chats.
     #[serde(default)]
     pub claude_answers: Option<bool>,
+    /// Antigravity sub-chats start and get messages there without asking (#925). None from an older server.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub agy_free: Option<bool>,
+    /// Its own limit on chats that other chats started; 0 is no limit. None: the one for every computer.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub sub_max: Option<u32>,
     /// The file answer.on is there: they may be answered whatever the four say.
     #[serde(default)]
     pub answer_file: bool,
@@ -2482,6 +2576,17 @@ impl ApiMachineRow {
     pub fn has(&self, feature: &str) -> bool {
         self.features.iter().any(|f| f == feature)
     }
+}
+
+/// How many chats that other chats started may work at a time: of one chat, on one computer and on all. Then how many
+/// tasks may wait in line, of one chat and of all. 0 is no limit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiSubLimits {
+    pub chat: u32,
+    pub computer: u32,
+    pub all: u32,
+    pub line: u32,
+    pub lines: u32,
 }
 
 /// The build of Switchboard's agent and of Claude Code on a machine.

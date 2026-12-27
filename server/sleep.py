@@ -15,7 +15,9 @@ BIG = 0.05            # a chat that holds this share of the free memory is worth
 BACK_S = 86400        # a chat that was woken this soon after it was put to sleep is likely to be used again
 
 SMALL, FULL = 80_000, 0.9  # tokens a chat may hold for starting it whole to stay cheap; and the share of its limit that is nearly full
-QUESTION = 'This chat is asleep. Do you want to start it?'
+QUESTION_ONE = 'This chat is asleep. Resume this chat?'
+QUESTION_TWO = 'This chat is asleep. How would you like to continue?'
+QUESTION = QUESTION_TWO
 JOBS = ('resume', 'fresh', 'relaunch', 'message', 'continue', 'compact', 'handoff')  # a chat with one of these on its way isn't started again
 JUST = 60             # seconds after a start is done in which a second click is still the same click
 
@@ -53,26 +55,26 @@ def offers(agent, ctx=0, limit=None, warm=False, cost=None):
     None for a chat whose computer doesn't say. Codex can't start from a summary, and Antigravity and OpenCode start
     with a message."""
     if agent in fleet_mod.ACP:
-        return [], 'It starts again when you send it a message.'
+        return [], 'Send a message to resume this chat.'
     cost = cost if isinstance(cost, dict) else {}
     part = lambda a, b: _n((cost.get(a) or {}).get(b)) if isinstance(cost.get(a), dict) else None
     ctx, limit = _n(ctx) or 0, _n(limit)
-    whole = {'how': 'whole', 'label': 'Yes', 'why': 'Goes on with the whole conversation.',
+    whole = {'how': 'whole', 'label': 'Resume', 'why': 'Continue this chat with its existing history.',
              'tokens': part('resume', 'warm' if warm else 'cold')}
     if agent == 'codex' or not ctx:
-        return [dict(whole, recommended=True)], 'It goes on where it left off.'
+        return [dict(whole, recommended=True)], 'Resume to continue where you left off.'
     pick = cost['pick'].get('cold') if isinstance(cost.get('pick'), dict) else None
     if limit and ctx >= limit * FULL:
-        how, why = 'summary', "It's nearly full, so it would soon be shortened anyway."
+        how, why = 'summary', 'This chat is close to its context limit. The agent may soon summarize older messages.'
     elif warm:
-        how, why = 'whole', 'It was used a short while ago, so starting it whole costs little.'
+        how, why = 'whole', 'Recent messages are still cached. Resuming should use less of your plan.'
     elif ctx < SMALL:
-        how, why = 'whole', 'This chat is short, so it can go on as it is.'
+        how, why = 'whole', 'This chat is short. You can resume it without making a summary.'
     elif pick == 'fresh' or (pick != 'resume' and ctx >= SMALL):
-        how, why = 'summary', f'This chat is long ({_size(ctx)} tokens). Starting it whole uses more of your plan.'
+        how, why = 'summary', f'This chat has about {_size(ctx)} tokens. Starting fresh may use less of your plan than reading the whole chat again.'
     else:
-        how, why = 'whole', 'A summary would cost about as much, and this keeps everything.'
-    out = [whole, {'how': 'summary', 'label': 'Yes, from a summary', 'why': 'Starts a new chat from a summary of this one.',
+        how, why = 'whole', "Resuming keeps the full chat history. The estimate doesn't show a saving from starting fresh."
+    out = [whole, {'how': 'summary', 'label': 'Start fresh', 'why': 'Start a new chat from a summary. The original stays in History.',
                    'tokens': part('fresh', 'total')}]
     return [dict(o, recommended=o['how'] == how) for o in out], why
 
@@ -99,7 +101,7 @@ class Wakes:
             if not now['asleep']:
                 return {'ok': True, 'asleep': False}
             if not any(o['how'] == how for o in now['offers']):
-                raise self.HttpError(409, "This chat can't be started from a summary." if now['offers'] else now['why'])
+                raise self.HttpError(409, "This chat can't start from a summary. Choose Resume instead." if now['offers'] else now['why'])
             return self.app.post('/api/action', {'machine': name, 'sid': sid, 'verb': 'resume' if how == 'whole' else 'fresh'})
 
     def ask(self, name, sid):
@@ -109,17 +111,19 @@ class Wakes:
             return dict({'ok': True, 'asleep': False, 'offers': []}, **({'job': job, 'job_machine': 'server'} if job else {}))
         agent, ways = s.get('agent') or 'claude', []
         if not m.get('online'):
-            why = f"{self.app._label(name)} can't be reached right now. Try again when it's on."
+            why = f'{self.app._label(name)} is offline. Reconnect it and try again.'
         elif m.get('agents_ok') is False:
-            why = f"{self.app._label(name)} can't tell right now if this chat is running. Try again in a minute."
+            why = f"Switchboard couldn't check whether this chat is running on {self.app._label(name)}. Wait a minute and try again."
         elif s.get('unsent'):
-            why = "Nothing was sent in this chat yet, so there's nothing to go on with."
+            why = 'This chat has no messages to resume. Start a new chat.'
         else:
             live = fleet_mod.derive(s, self.app.clock(), m.get('skew') or 0.0, updated=m.get('updated'))
             ways, why = offers(agent, s.get('ctx'), s.get('limit'), live['cache'] == 'warm', s.get('cost'))
-        return {'ok': True, 'asleep': True, 'question': QUESTION, 'offers': ways, 'why': why,
+        question = QUESTION_TWO if len(ways) > 1 else QUESTION_ONE
+        return {'ok': True, 'asleep': True, 'question': question, 'offers': ways, 'why': why,
                 'recommend': next((o['how'] for o in ways if o['recommended']), None),
-                'message_wakes': bool(m.get('online')) and not s.get('unsent')}
+                # (while nobody can say what runs there, a message is held too: it could start a second copy)
+                'message_wakes': bool(m.get('online')) and m.get('agents_ok') is not False and not s.get('unsent')}
 
     def job(self, name, sid):
         """The job that is starting this chat, or did a moment ago and its list doesn't show it yet. None: nothing is."""

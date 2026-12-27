@@ -99,10 +99,10 @@ impl AppState {
         cx.notify();
     }
 
-    /// How many sub-chats these are, how many need the person and how many work, in words.
+    /// How many sub-chats these are, how many need the person, work and are parked, in words.
     pub fn subs_said(&self, keys: &[String], now: f64) -> (String, bool) {
-        let (need, run) = board::subs_count(keys.iter().filter_map(|k| self.snap.session(k)), now);
-        (board::subs_line(keys.len(), need, run), need + run > 0)
+        let (need, run, parked) = board::subs_count(keys.iter().filter_map(|k| self.snap.session(k)), now);
+        (board::subs_line(keys.len(), need, run, parked), need + run > 0)
     }
 }
 
@@ -117,7 +117,7 @@ fn remember(list: &mut Vec<String>, parent: &str, fold: bool) {
 
 /// "From Rewrite the importer": the parent of a sub-chat that has a card of its own, when it's known here.
 pub fn from_line(app: &AppState, s: &Session) -> Option<String> {
-    app.parent_name(s).map(|p| format!("From {p}"))
+    app.parent_name(s).map(|p| format!("Started by {p}"))
 }
 
 impl BoardView {
@@ -144,13 +144,14 @@ impl BoardView {
         if keys.is_empty() {
             return el;
         }
-        let (need, run) = board::subs_count(keys.iter().filter_map(|k| c.app.snap.session(k)), c.now);
+        let (need, run, parked) = board::subs_count(keys.iter().filter_map(|k| c.app.snap.session(k)), c.now);
         let shown = self.subs_showing(c.app, b, &parent.key);
         let open: u32 =
             keys.iter().filter_map(|k| crate::foryou::on_row(c.app.snap.session(k)?, c.cx)).map(|n| n.open).sum();
         // (unfolded, each row says its own)
-        let mine = if shown.folded && open > 0 { format!(", {open} for you") } else { String::new() };
-        let line = board::subs_line_in(keys.len(), need, run, c.card_w - 34. - mine.len() as f32 * 6.2) + &mine;
+        let mine = if shown.folded && open > 0 { format!(", {open} need you") } else { String::new() };
+        let room = c.card_w - 34. - mine.len() as f32 * 6.2;
+        let line = board::subs_line_in(keys.len(), need, run, parked, room) + &mine;
         let rows: Vec<&Session> = shown.rows.iter().filter_map(|k| c.app.snap.session(k)).collect();
         let n = rows.len();
         div()
@@ -229,7 +230,7 @@ impl BoardView {
         let t = c.t;
         let name = &c.app.snap.session(parent)?.topic;
         let key = parent.to_string();
-        let (ink, text) = (t.ink, format!("{n} more from {name}"));
+        let (ink, text) = (t.ink, format!("{n} more sub-chats from {name}"));
         Some(
             ui::focusable_flat(div().id(SharedString::from(format!("asks-more-{machine}-{parent}"))), &t)
                 .h(px(28.))
@@ -323,6 +324,7 @@ impl BoardView {
             (None, Say::Needs) => ("needs you".into(), t.need),
             (None, Say::Works) => ("working".into(), t.run),
             (None, Say::Stalled) => ("stalled".into(), t.dim),
+            (None, Say::Age) if s.parked(c.now) && !narrow => (format!("parked, {age}"), t.faint),
             (None, Say::Age) => (age, t.faint),
         };
         let place = if away { format!(", on {}", s.machine_label) } else { String::new() };

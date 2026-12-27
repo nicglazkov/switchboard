@@ -67,6 +67,7 @@ def fresh_sb(tmp):
     import sb
     sb = importlib.reload(sb)
     sb.spawn_ask = lambda *a: None  # tests never start a real Haiku pass; test_ask swaps in its own
+    sb.spawn_codex_default = lambda: None  # nor ask a real Codex whether it is signed in
     for name in ('install', 'uninstall'):  # on Windows they make and delete Switchboard's task
         setattr(sb, name, _asks_schtasks(getattr(sb, name)))
     return sb

@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import mkdtemp
 from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
-import durable, features, fleet, later, server, subchats  # noqa: E402
+import durable, features, fleet, server, subchats  # noqa: E402
 from tests.test_dispatch import CHILD, FROM  # noqa: E402
 from tests.test_server import MACH  # noqa: E402
 from tests.test_sub_chats import Three, chat  # noqa: E402
@@ -227,9 +227,10 @@ class Limits(Base):
     def test_a_task_that_sends_one_is_told_not_to_wait_for_it(self):
         a = self.work(5, 'a')
         r = self.send('more', sid=a[0]['sid'])
-        self.assertTrue(r['note'].startswith(ON_DESK))
+        # whole-tree counting: a[0] belongs to FROM's tree, which already has 5 working
+        self.assertTrue(r['note'].startswith(OF_CHAT))
         self.assertIn("don't wait for this one", r['note'])
-        self.assertEqual(self.app.get('/api/later')['items'][0]['waiting'], ON_DESK)  # the person reads the reason alone
+        self.assertEqual(self.app.get('/api/later')['items'][0]['waiting'], OF_CHAT)  # the person reads the reason alone
 
     def test_one_that_may_have_started_keeps_its_place_for_an_hour(self):
         self.work(4, 'a')
@@ -339,14 +340,13 @@ class Line(Base):
         self.assertIn('20 tasks of this chat are waiting already', str(e.exception))
         self.assertEqual(sum(1 for r in self.app.feat.dispatch.d.values() if r['task'] == 'over'), 0)  # nothing is kept of it
         self.assertEqual(self.send('b', machine='tower', sid=OTHER)['state'], 'starting')
-        self.assertLess(subchats.LINES_MAX, later.MAX_WAITING)
 
     def test_all_chats_together_leave_the_person_places(self):
         self.work(5, 'a')
-        with mock.patch.object(subchats, 'LINES_MAX', 2):
-            self.send('l0'), self.send('l1')
-            with self.assertRaises(server.HttpError) as e:
-                self.send('l2')
+        self.app.post('/api/prefs', {'sub_limits': {'lines': 2}}, 'SwitchboardDesktop/1')
+        self.send('l0'), self.send('l1')
+        with self.assertRaises(server.HttpError) as e:
+            self.send('l2')
         self.assertIn('2 tasks of all chats are waiting', str(e.exception))
 
 

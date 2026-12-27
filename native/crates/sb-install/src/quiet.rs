@@ -22,9 +22,11 @@ fn flows(p: &dyn platform::Platform, args: &Args) -> i32 {
         Event::Done(..) => {}
         Event::Stuck => {
             if opts.force_quit {
-                println!("quit: {NAME} did not quit when asked; stopping it (--force-quit)");
+                println!("quit: {NAME} didn't quit. Forcing it to quit because --force-quit was set.");
             } else {
-                eprintln!("quit: {NAME} did not quit when asked; pass --force-quit to stop it");
+                eprintln!(
+                    "quit: {NAME} is still open. Quit it and try again, or use --force-quit to force it to close."
+                );
             }
         }
     };
@@ -75,7 +77,7 @@ fn flows(p: &dyn platform::Platform, args: &Args) -> i32 {
     };
     println!("into: {where_}");
     if setup.chosen_before() {
-        println!("first-run: chosen at an earlier install, left as they are");
+        println!("first-run: Keeping your previous installation choices.");
     }
     match flow::install(p, &setup, opts.choices, &|| false, &mut ask_force, &mut print) {
         Ok(out) => {
@@ -83,14 +85,16 @@ fn flows(p: &dyn platform::Platform, args: &Args) -> i32 {
             if opts.open {
                 match p.open_app(&setup.dest) {
                     Ok(()) => println!("open: {NAME} is starting"),
-                    Err(e) => println!("note: could not open {NAME}: {e}"),
+                    Err(e) => println!("note: Couldn't open {NAME}. {e} Open it from the installation folder."),
                 }
             }
             if opts.eject {
                 match setup.disk_image.as_ref().map(|i| p.eject_after_exit(i)) {
-                    Some(Ok(())) => println!("eject: the disk image goes to the Trash once this exits"),
-                    Some(Err(e)) => println!("note: could not eject the disk image: {e}"),
-                    None => println!("note: not run from a disk image, nothing to eject"),
+                    Some(Ok(())) => println!(
+                        "eject: The installer will try to eject the disk image and move it to the Trash after it exits."
+                    ),
+                    Some(Err(e)) => println!("note: Couldn't eject the disk image. {e} Eject it manually."),
+                    None => println!("note: This installer wasn't opened from a disk image."),
                 }
             }
             println!("done: {NAME} {} is in {}", setup.version, setup.dir.path.display());

@@ -129,7 +129,8 @@ pub fn run(args: Args) {
     if std::env::var_os("SB_SHOT").is_none() && platform::windows::graphics() == platform::windows::Graphics::None {
         let why = platform::windows::Graphics::None.warning().unwrap_or_default();
         crate::startup::cannot_start(&format!(
-            "{why}\n\nThe installer needs it too. To install without a window, run it with --quiet."
+            "{why}\n\nThe installer also needs DirectX 11 to open a window. You can install with --quiet, but {} still needs a compatible driver to open.",
+            crate::brand::NAME
         ));
         std::process::exit(1);
     }
@@ -185,7 +186,7 @@ pub fn run(args: Args) {
             }
             Err(e) => {
                 crate::startup::cannot_start(&format!(
-                    "Couldn't open the installer's window ({e:#}). Run it with --quiet instead."
+                    "The installer couldn't open a window. {e:#} Run it with --quiet to install without a window."
                 ));
                 cx.quit();
             }

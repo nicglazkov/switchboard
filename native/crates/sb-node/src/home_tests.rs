@@ -214,7 +214,8 @@ async fn three() -> Three {
     let (tower, tower_parts) = able(&td, hub, server, binds.1).await;
     tower.join(v["link"].as_str().unwrap(), Some("Tower".into()), home.addrs(), false).await.unwrap();
     let (_, v) = control(&home, "POST", "/pair/new", Some(json!({}))).await;
-    let laptop = computer(&ld, hub, server).await;
+    // (a port of its own, as port.rs keeps one: an endpoint that is made again is found where it was)
+    let laptop = computer_at(&ld, hub, server, free_port().await).await;
     laptop.join(v["link"].as_str().unwrap(), Some("Laptop".into()), home.addrs(), false).await.unwrap();
     tower.tick().await;
     laptop.tick().await;
@@ -1327,7 +1328,9 @@ async fn an_old_trial_restore_does_not_stop_a_healthy_home_and_a_person_can_say_
     trial.publish_now().await;
     let list = trial.roster().unwrap().envelope.clone();
     trial.shutdown().await;
-    assert_eq!(t.laptop.node_roster(&json!({"roster": list}))["took"], true);
+    // (the trial may have shown it to the laptop itself already)
+    assert_eq!(t.laptop.node_roster(&json!({"roster": list}))["ok"], true);
+    assert_eq!(t.laptop.roster().unwrap().envelope, list);
 
     // the home computer hears of it from the laptop, and goes on
     let (home, parts) = able(&t.hd, t.hub, t.server, t.binds.0).await;

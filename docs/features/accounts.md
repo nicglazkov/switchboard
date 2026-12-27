@@ -4,7 +4,7 @@ description: Run Claude Code on more than one account on the same computer, such
 
 # Accounts
 
-<p class="sb-meta">Last validated: Dec 16, 2026</p>
+<p class="sb-meta">Last validated: Dec 27, 2026</p>
 
 A computer can run Claude Code on more than one account, such as Personal and Work. Each account has its own
 Claude folder, its own sign-in, its own chats and its own plan limits. Switchboard keeps them apart: a chat
@@ -18,9 +18,11 @@ shown below.
 ### The usage chip
 
 The chip at the top right of the Mac app names the account the chat in front runs on, such as Personal Max,
-then its 5-hour and week meters. The tick on a meter marks an even pace for the week. Other accounts that are
-running chats or at a limit show after a thin line. Each one shows as its mark in the account's color, or with a dot in it, and a number. With only the default account,
-the chip shows that account and nothing more.
+then its limit meters. The tick on a weekly meter marks an even pace for the week. Other accounts that are
+running chats, close to a limit (80% or higher), or at a limit show after a thin line. Each one shows as its
+mark in the account's color, or with a dot in it, and a number. The chip turns amber when any account is close
+to a limit and red when any account is at a limit. With only the default account, the chip shows that account
+and nothing more.
 
 When an account is at a limit, the chip says when it's back, such as "Limit, back Fri 2:00 PM". It also says
 "Signed out" or names the problem when an account can't run chats.
@@ -28,8 +30,13 @@ When an account is at a limit, the chip says when it's back, such as "Limit, bac
 A chat on an account that isn't in the list, such as one removed since, shows that account's name and "Not in
 Accounts".
 
-Click the chip for the usage panel. It lists every account, the one in front first and tagged "This chat". A
-row shows the account's windows, when they reset and how many chats run on it. Open Accounts at the bottom opens the Accounts window.
+Click the chip for the usage panel. It lists every account of every agent (Claude Code, Codex, Silk Compute,
+Google Antigravity, OpenCode and GitHub Copilot), the one in front first and tagged "This chat". Each row
+shows the account's limits as meters, when they reset, how old the numbers are when they are old, and how many
+chats run on it. Antigravity keeps its Gemini Models and Claude and GPT models limits apart, with one row per
+computer. OpenCode and GitHub Copilot say in one line that they don't report usage. An installed agent that is
+signed out says so and has a Sign in button. At the bottom, Add account opens the add-account flow and Open
+Accounts opens the Accounts window.
 
 On iPhone the chip is in the chat header and the inbox, and opens the same list as a sheet.
 
@@ -48,9 +55,13 @@ tab. Remove asks first, and can delete the account's folder too.
 
 ### Add an account
 
-1. Click Add account and pick the agent: Claude Code, Codex CLI or Silk Compute.
+1. Click Add account and pick the agent: Claude Code, Codex CLI, Google Antigravity, OpenCode, GitHub Copilot or Silk
+   Compute. Antigravity, OpenCode and GitHub Copilot have one sign-in for each computer and no accounts to name, so Next
+   goes on in [Install & sign in](#install-and-sign-in-on-your-computers).
 2. Name the account and pick one of eight colors. "Default" is taken by the default account. With more than one computer, pick the one it goes on. A Codex
-   account can only go on a computer that runs Codex. A name can be used once on each computer, so the same
+   account can only go on a computer that runs Codex chats, so not on Windows. A computer that can't take the account is
+   listed with the reason. If the agent isn't on the computer you picked, the window shows the command that installs it and an
+   Install button. A name can be used once on each computer, so the same
    account goes on a second computer by the same name.
 3. Click Add and sign in. The agent's own sign-in opens in a terminal tab. Finish it there and the window shows
    the account signed in.
@@ -67,17 +78,25 @@ If the sign-in doesn't finish within five minutes, the window says so and offers
 drops first, the tab says so and its Try again starts over. Closing the tab ends the sign-in. The account stays
 added either way.
 
-### Set up an agent on several computers
+The list also has a row for each computer with Antigravity, OpenCode or GitHub Copilot on it, while that agent's chats
+are turned on in Settings. The row says how its sign-in stands there. Signed-in Antigravity rows (with agy 1.5.22 or
+newer) show the same Gemini Models and Claude and GPT models limit meters, reset times and age as the usage panel;
+OpenCode and GitHub Copilot note that they don't report usage.
 
-Click **Several computers** in the Accounts window, or **Choose computers** under Agents in Settings, Computers. It's
-there once you have two computers.
+### Install and sign in on your computers
 
-1. Pick Claude Code, Codex or Antigravity and tick the computers. Each one says what it has now. The commands that will
+Click **Install & sign in** in the Accounts window, or under Agents in Settings, Computers. It works with one computer
+too.
+
+1. Pick Claude Code, Codex, Antigravity, OpenCode or GitHub Copilot and tick the computers. Each one says what it has now. The commands that will
    run show before you start.
 2. The installers run on all of them at the same time. One that fails leaves the others alone and can be tried again.
+   Antigravity, OpenCode and GitHub Copilot have to be turned on in Settings first, and the window says so. OpenCode and
+   GitHub Copilot can't be set up on Windows.
 3. You sign in on one computer after the other. The maker's page opens in the browser in front of you. Claude and
    Google give you a code to paste. For Codex you type the code from the window on ChatGPT's page, and the next
-   computer has its turn as soon as this one says it's signed in.
+   computer has its turn as soon as this one says it's signed in. OpenCode and GitHub Copilot ask in their own terminal,
+   which shows in the window. OpenCode has free models, so it needs no sign-in after it's installed.
 4. A list at the end shows which ones are ready. A computer that was skipped or away can be finished from there.
 
 For Codex, turn on device codes in ChatGPT's security settings first, or ChatGPT refuses the code

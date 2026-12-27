@@ -209,10 +209,13 @@ impl NewSheet {
                         })),
                 ),
             ),
-            _ => p
-                .gone
-                .as_ref()
-                .map(|m| dim(format!("{m} isn't on {}, so {}'s default is picked.", self.label(cx), agent.name()))),
+            _ => p.gone.as_ref().map(|m| {
+                dim(format!(
+                    "{m} isn't available on {}. Switchboard selected {}'s default model.",
+                    self.label(cx),
+                    agent.name()
+                ))
+            }),
         };
         Some(
             div()
@@ -426,7 +429,7 @@ mod tests {
             assert!(!s.agy_model_waits(cx) && matches!(s.agy_pick.list, List::Unasked));
             let app = app.read(cx);
             let said = handover::no_pick(app.snap.machine("studio").unwrap(), Agent::Antigravity);
-            assert!(said.contains("can't be picked on Windows"), "{said}");
+            assert!(said.contains("On Windows") && said.contains("choose a different model"), "{said}");
         })
         .unwrap();
     }

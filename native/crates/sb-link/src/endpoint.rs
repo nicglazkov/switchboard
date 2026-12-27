@@ -27,8 +27,8 @@ use crate::identity::{DeviceId, DeviceKey};
 use crate::paired::Paired;
 use crate::tunnel::{self, PipeOptions, Target, Targets};
 use iroh::endpoint::{
-    AfterHandshakeOutcome, BindOpts, Connection, EndpointHooks, PortmapperConfig, QuicTransportConfig, RecvStream,
-    SendStream, Side, presets,
+    AfterHandshakeOutcome, BindOpts, ConnectError, ConnectWithOptsError, Connection, EndpointHooks, PortmapperConfig,
+    QuicConnectError, QuicTransportConfig, RecvStream, SendStream, Side, presets,
 };
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, Watcher};
 use std::collections::HashMap;
@@ -155,6 +155,9 @@ pub struct Options {
     /// Take pairing connections (home, and the short code's temporary endpoint).
     pub pair: bool,
     pub clocks: Clocks,
+    /// The runtime the endpoint's own tasks run on, instead of the caller's. For tests: ending that runtime ends the
+    /// endpoint the way it can end by itself (`LinkEndpoint::ended`).
+    pub on: Option<tokio::runtime::Handle>,
 }
 
 /// What the home computer does with a list of devices it is shown by a device it refuses: the bytes are the
@@ -456,6 +459,20 @@ pub struct LinkEndpoint {
     pair_room: Arc<Semaphore>,
     list_rate: Rate,
     shown: Mutex<Option<Shown>>,
+    ended: watch::Sender<bool>,
+}
+
+/// Whether a dial failed because this side's own endpoint has stopped, which no other dial on it can change.
+fn stopped(e: &ConnectError) -> bool {
+    use ConnectWithOptsError as With;
+    matches!(
+        e,
+        ConnectError::Connect {
+            source: With::Noq { source: QuicConnectError::EndpointStopping, .. }
+                | With::InternalConsistencyError { .. },
+            ..
+        }
+    )
 }
 
 impl LinkEndpoint {
@@ -498,7 +515,11 @@ impl LinkEndpoint {
                 .bind_addr_with_opts((Ipv6Addr::UNSPECIFIED, opts.ports.1), v6)
                 .map_err(other)?;
         }
-        let ep = b.bind().await.map_err(other)?;
+        let ep = match &opts.on {
+            Some(on) => on.spawn(b.bind()).await.map_err(other)?,
+            None => b.bind().await,
+        };
+        let ep = ep.map_err(other)?;
         Ok(Arc::new(LinkEndpoint {
             ep,
             id: key.id(),
@@ -512,6 +533,7 @@ impl LinkEndpoint {
             pair_room: Arc::new(Semaphore::new(PAIR_AT_ONCE)),
             list_rate: Rate::new(LIST_PER_MINUTE, Duration::from_secs(60)),
             shown: Mutex::default(),
+            ended: watch::channel(false).0,
         }))
     }
 
@@ -572,6 +594,19 @@ impl LinkEndpoint {
         self.ep.close().await;
     }
 
+    /// Whether the endpoint has stopped while this program goes on. When the computer's network changes, iroh closes
+    /// its UDP sockets and opens them again on the same ports, once. A program that is being started at that moment
+    /// holds a copy of the old socket, so the port is still in use; with no socket left the endpoint stops for good.
+    /// Whoever has it closes it and binds a new one.
+    pub fn ended(&self) -> bool {
+        *self.ended.borrow()
+    }
+
+    /// Turns true when the endpoint has `ended`. Doesn't keep the endpoint.
+    pub fn ending(&self) -> watch::Receiver<bool> {
+        self.ended.subscribe()
+    }
+
     // ---- home's side ----------------------------------------------------------------------------------------
 
     /// Takes connections until the endpoint closes. Tunnel streams go to `targets`; pairing connections are
@@ -614,6 +649,7 @@ impl LinkEndpoint {
                 }
             });
         }
+        self.ended.send_replace(true);
     }
 
     async fn serve_tunnel(
@@ -848,7 +884,7 @@ impl Tunnel {
     }
 
     /// Keeps the connection up for as long as this runs: dials, watches the connection, and dials again when it
-    /// ends, waiting longer after each failure.
+    /// ends, waiting longer after each failure. Returns only when the endpoint has `ended`.
     pub async fn run(self: Arc<Self>) {
         let clocks = self.ep.clocks.clone();
         let mut wait = clocks.backoff_first;
@@ -857,6 +893,11 @@ impl Tunnel {
             let dialled = match addr_of(&self.peer()) {
                 Ok(addr) => match tokio::time::timeout(clocks.dial, self.ep.ep.connect(addr, ALPN_TUNNEL)).await {
                     Ok(Ok(conn)) => Ok(conn),
+                    Ok(Err(e)) if stopped(&e) => {
+                        self.failed(format!("{e:#}"));
+                        self.ep.ended.send_replace(true);
+                        return;
+                    }
                     Ok(Err(e)) => Err(format!("{e:#}")),
                     Err(_) => Err("the other computer did not answer".to_string()),
                 },

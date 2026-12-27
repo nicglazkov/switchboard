@@ -89,8 +89,8 @@ Does a chat with a scheduled task need you?
     that too, and you decide whether to stop the chat. The model's answer never stops a chat with a scheduled
     task. This look happens even when **Put idle chats to sleep** is set to **Never**.
 
-You turn the look on or off with the **Check before putting a chat to sleep** setting. When it is off, nothing
-is sent to Claude, and a chat with a leftover command or a scheduled task is left running.
+You turn the look on or off with the **Check unused commands and scheduled tasks** setting. When it is off, nothing
+is sent to Claude, and a chat with an unused command or a scheduled task is left running.
 
 ### What is never put to sleep
 
@@ -125,23 +125,23 @@ The chat's computer has to be online. A chat on an offline computer can't be sto
 
 ### Start a sleeping chat
 
-A sleeping chat stays in the **Quiet** column and looks like any other quiet chat. Open it from anywhere. The
-conversation is there to read at once, with a card over it that says "This chat is asleep. Do you want to start
-it?"
+A sleeping chat stays in the **Ready to resume** column and looks like any other quiet chat. Open it from anywhere. The
+conversation is there to read at once, with a card over it that asks **How would you like to continue?** (or **Resume
+this chat?** when only resuming is available).
 
 | On the card | What it does |
 |---|---|
-| **Yes** | Starts the chat again with its whole conversation. |
-| **Yes, from a summary** | Starts a new chat from a summary of this one, in the same tab. **Earlier chat**, under the terminal, opens the old one. |
+| **Resume** | Starts the chat again with its whole conversation. |
+| **Start fresh** | Starts a new chat from a summary of this one, in the same tab. **Original chat**, under the terminal, opens the old one. |
 
 The card says which of the two is recommended and why. Press ++enter++ for that one. The card shows only what the
 chat can do right now, so sometimes there is one button.
 
-Press ++esc++ to put the card away. The chat stays asleep and you can read it. **Start**, beside the text box,
+Press ++esc++ to put the card away. The chat stays asleep and you can read it. **Resume**, beside the text box,
 brings the card back, or starts the chat when there is only one way to do it.
 
 You can also write a message first. When you send it, the card asks how to start the chat, and your text stays in the
-box until you have chosen. **Yes** sends it. With **Yes, from a summary** it waits in the new chat's text box, so you
+box until you have chosen. **Resume** sends it. With **Start fresh** it waits in the new chat's text box, so you
 can check it and press ++enter++.
 
 What you type in the box is kept until you send or delete it, also when you close the tab or quit the app. It's kept
@@ -157,7 +157,29 @@ A message that may not have arrived stays in view over the terminal, with its te
 Starting a chat with **Yes** costs nothing until you send a message. For what that message costs, see
 [Resume or start fresh](resume-or-start-fresh.md).
 
-With a home computer on an older version, the card has **Yes** and **Start fresh** and recommends neither,
+#### On the iPhone
+
+The iPhone app asks the same question, over the message box. The **X** on the card leaves the chat
+asleep, and **Start** brings the card back. A photo you add to a sleeping chat waits until you start it. **Earlier chat**
+is in the menu at the top right of the chat.
+
+What you write is kept in that chat's message box on the phone. When you start the chat, text you haven't sent stays
+there. With a home computer from before 0.9.27, the iPhone app starts a chat as soon as you open it.
+
+#### On Android
+
+The Android app asks the same question, over the message box and in the terminal. The **X** on the card leaves the
+chat asleep, and **Start** brings the card back. If there's only one way to start it, **Start** starts it at once. A
+photo you add to a sleeping chat waits until you start it. **Earlier chat** is in the menu at the top right of the
+chat, until you close it.
+
+What you write is kept in that chat's message box on the phone. When you start the chat, text you haven't sent stays
+there. If the chat doesn't start, the card says why, and a message you sent is back in the message box. With a home
+computer from before 0.9.27, the Android app starts a chat as soon as you open it.
+
+#### With an older home computer
+
+With a home computer on an older version, the card in the desktop app has **Yes** and **Start fresh** and recommends neither,
 and a message can't wake a Codex chat, so start that one first.
 
 ### Protect a chat
@@ -191,8 +213,8 @@ To change how long Switchboard leaves a finished chat alone before putting it to
 Select **Never** to turn it off. The setting is kept on the home computer, so it applies to every computer.
 See [Settings](../settings.md).
 
-The wait for a chat that only a leftover command keeps up is a setting of its own,
-**Put chats with a leftover command to sleep**: **6 hours**, **1 day**, **3 days**, **1 week** or **Never**. The
+The wait for a chat that only an unused command keeps up is a setting of its own,
+**Put chats with unused commands to sleep**: **6 hours**, **1 day**, **3 days**, **1 week** or **Never**. The
 default is **1 day**.
 
 ## Limitations
@@ -208,7 +230,7 @@ default is **1 day**.
 
 ### A chat I wanted was put to sleep
 
-Open it from the **Quiet** column and click **Yes**. Then mark it **Keep running** or star it so that
+Open it from the **Ready to resume** column and click **Resume**. Then mark it **Keep running** or star it so that
 Switchboard leaves it alone from now on.
 
 ### An idle chat is never put to sleep

@@ -246,40 +246,43 @@ pub fn closed_words(c: &Closed, name: &str, machine: &str, opened: bool) -> Clos
         Closed::Privacy { .. } if opened => ClosedWords {
             icon: "lock",
             warm: true,
-            title: format!("Turn on the switch on {machine}"),
+            title: format!("Allow folder access on {machine}"),
             body: format!(
-                "System Settings is open on {machine}, at Files and Folders. Turn {name} on for the app that runs Claude Code, then check again here."
+                "On {machine}, open System Settings > Privacy & Security > Files and Folders. Allow {name} for the \
+                 app running the Switchboard helper. Then choose Check again here."
             ),
             button: Some("Check again".into()),
         },
         Closed::Privacy { .. } => ClosedWords {
             icon: "lock",
             warm: true,
-            title: format!("macOS permission not granted for {name} on {machine}"),
-            body: "It might not really be empty. Turn on the permission in System Settings, under Privacy and Security, Files and Folders.".into(),
-            button: Some(format!("Open the switch on {machine}")),
+            title: format!("Switchboard can't read {name} on {machine}"),
+            body: "macOS may be blocking access. Check System Settings > Privacy & Security > Files and Folders on \
+                   that computer."
+                .into(),
+            button: Some(format!("Open permission settings on {machine}")),
         },
         Closed::Missing => ClosedWords {
             icon: "folder",
             warm: false,
-            title: format!("{name} isn't there anymore"),
-            body: format!("It was moved or renamed on {machine}, or it's on a drive that isn't plugged in."),
-            button: Some("Open the Claude folder".into()),
+            title: format!("Switchboard can't find {name} on {machine}"),
+            body: "Check whether it moved, was renamed or is on a disconnected drive.".into(),
+            button: Some("Open the start folder".into()),
         },
         Closed::RoamOff => ClosedWords {
             icon: "home",
             warm: false,
-            title: format!("Anywhere in home is off for {machine}"),
-            body: format!(
-                "Chats and Files on {machine} stay in its Claude folder. Turn on Anywhere in home in Settings to go further. Claude still asks before it works in a new folder."
-            ),
+            title: format!("Allow home folder access is off for {machine}"),
+            body: "To browse more of its home folder, turn on Allow home folder access in Settings. New folders may \
+                   still need your approval before an agent can work there."
+                .into(),
             button: Some("Open Settings".into()),
         },
         Closed::Error(e) => ClosedWords {
             icon: "warn",
             warm: true,
-            title: "Couldn't read this folder".into(),
-            body: e.clone(),
+            title: "Couldn't open this folder".into(),
+            body: format!("{e} Check the computer's connection and folder permissions, then try again."),
             button: Some("Try again".into()),
         },
     }
@@ -645,7 +648,9 @@ impl FilesView {
                     return;
                 }
                 s.preview = Some(match res {
-                    Ok(r) => r.file.ok_or_else(|| "The computer didn't send a file.".to_string()),
+                    Ok(r) => r
+                        .file
+                        .ok_or_else(|| "The computer returned no file. Select the file again to retry.".to_string()),
                     Err(e) => Err(e.to_string()),
                 });
                 s.pane.scroll_to_item(0);
@@ -698,7 +703,7 @@ impl FilesView {
                     .text_size(px(12.))
                     .text_color(t.faint)
                     .into_any_element(),
-                None => ui::loading(t, "fx-p-load", "Finding places")
+                None => ui::loading(t, "fx-p-load", "Loading folders")
                     .px(px(8.))
                     .pt(px(8.))
                     .text_size(px(12.))
@@ -740,7 +745,7 @@ impl FilesView {
         }
         let added: Vec<&ApiPlace> = p.added().collect();
         if !added.is_empty() {
-            col = col.child(div().h(px(12.))).child(group("Added on this computer".into()));
+            col = col.child(div().h(px(12.))).child(group("Folders added on this computer".into()));
             for (i, pl) in added.into_iter().enumerate() {
                 col = col.child(row(pl, 100 + i));
             }
@@ -749,13 +754,14 @@ impl FilesView {
         let foot = if p.old {
             Some((
                 "update",
-                format!("Update Switchboard on {label} to browse its home folder, Desktop, Documents and more."),
+                format!("Update Switchboard on {label} to browse its home folder, Desktop and Documents."),
                 None,
             ))
         } else if !p.roam {
             Some((
                 "home",
-                "Anywhere in home is off, so only the Claude folder and added places show.".to_string(),
+                "Allow home folder access is off. You can browse the start folder and folders you've added."
+                    .to_string(),
                 Some("Settings"),
             ))
         } else {
@@ -957,8 +963,8 @@ impl FilesView {
                 t,
                 "mac",
                 t.dim,
-                "No computer to browse yet".into(),
-                "Files show up here once a computer has the latest Switchboard update.".into(),
+                "No computers available in Files".into(),
+                "Add a computer or update Switchboard on a computer you've already added.".into(),
                 vec![],
             )
             .into_any_element();
@@ -975,8 +981,8 @@ impl FilesView {
                 t,
                 "folder",
                 t.dim,
-                "Nothing in this folder".into(),
-                "There's nothing here Switchboard shows. Dot files and private folders stay hidden.".into(),
+                "No visible files or folders".into(),
+                "Switchboard hides private folders and files whose names begin with a dot.".into(),
                 vec![],
             )
             .into_any_element();
@@ -1070,7 +1076,7 @@ impl FilesView {
         let foot = format!(
             "{}{}",
             counts(l.dirs.len(), l.files.len()),
-            if l.more { ". Showing the first 400 of each." } else { "" }
+            if l.more { ". Showing up to 400 folders and 400 files." } else { "" }
         );
         col = col.child(
             div()
@@ -1189,7 +1195,7 @@ impl FilesView {
                     .pt(px(4.))
                     .text_size(px(12.))
                     .text_color(t.faint)
-                    .child(format!("And {more} more. The board has every one.")),
+                    .child(format!("{more} more chats. Open the board to see them.")),
             );
         }
         Some(c)
@@ -1210,9 +1216,13 @@ impl FilesView {
         let closed = nav.closed().is_some();
         let (tic, tcol, ttext) = match trust.as_deref() {
             _ if closed => ("info", t.faint, ""),
-            Some("ask") => ("info", t.dim, "Claude hasn't worked here yet. A new chat here asks you first."),
-            Some("no") => ("warn", t.cold, "You said no to Claude here before. A new chat here asks again."),
-            Some(_) | None if listing.is_some() => ("check", t.warm, "Claude can work here."),
+            Some("ask") => ("info", t.dim, "Claude Code needs your permission before starting a chat in this folder."),
+            Some("no") => (
+                "warn",
+                t.cold,
+                "You previously declined access to this folder. Claude Code will ask again before starting a chat here.",
+            ),
+            Some(_) | None if listing.is_some() => ("check", t.warm, "Claude Code can work in this folder."),
             _ => ("info", t.faint, ""),
         };
         div()
@@ -1304,10 +1314,13 @@ impl FilesView {
                 .child(self.folder_card(t, cx))
                 .children(self.chats_block(t, cx))
                 .child(
-                    ui::wrap("Pick a file to read it here, or move with the arrow keys. Files that look like keys or secrets stay closed.")
-                        .text_size(px(12.))
-                        .line_height(relative(1.45))
-                        .text_color(t.faint),
+                    ui::wrap(
+                        "Choose a file to preview it. Use the arrow keys to move through the list. Switchboard won't \
+                         open files that look like keys or secrets.",
+                    )
+                    .text_size(px(12.))
+                    .line_height(relative(1.45))
+                    .text_color(t.faint),
                 )
                 .into_any_element();
         };
@@ -1352,7 +1365,7 @@ impl FilesView {
                 col.child(say("This looks like a key or a secret, so Switchboard won't open it."))
             }
             Some(Ok(f)) => match f.text.as_ref().filter(|_| !f.binary) {
-                None => col.child(say("It's not a text file, so there's nothing to show.")),
+                None => col.child(say("This file has no text preview.")),
                 Some(text) => {
                     let mut body = div()
                         .p(px(12.))
@@ -1372,7 +1385,10 @@ impl FilesView {
                     col = col.child(body);
                     if f.cut || lines.len() > PREVIEW_LINES {
                         col = col.child(
-                            div().text_size(px(12.)).text_color(t.faint).child("Showing the start of the file."),
+                            div()
+                                .text_size(px(12.))
+                                .text_color(t.faint)
+                                .child("Preview only. The rest of the file isn't shown."),
                         );
                     }
                     col
@@ -1864,14 +1880,15 @@ impl PairView {
             .text_color(t.ink)
             .child(div().text_size(px(18.)).font_weight(FontWeight::BOLD).child("Add a computer"))
             .child(div().text_size(px(13.)).text_color(t.dim).child(
-                "Link another computer that runs Claude Code. It connects out to your home computer, so you don't need SSH, just your network or Tailscale.",
+                "Connect another computer to your home computer. The new computer makes the connection over your \
+                 network or Tailscale. You don't need SSH.",
             ));
         let err = self.error.clone().map(|e| div().text_size(px(12.5)).text_color(t.bad).child(e));
         let Some(r) = self.r.clone() else {
             let steps = [
-                "Get a code here. It works once, for 10 minutes.",
-                "Paste one line in a terminal on the new computer.",
-                "It shows up on the board within a minute.",
+                "Get a code. You can use it once within 10 minutes.",
+                "Copy the command and run it in a terminal on the new computer.",
+                "The computer should appear on the board in about a minute.",
             ];
             for (i, s) in steps.iter().enumerate() {
                 col = col.child(
@@ -1929,7 +1946,7 @@ impl PairView {
                     .child(ui::icon("check", 14., t.run))
                     .child(
                         ui::wrap(format!(
-                            "Linked: {}. It's on the board now. Next, pick its Claude folder.",
+                            "{} is connected and on the board. Choose its start folder for chats.",
                             sb_core::hostsetup::and_list(&joined)
                         ))
                         .flex_1()
@@ -1941,7 +1958,7 @@ impl PairView {
                         ui::line_btn(&t, "pair-linked", 30.)
                             .px(px(12.))
                             .text_size(px(13.))
-                            .child("Pick its Claude folder")
+                            .child("Choose start folder")
                             .on_click(|_: &ClickEvent, _, cx| {
                                 crate::settings::open_at(crate::settings::Section::Machines, cx)
                             }),
@@ -1957,7 +1974,7 @@ impl PairView {
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .child(ui::lbl("CODE", t.faint))
+                .child(ui::lbl("Code", t.faint))
                 .child(div().font_family(NUM).text_size(px(30.)).child(spaced))
                 .child(
                     div().text_size(px(12.5)).text_color(if expired { t.bad } else { t.dim }).child(code_left(left)),
@@ -1977,8 +1994,22 @@ impl PairView {
         }
         let line = self.line().unwrap_or_default();
         col.child(div().flex().child(seg))
-            .child(div().text_size(px(12.5)).text_color(t.dim).child(if self.os == "windows" { "In PowerShell on the new computer:" } else { "In Terminal on the new computer:" }))
-            .child(div().p(px(12.)).rounded(px(ui::R_CTRL)).border_1().border_color(t.line).bg(t.bg2).font_family(NUM).text_size(px(12.)).child(line.clone()))
+            .child(div().text_size(px(12.5)).text_color(t.dim).child(if self.os == "windows" {
+                "Run this command in PowerShell on the new computer."
+            } else {
+                "Run this command in Terminal on the new computer."
+            }))
+            .child(
+                div()
+                    .p(px(12.))
+                    .rounded(px(ui::R_CTRL))
+                    .border_1()
+                    .border_color(t.line)
+                    .bg(t.bg2)
+                    .font_family(NUM)
+                    .text_size(px(12.))
+                    .child(line.clone()),
+            )
             .children(err)
             .child(
                 div()
@@ -1991,7 +2022,7 @@ impl PairView {
                             // An expired code's line no longer links anything: New code is the button then.
                             .when(expired, |d| d.opacity(0.45).cursor_default())
                             .child(ui::icon(if self.copied { "check" } else { "copy" }, 12., t.on_accent))
-                            .child(if self.copied { "Copied" } else { "Copy the line" })
+                            .child(if self.copied { "Copied" } else { "Copy command" })
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 if expired {
                                     return;
@@ -2005,12 +2036,13 @@ impl PairView {
                         ui::line_btn(&t, "pair-new", 34.)
                             .px(px(14.))
                             .text_size(px(13.))
-                            .child(if self.busy { "Getting a code" } else { "New code" })
+                            .child(if self.busy { "Getting a code" } else { "Get a new code" })
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.get_code(cx))),
                     ),
             )
             .child(div().text_size(px(12.)).text_color(t.faint).child(
-                "It downloads switchboard-node, links it with the code and starts it at login. If Claude Code there doesn't have Switchboard yet, it adds that too. If it does, it's left alone.",
+                "The command downloads the Switchboard helper, connects it with the code and starts it at login. It \
+                 also adds Switchboard to Claude Code if needed. Existing Claude Code integration stays as it is.",
             ))
             .into_any_element()
     }

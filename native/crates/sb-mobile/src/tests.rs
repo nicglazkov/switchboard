@@ -556,6 +556,27 @@ fn a_changed_network_dials_again_on_the_same_ports() {
 }
 
 #[test]
+fn an_endpoint_that_ends_by_itself_is_made_again_on_the_same_ports() {
+    let home = home();
+    let (phone, info) = paired_phone(&home);
+    // (a runtime of its own for the endpoint: ending it ends the endpoint, as it ends by itself on a phone)
+    let doomed = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    *lock(&phone.on) = Some(doomed.handle().clone());
+    let ports = phone.start(info.clone()).unwrap();
+    assert!(ok(ports.api, &ports.gate));
+    let was = lock(&phone.inner).running.as_ref().unwrap().link.as_ref().unwrap().0.clone();
+    doomed.shutdown_background();
+    until("the endpoint is gone, and there is a new one", || {
+        let inner = lock(&phone.inner);
+        was.ended() && inner.running.as_ref().unwrap().link.as_ref().is_some_and(|(ep, ..)| !Arc::ptr_eq(ep, &was))
+    });
+    until("it is connected again", || phone.status().state == LinkState::Connected);
+    assert!(ok(ports.api, &ports.gate));
+    assert_eq!(phone.start(info).unwrap(), ports);
+    assert_eq!(home.paired.list().len(), 1, "the phone is who it was");
+}
+
+#[test]
 fn home_going_away_and_coming_back_is_followed() {
     let home = home();
     let (phone, info) = paired_phone(&home);
@@ -795,7 +816,7 @@ fn a_wrong_or_used_link_says_so() {
     // a link that was never given out
     let other = PairLink::new(home.key_id, None, "Studio").to_string();
     let e = phone().pair_at(&other, "Phone", home.addrs()).unwrap_err();
-    assert!(matches!(&e, LinkError::Code { text: message } if message.starts_with("That code has expired")), "{e:?}");
+    assert!(matches!(&e, LinkError::Code { text: message } if message.starts_with("This invitation expired")), "{e:?}");
     // a link that works once works once
     let first = phone().pair_at(&link, "One", home.addrs());
     assert!(first.is_ok(), "{first:?}");
@@ -809,10 +830,8 @@ fn what_cannot_work_is_said_before_anything_is_sent() {
     let p = phone();
     let says = |r: Result<HomeInfo, LinkError>| r.unwrap_err().message().to_string();
     assert!(matches!(p.pair(String::new(), "x".into()), Err(LinkError::Input { .. })));
-    assert_eq!(says(p.pair("ABCD".into(), "x".into())), "A code has 8 letters and digits. That was 4.");
-    assert!(
-        says(p.pair("https://example.com/x".into(), "x".into())).starts_with("That isn't a Switchboard pairing link.")
-    );
+    assert_eq!(says(p.pair("ABCD".into(), "x".into())), "Enter 8 letters and digits. You've entered 4.");
+    assert!(says(p.pair("https://example.com/x".into(), "x".into())).starts_with("Invalid pairing link."));
     if BUILT_IN_RELAY.is_empty() {
         assert_eq!(says(p.pair("ABCD-EFGH".into(), "x".into())), words::NEEDS_LINK);
         let link = PairLink::new(DeviceKey::generate().id(), None, "Studio").to_string();
@@ -822,7 +841,7 @@ fn what_cannot_work_is_said_before_anything_is_sent() {
     let link = PairLink::new(DeviceKey::generate().id(), None, "Studio").to_string();
     let e = p.pair_at(&link, "x", vec!["127.0.0.1:9".parse().unwrap()]).unwrap_err();
     assert!(
-        matches!(&e, LinkError::Unreachable { text: message } if message.starts_with("Couldn't reach your home computer.")),
+        matches!(&e, LinkError::Unreachable { text: message } if message.starts_with("Can't reach your home computer.")),
         "{e:?}"
     );
 

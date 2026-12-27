@@ -168,6 +168,7 @@ START = time.time()
 # by a command and is not marked, so it stays. SB_FIXTURE_AUTOSTOP=all: every chat is marked, nothing is left.
 PREFS = {'chrome_machine': None, 'last': None, 'presets': [], 'summary_model': 'opus',
          'auto_stop_h': 0 if os.environ.get('SB_FIXTURE_AUTOSTOP') == 'off' else 6,
+         'chat_starts': True, 'sub_limits': {'chat': 5, 'computer': 5, 'all': 12, 'line': 20, 'lines': 80},
          'cmd_stop_h': 24, 'show_claude_procs': False, 'model_notes_updates': True,
          'quiet_hours': {'on': True, 'from': '22:00', 'to': '07:00'}, 'hide_alert_text': False,
          'appearance': {'theme': 'system', 'term': {'scheme': 'converge-dark', 'size': None, 'size_phone': None,
@@ -1032,6 +1033,59 @@ def flags_plan(body):
             'running': True, 'busy': False, 'dropped': [], 'body': {'model': w.get('model'), 'effort': w.get('effort'), 'flags': []}}
 
 
+# SB_FIXTURE_SEARCH=1: every search finds the same made-up messages, one computer is off and one still reads its chats.
+SEARCH = os.environ.get('SB_FIXTURE_SEARCH') == '1'
+SAID = [
+    ('user', 'Can you make the header on the shop page calmer? It fights with the product photos.'),
+    ('tool', 'Read', 'src/components/Header.tsx'), ('tool', 'Edited', 'src/components/Header.tsx'), ('tool', 'Ran', 'npm test'),
+    ('text', 'The header is calmer now. It has one line of links, the logo is smaller, and the sale banner moved below the photos. '
+             'All 41 tests pass.'),
+    ('user', 'Good. Keep the header at 64 pixels on phones, and line it up with the footer.'),
+    ('tool', 'Edited', 'src/styles/layout.css'), ('tool', 'Ran', 'npm run build'),
+    ('text', 'Done. The header is 64 pixels high on phones and 72 on wider screens. Its links now start at the same left edge as the '
+             'footer.\n\nOne thing to decide: on tablets the menu button and the links both fit. I kept the links.'),
+    ('user', 'Keep the links. What about the dark version?'),
+    ('text', 'The dark version uses the same sizes. I only changed the background so the edge of the header stays visible over dark photos.'),
+    ('user', 'It still jumps on my phone. This is what the page has now.', '\n'.join(
+        [f'.card-{n} {{ margin: 0 0 {n * 4}px; }}' for n in range(1, 21)] + ['.shop header { position: sticky; top: 0; height: 72px; }'] +
+        [f'.photo-{n} {{ width: {n * 40}px; }}' for n in range(1, 21)]))]
+
+
+def said_text(x):
+    return '\n'.join(x[1:])
+
+
+def search_said(q):
+    word = (q.get('q') or [''])[0].split()[0]
+    d = shifted()
+
+    def hit(n, ago):
+        text = said_text(SAID[n])
+        at = text.lower().find(word.lower())
+        lo = max(0, at - 60)
+        parts = [[('...' if lo else '') + text[lo:at], False], [text[at:at + len(word)], True], [text[at + len(word):at + 110], False]]
+        return {'o': n * 100, 'ts': d['now'] - ago, 'who': 'you' if SAID[n][0] == 'user' else 'agent', 'parts': parts}
+    hits = [n for n, x in enumerate(SAID) if x[0] != 'tool' and word.lower() in said_text(x).lower()][::-1]
+    chats, ms = [], [m for m in d['machines'] if m.get('online')]
+    for i, (m, s) in enumerate([(m, s) for m in ms for s in m['sessions']][:5] if hits else []):
+        some = hits[i % len(hits):][:3 if i == 0 else 1 + i % 2]
+        ago = 3600 * (2 + 31 * i)
+        chats.append({'machine': m['name'], 'label': m.get('label'), 'key': m['name'] + ':' + s['sid'], 'sid': s['sid'], 'title': s.get('title'),
+                      'folder': s.get('folder'), 'agent': 'codex' if i == 2 else 'claude', 'last': d['now'] - ago, 'count': len(hits) if i == 0 else len(some),
+                      'hits': [hit(n, ago + 900 * j) for j, n in enumerate(some)]})
+    return {'ok': True, 'chats': chats, 'total': len(chats), 'more': False, 'next': None,
+            'missing': [{'machine': 'laptop', 'label': 'Laptop', 'why': 'offline', 'text': 'Laptop is off or out of reach.'}],
+            'reading': [{'machine': ms[-1]['name'], 'label': ms[-1].get('label'), 'partial': True, 'left': 340, 'files': 900}]}
+
+
+def said_slice():
+    items = []
+    for n, x in enumerate(SAID):
+        items.append({'k': 'tool', 'o': n * 100, 'id': str(n), 'verb': x[1], 'arg': x[2]} if x[0] == 'tool' else
+                     {'k': x[0], 'o': n * 100, 'text': x[1], **({'paste': x[2]} if len(x) > 2 else {})})
+    return {'ok': True, 'items': items, 'start': 100, 'end': 5000, 'more': True, 'newer': True, 'reset': False}
+
+
 def browse(q):
     d = shifted()
     if ACP:
@@ -1212,6 +1266,9 @@ def machines():
                     + (['compact_at'] if compact_seen(name) is not None else []),
                     'compact': compact_seen(name),
                     'auto': caps_view(m)['on'], 'can': caps_view(m)['can']})
+        out[-1]['features'].append('agy_free')
+        out[-1].update(agy_free=False, sub_max=None)
+        out[-1].update(EDITS.setdefault('subs', {}).get(name, {}))
         if PLACES and name in ROAM:
             out[-1]['roam'] = ROAM[name]
         if REQUESTS:
@@ -1230,6 +1287,8 @@ def machines_post(body):
         EDITS['roots'][name] = body.get('root')
     elif op == 'roam':
         ROAM[name] = bool(body.get('roam'))
+    elif op in ('agy_free', 'sub_max'):
+        EDITS.setdefault('subs', {}).setdefault(name, {})[op] = body.get(op)
     elif op == 'claude_answers':
         EDITS.setdefault('answers', {})[name] = body.get(op) is True
     elif op == 'order':
@@ -1773,6 +1832,10 @@ class H(BaseHTTPRequestHandler):
             return self._json(AGY_JOBS.get(p.rsplit('/', 1)[-1]) or {'ok': True, 'state': 'done'})
         if CHANGES and p.startswith(('/api/changes/', '/api/pr/')):
             return self._json(CHANGES.get(p, q))
+        if SEARCH and p == '/api/search':
+            return self._json(search_said(q))
+        if SEARCH and p.startswith('/api/transcript/'):
+            return self._json(said_slice())
         if p == '/api/accounts':
             return self._json(accounts_view())
         if p == '/api/usage' and (q.get('account') or [''])[0] not in ('', 'default'):

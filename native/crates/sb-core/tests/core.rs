@@ -775,7 +775,7 @@ fn resume_or_fresh_says_which_and_why() {
             _ => {}
         }
         if x.cache_left(NOW) > 0 {
-            assert!(g.resume_cost.starts_with("Pays only"));
+            assert!(g.resume_cost.starts_with("The cache should last about"));
         }
     }
 }
@@ -820,7 +820,7 @@ fn a_cold_102k_chat_is_not_called_small() {
     let g = suggest(&one(102_000.0, 0.0, None), NOW);
     assert_eq!(g.pick, Some(Pick::Fresh));
     assert!(!g.why.contains("small"), "{}", g.why);
-    assert!(g.why.contains("re-reads all 102k"), "{}", g.why);
+    assert!(g.why.contains("Resuming reads 102k tokens again"), "{}", g.why);
     let g = suggest(&one(40_000.0, 0.0, None), NOW);
     assert_eq!(g.pick, Some(Pick::Resume));
     let g = suggest(&one(102_000.0, 900.0, None), NOW);
@@ -1055,16 +1055,16 @@ fn start_fresh_is_suggested_near_the_chats_own_limit() {
     // 280k: close to compacting at 300k, far from it at 500k
     let near = suggest(&one_with_limit(280_000.0, serde_json::json!(300_000)), NOW);
     assert_eq!(near.pick, Some(Pick::Fresh));
-    assert!(near.why.contains("close to the 300k point"), "{}", near.why);
+    assert!(near.why.contains("summarizing older messages at about 300k"), "{}", near.why);
     let far = suggest(&one_with_limit(280_000.0, serde_json::json!(500_000)), NOW);
-    assert!(!far.why.contains("squeezes"), "{}", far.why);
+    assert!(!far.why.contains("summarizing"), "{}", far.why);
     let at = suggest(&one_with_limit(450_000.0, serde_json::json!(500_000)), NOW);
-    assert!(at.why.contains("At 450k it's close to the 500k point"), "{}", at.why);
+    assert!(at.why.contains("450k tokens. Claude Code starts summarizing older messages at about 500k"), "{}", at.why);
     let small = suggest(&one_with_limit(180_000.0, serde_json::json!(200_000)), NOW);
-    assert!(small.why.contains("close to the 200k point"), "{}", small.why);
+    assert!(small.why.contains("summarizing older messages at about 200k"), "{}", small.why);
     // no limit known: 270k, as before
-    assert!(suggest(&one(270_000.0, 0.0, None), NOW).why.contains("close to the 300k point"));
-    assert!(!suggest(&one(269_000.0, 0.0, None), NOW).why.contains("squeezes"));
+    assert!(suggest(&one(270_000.0, 0.0, None), NOW).why.contains("summarizing older messages at about 300k"));
+    assert!(!suggest(&one(269_000.0, 0.0, None), NOW).why.contains("summarizing"));
 }
 
 // ---------- keys: the server's routes and the node's control API, over real sockets ----------
@@ -1378,7 +1378,7 @@ fn a_computer_shows_the_list_it_holds_and_blocks_a_device_on_it() {
     assert!(held.devices[2].blocked && held.devices[3].phone && held.devices[0].home && held.devices[1].here);
     assert_eq!(
         keys::held_line(&held, NOW),
-        "This computer answers the devices on the home computer's list. Its copy was signed 2h ago."
+        "This computer accepts devices on the saved list. Your home computer signed it 2h ago."
     );
     assert_eq!(keys::held_line(&held, NOW + 8.0 * 86400.0), keys::HELD_STALE);
     let none = keys::read_held(&serde_json::json!({"ok": true, "roster": null, "devices": []}));

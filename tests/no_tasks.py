@@ -62,7 +62,7 @@ def tool(args):
 
 def _in_run(path):
     """In the run's temp folder: a test's own stand-in, or one from this file."""
-    return bool(path) and os.path.realpath(path).startswith(os.path.realpath(os.path.dirname(folder)) + os.sep)
+    return bool(path) and _real(path).startswith(_real(os.path.dirname(folder)) + os.sep)
 
 
 def of_a_test(first, env):
@@ -78,6 +78,14 @@ def _agent(name):
     return name in AGENTS and end in ('', '.exe', '.cmd', '.bat', '.ps1')
 
 
+def _real(path):
+    """Where that really is. Over ssh, Windows may refuse to follow somebody's folder link (WinError 448): then its own place."""
+    try:
+        return os.path.realpath(path)
+    except OSError:
+        return os.path.abspath(path)
+
+
 def hidden(path):
     """Whether that is the person's own Claude Code, Codex or Antigravity: one of these names outside the run's folder. A link
     in there counts as the test's, wherever it leads."""
@@ -86,7 +94,7 @@ def hidden(path):
     path = os.fsdecode(path)
     if not _agent(path):
         return False
-    top, at = os.path.realpath(os.path.dirname(folder)), os.path.realpath(os.path.dirname(os.path.abspath(path)))
+    top, at = _real(os.path.dirname(folder)), _real(os.path.dirname(os.path.abspath(path)))
     return not (at + os.sep).startswith(top + os.sep)
 
 

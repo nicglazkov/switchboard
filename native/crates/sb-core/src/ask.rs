@@ -31,11 +31,11 @@ impl AskKind {
     /// The tag on the card and in the details sheet.
     pub fn label(self) -> &'static str {
         match self {
-            AskKind::Choose => "Choose",
+            AskKind::Choose => "Choose an answer",
             AskKind::Questions => "Questions",
-            AskKind::Task => "Do this, then confirm",
-            AskKind::Fix => "Fix setup",
-            AskKind::Open => "Open question",
+            AskKind::Task => "Action needed",
+            AskKind::Fix => "Setup problem",
+            AskKind::Open => "Question",
         }
     }
 }
@@ -151,7 +151,7 @@ impl Ask {
     pub fn open(summary: Option<&str>) -> Ask {
         Ask {
             kind: AskKind::Open,
-            summary: text(summary, SUMMARY_MAX).unwrap_or_else(|| "Claude is waiting for your answer.".into()),
+            summary: text(summary, SUMMARY_MAX).unwrap_or_else(|| "The chat is waiting for your answer.".into()),
             options: Vec::new(),
             assumptions: Vec::new(),
             questions: Vec::new(),
@@ -246,7 +246,7 @@ impl Ask {
         if let Some(first) = out.first() {
             let first = cap(first, 60);
             self.summary = format!(
-                "{} (One answer is left out, because the chat would run it as a command: {first})",
+                "{} (One answer was left out because the terminal would run it as a command. Review it before sending. {first})",
                 self.summary
             );
         }
@@ -263,8 +263,8 @@ impl Ask {
         self.questions.iter().map(|q| q.recommended.into_iter().collect()).collect()
     }
 
-    /// The line under the tag: "1 choice + 4 assumptions", "Claude asked 3 things", "5 steps".
-    pub fn caption(&self) -> Option<String> {
+    /// The line under the tag: "1 option + 4 assumptions", "3 questions from Claude Code", "5 steps".
+    pub fn caption(&self, agent: &str) -> Option<String> {
         let n = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
         match self.kind {
             AskKind::Choose if self.assumptions.is_empty() => Some(n(self.options.len(), "option", "options")),
@@ -273,7 +273,7 @@ impl Ask {
                 n(self.options.len(), "option", "options"),
                 n(self.assumptions.len(), "assumption", "assumptions")
             )),
-            AskKind::Questions => Some(format!("Claude asked {}", n(self.questions.len(), "thing", "things"))),
+            AskKind::Questions => Some(format!("{} from {agent}", n(self.questions.len(), "question", "questions"))),
             AskKind::Task => Some(n(self.steps.len(), "step", "steps")),
             AskKind::Fix | AskKind::Open => None,
         }
@@ -283,18 +283,18 @@ impl Ask {
     /// open replies need the full card, so the button only selects the chat.
     pub fn quick(&self) -> (String, Quick) {
         if self.todo.is_some() {
-            return ("Open the list".into(), Quick::List);
+            return ("View tasks".into(), Quick::List);
         }
         match self.kind {
             AskKind::Choose if self.assumptions.is_empty() => match self.options.iter().position(|o| o.recommended) {
                 Some(i) => {
                     (self.options[i].label.clone(), Quick::Send(compose_choose(self, i, &[], "").unwrap_or_default()))
                 }
-                None => ("Answer...".into(), Quick::Answer),
+                None => ("Write an answer".into(), Quick::Answer),
             },
-            AskKind::Task => ("Done".into(), Quick::Send(compose_task(self))),
+            AskKind::Task => ("Send confirmation".into(), Quick::Send(compose_task(self))),
             AskKind::Fix => (self.fix.as_ref().map(|f| f.label.clone()).unwrap_or_default(), Quick::Fix),
-            _ => ("Answer...".into(), Quick::Answer),
+            _ => ("Write an answer".into(), Quick::Answer),
         }
     }
 }
@@ -418,7 +418,7 @@ pub mod tests {
         assert_eq!(compose_choose(&a, 0, &[true, true, true], "").unwrap(), "Option 1. Your assumptions are right.");
         // missing ticks count as right
         assert_eq!(compose_choose(&a, 1, &[], "  ").unwrap(), "Option 2. Your assumptions are right.");
-        assert_eq!(a.caption().unwrap(), "2 options + 3 assumptions");
+        assert_eq!(a.caption("Claude Code").unwrap(), "2 options + 3 assumptions");
     }
 
     #[test]
@@ -440,7 +440,7 @@ pub mod tests {
                 {"label": "Look first", "reply": bad, "recommended": true}, {"label": "Go on"}]}));
             assert_eq!(a.options.iter().map(|o| o.reply.as_str()).collect::<Vec<_>>(), ["Go on"]);
             assert_eq!(a.quick().1, Quick::Answer, "the one it recommends is gone");
-            assert!(a.summary.starts_with("Pick one (One answer is left out, ") && a.summary.contains("pwd"));
+            assert!(a.summary.starts_with("Pick one (One answer was left out because ") && a.summary.contains("pwd"));
             let a = of(serde_json::json!({"kind": "choose", "options": [{"label": bad}]}));
             assert_eq!((a.kind, a.options.len()), (AskKind::Open, 0));
             let a = of(serde_json::json!({"kind": "task", "steps": ["Sign in"], "done_reply": bad}));
@@ -504,7 +504,7 @@ pub mod tests {
             compose_questions(&a, &[vec![], vec![2], vec![1]], &typed).unwrap(),
             "1) Not yet  2) Sheet pans, a wok  3) No, buy it a day ahead"
         );
-        assert_eq!(a.caption().unwrap(), "Claude asked 3 things");
+        assert_eq!(a.caption("Claude Code").unwrap(), "3 questions from Claude Code");
         assert_eq!(a.quick().1, Quick::Answer);
     }
 
@@ -518,7 +518,10 @@ pub mod tests {
         );
         assert_eq!(a.steps, vec!["Plug it in"]);
         assert_eq!(compose_task(&a), "root.pem is on the Kitchen remodel.");
-        assert_eq!(a.quick(), ("Done".to_string(), Quick::Send("root.pem is on the Kitchen remodel.".into())));
+        assert_eq!(
+            a.quick(),
+            ("Send confirmation".to_string(), Quick::Send("root.pem is on the Kitchen remodel.".into()))
+        );
         let a = Ask::from_api(&api(r#"{"kind": "task", "steps": ["x"]}"#), None);
         assert_eq!(compose_task(&a), "Done.");
 
@@ -549,7 +552,7 @@ pub mod tests {
         }
         assert_eq!(compose_free("  line one\nline two  ").unwrap(), "line one line two");
         assert_eq!(compose_free(" \n "), None);
-        assert_eq!(Ask::open(None).summary, "Claude is waiting for your answer.");
+        assert_eq!(Ask::open(None).summary, "The chat is waiting for your answer.");
     }
 
     #[test]

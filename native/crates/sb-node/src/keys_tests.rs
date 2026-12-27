@@ -78,6 +78,8 @@ struct FakeHub {
     asked: Mutex<Vec<String>>,
     linked: Mutex<Vec<String>>,
     codes: AtomicU64,
+    /// Gives no code for a new computer while it is set.
+    pair_waits: AtomicBool,
     /// The hub cannot forget a computer: it is restarting, or its disk is full.
     cannot_forget: std::sync::atomic::AtomicBool,
     /// The hub does not answer yet which computers are linked: it is starting.
@@ -90,7 +92,11 @@ async fn fake_hub() -> (Arc<FakeHub>, SocketAddr) {
         .route(
             "/internal/pair",
             post(|State(h): State<Arc<FakeHub>>| async move {
-                Json(json!({"ok": true, "code": format!("code{}", h.codes.fetch_add(1, Ordering::Relaxed)), "expires": 1}))
+                let n = h.codes.fetch_add(1, Ordering::Relaxed);
+                while h.pair_waits.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Json(json!({"ok": true, "code": format!("code{n}"), "expires": 1}))
             }),
         )
         .route(
@@ -819,6 +825,174 @@ fn removing_a_device_is_one_line_in_the_log() {
 
 fn v_id(k: &Shared) -> String {
     k.status().unwrap().id.to_string()
+}
+
+/// A runtime of its own for the next endpoint of `k`: ending it ends that endpoint, as it ends by itself.
+fn doomed(k: &Shared) -> tokio::runtime::Runtime {
+    let on = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    *inside(&k.on) = Some(on.handle().clone());
+    on
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_endpoint_that_ends_by_itself_is_made_again_with_the_same_key_devices_and_links() {
+    let (_fake, hub) = fake_hub().await;
+    let server = fake_server("hello from home").await;
+    let (hd, ld, td) = (scratch("home"), scratch("laptop"), scratch("tower"));
+    linked(&hd, "homebox");
+    keys_on(&hd);
+    let home = computer_at(&hd, hub, server, free_port().await).await;
+    let homes = doomed(&home);
+    tokio::spawn(home.clone().supervise(Duration::from_millis(200)));
+    until("home is on", || home.status().is_ok()).await;
+    let id = home.status().unwrap().id;
+    let (_, v) = control(&home, "POST", "/pair/new", Some(json!({}))).await;
+    let laptop = computer(&ld, hub, server).await;
+    laptop.join(v["link"].as_str().unwrap(), Some("Laptop".into()), home.addrs(), false).await.unwrap();
+    let laptops = doomed(&laptop);
+    laptop.tick().await;
+    let reaches = |k: &Shared| k.status().is_ok_and(|s| s.home.is_some_and(|h| h.connected));
+    until("the laptop reaches home", || reaches(&laptop)).await;
+    let (_, open) = control(&home, "POST", "/pair/new", Some(json!({}))).await;
+
+    // home's: the laptop comes back by itself, and a link given out before is still good
+    let was = Arc::downgrade(&home.runtime().unwrap());
+    homes.shutdown_background();
+    until("home has a new endpoint", || home.runtime().is_some_and(|r| !std::ptr::eq(Arc::as_ptr(&r), was.as_ptr())))
+        .await;
+    assert_eq!(home.status().unwrap().id, id, "with the same key");
+    through(&laptop).await;
+    let tower = computer(&td, hub, server).await;
+    tower.join(open["link"].as_str().unwrap(), Some("Tower".into()), home.addrs(), false).await.unwrap();
+    assert_eq!(home.devices().unwrap().len(), 2);
+
+    // the laptop's: nobody looks at its files here, it notices by itself
+    let (was, laptop_id) = (Arc::downgrade(&laptop.runtime().unwrap()), laptop.status().unwrap().id);
+    laptops.shutdown_background();
+    until("the laptop has a new endpoint", || {
+        laptop.runtime().is_some_and(|r| !std::ptr::eq(Arc::as_ptr(&r), was.as_ptr()))
+    })
+    .await;
+    through(&laptop).await;
+    assert_eq!(laptop.status().unwrap().id, laptop_id);
+    for k in [&home, &laptop, &tower] {
+        k.shutdown().await;
+    }
+}
+
+/// Waits until a request on `k` is answered by the home computer's server.
+async fn through(k: &Shared) {
+    let end = std::time::Instant::now() + LONG;
+    while !get_through(k.ports.api_forward.unwrap()).await.is_some_and(|a| a.ends_with("hello from home")) {
+        assert!(std::time::Instant::now() < end, "never happened: a request reaches home");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_short_code_still_pairs_after_the_endpoint_was_made_again() {
+    let (_fake, hub) = fake_hub().await;
+    let hd = scratch("home");
+    linked(&hd, "homebox");
+    keys_on(&hd);
+    let home = computer_at(&hd, hub, fake_server("").await, free_port().await).await;
+    let homes = doomed(&home);
+    home.tick().await;
+    let was = Arc::downgrade(&home.runtime().unwrap());
+    // (as `meet` does it, with an address in place of the relay)
+    let (id, offers) = (v_id(&home), home.runtime().unwrap().home.as_ref().unwrap().offers.clone());
+    let (code, expires) = offers.mint_code(unix_now());
+    let at = Options { bind: Some(free_port().await), pair: true, ..Options::default() };
+    let place = LinkEndpoint::bind(&DeviceKey::from_bytes(code.rendezvous_key()), at, Arc::new(Nobody)).await.unwrap();
+    let there = Peer { id: code.rendezvous_id(), relay: None, addrs: place.addrs() };
+    home.clone().answer_code(place.clone(), offers, code.clone(), expires);
+
+    homes.shutdown_background();
+    until("home has a new endpoint", || home.runtime().is_some_and(|r| !std::ptr::eq(Arc::as_ptr(&r), was.as_ptr())))
+        .await;
+    let at = Options { bind: Some(free_port().await), ..Options::default() };
+    let ep = LinkEndpoint::bind(&DeviceKey::generate(), at, Arc::new(Nobody)).await.unwrap();
+    let mut out = ep.pair_dial(&there).await.unwrap();
+    let channel = out.channel;
+    let binding = Binding { host: out.host.0, joiner: out.joiner.0, channel: &channel };
+    let about = About { name: "Phone".into(), kind: Kind::Phone, os: "ios".into(), stays_with: None };
+    let welcome = pairing::join(&mut out.stream, &Secret::from(code), &binding, &about).await.unwrap();
+    assert_eq!(welcome.home_id.to_string(), id);
+    assert_eq!(home.devices().unwrap().len(), 1);
+    drop(out);
+    until("nothing waits for the code any more", || Arc::strong_count(&place) == 1).await;
+    ep.close().await;
+    home.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pairing_on_an_endpoint_that_ended_changes_nothing_after_it() {
+    let (fake, hub) = fake_hub().await;
+    let (hd, ld) = (scratch("home"), scratch("laptop"));
+    linked(&hd, "homebox");
+    keys_on(&hd);
+    let home = computer_at(&hd, hub, fake_server("").await, free_port().await).await;
+    let homes = doomed(&home);
+    home.tick().await;
+    let was = Arc::downgrade(&home.runtime().unwrap());
+    let link = home.pair_new().await.unwrap().link;
+    let laptop = computer(&ld, hub, fake_server("").await).await;
+
+    fake.pair_waits.store(true, Ordering::SeqCst);
+    let first = tokio::spawn({
+        let (laptop, link, at) = (laptop.clone(), link.clone(), home.addrs());
+        async move { laptop.join(&link, Some("Laptop".into()), at, false).await }
+    });
+    until("the pairing is half way", || fake.codes.load(Ordering::Relaxed) == 1).await;
+    homes.shutdown_background();
+    until("home stops", || home.runtime().is_none()).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(home.runtime().is_none(), "nothing new starts while the old pairing can change the list");
+    fake.pair_waits.store(false, Ordering::SeqCst);
+    until("home has a new endpoint", || home.runtime().is_some_and(|r| !std::ptr::eq(Arc::as_ptr(&r), was.as_ptr())))
+        .await;
+    assert!(home.devices().unwrap().is_empty() && fake.machines.lock().unwrap().is_empty());
+
+    // the same computer pairs with the same link, and stays
+    first.abort();
+    let _ = first.await;
+    laptop.join(&link, Some("Laptop".into()), home.addrs(), false).await.unwrap();
+    assert_eq!(home.devices().unwrap().len(), 1);
+    assert_eq!(*fake.machines.lock().unwrap(), ["laptop"]);
+    for k in [&home, &laptop] {
+        k.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_kept_for_a_new_endpoint_goes_with_the_key_and_is_used_for_no_other() {
+    let (_fake, hub) = fake_hub().await;
+    let hd = scratch("home");
+    linked(&hd, "homebox");
+    keys_on(&hd);
+    let home = computer_at(&hd, hub, fake_server("").await, free_port().await).await;
+    home.tick().await;
+    let kept = Kept::of(&home.runtime().unwrap()).unwrap();
+    home.stop().await;
+    kept.offers.mint_code(unix_now());
+    *inside(&home.kept) = Some(kept.clone());
+    home.drop_lock();
+    assert!(inside(&home.kept).is_none() && kept.offers.codes(unix_now()).is_empty());
+
+    // another process has added a phone meanwhile; what was kept for another key says nothing about this one
+    let phone = Device {
+        id: DeviceKey::generate().id(),
+        name: "Phone".into(),
+        kind: Kind::Phone,
+        machine: None,
+        paired: 1,
+        via: sb_link::paired::Via::Link,
+    };
+    Paired::load(&home.places.paired).add(phone).unwrap();
+    *inside(&home.kept) = Some(Kept { id: DeviceKey::generate().id(), ..kept });
+    home.tick().await;
+    assert_eq!(home.devices().unwrap().len(), 1);
+    home.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1,14 +1,16 @@
 ---
-description: See every limit of your Claude plan and when it resets, extra usage, usage by product and by day, and the chats that used the most this week.
+description: See the limits and reset times of every signed-in account across Claude Code, Codex, Silk Compute, Antigravity, OpenCode and GitHub Copilot, plus Claude extra usage, daily budget and the chats that used the most this week.
 ---
 
 # Usage and budget
 
-<p class="sb-meta">Last validated: Nov 22, 2026</p>
+<p class="sb-meta">Last validated: Dec 27, 2026</p>
 
-**Usage** is a panel in the Switchboard app that shows how much of your Claude plan you've used, on every limit
-your plan has, and which days and chats used the most. The plan numbers cover your whole account, including
-what you use in the Claude apps.
+**Usage** is a panel in the Switchboard app that shows how much of every signed-in account's limits you've
+used, across Claude Code, Codex, Silk Compute, Google Antigravity, OpenCode and GitHub Copilot. For Claude
+plans, the Accounts window also shows extra usage, usage by product and by day, your daily budget and the
+chats that used the most this week. The plan numbers cover your whole account, including what you use outside
+Switchboard.
 
 ## How it works
 
@@ -32,6 +34,17 @@ plan's name come from Claude Code's own usage report. One of your computers asks
 
 Asking uses none of your plan.
 
+**From Google Antigravity.** On computers with Antigravity 1.5.28 or newer signed in, the helper runs
+`agy usage --json` in the background at the same pace (every 15 minutes while active, every hour when idle).
+Antigravity reports two separate model groups, **Gemini Models** and **Claude and GPT models**, each with its
+own 5-hour and weekly limits. Switchboard keeps the two groups apart and converts the remaining fraction into
+percent used. It keeps only the limit numbers, reset times and read time, never the full output or your
+account's email address. If a computer goes offline or a read fails, the last numbers stay with their age
+instead of dropping to 0%.
+
+**Agents without usage reports.** OpenCode and GitHub Copilot don't report usage, so their rows say so in one
+line.
+
 **When there is nothing newer.** Numbers older than 10 minutes say how old they are. Past 2 hours there is no pace,
 and numbers from before today don't count as today's. The `usage` tool in a chat then also says why, for example
 that no computer that can ask for new ones is online.
@@ -42,7 +55,14 @@ history Claude Code keeps there.
 
 ## Open Usage
 
-Select the **Week** meter at the top of the window. The panel has these sections:
+Select the usage chip at the top right of the window. The chip warns in amber when any account is close to a
+limit (80% or higher) and turns red when any account is at its limit or blocked by the daily budget.
+
+The panel lists every account of every agent: Claude Code, Codex, Silk Compute, Antigravity (one row per
+computer), OpenCode and GitHub Copilot. Each row shows its limit meters, when each limit resets, how old the
+numbers are when they are more than 10 minutes old, and how many chats run on it. An installed agent that is
+signed out says so and has a **Sign in** button. At the bottom, **Add account** opens the add-account flow
+and **Open Accounts** opens the Accounts window, where Claude accounts also show:
 
 | Section | What it shows |
 |---|---|
@@ -111,9 +131,11 @@ background chats that are working. See [Daily budget](features/daily-budget.md#t
 
 - Numbers arrive with replies. With no chat replying, the 5-hour session and the week can be minutes or
   hours old. The top of the panel says how old.
-- Each Claude Code account has its own numbers, week and budget. Usage shows the default account; another
-  account's numbers are at `/api/usage?account=<id>` until the apps show them. See
+- Each Claude Code account has its own numbers, week and budget. The usage panel shows every account across
+  all agents; full daily history and budget controls live in the Accounts window. See
   [Accounts](features/accounts.md).
+- Antigravity rows are shown per computer, named after the computer, even if the same Google account is signed
+  in on more than one computer.
 - Switchboard doesn't show when extra usage starts over, because Claude Code doesn't report a date.
 - A day runs from midnight to midnight in the time zone of your home computer, the one of your computers that
   runs Switchboard itself.

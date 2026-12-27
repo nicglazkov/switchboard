@@ -112,26 +112,23 @@ impl SettingsView {
             return;
         }
         if !valid_tool_name(&name) {
-            n.error = Some("Give it a name: lowercase letters, digits and dashes, up to 40.".into());
+            n.error = Some("Enter a name with up to 40 lowercase letters, digits or dashes.".into());
             return cx.notify();
         }
         if brief.is_empty() {
-            n.error = Some("Say what it should do, so the chat knows what to build.".into());
+            n.error = Some("Describe what the tool should do.".into());
             return cx.notify();
         }
         let app = self.app.read(cx);
         if app.lib().is_some_and(|l| l.tool(&name).is_some()) {
-            n.error = Some(format!(
-                "There's already a tool called {name}. Pick another name, or it would be published over that one."
-            ));
+            n.error = Some(format!("A tool named {name} already exists. Choose a different name."));
             return cx.notify();
         }
         if n.machine.is_empty() || app.snap.machines.iter().any(|m| m.name == n.machine && m.is_offline()) {
             n.error = Some(if app.snap.machines.iter().all(|m| m.is_offline()) {
-                "None of your computers is online, and a tool is built by a chat on one of them. Try again when one is."
-                    .into()
+                "No computers are online. Connect a computer and try again.".into()
             } else {
-                "Pick a computer that's online to build it on.".into()
+                "Choose an online computer to build the tool.".into()
             });
             return cx.notify();
         }
@@ -171,7 +168,8 @@ impl SettingsView {
         // Trimmed, as `sb.py secret set` does: a pasted key often ends in a space or a line break.
         let value = self.lib_secret.read(cx).value().trim().to_string();
         if let Err(e) = check_secret_value(&value) {
-            self.lib_key_err = Some(if value.is_empty() { format!("Paste the value of {secret} first.") } else { e });
+            self.lib_key_err =
+                Some(if value.is_empty() { format!("Enter the value of {secret} before saving.") } else { e });
             return cx.notify();
         }
         self.lib_key_err = None;
@@ -207,7 +205,9 @@ impl SettingsView {
         let mut body = div().child(Self::head(
             t,
             "Library",
-            "Tools you built, kept on the server so a chat on any computer can use them. A chat gets a tool when you attach it, or when the tool is on for every new chat.",
+            "Your home computer stores tools you build or import. It sends them to computers that use them. Chats can \
+             get tools you attach, tools set for every new chat and tools selected by Auto. Saving or copying a tool \
+             uses none of your plan. Running a chat with it can use the chat's plan or API credit.",
         ));
         let has_lib = matches!(app.library, Some(Ok(_)));
         body = body.child(
@@ -221,7 +221,7 @@ impl SettingsView {
                         .text_size(px(13.))
                         .when(!has_lib, |d| d.opacity(0.5))
                         .child(ui::icon("plus", 14., t.on_accent))
-                        .child("Import...")
+                        .child("Import a tool")
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             if has_lib {
                                 this.open_import(cx)
@@ -234,7 +234,7 @@ impl SettingsView {
                         .text_size(px(13.))
                         .when(!has_lib, |d| d.opacity(0.5))
                         .child(ui::icon("spark", 14., t.dim))
-                        .child("New tool...")
+                        .child("Build a tool")
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             if has_lib {
                                 this.open_new_tool(window, cx)
@@ -249,17 +249,20 @@ impl SettingsView {
             body = body.child(self.new_tool_panel(t, n, app, window, cx));
         }
         match &app.library {
-            None => body.child(ui::loading(t, "lib-load", "Reading the library").mt(px(22.))).into_any_element(),
+            None => body.child(ui::loading(t, "lib-load", "Loading the Library").mt(px(22.))).into_any_element(),
             Some(Err(e)) => body
                 .child(Self::group(
                     t,
-                    "No library here yet",
+                    "Library unavailable",
                     None,
                     vec![Self::crow(
                         t,
-                        "Couldn't read the library",
+                        "Couldn't load the Library",
                         // The reason is the server's own words, which may start small.
-                        Some(format!("{}. The server might need an update first.", first_upper(&e.to_string()))),
+                        Some(format!(
+                            "{}. Try again. If the problem continues, check for a server update.",
+                            first_upper(&e.to_string())
+                        )),
                         Some(
                             ui::line_btn(t, "lib-again", 30.)
                                 .px(px(12.))
@@ -292,7 +295,8 @@ impl SettingsView {
                 t,
                 "cube",
                 "No tools yet",
-                "Import a skill or an MCP server from one of your computers, or describe a new tool and a chat builds it.",
+                "Import a skill or an MCP server from one of your computers. Or describe a tool and start a chat to \
+                 build it.",
                 None,
             ))
             .into_any_element()
@@ -332,7 +336,7 @@ impl SettingsView {
                 .child(div().font_family(NUM).text_size(px(12.)).text_color(t.dim).child(format!("v{}", tool.latest)));
         }
         let desc = if tool.description.trim().is_empty() {
-            ui::wrap("No description.").text_size(px(13.)).text_color(t.faint)
+            ui::wrap("No description yet").text_size(px(13.)).text_color(t.faint)
         } else {
             ui::wrap(tool.description.clone()).text_size(px(13.)).line_height(relative(1.45)).text_color(t.dim)
         };
@@ -378,9 +382,13 @@ impl SettingsView {
                 );
             }
             keys = keys.child(
-                ui::wrap("Each computer keeps its own copy in its keychain. The values never go to the server.")
-                    .text_size(px(12.))
-                    .text_color(t.faint),
+                ui::wrap(
+                    "Each computer stores its own key values in its keychain. Your home computer receives the key \
+                     names and which keys are missing. Switchboard doesn't send it the saved values. Saving a key \
+                     uses none of your plan.",
+                )
+                .text_size(px(12.))
+                .text_color(t.faint),
             );
             card = card.child(Self::card_row(t, false, keys));
         }
@@ -397,11 +405,14 @@ impl SettingsView {
                     .bg(t.need.alpha(if t.dark { 0.14 } else { 0.1 }))
                     .child(div().mt(px(1.)).child(ui::icon("warn", 14., t.need)))
                     .child(
-                        ui::wrap("This skill uses keys Claude can read. Make it an MCP to keep them hidden")
-                            .flex_1()
-                            .text_size(px(12.5))
-                            .line_height(relative(1.4))
-                            .text_color(t.ink),
+                        ui::wrap(
+                            "The agent can read this skill's keys. To keep the values out of the chat, use an MCP \
+                             server that handles the keys itself.",
+                        )
+                        .flex_1()
+                        .text_size(px(12.5))
+                        .line_height(relative(1.4))
+                        .text_color(t.ink),
                     ),
             ));
         }
@@ -415,11 +426,13 @@ impl SettingsView {
             false,
             Self::crow(
                 t,
-                "On for every new chat",
+                "Add to every new chat",
                 Some(if def {
-                    "New chats on every computer start with it.".into()
+                    "Include this tool by default in new chats on every computer. Chats using Auto can skip it if a \
+                     required key is missing."
+                        .into()
                 } else {
-                    "Only chats you attach it to get it.".into()
+                    "You can still attach this tool or include it through Auto.".into()
                 }),
                 Some(
                     ui::switch(t, SharedString::from(format!("lib-def-{name}")), def, def_busy)
@@ -444,9 +457,9 @@ impl SettingsView {
                     t,
                     "Include in Auto",
                     Some(if auto {
-                        "Chats that start with Auto tools get it.".into()
+                        "Include this tool when a chat uses Auto, provided its required keys are available.".into()
                     } else {
-                        "Auto leaves it out; pick it to use it.".into()
+                        "Auto skips this tool unless it's set for every new chat.".into()
                     }),
                     Some(
                         ui::switch(t, SharedString::from(format!("lib-auto-{name}")), auto, busy)
@@ -476,14 +489,26 @@ impl SettingsView {
                             .gap(px(2.))
                             .child(div().text_size(px(13.5)).text_color(t.ink).child("When to use"))
                             .child(if when.trim().is_empty() {
-                                ui::wrap("Not set, so Claude goes by the description. One line here tells it when to use this tool.").text_size(px(12.5)).text_color(t.faint)
+                                ui::wrap(
+                                    "Without a hint, the agent uses the tool's description. Add a short instruction \
+                                     about when to use it. Your home computer saves the instruction and shares it \
+                                     with chats that use the tool.",
+                                )
+                                .text_size(px(12.5))
+                                .text_color(t.faint)
                             } else {
                                 ui::wrap(when.clone()).text_size(px(12.5)).line_height(relative(1.4)).text_color(t.dim)
                             }),
                     )
-                    .child(ui::line_btn(t, SharedString::from(format!("lib-when-edit-{name}")), 30.).px(px(12.)).text_size(px(13.)).child("Edit").on_click(cx.listener(
-                        move |this, _: &ClickEvent, window, cx| this.start_edit(Edit::When(n3.clone()), when.clone(), window, cx),
-                    )))
+                    .child(
+                        ui::line_btn(t, SharedString::from(format!("lib-when-edit-{name}")), 30.)
+                            .px(px(12.))
+                            .text_size(px(13.))
+                            .child("Edit")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.start_edit(Edit::When(n3.clone()), when.clone(), window, cx)
+                            })),
+                    )
                     .into_any_element()
             };
             card = card.child(Self::card_row(t, false, body));
@@ -528,17 +553,17 @@ impl SettingsView {
         let (status, tone) = if let Some(e) = st.error.clone().filter(|e| !e.is_empty()) {
             (e, t.bad)
         } else if busy {
-            (if on { format!("Putting v{} there", tool.latest) } else { "Taking it off".into() }, t.dim)
+            (if on { format!("Installing version {}", tool.latest) } else { "Removing tool".into() }, t.dim)
         } else if !on {
             ("Not on this computer".to_string(), t.faint)
         } else {
             match st.installed {
                 Some(v) if v == tool.latest || tool.latest == 0 => (format!("v{v} installed"), t.dim),
-                Some(v) => (format!("v{v} installed, v{} on its way", tool.latest), t.dim),
-                None => (format!("v{} on its way", tool.latest), t.dim),
+                Some(v) => (format!("Version {v} installed. Waiting for version {}.", tool.latest), t.dim),
+                None => (format!("Waiting for version {}", tool.latest), t.dim),
             }
         };
-        let status = if offline { format!("{status}. Offline now.") } else { status };
+        let status = if offline { format!("{status}. This computer is offline.") } else { status };
         let (n1, m1) = (name.clone(), m.name.clone());
         let mut note = div()
             .flex()
@@ -554,7 +579,7 @@ impl SettingsView {
                     ui::ghost(
                         t,
                         SharedString::from(format!("lib-key-{name}-{}-{s}", m.name)),
-                        Some("Set key..."),
+                        Some("Set key"),
                         Some("lock"),
                     )
                     .text_color(t.accent)
@@ -620,10 +645,13 @@ impl SettingsView {
                         .flex_col()
                         .gap(px(8.))
                         .child(
-                            ui::wrap(format!("Paste {secret}. It goes straight into this Mac's keychain, where the agent reads it. It never goes to the server."))
-                                .text_size(px(12.5))
-                                .line_height(relative(1.4))
-                                .text_color(t.dim),
+                            ui::wrap(format!(
+                                "Paste the value of {secret}. This Mac saves it in its keychain for the tool to use. \
+                                 Switchboard doesn't send the value to your home computer."
+                            ))
+                            .text_size(px(12.5))
+                            .line_height(relative(1.4))
+                            .text_color(t.dim),
                         )
                         .child(
                             div()
@@ -655,18 +683,33 @@ impl SettingsView {
                                         .text_size(px(13.))
                                         .when(saving, |d| d.opacity(0.6))
                                         .child(if saving { "Saving" } else { "Save" })
-                                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.save_key(window, cx))),
+                                        .on_click(
+                                            cx.listener(|this, _: &ClickEvent, window, cx| this.save_key(window, cx)),
+                                        ),
                                 )
-                                .child(ui::ghost(t, SharedString::from(format!("lib-secret-x-{name}")), Some("Cancel"), None).h(px(32.)).px(px(10.)).text_size(px(13.)).on_click(
-                                    cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        this.lib_key = None;
-                                        this.lib_key_err = None;
-                                        this.lib_secret.update(cx, |f, cx| f.set_value("", window, cx));
-                                        cx.notify();
-                                    }),
-                                )),
+                                .child(
+                                    ui::ghost(
+                                        t,
+                                        SharedString::from(format!("lib-secret-x-{name}")),
+                                        Some("Cancel"),
+                                        None,
+                                    )
+                                    .h(px(32.))
+                                    .px(px(10.))
+                                    .text_size(px(13.))
+                                    .on_click(cx.listener(
+                                        |this, _: &ClickEvent, window, cx| {
+                                            this.lib_key = None;
+                                            this.lib_key_err = None;
+                                            this.lib_secret.update(cx, |f, cx| f.set_value("", window, cx));
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
                         )
-                        .when_some(self.lib_key_err.clone(), |d, e| d.child(ui::wrap(e).text_size(px(12.5)).line_height(relative(1.4)).text_color(t.bad))),
+                        .when_some(self.lib_key_err.clone(), |d, e| {
+                            d.child(ui::wrap(e).text_size(px(12.5)).line_height(relative(1.4)).text_color(t.bad))
+                        }),
                 )
                 .into_any_element();
         }
@@ -687,10 +730,14 @@ impl SettingsView {
                     .flex_col()
                     .gap(px(8.))
                     .child(
-                        ui::wrap(format!("Run this in a terminal on {}. It asks for the value without showing it, and keeps it in that computer's keychain.", m.label))
-                            .text_size(px(12.5))
-                            .line_height(relative(1.4))
-                            .text_color(t.dim),
+                        ui::wrap(format!(
+                            "Run this command in a terminal on {}. Enter the key when asked. It stays hidden as you \
+                             type and is saved in that computer's keychain.",
+                            m.label
+                        ))
+                        .text_size(px(12.5))
+                        .line_height(relative(1.4))
+                        .text_color(t.dim),
                     )
                     .child(
                         div()
@@ -709,12 +756,16 @@ impl SettingsView {
                                     .border_color(t.line2)
                                     .child(ui::wrap(cmd).font_family(NUM).text_size(px(12.)).text_color(t.ink)),
                             )
-                            .child(ui::line_btn(t, SharedString::from(format!("lib-copy-{name}-{}", m.name)), 30.).child(ui::icon("copy", 13., t.dim)).child("Copy").on_click(cx.listener(
-                                move |_, _: &ClickEvent, _, cx| {
-                                    crate::state::copy_text(cx, c2.clone());
-                                    crate::state::app(cx).update(cx, |s, cx| s.toast("Copied the command", None, false, cx));
-                                },
-                            ))),
+                            .child(
+                                ui::line_btn(t, SharedString::from(format!("lib-copy-{name}-{}", m.name)), 30.)
+                                    .child(ui::icon("copy", 13., t.dim))
+                                    .child("Copy command")
+                                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                        crate::state::copy_text(cx, c2.clone());
+                                        crate::state::app(cx)
+                                            .update(cx, |s, cx| s.toast("Copied the command", None, false, cx));
+                                    })),
+                            ),
                     ),
             );
         }
@@ -763,7 +814,7 @@ impl SettingsView {
                     .child(if deleting {
                         "Deleting"
                     } else if arming {
-                        "Click again to delete"
+                        "Delete tool and all versions"
                     } else {
                         "Delete"
                     })
@@ -789,9 +840,12 @@ impl SettingsView {
         let mut out = div().flex().flex_col().gap(px(4.)).child(head);
         if arming {
             out = out.child(
-                ui::wrap("Deleting takes it off every computer and out of every chat, and removes all its versions.")
-                    .text_size(px(12.))
-                    .text_color(t.faint),
+                ui::wrap(
+                    "Delete every version from the Library. Running chats keep their copy until they end. Offline \
+                     computers remove it when they reconnect.",
+                )
+                .text_size(px(12.))
+                .text_color(t.faint),
             );
         }
         if open {
@@ -849,7 +903,7 @@ impl SettingsView {
                                 .px(px(10.))
                                 .text_size(px(12.5))
                                 .when(rolling, |d| d.opacity(0.5))
-                                .child("Make latest")
+                                .child("Use this version as latest")
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     if !rolling {
                                         let n = n4.clone();
@@ -864,7 +918,15 @@ impl SettingsView {
                 list =
                     list.child(div().py(px(6.)).text_size(px(12.5)).text_color(t.faint).child("No versions listed."));
             }
-            out = out.child(list).child(ui::wrap("Every version is kept. Computers with the tool get the one marked latest, and running chats keep the version they started with.").mt(px(2.)).text_size(px(12.)).text_color(t.faint));
+            out = out.child(list).child(
+                ui::wrap(
+                    "The Library keeps each version until you delete the tool. Computers with the tool receive the \
+                     latest version when they're online. Running chats keep the version they started with.",
+                )
+                .mt(px(2.))
+                .text_size(px(12.))
+                .text_color(t.faint),
+            );
         }
         out.into_any_element()
     }
@@ -959,20 +1021,30 @@ impl SettingsView {
         let mut p = Self::panel(
             t,
             "lib-imp-x",
-            "Import from a computer",
-            "Pick a computer, then a skill or an MCP server it has. A skill brings its whole folder. An MCP server keeps its command, but its env values stay behind and each one becomes a key to set on every computer.",
+            "Import a tool from a computer",
+            "Choose a computer and a skill or MCP server. Switchboard sends the tool to your home computer. For a \
+             skill, it copies the files it can safely include and skips files that may contain keys. For an MCP \
+             server, it can copy the command, related code or a supported address. Environment variable values stay \
+             on the original computer. Set each required key on every computer that uses the tool. Importing uses \
+             none of your plan.",
             cx,
             |this, _| this.lib_import = None,
         )
-        .child(Self::machine_seg(t, "lib-imp-m", imp.machine.as_deref(), app, cx, |this, m, cx| this.import_from(m, cx)));
+        .child(Self::machine_seg(t, "lib-imp-m", imp.machine.as_deref(), app, cx, |this, m, cx| {
+            this.import_from(m, cx)
+        }));
         let Some(machine) = imp.machine.clone() else { return p.into_any_element() };
         let label = app.snap.label_of(&machine).unwrap_or_else(|| machine.clone());
         let lib = app.lib();
         let exists = |n: &str| lib.and_then(|l| l.tool(n)).map(|x| x.latest);
         match &imp.sources {
-            None => p = p.child(ui::loading(t, "lib-ask", format!("Asking {label} what it has"))),
+            None => p = p.child(ui::loading(t, "lib-ask", format!("Looking for tools on {label}"))),
             Some(Err(e)) => {
-                p = p.child(ui::wrap(format!("Couldn't ask {label}. {e}")).text_size(px(13.)).text_color(t.bad))
+                p = p.child(
+                    ui::wrap(format!("Couldn't load tools from {label}. {e} Check that it's online and try again."))
+                        .text_size(px(13.))
+                        .text_color(t.bad),
+                )
             }
             Some(Ok(s)) if s.skills.is_empty() && s.mcp.is_empty() => {
                 p = p.child(
@@ -1013,7 +1085,7 @@ impl SettingsView {
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(t.ink),
                                         )
-                                        .when(have.is_some(), |d| d.child(ui::tag(t, "In the library"))),
+                                        .when(have.is_some(), |d| d.child(ui::tag(t, "Already in the Library"))),
                                 )
                                 .child(
                                     ui::wrap(detail)
@@ -1029,11 +1101,11 @@ impl SettingsView {
                                 .text_size(px(13.))
                                 .when(busy, |d| d.opacity(0.55))
                                 .child(if busy {
-                                    "Adding".to_string()
+                                    "Importing".to_string()
                                 } else {
                                     match have {
-                                        Some(v) => format!("Add as v{}", v + 1),
-                                        None => "Add".to_string(),
+                                        Some(v) => format!("Import as version {}", v + 1),
+                                        None => "Import tool".to_string(),
                                     }
                                 })
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1131,48 +1203,62 @@ impl SettingsView {
         Self::panel(
             t,
             "lib-new-x",
-            "New tool",
-            "A Claude chat builds it in its own folder, tests it, and publishes it to the library. You can follow it on the board like any chat.",
+            "Build a tool",
+            "Switchboard sends your tool's name and description to a Claude Code chat on the computer you choose. \
+             The chat uses your Claude account to build and test the tool in its own folder, then publish it to your \
+             home computer's Library. This uses your account's plan or API credit. Follow the chat on the board.",
             cx,
             |this, _| this.lib_new = None,
         )
-        .child(
-            labeled(
-                "Name",
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(name_box)
-                    .child(div().text_size(px(12.)).text_color(if bad_name { t.bad } else { t.faint }).child("Lowercase letters, digits and dashes."))
-                    .into_any_element(),
-            ),
-        )
+        .child(labeled(
+            "Name",
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(10.))
+                .child(name_box)
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(if bad_name { t.bad } else { t.faint })
+                        .child("Use up to 40 lowercase letters, digits or dashes."),
+                )
+                .into_any_element(),
+        ))
         .child(labeled("What it should do", brief_box.into_any_element()))
-        .child(labeled("Build it on", Self::machine_seg(t, "lib-new-m", Some(n.machine.as_str()), app, cx, |this, m, cx| {
-            if let Some(n) = this.lib_new.as_mut() {
-                n.machine = m;
-            }
-            cx.notify();
-        })))
+        .child(labeled(
+            "Computer",
+            Self::machine_seg(t, "lib-new-m", Some(n.machine.as_str()), app, cx, |this, m, cx| {
+                if let Some(n) = this.lib_new.as_mut() {
+                    n.machine = m;
+                }
+                cx.notify();
+            }),
+        ))
         .when_some(n.error.clone(), |d, e| d.child(ui::wrap(e).text_size(px(13.)).text_color(t.bad)))
         .child(
             div()
                 .flex()
                 .justify_end()
                 .gap(px(8.))
-                .child(ui::ghost(t, "lib-new-cancel", Some("Cancel"), None).h(px(32.)).px(px(10.)).text_size(px(13.)).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.lib_new = None;
-                    cx.notify();
-                })))
+                .child(
+                    ui::ghost(t, "lib-new-cancel", Some("Cancel"), None)
+                        .h(px(32.))
+                        .px(px(10.))
+                        .text_size(px(13.))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.lib_new = None;
+                            cx.notify();
+                        })),
+                )
                 .child(
                     ui::primary_btn(t, "lib-new-go", 32.)
                         .px(px(14.))
                         .text_size(px(13.))
                         .when(sending, |d| d.opacity(0.6))
                         .child(ui::icon("spark", 14., t.on_accent))
-                        .child(if sending { "Starting" } else { "Start building" })
+                        .child(if sending { "Starting" } else { "Start chat to build tool" })
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.new_tool_go(cx))),
                 ),
         )

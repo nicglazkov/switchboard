@@ -79,7 +79,10 @@ pub(crate) fn agent_row(m: &sb_core::Machine, agent: Agent) -> Option<AgentRow> 
     let here = !no_chats && (s.slow() || !matches!(run, Some((Op::Install, _))));
     let sign_in = m.accounts.iter().filter(out).filter(|_| here).map(|a| (a.id.clone(), a.name.clone())).collect();
     let line = if no_chats && s.state.as_deref() != Some("unsupported") {
-        format!("{} For use in a terminal there: Switchboard can't start Codex chats on Windows yet.", s.line())
+        format!(
+            "{} You can use Codex in a Windows terminal. Switchboard can't start Codex chats on Windows yet.",
+            s.line()
+        )
     } else {
         s.line()
     };
@@ -96,22 +99,28 @@ pub(super) fn says_claude(m: &sb_core::Machine) -> bool {
 fn agy_note(agent: Agent, all: &[sb_core::Machine], m: &sb_core::Machine, on: bool) -> String {
     let held = |m: &sb_core::Machine| talk::held_back(agent, m.os.as_deref());
     let name = agent.name();
-    let whose = if agent == Agent::Antigravity { "Google's " } else { "" };
-    let mut says = format!("Start and follow chats with {whose}{name} from Switchboard, on all your computers.");
+    let mut says = format!(
+        "Allow {name} chats on all supported computers. Each chat sends its messages to the selected model and uses \
+         its account's plan or API credit, if applicable."
+    );
     if all.iter().any(held) {
-        says += " Not on Windows yet.";
+        says += " Windows isn't supported yet.";
     }
     if agent == Agent::Copilot {
-        says += " Only tried with a local model, not with a GitHub account yet.";
+        says += " Tested with a local model only. GitHub account sign-in hasn't been tested.";
     }
     if agent == Agent::Antigravity && m.features.iter().any(|f| f == "agy_asks") {
-        says += " They ask before changes and commands, even if you picked Auto in Antigravity. Your own Antigravity rules still count.";
+        says +=
+            " Antigravity asks before changes and commands, even in Auto mode. Your own permission rules still apply.";
     }
     if on && m.acp(agent).is_none() && !held(m) {
         says += &if m.is_offline() {
-            format!(" {} is offline, so what it needs isn't known.", m.label)
+            format!(" {} is offline. Reconnect it to check what {name} needs.", m.label)
         } else {
-            format!(" {} hasn't said yet whether {name} is there. If this stays, update Switchboard there.", m.label)
+            format!(
+                " Can't confirm whether {name} is installed on {}. Check again or update the helper there.",
+                m.label
+            )
         };
     }
     says
@@ -119,21 +128,30 @@ fn agy_note(agent: Agent, all: &[sb_core::Machine], m: &sb_core::Machine, on: bo
 
 /// What turning it off does, said before it happens.
 fn agy_off_says(name: &str, all: usize, working: usize, asks: usize, queued: bool) -> String {
-    let chats = if all == 1 { format!("Your {name} chat stays") } else { format!("Your {all} {name} chats stay") };
-    let takes = if all == 1 { "takes" } else { "take" };
+    let lead = if all == 1 {
+        format!("Your {name} chat stays in the list. It won't accept new messages until you turn {name} chats back on.")
+    } else {
+        format!(
+            "Your {all} {name} chats stay in the list. They won't accept new messages until you turn {name} chats \
+             back on."
+        )
+    };
     let now = match working {
         0 => String::new(),
-        1 => " 1 is working now: its answer goes on, but any question it asks gets a no.".into(),
-        n => format!(" {n} are working now: their answers go on, but any question they ask gets a no."),
+        1 => " 1 chat will finish its current reply. New permission requests will be denied.".into(),
+        n => format!(" {n} chats will finish their current replies. New permission requests will be denied."),
     };
     let ask = match asks {
         0 => String::new(),
-        1 => " 1 is waiting for your answer: its question can only get a no.".into(),
-        n => format!(" {n} are waiting for your answer: their questions can only get a no."),
+        1 => " 1 chat is waiting for permission. Its request will be denied.".into(),
+        n => format!(" {n} chats are waiting for permission. Their requests will be denied."),
     };
-    let late = if queued { " Messages already waiting there still go out." } else { "" };
-    format!("{chats} in the list, but {takes} no new messages until you turn this on again.{now}{ask}{late}")
+    let late = if queued { " Messages already waiting will still be sent." } else { "" };
+    format!("{lead}{now}{ask}{late}")
 }
+
+const ANSWERS_PRIVACY: &str = "Questions and your answers pass through your home computer. Answering can let the agent \
+    continue using its account's plan or API credit.";
 
 /// Whether the switch for answering is on, and the words under it. None where it does nothing, unless it was left on.
 fn agy_answers_row(agent: Agent, m: &ApiMachineRow, chats: bool) -> Option<(bool, String)> {
@@ -146,16 +164,14 @@ fn agy_answers_row(agent: Agent, m: &ApiMachineRow, chats: bool) -> Option<(bool
         return None;
     }
     let what = format!(
-        "When {} chat on {} asks for permission, you can answer in the desktop app, also from another \
-         computer. From iPhone app 1.17 on, you can answer on an iPhone too. Anyone who can open this Switchboard can \
-         answer too.",
-        agent.a_name(),
-        m.label
+        "Answer {} permission requests from this or another computer, or from iPhone app 1.17 or later. Anyone with \
+         access to your Switchboard can answer. {ANSWERS_PRIVACY}",
+        agent.name()
     );
     let now = if m.answer_file {
-        "It's on because of the file answer.on in Switchboard's folder there."
+        "The answer.on file on this computer keeps this enabled."
     } else {
-        "When this is off, every question gets a no."
+        "When off, permission requests are denied automatically."
     };
     Some((on, format!("{what} {now}")))
 }
@@ -172,26 +188,22 @@ fn claude_answers_row(m: &ApiMachineRow) -> Option<(bool, String)> {
     }
     let at = &m.label;
     let mut says = format!(
-        "When a Claude chat on {at} asks for permission, has a question or shows a plan, you can answer without its \
-         terminal. Anyone who can open this Switchboard can answer too. Each question starts a small program on {at}, \
-         which runs until it's answered."
+        "Answer Claude Code questions, permission requests and plans without opening the terminal. Anyone with access \
+         to your Switchboard can answer. Each question starts a small program on {at} until answered. {ANSWERS_PRIVACY}"
     );
     let nums = |v: &str| v.split('.').map(|n| n.parse().unwrap_or(0)).collect::<Vec<u32>>();
     if let Some(old) = has.filter(|v| nums(v) < nums(CLAUDE_ANSWERS_FROM)) {
-        says += &format!(
-            " This needs Claude Code {CLAUDE_ANSWERS_FROM} or newer. {at} has {old}, so it does nothing until you \
-             update that."
-        );
+        says += &format!(" {at} has Claude Code {old}. Update to {CLAUDE_ANSWERS_FROM} or later to answer here.");
     }
     if let Some(os) = match m.os.as_deref() {
         Some("mac") => Some("a Mac"),
         Some("windows") => Some("Windows"),
         _ => None,
     } {
-        says += &format!(" It hasn't been tried on {os} yet.");
+        says += &format!(" Answering hasn't been tested on {os} yet.");
     }
     if m.answer_file {
-        says += " It's on because of the file answer.on in Switchboard's folder there.";
+        says += " The answer.on file on this computer keeps this enabled.";
     }
     Some((on, says))
 }
@@ -202,18 +214,27 @@ impl SettingsView {
         let app = self.app.read(cx);
         let m = app.snap.machine(machine)?;
         let row = |a| Some(self.agent_el(t, m, a, agent_row(m, a)?, cx));
-        let own = |a| [self.agy_switch(t, m, a, cx), row(a), self.agy_answers(t, m, a, cx)];
-        let rows = [row(Agent::Claude), self.agy_answers(t, m, Agent::Claude, cx), row(Agent::Codex)]
-            .into_iter()
-            .chain(Agent::ACP.into_iter().flat_map(own));
+        let na = |a| self.never_ask_row(t, a, "st-ag-na", cx);
+        let own = |a| [self.agy_switch(t, m, a, cx), row(a), self.agy_answers(t, m, a, cx), na(a)];
+        let has_silk = m.accounts.iter().any(|a| a.endpoint.as_ref().and_then(|e| e.preset.as_deref()) == Some("silk"));
+        let rows = [
+            row(Agent::Claude),
+            self.agy_answers(t, m, Agent::Claude, cx),
+            na(Agent::Claude),
+            row(Agent::Codex),
+            na(Agent::Codex),
+            has_silk.then(|| na(Agent::Silk)).flatten(),
+        ]
+        .into_iter()
+        .chain(Agent::ACP.into_iter().flat_map(own));
         let mut rows: Vec<AnyElement> = rows.flatten().collect();
-        if !rows.is_empty() && app.snap.machines.len() > 1 {
+        if !rows.is_empty() {
             let on = machine.to_string();
             let open =
                 move |_: &ClickEvent, _: &mut Window, cx: &mut App| crate::agents_win::open(None, Some(on.clone()), cx);
-            let btn = ui::line_btn(t, "st-agents-many", 28.).child("Choose computers").on_click(open);
-            let note = "Install one and sign in on each computer, all from here.";
-            rows.push(Self::crow(t, "Several computers", Some(note.into()), Some(btn.into_any_element())));
+            let btn = ui::line_btn(t, "st-agents-many", 28.).child(crate::agents_win::TITLE).on_click(open);
+            let note = crate::agents_win::ABOUT;
+            rows.push(Self::crow(t, "All agents and computers", Some(note.into()), Some(btn.into_any_element())));
         }
         (!rows.is_empty()).then(|| Self::group(t, "Agents", None, rows))
     }
@@ -232,7 +253,7 @@ impl SettingsView {
         }));
         let row = Self::crow(
             t,
-            format!("{}{} chats", if agent == Agent::Antigravity { "Google " } else { "" }, agent.name()),
+            format!("{} chats", agent.name()),
             Some(agy_note(agent, &app.snap.machines, m, on)),
             Some(sw.into_any_element()),
         );
@@ -259,7 +280,7 @@ impl SettingsView {
                         .child(
                             ui::primary_btn(t, id("off"), 30.)
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child("Turn off")
+                                .child(format!("Turn off {}", agent.name()))
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     this.agy_off_ask = None;
                                     this.app.update(cx, |s, cx| s.set_acp_chats(agent, false, cx));
@@ -274,7 +295,7 @@ impl SettingsView {
                 )
         });
         let err = app.acp_chats_err.as_ref().filter(|e| e.0 == agent).map(|(_, e)| {
-            let why = format!("Couldn't save that. {}", crate::term::ensure_stop(e));
+            let why = format!("Couldn't save this setting. {} Try again.", crate::term::ensure_stop(e));
             ui::wrap(why).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.bad)
         });
         Some(div().w_full().flex().flex_col().gap(px(10.)).child(row).children(err).children(ask).into_any_element())
@@ -298,8 +319,12 @@ impl SettingsView {
                 }))
                 .into_any_element()
         };
-        let who = if agent == Agent::Claude { "Claude" } else { agent.name() }; // (the card for a prompt names this row)
-        let row = Self::crow(t, format!("Answer {who}'s questions"), Some(says), Some(ctl));
+        let title = if agent == Agent::Claude {
+            "Answer Claude Code questions".to_string()
+        } else {
+            format!("Answer {}'s questions", agent.name())
+        };
+        let row = Self::crow(t, title, Some(says), Some(ctl));
         // The chat's "Open Settings" leads to this row: it is brought into sight once it has been laid out.
         let place = (self.answers_reveal == Some(agent)).then(|| {
             let (me, scroll) = (cx.entity().downgrade(), self.scroll.clone());
@@ -363,9 +388,9 @@ impl SettingsView {
             acts = acts.child(
                 ui::line_btn(t, id("run"), 30.)
                     .child(if opening {
-                        "Opening"
+                        "Opening terminal"
                     } else if tab {
-                        "In a tab"
+                        "Terminal open"
                     } else {
                         op.label()
                     })
@@ -401,7 +426,7 @@ impl SettingsView {
         let ready = online && m.acp(agent).is_some_and(|a| a.state() == AgyState::Ready);
         if let Some(more) = more.filter(|_| ready) {
             let (waits, name) = (opening || tab, m.name.clone());
-            let b = ui::ghost(t, id("provider"), Some(if waits { "In a tab" } else { more }), None);
+            let b = ui::ghost(t, id("provider"), Some(if waits { "Terminal open" } else { more }), None);
             acts = acts
                 .child(b.when(waits, |b| b.opacity(ui::OFF)).on_click(
                     cx.listener(move |this, _: &ClickEvent, _, cx| this.agent_sign_in(&name, agent, "", cx)),
@@ -420,8 +445,15 @@ impl SettingsView {
         let card = match (&r.run, &asked) {
             (_, Some(ask)) if online => Some((ask.op, ask.why.clone(), None, ask.op.anyway())),
             (Some((op, cmd)), None) if open && online => {
-                let what = if *op == Op::Update { "This looks for a newer version. It" } else { "This" };
-                let say = format!("{what} runs on {}, in a terminal you see here:", m.label);
+                let say = if *op == Op::Update {
+                    format!(
+                        "This command checks for and installs an available update on {}. You can follow it in a \
+                         terminal here.",
+                        m.label
+                    )
+                } else {
+                    format!("This command installs the agent on {}. You can follow it here.", m.label)
+                };
                 Some((*op, say, Some(cmd.clone()), op.label()))
             }
             _ => None,
@@ -521,10 +553,11 @@ mod tests {
         let (off, on) = (of(serde_json::json!({"agy_answers": false})), of(serde_json::json!({"agy_answers": true})));
         let (is, says) = agy_answers_row(AGY, &off, true).unwrap();
         assert!(
-            !is && says.contains("on Studio asks for permission") && says.contains("every question gets a no"),
+            !is && says.contains("Answer Antigravity permission requests")
+                && says.contains("permission requests are denied automatically"),
             "{says}"
         );
-        assert!(says.contains("Anyone who can open this Switchboard can answer too."), "{says}");
+        assert!(says.contains("Anyone with access to your Switchboard can answer."), "{says}");
         assert!(agy_answers_row(AGY, &on, true).unwrap().0);
         assert!(agy_answers_row(AGY, &off, false).is_none(), "no Antigravity chats, nothing to answer");
         assert!(agy_answers_row(AGY, &on, false).is_some(), "one that is on never hides");
@@ -535,7 +568,7 @@ mod tests {
         );
         let file =
             agy_answers_row(AGY, &of(serde_json::json!({"agy_answers": false, "answer_file": true})), true).unwrap();
-        assert!(file.1.contains("answer.on") && !file.1.contains("When this is off"), "{}", file.1);
+        assert!(file.1.contains("answer.on") && !file.1.contains("When off"), "{}", file.1);
     }
 
     #[test]
@@ -548,14 +581,14 @@ mod tests {
         };
         let (on, says) = of(serde_json::json!({})).unwrap();
         assert!(
-            !on && says.contains("Anyone who can open this Switchboard") && says.contains("small program on Studio")
+            !on && says.contains("Anyone with access to your Switchboard") && says.contains("small program on Studio")
         );
-        assert!(!says.contains("tried") && !says.contains("newer"), "{says}");
-        assert!(of(serde_json::json!({"os": "mac"})).unwrap().1.contains("hasn't been tried on a Mac yet"));
-        assert!(of(serde_json::json!({"os": "windows"})).unwrap().1.contains("hasn't been tried on Windows yet"));
+        assert!(!says.contains("tested") && !says.contains("Update to"), "{says}");
+        assert!(of(serde_json::json!({"os": "mac"})).unwrap().1.contains("hasn't been tested on a Mac yet"));
+        assert!(of(serde_json::json!({"os": "windows"})).unwrap().1.contains("hasn't been tested on Windows yet"));
         for (v, old) in [("2.1.357", true), ("2.1.1000", false), ("2.2", false), ("1.9.999", true)] {
             let (_, says) = of(serde_json::json!({"versions": {"claude": v}})).unwrap();
-            assert_eq!(says.contains(&format!("Studio has {v}, so it does nothing")), old, "{says}");
+            assert_eq!(says.contains(&format!("Studio has Claude Code {v}. Update to")), old, "{says}");
         }
         assert!(of(serde_json::json!({"features": []})).is_none(), "an older helper");
         assert!(of(serde_json::json!({"claude_answers": null})).is_none(), "an older server");
@@ -648,12 +681,12 @@ mod tests {
         let app = with_agy(cx, &["busy", "waiting", "idle"]);
         assert_eq!(app.read_with(cx, |s, _| s.acp_chat_count(AGY)), (3, 1, 1, false));
         let says = agy_off_says("Antigravity", 3, 2, 1, true);
-        assert!(says.contains("3 Antigravity chats stay in the list") && says.contains("no new messages"), "{says}");
-        assert!(says.contains("2 are working now") && says.contains("gets a no"), "{says}");
-        assert!(says.contains("1 is waiting for your answer"), "{says}");
-        assert!(says.contains("already waiting there still go out"), "{says}");
+        assert!(says.contains("3 Antigravity chats stay in the list") && says.contains("new messages"), "{says}");
+        assert!(says.contains("2 chats will finish their current replies") && says.contains("denied"), "{says}");
+        assert!(says.contains("1 chat is waiting for permission"), "{says}");
+        assert!(says.contains("already waiting will still be sent"), "{says}");
         let quiet = agy_off_says("Antigravity", 1, 0, 0, false);
-        assert!(!quiet.contains("working") && !quiet.contains("waiting"), "{quiet}");
+        assert!(!quiet.contains("finish") && !quiet.contains("permission"), "{quiet}");
         app.update(cx, |s, _| s.snap.machines[0].sessions[0].queued = 1);
         assert!(app.read_with(cx, |s, _| s.acp_chat_count(AGY)).3);
         assert_eq!(with_agy(cx, &[]).read_with(cx, |s, _| s.acp_chat_count(AGY)).0, 0, "nothing to ask about");
@@ -662,20 +695,20 @@ mod tests {
     #[test]
     fn the_switch_says_what_is_needed_until_the_agents_own_row_does() {
         let none = machine(serde_json::json!({}));
-        assert!(agy_note(AGY, &[], &none, true).contains("Studio hasn't said yet"));
+        assert!(agy_note(AGY, &[], &none, true).contains("installed on Studio"));
         assert!(!agy_note(AGY, &[], &none, false).contains("Studio"));
         let there = machine(serde_json::json!({"antigravity": {"state": "missing"}}));
         assert!(!agy_note(AGY, &[], &there, true).contains("Studio"), "its row says it isn't installed");
         assert!(!agy_note(AGY, &[], &there, true).contains("Auto"), "an older one there doesn't see to it");
         let asks = machine(serde_json::json!({"antigravity": {"state": "ok"}, "features": ["agy_asks"]}));
         assert!(
-            agy_note(AGY, &[], &asks, true).contains("even if you picked Auto")
+            agy_note(AGY, &[], &asks, true).contains("even in Auto mode")
                 && !agy_note(Agent::OpenCode, &[], &asks, true).contains("Auto")
         );
 
         let tower = machine(serde_json::json!({"os": "windows", "label": "Tower"}));
         assert!(!agy_note(AGY, std::slice::from_ref(&tower), &there, true).contains("Windows"));
-        assert!(agy_note(AGY, std::slice::from_ref(&tower), &tower, true).contains("Tower hasn't said yet"));
+        assert!(agy_note(AGY, std::slice::from_ref(&tower), &tower, true).contains("installed on Tower"));
     }
 
     #[test]
@@ -690,7 +723,7 @@ mod tests {
             "agent_setup": {"claude": {"state": "unknown", "version": null, "action": "install", "command": "get it"}},
             "accounts": [{"id": "default", "name": "Personal", "agent": "claude", "signed_in": false}]}));
         let r = agent_row(&m, Agent::Claude).unwrap();
-        assert!(r.slow && r.line.contains("didn't answer in time") && !r.line.contains("Not installed"), "{}", r.line);
+        assert!(r.slow && r.line.contains("version check timed out") && !r.line.contains("missing"), "{}", r.line);
         assert_eq!(r.sign_in.len(), 1);
     }
 
@@ -730,7 +763,10 @@ mod tests {
         let codex = agent_row(&m, Agent::Codex).unwrap();
         assert_eq!(
             (codex.line.as_str(), codex.run),
-            ("Not installed, or it doesn't start.", Some((Op::Install, "get codex".into())))
+            (
+                "The agent is missing or couldn't start. Check its installation.",
+                Some((Op::Install, "get codex".into()))
+            )
         );
         assert!(codex.sign_in.is_empty(), "nothing to sign in to before it is there");
         assert!(agent_row(&m, Agent::Antigravity).is_none(), "its setting is off");
@@ -741,7 +777,7 @@ mod tests {
             Agent::Codex,
         )
         .unwrap();
-        assert!(tower.line.starts_with("Version 0.180.0.") && tower.line.contains("in a terminal there"));
+        assert!(tower.line.starts_with("Version 0.180.0.") && tower.line.contains("Windows terminal"));
         assert!(tower.run.is_some() && tower.sign_in.is_empty(), "no chats there to sign in for");
         let agy = |v: serde_json::Value| agent_row(&machine(serde_json::json!({"antigravity": v})), Agent::Antigravity);
         let out = agy(serde_json::json!({"state": "signed_out", "version": "1.6.4"})).unwrap();
@@ -753,7 +789,7 @@ mod tests {
         // nobody knows yet, or a word from a newer helper: the row stays, and never says it is missing
         for word in ["unknown", "later"] {
             let r = agy(serde_json::json!({"state": word, "install": {"command": "get it"}})).unwrap();
-            assert!(r.line.contains("doesn't know") && !r.line.contains("installed"), "{}", r.line);
+            assert!(r.line.contains("couldn't verify") && !r.line.contains("installed"), "{}", r.line);
             assert_eq!(r.run.is_some(), word == "unknown");
         }
     }
@@ -769,19 +805,19 @@ mod tests {
         assert_eq!(ready.run, Some((Op::Update, "opencode upgrade".into())));
         let old = row(serde_json::json!({"state": "old", "version": "1.2.3", "need": "2.6.0",
             "install": {"command": "opencode upgrade"}}));
-        assert!(old.unwrap().line.starts_with("OpenCode 1.2.3 on Studio is too old."));
+        assert!(old.unwrap().line.starts_with("Update OpenCode on Studio to 2.6.0 or newer. You have 1.2.3."));
         // the server says nothing of a computer whose helper is too old for it
         let none = machine(serde_json::json!({"antigravity": {"state": "ok"}}));
-        assert!(agent_row(&none, oc).is_none() && agy_note(oc, &[], &none, true).contains("update Switchboard there"));
+        assert!(agent_row(&none, oc).is_none() && agy_note(oc, &[], &none, true).contains("update the helper there"));
         let tower = machine(serde_json::json!({"os": "windows", "label": "Tower"}));
         let note = agy_note(oc, std::slice::from_ref(&tower), &tower, true);
-        assert!(note.ends_with("Not on Windows yet."), "{note}");
+        assert!(note.ends_with("Windows isn't supported yet."), "{note}");
 
         let of = |v: serde_json::Value| serde_json::from_value::<ApiMachineRow>(v).unwrap();
         let on = of(serde_json::json!({"name": "studio", "label": "Studio", "features": ["opencode", "agy_answers"],
             "agy_answers": true, "opencode_answers": false}));
         let (is, says) = agy_answers_row(oc, &on, true).unwrap();
-        assert!(!is && says.starts_with("When an OpenCode chat on Studio asks"), "one switch each: {says}");
+        assert!(!is && says.starts_with("Answer OpenCode permission requests"), "one switch each: {says}");
         let old = of(serde_json::json!({"name": "studio", "features": ["agy_answers"], "opencode_answers": false}));
         assert!(agy_answers_row(oc, &old, true).is_none());
     }
@@ -792,13 +828,14 @@ mod tests {
         let m = machine(serde_json::json!({"copilot": {"state": "ok", "version": "1.0.129", "signed_in": null}}));
         assert_eq!(agent_row(&m, cop).unwrap().line, "Version 1.0.129.");
         assert!(
-            agy_note(cop, &[], &m, true).ends_with("Only tried with a local model, not with a GitHub account yet.")
+            agy_note(cop, &[], &m, true)
+                .ends_with("Tested with a local model only. GitHub account sign-in hasn't been tested.")
         );
         let of = |v: serde_json::Value| serde_json::from_value::<ApiMachineRow>(v).unwrap();
         let on =
             serde_json::json!({"name": "studio", "label": "Studio", "features": ["copilot"], "copilot_answers": true});
         let (is, says) = agy_answers_row(cop, &of(on), true).unwrap();
-        assert!(is && says.starts_with("When a GitHub Copilot chat on Studio asks"), "{says}");
+        assert!(is && says.starts_with("Answer GitHub Copilot permission requests"), "{says}");
     }
 
     #[gpui::test]

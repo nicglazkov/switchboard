@@ -123,30 +123,33 @@ pub enum Installing {
 pub fn installing_confirm(is: Installing, restart: bool, busy: Option<String>) -> sb_core::actions::Confirm {
     let verb = if restart { "restart" } else { "quit" };
     let what = match is {
-        Installing::Leaving => {
-            "Switchboard closes by itself once the installer is done. If you don't wait, setup may end halfway. Run it \
-             again to finish it."
-        }
-        _ if !CAN_STOP => "It can't be stopped halfway, so Switchboard waits until it's done.",
+        Installing::Leaving => format!(
+            "Switchboard will {verb} when setup finishes. Leaving now may interrupt setup. If that happens, run setup \
+             again."
+        ),
+        _ if !CAN_STOP => format!("Setup can't stop safely yet. Switchboard can {verb} when it finishes."),
         Installing::Going { before: true, .. } => {
-            "If you stop now, the server that was here before is put back, or the new one stays if it already runs."
+            "If you stop now, setup will try to restore the previous server. If the new server is already running, it \
+             will stay in place."
+                .into()
         }
         Installing::Going { command: true, .. } => {
-            "If you stop now, parts of the server may stay and run. Run setup again to finish it, or remove it all with \
-             this in a terminal: ~/.local/bin/switchboard uninstall"
+            "Stopping now may leave part of the server running. Run setup again to finish. To remove the server, run \
+             ~/.local/bin/switchboard uninstall in a terminal."
+                .into()
         }
         Installing::Going { .. } => {
-            "If you stop now, parts of the server may stay and run. Run setup again to finish it."
+            "Stopping now may leave part of the server running. Run setup again to finish.".into()
         }
     };
     let (ok, cancel) = match is {
-        Installing::Leaving => ("Keep waiting", format!("{} anyway", capital(verb))),
-        _ if CAN_STOP => ("Keep going", format!("Stop and {verb}")),
-        _ => ("Keep going", format!("{} when it's done", capital(verb))),
+        Installing::Leaving => ("Keep waiting", format!("{} now", capital(verb))),
+        _ if CAN_STOP => ("Continue setup", format!("Stop setup and {verb}")),
+        _ => ("Continue setup", format!("{} after setup", capital(verb))),
     };
     sb_core::actions::Confirm {
         title: "Setup is still running".into(),
-        body: busy.map_or(what.to_string(), |b| format!("{what} {b}")),
+        body: busy.map_or(what.clone(), |b| format!("{what} {b}")),
         ok: ok.into(),
         cancel,
     }
@@ -545,7 +548,9 @@ impl BoardView {
             return;
         }
         let Some(kit) = s.kit.clone() else {
-            s.install.line("install-server.sh: this copy of the app does not carry the server.");
+            s.install.line(
+                "This copy of Switchboard doesn't include the server. Open the setup guide to install it separately.",
+            );
             s.install.finish(false);
             s.turn(Page::Failed);
             return;
@@ -572,7 +577,9 @@ impl BoardView {
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => {
-                    let _ = tx.send_blocking(Said::Line(format!("Couldn't start the installer: {e}")));
+                    let _ = tx.send_blocking(Said::Line(format!(
+                        "The server installer couldn't start. {e} Check that the installer is available and try again."
+                    )));
                     let _ = tx.send_blocking(Said::End(false));
                     return;
                 }
@@ -599,7 +606,9 @@ impl BoardView {
             let _ = tx.send_blocking(Said::End(ok));
         });
         if let Err(e) = spawned {
-            s.install.line(&format!("Couldn't start the installer: {e}"));
+            s.install.line(&format!(
+                "The server installer couldn't start. {e} Check that the installer is available and try again."
+            ));
             s.install.finish(false);
             s.turn(Page::Failed);
             return;
@@ -716,7 +725,12 @@ impl BoardView {
                 if let Some(s) = v.setup.as_mut().filter(|s| s.pass == pass) {
                     match got {
                         Ok(d) => s.show_choices(Choices::new(d, here), cx),
-                        Err(e) => s.choices_err = Some(format!("Couldn't load these settings. {e}")),
+                        Err(e) => {
+                            s.choices_err = Some(format!(
+                                "Couldn't load your settings from the home computer. {e} Check the connection and try \
+                                 again, or continue without changing them."
+                            ))
+                        }
                     }
                     cx.notify();
                 }
@@ -786,7 +800,10 @@ impl BoardView {
                         v.setup_page(Page::Account, cx)
                     }
                     Err(e) => {
-                        s.choices_err = Some(format!("That didn't save, so nothing changed. {e}"));
+                        s.choices_err = Some(format!(
+                            "Couldn't confirm that your settings were saved. {e} Check the connection and try saving \
+                             again."
+                        ));
                         // The question said it was being saved.
                         if let Some(&Leave::Setup(to)) = v.leave_asked() {
                             v.ask_leave_setup(to, cx);
@@ -1001,7 +1018,7 @@ impl BoardView {
             // Once the server runs there may be something to undo.
             let early = [Page::Again, Page::Intro, Page::Checks, Page::Confirm, Page::Failed, Page::SoFar];
             let done = (!early.contains(&s.page)).then(|| {
-                named(ui::line_btn(&t, "setup-sofar", 30.).px(px(12.)).bg(t.panel2).occlude(), "What's done so far")
+                named(ui::line_btn(&t, "setup-sofar", 30.).px(px(12.)).bg(t.panel2).occlude(), "Review changes")
                     .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| {
                         if let Some(s) = this.setup.as_mut().filter(|s| !s.saving) {
                             s.from = s.page;
@@ -1064,15 +1081,15 @@ impl BoardView {
     fn setup_again(&self, c: &Ctx, _s: &Setup) -> Strip {
         let t = c.t;
         Strip {
-            title: "Go through setup again".into(),
-            sub: "The optional settings, your accounts, your phone and your other computers. What's already set up \
-                  stays as it is."
+            title: "Review your setup".into(),
+            sub: "Review your optional settings, accounts, phones and computers. Your existing setup stays in place \
+                  unless you change it."
                 .into(),
             buttons: vec![
                 side_btn(&t, "setup-notnow", "Close")
                     .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| this.close_setup(cx)))
                     .into_any_element(),
-                main_btn(&t, "setup-start", "Start")
+                main_btn(&t, "setup-start", "Review optional settings")
                     .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| this.open_options(cx)))
                     .into_any_element(),
             ],
@@ -1089,30 +1106,30 @@ impl BoardView {
             .gap(px(12.))
             .child(point(
                 &t,
-                "It serves all your computers and phones",
+                "One board for all your devices",
                 format!(
-                    "{} keeps the list of your Claude Code chats and computers. The apps on your other computers and \
-                     your phone connect to it.",
+                    "{} keeps the list of your computers and coding chats. You can see them from your other computers \
+                     and phones.",
                     capital(this)
                 ),
             ))
             .child(point(
                 &t,
-                "It needs to stay on and awake, 24/7",
-                "If it sleeps or shuts down, your phone and your other computers lose Switchboard until it's back.",
+                "Keep this computer awake",
+                "If it sleeps or shuts down, your other devices can't reach Switchboard until it wakes up.",
             ))
             .child(point(
                 &t,
-                "It stays on your network",
-                "Your devices talk to it directly, at home or over Tailscale. It's not a cloud service, and there's \
-                 no account.",
+                "You run the server",
+                "Your devices can connect over your network or Tailscale. You don't need a Switchboard account.",
             ));
         Strip {
-            title: format!("Set up {this} as your Switchboard server?"),
-            sub: "One computer runs Switchboard, and everything else connects to it.".into(),
+            title: format!("Make {this} your home computer?"),
+            sub: "Your home computer runs the Switchboard server. Your other computers and phones connect to it."
+                .into(),
             body: Some(body.into_any_element()),
             buttons: vec![
-                side_btn(&t, "setup-notnow", "Not now")
+                side_btn(&t, "setup-notnow", "Close setup")
                     .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| this.close_setup(cx)))
                     .into_any_element(),
                 self.to(c, "setup-check", &format!("Check {this}"), Page::Checks, true),
@@ -1127,7 +1144,7 @@ impl BoardView {
         let verdict = hostsetup::verdict(&list, s.laptop_yes);
         let rows = list.iter().enumerate().map(|(i, ch)| self.check_row(c, s, ch, i));
         let hint = match verdict {
-            Verdict::Blocked => Some("Fix what's marked, then check again.".to_string()),
+            Verdict::Blocked => Some("Fix the problems marked above, then choose Check again.".to_string()),
             Verdict::NeedsYes => Some("Decide whether to use this laptop anyway.".to_string()),
             Verdict::Checking | Verdict::Go => None,
         };
@@ -1136,8 +1153,8 @@ impl BoardView {
             buttons.push(self.to(c, "setup-recheck", "Check again", Page::Checks, true));
         } else {
             let go = verdict == Verdict::Go;
-            let next = main_btn(&t, "setup-next", "Continue")
-                .when(!go, |b| b.opacity(0.45).cursor_default().aria_description("Not ready yet"))
+            let next = main_btn(&t, "setup-next", "Review server setup")
+                .when(!go, |b| b.opacity(0.45).cursor_default().aria_description("Finish the checks first"))
                 .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
                     if go {
                         this.setup_page(Page::Confirm, cx);
@@ -1147,7 +1164,7 @@ impl BoardView {
         }
         Strip {
             title: format!("Checking {}", s.os.this_one()),
-            sub: "A few things the server needs first.".into(),
+            sub: "Switchboard is checking whether this computer can run the server.".into(),
             wide: true,
             hint,
             body: Some(card(&t).overflow_hidden().children(rows).into_any_element()),
@@ -1170,7 +1187,7 @@ impl BoardView {
             (Key::Python, Mark::Bad) if s.os == Os::Mac && matches!(s.python, Some(Python::Missing(_))) => Some(
                 ui::line_btn(&t, "setup-clt", 28.)
                     .px(px(12.))
-                    .child("Install Apple's command line tools")
+                    .child("Open Apple's command line tools installer")
                     .on_click(cx.listener(|_, _: &ClickEvent, _, _| {
                         // Apple's own installer asks first; nothing is installed without the user's yes there.
                         if !cfg!(feature = "shots") {
@@ -1183,7 +1200,7 @@ impl BoardView {
                 let url = h.url.clone();
                 ui::line_btn(&t, "setup-use-here", 28.)
                     .px(px(12.))
-                    .child("Connect to it")
+                    .child("Connect to existing server")
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.setup = None;
                         this.use_found(&url, cx);
@@ -1271,31 +1288,45 @@ impl BoardView {
                 .child(ui::wrap(text).flex_1().text_size(px(13.)).line_height(relative(1.45)).text_color(t.ink2))
         };
         let services = match s.os {
-            Os::Mac => "It starts now and each time you log in, as your own background items. No admin password.",
-            Os::Linux => "It starts now and each time you log in, as your own user services. No admin password.",
-            Os::Windows => "It starts now and each time you log in, as your own logon tasks.",
+            Os::Mac => {
+                "The server starts now. A background item starts it again when you log in. You don't need an \
+                 administrator password."
+            }
+            Os::Linux => {
+                "The server starts now. A user service starts it again when you log in. You don't need an \
+                 administrator password."
+            }
+            Os::Windows => "The server starts now. A Windows task starts it again when you sign in.",
+        };
+        let location = if s.os == Os::Windows {
+            "The server will be installed in %LOCALAPPDATA%\\Switchboard\\app."
+        } else {
+            "The server will be installed in ~/.local/share/switchboard/app."
         };
         let body = div()
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(item("folder", "The server goes in your home folder, in ~/.local/share/switchboard.".into()))
+            .child(item("folder", location.into()))
             .child(item("relaunch", services.into()))
             .child(item("info", hostsetup::login_tip(s.os, false)))
             .child(if hub {
-                item("term", "The hub comes with it, for terminals and for linking computers with a code.".into())
+                item(
+                    "term",
+                    "Setup includes the hub. It lets you open terminals and connect computers with a code.".into(),
+                )
             } else {
                 item(
                     "info",
-                    "This build has no hub, so there are no terminals and computers are added over ssh instead of \
-                     with a code. Running the installer again from a full copy adds it."
+                    "This copy doesn't include the hub. Terminals and connection codes won't be available. You can add \
+                     computers over SSH. Run setup from a full copy of Switchboard to add the hub later."
                         .into(),
                 )
             })
             .child(item(
                 "globe",
                 format!(
-                    "It answers on ports {}, on your network only.",
+                    "The server will listen on ports {}.",
                     hostsetup::ports_words(
                         &hostsetup::ports(s.os),
                         s.busy.as_deref().filter(|_| s.other_ports).unwrap_or(&[])
@@ -1303,12 +1334,12 @@ impl BoardView {
                 ),
             ));
         Strip {
-            title: format!("Set up {this} as your Switchboard server"),
-            sub: "This is what happens next. It takes about a minute.".into(),
+            title: format!("Set up the server on {this}"),
+            sub: "Setup usually takes about a minute.".into(),
             body: Some(body.into_any_element()),
             buttons: vec![
                 self.to(c, "setup-back2", "Back", Page::Checks, false),
-                main_btn(&t, "setup-run", "Set up")
+                main_btn(&t, "setup-run", "Install and start server")
                     .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| this.run_install(cx)))
                     .into_any_element(),
             ],
@@ -1373,21 +1404,29 @@ impl BoardView {
             let start = s.install.steps.last().is_some_and(|x| x.state == StepState::Failed);
             if s.install.not_back() {
                 (
-                    "Your old server isn't back yet".into(),
-                    "The installer couldn't put it back. Trying again does that first.",
+                    "The previous server couldn't be restored".into(),
+                    "Run setup again. The installer will try to restore your previous server before installing \
+                     anything else.",
                 )
             } else {
                 let title = if start { "The server didn't start" } else { "Setup didn't finish" };
-                (title.into(), "This is the last thing the installer said. Fix that, then try again.")
+                (
+                    title.into(),
+                    "Check the installer details below. Fix the problem, then check this computer again. You can copy \
+                     the details if you need help.",
+                )
             }
         } else if s.leaving.is_some() && CAN_STOP {
-            ("Stopping setup".into(), "Switchboard closes as soon as that's done.")
+            ("Stopping setup".into(), "Switchboard will close when setup stops.")
         } else if s.leaving.is_some() {
-            (format!("Setting up {}", s.os.this_one()), "Switchboard closes when this is done.")
+            (format!("Setting up {}", s.os.this_one()), "Switchboard will close when setup finishes.")
         } else if s.slow {
-            (format!("Setting up {}", s.os.this_one()), "This is taking longer than usual. It's still working.")
+            (
+                format!("Setting up {}", s.os.this_one()),
+                "Setup is taking longer than usual. Keep Switchboard open while you wait.",
+            )
         } else {
-            (format!("Setting up {}", s.os.this_one()), "This takes about a minute. Keep the app open.")
+            (format!("Setting up {}", s.os.this_one()), "This usually takes about a minute. Keep Switchboard open.")
         };
         let mut buttons = vec![];
         if failed {
@@ -1401,7 +1440,7 @@ impl BoardView {
             buttons = vec![
                 self.back(c, s),
                 copy.into_any_element(),
-                self.to(c, "setup-retry", "Try again", Page::Checks, true),
+                self.to(c, "setup-retry", "Check this computer again", Page::Checks, true),
             ];
         }
         let body = div().flex().flex_col().gap(px(14.)).map(|d| {
@@ -1418,8 +1457,8 @@ impl BoardView {
         let err = s.choices_err.clone().map(|e| ui::wrap(e).text_size(px(13.)).text_color(t.bad));
         let mut strip = Strip {
             title: "Optional settings".into(),
-            sub: "Some of these send chat text to Claude or change your Claude setup, so nothing is on unless you \
-                  turn it on."
+            sub: "Choose what Switchboard can do. Each setting explains what it sends, who receives it and whether it \
+                  uses your plan. Your changes take effect when you save."
                 .into(),
             wide: true,
             ..Default::default()
@@ -1428,14 +1467,14 @@ impl BoardView {
             if err.is_some() {
                 strip.buttons = vec![
                     self.back(c, s),
-                    self.to(c, "setup-opt-skip", "Skip", Page::Account, false),
-                    main_btn(&t, "setup-opt-again", "Try again")
+                    self.to(c, "setup-opt-skip", "Continue without changes", Page::Account, false),
+                    main_btn(&t, "setup-opt-again", "Reload settings")
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_options(cx)))
                         .into_any_element(),
                 ];
                 strip.body = err.map(|e| e.into_any_element());
             } else {
-                strip.body = Some(ui::loading(&t, "setup-opt-load", "Asking the server").into_any_element());
+                strip.body = Some(ui::loading(&t, "setup-opt-load", "Loading your settings").into_any_element());
             }
             return strip;
         };
@@ -1490,23 +1529,28 @@ impl BoardView {
         strip.body = Some(div().flex().flex_col().gap(px(12.)).child(rows).children(err).into_any_element());
         let last = s.opt + 1 >= pages;
         let on = ch.rows.iter().filter(|o| o.on).count();
-        let on = if on == 0 { "all off".into() } else { format!("{on} on") };
-        strip.hint = Some(format!("{} of {pages}, {on}", s.opt + 1));
+        let on = match on {
+            0 => "All settings off.".into(),
+            1 => "1 setting on.".into(),
+            n => format!("{n} settings on."),
+        };
+        strip.hint = Some(format!("Page {} of {pages}. {on}", s.opt + 1));
         if ch.any() && last {
-            let none =
-                side_btn(&t, "setup-opt-none", "Turn all off").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            let none = side_btn(&t, "setup-opt-none", "Turn off all settings").on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
                     if let Some(c) = this.setup.as_mut().filter(|s| !s.saving).and_then(|s| s.choices.as_mut()) {
                         c.all_off();
                         cx.notify();
                     }
-                }));
+                },
+            ));
             strip.buttons.push(none.into_any_element());
         }
         strip.buttons.insert(0, self.back(c, s));
         let label = match (last, ch.any()) {
             (false, _) => "Next",
             (true, true) => "Save and continue",
-            (true, false) => "Leave them all off",
+            (true, false) => "Save with all settings off",
         };
         let next = main_btn(&t, "setup-opt-save", label)
             .when(s.saving, |b| b.opacity(0.6))
@@ -1521,12 +1565,20 @@ impl BoardView {
         let new = side_btn(&t, "setup-chat-new", "New chat")
             .on_click(c.cx.listener(|this, _: &ClickEvent, window, cx| this.open_new(None, window, cx)));
         Strip {
-            title: if done { "Your chats are here" } else { "Start your first chat" }.into(),
-            sub: "Pick a folder and say what you want done. The chat shows up on the board.".into(),
+            title: if done { "Your chats are on the board" } else { "Start your first chat" }.into(),
+            sub: "Choose a computer, a folder and an agent. Describe what you want done. The chat will appear on the \
+                  board."
+                .into(),
             buttons: vec![
                 self.back(c, s),
                 new.into_any_element(),
-                self.to(c, "setup-chat-next", if done { "Continue" } else { "Do this later" }, Page::Done, true),
+                self.to(
+                    c,
+                    "setup-chat-next",
+                    if done { "Review setup" } else { "Skip the first chat" },
+                    Page::Done,
+                    true,
+                ),
             ],
             ..Default::default()
         }
@@ -1558,11 +1610,11 @@ impl BoardView {
         let cols = cols.when(!far, |d| {
             let login =
                 (!s.again).then(|| col("Starting at login", hostsetup::login_tip(s.os, s.install.by_hand), None));
-            d.child(col("Keep it awake", awake, open)).children(login)
+            d.child(col("Keep the home computer awake", awake, open)).children(login)
         });
         let mut there: Vec<String> = Self::others(c.app)
             .into_iter()
-            .map(|(_, label, on)| if on { label } else { format!("{label} (off right now)") })
+            .map(|(_, label, on)| if on { label } else { format!("{label} (offline)") })
             .collect();
         there.extend(s.phones.iter().map(|p| p.name.clone()));
         let mut accounts: Vec<String> = SIGN_IN
@@ -1574,11 +1626,18 @@ impl BoardView {
         accounts.extend(Self::acp_here(c.app).iter().filter(|a| a.counts()).map(|a| a.agent.name().into()));
         let or = |v: Vec<String>, none: &str| if v.is_empty() { none.into() } else { hostsetup::and_list(&v) };
         let mut has = vec![
-            col("Your devices", format!("{}. Change it in Settings, Devices.", or(there, "Nothing yet")), None),
-            col("Signed in", format!("{}. Change it in Accounts.", or(accounts, "Nothing yet")), None),
+            col("Your devices", format!("{}. Manage them in Settings > Devices.", or(there, "No other devices")), None),
+            col(
+                "Ready to use",
+                format!(
+                    "{}. Manage accounts in Accounts and agents in Settings > Computers.",
+                    or(accounts, "No agents ready")
+                ),
+                None,
+            ),
         ];
         if let Some(said) = s.choices.as_ref().map(|ch| ch.summary()).or_else(|| s.choices_err.clone()) {
-            has.push(col("Turned on", said, None));
+            has.push(col("Optional settings", said, None));
         }
         let cols = div()
             .flex()
@@ -1588,11 +1647,11 @@ impl BoardView {
             .when(!far, |d| d.child(cols));
         Strip {
             title: if far || s.again {
-                "You're set up".into()
+                "Setup complete".into()
             } else {
-                format!("{} is your Switchboard server", capital(this))
+                format!("{} is your home computer", capital(this))
             },
-            sub: "You can go through setup again from Settings, Server.".into(),
+            sub: "You can run setup again from Settings > Server.".into(),
             wide: true,
             body: Some(cols.into_any_element()),
             buttons: vec![
@@ -1949,7 +2008,10 @@ mod tests {
             let ticket = v.setup.as_ref().unwrap().ticket.clone();
             v.close_setup(cx);
             let (_, c) = v.confirm.as_ref().unwrap();
-            assert!(c.body.contains("may have been saved") && c.ok == "Close", "it could have left by now");
+            assert!(
+                c.body.contains("check which settings were saved") && c.ok == "Close while saving",
+                "it could have left by now"
+            );
             v.confirm_ok(cx);
             assert!(v.setup.is_none());
             ticket
@@ -2323,7 +2385,11 @@ mod tests {
             let why = |a| BoardView::why_not(v.app.read(cx), a);
             assert_eq!(
                 why(Agent::Claude),
-                Some(("The sign-in couldn't start. Claude Code isn't on Studio.".into(), true))
+                Some((
+                    "Couldn't start sign-in. Claude Code isn't on Studio. Check that the agent opens, then try again."
+                        .into(),
+                    true
+                ))
             );
             assert_eq!(why(Agent::Codex), None);
         });
@@ -2369,8 +2435,8 @@ mod tests {
             v.setup.as_mut().unwrap().made.push("a1".into());
             v.name_said(&lists::Of::Computer("studio".into()), "Studio", "Tower", Ok(()), cx);
             let all = done(v, cx);
-            assert_eq!(all[0], "Claude Code, Work, was added and isn't signed in");
-            assert_eq!(all[1..], ["Studio is now called Tower"]);
+            assert_eq!(all[0], "Work was added to Claude Code but isn't signed in");
+            assert_eq!(all[1..], ["Studio was renamed to Tower"]);
             // Back to the old name: nothing was changed.
             v.name_said(&lists::Of::Computer("studio".into()), "Tower", "Studio", Ok(()), cx);
             assert_eq!(done(v, cx).len(), 1);
@@ -2411,7 +2477,7 @@ mod tests {
             assert!(v.update_in(cx, |v, window, cx| v.ask_before_quit(window, cx)));
             v.read_with(cx, |v, _| {
                 assert_eq!(v.leave_asked(), Some(&Leave::Install { restart: false, now: false }));
-                assert_eq!(v.confirm.as_ref().unwrap().1.ok, "Keep going");
+                assert_eq!(v.confirm.as_ref().unwrap().1.ok, "Continue setup");
             });
             cx.simulate_keystrokes(key);
             v.read_with(cx, |v, _| {
@@ -2459,8 +2525,8 @@ mod tests {
         let uninstall = "~/.local/bin/switchboard uninstall";
         assert_eq!(says(false, true).contains(uninstall), CAN_STOP);
         assert!(!says(false, false).contains(uninstall) && !says(true, true).contains(uninstall));
-        assert_eq!(says(true, true).contains("put back"), CAN_STOP);
-        assert_eq!(installing_confirm(Installing::Leaving, true, None).cancel, "Restart anyway");
+        assert_eq!(says(true, true).contains("restore the previous server"), CAN_STOP);
+        assert_eq!(installing_confirm(Installing::Leaving, true, None).cancel, "Restart now");
     }
 
     /// The installer gets the signal it cleans up after, also when Stop comes before it has started.

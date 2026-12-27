@@ -47,7 +47,10 @@ impl NewSheet {
         match self.agy_here(cx) {
             Some(a) => a.why_not(agent, &label),
             None if self.agy_never(cx) => Some(format!("{} chats run on macOS and Linux for now.", agent.name())),
-            None => Some(format!("{} can't run on {label}.", agent.name())),
+            None => Some(format!(
+                "{} is unavailable on {label}. Check its installation or choose another computer.",
+                agent.name()
+            )),
         }
     }
 
@@ -63,12 +66,18 @@ impl NewSheet {
         self.agy_pick.is_for(self.agy);
         cx.notify();
         if self.agy.is_none() {
-            let have = if self.codex_account(cx).is_some() { Agent::Codex } else { Agent::Claude };
+            let have = if self.on_codex(cx) { Agent::Codex } else { Agent::Claude };
             if have != agent {
                 let accts = self.app.read(cx).accounts();
                 match accts.iter().find(|a| a.agent == agent) {
                     Some(a) => self.pick_account(a, cx),
-                    None => self.account = None,
+                    None => {
+                        self.account = None;
+                        self.codex_bare = agent == Agent::Codex;
+                        if let Some(m) = self.codex_first(cx).filter(|_| self.codex_bare) {
+                            self.set_machine(m, cx);
+                        }
+                    }
                 }
             }
             return;
@@ -91,17 +100,21 @@ impl NewSheet {
         }
     }
 
-    /// Claude, Codex, and those of Agent::ACP. None while the server offers none of the latter: the sheet is as it always
-    /// was.
+    /// Claude, Codex, and those of Agent::ACP. None while the server offers none of the latter and Codex is nowhere or
+    /// in the account menu: the sheet is as it always was.
     pub(super) fn agent_row(&self, t: &Theme, cx: &Context<Self>) -> Option<AnyElement> {
         let app = self.app.read(cx);
-        if !Agent::ACP.iter().any(|a| app.snap.acp_on(*a)) {
-            return None;
+        // Codex with no account yet is offered too: the sheet says what each computer lacks.
+        let account = app.accounts().iter().any(|a| a.agent == Agent::Codex);
+        let there = |s: &sb_core::setup::ApiSetup| s.version.is_some() || s.slow();
+        let mut setups = app.snap.machines.iter().filter_map(|m| m.agent_setup.as_ref()?.get("codex"));
+        let codex = account || self.codex_bare || setups.any(there);
+        if !Agent::ACP.iter().any(|a| app.snap.acp_on(*a)) && (account || !codex) {
+            return None; // (with an account of it, Codex is in the account menu)
         }
-        let codex = app.accounts().iter().any(|a| a.agent == Agent::Codex);
         let now = if let Some(a) = self.acp(cx) {
             a
-        } else if self.codex_account(cx).is_some() {
+        } else if self.on_codex(cx) {
             Agent::Codex
         } else {
             Agent::Claude
@@ -288,6 +301,58 @@ mod tests {
     }
 
     #[gpui::test]
+    fn codex_says_what_each_computer_lacks(cx: &mut gpui::TestAppContext) {
+        let w = sheet(serde_json::Value::Null, cx);
+        let board = |w: &gpui::WindowHandle<NewSheet>, accounts: serde_json::Value, cx: &mut gpui::TestAppContext| {
+            let app = w.update(cx, |s, _, _| s.app.clone()).unwrap();
+            app.update(cx, |a, cx| {
+                let f = serde_json::json!(["codex", "codex_default"]);
+                let raw = serde_json::json!({"machines": [
+                    {"name": "studio", "label": "Studio", "online": true, "os": "mac", "sessions": [], "features": f,
+                     "agent_setup": {"codex": {"version": null, "action": "install", "command": "get it"}}},
+                    {"name": "laptop", "label": "Laptop", "online": true, "os": "mac", "sessions": [], "features": f,
+                     "accounts": accounts, "agent_setup": {"codex": {"version": "0.179.0", "signed_in": false}}},
+                    {"name": "tower", "label": "Tower", "online": true, "os": "windows", "sessions": [], "features": f}]});
+                a.snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), 1791782400.);
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        board(&w, serde_json::json!([]), cx);
+        w.update(cx, |s, _, cx| {
+            let t = Theme::dark();
+            assert!(s.agent_row(&t, cx).is_some(), "Codex is on one of them, with no account yet");
+            s.set_machine("studio".into(), cx);
+            s.pick_agent(Agent::Codex, cx);
+            for (m, why, button) in [
+                ("studio", "Codex isn't installed on Studio.", Some("Install")),
+                ("laptop", "Codex isn't signed in on Laptop.", Some("Sign in")),
+                ("tower", "Codex chats don't run on Windows yet.", None),
+            ] {
+                s.set_machine(m.into(), cx);
+                assert_eq!(s.codex_here(cx), Some(sb_core::setup::CodexThere::No(why.into(), button)));
+                assert!(s.codex_box(&t, cx).is_some() && !s.can_start(cx));
+                assert_eq!(s.where_text(cx), why);
+            }
+            s.set_machine("laptop".into(), cx);
+        })
+        .unwrap();
+        // signed in while the sheet is open: its Default account is taken, and the chat can start
+        let own = serde_json::json!([{"id": "codex-default", "name": "Default", "agent": "codex", "signed_in": true}]);
+        board(&w, own, cx);
+        w.update(cx, |s, _, cx| {
+            s.codex_fits(cx);
+            assert_eq!(s.codex_account(cx).map(|a| a.id).as_deref(), Some("codex-default"));
+            assert!(!s.codex_bare && s.codex_box(&Theme::dark(), cx).is_none() && s.can_start(cx));
+            s.set_machine("studio".into(), cx);
+            assert!(!s.can_start(cx) && s.where_text(cx).starts_with("Codex isn't installed"));
+            s.pick_agent(Agent::Claude, cx);
+            assert!(!s.on_codex(cx));
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
     fn antigravity_says_what_stands_in_the_way(cx: &mut gpui::TestAppContext) {
         let w = sheet(serde_json::json!({"state": "signed_out", "signed_in": false}), cx);
         w.update(cx, |s, _, cx| {
@@ -298,7 +363,10 @@ mod tests {
             assert_eq!(s.machine, "studio", "the computer that knows of it");
             assert!(s.agy_on(cx) && s.agy_why_not(cx).is_some() && s.agy_box(&t, cx).is_some());
             s.set_machine("tower".into(), cx);
-            assert_eq!(s.agy_why_not(cx).as_deref(), Some("Antigravity can't run on Tower."));
+            assert_eq!(
+                s.agy_why_not(cx).as_deref(),
+                Some("Antigravity is unavailable on Tower. Check its installation or choose another computer.")
+            );
             s.pick_agent(Agent::Claude, cx);
             assert!(!s.agy_on(cx));
         })
@@ -322,7 +390,10 @@ mod tests {
             let tower = serde_json::from_value(serde_json::json!({"state": "ok"})).ok();
             s.app.update(cx, |a, _| a.snap.machines.iter_mut().find(|m| m.name == "tower").unwrap().opencode = tower);
             s.set_machine("studio".into(), cx);
-            assert_eq!(s.agy_why_not(cx).as_deref(), Some("OpenCode can't run on Studio."));
+            assert_eq!(
+                s.agy_why_not(cx).as_deref(),
+                Some("OpenCode is unavailable on Studio. Check its installation or choose another computer.")
+            );
             let os = |s: &NewSheet, os: &str, cx: &mut Context<NewSheet>| {
                 let os = Some(os.to_string());
                 s.app.update(cx, |a, _| a.snap.machines.iter_mut().find(|m| m.name == "studio").unwrap().os = os);

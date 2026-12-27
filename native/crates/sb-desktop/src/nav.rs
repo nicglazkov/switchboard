@@ -226,7 +226,10 @@ impl Nav {
                     Ok(true) => n.privacy_opened = Some(f),
                     Ok(false) => n.app.update(cx, |s, cx| {
                         s.toast(
-                            format!("Couldn't open System Settings on {label}. Open it there yourself."),
+                            format!(
+                                "Couldn't open System Settings on {label}. Open it on that computer and check Files \
+                                 and Folders permissions."
+                            ),
                             None,
                             true,
                             cx,

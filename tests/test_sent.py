@@ -182,6 +182,95 @@ class Sent(SentBase):
         self.assertEqual(self.row()['sent']['read_at'], self.now[0])
         self.assertEqual(len(self.f.verbs('report')), 1)
 
+    def test_a_report_taken_back_is_followed_by_the_real_one(self):  # (#938)
+        for status in ('busy', 'waiting'):
+            for by_check in (False, True):
+                with self.subTest(status, by_check=by_check):
+                    app = self.make()
+                    app.fleet.clock = app.clock
+                    did, began = self.send()['id'], self.now[0]
+                    check = lambda: app.get(f'/api/dispatch/{did}')  # noqa: E731
+                    look = check if by_check else app.feat.dispatch.after_poll
+                    self.f.report = 'I will read the files first.'
+                    self.f.row.update(status='idle', ctx=21000)
+                    self.poll(30)
+                    self.assertEqual(check()['report'], self.f.report)
+                    self.poll(features.SENT_STOP_AFTER + 1)
+                    app.feat.dispatch.after_poll()
+                    self.assertTrue(self.task(did)['stopped'])
+                    self.f.row.update(status=status, turn_started=began, needs='OK to run npm test')
+                    self.poll(30)
+                    look()
+                    t = self.task(did)
+                    self.assertEqual((t['state'], t.get('report'), t.get('read_at'), t.get('stopped')),
+                                     ('working' if status == 'busy' else 'asked', None, None, None))
+                    self.f.report = 'All read.'
+                    self.f.row.update(status='idle', turn_started=None, needs=None, last_ts=self.now[0] + 30)
+                    self.poll(30)
+                    look()
+                    t = self.task(did)
+                    self.assertEqual((t['state'], t['report'], 'read_at' in t), ('done', 'All read.', by_check))
+                    self.assertEqual(check()['report'], 'All read.')
+                    read = self.task(did)['read_at']
+                    self.poll(30)
+                    check()
+                    self.assertEqual(self.task(did)['read_at'], read, 'read once')
+                    self.poll(features.SENT_STOP_AFTER + 1)
+                    app.feat.dispatch.after_poll()
+                    self.assertEqual(len(self.f.verbs('stop')), 2, 'and stopped after the real one')
+
+    def early(self):
+        """A task called done in the middle of a turn, with its row still idle: (its id, when the turn began)."""
+        app = self.make()
+        app.fleet.clock = app.clock
+        did, began = self.send()['id'], self.now[0]
+        self.f.report = 'I will read the files first.'
+        self.f.row.update(status='idle', ctx=21000)
+        self.poll(30)
+        app.feat.dispatch.after_poll()
+        self.assertEqual(self.task(did)['state'], 'done')
+        return did, began
+
+    def test_a_poll_during_the_pass_does_not_keep_the_early_report(self):  # (#938)
+        for stopped in (False, True):
+            with self.subTest(stopped=stopped):
+                did, began = self.early()
+                d = self.app.feat.dispatch
+                if stopped:
+                    self.poll(features.SENT_STOP_AFTER + 1)
+                    d.after_poll()
+                    self.assertTrue(self.task(did)['stopped'])
+                self.f.row.update(status='busy', turn_started=began)
+                self.poll(30)
+                self.f.report, asked = 'All read.', d._too_early
+
+                def then_over(*a):  # the turn ends, and a poll says so right after the first look
+                    r = asked(*a)
+                    self.f.row.update(status='idle', turn_started=None, last_ts=self.now[0])
+                    self.poll()
+                    return r
+                with mock.patch.object(d, '_too_early', then_over):
+                    d.after_poll()
+                t = self.task(did)
+                self.assertEqual((t['state'], t['report']), ('done', 'All read.'))
+
+    def test_a_slow_look_does_not_put_an_early_report_back(self):  # (#938)
+        did, began = self.early()
+        d, call, seen = self.app.feat.dispatch, self.app._call, []
+        self.poll(features.SENT_STOP_AFTER + 1)
+
+        def slow(name, req, timeout=40):  # the pass asks if it may stop the chat; meanwhile it turns out to work, and a check takes the report back
+            if req['verb'] == 'busy' and not seen:
+                self.f.row.update(status='busy', turn_started=began)
+                self.poll()
+                seen.append(self.app.get(f'/api/dispatch/{did}')['state'])
+                return {'ok': True, 'live': True}
+            return call(name, req, timeout)
+        self.app._call = slow
+        d.after_poll()
+        t = self.task(did)
+        self.assertEqual((seen, t['state'], t.get('report')), (['working'], 'working', None))
+
     def finish(self):
         """A task that has reported and is old enough to stop."""
         r = self.send()
@@ -681,7 +770,7 @@ class Asked(SentBase):
                 self.turn(status='idle', state='blocked')
                 c = self.check()
                 self.assertEqual((c['state'], c['asked'], c['question'], c['blocked'], c['report']), ('asked', 'report', None, True, self.f.report))
-                for words in ('It may want something, or it may not have finished', 'Read the end of its report', "If it doesn't, don't pass it on"):
+                for words in ('It may want something, or it may not have finished', 'Read the end of its report', "If it doesn't ask for anything, don't pass it on"):
                     self.assertIn(words, c['note'])
                 self.assertNotIn('ended with a question', c['note'])
                 self.assertTrue(self.check()['question_read'])
@@ -722,8 +811,8 @@ class Asked(SentBase):
 
     def test_what_the_chat_that_started_a_blocked_sub_chat_is_told(self):
         note = features.Dispatch._blocked_note
-        self.assertIn("answer it with tell_chat, or ask the user. If it doesn't, don't tell the user that it asked a question.", note({'sub': True}, 'Desk'))
-        self.assertIn('only they can answer it', note({'sub': True, 'passed_on': 5}, 'Desk'))
+        self.assertIn("answer it yourself with tell_chat whenever you can; only ask the user as a last resort. If it doesn't, don't tell the user that it asked a question.", note({'sub': True}, 'Desk'))
+        self.assertIn('you can still answer it with tell_chat', note({'sub': True, 'passed_on': 5}, 'Desk'))
 
     def test_an_agent_that_was_refused_permission_is_not_done(self):
         needs = 'Antigravity asked for permission and was refused without you. The chat says why.'
@@ -822,6 +911,39 @@ class Asked(SentBase):
         self.turn(status='stopped', state='failed')
         self.assertEqual((self.check()['state'], self.check()['error']), ('failed', 'API error.'))
 
+    def test_a_turn_that_was_killed_is_not_working_for_good(self):  # (#938)
+        going = {'claude': {'live': True, 'commands': ['background command'], 'summary': 'A command is running.'},
+                 'codex': {'live': True, 'subagents': [], 'commands': [], 'replying': True, 'pending': [], 'lasting': [], 'summary': 'Codex is still replying.'}}
+        for agent, quiet in (('claude', 15 * 60), ('codex', 3600)):
+            with self.subTest(agent):
+                self.setUp()
+                self.f.busy, self.f.said, self.f.report = {'live': False}, {'open': True}, 'Running the tests.'
+                self.turn(status='idle', agent=agent)
+                self.look(quiet - 60)
+                self.assertEqual(self.check()['state'], 'working')
+                self.f.busy = going[agent]
+                self.look(120)  # a long tool call that writes nothing
+                self.assertEqual(self.check()['state'], 'working')
+                self.f.busy = {'live': False}
+                self.look(1)
+                c = self.check()
+                self.assertEqual((c['state'], c['report']), ('stopped', 'Running the tests.'))
+                self.assertIn('stopped before it finished', c['note'])
+                self.turn(status='idle')  # only opened again
+                self.assertEqual(self.task(self.id)['state'], 'stopped')
+                self.assertEqual(self.check()['state'], 'stopped')
+                self.f.said, self.f.report = {'open': False}, 'All pass.'
+                self.turn(status='idle')
+                self.assertEqual((self.check()['state'], self.check()['report']), ('done', 'All pass.'))
+
+    def test_a_server_left_running_in_a_killed_turn(self):  # (#938)
+        self.f.busy, self.f.said = {'live': True, 'commands': ['background command']}, {'open': True}
+        self.turn(status='idle')
+        self.look(5 * 3600)
+        self.assertEqual(self.check()['state'], 'working')
+        self.look(3600 + 1)
+        self.assertEqual(self.check()['state'], 'stopped')
+
     def test_a_question_survives_its_process_and_its_computer(self):
         self.asks()
         self.f.row.update(status='stopped', state='stopped')
@@ -848,7 +970,7 @@ class Note(unittest.TestCase):
 
     def test_one_stopped_at_a_prompt_is_said_as_what_it_is(self):
         sent = {'sent': {'machine': 'tower'}, 'title': 'Verify the build', 'sid': 'a', 'activity': 'needs', 'status': 'waiting'}
-        self.assertEqual(self.pick(sent)['text'], 'A task Claude sent is waiting on Desk: Verify the build.')
+        self.assertEqual(self.pick(sent)['text'], 'A sub-chat needs you. Verify the build on Desk.')
         n = self.pick(dict(sent, active=99), {'title': 'My chat', 'sid': 'b', 'activity': 'needs', 'status': 'waiting'})
         self.assertEqual(n['text'], 'My chat is waiting for you on Desk. 1 more needs you too.')
 

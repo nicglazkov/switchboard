@@ -6,11 +6,11 @@ description: Let Codex chats start with your Claude Code instructions, memory an
 
 <p class="sb-meta">Last validated: Dec 24, 2026</p>
 
-With **Share context between Claude and Codex** on, a Codex chat starts knowing what a Claude Code chat in the
+With **Share instructions between Claude Code and Codex** on, a Codex chat starts knowing what a Claude Code chat in the
 same folder would know, and the other way around. You can start a chat with either agent in a folder and give it
 the same request.
 
-It's in **Settings**, **AI and your Claude setup**. It's off until you turn it on, and then applies on every
+It's in **Settings**, **AI and agent settings**. It's off until you turn it on, and then applies on every
 computer.
 
 ## What a Codex chat gets

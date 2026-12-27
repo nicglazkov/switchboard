@@ -3,6 +3,33 @@
 Every user-visible change in each version of Switchboard, newest first. The app shows the same notes in
 About > What's new. Downloads are on the [releases page](https://github.com/nicglazkov/switchboard/releases).
 
+## 0.9.36 (2026-12-27)
+
+### Added
+
+- A chat can start chats with any provider without asking you. How many work at once is yours to set in Settings, Chats, or pick No limit. Tested with made-up chats only.
+- A chat that another chat started sends its result or question back by itself. Each provider has its own switch, Never ask me before using this provider. Tested with made-up chats only.
+- Moving a chat to another computer or agent asks what to bring: a summary or the whole chat. You see how full the new chat gets. Not yet tried between two real computers.
+- The usage button at the top right lists every account you signed in to, Antigravity included, with its limits and when they reset. Not yet tried in a running app.
+- Add account offers every agent. Install & sign in replaces Several computers: pick an agent and your computers, and it installs and signs in on each. Tested with stand-ins only.
+- New chat lists every computer for Codex and uses the Codex already signed in there. A computer that can't start one says why. Tested with stand-ins only.
+- History can search every message in all your Claude and Codex chats, on every computer. Reading a match never starts the chat. Not yet tried with several real computers.
+- Open a pull request from a chat's code changes. You see the repository, branch and account first, and only your press sends it. No real pull request was opened yet.
+
+### Changed
+
+- Server: update the home computer first and then your other computers. Moving whole chats and the freer sub-chats need this version on both.
+- Only questions and messages that couldn't go out send iPhone notifications now, unless you had picked them yourself. Chats messaging each other stay silent, and turning that on asks twice.
+- The installer, setup, the desktop app and Settings have new, plainer wording.
+- A chat and the chats it started stay together on the board as one tree, also when the computer of the first one is off. Tested with made-up chats only.
+
+### Fixed
+
+- A Codex chat that another chat started no longer counts as done while it's still working. Not yet tried with a real long Codex chat.
+- After a network change, the link between your computers comes back by itself when it had stopped. Not yet tried with a real Wi-Fi or VPN change.
+- When Codex can't be installed on Windows, the last line says why. Tested with stand-ins only.
+- iPhone: in app 1.20, chats that another chat started show under it, and opening a chat no longer freezes the app. Not yet tried on a phone.
+
 ## 0.9.35 (2026-12-26)
 
 ### Added

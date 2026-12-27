@@ -28,21 +28,21 @@ use crate::ui;
 actions!(asleep, [NotNow, NextStop, PrevStop]);
 
 /// An older server takes no messages for a Codex chat; a newer one says that it does.
-const NO_MESSAGE: &str = "A message can't wake a Codex chat yet. Start it first.";
+const NO_MESSAGE: &str = "Resume this Codex chat before sending a message.";
 const CARD_W: f32 = 420.;
 /// The open list with the gaps on both its sides.
 const LIST_W: f32 = crate::foryou::W + 14. + 12.;
 /// Narrower than this, the list's button would lie on the conversation.
 const BESIDE: f32 = 980.;
 /// Why the text from the box isn't in the terminal yet.
-const ASKS: &str = "The chat asks you something first. It goes in after your answer.";
-const NOT_READY: &str = "The chat isn't ready for it. It goes in when the chat is.";
-const UNSURE: &str = "Switchboard can't tell if the chat is ready for it. It goes in once it can.";
-const SHELL: &str = "It starts with !, so the chat would take it as a command. Closing this drops it.";
+const ASKS: &str = "The chat needs an answer first. Switchboard will send your message afterward.";
+const NOT_READY: &str = "The chat isn't ready yet. Switchboard will send your message when it is.";
+const UNSURE: &str = "Switchboard is checking whether the chat can accept your message. Your text is still waiting.";
+const SHELL: &str = "Your text begins with an exclamation mark. The terminal would run it as a command. Edit or copy the text before closing this message. Closing it discards the text.";
 /// How long the chat's computer has to say whether the chat asks something, and when it is asked again.
 const SAYS_LIMIT: Duration = Duration::from_secs(5);
 const SAYS_AGAIN: Duration = Duration::from_secs(10);
-const NOT_UP: &str = "It started, but it isn't running now.";
+const NOT_UP: &str = "The chat started and then stopped. Check its terminal before trying again.";
 
 /// Enter stays with the focused button.
 pub fn bind_keys(cx: &mut App) {
@@ -356,8 +356,14 @@ impl TermTab {
             self.paste_cut &= h.at == HandAt::Cut;
             let text = h.text.clone();
             self.hand = Some(Hand { epoch, at: HandAt::Cut, ..h });
-            let why = "The connection dropped while it went into the chat. Check what is there before you send.";
-            return self.wrote_note(Wrote::Box(chat), "Your text may be cut off", why.into(), text, cx);
+            let why = "Check the chat for missing text before sending it again.";
+            return self.wrote_note(
+                Wrote::Box(chat),
+                "The connection dropped while sending your text.",
+                why.into(),
+                text,
+                cx,
+            );
         }
         if self.box_text(&chat, cx).is_none() {
             // (sent or emptied in another tab while the link was away)
@@ -450,7 +456,7 @@ impl TermTab {
     fn box_waits(&mut self, chat: String, why: &str, text: String, told: &mut Option<String>, cx: &mut Context<Self>) {
         if told.as_ref() != Some(&text) {
             *told = Some(text.clone());
-            self.wrote_note(Wrote::Box(chat), "Your text isn't in the chat yet", why.into(), text, cx);
+            self.wrote_note(Wrote::Box(chat), "Your message is waiting to be sent", why.into(), text, cx);
         }
     }
 
@@ -899,7 +905,7 @@ impl TermTab {
             ui::ghost(t, "term-earlier", Some("Earlier chat"), Some("history"))
                 .role(Role::Button)
                 .aria_label("Open the earlier chat")
-                .tooltip(ui::tip_text("Open the chat this one was summarized from"))
+                .tooltip(ui::tip_text("Open the original chat"))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let chat = chat.clone();
                     this.app.update(cx, |_, cx| cx.emit(AppEvent::OpenAsleep(chat)));
@@ -1009,7 +1015,10 @@ impl TermTab {
     }
 
     fn failed_card(&self, t: &Theme, why: &str, cx: &Context<Self>) -> AnyElement {
-        let title = "This chat didn't start";
+        let title = match self.asleep.tried {
+            Some(Way::Summary) => "Couldn't start a new chat from the summary",
+            _ => "Couldn't resume the chat",
+        };
         self.sheet(t, title, format!("{title}. {why}"), cx)
             .child(body(t, why.to_string()))
             .child(
@@ -1066,8 +1075,8 @@ impl TermTab {
                     .child(
                         ui::icon_btn(t, "asleep-close", "x", 24.)
                             .role(Role::Button)
-                            .aria_label("Not now")
-                            .tooltip(ui::tip_text("Not now"))
+                            .aria_label("Keep chat asleep")
+                            .tooltip(ui::tip_text("Keep chat asleep"))
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.not_now(window, cx))),
                     ),
             )
@@ -1077,8 +1086,8 @@ impl TermTab {
 /// What the card over the terminal says of a message that isn't settled.
 fn unsettled(u: &Unsent) -> (&'static str, String) {
     match &u.why {
-        Some(why) => ("This message wasn't sent", ensure_stop(why)),
-        None => ("This message may not have arrived", "Look in the chat before you send it again.".into()),
+        Some(why) => ("Your message wasn't sent", ensure_stop(why)),
+        None => ("Switchboard couldn't confirm delivery", "Look in the chat before you send it again.".into()),
     }
 }
 
@@ -1300,7 +1309,7 @@ mod tests {
         tab.update(cx, |t, cx| {
             assert!(t.stopped(), "it sleeps on");
             t.start_clicked(cx);
-            assert_eq!(t.face(cx), Face::Going("Waking this chat up"));
+            assert_eq!(t.face(cx), Face::Going("Resuming this chat"));
         });
     }
 
@@ -1629,7 +1638,7 @@ mod tests {
         let fail = |cx: &mut VisualTestContext| {
             tab.update(cx, |t, cx| {
                 t.start_way(Way::Summary, cx);
-                assert_eq!(t.face(cx), Face::Going("Starting it from a summary"));
+                assert_eq!(t.face(cx), Face::Going("Starting a new chat from a summary"));
                 t.epoch += 1; // (the test's server never answers)
                 t.phase = Phase::Job("j".into());
                 t.on_app(&AppEvent::JobFailed { id: "j".into(), error: "Studio is full".into() }, cx);
@@ -2051,7 +2060,7 @@ mod tests {
             assert_eq!(kept(&app, "studio:a", cx).as_deref(), Some("a\nb"));
         }
         let shown = cards(&tab, cx);
-        assert_eq!((shown.len(), shown[0].1), (1, "Your text may be cut off"));
+        assert_eq!((shown.len(), shown[0].1), (1, "The connection dropped while sending your text."));
         tab.update(cx, |t, cx| t.close_card(shown[0].0, cx));
         assert_eq!(kept(&app, "studio:a", cx), None);
     }
@@ -2121,21 +2130,21 @@ mod tests {
         tab.update(cx, |t, cx| {
             (t.asleep.open, t.asleep.send) = (true, true);
             t.choose(Way::Whole, cx);
-            assert_eq!(t.face(cx), Face::Going("Waking this chat up"));
+            assert_eq!(t.face(cx), Face::Going("Resuming this chat"));
             assert_eq!(t.asleep_page(cx).read(cx).typed(), "and then");
         });
         let _rx = attach(&tab, cx);
         let shown = cards(&tab, cx);
         assert_eq!(
             shown.iter().map(|c| (c.1, c.2.as_str())).collect::<Vec<_>>(),
-            [("This message may not have arrived", "deploy it")]
+            [("Switchboard couldn't confirm delivery", "deploy it")]
         );
         // it is known now, and it was a no
         let no = sb_core::talk::Outcome::Refused("Studio is full".into());
         app.update(cx, |a, cx| a.unsent_is("m", &no, cx));
         cx.run_until_parked();
         let shown = cards(&tab, cx);
-        assert_eq!((shown.len(), shown[0].1), (1, "This message wasn't sent"));
+        assert_eq!((shown.len(), shown[0].1), (1, "Your message wasn't sent"));
         tab.update(cx, |t, cx| t.close_card(shown[0].0, cx));
         cx.run_until_parked();
         assert!(cards(&tab, cx).is_empty() && app.read_with(cx, |a, _| a.settings.unsent.is_empty()));

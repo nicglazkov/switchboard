@@ -157,7 +157,8 @@ fn copy_label(copied: Option<(Copied, f64)>, which: Copied, now: f64) -> &'stati
         (Some((c, at)), _) if c == which && (0.0..COPIED_FOR).contains(&(now - at)) => "Copied",
         (_, Copied::Code) => "Copy code",
         (_, Copied::Link) => "Copy link",
-        (_, Copied::Command | Copied::Address) => "Copy",
+        (_, Copied::Command) => "Copy",
+        (_, Copied::Address) => "Copy address",
     }
 }
 
@@ -295,8 +296,8 @@ impl SettingsView {
                         v.devices_load_held(cx);
                     }
                     Err(e) => {
-                        let what = if block { "Couldn't block it." } else { "Couldn't unblock it." };
-                        v.dev.block_err = Some(format!("{what} {e}"));
+                        let what = if block { "Couldn't block this device." } else { "Couldn't unblock this device." };
+                        v.dev.block_err = Some(format!("{what} {e} Try again."));
                     }
                 }
                 cx.notify();
@@ -488,7 +489,7 @@ impl SettingsView {
                             }
                         });
                     }
-                    Err(e) => v.dev.error = Some(format!("Couldn't remove it. {e}")),
+                    Err(e) => v.dev.error = Some(format!("Couldn't remove this device. {e} Try again.")),
                 }
                 cx.notify();
             });
@@ -526,7 +527,11 @@ impl SettingsView {
                 match res {
                     Ok(Ok(restarting)) => v.devices_mode_taken(restarting, cx),
                     Ok(Err(no)) => v.dev.close_no = Some(no),
-                    Err(e) => v.dev.close_err = Some(format!("Couldn't close the port. {e}")),
+                    Err(e) => {
+                        v.dev.close_err = Some(format!(
+                            "Couldn't close the network port. {e} Check the listed devices and try again."
+                        ))
+                    }
                 }
                 cx.notify();
             });
@@ -551,7 +556,7 @@ impl SettingsView {
                 match res {
                     Ok(Ok(restarting)) => v.devices_mode_taken(restarting, cx),
                     Ok(Err(no)) => v.dev.turn_no = Some(no),
-                    Err(e) => v.dev.turn_err = Some(format!("Couldn't turn keys on. {e}")),
+                    Err(e) => v.dev.turn_err = Some(format!("Couldn't turn on device keys. {e} Try again.")),
                 }
                 cx.notify();
             });
@@ -655,7 +660,9 @@ impl SettingsView {
                         v.dev.relay_open = false;
                         v.app.update(cx, |s, cx| s.load_keys(cx));
                     }
-                    Err(e) => v.dev.relay_err = Some(format!("Couldn't change the relay. {e}")),
+                    Err(e) => {
+                        v.dev.relay_err = Some(format!("Couldn't save the relay address. {e} Check it and try again."))
+                    }
                 }
                 cx.notify();
             });
@@ -684,7 +691,9 @@ impl SettingsView {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let offer = core.pair_device().map_err(|e| (format!("Couldn't get a code. {e}"), false))?;
+                    let offer = core.pair_device().map_err(|e| {
+                        (format!("Couldn't start pairing. {e} Check your home computer and try again."), false)
+                    })?;
                     // The link carries where home is; the code alone has to find it first.
                     let input = if offer.link.is_empty() { keys::group_code(&offer.code) } else { offer.link };
                     let name = keys::this_computer();
@@ -740,7 +749,7 @@ impl SettingsView {
             // The page was open when keys went off (or the server changed): nothing to list.
             return page
                 .child(
-                    ui::wrap("This server connects by address only, so it has no paired devices.")
+                    ui::wrap("This home computer accepts connections by address only.")
                         .text_size(px(13.))
                         .text_color(t.dim),
                 )
@@ -885,7 +894,7 @@ impl SettingsView {
 
     /// The server did not come back in the time the page waits.
     fn devices_late(&self, t: &Theme) -> AnyElement {
-        ui::wrap("The home computer hasn't answered yet. This page updates when it does.")
+        ui::wrap("Waiting for your home computer. This page updates automatically.")
             .text_size(px(12.5))
             .line_height(relative(1.45))
             .text_color(t.dim)
@@ -1004,7 +1013,7 @@ impl SettingsView {
                 )
                 .when(line.can_change, |d| {
                     d.child(
-                        ui::ghost(t, "dev-relay-change", Some("Change"), None)
+                        ui::ghost(t, "dev-relay-change", Some("Change relay"), None)
                             .h(px(28.))
                             .px(px(8.))
                             .when(open, |d| d.invisible())
@@ -1103,7 +1112,7 @@ impl SettingsView {
                     "dev-pair-here",
                     match (busy, self.dev.pair_replace) {
                         (true, _) => "Pairing",
-                        (false, true) => "Replace",
+                        (false, true) => "Replace pairing",
                         (false, false) => "Pair this computer",
                     },
                 )
@@ -1116,8 +1125,8 @@ impl SettingsView {
             .child(ui::setup_card(
                 t,
                 "laptop",
-                "This computer connects by address",
-                "Pair it and it reaches your home computer with its own key, from any network. You don't need to type anything: Switchboard gets a code and uses it here.",
+                "Connected by address",
+                "Pair this computer to give it its own key. Switchboard gets a pairing link or code and uses it for you.",
                 Some(action.into_any_element()),
             ))
             .into_any_element()
@@ -1134,7 +1143,7 @@ impl SettingsView {
             } else {
                 ui::icon("plus", 13., t.on_accent).into_any_element()
             })
-            .child(if asking { "Getting a code" } else { "Add a device" })
+            .child(if asking { "Starting pairing" } else { "Add a device" })
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.devices_add(cx)));
         div()
             .when(adding, |d| d.mt(px(22.)))
@@ -1162,7 +1171,12 @@ impl SettingsView {
                     )
                     .when(!adding, |d| d.child(add)),
             )
-            .children(self.dev.add_err.as_ref().map(|e| self.devices_trouble(t, &format!("Couldn't get a code. {e}"))))
+            .children(
+                self.dev
+                    .add_err
+                    .as_ref()
+                    .map(|e| self.devices_trouble(t, &format!("Couldn't create a pairing link. {e} Try again."))),
+            )
             .children(self.dev.error.as_ref().map(|e| self.devices_trouble(t, e)))
             .children(self.dev.notes.lines().into_iter().map(|l| ui::wrap(l).text_size(px(12.5)).text_color(t.ink2)))
             .into_any_element()
@@ -1186,7 +1200,7 @@ impl SettingsView {
             (None, _) => {
                 return div()
                     .mt(px(8.))
-                    .child(ui::loading(t, "dev-loading", "Asking your home computer"))
+                    .child(ui::loading(t, "dev-loading", "Loading paired devices"))
                     .into_any_element();
             }
             (Some(Err(e)), _) => {
@@ -1196,7 +1210,7 @@ impl SettingsView {
                     .flex_col()
                     .items_start()
                     .gap(px(10.))
-                    .child(self.devices_trouble(t, &format!("Couldn't read the list of devices. {e}")))
+                    .child(self.devices_trouble(t, &format!("Couldn't load paired devices. {e}")))
                     .child(
                         ui::line_btn(t, "dev-retry", 30.)
                             .child("Try again")
@@ -1213,9 +1227,8 @@ impl SettingsView {
                 .child(ui::setup_card(
                     t,
                     "key",
-                    "No devices yet",
-                    "Add a device to get a code. Type the code on another computer and it pairs with this home \
-                     computer.",
+                    "No paired devices yet",
+                    "Choose Add a device. Use the link, QR code or available short code on the other device.",
                     None,
                 ))
                 .into_any_element();
@@ -1311,7 +1324,7 @@ impl SettingsView {
             .when(busy, |d| d.opacity(0.6))
             .child(if busy { "Removing".to_string() } else { format!("Remove {}", r.name) })
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.devices_remove(id.clone(), here, cx)));
-        let no = ui::ghost(t, SharedString::from(format!("dev-rm-no-{i}")), Some("Keep it"), None)
+        let no = ui::ghost(t, SharedString::from(format!("dev-rm-no-{i}")), Some("Cancel"), None)
             .h(px(30.))
             .px(px(10.))
             .text_size(px(12.5))
@@ -1379,7 +1392,7 @@ impl SettingsView {
                                 .text_color(t.ink),
                         )
                         .child(
-                            ui::wrap("It connects with its own key from now on, from any network.")
+                            ui::wrap("This device now uses its own key to connect.")
                                 .text_size(px(12.5))
                                 .line_height(relative(1.45))
                                 .text_color(t.dim),
@@ -1488,14 +1501,14 @@ impl SettingsView {
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.ink2)
-                            .child(if no_code { "Link for one device" } else { "Code for one device" }),
+                            .child(if no_code { "One-time pairing link" } else { "One-time pairing code" }),
                     )
                     .when(!no_code, |d| d.child(code))
                     .child(count),
             )
             .child(
                 ui::wrap(if expired {
-                    "Nothing joined before it ran out."
+                    "This pairing invitation expired. Get a new one to try again."
                 } else if no_code {
                     keys::NO_CODE
                 } else {
@@ -1532,7 +1545,7 @@ impl SettingsView {
                     .gap(px(8.))
                     .when(expired, |d| d.opacity(0.25))
                     .child(crate::qr::tile(t, qr, QR_SIDE))
-                    .child(div().text_size(px(11.5)).text_color(t.faint).child("The link, as a QR code"))
+                    .child(div().text_size(px(11.5)).text_color(t.faint).child("Scan to pair"))
             }))
             .into_any_element()
     }
@@ -1652,6 +1665,7 @@ mod tests {
         // it by hand (`devices_moving`) and Devices stays out of the sidebar while keys are off.
         assert_eq!(keys::CLOSE_PORT_ROUTE, Some("/api/keys/mode"));
         assert_eq!(copy_label(None, Copied::Command, 1.), "Copy");
+        assert_eq!(copy_label(None, Copied::Address, 1.), "Copy address");
         assert_eq!(copy_label(Some((Copied::Address, 1.)), Copied::Address, 1.5), "Copied");
     }
 }

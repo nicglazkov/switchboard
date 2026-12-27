@@ -23,11 +23,11 @@ what a bug report needs, and where the logs are.
 ## What to include in a bug report
 
 1. What you did, what you expected and what you got.
-2. The app's diagnostics. Open **About Switchboard** and click **Copy diagnostics**. It copies the version, the
+2. The app's diagnostics. Open **About Switchboard** and click **Copy diagnostics and logs**. It copies the version, the
    build, the system and the last 200 lines of the app's log.
 3. The home computer's details, when the problem is about the home computer (the one of your computers that runs
    Switchboard itself) or one of your computers. Open **Settings**, select **Server**, and click **Copy
-   details**. If the app can't reach the home computer, run `switchboard status` and `switchboard logs` in a
+   server details**. If the app can't reach the home computer, run `switchboard status` and `switchboard logs` in a
    terminal on it and include what they print.
 
 !!! note ""

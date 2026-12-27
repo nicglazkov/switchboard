@@ -19,7 +19,7 @@ Claude keeps a ready copy of a recent chat, called the cache, for 5 minutes or 1
 
 On [the board](board.md), the app's main view of every chat, a warm chat sits in
 <span class="sb-pill warm">Warm now</span> and counts down. A cold chat of 150k tokens or more moves to
-<span class="sb-pill cold">Gone cold</span>.
+<span class="sb-pill cold">Cache expired</span>.
 
 How much going cold matters depends on the size of the chat:
 
@@ -139,14 +139,24 @@ A very long change shows its first 3,000 lines and says how many are left out. A
 is listed without its text.
 
 The chat's computer is asked when you open the chat, and again after the agent finishes a turn. The changes you're
-reading stay as they are until you select **Look again**. A chat that isn't in a project has no line.
+reading stay as they are until you select **Refresh changes**. A chat that isn't in a project has no line.
 
-This is in the desktop app. The phone apps don't have it yet.
+### Open a pull request
+
+When the branch has no open pull request, **Open a pull request** is above the files. It opens a form with a title, a
+description and a box for a draft. The form says which repository the pull request goes to, into which branch, and under
+which GitHub name. Nothing is sent until you select **Open pull request**. If the branch or its commit changed meanwhile,
+nothing is opened and the form says why.
+
+Switchboard doesn't push. If the branch isn't on GitHub, **Ask the chat to push** writes that in the chat's box for you to
+send. If only its newest commits are missing there, you can also open the pull request without them.
+
+The branch, its code changes and opening a pull request are in the desktop app. The phone apps don't have them yet.
 
 ## Find text in a chat
 
 Press ++cmd+f++ on a Mac, or ++ctrl+shift+f++ on Windows and Linux. Plain ++ctrl+f++ goes to the agent there.
-**Find in this chat** in the menu does the same.
+**Find in chat or terminal** in the menu does the same.
 
 A small bar opens at the top right. Type a word, and the bar says how many matches there are, such as **3 of 12**.
 ++enter++ goes to the next one, ++shift+enter++ to the previous one, and ++esc++ closes the bar. Capital and small

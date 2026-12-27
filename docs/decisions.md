@@ -287,7 +287,7 @@ usage that will expire unused protects nothing.
   the answer holds what the others said and every destructive step refuses, as with one account. The orphan
   reaper protects every account's background service and workers (each has its own roster), and does not judge
   background helpers when any account's roster cannot be read.
-- 2026-12-16: Codex CLI adapter (#94). Each Codex account is a folder Switchboard makes (`~/.codex-<id>`, used as
+- 2026-12-16: Codex CLI adapter (#94). (`~/.codex` is the Default account since 2026-12-26.) Each Codex account is a folder Switchboard makes (`~/.codex-<id>`, used as
   `CODEX_HOME`), never the user's own `~/.codex`. Its `config.toml` gets `cli_auth_credentials_store = "file"`, so
   accounts never share a keychain item, and Switchboard never opens the sign-in file. Signed in or not comes from
   the exit code of `codex login status`. An API-key account gets a provider in its `config.toml` whose
@@ -703,3 +703,16 @@ usage that will expire unused protects nothing.
 - 2026-12-25: A server that starts without `prefs.json` puts nothing to sleep until setup is finished or the wait is
   chosen (#598), because the stars and **Keep running** marks may be lost with it. A server without a hub does put chats to
   sleep, since it has no terminals to ask about (#571).
+- 2026-12-26: A Codex signed in at its normal place is that computer's Default Codex account, `codex-default` (#915), like
+  Claude's. The helper only asks `codex login status`. Nothing of Switchboard's is written to `~/.codex`: the hooks, their
+  trust and the folder's trust go on the command line of each run with `-c`. Removing the account hides it, and signing it
+  out or putting a key on it is refused. A start that names no account takes it only when no other was added. Its folder
+  also has the person's own chats, so only those Switchboard ran are listed unless `setup_own_codex` is on.
+- 2026-12-26: An older helper, or an answer that didn't come, is "can't tell", never "not there" (#915).
+- 2026-12-26: The limits for chats that chats start are the person's to set (#914), 0 for none. The three limits now hold for a
+  sub-chat too, where only the one for a chat did before. An item that a chat sent no longer takes one of the 100 places for
+  what the person plans, because the line has limits of its own.
+- 2026-12-26: The owner wants no approvals at all for Antigravity sub-chats, as a choice for each computer (#925). The server
+  asks nothing then, and the computer checks its own copy of the switch, which every check-in says again. It is a setting of
+  Switchboard and changes nothing in Antigravity's own files. It can be turned on only by a request from an app, which is told by
+  its User-Agent, as for every other setting.

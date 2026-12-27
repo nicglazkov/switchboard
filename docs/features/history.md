@@ -1,5 +1,5 @@
 ---
-description: History lists your Claude Code and Codex chats on every computer, with search, filters, a summary of each chat and one click to open it again or start fresh.
+description: History lists your Claude Code and Codex chats on every computer, with search in names and in every message, filters, a summary of each chat and one click to open it again or start fresh.
 ---
 
 # History
@@ -19,6 +19,10 @@ Each computer keeps its own chats. The home computer, the one of your computers 
 asks every computer for its list and keeps an index of names, folders, sizes and the first and latest message of
 each chat. History searches that index.
 
+Each computer also keeps an index of what was said in its own chats, by you and by the agent. A search of the messages
+asks every computer that is on, and the answers come back as one list. The home computer keeps none of that text, and
+neither the search nor what it finds is written to a log.
+
 The text of a chat stays on its computer. When you select a row, Switchboard reads that chat's first message, its
 latest messages, the last answer and its summary from the chat's computer, so that computer has to be
 online for you to see them.
@@ -32,7 +36,7 @@ opens as the tab next to the board.
 
 ### Search and filter the list
 
-Type in **Search names, folders, prompts**. Every word you type has to match, in any order. A word can match a
+Type in **Search chat names, folders and prompts**. Every word you type has to match, in any order. A word can match a
 chat's name, its folder, your first or latest message, its computer's name or its model.
 
 The filters above the list narrow it further.
@@ -42,7 +46,7 @@ The filters above the list narrow it further.
 | Computer | **All computers**, or one computer | **All computers** |
 | Folder | **Every folder**, or one folder | **Every folder** |
 | State | **All**, **Running**, **Quiet**, **Archived**, **Replaced** | **All** |
-| Whose | **All chats**, **Your chats**, **Sent by Claude** | **All chats** |
+| Whose | **All chats**, **Your chats**, **Started by another chat** | **All chats** |
 | **One row per thread** | On or off | On |
 
 The states mean:
@@ -55,10 +59,27 @@ The states mean:
 | **Quiet** | Every other chat, including one that is asleep |
 
 A thread is a chat together with the newer chats that continued it. With **One row per thread** on, a thread
-shows as one row for its newest chat that matches your search. **Sent by Claude** narrows the list to tasks that
+shows as one row for its newest chat that matches your search. **Started by another chat** narrows the list to tasks that
 chats sent to other computers.
 
 The list loads a page at a time. **Show more** loads the next page, and **Refresh** reads the list again.
+
+### Search everything that was said
+
+1. Select **Messages** next to the search field (which searches Claude Code and Codex chats), or press ++cmd+k++
+   (++ctrl+k++), type what you remember and select **Search messages for ...** at the end of the list.
+2. Type a word or two. Every word has to be in the same message. Words in quotes have to stand together.
+3. Select a match. The chat opens beside the list at that message, with what came before and after it.
+
+A long text that was pasted into a message is cut to the part with the match. **Show full message** opens the rest.
+**Load earlier messages** and **Load later messages** read on in the chat. **Open terminal** goes back to the chat
+itself. Reading a chat here never starts it.
+
+You can narrow the matches by computer, folder, agent (**Claude** or **Codex**) and time.
+
+Above the matches, History names every computer they may lack something of: one that is off, one that needs an update,
+one where search is turned off, and one that is still reading its older chats. The list fills up by itself while a
+computer is still reading.
 
 ### Select a chat to read about it
 
@@ -66,19 +87,19 @@ Select a row. The details on the right show:
 
 - **Where**, **State**, **Model**, **Size** and **Started**: the computer and folder, when it was last active,
   how much context it holds and how large its transcript is.
-- **First message** and **Lately**: your first message and your latest ones.
-- **Claude's last answer**.
+- **First message** and **Recent messages**: your first message and your latest ones.
+- **Last reply from Claude** (or the chat's agent).
 - **Summary**: the summary Switchboard wrote for the chat, when there is one.
 - **Additional history**: the earlier chats of its thread, newest first. Select one to open it the same way.
 
-**Rename** changes the chat's name everywhere, and **Copy its id** copies the chat's id.
+**Rename** changes the chat's name everywhere, and **Copy chat ID** copies the chat's ID.
 
 ### Go back to the chat
 
 | Button | What it does |
 |---|---|
-| **Open terminal** | Opens the chat's terminal. A chat that's asleep opens to read, and asks whether to start it. Double-clicking a row does the same. Under the button, **It's running** shows for a running chat, and **Re-reads 290k** says how much Claude would read again in one that isn't |
-| **Start fresh** | Opens a new chat from a summary of this one. The old chat stays in History |
+| **Open terminal** | Opens the chat's terminal. A chat that's asleep opens to read, and asks whether to start it. Double-clicking a row does the same. Under the button, **Running** shows for a running chat, and **Resuming reads 290k** says how much Claude would read again in one that isn't |
+| **Start chat from summary** | Opens a new chat from a summary of this one. The old chat stays in History |
 | **Open in Claude** | Opens the chat's page on claude.ai, when it has one |
 | **Compact into one chat** | For a thread: writes one summary of all its chats and opens a new chat from it. The old chats stay |
 
@@ -91,9 +112,10 @@ To choose between going back into a chat and starting fresh, see
 
 Chats from your Codex accounts are listed next to Claude's. Tasks run with `codex exec` aren't listed.
 
-Chats you started outside Switchboard, in your own `~/.codex`, are left out. To list them too, turn on **Show chats from
-your own Codex** in **Settings**, **AI and your Claude setup**. You can read them here, but not reopen them: go on with
-one in a terminal with `codex resume`. Switchboard never changes that folder.
+Chats you started outside Switchboard, in your own `~/.codex`, are left out. To list them too, turn on **Show other
+Codex chats in History** in **Settings**, **AI and agent settings**. You can read them here, but not reopen them: go on
+with one in a terminal with `codex resume`. Switchboard doesn't write in that folder. Chats that Switchboard started on
+the Default Codex account are always listed.
 
 ## Limitations
 
@@ -101,7 +123,8 @@ one in a terminal with `codex resume`. Switchboard never changes that folder.
 - A Codex chat has no cost, because Codex doesn't write one down.
 - You can read a chat's messages and summary only while its computer is online. The list still shows the chat, and
   Switchboard says when the computer can't be reached.
-- Search covers a chat's name, folder, first message and latest message, not every message in between.
+- **Messages** covers what you and the agent wrote, not what tools printed. It covers Claude Code and Codex chats.
+- Each chat shows its three newest matches, and how many older ones it has.
 - **Compact into one chat** reads the 40 newest chats of a thread.
 - History can't delete a chat.
 
@@ -114,6 +137,6 @@ one in a terminal with `codex resume`. Switchboard never changes that folder.
    history** of a newer chat.
 3. Select **Refresh**. A computer that was offline adds its chats once it's back online.
 
-### "Couldn't read the chat"
+### "Couldn't load this chat"
 
 The chat's computer didn't answer. Check that it's online on the board, then select the row again.

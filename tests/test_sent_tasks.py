@@ -115,18 +115,28 @@ class Tell(Base):
         self.assertIn('Now the tests.', r.get('prompt') or r.get('text'))
 
     def test_one_that_may_do_more_than_its_sender_asks_the_person_first(self):
+        (a0,) = self.work(1, 'a0')
+        self.ends(a0)
+        self.f.chat(a0['sid'])['now'] = {'perm': 'bypassPermissions'}
+        self.app.fleet.poll()
+        # by default (sub_ask off), follow-ups go straight through without asking
+        self.assertEqual(self.tell(a0, 'First follow-up.')['state'], 'working')
+        # turning on "Sub-chats ask before they act" restores asking
+        self.app.post('/api/prefs', {'sub_ask': True}, APP)
         (a,) = self.work(1, 'a')
         self.ends(a)
         self.f.chat(a['sid'])['now'] = {'perm': 'bypassPermissions'}
         self.app.fleet.poll()
+        n = len([r for _, r in self.f.started.values() if r['verb'] != 'start'])
         self.assertEqual(self.tell(a, 'Now the tests.')['state'], 'waiting')
         self.assertEqual(self.check(a)['state'], 'waiting')
-        self.assertFalse([r for _, r in self.f.started.values() if r['verb'] != 'start'])
+        self.assertEqual(len([r for _, r in self.f.started.values() if r['verb'] != 'start']), n)
         self.assertEqual(self.app.get(f'/api/dispatch/{a["id"]}')['state'], 'done')  # an app names no chat, and still reads it
         self.stop(a)  # and it can be called back
         self.assertNotEqual(self.check(a)['state'], 'waiting')
 
     def test_a_yes_of_the_person_sends_it(self):
+        self.app.post('/api/prefs', {'sub_ask': True}, APP)
         (a,) = self.work(1, 'a')
         self.ends(a)
         self.f.chat(a['sid'])['now'] = {'perm': 'bypassPermissions'}

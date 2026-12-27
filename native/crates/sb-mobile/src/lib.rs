@@ -49,7 +49,7 @@ use sb_link::standin::{self, StandIn};
 use sb_link::tunnel::Target;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
@@ -258,6 +258,11 @@ pub struct HomeLink {
     listener: Arc<Mutex<Option<Arc<dyn LinkListener>>>>,
     /// One endpoint with this key at a time: pairing and starting take turns.
     turn: tokio::sync::Mutex<()>,
+    /// This link, for the watcher.
+    me: Weak<HomeLink>,
+    /// Where the next endpoint runs, so that a test can end it.
+    #[cfg(test)]
+    on: Mutex<Option<tokio::runtime::Handle>>,
 }
 
 /// The phone's clocks: the app is in front of someone while this runs, so it dials again sooner than a
@@ -346,7 +351,7 @@ impl HomeLink {
                 tokio::spawn(api.run(self.gate.clone(), standin.clone())),
                 tokio::spawn(hub.run(self.gate.clone(), standin.clone())),
                 tokio::spawn(standin.clone().run()),
-                tokio::spawn(watch(self.inner.clone(), self.listener.clone(), self.dir.clone(), id)),
+                tokio::spawn(watch(self.inner.clone(), self.listener.clone(), self.dir.clone(), id, self.me.clone())),
             ];
             let mut inner = lock(&self.inner);
             inner.last_ports = Some((ports.api, ports.hub));
@@ -365,23 +370,7 @@ impl HomeLink {
     /// after a long time away: the connection is made again now instead of waiting to be found dead. The ports
     /// stay as they are. Nothing happens when stopped.
     pub fn network_changed(&self) {
-        self.rt().block_on(async {
-            let _turn = self.turn.lock().await;
-            let Some((home, carrier, cache, old)) = ({
-                let mut inner = lock(&self.inner);
-                inner.running.as_mut().map(|r| (r.home.clone(), r.carrier.clone(), r.cache.clone(), r.link.take()))
-            }) else {
-                return;
-            };
-            carrier.set(None);
-            close(old).await;
-            let Ok(id) = home.id.parse::<DeviceId>() else { return };
-            // (a failure here leaves the ports open with nothing behind them, which reads as "Connecting")
-            let link = self.dial(id, &home, &carrier, &cache).await.ok();
-            if let Some(r) = lock(&self.inner).running.as_mut() {
-                r.link = link;
-            }
-        })
+        self.rt().block_on(self.again(false))
     }
 
     /// Closes the connection and the two ports. For when the app goes to the background, and before pairing
@@ -441,7 +430,7 @@ impl HomeLink {
             .enable_all()
             .build()
             .map_err(|e| LinkError::other(format!("The connection couldn't start ({e}).")))?;
-        Ok(Arc::new(HomeLink {
+        Ok(Arc::new_cyclic(|me| HomeLink {
             rt: Some(rt),
             key: DeviceKey::from_bytes(bytes),
             dir: PathBuf::from(data_dir),
@@ -452,6 +441,9 @@ impl HomeLink {
             inner: Arc::new(Mutex::new(Inner { running: None, last_ports: None, last_told: None })),
             listener: Arc::default(),
             turn: tokio::sync::Mutex::new(()),
+            me: me.clone(),
+            #[cfg(test)]
+            on: Mutex::default(),
         }))
     }
 
@@ -528,7 +520,34 @@ impl HomeLink {
     }
 
     fn options(&self, relay: &Option<String>) -> Options {
-        Options { relay: relay.clone(), clocks: self.clocks.clone(), ..Options::default() }
+        Options {
+            relay: relay.clone(),
+            clocks: self.clocks.clone(),
+            #[cfg(test)]
+            on: lock(&self.on).take(),
+            ..Options::default()
+        }
+    }
+
+    /// Closes the endpoint and dials home on a new one. With `only_gone`, only when there is none that works.
+    async fn again(&self, only_gone: bool) {
+        let _turn = self.turn.lock().await;
+        let Some((home, carrier, cache, old)) = ({
+            let mut inner = lock(&self.inner);
+            let running = inner.running.as_mut().filter(|r| !only_gone || gone(r));
+            running.map(|r| (r.home.clone(), r.carrier.clone(), r.cache.clone(), r.link.take()))
+        }) else {
+            return;
+        };
+        carrier.set(None);
+        close(old).await;
+        let Ok(id) = home.id.parse::<DeviceId>() else { return };
+        // (a failure here leaves the ports open with nothing behind them, which reads as "Connecting", until the
+        // watcher's next try)
+        let link = self.dial(id, &home, &carrier, &cache).await.ok();
+        if let Some(r) = lock(&self.inner).running.as_mut() {
+            r.link = link;
+        }
     }
 
     /// A new endpoint and a tunnel to home on it, set as what the ports carry into, with the way to the other
@@ -583,6 +602,11 @@ impl Drop for HomeLink {
             rt.shutdown_background();
         }
     }
+}
+
+/// Whether there is no endpoint, or one that ended by itself (`LinkEndpoint::ended`).
+fn gone(r: &Running) -> bool {
+    r.link.as_ref().is_none_or(|(ep, ..)| ep.ended())
 }
 
 async fn close(link: Option<(Arc<LinkEndpoint>, Arc<Tunnel>, JoinHandle<()>)>) {
@@ -653,14 +677,19 @@ const LIST_EVERY: Duration = Duration::from_secs(60);
 /// ... and how soon again while the home computer has not confirmed a list it may not know (`Others::unshown`).
 const LIST_AGAIN: Duration = Duration::from_secs(5);
 
-/// While running: tells the listener when the connection changes, remembers where home was reached, and keeps
-/// the list of devices fresh.
+/// How soon an endpoint that ended by itself is made again after the last time that was done.
+const AGAIN_AFTER: Duration = Duration::from_secs(5);
+
+/// While running: tells the listener when the connection changes, remembers where home was reached, keeps the list
+/// of devices fresh, and makes an endpoint that ended by itself again.
 async fn watch(
     inner: Arc<Mutex<Inner>>,
     listener: Arc<Mutex<Option<Arc<dyn LinkListener>>>>,
     dir: PathBuf,
     home: DeviceId,
+    me: Weak<HomeLink>,
 ) {
+    let mut again = None::<std::time::Instant>;
     let mut kept: Option<SocketAddr> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     // The list of devices is asked for each time the home computer is reached, and once a minute after that.
@@ -669,6 +698,13 @@ async fn watch(
     loop {
         tick.tick().await;
         tell(&inner, &listener);
+        if lock(&inner).running.as_ref().is_some_and(gone)
+            && again.is_none_or(|t| t.elapsed() >= AGAIN_AFTER)
+            && let Some(me) = me.upgrade()
+        {
+            again = Some(std::time::Instant::now());
+            me.again(true).await;
+        }
         let (remote, link) = {
             let inner = lock(&inner);
             let r = inner.running.as_ref();

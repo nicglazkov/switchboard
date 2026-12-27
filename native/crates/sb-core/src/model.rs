@@ -415,7 +415,7 @@ impl Note {
 }
 
 /// The one phrase for a chat that a chat started (run_on), everywhere it is marked.
-pub const SENT_BY: &str = "Sent by Claude";
+pub const SENT_BY: &str = "Started by another chat";
 /// A finished task stays on the board this long after its sender read the report,
 pub const SENT_READ_KEEP: f64 = 10.0 * 60.0;
 /// and this long when nobody read it. After that it is in History.
@@ -787,9 +787,11 @@ impl Session {
             SentState::Asks if self.parked(now) => self.waited_days(now),
             SentState::Asks => format!("Waiting for you {}", span(self.active)),
             SentState::Working => "Working".to_string(),
-            SentState::Stalled => format!("Stalled, nothing for {}", span(self.active)),
+            SentState::Stalled => {
+                format!("No activity for {}. Open the sub-chat to check its progress.", span(self.active))
+            }
             SentState::Read => format!("Done {ago}, report read"),
-            SentState::Done => format!("Done {ago}, report not read yet"),
+            SentState::Done => format!("Finished {ago}. Report unread."),
             SentState::Failed => format!("Ended without a report, {ago}"),
         })
     }
@@ -875,7 +877,7 @@ impl Session {
                     "Idle".into()
                 }
             }
-            Lamp::Held => "Message held".into(),
+            Lamp::Held => "Message on hold".into(),
             Lamp::Wait => self.wait_line(now, Some(NEEDS_CARD)).unwrap_or_else(|| "Waiting for you".into()),
             Lamp::Run => "Working".into(),
         }
@@ -959,14 +961,14 @@ impl Session {
             r.t("Replies stay cheap for ")
                 .b(&fmt::mins(self.cache_left(now)))
                 .t(&format!(", and at {kk} it stays cheap to come back to later."));
-        } else if self.cache_now(now) == Cache::Unknown && self.band() == Band::Medium {
-            r.t("Not sure yet how long its cache stays warm. Once it's cold, going back re-reads all ").b(&kk).t(".");
-        } else if self.cache_now(now) == Cache::Unknown && self.band() == Band::Big {
-            r.t("Not sure yet how long its cache stays warm. Once it's cold, going back re-reads all ")
+        } else if self.cache_now(now) == Cache::Unknown && matches!(self.band(), Band::Medium | Band::Big) {
+            r.t("Switchboard doesn't know when this cache expires. Once it expires, resuming may read ")
                 .b(&kk)
-                .t(" at full price.");
+                .t(" tokens again.");
         } else if self.cache_now(now) == Cache::Unknown {
-            r.t(&format!("Not sure yet how long its cache stays warm, but at {kk} going back is cheap."));
+            r.t(&format!(
+                "Switchboard doesn't know when this cache expires. Once it expires, resuming may read {kk} tokens again."
+            ));
         } else if self.band() == Band::Medium {
             r.t("The cache expired, so going back re-reads all ")
                 .b(&kk)
@@ -989,7 +991,7 @@ impl Session {
                 fmt::when(now + self.cache_left(now) as f64, now)
             )
         } else if self.cache_now(now) == Cache::Unknown {
-            "Not known yet".into()
+            "Status unknown".into()
         } else if self.cache_until > 0.0 {
             format!("Expired {}", fmt::ago(self.cache_until, now))
         } else {
@@ -1394,7 +1396,7 @@ impl Plan {
         }
         match self.week_reset.or(reset).filter(|r| *r > now) {
             Some(r) => format!("Resets {}", fmt::when(r, now)),
-            None => "Reset not known yet".into(),
+            None => "Reset time unknown".into(),
         }
     }
     /// A reply showed the week and no 5-hour window at all: the plan does not report one, which is not the same as
@@ -1408,7 +1410,7 @@ impl Plan {
             Some(r) if r > now => format!("Resets {}", fmt::when(r, now)),
             Some(_) => "The window has reset since".into(),
             None if self.five_unreported(now) => "Not reported on this plan".into(),
-            None => "No numbers yet".into(),
+            None => "Usage unavailable".into(),
         }
     }
     /// The week as it may be shown: "81%"; "at least 81%" once the number is older than the five-hour window (use
@@ -1488,6 +1490,9 @@ pub struct Snapshot {
     /// What waits to start, and what became of it.
     #[serde(default)]
     pub later: Vec<crate::later::Item>,
+    /// "Notify me about sub-chats too" from GET /api/sessions prefs (off by default).
+    #[serde(default)]
+    pub sub_notify: bool,
 }
 
 fn root_label(root: &str) -> String {
@@ -1705,6 +1710,7 @@ pub fn session_at(
     } else {
         text_field(s.needs.as_deref().filter(|n| hint != Some(*n)), 300)
     };
+    let is_sub = s.parent.as_ref().and_then(|p| p.key()).is_some_and(|k| k != key);
     Session {
         machine: m.name.clone(),
         machine_label: label.to_string(),
@@ -1776,7 +1782,7 @@ pub fn session_at(
         suggested_reply: text_field(s.suggested_reply.as_deref(), 200),
         ask: s.ask.as_ref().map(|a| crate::ask::Ask::from_api(a, s.needs.as_deref())),
         // A sub-chat is a chat of its own under its parent, never one of the "Sent by Claude" tasks.
-        sent: s.sent.as_ref().filter(|_| s.parent.as_ref().and_then(|p| p.key()).is_none()).map(|x| Sent {
+        sent: s.sent.as_ref().filter(|_| !is_sub).map(|x| Sent {
             machine: x.machine.clone().filter(|m| !m.is_empty()),
             label: x
                 .label
@@ -1922,6 +1928,7 @@ pub fn normalize(raw: &ApiSessions, fetched_at: f64) -> Snapshot {
         alerts: raw.alerts.clone(),
         optional: raw.optional.clone().filter(|o| !o.ask.is_empty() || !o.new.is_empty()),
         later: raw.later.iter().filter(|i| !i.id.is_empty()).cloned().collect(),
+        sub_notify: raw.prefs.as_ref().and_then(|p| p.sub_notify).unwrap_or(false),
     }
 }
 
@@ -1944,6 +1951,7 @@ impl Snapshot {
             optional: None,
             later: Vec::new(),
             alerts: None,
+            sub_notify: false,
         }
     }
     /// A time of the server's on this computer's clock.
@@ -2084,14 +2092,14 @@ impl Snapshot {
         v
     }
     /// How many chats need the person now: the number on the Board tab. `only` keeps it to one computer (a lane in
-    /// its own window counts its own chats); `hidden` leaves out a chat just acted on. Older chats, parked ones and
-    /// ones gone cold do not count (`Session::needs_you`).
+    /// its own window counts its own chats); `hidden` leaves out a chat just acted on. Older chats, parked ones,
+    /// ones gone cold, and sub-chats (unless `sub_notify` is on) do not count (`Session::needs_you`).
     pub fn needs_count(&self, now: f64, only: Option<&str>, hidden: impl Fn(&str) -> bool) -> usize {
         self.machines
             .iter()
             .filter(|m| only.is_none_or(|o| o == m.name))
             .flat_map(|m| m.sessions.iter())
-            .filter(|s| !s.stale && s.needs_you(now) && !hidden(&s.key))
+            .filter(|s| !s.stale && s.needs_you(now) && (self.sub_notify || s.parent.is_none()) && !hidden(&s.key))
             .count()
     }
     pub fn replaced(&self) -> Vec<&Replaced> {
@@ -2223,8 +2231,8 @@ mod tests {
         // No number at all: nothing has reset, there is just nothing yet. A reset time that has passed is not shown.
         let none = Plan::default();
         assert!(!none.week_over(NOW));
-        assert_eq!(none.week_note(NOW, None), "Reset not known yet");
-        assert_eq!(none.week_note(NOW, Some(NOW - 60.0)), "Reset not known yet");
+        assert_eq!(none.week_note(NOW, None), "Reset time unknown");
+        assert_eq!(none.week_note(NOW, Some(NOW - 60.0)), "Reset time unknown");
         assert!(none.week_note(NOW, Some(NOW + 3600.0)).starts_with("Resets "));
     }
 
@@ -2239,9 +2247,9 @@ mod tests {
         assert!(p.five_note(NOW).starts_with("Resets "));
         p.five_hour_reset = Some(NOW - 60.0);
         assert_eq!(p.five_note(NOW), "The window has reset since");
-        assert_eq!(Plan::default().five_note(NOW), "No numbers yet");
+        assert_eq!(Plan::default().five_note(NOW), "Usage unavailable");
         // The week itself has reset and nobody replied: nothing can be said about the plan yet.
-        assert_eq!(plan(Some(40.0), None, NOW - 60.0).five_note(NOW), "No numbers yet");
+        assert_eq!(plan(Some(40.0), None, NOW - 60.0).five_note(NOW), "Usage unavailable");
     }
 
     fn waiting(quiet: f64, needs: Option<&str>, reply: Option<&str>) -> Session {
@@ -2280,7 +2288,7 @@ mod tests {
         assert_eq!((s.starts.len(), s.starts_only, s.works_on()), (1, true, true));
         assert!(s.needs_you(NOW) && !s.asked_cold(NOW));
         assert_eq!(s.ask_now(NOW), None, "no second card with a box to type in");
-        assert_eq!(s.phrase(NOW), "Wants to start a Codex chat");
+        assert_eq!(s.phrase(NOW), "Wants to start a sub-chat with Codex");
         assert_eq!(s.waits_since(), NOW - 300.0);
         assert_eq!(crate::actions::suggest(&s, NOW).pick, None, "it works, so nothing is suggested");
         // The chat waits for something of its own as well: both show.
@@ -2527,7 +2535,7 @@ mod tests {
         let snap = row(3600.0, None);
         assert_eq!(
             snap.session("studio:t1").unwrap().sent_line(NOW).as_deref(),
-            Some("Done 1h ago, report not read yet")
+            Some("Finished 1h ago. Report unread.")
         );
         assert!(on(&snap), "nobody read it: it stays a day");
         assert!(!on(&row(SENT_UNREAD_KEEP + 60.0, None)));
@@ -2804,6 +2812,31 @@ mod tests {
         assert_eq!(snap.needs_count(NOW, Some("laptop"), |_| false), 0, "a lane's window counts its own chats");
         assert_eq!(snap.needs_count(NOW, None, |k| k == "studio:q1"), 0, "one just acted on is left out");
         assert_eq!(snap.needs_count(NOW + 200.0, None, |_| false), 1, "gone cold: it still needs you");
+    }
+
+    #[test]
+    fn sub_chats_do_not_add_to_needs_count_unless_sub_notify_is_on() {
+        let mk = |prefs: &str| {
+            let raw: ApiSessions = serde_json::from_str(&format!(
+                r#"{{"now":{NOW},"prefs":{prefs},"machines":[{{"name":"studio","label":"Studio","online":true,"sessions":[
+                    {{"sid":"p1","title":"Parent","kind":"background","status":"idle","activity":"quiet","active":{t}}},
+                    {{"sid":"c1","title":"Child","kind":"background","status":"waiting","activity":"needs","active":{t},"parent":{{"machine":"studio","sid":"p1"}}}}
+                ]}}]}}"#,
+                t = NOW - 60.0
+            ))
+            .unwrap();
+            normalize(&raw, NOW)
+        };
+        let off = mk("{}");
+        assert!(off.session("studio:c1").unwrap().needs_you(NOW), "still shows quietly on the parent's row");
+        assert_eq!(off.needs_count(NOW, None, |_| false), 0, "no badge for sub-chats by default");
+        assert_eq!(mk(r#"{"sub_notify":false}"#).needs_count(NOW, None, |_| false), 0);
+        assert_eq!(
+            mk(r#"{"sub_notify":"yes"}"#).needs_count(NOW, None, |_| false),
+            0,
+            "invalid value falls back to off"
+        );
+        assert_eq!(mk(r#"{"sub_notify":true}"#).needs_count(NOW, None, |_| false), 1, "counts when turned on");
     }
 
     #[test]

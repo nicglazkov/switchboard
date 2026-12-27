@@ -213,7 +213,7 @@ of the paste may be missing, so check it before you send.
 
 ### The screen looks wrong
 
-Press ++cmd+shift+r++, or select **Redraw the terminal** in the menu. Switchboard asks for a fresh copy of the
+Press ++cmd+shift+r++, or select **Redraw terminal** in the menu. Switchboard asks for a fresh copy of the
 screen and draws it on a clean grid.
 
 ### "It's open in a terminal on" another computer

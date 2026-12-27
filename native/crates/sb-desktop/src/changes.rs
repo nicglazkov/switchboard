@@ -9,9 +9,10 @@ use gpui::{
     Role, StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::*, px,
 };
 use sb_core::accounts::thousands;
-use sb_core::changes::{self, Changes, FEATURE, Git, Pull, RowPr, Tone};
+use sb_core::changes::{self, Changes, FEATURE, Git, Pr, Pull, RowPr, Tone};
 use sb_core::{CoreError, Session};
 
+use crate::pull_form::PullForm;
 use crate::state::{AppState, open_link};
 use crate::theme::Theme;
 use crate::ui;
@@ -28,6 +29,11 @@ pub struct OpenChanges;
 
 impl EventEmitter<OpenChanges> for Line {}
 
+/// Text for the chat's own box, for the person to send.
+pub struct AskChat(pub String);
+
+impl EventEmitter<AskChat> for Line {}
+
 /// What was read about one chat.
 #[derive(Default)]
 struct Seen {
@@ -43,6 +49,8 @@ struct Seen {
     pull_of: Option<(String, String)>,
     pull_at: Option<Instant>,
     pulling: bool,
+    /// Moves when something newer is known: a question to GitHub from before is dropped.
+    pull_no: u64,
 }
 
 pub struct Line {
@@ -53,6 +61,11 @@ pub struct Line {
     seen: Seen,
     /// Moves with the chat: an answer about another one is dropped.
     epoch: u64,
+    /// The form to open a pull request. It is kept when it's closed, for what was typed in it.
+    form: Option<Entity<PullForm>>,
+    /// The computer it was made for.
+    form_on: Option<String>,
+    asking: bool,
     _app: Subscription,
 }
 
@@ -86,13 +99,29 @@ pub fn counts(t: &Theme, add: u64, del: u64, size: f32) -> gpui::Div {
 impl Line {
     pub fn new(app: Entity<AppState>, cx: &mut Context<Self>) -> Line {
         let _app = cx.observe(&app, |l, _, cx| l.look(cx));
-        Line { app, key: None, theme: None, on_screen: false, seen: Seen::default(), epoch: 0, _app }
+        Line {
+            app,
+            key: None,
+            theme: None,
+            on_screen: false,
+            seen: Seen::default(),
+            epoch: 0,
+            form: None,
+            form_on: None,
+            asking: false,
+            _app,
+        }
     }
 
     /// The tab draws, with this chat.
     pub fn show(&mut self, key: Option<String>, theme: Option<Theme>, cx: &mut Context<Self>) {
         self.theme = theme;
         if self.key != key {
+            // (the same chat goes on under another id after /clear, in the same folder. With no chat for a moment, as
+            // when the list left it out once, what was typed waits for it.)
+            if key.as_deref().and_then(split).is_some_and(|k| self.form_on.as_ref() != Some(&k.0)) {
+                (self.form, self.asking) = (None, false);
+            }
             self.key = key;
             self.seen = Seen::default();
             self.epoch += 1;
@@ -176,10 +205,14 @@ impl Line {
             return;
         }
         (self.seen.pull_of, self.seen.pull_at) = (Some(of), Some(Instant::now()));
-        let (core, epoch) = (self.app.read(cx).core.clone(), self.epoch);
+        let (core, epoch, no) = (self.app.read(cx).core.clone(), self.epoch, self.seen.pull_no);
         cx.spawn(async move |this, cx| {
             let res = cx.background_executor().spawn(async move { core.pull(&m, &sid, fresh) }).await;
-            let _ = this.update(cx, |l, cx| l.pulled(epoch, res, cx));
+            let _ = this.update(cx, |l, cx| {
+                if l.seen.pull_no == no {
+                    l.pulled(epoch, res, cx)
+                }
+            });
         })
         .detach();
     }
@@ -198,6 +231,59 @@ impl Line {
                 (v.pull_of, v.active) = (None, 0.);
             }
         }
+        cx.notify();
+    }
+
+    /// The form asked GitHub itself, just now.
+    pub fn know(&mut self, p: Pull, cx: &mut Context<Self>) {
+        self.seen.pull_no += 1;
+        self.seen.pull = None;
+        self.pulled(self.epoch, Ok(p), cx);
+    }
+
+    /// It is open: the form has done its work.
+    pub fn opened(&mut self, branch: &str, pr: Pr, cx: &mut Context<Self>) {
+        (self.seen.pull_no, self.seen.pulling) = (self.seen.pull_no + 1, false);
+        if let Some(p) = self.seen.pull.as_mut().filter(|p| p.branch.as_deref() == Some(branch)) {
+            p.pr = Some(pr);
+        }
+        (self.form, self.asking) = (None, false);
+        cx.notify();
+    }
+
+    pub fn ids(&self) -> Option<(String, String)> {
+        self.key.as_deref().and_then(split)
+    }
+
+    /// The form, while it's on screen: about this branch, which has no open pull request.
+    pub fn form(&self, cx: &App) -> Option<Entity<PullForm>> {
+        let f = self.form.as_ref().filter(|_| self.asking)?;
+        let open = self.pr(cx).is_some_and(|p| p.state == "open");
+        (!open && self.branch(cx).as_ref() == Some(&f.read(cx).branch)).then(|| f.clone())
+    }
+
+    /// There is a button that opens the form.
+    pub fn can_ask(&self, cx: &App) -> bool {
+        let p = self.seen.pull.as_ref().filter(|p| p.ready() && p.branch == self.branch(cx));
+        p.is_some() && self.form(cx).is_none() && self.pr(cx).is_none_or(|p| p.state != "open")
+    }
+
+    pub fn ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = self.seen.pull.clone().filter(|_| self.can_ask(cx)) else { return };
+        let branch = p.branch.clone().unwrap_or_default();
+        if self.form.as_ref().is_none_or(|f| f.read(cx).branch != branch) {
+            let (app, line) = (self.app.clone(), cx.weak_entity());
+            let title = changes::plain(&p.title.unwrap_or_default());
+            self.form = Some(cx.new(|cx| PullForm::new(app, line, branch, title, window, cx)));
+            self.form_on = self.ids().map(|k| k.0);
+        }
+        self.asking = true;
+        cx.notify();
+    }
+
+    /// Closed, with what was typed kept.
+    pub fn unask(&mut self, cx: &mut Context<Self>) {
+        self.asking = false;
         cx.notify();
     }
 

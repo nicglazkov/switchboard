@@ -25,7 +25,7 @@ pub fn words(shown: &str, declined: bool, on: &str, what: &str) -> Words {
     Words {
         title: format!("Let Claude work in {folder}?"),
         body: format!(
-            "Claude hasn't worked in this folder on {on} yet. If you say yes, it can read and change the files in it and run commands there, the same as in your Claude folder. That covers only this folder and the ones inside it."
+            "Allow Claude Code to work in this folder on {on}? It can read and change files and run commands in this folder and its subfolders. This permission doesn't cover other folders."
         ),
         declined: declined
             .then(|| "You said no to this folder in Claude before. Saying yes here changes that answer.".to_string()),
@@ -52,7 +52,7 @@ pub fn acp_says(agent: Agent, on: &str, own: Option<&str>) -> String {
         Some("new") => format!("This folder on {on} has {name} settings of its own."),
         Some("changed") => format!("The {name} settings in this folder on {on} have changed since you said yes."),
         Some(_) => format!("Switchboard can't tell whether this folder on {on} has {name} settings of its own."),
-        None => format!("{name} hasn't worked in this folder on {on} yet."),
+        None => format!("Allow {name} to work in this folder on {on}?"),
     };
     // (OC_RUNS and COP_RUNS in agent/sb.py say the same to other apps)
     let list: &[&str] = match agent {
@@ -196,7 +196,7 @@ mod tests {
     #[test]
     fn opencode_says_that_a_folder_can_start_programs() {
         for (own, first) in [
-            (None, "OpenCode hasn't worked in this folder on Studio yet."),
+            (None, "Allow OpenCode to work in this folder on Studio?"),
             (Some("new"), "This folder on Studio has OpenCode settings of its own."),
             (Some("changed"), "The OpenCode settings in this folder on Studio have changed since you said yes."),
             (Some("unsure"), "Switchboard can't tell"),
@@ -215,14 +215,14 @@ mod tests {
                 && cop.contains("\n\u{2022} Hooks in this folder can answer Copilot's questions for you.")
         );
         let agy = super::acp_says(Agent::Antigravity, "Studio", None);
-        assert!(agy.starts_with("Antigravity hasn't worked") && !agy.contains("OpenCode"), "{agy}");
+        assert!(agy.starts_with("Allow Antigravity to work") && !agy.contains("OpenCode"), "{agy}");
     }
 
     #[test]
     fn the_question_names_the_folder_and_what_yes_means() {
         let w = super::words("~/Documents/site", false, "Studio", "start the chat");
         assert_eq!(w.title, "Let Claude work in ~/Documents/site?");
-        assert!(w.body.contains("read and change the files"));
+        assert!(w.body.contains("read and change files"));
         assert!(w.body.contains("run commands"));
         assert!(w.body.contains("on Studio"));
         assert!(w.declined.is_none());

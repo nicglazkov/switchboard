@@ -64,7 +64,13 @@ class HandoverServerTest(unittest.TestCase):
     def test_a_preview_starts_nothing(self):
         app = self.app()
         r = self.ask(app, preview=True)
-        self.assertEqual(r, {'ok': True, 'note': 'N', 'messages': 3, 'tokens_guess': 9, 'carries': ['a'], 'lost': ['b']})
+        for k, v in (('ok', True), ('note', 'N'), ('messages', 3), ('tokens_guess', 9), ('carries', ['a']), ('lost', ['b'])):
+            self.assertEqual(r[k], v)
+        self.assertEqual([c['mode'] for c in r['choices']], ['summary', 'whole'])
+        # Desk doesn't advertise move_whole yet, so whole is visible with an update reason and summary is recommended
+        self.assertFalse(r['choices'][1]['available'])
+        self.assertIn('Update Switchboard', r['choices'][1]['reason'])
+        self.assertEqual(r['recommended'], 'summary')
         self.assertEqual((self.m.got('start'), self.m.got('stop'), dict(app.jobs)), ([], [], {}))
 
     def test_another_agent_takes_over(self):
@@ -145,7 +151,7 @@ class HandoverServerTest(unittest.TestCase):
         app = self.app(status='waiting')
         r = self.ask(app, when='idle')
         self.assertEqual(r['need'], 'busy')
-        self.assertIn('asking something', r['error'])
+        self.assertIn('waiting for an answer', r['error'])
 
     def test_pressing_twice_is_one_switch(self):
         app = self.app()
@@ -211,10 +217,10 @@ class HandoverServerTest(unittest.TestCase):
     def test_a_failure_after_the_stop_offers_to_carry_on_there(self):
         app = self.app()
         self.m.now = {'live': True, 'status': 'busy'}
-        self.m.job = {'ok': True, 'state': 'error', 'stopped': True, 'error': 'No. The old chat was stopped and nothing is lost. Resume it to go on.'}
+        self.m.job = {'ok': True, 'state': 'error', 'stopped': True, 'error': 'No. The original chat stopped. Its history is available. Choose Resume to continue there.'}
         j = self.wait(app, self.ask(app, when='now')['job'])
         self.assertEqual((j['state'], j['stopped']), ('error', {'machine': 'desk', 'sid': SID}), j)
-        self.assertIn('nothing is lost', j['error'])
+        self.assertIn('history is available', j['error'])
         self.assertEqual(self.m.got('resume'), [], 'it never starts again by itself')
 
     def test_the_person_is_told_when_the_old_chat_stays_open(self):
@@ -223,7 +229,7 @@ class HandoverServerTest(unittest.TestCase):
         app._stays_up = lambda b: True
         j = self.wait(app, self.ask(app)['job'])
         self.assertEqual((j['state'], self.m.got('stop')), ('done', []), j)
-        self.assertIn('still open', j['note'])
+        self.assertIn('still has work running', j['note'])
 
     def test_one_that_is_stopped_is_not_called_open(self):
         app = self.app()
@@ -276,6 +282,411 @@ class HandoverServerTest(unittest.TestCase):
         self.m.features = ['start_id']
         app.fleet.poll()
         self.assertIn('Update Switchboard', str(self.fails(app, 409)))
+
+    def test_handover_preview_choices_recommend_by_size_and_block_over_context(self):
+        app = self.app()
+        self.m.features.append('move_whole')
+        app.fleet.poll()
+        # Small chat: recommends whole
+        self.m.no = {'ok': True, 'note': 'Short', 'messages': 6, 'tokens_guess': 12_000, 'summary_tokens': 500,
+                     'whole_tokens': 12_000, 'carries': ['a'], 'lost': ['b'], 'agent': 'claude', 'uncommitted': 2}
+        r = self.ask(app, preview=True)
+        self.assertEqual(r['recommended'], 'whole')
+        self.assertTrue(all(c['available'] for c in r['choices']))
+        self.assertEqual(r['uncommitted'], 2)
+        # Medium-large chat (>40% of 200k context, <=85%): both available, summary recommended
+        self.m.no = {'ok': True, 'note': 'Short', 'messages': 80, 'tokens_guess': 110_000, 'summary_tokens': 1200,
+                     'whole_tokens': 110_000, 'carries': ['a'], 'lost': ['b'], 'agent': 'claude', 'uncommitted': 0}
+        r = self.ask(app, preview=True)
+        self.assertEqual(r['recommended'], 'summary')
+        self.assertTrue(r['choices'][1]['available'])
+        # Too long (>85% of 200k context): whole stays visible with plain reason, summary recommended
+        self.m.no = {'ok': True, 'note': 'Short', 'messages': 250, 'tokens_guess': 190_000, 'summary_tokens': 1500,
+                     'whole_tokens': 190_000, 'carries': ['a'], 'lost': ['b'], 'agent': 'claude', 'uncommitted': 0}
+        r = self.ask(app, preview=True)
+        self.assertEqual(r['recommended'], 'summary')
+        self.assertFalse(r['choices'][1]['available'])
+        self.assertIn('too long', r['choices'][1]['reason'])
+
+    def test_handover_mode_whole_rejected_on_older_helper(self):
+        app = self.app()
+        # Desk lacks move_whole
+        self.assertIn('Update Switchboard', str(self.fails(app, 409, mode='whole')))
+        self.m.features.append('move_whole')
+        app.fleet.poll()
+        j = self.wait(app, self.ask(app, mode='whole')['job'])
+        self.assertEqual(j['state'], 'done')
+        self.assertEqual(self.m.got('start')[0]['handover']['mode'], 'whole')
+
+
+class ContinueMoveServerTest(unittest.TestCase):
+    """Issue #966: POST /api/continue preview, summary vs whole (native file & full text), steps, idempotency, failure safety."""
+    make, wait = jobs.ServerJobTest.make, jobs.ServerJobTest.wait
+
+    def setup_pair(self, src_feats=None, dst_feats=None, preview=None, export_res=None, fail_import=False, lost_import=0):
+        import base64, gzip, hashlib
+        raw = b'{"sessionId":"' + SID.encode() + b'","cwd":"/tmp/a"}\n'
+        gz = gzip.compress(raw)
+        sha = hashlib.sha256(raw).hexdigest()
+
+        class Pair(Machine):
+            def __init__(self):
+                super().__init__()
+                self.sf = list(src_feats if src_feats is not None else ['handover', 'start_id', 'move_whole', 'accounts', 'busy', 'codex'])
+                self.df = list(dst_feats if dst_feats is not None else ['handover', 'start_id', 'move_whole', 'accounts', 'busy', 'codex'])
+                self.preview = preview or {'ok': True, 'agent': 'claude', 'messages': 10, 'whole_tokens': 15_000,
+                                           'summary_tokens': 800, 'native_ok': True, 'native_bytes': 4096, 'uncommitted': 3}
+                self.export_res = export_res
+                self.fail_import = fail_import
+                self.lost_import = lost_import
+                self.steps_seen = []
+                self.hook = None
+
+            def __call__(self, target, req, timeout):
+                v = req['verb']
+                r = super().__call__(target, req, timeout)
+                if self.hook is not None:
+                    res = self.hook(target, req, timeout, r)
+                    if res is not None:
+                        return res
+                if v == 'list':
+                    feats = self.sf if target == jobs.MACH[0]['target'] else self.df
+                    return dict(r, features=feats, sessions=[sess(SID, title='Lights', kind='background', status='idle', mtime=time.time() - 60)])
+                if v == 'busy':
+                    return {'ok': True, 'live': False, 'status': 'idle', 'subagents': [], 'commands': [], 'pending': [], 'replying': False, 'summary': ''}
+                if v == 'move_preview':
+                    return self.preview
+                if v == 'export_chat':
+                    if self.export_res is not None:
+                        return self.export_res
+                    if req.get('kind') == 'summary':
+                        return {'ok': True, 'agent': 'claude', 'kind': 'summary', 'text': 'Summary of Lights',
+                                'word': 'Claude Code', 'title': 'Lights', 'carry': {'model': 'sonnet'}, 'uncommitted': 3}
+                    return {'ok': True, 'agent': 'claude', 'kind': req.get('kind', 'native'), 'src_sid': SID,
+                            'src_cwd': '/tmp/a', 'data': base64.b64encode(gz).decode('ascii'), 'offset': 0,
+                            'next_offset': len(gz), 'total_bytes': len(gz), 'raw_bytes': len(raw), 'done': True,
+                            'sha256': sha, 'title': 'Lights', 'carry': {'model': 'sonnet'}, 'uncommitted': 3}
+                if v == 'import_chat':
+                    if self.lost_import > 0:
+                        self.lost_import -= 1
+                        raise subprocess.TimeoutExpired('ssh', 40)
+                    if self.fail_import:
+                        return {'ok': False, 'error': 'Disk full on destination.'}
+                    return {'ok': True, 'job': req.get('job') or '0123456789ab'}
+                return r
+
+            def got(self, verb):
+                return [c for c in self.calls if c['verb'] == verb]
+
+        m = Pair()
+        app = self.make(m)
+        app._poll_soon = lambda *a, **k: None
+        app.fleet.poll()
+        return app, m
+
+    def test_continue_preview_returns_both_choices_and_uncommitted_warning(self):
+        app, m = self.setup_pair()
+        r = app.post('/api/continue', {'machine': 'desk', 'sid': SID, 'to': 'tower', 'preview': True})
+        self.assertTrue(r['ok'])
+        self.assertTrue(r['native_file'])
+        self.assertEqual(r['recommended'], 'whole')
+        self.assertEqual([c['mode'] for c in r['choices']], ['summary', 'whole'])
+        self.assertEqual(r['choices'][1]['delivery'], 'native_file')
+        self.assertTrue(any('3 uncommitted files' in x for x in r['lost']))
+        self.assertEqual(m.got('import_chat'), [])
+
+    def test_continue_preview_offline_and_older_helper_keep_choices_visible(self):
+        app, _ = self.setup_pair(dst_feats=['handover', 'start_id'])
+        r = app.post('/api/continue', {'machine': 'desk', 'sid': SID, 'to': 'tower', 'preview': True})
+        self.assertTrue(r['choices'][0]['available'])
+        self.assertFalse(r['choices'][1]['available'])
+        self.assertIn('Update Switchboard', r['choices'][1]['reason'])
+        # Offline destination
+        app.fleet.state['tower']['online'] = False
+        r2 = app.post('/api/continue', {'machine': 'desk', 'sid': SID, 'to': 'tower', 'preview': True})
+        self.assertFalse(r2['choices'][0]['available'])
+        self.assertFalse(r2['choices'][1]['available'])
+        self.assertIn('offline', r2['choices'][1]['reason'].lower())
+
+    def test_continue_whole_native_move_reports_carried_and_uncommitted(self):
+        app, m = self.setup_pair()
+        r = app.post('/api/continue', {'machine': 'desk', 'sid': SID, 'to': 'tower', 'folder': 'moved', 'mode': 'whole', 'request_id': 'repeat-1234'})
+        j = self.wait(app, r['job'])
+        self.assertEqual(j['state'], 'done', j)
+        self.assertIn("chat's own file", j['note'])
+        self.assertIn('3 uncommitted files', j['note'])
+        self.assertTrue(j.get('carried') and j.get('not_carried'))
+        self.assertEqual(len(m.got('supersede')), 1)
+        # Repeating the same request returns the same job and never starts a second one
+        r2 = app.post('/api/continue', {'machine': 'desk', 'sid': SID, 'to': 'tower', 'folder': 'moved', 'mode': 'whole', 'request_id': 'repeat-1234'})
+        self.assertEqual(r2['job'], r['job'])
+        self.assertEqual(len(m.got('import_chat')), 1)
+
+    def test_continue_halfway_failure_keeps_old_chat_unchanged_and_says_so(self):
+        app, m = self.setup_pair(fail_import=True)
+        r = app.post('/api/continue', {'machine': 'desk', 'sid': SID, 'to': 'tower', 'folder': 'moved', 'mode': 'whole'})
+        j = self.wait(app, r['job'])
+        self.assertEqual(j['state'], 'error')
+        self.assertIn('unchanged and usable', j['error'])
+        self.assertEqual(m.got('supersede'), [], 'old chat is never superseded on failure')
+
+    def test_continue_lost_answer_never_starts_twice(self):
+        app, m = self.setup_pair(lost_import=1)
+        r = app.post('/api/continue', {'machine': 'desk', 'sid': SID, 'to': 'tower', 'folder': 'moved', 'mode': 'whole'})
+        j = self.wait(app, r['job'])
+        self.assertEqual(j['state'], 'done', j)
+        self.assertEqual(len(m.got('import_chat')), 1)
+
+    def test_continue_whole_on_older_helper_returns_clear_409(self):
+        app, _ = self.setup_pair(dst_feats=['handover', 'start_id'])
+        with self.assertRaises(server.HttpError) as e:
+            app.post('/api/continue', {'machine': 'desk', 'sid': SID, 'to': 'tower', 'folder': 'moved', 'mode': 'whole'})
+        self.assertEqual(e.exception.code, 409)
+        self.assertIn('Update Switchboard', str(e.exception))
+
+    def test_queued_move_mode_and_agent_changes_are_respected(self):
+        app, m = self.setup_pair()
+        app._drive = lambda jid: None
+        # Queue a whole-chat move while busy
+        a = app.post('/api/continue', {'machine': 'desk', 'sid': SID, 'to': 'tower', 'folder': 'moved',
+                                       'mode': 'whole', 'when': 'idle', 'model': 'opus'})
+        self.assertEqual(app.jobs[a['job']]['plan']['mode'], 'whole')
+        # Now choose summary to the same destination: must replace mode, not keep whole
+        b = app.post('/api/continue', {'machine': 'desk', 'sid': SID, 'to': 'tower', 'folder': 'moved',
+                                       'mode': 'summary', 'when': 'idle'})
+        self.assertEqual(b['job'], a['job'])
+        self.assertEqual(app.jobs[a['job']]['plan']['mode'], 'summary')
+        self.assertEqual(app.jobs[a['job']]['plan']['model'], 'opus', 'same agent+account inherits model')
+        # Changing destination agent must NOT inherit Claude's model
+        c = app.post('/api/continue', {'machine': 'desk', 'sid': SID, 'to': 'tower', 'folder': 'moved',
+                                       'agent': 'codex', 'mode': 'summary', 'when': 'idle'})
+        self.assertEqual(c['job'], a['job'])
+        self.assertEqual(app.jobs[a['job']]['plan']['dst_agent'], 'codex')
+        self.assertIsNone(app.jobs[a['job']]['plan']['model'])
+
+    def test_missing_snapshot_session_never_forwards_wrong_agent_native_file(self):
+        import base64, gzip, hashlib
+        app, m = self.setup_pair()
+        # Source session missing from fleet snapshot: server guesses claude
+        app.fleet.state['desk']['sessions'] = []
+        raw_text = b'# Lights\n\n    Fix it\n'
+        gz_text = gzip.compress(raw_text)
+        sha_text = hashlib.sha256(raw_text).hexdigest()
+
+        def custom_call(target, req, timeout, base_r):
+            if req['verb'] == 'export_chat':
+                if req.get('kind') == 'native':
+                    # Older helper ignores expect_agent and reports actual agent is codex
+                    return {'ok': True, 'agent': 'codex', 'kind': 'native', 'src_sid': SID, 'src_cwd': '/tmp/a',
+                            'data': base64.b64encode(gzip.compress(b'codex-raw')).decode('ascii'), 'offset': 0,
+                            'next_offset': 10, 'total_bytes': 10, 'raw_bytes': 9, 'done': True, 'sha256': 'x',
+                            'carry': {'model': 'gpt-6-codex', 'effort': 'high'}}
+                return {'ok': True, 'agent': 'codex', 'kind': 'whole_text', 'data': base64.b64encode(gz_text).decode('ascii'),
+                        'offset': 0, 'next_offset': len(gz_text), 'total_bytes': len(gz_text), 'raw_bytes': len(raw_text),
+                        'done': True, 'sha256': sha_text, 'word': 'Codex',
+                        'carry': {'model': 'gpt-6-codex', 'effort': 'high'}}
+            return None
+
+        m.hook = custom_call
+        r = app.post('/api/continue', {'machine': 'desk', 'sid': SID, 'to': 'tower', 'folder': 'moved', 'mode': 'whole'})
+        j = self.wait(app, r['job'])
+        self.assertEqual(j['state'], 'done', j)
+        imports = m.got('import_chat')
+        self.assertEqual(len(imports), 1)
+        self.assertEqual(imports[0]['kind'], 'whole_text', 'native codex bytes must never be sent to claude importer')
+        self.assertNotIn('model', imports[0], 'cross-agent carry model must not be forwarded')
+        self.assertNotIn('effort', imports[0], 'cross-agent carry effort must not be forwarded')
+
+    def test_folder_approval_checks_selected_agent_and_binds_choice(self):
+        app, m = self.setup_pair(dst_feats=['handover', 'start_id', 'move_whole', 'accounts', 'busy', 'codex', 'places'])
+        seen_checks = []
+
+        def custom_call(target, req, timeout, base_r):
+            if req['verb'] == 'folder_check':
+                seen_checks.append(dict(req))
+                return {'ok': True, 'folder': req.get('folder'), 'shown': '~/outside', 'trust': 'ask', 'agent': req.get('agent', 'claude')}
+            return None
+
+        m.hook = custom_call
+        # Asking to move to codex in ~/outside checks codex trust and asks about Codex, not Claude
+        with self.assertRaises(server.HttpError) as e:
+            app.post('/api/continue', {'machine': 'desk', 'sid': SID, 'to': 'tower', 'folder': '~/outside', 'agent': 'codex'})
+        self.assertEqual(e.exception.code, 409)
+        self.assertEqual(e.exception.extra['need'], 'trust')
+        self.assertEqual(e.exception.extra['agent'], 'codex')
+        self.assertIn('Codex', str(e.exception))
+        self.assertEqual(seen_checks[-1]['agent'], 'codex')
+        # Approval bound to claude must NOT authorize codex
+        with self.assertRaises(server.HttpError) as e2:
+            app.post('/api/continue', {'machine': 'desk', 'sid': SID, 'to': 'tower', 'folder': '~/outside', 'agent': 'codex',
+                                       'trust': True, 'trust_for': {'agent': 'claude', 'folder': '~/outside'}})
+        self.assertEqual(e2.exception.extra['need'], 'trust')
+        self.assertEqual(e2.exception.extra['agent'], 'codex')
+        with self.assertRaises(server.HttpError):
+            app.post('/api/continue', {'machine': 'desk', 'sid': SID, 'to': 'tower', 'folder': '~/outside',
+                                       'agent': 'codex', 'trust': True, 'request_id': 'trust-1234'})
+        # A repeat of the exact question with the same request id can approve it.
+        r = app.post('/api/continue', {'machine': 'desk', 'sid': SID, 'to': 'tower', 'folder': '~/outside', 'agent': 'codex',
+                                       'trust': True, 'request_id': 'trust-1234'})
+        j = self.wait(app, r['job'])
+        self.assertEqual(j['state'], 'done', j)
+
+    def test_stable_request_id_prevents_duplicate_after_60s_and_unclear_retry(self):
+        app, m = self.setup_pair()
+        now = [1_700_000_000.0]
+        app.clock = lambda: now[0]
+        r1 = app.post('/api/continue', {'machine': 'desk', 'sid': SID, 'to': 'tower', 'folder': 'moved',
+                                        'mode': 'whole', 'request_id': 'req-stable-0001'})
+        j1 = self.wait(app, r1['job'])
+        self.assertEqual(j1['state'], 'done', j1)
+        # Advance clock past 60s (old HANDOVER_AGAIN window) and retry with same request_id
+        now[0] += 180.0
+        r2 = app.post('/api/continue', {'machine': 'desk', 'sid': SID, 'to': 'tower', 'folder': 'moved',
+                                        'mode': 'whole', 'request_id': 'req-stable-0001'})
+        self.assertEqual(r2['job'], r1['job'])
+        self.assertEqual(len(m.got('import_chat')), 1)
+        # Unclear error preserves want id across retries with the same request_id
+        app._drive = lambda jid: None
+        r3 = app.post('/api/continue', {'machine': 'desk', 'sid': SID, 'to': 'tower', 'folder': 'moved2',
+                                        'mode': 'whole', 'request_id': 'req-unclear-0002'})
+        app.jobs[r3['job']].update(state='error', unclear=True, want='ab12cd34ef56', finished=now[0],
+                                    inner='ab12cd34ef56', out=now[0])
+        now[0] += server.JOB_KEEP + 1
+        app.feat.told_since = lambda: 0
+        with app.jobs_lock:
+            app._jobs_save()
+        self.assertIn(r3['job'], app.jobs)
+        r4 = app.post('/api/continue', {'machine': 'desk', 'sid': SID, 'to': 'tower', 'folder': 'moved2',
+                                        'mode': 'whole', 'request_id': 'req-unclear-0002'})
+        self.assertEqual(r4['job'], r3['job'])
+        self.assertEqual(app.jobs[r4['job']]['want'], 'ab12cd34ef56')
+        self.wait(app, r4['job'])
+        self.assertEqual(len(m.got('import_chat')), 1)
+
+    def test_multi_chunk_transfer_passes_export_id_and_cleans_up(self):
+        import base64, gzip, hashlib
+        app, m = self.setup_pair()
+        raw = b'{"sessionId":"' + SID.encode() + b'","cwd":"/tmp/a"}\n'
+        gz = gzip.compress(raw)
+        mid = len(gz) // 2
+        sha = hashlib.sha256(raw).hexdigest()
+
+        def custom_call(target, req, timeout, base_r):
+            if req['verb'] == 'export_chat':
+                if req.get('cleanup'):
+                    return {'ok': True}
+                if int(req.get('offset') or 0) == 0:
+                    return {'ok': True, 'agent': 'claude', 'kind': 'native', 'export_id': 'ee1122334455',
+                            'src_sid': SID, 'src_cwd': '/tmp/a', 'data': base64.b64encode(gz[:mid]).decode('ascii'),
+                            'offset': 0, 'next_offset': mid, 'total_bytes': len(gz), 'raw_bytes': len(raw),
+                            'done': False, 'sha256': sha, 'carry': {}}
+                return {'ok': True, 'agent': 'claude', 'kind': 'native', 'export_id': req.get('export_id'),
+                        'src_sid': SID, 'src_cwd': '/tmp/a', 'data': base64.b64encode(gz[mid:]).decode('ascii'),
+                        'offset': mid, 'next_offset': len(gz), 'total_bytes': len(gz), 'raw_bytes': len(raw),
+                        'done': True, 'sha256': sha, 'carry': {}}
+            return None
+
+        m.hook = custom_call
+        r = app.post('/api/continue', {'machine': 'desk', 'sid': SID, 'to': 'tower', 'folder': 'moved', 'mode': 'whole'})
+        j = self.wait(app, r['job'])
+        self.assertEqual(j['state'], 'done', j)
+        exports = m.got('export_chat')
+        self.assertEqual(exports[1].get('export_id'), 'ee1122334455')
+        self.assertTrue(any(c.get('cleanup') is True and c.get('export_id') == 'ee1122334455' for c in exports))
+
+    def test_cross_agent_move_does_not_forward_source_model_or_effort(self):
+        import base64, gzip, hashlib
+        app, m = self.setup_pair()
+        raw_t = b'# Lights\n\n    hi\n'
+        gz_t = gzip.compress(raw_t)
+        sha_t = hashlib.sha256(raw_t).hexdigest()
+
+        def custom_call(target, req, timeout, base_r):
+            if req['verb'] == 'export_chat':
+                return {'ok': True, 'agent': 'claude', 'kind': req.get('kind', 'whole_text'), 'src_sid': SID,
+                        'src_cwd': '/tmp/a', 'data': base64.b64encode(gz_t).decode('ascii'), 'offset': 0,
+                        'next_offset': len(gz_t), 'total_bytes': len(gz_t), 'raw_bytes': len(raw_t), 'done': True,
+                        'sha256': sha_t, 'title': 'Lights',
+                        'carry': {'model': 'claude-opus-4-6', 'effort': 'max', 'chrome': True, 'flags': [['--fast']]}}
+            return None
+
+        m.hook = custom_call
+        # Claude -> Codex without explicit model: source model/effort/chrome/flags must NOT be forwarded
+        r = app.post('/api/continue', {'machine': 'desk', 'sid': SID, 'to': 'tower', 'folder': 'moved',
+                                       'agent': 'codex', 'mode': 'whole'})
+        j = self.wait(app, r['job'])
+        self.assertEqual(j['state'], 'done', j)
+        imp = m.got('import_chat')[-1]
+        self.assertNotIn('model', imp)
+        self.assertNotIn('effort', imp)
+        self.assertNotIn('account', imp)
+        self.assertNotIn('chrome', imp)
+        self.assertNotIn('flags', imp)
+        # Explicit destination model IS forwarded, while source effort is still not
+        r2 = app.post('/api/continue', {'machine': 'desk', 'sid': SID, 'to': 'tower', 'folder': 'moved2',
+                                        'agent': 'codex', 'model': 'gpt-6-codex', 'mode': 'whole'})
+        j2 = self.wait(app, r2['job'])
+        self.assertEqual(j2['state'], 'done', j2)
+        imp2 = m.got('import_chat')[-1]
+        self.assertEqual(imp2.get('model'), 'gpt-6-codex')
+        self.assertNotIn('effort', imp2)
+
+    def test_completed_summary_cannot_swallow_replacement(self):
+        app, _ = self.setup_pair()
+        app._drive = lambda jid: None
+        body = dict(machine='desk', sid=SID, to='tower', when='idle')
+        old = app.continue_chat(dict(body, mode='summary', request_id='previous-1'))['job']
+        app.jobs[old].update(state='done', finished=app.clock())
+        queued = app.continue_chat(dict(body, mode='whole', request_id='previous-2'))['job']
+        result = app.continue_chat(dict(body, mode='summary', request_id='previous-3'))
+        self.assertEqual(result['job'], queued)
+        self.assertEqual(app.jobs[queued]['plan']['mode'], 'summary')
+
+    def test_endpoint_only_gets_masked_text(self):
+        app, m = self.setup_pair()
+        app.feat.account_arg = lambda a: a
+        app.fleet.accounts_of = lambda name: ['default', 'custom']
+        result = app.continue_chat(dict(machine='desk', sid=SID, to='tower', mode='whole', account='custom'))
+        self.assertEqual(self.wait(app, result['job'])['state'], 'done')
+        self.assertEqual(m.got('export_chat')[0]['kind'], 'whole_text')
+        self.assertNotIn('model', m.got('import_chat')[0])
+
+    def test_busy_move_now_never_exports_live_reply(self):
+        app, m = self.setup_pair()
+        app.busy = lambda *a: {'live': True}
+        result = app.continue_chat(dict(machine='desk', sid=SID, to='tower', mode='whole', when='now'))
+        self.assertEqual(self.wait(app, result['job'])['state'], 'error')
+        self.assertFalse(m.got('export_chat') or m.got('supersede'))
+
+    def test_cross_agent_preview_uses_codex_default(self):
+        app, _ = self.setup_pair()
+        app.fleet.state['desk']['sessions'][0]['model'] = 'gemini'
+        p = app.continue_chat(dict(machine='desk', sid=SID, to='tower', agent='codex', preview=True))
+        self.assertNotIn('gemini', p['choices'][1]['line'])
+        self.assertIn('Codex', p['choices'][1]['line'])
+
+    def test_import_resolves_library_tools(self):
+        app, m = self.setup_pair()
+        app.feat.library.ready = lambda dst, plan, req, jid: dict(req, tools=['one']) if req['verb'] == 'resume' else req
+        result = app.continue_chat(dict(machine='desk', sid=SID, to='tower', mode='whole'))
+        self.assertEqual(self.wait(app, result['job'])['state'], 'done')
+        self.assertEqual(m.got('import_chat')[0]['tools'], ['one'])
+
+    def test_long_claude_path_falls_back_to_whole_text(self):
+        app, m = self.setup_pair()
+
+        def custom_call(target, req, timeout, base_r):
+            if req['verb'] == 'import_chat' and req.get('kind') == 'native':
+                return {'ok': False, 'need': 'native_unsupported', 'error': 'Destination path is too long.'}
+            return None
+
+        m.hook = custom_call
+        r = app.post('/api/continue', {'machine': 'desk', 'sid': SID, 'to': 'tower', 'folder': 'moved', 'mode': 'whole'})
+        j = self.wait(app, r['job'])
+        self.assertEqual(j['state'], 'done', j)
+        imports = [c for c in m.got('import_chat') if c.get('stage') == 'finish']
+        self.assertEqual([c['kind'] for c in imports], ['native', 'whole_text'])
+        self.assertIn('full conversation text', j['note'])
 
 
 if __name__ == '__main__':

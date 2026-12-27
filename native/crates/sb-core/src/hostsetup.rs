@@ -319,11 +319,11 @@ pub fn find_python(os: Os) -> Python {
     }
     match old {
         Some(v) => Python::TooOld(format!(
-            "This has Python {v}, and Switchboard needs {}.{} or newer.",
+            "Python {v} is too old. Install Python {}.{} or newer, then choose Check again.",
             PYTHON_MIN.0, PYTHON_MIN.1
         )),
         None => Python::Missing(match os {
-            Os::Mac => "Python 3 comes with Apple's command line tools, which aren't installed yet.".into(),
+            Os::Mac => "Install Apple's command line tools, then choose Check again.".into(),
             Os::Windows => "Python 3 isn't installed. Get it from python.org, then check again.".into(),
             Os::Linux => "Python 3 isn't installed. Add it with your package manager, then check again.".into(),
         }),
@@ -454,7 +454,7 @@ pub fn checks(os: Os, f: &Facts) -> Vec<Check> {
     out.push(match &f.power {
         None => Check {
             key: Key::Laptop,
-            title: "Looking at this computer".into(),
+            title: "Checking the type of computer".into(),
             mark: Mark::Wait,
             detail: String::new(),
         },
@@ -463,23 +463,22 @@ pub fn checks(os: Os, f: &Facts) -> Vec<Check> {
             title: format!("{} looks like a laptop", capital(this)),
             mark: Mark::Warn,
             detail: format!(
-                "{why} A laptop probably isn't a good fit for the server: it sleeps when the lid closes and leaves \
-                 the network when it goes with you, and then your phone and your other computers lose Switchboard. A \
-                 computer that stays on at home, like a desktop or a Mac mini, works best."
+                "{why} Closing the lid may put it to sleep. Taking it with you may disconnect your other devices. A \
+                 computer you can leave on at home is usually a better choice."
             ),
         },
         Some(Power::Desktop) => Check {
             key: Key::Laptop,
-            title: format!("{} can stay on", capital(this)),
+            title: format!("{} appears to be a desktop computer", capital(this)),
             mark: Mark::Ok,
-            detail: "It has no built-in battery, so it's made to stay plugged in.".into(),
+            detail: "Switchboard didn't find a built-in battery. Check that the computer can stay awake.".into(),
         },
         Some(Power::Unknown) => Check {
             key: Key::Laptop,
-            title: format!("{} should stay on", capital(this)),
+            title: format!("Check that {this} can stay awake"),
             mark: Mark::Ok,
-            detail: "Switchboard couldn't tell if this is a laptop. The server works best on a computer that \
-                     stays on at home."
+            detail: "Switchboard couldn't tell whether it's a laptop. Use a computer you can leave plugged in and \
+                     connected."
                 .into(),
         },
     });
@@ -489,21 +488,22 @@ pub fn checks(os: Os, f: &Facts) -> Vec<Check> {
         }
         Some(Python::Found { version, .. }) => Check {
             key: Key::Python,
-            title: format!("Python {version} is here"),
+            title: format!("Python {version} is installed"),
             mark: Mark::Ok,
-            detail: "The server is a Python program, and this is all it needs.".into(),
+            detail: "This version can run the Switchboard server.".into(),
         },
         Some(Python::Own { version }) => Check {
             key: Key::Python,
-            title: format!("Python {version} comes with Switchboard"),
+            title: format!("Switchboard includes Python {version}"),
             mark: Mark::Ok,
-            detail: "The server is a Python program. Switchboard brings its own, so this computer needs none.".into(),
+            detail: "You don't need to install Python separately.".into(),
         },
         Some(Python::Missing(why)) => {
             Check { key: Key::Python, title: "Python 3 is missing".into(), mark: Mark::Bad, detail: why.clone() }
         }
         Some(Python::TooOld(why)) => {
-            Check { key: Key::Python, title: "Python is too old".into(), mark: Mark::Bad, detail: why.clone() }
+            let (title, detail) = why.split_once(". ").map_or(("Python is too old", why.as_str()), |(t, d)| (t, d));
+            Check { key: Key::Python, title: title.into(), mark: Mark::Bad, detail: detail.into() }
         }
     });
     let all = and_list(&ports(os).iter().map(|p| p.to_string()).collect::<Vec<_>>());
@@ -511,12 +511,12 @@ pub fn checks(os: Os, f: &Facts) -> Vec<Check> {
         None => Check { key: Key::Ports, title: "Checking the ports".into(), mark: Mark::Wait, detail: String::new() },
         Some(b) if b.is_empty() => Check {
             key: Key::Ports,
-            title: format!("Ports {all} are free"),
+            title: format!("Ports {all} are available"),
             mark: Mark::Ok,
             detail: if os == Os::Windows {
-                "The server and its downloads each listen on one.".into()
+                "Switchboard uses separate ports for the server and downloads.".into()
             } else {
-                "The server, its downloads and its hub each listen on one.".into()
+                "Switchboard uses separate ports for the server, downloads and the hub.".into()
             },
         },
         Some(b) => {
@@ -525,20 +525,24 @@ pub fn checks(os: Os, f: &Facts) -> Vec<Check> {
             if f.installed {
                 Check {
                     key: Key::Ports,
-                    title: format!("{one} {} {verb} used by the Switchboard already here", and_list(&names)),
+                    title: format!("Switchboard is already using {}", and_list(&names)),
                     mark: Mark::Ok,
-                    detail: "An earlier setup left part of it running. Setting it up again restarts it.".into(),
+                    detail: "Part of an earlier installation is running. Setup will restart it.".into(),
                 }
             } else if f.other_ports {
                 Check {
                     key: Key::Ports,
-                    title: format!("Switchboard will use {} in place of {}", free_ones(b.len()), and_list(&names)),
+                    title: format!(
+                        "Switchboard will choose {} instead of {}",
+                        other_ports_words(b.len()),
+                        and_list(&names)
+                    ),
                     mark: Mark::Ok,
-                    detail: "The other program stays as it is, and Switchboard remembers its own ports.".into(),
+                    detail: "The other program will keep running. Switchboard will remember the new ports.".into(),
                 }
             } else {
                 let who = match f.who.as_slice() {
-                    [] => format!("Another program on {this} listens on {}.", and_list(&names)),
+                    [] => format!("Another program on {this} is using {}.", and_list(&names)),
                     who => who.join(" "),
                 };
                 Check {
@@ -546,8 +550,8 @@ pub fn checks(os: Os, f: &Facts) -> Vec<Check> {
                     title: format!("{one} {} {verb} in use", and_list(&names)),
                     mark: Mark::Bad,
                     detail: format!(
-                        "{who} Switchboard usually has {all}. Quit the other program and check again, or let \
-                         Switchboard use {}.",
+                        "{who} Switchboard normally uses {all}. Close the other program and check again, or let \
+                         Switchboard choose {}.",
                         other_ports_words(b.len())
                     ),
                 }
@@ -557,36 +561,36 @@ pub fn checks(os: Os, f: &Facts) -> Vec<Check> {
     out.push(if let Some(h) = &f.here {
         Check {
             key: Key::Others,
-            title: format!("Switchboard already runs on {this}"),
+            title: format!("Switchboard is already running on {this}"),
             mark: Mark::Bad,
-            detail: format!("It answers at {}. Connect to it instead of setting it up again.", h.shown()),
+            detail: format!("Connect to {} to use the existing server.", h.shown()),
         }
     } else if f.searching {
         Check { key: Key::Others, title: "Looking for other servers".into(), mark: Mark::Wait, detail: String::new() }
     } else if f.others.is_empty() {
         Check {
             key: Key::Others,
-            title: "No other server on this network".into(),
+            title: "No other Switchboard server found on this network".into(),
             mark: Mark::Ok,
-            detail: "This will be the one your computers and phones use.".into(),
+            detail: "Your devices can connect to this one after setup.".into(),
         }
     } else {
         let names: Vec<String> = f.others.iter().map(|o| o.name.clone()).collect();
         Check {
             key: Key::Others,
-            title: format!("{} already runs a server", and_list(&names)),
+            title: format!("Switchboard is already running on {}", and_list(&names)),
             mark: Mark::Warn,
-            detail: "One server is enough for all your computers. You can still set up another one here, but the \
-                     apps on this network will then ask which to use."
+            detail: "You can use that server or set up another one here. If your devices find both, they'll ask which \
+                     one to use."
                 .into(),
         }
     });
     out
 }
 
-/// "another port" or "other ports", for so many that are in use.
+/// "an available port" or "available ports", for so many that are in use.
 pub fn other_ports_words(n: usize) -> &'static str {
-    if n == 1 { "another port" } else { "other ports" }
+    if n == 1 { "an available port" } else { "available ports" }
 }
 
 fn free_ones(n: usize) -> &'static str {
@@ -804,11 +808,15 @@ impl Choices {
         rows.push(ApiSetupOption {
             key: HERE.into(),
             label: "Notifications on this computer".into(),
-            does: "Shows a notification here when a chat needs you.".into(),
-            sends: "It has the chat's name and the computer's name. It isn't sent anywhere.".into(),
+            does: "Show alerts when a chat needs you, a task needs an answer, or work finishes or fails. Some \
+                   finished-chat alerts also depend on the Finished chats setting."
+                .into(),
+            sends: "Switchboard shows the chat name, computer name and relevant status on this computer. These alerts \
+                    stay here. Your other devices don't receive them through this setting."
+                .into(),
             usage: String::new(),
             on: here,
-            place: "Settings, Notifications".into(),
+            place: "Settings > Notifications".into(),
         });
         let mut c = Choices { rows, saved: vec![], asked: false };
         c.keep();
@@ -862,12 +870,16 @@ impl Choices {
     /// The last page's lines: what is on, and where to change it later.
     pub fn summary(&self) -> String {
         if !self.any() {
-            return "They're all off. To turn one on later, open Settings, then AI and your Claude setup or \
-                    Notifications."
+            return "All optional settings are off. You can change them in Settings > AI and agent settings, Context \
+                    window or Notifications."
                 .into();
         }
-        let on: Vec<String> =
-            self.rows.iter().filter(|o| o.on).map(|o| format!("{}, on. Change it in {}.", o.label, o.place)).collect();
+        let on: Vec<String> = self
+            .rows
+            .iter()
+            .filter(|o| o.on)
+            .map(|o| format!("{} is on. Change it in {}.", o.label, o.place))
+            .collect();
         on.join("\n")
     }
 }
@@ -895,13 +907,13 @@ pub fn step_title(raw: &str) -> String {
     let known = [
         ("Checking this machine", "Checking this computer"),
         ("Checking this PC", "Checking this computer"),
-        ("Putting the server in place", "Putting the server in place"),
-        ("The hub", "Adding the hub, for terminals and linked computers"),
+        ("Putting the server in place", "Installing the server"),
+        ("The hub", "Installing the hub for terminals and connection codes"),
         ("Downloads for Add a machine", "Getting downloads ready for your other computers"),
         ("Downloads for adding machines", "Getting downloads ready for your other computers"),
-        ("Running it", "Starting Switchboard and keeping it running"),
-        ("This computer", "Linking this computer to its own server"),
-        ("First-run setup", "First-run setup"),
+        ("Running it", "Starting the server"),
+        ("This computer", "Connecting this computer to the server"),
+        ("First-run setup", "First setup"),
     ];
     known.iter().find(|(k, _)| r.starts_with(k)).map(|(_, v)| v.to_string()).unwrap_or_else(|| r.to_string())
 }
@@ -1011,28 +1023,27 @@ impl Install {
 /// What starts at login, why, and how to turn it off. `by_hand`: the installer found nothing that could start it.
 pub fn login_tip(os: Os, by_hand: bool) -> String {
     if by_hand {
-        return "This computer has nothing that can start the server at login. After a restart, run: switchboard start"
+        return "The server can't start automatically on this computer. After a restart, run switchboard start in a \
+                terminal."
             .into();
     }
     let flag = if os == Os::Windows { "-NoTasks" } else { "--no-service" };
-    format!(
-        "Your other computers and phones need this one, so its server starts each time you log in. To turn that off, \
-         run the terminal installer with {flag}."
-    )
+    format!("To install without automatic startup, run the terminal installer with {flag}.")
 }
 
 /// How to keep the server awake: what to do, and the button that opens the right settings (label, link).
 pub fn awake_tip(os: Os, laptop: bool) -> (String, Option<(&'static str, &'static str)>) {
     match (os, laptop) {
         (Os::Mac, false) => (
-            "Open System Settings > Energy and turn on \"Prevent automatic sleeping when the display is off\" and \
-             \"Wake for network access\". \"Start up automatically after a power failure\" helps too."
+            "Open System Settings > Energy. Turn on \"Prevent automatic sleeping when the display is off\" and \
+             \"Wake for network access\". To recover after a power cut, also turn on \"Start up automatically after a \
+             power failure\"."
                 .into(),
             Some(("Open Energy settings", "x-apple.systempreferences:com.apple.Energy-Saver-Settings.extension")),
         ),
         (Os::Mac, true) => (
-            "Keep it plugged in and open. In System Settings > Battery > Options, turn on \"Prevent automatic \
-             sleeping on power adapter when the display is off\" and \"Wake for network access\"."
+            "Leave the laptop plugged in with the lid open. In System Settings > Battery > Options, turn on \"Prevent \
+             automatic sleeping on power adapter when the display is off\" and \"Wake for network access\"."
                 .into(),
             Some(("Open Battery settings", "x-apple.systempreferences:com.apple.Battery-Settings.extension")),
         ),
@@ -1130,8 +1141,8 @@ mod tests {
         let mut f = all_good();
         f.python = Some(Python::Own { version: "3.13.18".into() });
         let c = checks(Os::Mac, &f).into_iter().find(|c| c.key == Key::Python).unwrap();
-        assert_eq!((c.mark, c.title.as_str()), (Mark::Ok, "Python 3.13.18 comes with Switchboard"));
-        assert_eq!(step_title("This computer"), "Linking this computer to its own server");
+        assert_eq!((c.mark, c.title.as_str()), (Mark::Ok, "Switchboard includes Python 3.13.18"));
+        assert_eq!(step_title("This computer"), "Connecting this computer to the server");
     }
 
     fn all_good() -> Facts {
@@ -1155,7 +1166,7 @@ mod tests {
         let keys: Vec<Key> = c.iter().map(|c| c.key).collect();
         assert_eq!(keys, vec![Key::Laptop, Key::Python, Key::Ports, Key::Others]);
         assert!(c.iter().all(|c| c.mark == Mark::Ok));
-        assert_eq!(c[0].title, "This Mac can stay on");
+        assert_eq!(c[0].title, "This Mac appears to be a desktop computer");
         assert_eq!(verdict(&c, false), Verdict::Go);
 
         let c = checks(Os::Mac, &Facts::default());
@@ -1172,7 +1183,7 @@ mod tests {
         let c = checks(Os::Mac, &f);
         assert_eq!(c[0].mark, Mark::Warn);
         assert_eq!(c[0].title, "This Mac looks like a laptop");
-        assert!(c[0].detail.contains("sleeps when the lid closes"));
+        assert!(c[0].detail.contains("Closing the lid may put it to sleep"));
         assert_eq!(verdict(&c, false), Verdict::NeedsYes);
         assert_eq!(verdict(&c, true), Verdict::Go);
     }
@@ -1189,10 +1200,10 @@ mod tests {
         let ports_of = |f: Facts| checks(Os::Linux, &f).into_iter().find(|c| c.key == Key::Ports).unwrap();
         let named = Facts { busy: Some(vec![8131]), who: vec!["nginx already uses port 8131.".into()], ..all_good() };
         let p = ports_of(named.clone());
-        assert!(p.detail.starts_with("nginx already uses port 8131. Switchboard usually has"), "{}", p.detail);
-        assert!(p.detail.ends_with("or let Switchboard use another port."), "{}", p.detail);
+        assert!(p.detail.starts_with("nginx already uses port 8131. Switchboard normally uses"), "{}", p.detail);
+        assert!(p.detail.ends_with("or let Switchboard choose an available port."), "{}", p.detail);
         let p = ports_of(Facts { other_ports: true, ..named });
-        assert_eq!((p.mark, p.title.as_str()), (Mark::Ok, "Switchboard will use a free port in place of 8131"));
+        assert_eq!((p.mark, p.title.as_str()), (Mark::Ok, "Switchboard will choose an available port instead of 8131"));
         assert_eq!(ports_words(&[8130, 8131, 8132], &[8131]), "8130, 8132 and a free port in place of 8131");
         assert_eq!(ports_words(&[8130, 8131], &[8130, 8131]), "free ports in place of 8130 and 8131");
         assert_eq!(ports_words(&[8130, 8131, 8132], &[]), "8130, 8131 and 8132");
@@ -1200,15 +1211,15 @@ mod tests {
         let c = checks(Os::Mac, &Facts { busy: Some(vec![8131, 8132]), installed: true, ..all_good() });
         let p = c.iter().find(|c| c.key == Key::Ports).unwrap();
         assert_eq!(p.mark, Mark::Ok);
-        assert_eq!(p.title, "Ports 8131 and 8132 are used by the Switchboard already here");
+        assert_eq!(p.title, "Switchboard is already using 8131 and 8132");
         assert_eq!(verdict(&c, true), Verdict::Go);
         // A Windows server has no hub, so 8132 is not one of its ports.
         assert_eq!(ports(Os::Windows), &[8130, 8131]);
         assert_eq!(ports(Os::Mac), &crate::ports::USUAL);
         let c = checks(Os::Windows, &all_good());
-        assert_eq!(c.iter().find(|c| c.key == Key::Ports).unwrap().title, "Ports 8130 and 8131 are free");
+        assert_eq!(c.iter().find(|c| c.key == Key::Ports).unwrap().title, "Ports 8130 and 8131 are available");
         let c = checks(Os::Windows, &Facts { busy: Some(vec![8131]), ..all_good() });
-        assert!(c.iter().find(|c| c.key == Key::Ports).unwrap().detail.contains("has 8130 and 8131."));
+        assert!(c.iter().find(|c| c.key == Key::Ports).unwrap().detail.contains("uses 8130 and 8131."));
         assert!(app_dir(Os::Mac, Path::new("/Users/you")).ends_with(".local/share/switchboard/app"));
         assert!(app_dir(Os::Windows, Path::new("AppData")).ends_with("Switchboard/app"));
 
@@ -1218,7 +1229,7 @@ mod tests {
         let other = Found { name: "studio1".into(), url: "http://studio1.local:8130".into(), here: false };
         let c = checks(Os::Mac, &Facts { others: vec![other.clone()], ..all_good() });
         let o = c.iter().find(|c| c.key == Key::Others).unwrap();
-        assert_eq!((o.mark, o.title.as_str()), (Mark::Warn, "studio1 already runs a server"));
+        assert_eq!((o.mark, o.title.as_str()), (Mark::Warn, "Switchboard is already running on studio1"));
         assert_eq!(verdict(&c, false), Verdict::Go, "another server is a note, not a stop");
 
         let c = checks(Os::Mac, &Facts { here: Some(Found { here: true, ..other }), ..all_good() });
@@ -1306,7 +1317,7 @@ mod tests {
         assert_eq!(i.steps[2].state, StepState::Done);
         i.line("== Running it (launchd)");
         assert_eq!(i.steps[4].state, StepState::Now);
-        assert_eq!(i.steps[4].title, "Starting Switchboard and keeping it running");
+        assert_eq!(i.steps[4].title, "Starting the server");
         i.line("install-server.sh: the server did not start. See: switchboard logs");
         i.finish(false);
         assert_eq!(i.steps[4].state, StepState::Failed);
@@ -1341,7 +1352,7 @@ mod tests {
     fn choices_start_off_and_send_only_what_changed() {
         let mut c = Choices::new(offered(&[]), false);
         assert_eq!(c.rows.len(), 3);
-        assert!(!c.any() && c.summary().starts_with("They're all off."));
+        assert!(!c.any() && c.summary().starts_with("All optional settings are off."));
         assert_eq!(c.body(), serde_json::json!({}), "Enter on a new server changes nothing");
         c.toggle("ai_chat_names");
         c.toggle(HERE);
@@ -1354,8 +1365,8 @@ mod tests {
         assert_eq!(kept.rows, c.rows);
         assert_eq!(
             c.summary(),
-            "Name new chats, on. Change it in Settings, AI and your Claude setup.\n\
-             Notifications on this computer, on. Change it in Settings, Notifications."
+            "Name new chats is on. Change it in Settings, AI and your Claude setup.\n\
+             Notifications on this computer is on. Change it in Settings > Notifications."
         );
         c.toggle("ai_chat_names");
         assert_eq!(c.body(), serde_json::json!({}));
@@ -1394,7 +1405,7 @@ mod tests {
 
     #[test]
     fn starting_at_login_is_said_as_it_is() {
-        assert!(login_tip(Os::Mac, false).contains("each time you log in"));
+        assert!(login_tip(Os::Mac, false).contains("without automatic startup"));
         assert!(login_tip(Os::Linux, false).ends_with("--no-service."));
         assert!(login_tip(Os::Windows, false).ends_with("-NoTasks."));
         for (line, by_hand) in [("== Running it (plain)", true), ("== Running it (systemd)", false)] {

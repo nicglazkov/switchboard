@@ -41,8 +41,8 @@ The sidebar lists the computer's places. A place is a folder that Switchboard ma
 
 | Place | When it shows |
 |---|---|
-| **Claude folder** | Always |
-| **Home**, **Desktop**, **Documents**, **Downloads** | While **Anywhere in home** is on for the computer, and the folder exists |
+| **Start folder** | Always |
+| **Home**, **Desktop**, **Documents**, **Downloads** | While **Allow home folder access** is on for the computer, and the folder exists |
 | **Developer**, **Projects**, **Code**, **src**, **repos** | The same, for the ones that exist in the home folder |
 | **iCloud Drive** | The same, on a Mac |
 | Places under **Added on this computer** | When someone added them at that computer |
@@ -111,14 +111,14 @@ See [Places and folders](../concepts/places-and-folders.md).
 ### A place says Missing
 
 The folder was moved or renamed on that computer, or it's on a drive that isn't plugged in. Plug the drive in, or
-select **Open the Claude folder**.
+select **Open start folder**.
 
-### Only the Claude folder shows
+### Only the start folder shows
 
-**Anywhere in home** is off for that computer. Select **Open Settings** in Files and turn it on, or keep it off
+**Allow home folder access** is off for that computer. Select **Open Settings** in Files and turn it on, or keep it off
 and add the folders you need as places at that computer.
 
 ### A folder looks empty
 
-Files says **Nothing in this folder** when everything in it is hidden, because dot files and private folders
+Files says **This folder is empty** when everything in it is hidden, because dot files and private folders
 don't show. On a Mac, a folder you haven't given permission for can also look empty, and Files says so.

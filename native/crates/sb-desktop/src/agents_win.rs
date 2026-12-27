@@ -1,5 +1,5 @@
-//! One agent on several computers (#721): pick them, install on all at once, then sign in on each in turn with the
-//! browser here. The installers and the sign-ins are the agent's own, over the same terminals a tab would show
+//! Install & sign in (#721, #916): pick an agent and the computers, install on all at once, then sign in on each in
+//! turn with the browser here. The installers and the sign-ins are the agent's own, over the same terminals a tab would show
 //! (`TermTab`); this window reads the link and the code from their text, in memory only. Closing it ends what runs.
 
 use std::collections::{BTreeSet, HashMap};
@@ -17,6 +17,15 @@ use crate::term::{Phase, Start, TermTab};
 
 #[path = "agents_draw.rs"]
 mod draw;
+pub(crate) use draw::names;
+
+/// The window's name, and that of the buttons that open it.
+pub const TITLE: &str = "Install & sign in";
+/// What those buttons say it does.
+pub const ABOUT: &str = "Install agents and sign in across your computers.";
+/// An account of Switchboard's is for chats, and Codex on Windows is only for a terminal there so far.
+pub const CODEX_WINDOWS: &str =
+    "Run codex login in a terminal on that computer. Switchboard can't run Codex chats on Windows yet.";
 
 /// Opens the window, or brings it forward. `machine`: ticked from the start.
 pub fn open(agent: Option<Agent>, machine: Option<String>, cx: &mut App) {
@@ -25,11 +34,16 @@ pub fn open(agent: Option<Agent>, machine: Option<String>, cx: &mut App) {
         return;
     }
     if let Some(h) = app.read(cx).agents_win
-        && h.update(cx, |_, window, _| window.activate_window()).is_ok()
+        && let Some(w) = h.downcast::<AgentsView>()
+        && w.update(cx, |v, window, cx| {
+            window.activate_window();
+            v.show(agent, machine.clone(), cx);
+        })
+        .is_ok()
     {
         return;
     }
-    let opts = crate::files::options("Set up an agent, Switchboard", 800., 520., (680., 440.), cx);
+    let opts = crate::files::options(&format!("{TITLE}, Switchboard"), 800., 520., (680., 440.), cx);
     match cx.open_window(opts, |window, cx| cx.new(|cx| AgentsView::new(agent, machine, window, cx))) {
         Ok(h) => app.update(cx, |s, cx| {
             s.agents_win = Some(h.into());
@@ -59,9 +73,9 @@ impl Has {
 
     fn line(&self) -> String {
         match self {
-            Has::Away => "Away".into(),
+            Has::Away => "Offline".into(),
             Has::Install(Op::Install, _) => "Not installed".into(),
-            Has::Install(Op::Update, _) => "Too old".into(),
+            Has::Install(Op::Update, _) => "Update needed".into(),
             Has::SignedOut(s) => s.to_string(),
             Has::Ready => "Ready".into(),
             Has::Cant(s) => s.clone(),
@@ -71,19 +85,53 @@ impl Has {
 
 /// Why nobody can sign in there from here.
 fn blocked(m: &Machine, far: &Far) -> Option<String> {
-    if far.agent == Agent::Antigravity && m.antigravity.as_ref().is_some_and(|a| !a.may_sign_in()) {
+    if m.acp(far.agent).is_some_and(|a| !a.may_sign_in()) {
         return Some(talk::NO_SIGN_IN.into());
     }
-    // An account of Switchboard's is for chats, and Codex on Windows is only for a terminal there so far.
     if far.agent == Agent::Codex && m.os.as_deref() == Some("windows") {
-        return Some("Sign in there, with codex login in a terminal. Codex chats don't run on Windows yet.".into());
+        return Some(CODEX_WINDOWS.into());
     }
     let old = far.feature.is_some_and(|f| !m.features.iter().any(|x| x == f));
-    old.then(|| "Update Switchboard there first, then you can sign in from here.".into())
+    old.then(|| "Update Switchboard on that computer, then sign in from here.".into())
+}
+
+/// OpenCode has free models: a sign-in only adds a provider.
+const FREE: &str = "Works without a sign-in";
+
+/// How one of Agent::ACP is on a computer, for its row in Accounts, and the button that opens this window there. None:
+/// it isn't there.
+pub(crate) fn stands(m: &Machine, agent: Agent) -> Option<(String, Option<&'static str>)> {
+    // (what was last known also counts while the computer is away)
+    let a = m.acp(agent)?;
+    if a.state() == talk::AgyState::Missing || matches!(a.fix(), Some((talk::AgyRun::Install, ..))) {
+        return None;
+    }
+    let h = has(m, far::of(agent)?, None);
+    let press = match &h {
+        Has::Install(..) => Some("Update"),
+        Has::SignedOut(_) if agent == Agent::OpenCode => Some("Add a provider"),
+        Has::SignedOut(_) => Some("Sign in"),
+        Has::Ready => return Some(("Signed in".into(), None)),
+        _ => None,
+    };
+    Some((h.line(), press))
 }
 
 fn is_of(a: &ApiAccountRow, agent: Agent) -> bool {
     Agent::parse(a.agent.as_deref()) == agent
+}
+
+/// The person's own Codex, in its normal folder, as an account (#915).
+pub(crate) const CODEX_DEFAULT: &str = "codex-default";
+
+fn knows_own_codex(m: &Machine) -> bool {
+    m.features.iter().any(|f| f == "codex_default")
+}
+
+/// Is this account the person's own Codex on that computer? Its helper never signs it out, puts a key on it or deletes
+/// its folder. A helper that says it knows that Codex keeps the id for it; to an older one the id is any account's.
+pub(crate) fn own_codex(m: &Machine, id: &str) -> bool {
+    id == CODEX_DEFAULT && knows_own_codex(m) && m.accounts.iter().any(|a| a.id == id && is_of(a, Agent::Codex))
 }
 
 /// The agent there has nobody to sign in: Codex has no account until one is added.
@@ -111,23 +159,30 @@ fn has(m: &Machine, far: &Far, told: Option<&State>) -> Has {
         return Has::Away;
     }
     let agent = far.agent;
+    if talk::held_back(agent, m.os.as_deref()) {
+        return Has::Cant(format!("{} chats don't run on Windows yet.", far.name));
+    }
     let Some(r) = agent_row(m, agent) else {
-        return Has::Cant("Not known yet. If this stays, update Switchboard there.".into());
+        return Has::Cant(
+            "The computer hasn't reported its agent status. If the status doesn't appear, update Switchboard there."
+                .into(),
+        );
     };
-    let agy = m.antigravity.as_ref().filter(|_| agent == Agent::Antigravity);
-    let old = agy.is_some_and(|a| a.state() == talk::AgyState::Old);
+    let acp = m.acp(agent);
+    let old = acp.is_some_and(|a| a.state() == talk::AgyState::Old);
     if let Some((op, cmd)) = r.run.clone().filter(|(op, _)| *op == Op::Install || old) {
         return Has::Install(op, cmd);
     }
-    let there = match agy {
+    let there = match acp {
         Some(a) => matches!(a.state(), talk::AgyState::Ready | talk::AgyState::SignedOut),
         None => m.agent_setup.as_ref().and_then(|s| s.get(agent.key())).is_some_and(|s| s.version.is_some()),
     };
     if r.slow || !there {
         return Has::Cant(r.line);
     }
-    let says = match agy {
+    let says = match acp {
         Some(a) if a.signed_in == Some(true) => return Has::Ready,
+        Some(a) if agent == Agent::OpenCode && a.state() == talk::AgyState::Ready => FREE,
         Some(a) if a.signed_in.is_none() => "Sign-in not checked",
         Some(_) => "Signed out",
         None if no_account(m, agent) => "No account yet",
@@ -233,17 +288,21 @@ fn turns(machines: &[(&Machine, Option<State>)], far: &Far, fresh: impl Fn(&str)
             out.push(turn(None, "", TurnIs::Cant(why)));
             continue;
         }
-        if far.agent == Agent::Antigravity {
-            if m.antigravity.as_ref().is_some_and(|a| a.signed_in == Some(true)) {
+        if far.agent.is_acp() {
+            // (OpenCode just installed is ready: its sign-in is there for whoever picks it)
+            let free = far.agent == Agent::OpenCode && fresh(&m.name);
+            if free || m.acp(far.agent).is_some_and(|a| a.signed_in == Some(true)) {
                 continue;
             }
-            out.push(turn(Some(talk::ANTIGRAVITY), "", TurnIs::Next));
+            out.push(turn(Some(&state::setup_account(far.agent)), "", TurnIs::Next));
             continue;
         }
         if no_account(m, far.agent) {
+            let color = || sb_core::accounts::Color::Named(2).hex();
             let (id, name, color) = match known {
+                _ if knows_own_codex(m) => (Some(CODEX_DEFAULT), "Default", color()),
                 Some((id, name, color)) => (Some(id.as_str()), name.as_str(), color.clone()),
-                None => (None, "Codex", sb_core::accounts::Color::Named(2).hex()),
+                None => (None, "Codex", color()),
             };
             out.push(Turn { add: Some(color), ..turn(id, name, TurnIs::Next) });
             continue;
@@ -284,9 +343,14 @@ impl AgentsView {
     fn new(agent: Option<Agent>, machine: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> AgentsView {
         let app = state::app(cx);
         let code = cx.new(|cx| InputState::new(window, cx).placeholder("Code"));
+        // (the only computer there is needs no picking)
+        let machine = machine.or_else(|| match &app.read(cx).snap.machines[..] {
+            [one] => Some(one.name.clone()),
+            _ => None,
+        });
         let subs = vec![
             cx.observe(&app, |v, _, cx| v.look_again(cx)),
-            cx.subscribe(&app, |v, _, ev: &AppEvent, cx| v.on_app(ev, cx)),
+            cx.subscribe_in(&app, window, |v, _, ev: &AppEvent, window, cx| v.on_app(ev, window, cx)),
             cx.subscribe_in(&code, window, |v, _, ev: &InputEvent, window, cx| match ev {
                 InputEvent::PressEnter { .. } => v.send_code(window, cx),
                 InputEvent::Change => {
@@ -321,13 +385,35 @@ impl AgentsView {
 
     // ---------- pick ----------
 
-    /// The agents to pick from: Antigravity only where it's turned on.
+    /// Asked for again while it's open: for this agent and computer, unless something runs or waits here.
+    fn show(&mut self, agent: Option<Agent>, machine: Option<String>, cx: &mut Context<Self>) {
+        if (agent.is_none() && machine.is_none()) || !matches!(self.step, Step::Pick | Step::Done) {
+            return;
+        }
+        self.end_all(cx);
+        self.runs.clear();
+        self.queue.clear();
+        self.step = Step::Pick;
+        self.far = agent.and_then(far::of).unwrap_or(self.far);
+        self.ticks.extend(machine);
+        cx.notify();
+    }
+
+    /// The agents to pick from: all that the server knows.
     fn agents(&self, cx: &App) -> Vec<&'static Far> {
-        let agy = self.app.read(cx).acp_chats(Agent::Antigravity) == Some(true);
-        far::ALL.iter().filter(|f| f.agent != Agent::Antigravity || agy).collect()
+        let app = self.app.read(cx);
+        far::ALL.iter().filter(|f| !f.agent.is_acp() || app.acp_chats(f.agent).is_some()).collect()
+    }
+
+    /// The agent's chats are off in Settings, and then the server neither installs it nor signs in to it.
+    fn off(&self, app: &AppState) -> bool {
+        self.far.agent.is_acp() && app.acp_chats(self.far.agent) != Some(true)
     }
 
     fn has(&self, m: &Machine, app: &AppState) -> Has {
+        if self.off(app) {
+            return Has::Cant("Turned off in Settings".into());
+        }
         has(m, self.far, app.told_state(&m.name).as_ref())
     }
 
@@ -392,7 +478,13 @@ impl AgentsView {
         self.end_run(machine, cx);
         let agent = self.far.agent;
         let ok = self.app.update(cx, |s, cx| s.far_run(machine, agent, op, anyway, again, cx));
-        let is = if ok { Going::Asking } else { Going::Failed("Its installer is already open there.".into()) };
+        let is = if ok {
+            Going::Asking
+        } else {
+            Going::Failed(
+                "The installer is already open on that computer. Finish or close it before trying again.".into(),
+            )
+        };
         self.runs.insert(machine.to_string(), Run { op, is, tab: None });
         cx.notify();
     }
@@ -415,7 +507,14 @@ impl AgentsView {
         for m in on {
             self.end_run(&m, cx);
             if let Some(r) = self.runs.get_mut(&m) {
-                r.is = Going::Failed("You stopped it.".into());
+                r.is = Going::Failed(
+                    if r.op == Op::Update {
+                        "Update stopped. Choose Retry update to start again."
+                    } else {
+                        "Installation stopped. Choose Retry installation to start again."
+                    }
+                    .into(),
+                );
             }
         }
         cx.notify();
@@ -454,7 +553,10 @@ impl AgentsView {
 
     fn start_signing(&mut self, cx: &mut Context<Self>) {
         let app = self.app.read(cx);
-        let known = app.accounts().into_iter().find(|a| a.agent == self.far.agent && !a.api_key && a.listed);
+        let known = app.accounts().into_iter().find(|a| {
+            // (that one is only for computers that know it)
+            a.agent == self.far.agent && !a.api_key && a.listed && a.id != CODEX_DEFAULT
+        });
         let known = known.map(|a| (a.id, a.name, a.color.hex()));
         // (those that had their turn keep it)
         let had = |m: &Machine| self.queue.iter().any(|t| t.machine == m.name);
@@ -513,7 +615,9 @@ impl AgentsView {
                     self.sign(i, cx);
                 }
             }
-            Ok(None) => self.fail(i, "Its account couldn't be added.".into(), cx),
+            Ok(None) => {
+                self.fail(i, "Couldn't add the account. Check the computer's connection and try again.".into(), cx)
+            }
             Err(e) => self.fail(i, crate::term::ensure_stop(&e), cx),
         }
         cx.notify();
@@ -526,14 +630,28 @@ impl AgentsView {
         let known = self.app.read(cx).accounts().into_iter().find(|a| a.id == id && a.agent == agent);
         let a = known.unwrap_or_else(|| Account { agent, name: t.name.clone(), ..crate::accounts::blank(&id) });
         if !self.app.update(cx, |s, cx| s.far_sign_in(&t.machine, &a, cx)) {
-            let tab = agent != Agent::Antigravity || self.app.read(cx).setup_tab(&t.machine, agent);
+            let tab = !agent.is_acp() || self.app.read(cx).setup_tab(&t.machine, agent);
             let why = if tab {
                 "This sign-in is already open in a terminal tab. Close it there first."
             } else {
-                "The last try is still on its way. Try again in a moment."
+                "The previous sign-in request is still pending. Wait a moment and try again."
             };
             self.fail(i, why.into(), cx);
         }
+    }
+
+    /// The agent asks everything in its terminal: what to say over it.
+    fn own(&self) -> Option<&'static str> {
+        if let far::Way::Own { how } = self.far.way { Some(how) } else { None }
+    }
+
+    fn failed(&self) -> bool {
+        self.queue.get(self.at).is_some_and(|t| matches!(t.is, TurnIs::Failed(_)))
+    }
+
+    /// Show and Hide terminal are there. While an agent asks everything in its terminal, that is all there is to see.
+    fn may_hide(&self) -> bool {
+        self.live.tab.is_some() && (self.own().is_none() || self.failed())
     }
 
     fn fail(&mut self, i: usize, why: String, cx: &mut Context<Self>) {
@@ -644,14 +762,24 @@ impl AgentsView {
             Phase::Ended { retry, .. } => {
                 let (retry, off) = (*retry, tab.said().iter().any(|l| l.contains("device code login is not enabled")));
                 self.live.seen = None;
-                if self.far.agent == Agent::Antigravity && !retry {
+                if self.far.agent.is_acp() && !retry {
                     return self.took(i, cx);
                 }
                 if off {
-                    return self.fail(i, "ChatGPT didn't allow a device code.".into(), cx);
+                    return self.fail(
+                        i,
+                        "ChatGPT refused the device code. Enable device codes in ChatGPT's security settings and try \
+                         again."
+                            .into(),
+                        cx,
+                    );
                 }
-                if self.far.agent == Agent::Antigravity {
-                    return self.fail(i, format!("The sign-in on {label} ended before it was done."), cx);
+                if self.far.agent.is_acp() {
+                    return self.fail(
+                        i,
+                        format!("Sign-in on {label} didn't finish. Check the terminal, then try signing in again."),
+                        cx,
+                    );
                 }
                 // (any other agent: that computer is asked who is signed in, `look_again` hears it)
             }
@@ -683,7 +811,7 @@ impl AgentsView {
 
     // ---------- what the app hears ----------
 
-    fn on_app(&mut self, ev: &AppEvent, cx: &mut Context<Self>) {
+    fn on_app(&mut self, ev: &AppEvent, window: &mut Window, cx: &mut Context<Self>) {
         let AppEvent::OpenLogin { ticket, title, account, attempt, far: true } = ev else { return };
         let machine = ticket.machine.clone();
         let setup = state::is_setup(account, *attempt);
@@ -695,7 +823,7 @@ impl AgentsView {
             let now = self.queue.get(self.at).filter(|t| t.is == TurnIs::Now && self.live.tab.is_none());
             now.is_some_and(|t| t.machine == machine && t.account.as_ref() == Some(account))
                 // (an earlier try that was given up can answer late)
-                && (self.far.agent == Agent::Antigravity
+                && (self.far.agent.is_acp()
                     || app.sign_in_of(&machine, account).is_some_and(|s| s.attempt == *attempt && !s.over))
         };
         if !wanted {
@@ -718,6 +846,12 @@ impl AgentsView {
         } else {
             let i = self.at;
             let sub = cx.observe(&tab, move |v, _, cx| v.heard_sign(i, cx));
+            if self.own().is_some() {
+                // The keyboard goes to it in this window, where nothing else takes text now. Another window keeps its own.
+                self.term = true;
+                let focus = tab.read(cx).focus.clone();
+                window.focus(&focus, cx);
+            }
             self.live.tab = Some((tab, sub));
         }
         cx.notify();
@@ -753,16 +887,17 @@ impl AgentsView {
         let now = self.queue.get(self.at).filter(|t| t.is == TurnIs::Now && t.add.is_none());
         let now = now.and_then(|t| {
             let id = t.account.as_ref()?;
-            if agent == Agent::Antigravity {
+            if agent.is_acp() {
                 let started = self.live.tab.is_some() || app.acp_signing(&t.machine, agent);
                 return app.login_refused(&t.machine, id, 1).filter(|_| !started).map(|r| Err(r.why));
             }
             match &app.sign_in_of(&t.machine, id)?.state {
                 SignInState::Waiting => None,
                 SignInState::Done => Some(Ok(())),
-                SignInState::Failed(why) if why == state::UNFINISHED => {
-                    Some(Err(format!("The sign-in on {} ended before it was done.", t.label)))
-                }
+                SignInState::Failed(why) if why == state::UNFINISHED => Some(Err(format!(
+                    "Sign-in on {} didn't finish. Check the terminal, then try signing in again.",
+                    t.label
+                ))),
                 SignInState::Failed(why) => Some(Err(why.clone())),
             }
         });
@@ -799,7 +934,12 @@ impl Run {
 /// Screenshots: the window at `step`, with made-up progress. Nothing runs anywhere.
 #[cfg(feature = "shots")]
 pub fn shot(step: &str, cx: &mut App) {
-    let agent = if matches!(step, "sign" | "install") { Agent::Claude } else { Agent::Codex };
+    let agent = match step {
+        "sign" | "install" => Agent::Claude,
+        "opencode" => Agent::OpenCode,
+        "copilot" => Agent::Copilot,
+        _ => Agent::Codex,
+    };
     open(Some(agent), None, cx);
     let Some(h) = state::app(cx).read(cx).agents_win.and_then(|h| h.downcast::<AgentsView>()) else { return };
     let step = step.to_string();

@@ -59,15 +59,21 @@ impl BoardView {
         let id = |what: &str| format!("setup-{}-{what}", agent.key());
         let (opening, checking) = (c.app.setup_opening(&a.machine, agent), c.app.setup_checking(&a.machine, agent));
         let said = match a.is.state() {
-            _ if a.ready() && agent == Agent::OpenCode => "Ready. It has free models, so it needs no sign-in.",
-            _ if a.ready() && agent == Agent::Copilot => "Installed. You can sign in to GitHub in Settings.",
+            _ if a.ready() && agent == Agent::OpenCode => {
+                "Ready. You can use OpenCode's free models without signing in."
+            }
+            _ if a.ready() && agent == Agent::Copilot => {
+                "Installed. Sign in to GitHub in Settings or use a model you've configured yourself."
+            }
             _ if a.ready() => "Signed in",
-            AgyState::Ready => "It's on this computer. Check if it's signed in.",
+            AgyState::Ready => "Installed. Choose Check to see whether you're signed in.",
             AgyState::SignedOut if !a.is.may_sign_in() => NO_SIGN_IN,
-            AgyState::SignedOut => "Uses your Google account, one for each computer.",
-            AgyState::Missing => "It isn't on this computer yet.",
-            AgyState::Old => "The one on this computer is too old.",
-            AgyState::Unknown => "It can't start here right now.",
+            AgyState::SignedOut => {
+                "Sign in with a Google account on this computer. Antigravity uses one account per computer."
+            }
+            AgyState::Missing => "This agent isn't installed on this computer.",
+            AgyState::Old => "The installed version is too old. Update the agent, then check again.",
+            AgyState::Unknown => "The agent didn't start. Check that it opens on this computer, then try again.",
         };
         let tab = c.app.setup_tab(&a.machine, agent);
         let fix = a.is.fix();
@@ -78,8 +84,8 @@ impl BoardView {
         let fix = fix.map(|(run, label, _)| {
             let (m, label) = (a.machine.clone(), asked.unwrap_or(label));
             let label = match label {
-                _ if opening => "Opening",
-                _ if tab => "In progress",
+                _ if opening => "Opening terminal",
+                _ if tab => "Running",
                 l => l,
             };
             let b = named(ui::line_btn(&t, id("fix"), 32.), label);
@@ -102,9 +108,9 @@ impl BoardView {
         });
         let page = a.is.install.as_ref().and_then(|i| i.page.clone()).filter(|p| p.starts_with("https://"));
         let page = page.filter(|_| matches!(a.is.state(), AgyState::Missing | AgyState::Old)).map(|p| {
-            let b = named(ui::line_btn(&t, id("page"), 30.), "How to install");
+            let b = named(ui::line_btn(&t, id("page"), 30.), "Open installation instructions");
             Self::seen(c, s, &id("page"), b)
-                .aria_label(format!("How to install {name}"))
+                .aria_label(format!("Open installation instructions for {name}"))
                 .on_click(move |_: &ClickEvent, _, cx| crate::state::open_link(cx, &p))
         });
         let small = |s: gpui::SharedString| ui::wrap(s).text_size(px(12.5)).text_color(t.ink2);
@@ -120,6 +126,7 @@ impl BoardView {
             .children(command.map(|run| Self::runs(&t, run)))
             .children(why.map(|w| ui::wrap(w).text_size(px(12.5)).text_color(t.bad)))
             .children(page.map(|p| div().flex().child(p)))
+            .children(self.setup_never_ask(c, agent))
             .into_any_element()
     }
 

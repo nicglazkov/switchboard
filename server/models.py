@@ -408,7 +408,7 @@ def acp_pick(d, model, effort, agent, name):
     listed on one computer (d, clean_acp's answer): {'model', 'effort'?}. ValueError says what is wrong. The helper checks again (agent/sb.py AcpAgent.pick);
     without an effort agy picks one."""
     if not isinstance(model, str) or not isinstance(effort, (str, type(None))):
-        raise ValueError('Pick a model too, not only an effort.' if model is None else 'unknown model or effort')
+        raise ValueError('Choose a model before choosing an effort level.' if model is None else "The selected model or effort isn't available. Reload the model list and choose again.")
     rows = {r['id']: r.get('efforts') or [] for r in acp_view([{agent: d}], agent)['models']}
     full = AGY_EFFORT_RE.fullmatch(model) if agent == 'antigravity' else None
     if model not in rows and full and full.group(2) in rows.get(full.group(1), []) and effort in (None, '', full.group(2)):
@@ -430,3 +430,23 @@ def account_view(machines, account):
     if not any(a.get('metered') is True for a in accts):
         return None
     return {'ok': True, 'models': _rows(accts), 'more': [], 'source': 'account', 'account': account}
+
+
+def context_limit(agent, model=None, account=None, machines=None):
+    """Approximate context window (in tokens) of the target model, for estimating how much of it a summary or the
+    whole chat fills. Conservative defaults when a catalog doesn't report a window."""
+    mid = (model or '').strip().lower()
+    if '[1m]' in mid or 'gemini' in mid:
+        return 1_000_000
+    if account and machines:
+        for a in _account_rows(machines, account):
+            if a.get('metered') is True:
+                return 1_000_000  # Silk Compute / metered Claude endpoint (1M window)
+            for row in a.get('models') or []:
+                if isinstance(row, dict) and row.get('id') == model and isinstance(row.get('context_window'), int) and row['context_window'] >= 32_000:
+                    return row['context_window']
+    if agent == 'antigravity' and not mid:
+        return 1_000_000  # Antigravity defaults to Gemini models (1M window)
+    if 'gpt-4o' in mid or 'gpt-4-turbo' in mid:
+        return 128_000
+    return 200_000

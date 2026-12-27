@@ -45,7 +45,7 @@ pub use sheetquick::ASK as QUICK_ASK;
 const MSG_LINE: f32 = 20.25;
 const MSG_PAD: f32 = 22.;
 const MSG_MIN_ROWS: usize = 3;
-const EMPTY_ASK: &str = "What should it work on? Leave it empty to start idle.";
+const EMPTY_ASK: &str = "What should the agent work on? Leave this blank to start a chat without a message.";
 const MSG_COUNT_FROM: usize = 1000;
 
 /// What is typed in the New session sheet, kept on disk as it changes so a crash or a close never loses it. It comes
@@ -163,6 +163,8 @@ pub struct NewSheet {
     account: Option<String>,
     /// Antigravity or OpenCode is picked (agysheet.rs), and its last start when nobody knows if it arrived.
     agy: Option<sb_core::accounts::Agent>,
+    /// Codex was picked, and no computer has an account of it yet.
+    codex_bare: bool,
     agy_pick: agymodel::AgyPick,
     /// A Codex chat's model and effort ("" is Codex's own default), kept apart from Claude's.
     codex_model: String,
@@ -367,6 +369,7 @@ impl NewSheet {
             trust_ask: None,
             chooser: None,
             agy: None,
+            codex_bare: false,
             agy_pick: Default::default(),
             more,
             quick: false,
@@ -1102,6 +1105,12 @@ impl NewSheet {
         if self.offline(cx) {
             return offline_words(self.is_auto(), &self.label(cx));
         }
+        if let Some(sb_core::setup::CodexThere::No(why, _)) = self.codex_here(cx) {
+            return why;
+        }
+        if self.is_auto() && self.on_codex(cx) {
+            return "Pick a computer for Codex".into();
+        }
         let Some((folder, create)) = self.target(cx) else {
             return if self.is_auto() { "Check the folder name" } else { "Check the new folder name" }.into();
         };
@@ -1142,7 +1151,11 @@ impl NewSheet {
             && if self.agy_on(cx) {
                 !self.is_auto() && self.agy_why_not(cx).is_none() && !self.agy_model_waits(cx)
             } else {
-                self.other_error().is_none() && self.more_error(cx).is_none()
+                !self.codex_bare
+                    && !matches!(self.codex_here(cx), Some(sb_core::setup::CodexThere::No(..)))
+                    && !(self.on_codex(cx) && self.is_auto())
+                    && self.other_error().is_none()
+                    && self.more_error(cx).is_none()
             }
     }
 
@@ -1314,7 +1327,7 @@ impl NewSheet {
                                         if s.unsure {
                                             sb_core::talk::MAYBE_STARTED.into()
                                         } else {
-                                            format!("The chat didn't start. {said}")
+                                            format!("Couldn't start the chat. {said} Check the computer and agent, then try again.")
                                         },
                                         cx,
                                     );
@@ -1752,13 +1765,13 @@ impl NewSheet {
             match &m.chrome {
                 Some(c) if !c.connector => {
                     text = format!(
-                        "{} doesn't have Claude in Chrome{}.",
+                        "Claude in Chrome is unavailable on {}.{}",
                         m.label,
-                        if c.installed { " (Chrome is there, but not the extension)" } else { "" }
+                        if c.installed { " Chrome is installed, but not the extension." } else { "" }
                     );
                     match alt {
                         Some(a) => use_to = Some((a.name.clone(), a.label.clone())),
-                        None => text.push_str(" No computer online has it right now."),
+                        None => text.push_str(" No online computer has Claude in Chrome available."),
                     }
                 }
                 _ => match pref {
@@ -1782,7 +1795,7 @@ impl NewSheet {
                 ui::setup_note(
                     t,
                     "globe",
-                    "No computer online has Claude in Chrome yet. Settings shows which computers have it.",
+                    "Claude in Chrome isn't available on any online computer. Check Settings > Chrome or choose another option.",
                     open,
                 )
                 .into_any_element(),
@@ -2210,7 +2223,7 @@ impl NewSheet {
         };
         match self.tree.get(parent) {
             Some(list) if list.is_empty() => {
-                out.push(note(if parent.is_empty() { "No folders here yet." } else { "No folders inside" }, depth))
+                out.push(note(if parent.is_empty() { "No folders found." } else { "No subfolders." }, depth))
             }
             Some(list) => {
                 for f in list {
@@ -2220,9 +2233,10 @@ impl NewSheet {
                     }
                 }
             }
-            None if self.failed.contains(parent) => {
-                out.push(note("Couldn't load the folders. It'll try again next time.", depth))
-            }
+            None if self.failed.contains(parent) => out.push(note(
+                "Couldn't load the folders. Check the computer's connection, then reopen the folder list.",
+                depth,
+            )),
             None => {}
         }
     }
@@ -2398,7 +2412,7 @@ impl NewSheet {
                 .into_any_element();
         };
         if l.dirs.is_empty() {
-            col = col.child(note("No folders inside. The chat can start right here.".into()));
+            col = col.child(note("No subfolders. You can start the chat in this folder.".into()));
         }
         for d in &l.dirs {
             let to = d.folder.clone();
@@ -2433,7 +2447,7 @@ impl NewSheet {
         let (ic, color, text) = if c.declined() {
             ("warn", t.cold, "You said no to Claude here before. Start asks again.")
         } else {
-            ("info", t.dim, "Claude hasn't worked here yet. Start asks you first.")
+            ("info", t.dim, "Claude Code will ask for access before starting a chat here.")
         };
         Some(
             div()
@@ -2606,6 +2620,10 @@ impl Render for NewSheet {
         self.fill_more(window, cx);
         // A model the account shown can't take (a folder tied to a Silk account, a setup, a pick undone) is dropped
         self.fit_model(cx);
+        // Codex got its first account while the sheet was open
+        if self.codex_bare {
+            self.codex_fits(cx);
+        }
         // Silk Compute has no UltraCode: a folder tied to a Silk account drops it
         let metered = self.metered_account(cx).is_some();
         // UltraCode runs on one model: gone from what the machines offer (or on Silk Compute), it is not offered
@@ -2628,8 +2646,8 @@ impl Render for NewSheet {
         let auto_ready = snap.auto_ready();
         // A Codex chat runs on a computer picked here (no Auto), one whose helper runs Codex and has the account.
         let agy = self.agy_on(cx);
-        let codex_on = self.codex_account(cx).filter(|_| !agy).map(|a| self.codex_machines(&a, cx));
-        if (auto_ready || self.is_auto()) && codex_on.is_none() && !agy {
+        let codex = self.on_codex(cx);
+        if (auto_ready || self.is_auto()) && !codex && !agy {
             let on = self.is_auto();
             let b = ui::seg_btn(&t, "nm-auto", on, !auto_ready)
                 .child(ui::icon("auto", 13., if on { t.accent } else { t.dim }))
@@ -2641,11 +2659,15 @@ impl Render for NewSheet {
             });
         }
         for m in &snap.machines {
-            let off = m.is_offline()
-                || codex_on.as_ref().is_some_and(|ok| !ok.contains(&m.name))
-                || self.acp(cx).is_some_and(|a| m.acp(a).is_none());
+            // (with Codex every computer can be picked, and the sheet says why one can't start a chat)
+            let off = (m.is_offline() && !codex) || self.acp(cx).is_some_and(|a| m.acp(a).is_none());
             let name = m.name.clone();
+            let lacks = codex.then(|| sb_core::setup::codex_there(m, None)).and_then(|c| match c {
+                sb_core::setup::CodexThere::No(why, _) => Some(why),
+                _ => None,
+            });
             let b = ui::seg_btn(&t, SharedString::from(format!("nm-{}", m.name)), m.name == self.machine, off)
+                .when_some(lacks, |b, why| b.opacity(0.6).tooltip(ui::tip_text(why)))
                 .min_w_0()
                 .h_auto()
                 .min_h(px(26.))
@@ -2655,8 +2677,11 @@ impl Render for NewSheet {
             machines = machines.child(if off {
                 b.into_any_element()
             } else {
-                b.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_machine(name.clone(), cx)))
-                    .into_any_element()
+                b.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.set_machine(name.clone(), cx);
+                    this.codex_fits(cx);
+                }))
+                .into_any_element()
             });
         }
         // Mode
@@ -2758,13 +2783,14 @@ impl Render for NewSheet {
             .child(Self::field(&t, "Computer", machines).when(auto, |d| d.child(self.preview_line(&t, cx))))
             .children(self.agy_box(&t, cx).filter(|_| agy))
             .children(self.agy_model_field(&t, cx).filter(|_| agy))
-            .when(codex_on.is_none() && !agy, |d| {
+            .children(self.codex_box(&t, cx))
+            .when(!codex && !agy, |d| {
                 d.child(Self::field(&t, "Mode", modes).when(!locked, |d| {
                     d.child(div().text_size(px(12.)).line_height(relative(1.35)).text_color(t.faint).child(mode_hint))
                 }))
                 .children(ultra)
             })
-            .when(!agy, |d| {
+            .when(!agy && !self.codex_bare, |d| {
                 d.child(match self.switcher(&t, &menu, cx) {
                     Some(sw) => Self::field(&t, "Account and model", sw),
                     None => Self::field(&t, "Model", models),
@@ -2975,7 +3001,7 @@ impl Render for NewSheet {
                             )
                             .child(if agy {
                                 div().into_any_element()
-                            } else if codex_on.is_none() {
+                            } else if !codex {
                                 self.options(&t, other_focused, window, cx).into_any_element()
                             } else {
                                 self.codex_options(&t, window, cx)
@@ -3026,13 +3052,24 @@ impl Render for NewSheet {
                                 {
                                     ui::wrap(sb_core::talk::MAYBE_STARTED).text_size(px(12.)).text_color(t.bad)
                                 }
+                                Some(e) if self.unsure => ui::wrap(format!(
+                                    "Switchboard couldn't confirm that the chat started. {e} Check the board before trying again."
+                                ))
+                                .text_size(px(12.))
+                                .text_color(t.bad),
                                 Some(e) => div()
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
                                     .min_w_0()
                                     .child(ui::icon("x", 13., t.bad))
-                                    .child(ui::wrap(format!("Didn't start. {e}")).text_size(px(12.)).text_color(t.bad)),
+                                    .child(
+                                        ui::wrap(format!(
+                                            "Couldn't start the chat. {e} Check the computer and agent, then try again."
+                                        ))
+                                        .text_size(px(12.))
+                                        .text_color(t.bad),
+                                    ),
                                 None => ui::wrap(where_text).text_size(px(12.)).text_color(if bad_name || offline {
                                     t.bad
                                 } else {
@@ -3060,7 +3097,11 @@ impl Render for NewSheet {
 
 /// Why a new chat can't start right now, said where the sheet otherwise says where it would go.
 fn offline_words(auto: bool, label: &str) -> String {
-    if auto { "No computer is online for Auto to pick".into() } else { format!("{label} is offline") }
+    if auto {
+        "No computer is available for Auto. Connect an eligible computer or choose one yourself.".into()
+    } else {
+        format!("{label} is offline")
+    }
 }
 
 /// What Auto says when its pick came from its rules, because Let Claude pick for Auto is off.
@@ -3075,7 +3116,10 @@ mod tests {
     #[test]
     fn a_start_that_cannot_happen_says_why() {
         assert_eq!(offline_words(false, "Studio"), "Studio is offline");
-        assert_eq!(offline_words(true, "Auto"), "No computer is online for Auto to pick");
+        assert_eq!(
+            offline_words(true, "Auto"),
+            "No computer is available for Auto. Connect an eligible computer or choose one yourself."
+        );
     }
 
     #[test]

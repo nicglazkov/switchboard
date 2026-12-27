@@ -10,6 +10,7 @@ use gpui::{
 };
 use sb_core::accounts::{self as ac, Account, Agent};
 use sb_core::flags;
+use sb_core::setup::{CodexThere, codex_there};
 
 use super::NewSheet;
 use crate::acct_ui as au;
@@ -78,16 +79,109 @@ impl NewSheet {
         self.shown_account(&accts, cx).filter(|a| a.agent == Agent::Codex)
     }
 
+    /// The chat starts on Codex: on an account of it, or none is there yet and the sheet says what is missing.
+    pub(super) fn on_codex(&self, cx: &App) -> bool {
+        !self.agy_on(cx) && (self.codex_bare || self.codex_account(cx).is_some())
+    }
+
+    /// Codex on the computer picked. None when the chat doesn't start on Codex, or no computer is picked.
+    pub(super) fn codex_here(&self, cx: &App) -> Option<CodexThere> {
+        if !self.on_codex(cx) {
+            return None;
+        }
+        let want = self.codex_account(cx).map(|a| a.id);
+        let there = codex_there(self.app.read(cx).snap.machine(&self.machine)?, want.as_deref());
+        // (another account is ready there: picking the computer takes it, and until then this one can't start)
+        Some(match (there, want) {
+            (CodexThere::Ready(id), Some(w)) if id != w => CodexThere::No(
+                format!(
+                    "This Codex account isn't available on {}. Choose an account on that computer or select another computer.",
+                    self.label(cx)
+                ),
+                Some("Use that one"),
+            ),
+            (there, _) => there,
+        })
+    }
+
+    /// With Codex picked, a computer brings its own Codex account when the one shown isn't there.
+    pub(super) fn codex_fits(&mut self, cx: &mut Context<Self>) {
+        if !self.on_codex(cx) {
+            return;
+        }
+        let want = self.codex_account(cx).map(|a| a.id);
+        let Some(m) = self.app.read(cx).snap.machine(&self.machine) else { return };
+        if let CodexThere::Ready(id) = codex_there(m, want.as_deref())
+            && Some(&id) != want.as_ref()
+            && let Some(a) = self.all_accounts(cx).into_iter().find(|a| a.id == id)
+        {
+            self.codex_bare = false;
+            self.load_codex_list(&a, cx);
+            self.account = Some(id);
+            cx.notify();
+        }
+    }
+
+    /// What keeps a Codex chat from starting on the computer picked, with the button that sets it up there.
+    pub(super) fn codex_box(&self, t: &Theme, cx: &Context<Self>) -> Option<AnyElement> {
+        let Some(CodexThere::No(why, fix)) = self.codex_here(cx) else { return None };
+        if self.offline(cx) {
+            return None; // (the foot says so)
+        }
+        let windows = self.app.read(cx).snap.machine(&self.machine).is_some_and(|m| m.os.as_deref() == Some("windows"));
+        let checking = self.app.read(cx).setup_checking(&self.machine, Agent::Codex);
+        let fix = fix.map(|word| {
+            ui::line_btn(t, "nw-codex-fix", 30.).child(word).on_click(cx.listener(
+                move |this, _: &ClickEvent, _, cx| {
+                    if word == "Use that one" {
+                        return this.codex_fits(cx);
+                    }
+                    let m = this.machine.clone();
+                    cx.defer(move |cx| crate::agents_win::open(Some(Agent::Codex), Some(m), cx));
+                },
+            ))
+        });
+        let check = ui::ghost(t, "nw-codex-check", Some(if checking { "Checking" } else { "Check again" }), None)
+            .when(checking, |b| b.opacity(ui::OFF))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                let m = this.machine.clone();
+                this.app.update(cx, |s, cx| s.setup_check(m, Agent::Codex, cx));
+            }));
+        let acts = div().flex().flex_wrap().items_center().gap(px(8.)).children(fix).child(check);
+        Some(
+            div()
+                .p(px(12.))
+                .rounded(px(ui::R_CARD))
+                .border_1()
+                .border_color(t.line2)
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(ui::wrap(why).text_size(px(13.)).line_height(gpui::relative(1.45)).text_color(t.ink))
+                .children((!windows).then_some(acts))
+                .into_any_element(),
+        )
+    }
+
     /// The computers a chat on Codex account `a` can start on: online, with a helper that runs Codex, and the
     /// account there.
     pub(super) fn codex_machines(&self, a: &Account, cx: &App) -> Vec<String> {
         let snap = &self.app.read(cx).snap;
         snap.machines
             .iter()
-            .filter(|m| !m.is_offline() && m.features.iter().any(|f| f == "codex"))
-            .filter(|m| a.machines.iter().any(|x| x.machine == m.name))
+            .filter(|m| codex_there(m, Some(&a.id)) == CodexThere::Ready(a.id.clone()))
             .map(|m| m.name.clone())
             .collect()
+    }
+
+    /// Codex has no Auto: with that picked, the first computer that is on, one that may get Codex before the others.
+    pub(super) fn codex_first(&self, cx: &App) -> Option<String> {
+        if !self.is_auto() {
+            return None;
+        }
+        let on = || self.app.read(cx).snap.machines.iter().filter(|m| !m.is_offline());
+        let may = |m: &&sb_core::Machine| !matches!(codex_there(m, None), CodexThere::No(_, None));
+        on().find(may).or_else(|| on().next()).map(|m| m.name.clone())
     }
 
     /// Pick an account here. A Codex one moves the sheet to a computer it can run on.
@@ -98,6 +192,7 @@ impl NewSheet {
             self.model = String::new();
         }
         self.account = Some(a.id.clone());
+        self.codex_bare = false;
         if a.metered && self.mode == "ultracode" {
             self.mode = "normal";
         }
@@ -105,7 +200,7 @@ impl NewSheet {
             self.load_codex_list(a, cx);
             let ok = self.codex_machines(a, cx);
             if !ok.contains(&self.machine)
-                && let Some(m) = ok.first().cloned()
+                && let Some(m) = ok.first().cloned().or_else(|| self.codex_first(cx))
             {
                 self.set_machine(m, cx);
             }
@@ -552,13 +647,11 @@ impl NewSheet {
         let why_not = match a.agent {
             // (Silk Compute is a Claude Code account on Silk's API)
             Agent::Claude | Agent::Silk => None,
-            Agent::Codex if self.codex_machines(a, cx).is_empty() => {
-                Some("No computer here runs Codex yet".to_string())
-            }
+            // (picked where it can't start, the sheet says why and what helps)
             Agent::Codex => None,
             _ => Some("Coming soon".to_string()),
         };
-        let usable = a.state.ok() && why_not.is_none();
+        let usable = (a.state.ok() || a.agent == Agent::Codex) && why_not.is_none();
         let acct = a.clone();
         let (hover, sel) = (t.hover, t.accent.alpha(if t.dark { 0.14 } else { 0.10 }));
         let week = a.main().filter(|w| !w.absent && w.pct.is_some());

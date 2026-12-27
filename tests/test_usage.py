@@ -400,10 +400,10 @@ class RunOutNoteTest(unittest.TestCase):
         self.assertEqual(sm['week_projected'], 110)
         n = notes.pick([], sm, NOW)
         self.assertEqual((n['kind'], n['tone']), ('week', 'bad'))
-        self.assertTrue(n['text'].startswith("At this rate you'll run out 15 h before the week resets."), n['text'])
+        self.assertTrue(n['text'].startswith('At your current rate, you may reach your weekly limit 15 h before it resets.'), n['text'])
         # Never more than the time that is left.
         late = notes.pick([], {'seven_day': 99, 'seven_day_reset': NOW + HOUR, 'week_projected': 400}, NOW)
-        self.assertIn("run out 1 h before the week resets", late['text'])
+        self.assertIn('reach your weekly limit 1 h before it resets', late['text'])
 
 
 class NeedsTest(RpcBase):

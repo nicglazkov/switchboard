@@ -1,5 +1,5 @@
 """Three checks on Linux (#296), the tools of a launch that failed (#297), and polls that find nothing new (#298)."""
-import json, os, shutil, subprocess, sys, time, unittest
+import json, os, shutil, subprocess, sys, threading, time, unittest
 from pathlib import Path
 from unittest import mock
 from tests.helpers import stand_in_claude, until
@@ -215,16 +215,43 @@ class QuietPollTest(RpcBase):
         sb = self.sb
         real_git = mock.patch.object(sb, '_apple_stand_in', lambda exe: False)  # Linux has no xcode-select to ask
         with mock.patch.object(sb.sys, 'platform', 'darwin' if LINUX else sys.platform), real_git:
+            # (all tests in one process share the module, so a thread an earlier test left running comes through here too)
+            earlier = set(threading.enumerate()) - {threading.current_thread()}
             sb.rpc({'verb': 'list'}, NOW, agents=[])
             self.git.clear()
-            wrote, real = [], sb._write_then_replace
-            with mock.patch.object(sb, '_write_then_replace', lambda p, *a, **k: wrote.append(p.name) or real(p, *a, **k)), \
-                    mock.patch.object(sb, 'lock_take', lambda p, *a, **k: wrote.append(p.name)):
+            wrote, real, real_lock = [], sb._write_then_replace, sb.lock_take
+
+            def write(p, *a, **k):
+                if threading.current_thread() not in earlier:
+                    wrote.append(p.name)
+                return real(p, *a, **k)
+
+            def lock(p, *a, **k):
+                if threading.current_thread() in earlier:
+                    return real_lock(p, *a, **k)
+                wrote.append(p.name)
+            with mock.patch.object(sb, '_write_then_replace', write), mock.patch.object(sb, 'lock_take', lock):
                 for i in range(10):
                     r = sb.rpc({'verb': 'list'}, NOW + i, agents=[])
                     self.assertTrue(r['sessions'][0]['flags'].get('computer') or not LINUX)
                     self.assertEqual(sb.launch_queue(), 0)
         self.assertEqual((self.git, wrote), ([], []))
+
+    def test_an_earlier_tests_thread_does_not_count(self):
+        stop, on = threading.Event(), threading.Event()
+
+        def leftover():
+            while not stop.is_set():
+                self.sb._write_then_replace(self.tmp / 'theirs.json', b'{}')
+                on.set()
+        t = threading.Thread(target=leftover, daemon=True)
+        t.start()
+        try:
+            self.assertTrue(on.wait(10))
+            self.test_ten_polls_with_nothing_new_start_and_write_nothing()
+        finally:  # before tearDown removes the folder it writes in
+            stop.set()
+            t.join(10)
 
     def test_a_claim_left_behind_is_still_answered(self):
         q = self.sb.paths_q()['queue']

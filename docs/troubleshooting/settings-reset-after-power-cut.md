@@ -18,7 +18,7 @@ Switchboard itself, and couldn't read its spare copy either. It doesn't delete a
 | File | What you see |
 |---|---|
 | `server.json` | The home computer answers itself only, so no other device connects |
-| `fleet.json` | Each computer is kept to its Claude folder, and **Anywhere in home** is off |
+| `fleet.json` | Each computer is kept to its start folder, and **Allow home folder access** is off |
 | `prefs.json` | Settings are at their defaults |
 
 ## Fix

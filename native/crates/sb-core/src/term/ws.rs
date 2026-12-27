@@ -259,7 +259,9 @@ pub fn connect(url: String, user_agent: String, private: bool) -> Conn {
         }
     });
     if let Err(e) = spawned {
-        let _ = from_tx.try_send(FromHub::Closed(Closed::Failed(format!("Couldn't start the terminal: {e}"))));
+        let _ = from_tx.try_send(FromHub::Closed(Closed::Failed(format!(
+            "Couldn't start the terminal. {e} Check the connection and try again."
+        ))));
     }
     Conn { tx: to_tx, rx: from_rx }
 }
@@ -379,7 +381,11 @@ where
 }
 
 async fn dial(host: &str, port: u16) -> Result<Async<TcpStream>, String> {
-    let unreachable = || format!("Couldn't reach the terminal hub at {host}:{port}.");
+    let unreachable = || {
+        format!(
+            "Couldn't reach the terminal hub at {host}:{port}. Check your home computer's connection and try again."
+        )
+    };
     let addrs: Vec<SocketAddr> = smol::net::resolve((host, port)).await.map_err(|_| unreachable())?;
     let stream = dial_any(&addrs).await.ok_or_else(unreachable)?;
     let _ = stream.get_ref().set_nodelay(true);
@@ -441,7 +447,9 @@ async fn run(
         }
     };
     let Some((host, port)) = host_port(url) else {
-        return Closed::Failed("The terminal address isn't one this app can open.".into());
+        return Closed::Failed(
+            "Switchboard doesn't support this terminal address. Reopen the terminal from the board.".into(),
+        );
     };
     let stream = match dial(&host, port).await {
         Ok(s) => s,
@@ -449,7 +457,9 @@ async fn run(
     };
     let mut req = match url.into_client_request() {
         Ok(r) => r,
-        Err(_) => return Closed::Failed("The terminal address isn't valid.".into()),
+        Err(_) => {
+            return Closed::Failed("The terminal address is invalid. Close this tab and open a new terminal.".into());
+        }
     };
     if let Ok(v) = HeaderValue::from_str(user_agent) {
         req.headers_mut().insert("User-Agent", v);
@@ -464,7 +474,9 @@ async fn run(
         None
     };
     let Some(answer) = smol::future::or(handshake, timeout).await else {
-        return Closed::Failed(format!("The terminal hub at {host}:{port} didn't answer."));
+        return Closed::Failed(format!(
+            "The terminal hub at {host}:{port} didn't respond. Check the home computer and try again."
+        ));
     };
     let ws = match answer {
         Ok((ws, _)) => ws,
@@ -477,7 +489,11 @@ async fn run(
                 _ => Closed::Failed(format!("The terminal hub said no ({status}).")),
             };
         }
-        Err(_) => return Closed::Failed(format!("The terminal hub at {host}:{port} didn't answer.")),
+        Err(_) => {
+            return Closed::Failed(format!(
+                "The terminal hub at {host}:{port} didn't respond. Check the home computer and try again."
+            ));
+        }
     };
     let _ = from_tx.send(FromHub::Connected).await;
     let (mut sink, mut stream) = ws.split();
@@ -1107,7 +1123,9 @@ mod tests {
         let evs = collect(&c.rx);
         assert_eq!(
             evs,
-            vec![FromHub::Closed(Closed::Failed(format!("Couldn't reach the terminal hub at 127.0.0.1:{port}.")))]
+            vec![FromHub::Closed(Closed::Failed(format!(
+                "Couldn't reach the terminal hub at 127.0.0.1:{port}. Check your home computer's connection and try again."
+            )))]
         );
     }
 
@@ -1146,7 +1164,9 @@ mod tests {
         let evs = collect(&c.rx);
         assert_eq!(
             evs,
-            vec![FromHub::Closed(Closed::Failed(format!("The terminal hub at 127.0.0.1:{port} didn't answer.")))]
+            vec![FromHub::Closed(Closed::Failed(format!(
+                "The terminal hub at 127.0.0.1:{port} didn't respond. Check the home computer and try again."
+            )))]
         );
         assert!(start.elapsed() < HANDSHAKE * 2, "{:?}", start.elapsed());
         h.join().unwrap();

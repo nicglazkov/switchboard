@@ -12,6 +12,8 @@ is closed and every device agrees on what is new. One alert for each question:
   tells it apart: the open alert just takes the new words.
 - A chat Claude started, or one that a chat sent, asks the person only at a prompt that nobody else can answer
   (features.needs_person).
+- Sub-chats produce no alerts by default (neither when they ask nor when they finish): they report to their parent.
+  Only the setting "Notify me about sub-chats too" (`sub_notify`, off by default) turns alerts on for sub-chats.
 - A computer that is offline, or whose Claude Code could not say what runs (agents_ok), says nothing new, and
   nothing is cleared for it either.
 
@@ -47,7 +49,7 @@ def words_of(s):
         w = ' '.join(w.split()) if isinstance(w, str) else ''
         if w:
             return w if len(w) <= WORDS else w[:WORDS - 1].rstrip() + '…'
-    return "It's waiting for your answer."
+    return "This chat needs your answer."
 
 
 def which(s):
@@ -164,6 +166,14 @@ class Alerts:
         return min(again) if again else None
 
     def _look(self, k, m, s, now, prefs, quiet):
+        link = getattr(self.app, 'feat', None) and self.app.feat.subs.of(k)
+        is_sub = (s.get('started_by') == 'chat' or bool(link and link.get('by') == 'chat')
+                  or (bool(s.get('parent')) and s.get('started_by') != 'you' and not (link and link.get('by') == 'you')))
+        if is_sub and not prefs.get('sub_notify'):
+            self._moved_on(k)
+            self.turns.pop(k, None)
+            self._close(k, now)
+            return None
         act, active = s.get('activity'), s.get('active') or s.get('mtime') or 0
         by_chat = bool(s.get('sent')) or s.get('started_by') == 'claude'
         if act == 'needs' and by_chat and not features_mod.needs_person(s):
@@ -196,9 +206,9 @@ class Alerts:
         if s.get('status') == 'busy' and s.get('child_ts'):  # a command it left running kept it "working" past its reply
             over = min(over, max(active, s['child_ts']) + (m.get('skew') or 0))
         took = over - t['since']
-        if took < LONG_TURN or by_chat or s.get('started_by') == 'chat' or quiet or not prefs['notify'][FINISHED]:
+        if took < LONG_TURN or by_chat or (is_sub and not prefs.get('sub_notify')) or quiet or not prefs['notify'][FINISHED]:
             return None
-        self._tell(k, m, s, FINISHED, f'Finished after {lasted(took)}.', now)
+        self._tell(k, m, s, FINISHED, f'Reply finished after {lasted(took)}.', now)
         return None
 
     def _moved_on(self, k):
@@ -257,7 +267,7 @@ class Alerts:
     def _alert(self, m, s, kind, text, now):
         sid, up = s['sid'], ' '.join(str((s.get('parent') or {}).get('title') or '').split())[:60]
         if up:  # a sub-chat: which chat it belongs to
-            text = f'{text} (from {up})'
+            text = f'{text} Started by {up}.'
         return {'id': f'{kind}-{sid}-{int(now)}', 'kind': kind, 'machine': m['name'], 'where': m.get('label') or m['name'], 'sid': sid,
                 'title': ' '.join(str(s.get('title') or 'A chat').split())[:80], 'text': text, 'at': now, 'url': f'/s/{m["name"]}/{sid}'}
 
@@ -298,7 +308,8 @@ class Alerts:
         """GET /api/alerts"""
         p = self.app.prefs()
         return {'ok': True, 'now': self.app.clock(), 'alerts': self.listed(), 'quiet': options_mod.quiet_now(p['quiet_hours'], self.app.clock()),
-                'settings': {'notify': p['notify'], 'quiet_hours': p['quiet_hours'], 'hide_alert_text': p['hide_alert_text']}}
+                'settings': {'notify': p['notify'], 'quiet_hours': p['quiet_hours'], 'hide_alert_text': p['hide_alert_text'],
+                             'sub_notify': p['sub_notify'], 'chat_notify': p['chat_notify']}}
 
     def post(self, body):
         """POST /api/alerts: {"dismiss": id}, or {"machine", "sid"} for whatever that chat has open (machine "-": a

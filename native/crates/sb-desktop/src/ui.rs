@@ -10,7 +10,11 @@ use sb_core::Lamp;
 use crate::theme::{NUM, Theme};
 
 /// How long buttons stay dead after what they stand for changed.
+#[cfg(not(test))]
 const QUIET: Duration = Duration::from_millis(500);
+/// Tests end it themselves (`Quiet::wake`): the first picture of a window can take longer than the real moment.
+#[cfg(test)]
+const QUIET: Duration = Duration::from_secs(3600);
 
 /// What a set of buttons stands for. When that changes, something else may have come up under the pointer or the
 /// keyboard, so for a moment a press doesn't count, and the second press of a double click never does.

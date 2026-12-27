@@ -323,10 +323,13 @@ class Sent:
         done = bool(text) and rec['state'] == 'working' and r.get('open') is False
 
         def over(cur):
+            stop_by = (cur.get('stop') or {}).get('by')
             for k in ('stop', 'unread', 'note', 'error', 'blind'):
                 cur.pop(k, None)
             self.d._over(cur, 'done' if done else 'stopped', now)
             cur.update(report=text, report_end=r.get('end') if text else None, stopped=now, seen_use=now)
+            if stop_by:
+                cur['stop_by'] = stop_by
             if not done:
                 cur['note'] = 'It was stopped before it finished. ' + ('The report is the last thing it wrote.' if text else "What it wrote last couldn't be read.")
         self._put(did, rec, over)

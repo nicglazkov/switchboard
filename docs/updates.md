@@ -22,8 +22,10 @@ The helper is the small program on each computer that reports its chats to the h
 
 ### Where updates come from {#where-updates-come-from}
 
-The app never contacts the internet for an update. It asks your home computer, and the home computer reads the
-newest release of [nicglazkov/switchboard](https://github.com/nicglazkov/switchboard/releases) on GitHub.
+By default, the app asks your home computer for updates, and the home computer reads the newest release of
+[nicglazkov/switchboard](https://github.com/nicglazkov/switchboard/releases) on GitHub. Builds configured with a
+direct update feed can also check that feed directly (sending a Switchboard desktop User-Agent and ordinary
+connection details, with no chat text or plan usage).
 
 <figure class="sb-fig" markdown="0">
 --8<-- "docs/diagrams/updates-flow.svg"
@@ -89,13 +91,13 @@ and click **Check now**. When there is a new version, **Update ready** appears a
 
 Click **Update ready**, then pick one:
 
-- **Restart to update** downloads the new version, installs it and opens Switchboard again.
-- **Install on quit** downloads the new version now and installs it the next time you quit.
-- **Later** closes the panel without downloading anything.
+- **Update and restart** downloads the new version, installs it and opens Switchboard again.
+- **Update on quit** downloads the new version now and installs it the next time you quit.
+- **Close** closes the panel without downloading anything.
 
 **What's new** in the same panel opens the release's notes. While the update is in progress, the label at the top
-of the window says **Downloading** with a percentage, **Installing** or **Installs on quit**. A download that was
-interrupted continues from where it stopped. **Don't install** cancels an update that is waiting for you to quit.
+of the window says **Downloading** with a percentage, **Installing** or **Updates on quit**. A download that was
+interrupted continues from where it stopped. **Cancel scheduled update** cancels an update that is waiting for you to quit.
 
 Your chats keep running during an update, because they run on their own computers and not in the app.
 
@@ -132,8 +134,8 @@ Updating by hand keeps your computers, settings and history.
     curl -fsSL https://github.com/nicglazkov/switchboard/releases/latest/download/get-server.sh | bash
     ```
 
-    For a home computer older than 0.8.11, **Settings**, **Server** shows this line under **This server needs one
-    update by hand**, with **Copy**. If you installed from a copy of the repository, you can get the new code and
+    For a home computer older than 0.8.11, **Settings**, **Server** shows this line under **Update this server manually**,
+    with **Copy command**. If you installed from a copy of the repository, you can get the new code and
     run `scripts/install/install-server.sh` again instead.
 
 === "Windows"
@@ -197,7 +199,7 @@ back to an older release.
 - The app: Switchboard keeps the old version until the new one has run for 20 seconds. If the new one crashes
   or won't start before then, the next launch puts the old one back and opens it. The app tells you once and
   doesn't offer that build again on its own. To try it anyway, open **Settings**, select **Updates**, and click
-  **Try it again**.
+  **Check for this version again**.
 - The home computer: Switchboard keeps the old version until the new one answers. If the new one hasn't
   answered after a minute, it puts the old one back and starts it again, and **Settings**, **Server** says what
   happened. **Update server** tries again. An update that fails before it starts installing, such as a download that
@@ -228,7 +230,7 @@ own update key, wherever the list comes from. See [Building and releasing](build
 
 ## Troubleshooting
 
-### Settings says "Couldn't look for a newer one"
+### Settings says "Couldn't check for server updates" or "Couldn't check for updates"
 
 The home computer couldn't reach GitHub or your download page, or the release has no list yet. The message says
 which.
@@ -243,14 +245,14 @@ The download or the install didn't finish, and the version you had is still in p
 1. Click **Update failed** to read why.
 2. If the message says Switchboard can't update itself where it is, move the app to a folder of your own, such as
    Applications on a Mac.
-3. Choose **Restart to update** again.
+3. Choose **Update and restart** again.
 
 ### The app says a version didn't start and the one before it was put back
 
 The new version crashed or didn't open in its first 20 seconds, so Switchboard went back to the old one.
 
 1. Keep using the version you have. The app offers the next release as usual.
-2. To try the same version once more, open **Settings**, select **Updates**, and click **Try it again**.
+2. To offer the same version once more, open **Settings**, select **Updates**, and click **Check for this version again**.
 3. If it fails again, report it. See [Get help](support.md).
 
 ### The server can't tell its version {#version-unknown}

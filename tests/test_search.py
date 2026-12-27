@@ -1,7 +1,7 @@
 """Search everything that was said (agent/sb.py rpc_search, server/features.py Search). Every chat here is made up."""
 import json, os, random, shutil, signal, stat, sys, unittest
 from pathlib import Path
-from tests.test_codex import SID_X
+from tests.test_codex import SID_X, SID_Y
 from tests.test_codex_chats import Chats, ev, meta
 from tests.helpers import sb_options
 from tests.test_rpc import NOW, _iso
@@ -391,6 +391,17 @@ class HelperSearch(SearchBase):
         self.sb.run_search_index(True)
         self.assertEqual(self.left('Marigold', SID_X), [])
 
+    def test_of_the_own_codex_only_what_switchboard_ran_is_found(self):
+        own = self.home / '.codex'
+        own.mkdir()
+        (own / 'signed-in-marker').write_text('')
+        self.sb.codex_default_look(NOW)
+        self.write([meta(SID_X, self.cwd), ev('user_message', 1, message='Marigold plans')], home=own)
+        self.write([meta(SID_Y, self.cwd), ev('user_message', 1, message='Marigold too')], SID_Y, home=own)
+        (self.sb.codex_state() / 'runs' / f'{1:020x}.json').write_text(json.dumps(
+            {'run': f'{1:020x}', 'sid': SID_X, 'account': 'codex-default', 'cwd': self.cwd, 'created': NOW, 'status': 'stopped'}))
+        self.assertEqual(self.sids('marigold'), [SID_X])
+
     def test_an_account_removed_with_its_folder_goes_right_away(self):
         self.write([meta(SID_X, self.cwd), ev('user_message', 1, message='Marigold plans')])
         self.assertEqual(self.sids('marigold'), [SID_X])
@@ -582,7 +593,7 @@ class ServerSearch(v.ServerBase):
         self.assertEqual(self.get(q='x')['missing'][0]['why'], 'old')
         self.app.fleet.state['tower']['online'] = False
         m = self.get(q='x')['missing'][0]
-        self.assertEqual((m['why'], m['text']), ('offline', f"{m['label']} is off or out of reach."))
+        self.assertEqual((m['why'], m['text']), ('offline', f"{m['label']} is offline. Reconnect it and search again."))
         self.extra = {'partial': True, 'left': 7, 'files': 9}
         self.assertEqual([(m['machine'], m['left']) for m in self.get(q='x')['reading']], [('desk', 7)])
         self.extra = {'off': True}

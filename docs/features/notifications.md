@@ -109,6 +109,48 @@ in the iPhone app.
 - **Hide text** leaves chat names and words out of phone notifications, so the lock screen only says that a chat
   needs you. The home computer can't tell if a phone is locked, so the text is left out when it's unlocked too.
   It also covers Live Activities that start after you turn it on.
+- **Notify me about sub-chats too** is off by default, also on existing installs after an update. While it is off,
+  sub-chats trigger no phone alert, desktop notification or badge when they ask, finish or get a message; they report to
+  their parent, and questions only you can answer still show quietly on the parent's row. By default, notifications fire
+  only when a chat you started cannot go on without you (**Questions** and **Held messages**); **Finished chats**,
+  **Finished tasks** and **Hard limit** start off for both new installs and existing installs where you never turned them on.
+- **Messages between chats** (`chat_notify`) is off by default, also after an update. While it is off, messages one chat
+  sends to another (dispatches, `tell_chat`, `tell_parent`, automatic reports to a parent, and chat/server `continue` or
+  `handover` messages) never trigger a push notification, desktop notification, Live Activity or alert entry. A message
+  you typed yourself that failed to arrive still alerts as before. Turning it on in **Settings**, **Notifications**
+  requires a second step (**Confirm, I want to enable** / **Cancel**); nothing is saved until you confirm.
+
+### API for apps (`chat_notify`, two-step confirmation)
+
+Apps (desktop and iPhone) read `chat_notify` (boolean; missing means `false`) from `GET /api/prefs`, `GET /api/sessions`
+(`prefs.chat_notify`), and `GET /api/alerts` (`settings.chat_notify`). Only a person's app request (`SwitchboardApp`,
+`SwitchboardDesktop`, or `SwitchboardAndroid` `User-Agent` with `X-Switchboard: 1`) can change it; any non-app caller
+(tools, chats, scripts, helpers) gets `403`.
+
+- **Turn on (requires explicit confirmation in the same request):**
+  - Request: `POST /api/prefs`
+    ```json
+    {"chat_notify": true, "chat_notify_confirm": true}
+    ```
+  - Success (`200`): full prefs JSON including `"chat_notify": true`.
+  - Without `"chat_notify_confirm": true` (`400`):
+    ```json
+    {"ok": false, "error": "Turning on \"Messages between chats\" requires explicit confirmation (chat_notify_confirm: true)."}
+    ```
+  - From a non-app caller (`403`):
+    ```json
+    {"ok": false, "error": "Only a person can change this, in the Switchboard app."}
+    ```
+- **Turn off (no confirmation required):**
+  - Request: `POST /api/prefs`
+    ```json
+    {"chat_notify": false}
+    ```
+  - Success (`200`): full prefs JSON including `"chat_notify": false`.
+- **UI flow for iPhone:** show a switch labeled **Messages between chats** with subtitle *"Off unless you turn it on.
+  Sends an alert each time one chat writes to another."* Tapping to turn it on reveals a second step with
+  **Confirm, I want to enable** and **Cancel**; do not send `POST /api/prefs` until the user taps **Confirm, I want to
+  enable**. Turning it off sends `{"chat_notify": false}` directly.
 
 You can also turn the desktop switch off from the command palette. Press ++cmd+k++ (++ctrl+k++ on Windows and
 Linux) and select **Turn off needs-you notifications**.

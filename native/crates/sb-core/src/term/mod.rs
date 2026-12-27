@@ -120,7 +120,8 @@ impl From<CoreError> for TermError {
     }
 }
 
-pub const NO_TERMINALS: &str = "This Switchboard server doesn't have terminals yet.";
+pub const NO_TERMINALS: &str =
+    "This home computer doesn't support terminals. Check that the Switchboard hub is installed and running.";
 
 /// Reads a /api/term reply. `base` is the server that answered ("http://192.0.2.10:8130"); a relative `ws`
 /// is completed with its host and the hub port.
@@ -139,7 +140,9 @@ pub fn parse_ticket(status: u16, body: &[u8], base: &str, req: &TermRequest) -> 
         {
             return Err(TermError::Core(CoreError::Server { status, message: NO_TERMINALS.into() }));
         }
-        let message = r.error.unwrap_or_else(|| format!("Request failed ({status})"));
+        let message = r.error.unwrap_or_else(|| {
+            format!("Couldn't open the terminal. The server returned {status}. Check the connection and try again.")
+        });
         return Err(TermError::Core(CoreError::Server { status, message }));
     }
     let r = reply.ok_or_else(|| TermError::Core(CoreError::Bad("Unexpected reply from /api/term".into())))?;
@@ -159,8 +162,8 @@ pub fn parse_ticket(status: u16, body: &[u8], base: &str, req: &TermRequest) -> 
 fn default_need_message(need: Need) -> &'static str {
     match need {
         Need::Resume => "This chat is asleep.",
-        Need::Terminal => "This chat is open in a terminal on its computer, so you can't open it here.",
-        Need::Offline => "That computer is offline.",
+        Need::Terminal => "This chat is already open in a terminal on its computer. Reply there.",
+        Need::Offline => "The computer is offline. Reconnect it and try again.",
     }
 }
 

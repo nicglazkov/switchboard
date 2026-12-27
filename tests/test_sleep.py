@@ -48,7 +48,7 @@ class OffersTest(unittest.TestCase):
     def pick(self, *a, **kw):
         out, why = sleep_mod.offers(*a, **kw)
         self.assertEqual(sum(o['recommended'] for o in out), 1 if out else 0)
-        self.assertTrue(why and len(why) < 100 and '\u2014' not in why, why)
+        self.assertTrue(why and len(why) < 130 and '\u2014' not in why, why)
         return next((o['how'] for o in out if o['recommended']), None), [o['how'] for o in out], why
 
     def test_what_is_recommended(self):
@@ -360,7 +360,7 @@ class WakeTest(unittest.TestCase):
         app = self.asleep()
         r = self.ask(app)
         self.assertEqual((r['asleep'], r['recommend'], [o['label'] for o in r['offers']], r['question']),
-                         (True, 'summary', ['Yes', 'Yes, from a summary'], 'This chat is asleep. Do you want to start it?'))
+                         (True, 'summary', ['Resume', 'Start fresh'], 'This chat is asleep. How would you like to continue?'))
         self.assertTrue(r['message_wakes'])
         self.assertEqual(app.jobs, {}, 'asking starts nothing')
 
@@ -442,7 +442,20 @@ class WakeTest(unittest.TestCase):
         app.fleet.state['desk']['online'] = False
         r = self.ask(app)
         self.assertEqual((r['offers'], r['message_wakes']), ([], False))
-        self.assertIn("can't be reached", r['why'])
+        self.assertIn('offline', r['why'])
+
+    def test_while_nobody_can_tell_what_runs_a_message_is_held(self):
+        for agent in ('claude', 'codex', fleet.AGY):
+            app = self.asleep(agent=agent)
+            app.fleet.state['desk']['agents_ok'] = False
+            r = self.ask(app)
+            self.assertEqual((r['asleep'], r['offers'], r['message_wakes']), (True, [], False), agent)
+            self.assertIn("couldn't check whether this chat is running", r['why'])
+            with self.assertRaises(server.HttpError) as cm:
+                self.ask(app, how='whole')
+            self.assertEqual((cm.exception.code, app.jobs), (409, {}))
+            app.fleet.state['desk']['agents_ok'] = True
+            self.assertTrue(self.ask(app)['message_wakes'], agent)
 
     def test_bad_requests(self):
         app = self.asleep()
@@ -463,13 +476,12 @@ class WakeTest(unittest.TestCase):
                 self.assertEqual(self.ask(app, how='whole')['job'] if agent != fleet.AGY else self.ask(app)['job'], r['job'], 'a click then is no second start')
                 self.assertEqual(app.message({'machine': 'desk', 'sid': sid(1), 'text': 'Go on', 'id': 'message-1'}, None, '127.0.0.1')['job'], r['job'])
 
-    def test_a_running_codex_chat_still_takes_none(self):
+    def test_a_running_codex_chat_takes_it_when_its_turn_is_over(self):
         app = self.asleep(agent='codex')
         self.m.sessions['desk'][0]['status'] = 'idle'
         app.fleet.poll()
-        with self.assertRaises(server.HttpError) as cm:
-            app.message({'machine': 'desk', 'sid': sid(1), 'text': 'Go on'}, None, '127.0.0.1')
-        self.assertEqual(cm.exception.code, 409)
+        plan = app.jobs[app.message({'machine': 'desk', 'sid': sid(1), 'text': 'Go on'}, None, '127.0.0.1')['job']]['plan']
+        self.assertEqual((plan['wait_idle'], plan['req']['verb'], plan['req']['prompt']), (True, 'resume', 'Go on'))
 
     def test_a_message_waits_for_a_start_that_was_clicked(self):
         app = self.asleep()

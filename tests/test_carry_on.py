@@ -89,6 +89,7 @@ class Base(unittest.TestCase):
         clock = lambda: self.now[0]  # noqa: E731
         app = server.App(fleet.Fleet(MACH, self.f, clock=clock), state_dir=self.state, web_dir=self.state, sleep=lambda s: None, poll_every=0,
                          retry_waits=(0, 0), cfg_dir=self.cfg, pusher=lambda *a: self.pushes.append(a), clock=clock)
+        app.set_prefs({'notify': {'jobs': True}})
         app._refresh_soon = app._poll_soon = lambda *a, **k: None
         app.carry_on()
         app.fleet.poll()

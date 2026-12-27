@@ -45,6 +45,7 @@ class ServerJobTest(unittest.TestCase):
         self.state = state or Path(mkdtemp())
         app = job_app(fleet.Fleet(MACH, self.m), state_dir=self.state, web_dir=self.state, pusher=lambda *a: self.pushes.append(a[:3]),
                       sleep=lambda s: None, poll_every=0, retry_waits=(0, 0))
+        app.set_prefs({'notify': {'jobs': True}})
         app._refresh_soon = lambda *a, **k: None
         app.fleet.poll()
         app.carry_on()
@@ -272,7 +273,7 @@ class CompactTest(unittest.TestCase):
         app.feat.threads.record(f'desk/{SID}', f'desk/{OLD}', 'fresh')
         with self.assertRaises(server.HttpError) as e:
             app.post('/api/compact', {'machine': 'desk', 'sid': SID})
-        self.assertIn('Desk needs the Switchboard update', str(e.exception))
+        self.assertIn('Update Switchboard on Desk', str(e.exception))
 
 
 class Lost(Machine):
@@ -775,7 +776,7 @@ class AddUpTest(unittest.TestCase):
             until(lambda: pushes, 'the notification')
             if self.move in asks:
                 self.assertIn(words, pushes[0][1])
-                self.assertEqual(pushes[0][0], "Continue didn't finish")
+                self.assertEqual(pushes[0][0], "Couldn't continue on the other computer")
             else:  # its title says it, and it isn't told twice
                 self.assertEqual(pushes[0][0], 'Message may not have been sent' if answer in (boom, lost) else "Message wasn't sent", (verb, answer))
                 self.assertNotIn('Your message', pushes[0][1])
@@ -841,7 +842,7 @@ class AddUpTest(unittest.TestCase):
         self.m.script = ['idle']
         j = self.wait(self.app, a['job'])
         self.assertNotIn('computer', next(c for c in self.m.calls if c['verb'] == 'start'))
-        self.assertIn("Computer use isn't available on Tower", j['note'])
+        self.assertIn('Computer use is unavailable on Tower', j['note'])
 
 
 class WaitRestartTest(unittest.TestCase):
@@ -862,6 +863,7 @@ class WaitRestartTest(unittest.TestCase):
         self.m, self.pushes = Working(script), []
         app = job_app(fleet.Fleet(MACH, self.m), state_dir=st, web_dir=st, pusher=lambda *a: self.pushes.append(a[:3]),
                       sleep=lambda s: time.sleep(0.005), poll_every=0, retry_waits=(0, 0))  # not polled yet, as in main
+        app.set_prefs({'notify': {'jobs': True}})
         app._refresh_soon = lambda *a, **k: None
         if carry_on:
             app.carry_on()

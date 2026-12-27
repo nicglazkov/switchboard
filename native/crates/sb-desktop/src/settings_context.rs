@@ -230,7 +230,7 @@ impl ContextPage {
                                             .text_size(px(13.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(t.ink)
-                                            .child(ui::line("Compact long chats at")),
+                                            .child(ui::line("Summarize older messages at")),
                                     )
                                     .child(name),
                             )
@@ -273,9 +273,9 @@ impl ContextPage {
 
     fn machines(&self, t: &Theme, choice: Choice) -> AnyElement {
         let rows: Vec<AnyElement> = match &self.machines {
-            None => vec![ui::loading(t, "st-cx-load", "Asking each computer").into_any_element()],
+            None => vec![ui::loading(t, "st-cx-load", "Checking each computer's settings").into_any_element()],
             Some(Err(e)) => vec![
-                ui::wrap(format!("The computers couldn't be read: {e}"))
+                ui::wrap(format!("Couldn't check your computers' settings. {e} Reopen this page to try again."))
                     .text_size(px(12.5))
                     .text_color(t.faint)
                     .into_any_element(),
@@ -291,9 +291,7 @@ impl ContextPage {
         SettingsView::group(
             t,
             "On each computer",
-            Some(
-                "Switchboard sets the value only on computers where you haven't chosen a compact window yourself, and it only changes or removes what it wrote.",
-            ),
+            Some("Switchboard leaves your own limits alone. It changes or removes only the value it added."),
             rows,
         )
     }
@@ -305,7 +303,8 @@ impl ContextPage {
                 t,
                 "info",
                 "This server can't set this yet",
-                "Update the server to choose where long chats are compacted. Until then every computer keeps what its own Claude Code settings say.",
+                "Update the server to choose a context window. Until then, each computer keeps its own Claude Code \
+                 settings.",
                 None,
             )
             .into_any_element();
@@ -327,13 +326,18 @@ impl ContextPage {
                 t,
                 "info",
                 "This server only knows 300k",
-                "It's older than this app, so it can compact long chats at 300k or leave Claude Code's default, with nothing in between. Update the server to pick another value.",
+                "This server supports 300k tokens or Claude Code's default. Update the server to choose another size.",
                 None,
             ))
             .child(
-                div().rounded(px(ui::R_CARD)).border_1().border_color(t.line).bg(t.bg).px(px(14.)).py(px(11.)).child(
-                    ui::option_row(t, o.label.clone(), o.explain.clone(), o.off.clone(), sw.into_any_element()),
-                ),
+                div()
+                    .rounded(px(ui::R_CARD))
+                    .border_1()
+                    .border_color(t.line)
+                    .bg(t.bg)
+                    .px(px(14.))
+                    .py(px(11.))
+                    .child(ui::option_row(t, o.label.clone(), o.explain.clone(), o.off.clone(), sw.into_any_element())),
             )
             .into_any_element()
     }
@@ -345,7 +349,7 @@ impl Render for ContextPage {
         let head = SettingsView::head(
             &t,
             "Context window",
-            "How much of a long chat Claude Code keeps word for word before it compacts it, which replaces the older part with a summary. This one setting covers every computer and every model.",
+            "Choose when Claude Code summarizes older messages. Smaller model limits and your own settings still apply.",
         );
         let Some(prefs) = self.app.read(cx).prefs.clone() else {
             let load = ui::loading(&t, "st-cx-prefs", "Reading your choice from the server");
@@ -385,8 +389,8 @@ impl Render for ContextPage {
             .collect();
         div().child(head).child(self.card(&t, shown)).child(self.machines(&t, choice)).child(SettingsView::group(
             &t,
-            "Follows from this",
-            Some("These follow the slider, chat by chat. You don't set them separately."),
+            "What changes with this limit",
+            Some("These values change with the slider. Each chat also uses its model's limit."),
             follows,
         ))
     }

@@ -174,9 +174,9 @@ class ServerTest(unittest.TestCase):
         self.assertIsNotNone(self.f.usage()['week']['pace'])
         s = self.poll(NOW, desk={'limits': lim(50, NOW - 2 * DAY)})
         self.assertEqual((s['seven_day'], s['week_projected']), (50, None))
-        self.assertEqual(notes.pick([], s, NOW)['text'], 'Your usage numbers are from 2 days ago. New ones come only with a reply, because no computer here can ask for a usage report.')
+        self.assertEqual(notes.pick([], s, NOW)['text'], 'Usage was last updated 2 days ago. New ones come only with a reply, because no computer here can ask for a usage report.')
         away = notes.pick([], self.poll(NOW, desk={'limits': lim(50, NOW - 2 * DAY), 'account': rep(None, error='Not signed in.'), 'features': ['account_usage']}), NOW)
-        self.assertEqual(away['text'], 'Your usage numbers are from 2 days ago. The last try to get new ones failed: Not signed in.')
+        self.assertEqual(away['text'], 'Usage was last updated 2 days ago. The last try to get new ones failed: Not signed in.')
         u = self.f.usage()
         self.assertEqual((u['week']['pct'], u['week']['pace'], u['days'][-1]['used']), (50, None, None))
 
@@ -352,7 +352,7 @@ class TextTest(unittest.TestCase):
 
     def test_the_note_counts_the_shortfall_from_the_reset(self):
         sm = {'seven_day': 50, 'seven_day_reset': NOW + DAY, 'week_projected': 200, 'week_since': NOW - DAY / 3}
-        self.assertIn("run out 16 h before the week resets", notes.pick([], sm, NOW)['text'])
+        self.assertIn('reach your weekly limit 16 h before it resets', notes.pick([], sm, NOW)['text'])
 
 
 if __name__ == '__main__':

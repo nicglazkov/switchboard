@@ -169,8 +169,10 @@ pub struct Item {
     pub rev: serde_json::Value,
 }
 
-pub const CUT: &str = "A secret was left out, so this can't be copied. The reply has the steps.";
-pub const UNSEEN: &str = "This has characters in it that can't be seen, so it can't be copied.";
+pub const CUT: &str =
+    "Switchboard removed a secret from this command. Follow the steps in the chat instead of copying it.";
+pub const UNSEEN: &str =
+    "This command contains hidden characters. Switchboard won't copy it. Review the original reply.";
 
 impl Item {
     /// None for one this app can't make sense of: no text, or a state it doesn't know.

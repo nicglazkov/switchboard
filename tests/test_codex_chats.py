@@ -247,6 +247,29 @@ class HistoryTest(Chats):
         import options
         self.assertFalse(options.migrate({}, True)[0]['setup_own_codex'])  # an update never turns it on
 
+    def test_of_the_own_codex_only_what_switchboard_ran_is_the_accounts(self):
+        own = self.home / '.codex'
+        own.mkdir()
+        (own / 'signed-in-marker').write_text('')
+        self.sb.codex_default_look(NOW)
+        self.write([meta(SID_X, self.cwd), ev('user_message', message='Ours')], SID_X, own)
+        self.write([meta(SID_Y, self.cwd), ev('user_message', message='Mine')], SID_Y, own)
+        run = self.sb.codex_state() / 'runs' / f'{1:020x}.json'
+        run.write_text(json.dumps({'run': f'{1:020x}', 'sid': SID_X, 'account': 'codex-default', 'cwd': self.cwd, 'created': NOW - 99, 'ended': NOW - 60, 'status': 'stopped'}))
+        for gone in (False, True):
+            if gone:  # its record goes after a month, and it is still known
+                self.sb.codex_prune(NOW + self.sb.CODEX_KEEP_S + 1)
+                self.assertFalse(run.exists())
+            for on in (False, True):
+                sb_options(self.sb, setup_own_codex=on)
+                with self.subTest(gone=gone, on=on):
+                    self.assertEqual({k: r['account'] for k, r in self.browse().items()},
+                                     {SID_X: 'codex-default', **({SID_Y: None} if on else {})})
+                    self.rpc('transcript', SID_X)
+                    self.rpc('transcript', SID_Y, ok=on)
+                    if on:
+                        self.assertIn('codex resume', self.rpc('resume', SID_Y, ok=False)['error'])
+
     def test_two_folders_linked_to_one_place_stay_out_too(self):
         """~/.codex/sessions and an account's sessions can both be links to one synced folder."""
         synced, own, acct = self.root / 'synced', self.home / '.codex', self.chome('personal')

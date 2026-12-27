@@ -258,7 +258,7 @@ impl BoardView {
             .ml(px(-6.))
             .max_w_full()
             .text_size(px(12.5))
-            .child(ui::line(format!("All sub-chats of {}", name.unwrap_or_default())))
+            .child(ui::line(format!("Sub-chats of {}", name.unwrap_or_default())))
             .on_click(c.cx.listener(|this, _: &ClickEvent, window, cx| this.sub_list_back(window, cx)))
             .into_any_element()
     }
@@ -356,11 +356,11 @@ impl BoardView {
         let shown = rows.len();
         let body = if rows.is_empty() {
             let why = match (find.trim().is_empty(), l.filter) {
-                (false, _) => "No sub-chat matches.",
-                (_, SubFilter::Need) => "None of them needs you.",
-                (_, SubFilter::Working) => "None of them is working.",
-                (_, SubFilter::Done) => "None of them is done.",
-                _ => "No sub-chats.",
+                (false, _) => "No matching sub-chats. Try fewer words or clear a filter.",
+                (_, SubFilter::Need) => "No sub-chats need an answer.",
+                (_, SubFilter::Working) => "No sub-chats are working.",
+                (_, SubFilter::Done) => "No sub-chats have finished.",
+                _ => "No sub-chats yet. Open Models and sub-chats to start one.",
             };
             div().flex_1().px(px(20.)).pt(px(10.)).text_size(px(13.)).text_color(t.dim).child(why).into_any_element()
         } else {
@@ -404,7 +404,7 @@ impl BoardView {
         // A screen reader finds the search here: the field has no role of its own, and only what's inside the thing with
         // the keyboard can be the row it reads. (The same handle twice, but one stop for Tab.)
         let keys = gpui::Focusable::focus_handle(self.sub_find.read(c.cx), c.cx).tab_stop(false);
-        let shown = format!("{}, {}", l.filter.name(), sb_core::board::subs_line(shown, 0, 0));
+        let shown = format!("{}, {}", l.filter.name(), sb_core::board::subs_line(shown, 0, 0, 0));
         let finder = div()
             .id("sl-find")
             .role(Role::EditableComboBox)

@@ -110,7 +110,7 @@ class DispatchServer(unittest.TestCase):
         self.assertEqual(app.get(f'/api/dispatch/{r["id"]}')['state'], 'working')
         self.f.row.update(status='waiting', ctx=9000)
         app.fleet.poll()
-        self.assertIn('Waiting for an answer', app.get(f'/api/dispatch/{r["id"]}')['note'])
+        self.assertIn('Waiting at a prompt on', app.get(f'/api/dispatch/{r["id"]}')['note'])
         self.f.row.update(status='idle', ctx=21000)
         app.fleet.poll()
         d = self.until(r['id'], 'done')
@@ -380,8 +380,8 @@ class DispatchServer(unittest.TestCase):
     def test_a_missing_chat_that_waits_for_a_permission_is_not_done(self):
         app, did = self.missing()
         for busy, state, note in (({'live': False}, 'working', "It isn't in Desk's list"),  # an older helper: no status
-                                  ({'live': False, 'status': 'waiting', 'state': 'blocked'}, 'asked', 'Waiting for an answer'),
-                                  ({'live': False}, 'asked', 'Waiting for an answer'),
+                                  ({'live': False, 'status': 'waiting', 'state': 'blocked'}, 'asked', 'Waiting at a prompt on'),
+                                  ({'live': False}, 'asked', 'Waiting at a prompt on'),
                                   ({'live': True, 'summary': 'Claude is still replying.'}, 'working', 'still replying')):
             self.f.busy = busy
             app.feat.dispatch.after_poll()
@@ -487,6 +487,14 @@ class Report(unittest.TestCase):
             tp = write_transcript(tmp, [user('2026-10-12T10:00:00Z', 'go'), last])
             sb.find_session = lambda sid: (tp, None)
             self.assertIs(sb.rpc_report({'sid': CHILD})['open'], is_open)
+        typed = [user('2026-10-12T10:02:00Z', '<bash-input>ls</bash-input>'),
+                 user('2026-10-12T10:02:01Z', '<bash-stdout>a.txt</bash-stdout><bash-stderr></bash-stderr>')]
+        for stop, origin, is_open in (('end_turn', None, False), ('tool_use', None, True), ('end_turn', 'human', True)):  # (#938)
+            last['message']['stop_reason'] = stop
+            typed[1].update({'turnOrigin': origin} if origin else {})  # Claude answers this one by itself
+            for n in (1, 2):
+                tp = write_transcript(tmp, [user('2026-10-12T10:00:00Z', 'go'), last] + typed[:n])
+                self.assertIs(sb.rpc_report({'sid': CHILD})['open'], is_open if n == 2 else stop == 'tool_use', (stop, origin, n))
         tp = write_transcript(tmp, [user('2026-10-12T10:00:00Z', 'go'), assistant('2026-10-12T10:01:00Z', 'x' * 30_000 + ' Merge it?')])
         self.assertTrue(sb.rpc_report({'sid': CHILD})['end'].endswith('Merge it?'), 'the end of a long report is kept')
 
@@ -506,7 +514,7 @@ class Mcp(unittest.TestCase):
         self.assertIn('tools', r['result']['capabilities'])
         self.assertIsNone(self.sb.mcp_handle({'jsonrpc': '2.0', 'method': 'notifications/initialized'}))
         names = [t['name'] for t in self.rpc('tools/list')['result']['tools']]
-        self.assertEqual(names, ['machines', 'run_on', 'start_chat', 'tell_chat', 'check', 'tasks', 'stop_task', 'user_todo', 'continue_on', 'computer_use', 'publish_tool', 'library', 'usage'])
+        self.assertEqual(names, ['machines', 'run_on', 'start_chat', 'tell_chat', 'tell_parent', 'check', 'tasks', 'stop_task', 'user_todo', 'continue_on', 'computer_use', 'publish_tool', 'library', 'usage'])
         self.assertEqual(self.rpc('ping')['result'], {})
         self.assertEqual(self.rpc('nope')['error']['code'], -32601)
         self.assertEqual(self.rpc('tools/call', {'name': 'rm_rf'})['error']['code'], -32602)
@@ -655,6 +663,31 @@ class Mcp(unittest.TestCase):
         out, bad = self.sb.mcp_tool('continue_on', {'machine': 'laptop'}, call=call, me='desk')
         self.assertIn('Could not tell which chat', out['error'])
 
+    def test_continue_on_busy_does_not_tell_agent_to_stop(self):
+        def call(*args):
+            return {'ok': False, 'need': 'busy', 'error': 'Still working'}
+        result, bad = self.sb.mcp_tool('continue_on', {'machine': 'laptop', 'mode': 'whole'},
+                                       call=call, me='desk', sid=FROM)
+        self.assertTrue(bad)
+        self.assertEqual(result, {'error': 'Still working'})
+
+    def test_continue_on_accepts_mode_summary_or_whole(self):
+        sent = []
+
+        def call(method, path, body=None):
+            sent.append((method, path, body))
+            if path == '/api/caps':
+                return {}
+            return {'ok': True, 'job': 's-0123456789ab', 'machine': 'server'}
+        out, bad = self.sb.mcp_tool('continue_on', {'machine': 'laptop', 'mode': 'whole'}, call=call, me='desk', sid=FROM)
+        self.assertFalse(bad)
+        self.assertEqual(sent[-1][2]['mode'], 'whole')
+        self.assertEqual(out['mode'], 'whole')
+        self.assertIn('whole chat', out['note'])
+        out_bad, is_err = self.sb.mcp_tool('continue_on', {'machine': 'laptop', 'mode': 'partial'}, call=call, me='desk', sid=FROM)
+        self.assertTrue(is_err)
+        self.assertIn('summary', out_bad['error'])
+
     def test_which_chat_this_is(self):
         sb = self.sb
         self.assertEqual(sb.my_session({'CLAUDE_SESSION_ID': FROM}), FROM)
@@ -711,7 +744,7 @@ class Mcp(unittest.TestCase):
         got = {r['id']: r for r in map(json.loads, p.stdout.splitlines())}
         self.assertEqual(sorted(got), [1, 2, 3])
         self.assertEqual(got[1]['result']['protocolVersion'], '2025-06-18')
-        self.assertEqual(len(got[2]['result']['tools']), 13)
+        self.assertEqual(len(got[2]['result']['tools']), 14)
         self.assertTrue(got[3]['result']['isError'])
         self.assertEqual(p.stderr, '')
 

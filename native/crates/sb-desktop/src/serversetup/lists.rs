@@ -447,7 +447,7 @@ impl BoardView {
                 if let Some(f) = field {
                     f.sent = None;
                 }
-                let why = format!("The name \"{name}\" wasn't saved. {e}");
+                let why = format!("Couldn't save the name \"{name}\". {e} Check the connection and try again.");
                 s.wrong.retain(|w| w.of != *of);
                 s.wrong.push(Wrong { of: of.clone(), name: name.into(), why: why.clone() });
                 self.app.update(cx, |a, cx| {
@@ -515,25 +515,24 @@ impl BoardView {
                 .flex()
                 .flex_col()
                 .gap(px(8.))
-                .child(div().text_size(px(13.)).text_color(t.ink2).child("Its name on your board"))
+                .child(div().text_size(px(13.)).text_color(t.ink2).child("Name on the board"))
                 .child(div().flex().child(self.name_box(
                     c,
                     s,
                     &Of::Computer(m.name.clone()),
                     &m.label,
-                    "This computer's name on your board".into(),
+                    "This computer's name on the board".into(),
                 )))
                 .children(Self::said_err(&t, s, c.app))
                 .into_any_element(),
-            None => {
-                ui::loading(&t, "setup-home-load", "Waiting for the server to list this computer").into_any_element()
-            }
+            None => ui::loading(&t, "setup-home-load", "Waiting for this computer to appear on the board")
+                .into_any_element(),
         };
-        let next = main_btn(&t, "setup-home-next", "Continue")
+        let next = main_btn(&t, "setup-home-next", "Choose optional settings")
             .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| this.open_options(cx)));
         Strip {
-            title: "This computer is home".into(),
-            sub: "Your chats are kept here, and your phone and other computers can connect to it now.".into(),
+            title: "This is your home computer".into(),
+            sub: "The server is running. Your other computers and phones can now connect to it.".into(),
             body: Some(body),
             buttons: vec![next.into_any_element()],
             ..Default::default()
@@ -554,13 +553,13 @@ impl BoardView {
         let cards = div().grid().grid_cols(agy::across(cards.len(), w)).items_start().gap(px(agy::GAP)).children(cards);
         Strip {
             title: "Which agents do you use?".into(),
-            sub: "Set up as many accounts as you like. A sign-in opens the agent's own window, and Switchboard never \
-                  sees your password."
+            sub: "Set up the agents you use on this computer. When you sign in, follow the agent's instructions in \
+                  the terminal or browser. You can add more accounts later."
                 .into(),
             wide: true,
             hint: Some(match ready {
-                0 => "None yet. You can do this later in Accounts.".into(),
-                n => format!("{} ready", count(n, "account", "accounts")),
+                0 => "No accounts set up yet. You can add one later in Accounts.".into(),
+                n => format!("{n} ready"),
             }),
             body: Some(
                 div()
@@ -572,14 +571,20 @@ impl BoardView {
                     .when(c.app.snap.machines.len() > 1, |d| {
                         let many =
                             |_: &ClickEvent, _: &mut Window, cx: &mut App| crate::agents_win::open(None, None, cx);
-                        let text = "Set up an agent on several computers";
+                        let text = "Install & sign in on your other computers";
                         d.child(div().flex().child(ui::link(&t, "setup-acct-many", text).on_click(many)))
                     })
                     .into_any_element(),
             ),
             buttons: vec![
                 self.back(c, s),
-                self.to(c, "setup-acct-next", if ready > 0 { "Continue" } else { "Do this later" }, Page::Phone, true),
+                self.to(
+                    c,
+                    "setup-acct-next",
+                    if ready > 0 { "Continue to phones" } else { "Skip agent setup" },
+                    Page::Phone,
+                    true,
+                ),
             ],
         }
     }
@@ -589,8 +594,12 @@ impl BoardView {
         let here = Self::here_name(app)?;
         // (a new try goes to the end)
         match &app.sign_ins.iter().rfind(|x| x.machine == here && x.agent == agent)?.state {
-            SignInState::Failed(e) if e == UNFINISHED => Some(("The sign-in didn't finish.".into(), false)),
-            SignInState::Failed(e) => Some((format!("The sign-in couldn't start. {e}"), true)),
+            SignInState::Failed(e) if e == UNFINISHED => {
+                Some(("Sign-in didn't finish. Choose Sign in to try again.".into(), false))
+            }
+            SignInState::Failed(e) => {
+                Some((format!("Couldn't start sign-in. {e} Check that the agent opens, then try again."), true))
+            }
             _ => None,
         }
     }
@@ -605,32 +614,38 @@ impl BoardView {
             && (c.app.setup_checking(&here, agent) || c.app.told.get(&here) == Some(&Told::Asking));
         let off = c.app.snap.machine(&here).is_some_and(|m| m.is_offline());
         let label = match (&next, mine.is_empty()) {
-            (Next::Install(Some(_)), _) if opening => "Opening",
-            (Next::Install(Some(_)), _) if tab => "In progress",
+            (Next::Install(Some(_)), _) if opening => "Opening terminal",
+            (Next::Install(Some(_)), _) if tab => "Running installer",
             _ if checking => "Checking",
             (Next::Install(Some(_)), _) if c.app.setup_asks(&here, agent).is_some() => Op::Install.anyway(),
             (Next::Install(Some(_)), _) => Op::Install.label(),
-            (Next::Install(None), _) => "How to install",
+            (Next::Install(None), _) => "Open installation instructions",
             (Next::Window, _) => "Open Accounts",
-            (Next::Update, _) => "How to update",
+            (Next::Update, _) => "Open update instructions",
             (Next::Look, _) => "Checking",
             (Next::Unsure | Next::Ask(_) | Next::Never, _) => "Check again",
-            (_, true) => "Set up",
-            (_, false) => "Add another",
+            (Next::SignIn(_), _) => "Sign in",
+            (_, _) => "Add account and sign in",
         };
         let how = match (&next, agent) {
-            (Next::Install(Some(_)), _) if tab => Some("Finish in the window that opened."),
-            (Next::Install(_), _) => Some("It isn't on this computer yet."),
-            (Next::Never, _) => Some("Switchboard can't run it on this kind of computer yet."),
+            (Next::Install(Some(_)), _) if tab => Some("Finish the installation in the terminal tab."),
+            (Next::Install(_), _) => Some("This agent isn't installed on this computer."),
+            (Next::Never, _) => Some(
+                "Switchboard can't run Codex chats on Windows yet. You can use Codex in a terminal on this computer.",
+            ),
             (Next::Ask(_) | Next::Unsure, _) if off => {
-                Some("This computer shows as offline, so Switchboard couldn't tell whether it's here.")
+                Some("This computer is offline. Reconnect it, then check again to see whether the agent is installed.")
             }
-            (Next::Ask(true), _) => Some("It's on this computer, but it didn't answer in time."),
-            (Next::Ask(false), _) => Some("Switchboard couldn't tell whether it's on this computer."),
-            (Next::Update, _) => Some("The Switchboard helper on this computer needs an update first."),
+            (Next::Ask(true), _) => {
+                Some("The agent is installed but didn't respond in time. Wait a moment and check again.")
+            }
+            (Next::Ask(false), _) => Some(
+                "Switchboard couldn't check whether the agent is installed. Check again or open the installation instructions.",
+            ),
+            (Next::Update, _) => Some("Update the Switchboard helper on this computer, then check again."),
             (Next::Look, _) => Some("Checking whether you're signed in."),
             (Next::Unsure, _) => {
-                Some("Switchboard couldn't tell whether you're signed in here. It may not be installed yet.")
+                Some("Switchboard couldn't check your sign-in. Check that the agent is installed, then try again.")
             }
             _ if !mine.is_empty() => None,
             (_, Agent::Codex) => Some("Uses a ChatGPT plan or an API key."),
@@ -645,8 +660,8 @@ impl BoardView {
             || failed.as_ref().is_some_and(|f| f.1);
         let help = help.then(|| {
             let id = format!("setup-help-{}", agent.key());
-            let b = named(ui::line_btn(&t, gpui::ElementId::from(id.clone()), 30.), "How to install")
-                .aria_label(format!("How to install {}", agent.name()))
+            let b = named(ui::line_btn(&t, gpui::ElementId::from(id.clone()), 30.), "Open installation instructions")
+                .aria_label(format!("Open installation instructions for {}", agent.name()))
                 .on_click(move |_: &ClickEvent, _, cx| crate::state::open_link(cx, agent.install_url()));
             div().flex().child(Self::seen(c, s, &id, b))
         });
@@ -658,7 +673,7 @@ impl BoardView {
             .px(px(14.))
             .aria_label(format!("{label}, {}", agent.name()))
             .when(busy, |b| b.opacity(0.45).cursor_default())
-            .when(open, |b| b.aria_description("Not while another sign-in waits"))
+            .when(open, |b| b.aria_description("Finish or cancel the current sign-in first."))
             .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
                 if !busy {
                     this.setup_sign_in(agent, cx)
@@ -673,7 +688,44 @@ impl BoardView {
             .children(command.map(|cmd| Self::runs(&t, cmd)))
             .children(failed.map(|f| ui::wrap(f.0).text_size(px(12.5)).text_color(t.bad)))
             .children(help)
+            .children(self.setup_never_ask(c, agent))
             .into_any_element()
+    }
+
+    /// One line with a switch on the sign-in screen: "Never ask me before using <provider>".
+    pub(super) fn setup_never_ask(&self, c: &Ctx, agent: Agent) -> Option<AnyElement> {
+        let t = c.t;
+        let on = c.app.never_ask_for(agent)?;
+        let label = format!("Never ask me before using {}", agent.name());
+        let note = format!("Sub-chats with {} can run any command and change any file without asking.", agent.name());
+        let sw = ui::switch(&t, gpui::ElementId::from(format!("setup-na-{}", agent.key())), on, false)
+            .role(Role::Switch)
+            .aria_label(label.clone())
+            .aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False })
+            .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.app.update(cx, |s, cx| s.set_never_ask(agent, !on, cx));
+            }));
+        Some(
+            div()
+                .pt(px(6.))
+                .border_t_1()
+                .border_color(t.line)
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(div().text_size(px(12.5)).text_color(t.ink).child(label))
+                        .child(ui::wrap(note).text_size(px(11.5)).line_height(relative(1.35)).text_color(t.dim)),
+                )
+                .child(sw)
+                .into_any_element(),
+        )
     }
 
     /// The command that an agent's button runs.
@@ -682,7 +734,7 @@ impl BoardView {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(ui::wrap("The button runs this in a window you see:").text_size(px(12.5)).text_color(t.ink2))
+            .child(ui::wrap("This command will run in a terminal you can see.").text_size(px(12.5)).text_color(t.ink2))
             .child(ui::wrap(command).font_family(NUM).text_size(px(12.)).text_color(t.ink2))
     }
 
@@ -724,9 +776,9 @@ impl BoardView {
         let waiting = c.app.sign_in_waiting(&here, &a.id);
         let ready = Self::ready(a, st);
         let said = match st {
-            _ if waiting => "Finish in the window that opened",
+            _ if waiting => "Finish signing in in the terminal or browser",
             State::Unknown if a.api_key => "Uses an API key",
-            State::Unknown => "Not known yet",
+            State::Unknown => "Sign-in status unknown",
             _ => st.word(),
         };
         let small = |id: &str, label: &'static str| {
@@ -741,17 +793,19 @@ impl BoardView {
         let id = a.id.clone();
         let made = s.made.contains(&a.id);
         let cancel = (waiting || (made && !ready)).then(|| {
-            small("cancel", if waiting { "Cancel" } else { "Remove" })
+            small("cancel", if waiting { "Stop waiting" } else { "Remove account" })
                 .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| this.cancel_sign_in(&id, cx)))
         });
         let busy = c.app.sign_in_open(&here);
         let again = (*st == State::SignedOut && !waiting && there).then(|| {
             let a = a.clone();
             small("again", "Sign in")
-                .when(busy, |b| b.opacity(0.45).cursor_default().aria_description("Not while another sign-in waits"))
+                .when(busy, |b| {
+                    b.opacity(0.45).cursor_default().aria_description("Finish or cancel the current sign-in first.")
+                })
                 .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| this.sign_in_here(a.clone(), cx)))
         });
-        let label = format!("Name of this {} account", a.agent.name());
+        let label = format!("{} account name", a.agent.name());
         div()
             .flex()
             .flex_wrap()
@@ -883,8 +937,8 @@ impl BoardView {
             _ => format!("{n} phones and tablets"),
         };
         let sub = match n {
-            0 => "See your chats and answer them from the Switchboard app on it.",
-            _ => "Removing one here or in Settings, Devices stops its key from working.",
+            0 => "Open Switchboard on your phone or tablet to read chats and answer questions.",
+            _ => "Remove a device here or in Settings > Devices to block its access to your chats.",
         };
         let body = if n == 0 {
             let tip = ui::wrap(hostsetup::find_tip(s.os)).text_size(px(13.)).line_height(relative(1.5));
@@ -902,7 +956,7 @@ impl BoardView {
             });
             div().flex().flex_col().gap(px(4.)).children(rows).children(Self::said_err(&t, s, c.app)).into_any_element()
         };
-        let add = side_btn(&t, "setup-phone-add", if n > 0 { "Add another" } else { "Show the code" })
+        let add = side_btn(&t, "setup-phone-add", "Open Devices")
             .on_click(|_: &ClickEvent, _, cx| crate::settings::open_at(Section::Devices, cx));
         Strip {
             title,
@@ -911,7 +965,13 @@ impl BoardView {
             buttons: vec![
                 self.back(c, s),
                 add.into_any_element(),
-                self.to(c, "setup-phone-next", if n > 0 { "Done" } else { "Do this later" }, Page::Computers, true),
+                self.to(
+                    c,
+                    "setup-phone-next",
+                    if n > 0 { "Continue to computers" } else { "Skip phones and tablets" },
+                    Page::Computers,
+                    true,
+                ),
             ],
             ..Default::default()
         }
@@ -920,7 +980,7 @@ impl BoardView {
     /// Remove for a device: the first click asks, the second does it.
     fn drop_btn(&self, c: &Ctx, s: &Setup, p: &keys::Device) -> AnyElement {
         let (sure, busy) = (s.sure.as_ref() == Some(&p.id), s.dropping.is_some());
-        let label = if sure { "Yes, remove it" } else { "Remove" };
+        let label = if sure { "Confirm removal" } else { "Remove device" };
         let id = p.id.clone();
         let key = format!("setup-drop-{}", p.id);
         let b = named(ui::line_btn(&c.t, gpui::ElementId::from(key.clone()), 30.), label);
@@ -959,7 +1019,11 @@ impl BoardView {
                         s.phones.retain(|p| p.id != id);
                         v.app.update(cx, |a, cx| a.load_keys(cx));
                     }
-                    Err(e) => s.err = Some(format!("Couldn't remove it. {e}")),
+                    Err(e) => {
+                        s.err = Some(format!(
+                            "Couldn't remove this device. {e} Check the home computer's connection and try again."
+                        ))
+                    }
                 }
                 cx.notify();
             });
@@ -974,30 +1038,33 @@ impl BoardView {
         let title = match &others[..] {
             [] => "Add another computer".into(),
             [(_, label, true)] => format!("{label} is connected"),
-            [(_, label, false)] => format!("{label} is added, and off right now"),
-            _ => format!("{n} more computers"),
+            [(_, label, false)] => format!("{label} is offline"),
+            _ => format!("{n} other computers"),
         };
         let sub = match n {
-            0 => "Chats can run on any computer you add, and you see all of them here.",
-            _ => "You can start chats there from here. Give each one a name you'll recognize.",
+            0 => "Start chats on your other computers and see them on this board.",
+            _ => "Give each computer a name you'll recognize on the board.",
         };
         let body = if n == 0 {
-            ui::wrap("You get a code to type on the other computer. Nothing changes there until you do.")
-                .text_size(px(13.))
-                .line_height(relative(1.5))
-                .text_color(t.ink2)
-                .into_any_element()
+            ui::wrap(
+                "Get a connection command here. Run it in a terminal on the other computer to install the Switchboard \
+                 helper and connect it.",
+            )
+            .text_size(px(13.))
+            .line_height(relative(1.5))
+            .text_color(t.ink2)
+            .into_any_element()
         } else {
             let rows = others.iter().map(|(name, label, on)| {
                 let of = Of::Computer(name.clone());
-                let off = (!on && n > 1).then(|| ui::wrap("Off right now").text_size(px(12.5)).text_color(t.ink2));
-                let name = self.name_box(c, s, &of, label, format!("Name of {label}"));
+                let off = (!on && n > 1).then(|| ui::wrap("Offline").text_size(px(12.5)).text_color(t.ink2));
+                let name = self.name_box(c, s, &of, label, "Computer name".into());
                 div().flex().items_center().gap(px(10.)).child(name).children(off)
             });
             div().flex().flex_col().gap(px(8.)).children(rows).children(Self::said_err(&t, s, c.app)).into_any_element()
         };
-        let add = side_btn(&t, "setup-add", if n > 0 { "Add another" } else { "Show the code" })
-            .on_click(|_: &ClickEvent, _, cx| crate::files::open_pair(cx));
+        let add =
+            side_btn(&t, "setup-add", "Add a computer").on_click(|_: &ClickEvent, _, cx| crate::files::open_pair(cx));
         Strip {
             title,
             sub: sub.into(),
@@ -1005,7 +1072,13 @@ impl BoardView {
             buttons: vec![
                 self.back(c, s),
                 add.into_any_element(),
-                self.to(c, "setup-computers-next", if n > 0 { "Done" } else { "Do this later" }, Page::Chat, true),
+                self.to(
+                    c,
+                    "setup-computers-next",
+                    if n > 0 { "Continue to chats" } else { "Skip other computers" },
+                    Page::Chat,
+                    true,
+                ),
             ],
             ..Default::default()
         }
@@ -1024,7 +1097,7 @@ impl BoardView {
         for p in s.phones.iter().rev().filter(|p| s.old_phones.as_ref().is_some_and(|o| !o.contains(&p.id))) {
             v.push((
                 format!("{} is connected", p.name),
-                "Its key stops working, so it can't see your chats. Nothing on it is deleted.".into(),
+                "Removing this device blocks its access to your chats. Nothing on the device is deleted.".into(),
                 Some(self.drop_btn(c, s, p)),
             ));
         }
@@ -1032,17 +1105,25 @@ impl BoardView {
             if s.old_computers.as_ref().is_none_or(|o| o.contains(&name)) {
                 continue;
             }
-            let what =
-                if on { format!("{label} is connected") } else { format!("{label} was added, and is off right now") };
+            let what = if on { format!("{label} is connected") } else { format!("{label} was added and is offline") };
             let b = btn(format!("setup-undo-{name}"), "Open Devices", &what)
                 .on_click(|_: &ClickEvent, _, cx| crate::settings::open_at(Section::Devices, cx));
-            v.push((what, "Removing it in Settings, Devices stops its key.".into(), Some(b.into_any_element())));
+            v.push((
+                what,
+                "Remove the computer in Settings > Devices to disable its key.".into(),
+                Some(b.into_any_element()),
+            ));
         }
         for (a, st) in SIGN_IN.into_iter().flat_map(|a| Self::accounts_here(c.app, a)) {
             if !s.tried.contains(&a.id) || st != State::SignedIn {
                 continue;
             }
-            let what = format!("{}, {}, is signed in", a.agent.name(), a.name);
+            let what = format!("{} is signed in to {}", a.name, a.agent.name());
+            let here = Self::here_name(c.app).and_then(|h| c.app.snap.machine(&h));
+            if here.is_some_and(|m| crate::agents_win::own_codex(m, &a.id)) {
+                v.push((what, "Sign out with codex logout in a terminal.".into(), None));
+                continue;
+            }
             let b = btn(format!("setup-undo-{}", a.id), "Sign out", &what);
             let b = b.on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
                 let Some(here) = Self::here_name(this.app.read(cx)) else { return };
@@ -1050,7 +1131,7 @@ impl BoardView {
             }));
             v.push((
                 what,
-                "Opens the agent's own sign-out for this account. Your other accounts stay.".into(),
+                "Opens the agent's sign-out for this account. Your other accounts stay signed in.".into(),
                 Some(b.into_any_element()),
             ));
         }
@@ -1059,12 +1140,14 @@ impl BoardView {
                 v.push(match a.agent {
                     Agent::OpenCode => (
                         "OpenCode is installed".into(),
-                        "Take it off with opencode uninstall in a terminal.".into(),
+                        "To remove it, run opencode uninstall in a terminal.".into(),
                         None,
                     ),
                     Agent::Copilot => (
-                        "GitHub Copilot CLI is installed".into(),
-                        "Take it off by deleting copilot from the .local/bin folder in your home folder.".into(),
+                        "GitHub Copilot is installed".into(),
+                        "If setup installed it in ~/.local/bin, remove the copilot file from that folder to uninstall \
+                         it."
+                        .into(),
                         None,
                     ),
                     _ => ("Antigravity is signed in".into(), "Sign out in Antigravity itself.".into(), None),
@@ -1076,36 +1159,40 @@ impl BoardView {
             let row = SIGN_IN.into_iter().flat_map(|a| Self::accounts_here(c.app, a)).find(|(a, _)| a.id == *id);
             let what = match row {
                 Some((_, State::SignedIn)) => continue,
-                Some((a, _)) => format!("{}, {}, was added and isn't signed in", a.agent.name(), a.name),
-                None => "An account was added".into(),
+                Some((a, _)) => format!("{} was added to {} but isn't signed in", a.name, a.agent.name()),
+                None => "Account added".into(),
             };
             let id = id.clone();
-            let b = btn(format!("setup-undo-made-{id}"), "Remove", &what)
+            let b = btn(format!("setup-undo-made-{id}"), "Remove account", &what)
                 .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| this.cancel_sign_in(&id, cx)));
-            v.push((what, "Takes it off Switchboard again.".into(), Some(b.into_any_element())));
+            v.push((what, "Removes this account from Switchboard.".into(), Some(b.into_any_element())));
         }
         for (i, r) in s.renamed.iter().enumerate().rev() {
-            let what = format!("{} is now called {}", r.was, r.now);
+            let what = format!("{} was renamed to {}", r.was, r.now);
             let (of, now, was) = (r.of.clone(), r.now.clone(), r.was.clone());
-            let b = btn(format!("setup-undo-name-{i}"), "Change back", &what).on_click(
+            let b = btn(format!("setup-undo-name-{i}"), "Restore previous name", &what).on_click(
                 c.cx.listener(move |this, _: &ClickEvent, _, cx| this.send_name(&of, now.clone(), was.clone(), cx)),
             );
-            v.push((what, "Brings the old name back.".into(), Some(b.into_any_element())));
+            v.push((what, format!("Restores {}.", r.was), Some(b.into_any_element())));
         }
         if !s.turned.is_empty() {
             let what = format!("{} turned on", count(s.turned.len(), "optional setting", "optional settings"));
-            let b = btn("setup-undo-options".into(), "Change", &what)
+            let b = btn("setup-undo-options".into(), "Review settings", &what)
                 .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| this.open_options(cx)));
             v.push((
                 what,
-                format!("{}. Turning one off takes back what it added.", hostsetup::and_list(&s.turned)),
+                format!(
+                    "{}. Turn a setting off to stop using it. Switchboard removes only configuration changes it made \
+                     itself.",
+                    hostsetup::and_list(&s.turned)
+                ),
                 Some(b.into_any_element()),
             ));
         }
         if !s.again && s.install.steps.iter().all(|x| x.state == StepState::Done) {
             v.push((
-                "The server runs on this computer".into(),
-                "To take it off, run switchboard uninstall in a terminal. Your settings and history stay.".into(),
+                "The server is running on this computer".into(),
+                "To remove it, run switchboard uninstall in a terminal. Your settings and history stay.".into(),
                 None,
             ));
         }
@@ -1141,10 +1228,10 @@ impl BoardView {
         Strip {
             title: if none { "Setup hasn't changed anything yet" } else { "What setup has done so far" }.into(),
             sub: if none {
-                "You can close it without cleaning anything up."
+                "You can close setup without undoing anything."
             } else {
-                "Undo any of it here. If you close setup, all of it stays, and you can run setup again from Settings, \
-                 Server."
+                "Review the changes below. You can undo some here. Others have instructions for removing them. \
+                 Closing setup keeps saved changes. You can run setup again from Settings > Server."
             }
             .into(),
             wide: true,

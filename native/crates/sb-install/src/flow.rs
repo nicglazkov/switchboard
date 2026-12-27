@@ -54,7 +54,7 @@ impl Setup {
     pub fn title(&self) -> String {
         match &self.kind {
             Kind::Fresh => format!("Install {NAME} {}", self.version),
-            Kind::Update { from } => format!("Update {NAME}, from {from} to {}", self.version),
+            Kind::Update { from } => format!("Update {NAME} from {from} to {}", self.version),
             Kind::Reinstall => format!("Reinstall {NAME} {}", self.version),
             Kind::Unknown => format!("Update {NAME} to {}", self.version),
             Kind::Downgrade { .. } => format!("A newer {NAME} is already installed"),
@@ -65,8 +65,8 @@ impl Setup {
     pub fn refusal(&self) -> Option<String> {
         let Kind::Downgrade { installed } = &self.kind else { return None };
         Some(format!(
-            "{NAME} {installed} is installed in {}, which is newer than {} in this installer. Nothing was changed. \
-             To go back to an older version, uninstall this one first.",
+            "You have {NAME} {installed} in {}. This installer contains the older version {}. Nothing changed. \
+             To install the older version, uninstall {installed} first.",
             self.dir.label, self.version
         ))
     }
@@ -88,7 +88,7 @@ pub fn find_payload(given: Option<&Path>) -> Result<PathBuf, String> {
         return if p.join("Contents").is_dir() {
             Ok(p.to_path_buf())
         } else {
-            Err(format!("{} isn't an app bundle.", p.display()))
+            Err(format!("{} isn't a Mac app. Open the installer from the {NAME} disk image.", p.display()))
         };
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -143,17 +143,19 @@ fn put_back(p: &dyn Platform, dirs: &[Dir]) {
 /// earlier install left moved aside.
 pub fn prepare(p: &dyn Platform, opts: &Opts) -> Result<Setup, String> {
     let payload = p.find_payload(opts.app.as_deref())?;
-    let version = p
-        .bundle_version(&payload)
-        .and_then(|v| Version::parse(&v))
-        .ok_or_else(|| format!("{} has no version this installer can read.", payload.display()))?;
+    let version = p.bundle_version(&payload).and_then(|v| Version::parse(&v)).ok_or_else(|| {
+        format!(
+            "The installer couldn't read the version of {}. Download a new installer and try again.",
+            payload.display()
+        )
+    })?;
     put_back(p, &dirs_for(p, opts.dest.as_deref()));
     let (dir, why_dir) = match find_installed(p, opts.dest.as_deref()) {
         // Said now, before the running app is asked to quit for an update that then cannot be copied in.
         Some((dir, app)) if !writable(&dir.path) => {
             return Err(format!(
-                "{NAME} is installed at {}, and this account can't change that folder, so it can't update it. \
-                 Run this installer from an account that can, or remove that copy first. Nothing was changed.",
+                "You can't update {NAME} in {} from this account. Use an account that can change that folder, \
+                 or remove the existing copy first. Nothing changed.",
                 app.display()
             ));
         }
@@ -193,11 +195,14 @@ fn pick_dir(dirs: &[Dir]) -> Result<(Dir, Option<String>), String> {
             return Ok((d.clone(), why));
         }
         if why.is_none() {
-            why = Some(format!("{} needs an admin password, which this installer never asks for", d.label));
+            why = Some(format!(
+                "Installing in {} requires an administrator password. This installer uses a folder you can change yourself.",
+                d.label
+            ));
         }
     }
     Err(format!(
-        "There's no folder this account can install {NAME} into ({}).",
+        "This account can't install {NAME} in any of these folders. Check their permissions or use another account. {}",
         dirs.iter().map(|d| d.path.display().to_string()).collect::<Vec<_>>().join(", ")
     ))
 }
@@ -220,13 +225,15 @@ impl Task {
         match self {
             Task::Quit => format!("Asking {NAME} to quit"),
             Task::Copy => format!("Copying {NAME}"),
-            Task::Verify => "Checking the copy".into(),
-            Task::Swap => "Putting it in place".into(),
-            Task::Register => "Adding it to the Start menu and Settings > Apps".into(),
+            Task::Verify => "Checking the copied app".into(),
+            Task::Swap => format!("Moving {NAME} into its folder"),
+            Task::Register => format!("Adding {NAME} to the Start menu and Settings > Apps"),
             Task::Choices => "Saving your choices".into(),
             Task::Remove(w) => {
-                let l = w.label();
-                let l = l.strip_prefix("Its ").map(|r| format!("the {r}")).unwrap_or_else(|| lowercase_first(l));
+                let l = match w {
+                    uninstall::What::App | uninstall::What::Dock | uninstall::What::Registry => w.label().to_string(),
+                    _ => lowercase_first(w.label()),
+                };
                 format!("Removing {l}")
             }
         }
@@ -289,12 +296,14 @@ fn quit_running(
         }
         p.force_quit(app);
         if !wait_gone(p, app, Duration::from_secs(5), &|| false) {
-            return Err(format!("{NAME} couldn't be stopped. Nothing was changed."));
+            return Err(format!(
+                "{NAME} is still open. Quit it yourself, then run the installer again. Nothing changed."
+            ));
         }
-        ev(Event::Done(Task::Quit, "stopped without asking".into()));
+        ev(Event::Done(Task::Quit, "Forced to quit".into()));
         return Ok(());
     }
-    ev(Event::Done(Task::Quit, "it quit".into()));
+    ev(Event::Done(Task::Quit, "Closed".into()));
     Ok(())
 }
 
@@ -367,7 +376,10 @@ pub fn install(
     let left = swap::run(&plan, &fs, &mut progress).map_err(|e| e.to_string())?;
     ev(Event::Done(Task::Swap, s.dest.display().to_string()));
     if let Some(l) = left {
-        out.notes.push(format!("The old copy couldn't be removed. It's at {}; you can delete it.", l.display()));
+        out.notes.push(format!(
+            "{NAME} is installed. The previous copy is still at {}. You can delete it after checking that the new version opens.",
+            l.display()
+        ));
     }
     if p.registers() {
         // The app is in place by now, so a failure here is said, not undone.
@@ -375,8 +387,10 @@ pub fn install(
         match p.register(&s.dest, &s.version.to_string()) {
             Ok(d) => ev(Event::Done(Task::Register, d)),
             Err(e) => {
-                out.notes.push(format!("Couldn't add the Start menu shortcut or the Settings > Apps entry: {e}."));
-                ev(Event::Done(Task::Register, "failed".into()));
+                out.notes.push(format!(
+                    "Windows couldn't add the shortcut or uninstall entry. {e} Open {NAME} from its installation folder. Run the installer again to retry."
+                ));
+                ev(Event::Done(Task::Register, "Failed".into()));
             }
         }
     }
@@ -406,17 +420,20 @@ pub fn install(
             Ok(Applied::Done) => said.push(format!("{what} on")),
             Ok(Applied::Skipped(why)) => {
                 said.push(format!("{what} skipped"));
-                out.notes.push(format!("Skipped {what}: {why}."));
+                out.notes.push(format!("Couldn't apply {what}. {why} You can set it up yourself later."));
             }
             Err(e) => {
                 said.push(format!("{what} failed"));
-                out.notes.push(format!("Couldn't set {what}: {e}."));
+                out.notes.push(format!("Couldn't apply {what}. {e} Change it manually after installation."));
             }
         }
     }
     // Saved even when every choice is off, so a later install does not ask again.
     if let Err(e) = record::save(&settings, c, &s.version.to_string(), record::now()) {
-        out.notes.push(format!("Couldn't save your choices in {}: {e}.", settings.display()));
+        out.notes.push(format!(
+            "Couldn't save your choices in {}. {e} Check the folder permissions. The installer may ask again next time.",
+            settings.display()
+        ));
     }
     ev(Event::Done(Task::Choices, said.join(", ")));
     Ok(out)
@@ -463,8 +480,13 @@ pub fn uninstall(
             match res {
                 Ok(Applied::Done) => {}
                 Ok(Applied::Skipped(why)) if what == What::App => out.notes.push(why),
-                Ok(Applied::Skipped(why)) => out.notes.push(format!("Left {}: {why}.", lowercase_first(what.label()))),
-                Err(e) => return Err(format!("Couldn't remove {}: {e}.", i.path.display())),
+                Ok(Applied::Skipped(why)) => out.notes.push(format!("{} is still here. {why}", what.label())),
+                Err(e) => {
+                    return Err(format!(
+                        "Couldn't remove {}. {e} Close anything using it, check its permissions and try again.",
+                        i.path.display()
+                    ));
+                }
             }
         }
         let detail = items.iter().map(|i| i.path.display().to_string()).collect::<Vec<_>>().join(", ");
@@ -495,9 +517,13 @@ fn remove_node(node: &Path) -> std::io::Result<Applied> {
         Ok(out) => {
             let err = String::from_utf8_lossy(&out.stderr);
             let last = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("it gave no reason").trim();
-            Ok(Applied::Skipped(format!("switchboard-node couldn't remove itself ({last})")))
+            Ok(Applied::Skipped(format!(
+                "The {NAME} helper couldn't remove itself. {last} Check the helper on this computer before trying again."
+            )))
         }
-        Err(e) => Ok(Applied::Skipped(format!("switchboard-node couldn't be run ({e})"))),
+        Err(e) => Ok(Applied::Skipped(format!(
+            "The {NAME} helper couldn't remove itself. {e} Check the helper on this computer before trying again."
+        ))),
     }
 }
 
@@ -673,11 +699,11 @@ mod tests {
         let mut events = vec![];
         let out = install(&t, &s, asked, &|| false, &mut || false, &mut |e| events.push(e)).unwrap();
         assert!(events.contains(&Event::Done(Task::Choices, "open at login on, Dock skipped".into())), "{events:?}");
-        assert_eq!(out.notes, ["Skipped Dock: no Dock here."]);
+        assert_eq!(out.notes, ["Couldn't apply Dock. no Dock here You can set it up yourself later."]);
         assert_eq!(record::read(&t.root.join("home/settings")).unwrap().choices, asked);
 
         let s = prepare(&t, &opts(&t, "0.9.0")).unwrap();
-        assert_eq!(s.title(), "Update Switchboard, from 0.8.3 to 0.9.0");
+        assert_eq!(s.title(), "Update Switchboard from 0.8.3 to 0.9.0");
         assert!(s.chosen_before());
         let mut events = vec![];
         install(&t, &s, Choices::default(), &|| false, &mut || false, &mut |e| events.push(e)).unwrap();
@@ -687,7 +713,7 @@ mod tests {
         let s = prepare(&t, &opts(&t, "0.8.4")).unwrap();
         assert_eq!(s.kind, Kind::Downgrade { installed: Version::parse("0.9.0").unwrap() });
         let no = install(&t, &s, Choices::default(), &|| false, &mut || false, &mut |_| {}).unwrap_err();
-        assert!(no.contains("0.9.0 is installed") && no.contains("newer than 0.8.4"), "{no}");
+        assert!(no.contains("You have Switchboard 0.9.0") && no.contains("older version 0.8.4"), "{no}");
         assert_eq!(crate::platform::info_plist_version(&s.dest).as_deref(), Some("0.9.0"), "unchanged");
     }
 
@@ -700,7 +726,7 @@ mod tests {
         }
         let s = prepare(&t, &opts(&t, "1.0.0")).unwrap();
         assert_eq!(s.dir.label, "Applications in your home folder");
-        assert!(s.why_dir.as_deref().unwrap().contains("needs an admin password"));
+        assert!(s.why_dir.as_deref().unwrap().contains("requires an administrator password"));
     }
 
     #[cfg(unix)]
@@ -718,8 +744,8 @@ mod tests {
         let said = prepare(&t, &opts(&t, "0.9.0")).map(|s| s.dir.label);
         lock(0o755);
         let no = said.unwrap_err();
-        assert!(no.contains("this account can't change that folder"), "{no}");
-        assert!(no.contains("Applications/Switchboard.app") && no.ends_with("Nothing was changed."), "{no}");
+        assert!(no.contains("can't update Switchboard"), "{no}");
+        assert!(no.contains("Applications/Switchboard.app") && no.ends_with("Nothing changed."), "{no}");
         // (and no second copy went into the home folder)
         assert!(!t.root.join("home/Applications/Switchboard.app").exists());
     }
@@ -820,18 +846,21 @@ mod tests {
         assert!(node.exists() && t.root.join("home/node.json").exists(), "not half removed");
         assert_eq!(
             out.notes,
-            ["Left this computer's link to the server: switchboard-node couldn't remove itself (usage: \
-              switchboard-node pair <hub> <code>)."]
+            ["This computer's connection to the home computer is still here. The Switchboard helper couldn't remove \
+              itself. usage: switchboard-node pair <hub> <code> Check the helper on this computer before trying again."]
         );
     }
 
     #[test]
     fn task_labels() {
-        assert_eq!(Task::Remove(uninstall::What::Node).label(), "Removing this computer's link to the server");
-        assert_eq!(Task::Remove(uninstall::What::Dock).label(), "Removing the icon in the Dock");
-        assert_eq!(Task::Remove(uninstall::What::Registry).label(), "Removing the entry in Settings > Apps");
-        assert_eq!(Task::Remove(uninstall::What::Caches).label(), "Removing caches, logs and saved window state");
-        assert_eq!(Task::Remove(uninstall::What::App).label(), "Removing the app");
+        assert_eq!(
+            Task::Remove(uninstall::What::Node).label(),
+            "Removing this computer's connection to the home computer"
+        );
+        assert_eq!(Task::Remove(uninstall::What::Dock).label(), "Removing Dock icon");
+        assert_eq!(Task::Remove(uninstall::What::Registry).label(), "Removing Settings > Apps entry");
+        assert_eq!(Task::Remove(uninstall::What::Caches).label(), "Removing cached files, logs and window positions");
+        assert_eq!(Task::Remove(uninstall::What::App).label(), "Removing Switchboard");
     }
 
     #[test]
@@ -844,7 +873,7 @@ mod tests {
     #[test]
     fn missing_payload_says_where_to_open_from() {
         let e = find_payload(Some(Path::new("/nowhere/Switchboard.app"))).unwrap_err();
-        assert!(e.contains("isn't an app bundle"));
+        assert!(e.contains("isn't a Mac app"));
     }
 
     /// Answers like Windows: registers every install, offers a desktop shortcut instead of the Dock, and keeps a

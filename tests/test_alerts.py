@@ -298,6 +298,10 @@ class QuestionTest(Base):
 
 
 class FinishedTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.app.set_prefs({'notify': {'finished': True}})
+
     def turn(self, secs, **kw):
         t0 = self.now[0]
         self.look(0, s(status='busy', title='Long job', turn_started=t0 - 30, **kw))
@@ -307,7 +311,7 @@ class FinishedTest(Base):
 
     def test_a_long_turn_alerts_once_and_a_short_one_never(self):
         self.turn(720)
-        self.assertEqual(self.told(), [('finished', 'Long job', f'{self.where}: Finished after 12 min.', f'/s/desk/{SID_A}', f'chat-{SID_A}')])
+        self.assertEqual(self.told(), [('finished', 'Long job', f'{self.where}: Reply finished after 12 min.', f'/s/desk/{SID_A}', f'chat-{SID_A}')])
         self.look(60, s(title='Long job'))
         self.assertEqual(self.told(), [])
         self.turn(60)
@@ -395,7 +399,7 @@ class SettingsTest(Base):
             self.assertEqual(e.exception.code, 400, bad)
 
     def test_hidden_text_names_nothing(self):
-        self.app.set_prefs({'hide_alert_text': True})
+        self.app.set_prefs({'hide_alert_text': True, 'notify': {'jobs': True}})
         self.look(0, asks())
         self.look(11, asks())
         self.app._push('Done on Studio', 'Secret plan', '/', 'jobs')
@@ -404,6 +408,22 @@ class SettingsTest(Base):
         self.assertEqual(told[0][3], f'/s/-/{SID_A}', 'Apple can read the link, and it names the computer')
         self.assertEqual(self.app.post('/api/alerts', {'machine': '-', 'sid': SID_A})['dismissed'], 1, 'a swipe on that push')
         self.assertIs(self.app.sessions()['prefs']['hide_alert_text'], True, 'an app hears it with every list')
+
+    def test_done_notifications_default_off_for_new_and_existing_installs(self):
+        # Fresh server: finished/jobs/budget off by default; ask/held on
+        self.assertEqual(options.notify_clean({}), {'ask': True, 'finished': False, 'held': True, 'jobs': False, 'budget': False})
+        # Existing install where earlier migration saved all True without notify_chosen -> finished/jobs/budget turned off
+        self.state = Path(mkdtemp())
+        (self.state / 'prefs.json').write_text(json.dumps({
+            'notify': {k: True for k in options.NOTIFY_KEYS},
+            'migrations': [options.MIGRATION, 'stop-check-2026-12'],
+        }))
+        app = self.make()
+        self.assertEqual(app.prefs()['notify'], {'ask': True, 'finished': False, 'held': True, 'jobs': False, 'budget': False})
+        # Explicit user opt-in in Settings is preserved across restart
+        app.set_prefs({'notify': {'finished': True}})
+        app2 = self.make()
+        self.assertTrue(app2.prefs()['notify']['finished'])
 
     def test_hidden_text_in_a_live_activity(self):
         jobs = [{'kind': 'continue', 'machine': 'desk', 'sid': SID_A, 'state': 'done'},
@@ -493,6 +513,240 @@ class ClearTest(Base):
         g.push_clear(PHONE, 'chat-x', 7)
         self.assertEqual((out[1]['kind'], out[1]['collapse'], out[1]['before']), ('clear', out[0]['collapse'], 7))
         self.assertNotIn('chat-x', json.dumps(out))
+
+
+class SubChatNotifyTest(Base):
+    """Rule B: no phone alerts, desktop alerts or status-line badges from sub-chats by default, also on existing installs."""
+    APP = 'SwitchboardDesktop/1'
+
+    def _link_sub(self, child=SID_B, parent=SID_A, by='chat'):
+        self.app.feat.subs._link(f'desk/{child}', {'machine': 'desk', 'sid': parent, 'by': by, 'at': self.now[0]})
+
+    def test_sub_chat_does_not_alert_by_default_even_on_existing_install(self):
+        # existing install: every notify kind explicitly on, no sub_notify key saved
+        (self.state / 'prefs.json').write_text(json.dumps({
+            'notify': {k: True for k in options.NOTIFY_KEYS},
+            'migrations': list(options.MIGRATIONS),
+        }))
+        self.app = self.make()
+        self.assertFalse(self.app.prefs()['sub_notify'])
+        self.assertFalse(self.app.sessions()['prefs']['sub_notify'])
+        self.assertFalse(self.app.alerts.view()['settings']['sub_notify'])
+        self._link_sub(SID_B, SID_A)
+        parent = s(sid=SID_A, status='idle', title='Parent chat')
+        child = asks(sid=SID_B, title='Sub chat')
+        # sub-chat waits at a permission prompt -> shows quietly on parent row, NO alert
+        self.look(0, parent, child)
+        self.look(15, parent, child)
+        self.assertEqual((self.told(), self.app.alerts.listed()), ([], []))
+        snap = self.app.sessions()
+        p_row = next(r for r in snap['machines'][0]['sessions'] if r['sid'] == SID_A)
+        self.assertEqual(p_row['subs']['asking'], 1, 'question only the person can answer still shows quietly on parent row')
+        self.assertNotEqual((snap['summary'].get('note') or {}).get('kind'), 'need', 'sub-chat does not take over status line')
+        # ordinary chat still alerts as usual
+        self.look(0, asks(sid=SID_A, title='Parent chat'), child)
+        self.look(15, asks(sid=SID_A, title='Parent chat'), child)
+        self.assertEqual(self.kinds(), ['ask'])
+        self.assertEqual([a['sid'] for a in self.app.alerts.listed()], [SID_A])
+
+    def test_sub_chat_finish_held_and_job_pushes_suppressed_by_default(self):
+        self._link_sub(SID_B, SID_A)
+        parent = s(sid=SID_A, status='idle', title='Parent')
+        # long turn finishing on sub-chat -> no finished alert
+        self.look(0, parent, s(sid=SID_B, status='busy', title='Sub'))
+        self.look(400, parent, s(sid=SID_B, status='idle', title='Sub'))
+        self.look(15, parent, s(sid=SID_B, status='idle', title='Sub'))
+        self.assertEqual(self.told(), [])
+        # held message on sub-chat -> no guard push
+        self.app._push_guard({'machine': 'desk', 'session_id': SID_B, 'title': 'Sub', 'ctx': 200_000, 'idle': 3600})
+        self.assertEqual(self.told(), [])
+        # job finishing on sub-chat (e.g. a message sent to it) -> no job push
+        self.app._tell({'kind': 'message', 'machine': 'desk', 'sid': SID_B, 'state': 'done', 'title': 'Sub', 'plan': {'req': {'sid': SID_B}}})
+        self.assertEqual(self.told(), [])
+        # ordinary chat job and guard still push
+        self.app._push_guard({'machine': 'desk', 'session_id': SID_A, 'title': 'Parent', 'ctx': 200_000, 'idle': 3600})
+        self.assertEqual(self.kinds(), ['held'])
+
+    def test_turning_sub_notify_on_and_off_again(self):
+        self._link_sub(SID_B, SID_A)
+        # only a person in an app can change sub_notify
+        for ua in ('', 'Python-urllib/3.12', 'curl/8'):
+            with self.assertRaises(server.HttpError) as e:
+                self.app.post('/api/prefs', {'sub_notify': True}, ua)
+            self.assertEqual(e.exception.code, 403)
+        with self.assertRaises(server.HttpError) as e:
+            self.app.post('/api/prefs', {'sub_notify': 'yes'}, self.APP)
+        self.assertEqual(e.exception.code, 400)
+        # turn on -> sub-chat ask and finish now alert
+        self.app.post('/api/prefs', {'sub_notify': True}, self.APP)
+        self.assertTrue(self.app.prefs()['sub_notify'])
+        parent = s(sid=SID_A, status='idle', title='Parent')
+        child = asks(sid=SID_B, title='Sub')
+        self.look(0, parent, child)
+        self.look(15, parent, child)
+        self.assertEqual(self.kinds(), ['ask'])
+        self.assertEqual([a['sid'] for a in self.app.alerts.listed()], [SID_B])
+        # turn off -> existing open sub-chat alert is cleared right away
+        self.app.post('/api/prefs', {'sub_notify': False}, self.APP)
+        self.app.alerts.check()
+        self.assertEqual((self.kinds(), self.app.alerts.listed()), (['clear'], []))
+
+    def test_unreadable_sub_notify_and_notify_ask_defaults(self):
+        (self.state / 'prefs.json').write_text(json.dumps({'sub_notify': 'corrupt', 'notify': {'ask': 'corrupt'}}))
+        self.app = self.make()
+        p = self.app.prefs()
+        self.assertFalse(p['sub_notify'], 'unreadable sub_notify falls back to product default False')
+        self.assertTrue(p['notify']['ask'], 'unreadable notify.ask is never taken for ask turned off')
+
+    def test_manually_nested_chat_preserves_normal_alerts(self):
+        # Manually nested chat (by == 'you', started via POST /api/new with parent) keeps normal alerts when sub_notify is off
+        self._link_sub(SID_B, SID_A, by='you')
+        parent = s(sid=SID_A, status='idle', title='Parent chat')
+        child = asks(sid=SID_B, title='Manual nested chat')
+        self.look(0, parent, child)
+        self.look(15, parent, child)
+        self.assertEqual(self.kinds(), ['ask'])
+        self.assertEqual([a['sid'] for a in self.app.alerts.listed()], [SID_B])
+        snap = self.app.sessions()
+        self.assertEqual((snap['summary'].get('note') or {}).get('kind'), 'need', 'manually nested chat still shows in status line')
+
+
+class ChatNotifyTest(Base):
+    """Messages between chats never push, Live Activity, or alert unless chat_notify is explicitly confirmed on."""
+    APP = 'SwitchboardDesktop/1'
+    IPHONE = 'SwitchboardApp/1'
+
+    def test_chat_to_chat_messages_never_push_or_live_activity_by_default(self):
+        # Even if notify.jobs and sub_notify are both ON, chat-to-chat / server messages stay silent while chat_notify is off
+        self.app.post('/api/prefs', {'notify': {'jobs': True}, 'sub_notify': True}, self.APP)
+        self.assertFalse(self.app.prefs()['chat_notify'])
+        self.assertFalse(self.app.sessions()['prefs']['chat_notify'])
+        self.assertFalse(self.app.alerts.view()['settings']['chat_notify'])
+        live_pushes = []
+        self.app.live_pusher = lambda *a: live_pushes.append(a) or False
+        chat_jobs = [
+            # send / run_on dispatch
+            {'kind': 'start', 'machine': 'desk', 'sid': SID_B, 'state': 'done', 'title': 'Dispatched', 'plan': {'sent': True, 'req': {'sid': SID_B}}},
+            # tell_chat (parent -> sub-chat)
+            {'kind': 'message', 'machine': 'desk', 'sid': SID_B, 'state': 'done', 'title': 'Sub',
+             'plan': {'req': {'sid': SID_B}, 'said': [{'text': 'hi', 'id': 'm1', 'by': {'app': 'chat'}}]}},
+            # tell_parent / automatic upward report (sub-chat -> main chat!)
+            {'kind': 'message', 'machine': 'desk', 'sid': SID_A, 'state': 'done', 'title': 'Main chat',
+             'plan': {'req': {'sid': SID_A}, 'said': [{'text': 'report', 'id': 'u1', 'by': {'app': 'subchat'}}]}},
+            # server-sent message
+            {'kind': 'message', 'machine': 'desk', 'sid': SID_A, 'state': 'done', 'title': 'Main chat',
+             'plan': {'req': {'sid': SID_A}, 'said': [{'text': 'go on', 'id': 'q1', 'by': {'app': 'server'}}]}},
+            # continue sent by a chat
+            {'kind': 'continue', 'machine': 'desk', 'sid': SID_A, 'state': 'done', 'title': 'Moved by chat',
+             'plan': {'src': 'desk', 'sid': SID_A, 'dst': 'desk', 'by': 'chat'}},
+            # handover sent by a chat
+            {'kind': 'handover', 'machine': 'desk', 'sid': SID_A, 'state': 'done', 'title': 'Handover by chat',
+             'plan': {'req': {'sid': SID_A, 'origin': 'chat'}}},
+        ]
+        tok = 'a' * 64
+        for idx, j in enumerate(chat_jobs):
+            jid = f's-chat{idx:08d}'
+            with self.app.jobs_lock:
+                self.app.jobs[jid] = dict(j)
+            self.app._tell(j)
+            r = self.app.post('/api/live', {'job': jid, 'token': tok}, self.IPHONE)
+            self.assertTrue(r.get('suppressed'), f'Live Activity must be suppressed for {j["kind"]}')
+            # Even if a live token were somehow already attached, _live refuses to push
+            with self.app.jobs_lock:
+                self.app.jobs[jid]['live'] = tok
+            self.app._live(jid)
+        self.assertEqual(self.told(), [])
+        self.assertEqual(live_pushes, [])
+        self.assertEqual(self.app.alerts.listed(), [])
+
+        # A message a person typed that failed to arrive still alerts as before
+        person_fail = {
+            'kind': 'message', 'machine': 'desk', 'sid': SID_A, 'state': 'error', 'title': 'Main chat',
+            'error': 'Desk is not reachable.',
+            'plan': {'req': {'sid': SID_A}, 'said': [{'text': 'hello', 'id': 'p1', 'by': {'app': 'iPhone'}}]},
+        }
+        self.app._tell(person_fail)
+        told = self.told()
+        self.assertEqual(len(told), 1)
+        self.assertEqual(told[0][0], 'jobs')
+        self.assertEqual(told[0][1], "Message wasn't sent")
+
+    def test_chat_notify_requires_confirm_person_only_and_logs(self):
+        # Non-app callers (empty UA, urllib, curl, helper, chat's own token/from) are refused with 403 even with confirm
+        for ua, extra in (
+            ('', {}),
+            ('Python-urllib/3.12', {}),
+            ('curl/8.5.0', {}),
+            ('Switchboard', {}),
+            ('claude-code/1.0', {'from': {'machine': 'desk', 'sid': SID_A}, 'token': 'chat-token-123'}),
+        ):
+            with self.assertRaises(server.HttpError) as ctx:
+                self.app.post('/api/prefs', dict({'chat_notify': True, 'chat_notify_confirm': True}, **extra), ua)
+            self.assertEqual(ctx.exception.code, 403, ua)
+        self.assertFalse(self.app.prefs()['chat_notify'])
+
+        # App caller without explicit chat_notify_confirm: true is refused with 400
+        for bad in (
+            {'chat_notify': True},
+            {'chat_notify': True, 'chat_notify_confirm': False},
+            {'chat_notify': True, 'chat_notify_confirm': 'yes'},
+            {'chat_notify': True, 'chat_notify_confirm': 1},
+            {'chat_notify': 'yes'},
+        ):
+            with self.assertRaises(server.HttpError) as ctx:
+                self.app.post('/api/prefs', bad, self.APP)
+            self.assertEqual(ctx.exception.code, 400, bad)
+        self.assertFalse(self.app.prefs()['chat_notify'])
+
+        # Explicit confirm from an app turns it on and logs who turned it on
+        logged = []
+        orig_log = server.log
+        server.log = lambda msg: logged.append(msg)
+        try:
+            r = self.app.post('/api/prefs', {'chat_notify': True, 'chat_notify_confirm': True}, self.IPHONE)
+            self.assertTrue(r['chat_notify'])
+        finally:
+            server.log = orig_log
+        self.assertTrue(any('messages between chats' in m and 'iPhone' in m for m in logged), logged)
+
+        # With chat_notify ON, a subchat -> main chat message now sends a push even while notify.jobs is off
+        self.app.post('/api/prefs', {'notify': {'jobs': False}}, self.APP)
+        j = {'kind': 'message', 'machine': 'desk', 'sid': SID_A, 'state': 'done', 'title': 'Main chat',
+             'plan': {'req': {'sid': SID_A}, 'said': [{'text': 'report', 'id': 'u2', 'by': {'app': 'subchat'}}]}}
+        self.app._tell(j)
+        self.assertEqual([x[1] for x in self.told()], ['Message sent'])
+
+        # Turning off needs no confirm
+        r_off = self.app.post('/api/prefs', {'chat_notify': False}, self.APP)
+        self.assertFalse(r_off['chat_notify'])
+        self.app._tell(j)
+        self.assertEqual(self.told(), [])
+
+    def test_upgrade_from_0_9_35_keeps_chat_notify_off_and_preserves_notify_jobs_false(self):
+        # Realistic 0.9.35 prefs.json: notify.jobs explicitly False, no notify_chosen, no chat_notify
+        prefs_0935 = {
+            'notify': {'ask': True, 'finished': True, 'held': True, 'jobs': False, 'budget': True},
+            'migrations': [options.MIGRATION, 'stop-check-2026-12'],
+            'options_seen': list(options.SEEN_FIRST),
+            'opt_in_answered': True,
+        }
+        self.assertFalse(options.notify_clean(prefs_0935['notify'])['jobs'])
+        self.state = Path(mkdtemp())
+        (self.state / 'prefs.json').write_text(json.dumps(prefs_0935))
+        app = self.make()
+        p = app.prefs()
+        self.assertFalse(p['chat_notify'], 'upgrade never turns chat_notify on')
+        self.assertFalse(p['notify']['jobs'], 'existing notify.jobs: false stays false after migration')
+        self.assertTrue(p['notify']['ask'])
+        self.assertTrue(p['notify']['held'])
+        self.assertFalse(p['notify']['finished'])
+        self.assertFalse(p['notify']['budget'])
+        # Turning another notify kind on (populates notify_chosen) still leaves notify.jobs false across restart
+        app.post('/api/prefs', {'notify': {'finished': True}}, self.APP)
+        app2 = self.make()
+        self.assertFalse(app2.prefs()['chat_notify'])
+        self.assertFalse(app2.prefs()['notify']['jobs'])
+        self.assertTrue(app2.prefs()['notify']['finished'])
 
 
 if __name__ == '__main__':

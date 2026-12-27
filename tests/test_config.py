@@ -293,7 +293,7 @@ class NotesTest(unittest.TestCase):
         self.assertEqual((n['kind'], n['machine'], n['sid']), ('need', 'studio', 'a'))
         self.assertEqual(n['text'], 'Fix the lights is waiting for you on Studio. 1 more needs you too.')
         held = notes.pick([self.m(self.s())], {}, NOW, held=lambda m, sid: sid == 'a')
-        self.assertEqual(held['text'], 'A message to Fix the lights is waiting for your OK.')
+        self.assertEqual(held['text'], 'Review the held message in Fix the lights.')
 
     def test_the_count_is_the_red_number_with_the_offline_computers_chats(self):
         ask = lambda sid, **kw: self.s(sid=sid, status='waiting', activity='needs', **kw)
@@ -303,7 +303,7 @@ class NotesTest(unittest.TestCase):
         self.assertEqual((n['machine'], n['sid']), ('studio', 'a'), 'one that can be answered now leads')
         self.assertEqual(n['text'], 'Fix the lights is waiting for you on Studio. 3 more need you too.')
         sent = notes.pick([self.m(ask('a', sent={'machine': 'tower'})), tower], calm, NOW)
-        self.assertEqual(sent['text'], 'A task Claude sent is waiting on Studio: Fix the lights. 2 more need you too.')
+        self.assertEqual(sent['text'], 'A sub-chat needs you. Fix the lights on Studio. 2 more need you too.')
         # only there: the line says why it can wait, and what can be acted on goes first
         off = notes.pick([self.m(self.s()), tower], calm, NOW)
         self.assertEqual(off['text'], 'Sort the photos is waiting for you on Tower. Its computer is offline. 1 more needs you too.')
@@ -328,8 +328,8 @@ class NotesTest(unittest.TestCase):
 
     def test_a_big_warm_chat_about_to_go_cold(self):
         n = notes.pick([self.m(self.s(ctx=300_000, cache_left=240))], {'seven_day': 10, 'week_projected': 30}, NOW)
-        self.assertEqual((n['kind'], n['text']), ('cooling', 'Fix the lights goes cold in 4 min. Reply soon to keep it cheap. '
-                                                  'After that, the next reply re-reads all 300k.'))
+        self.assertEqual((n['kind'], n['text']), ('cooling', 'The cache for Fix the lights expires in about 4 min. '
+                                                  'After that, the next message may need to read 300k tokens again.'))
         small = notes.pick([self.m(self.s(ctx=20_000, cache_left=240))], {'seven_day': 10, 'week_projected': 30}, NOW)
         self.assertEqual(small['kind'], 'pace')
 
@@ -338,15 +338,15 @@ class NotesTest(unittest.TestCase):
         sm = {'seven_day': 40, 'week_projected': 70, 'seven_day_reset': reset, 'week_trace': [[NOW - 7200, 30], [NOW - 3700, 32]]}
         n = notes.pick([], sm, NOW)
         self.assertEqual(n['kind'], 'burn')
-        self.assertTrue(n['text'].startswith('You used 8% of the week in the last hour'), n['text'])
+        self.assertTrue(n['text'].startswith('You used 8% of your weekly allowance in the last hour'), n['text'])
 
     def test_plan_pace_and_quiet(self):
         n = notes.pick([], {'seven_day': 70, 'week_projected': 130, 'seven_day_reset': NOW + 2 * 86400}, NOW)
         self.assertEqual((n['kind'], n['tone']), ('week', 'bad'))
         n = notes.pick([], {'seven_day': 20, 'five_hour': 88, 'five_hour_reset': NOW + 5400, 'week_projected': 50}, NOW)
-        self.assertEqual(n['text'], 'Your 5-hour window is at 88%. It frees up in 1.5 h.')
+        self.assertEqual(n['text'], "You've used 88% of your five-hour allowance. It resets in 1.5 h.")
         self.assertEqual(notes.pick([], {'seven_day': 20, 'week_projected': 40}, NOW)['text'],
-                         "At this rate you'll end the week around 40%. Plenty of room.")
+                         "At your current rate, you'll use about 40% of your weekly allowance.")
         self.assertIsNone(notes.pick([], {'seven_day': 20}, NOW))
         for text in (notes.pick([], {'seven_day': 70, 'week_projected': 130, 'seven_day_reset': NOW + 2 * 86400}, NOW)['text'],):
             self.assertNotIn('UltraCode', text)
@@ -358,7 +358,7 @@ class NotesOldNumbersTest(unittest.TestCase):
 
     def test_fresh_numbers_read_as_now(self):
         n = notes.pick([], {'seven_day': 20, 'week_projected': 40, 'limits_updated': NOW - 600}, NOW)
-        self.assertEqual(n['text'], "At this rate you'll end the week around 40%. Plenty of room.")
+        self.assertEqual(n['text'], "At your current rate, you'll use about 40% of your weekly allowance.")
 
     def test_numbers_over_an_hour_old_say_so(self):
         n = notes.pick([], {'seven_day': 70, 'week_projected': 130, 'seven_day_reset': NOW + 2 * 86400, 'limits_updated': NOW - 3 * 3600}, NOW)
@@ -370,7 +370,7 @@ class NotesOldNumbersTest(unittest.TestCase):
     def test_a_week_that_reset_since_gives_no_pace(self):
         n = notes.pick([], {'seven_day': 95, 'week_projected': 130, 'seven_day_reset': NOW - 60, 'limits_updated': NOW - 86400}, NOW)
         self.assertEqual(n['kind'], 'pace')
-        self.assertIn('Your week has reset', n['text'])
+        self.assertIn('Your weekly limit has reset', n['text'])
 
 
 class RelaunchTest(unittest.TestCase):

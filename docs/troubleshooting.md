@@ -83,5 +83,5 @@ It says which home computer that computer is linked to.
 
 ## Still stuck
 
-Open **About Switchboard**, select **Copy diagnostics**, and open an issue with what it copied. See
+Open **About Switchboard**, select **Copy diagnostics and logs**, and open an issue with what it copied. See
 [Get help](support.md).

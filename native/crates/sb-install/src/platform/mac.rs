@@ -87,7 +87,9 @@ impl Platform for Mac {
 
     fn set_in_dock(&self, app: &Path, on: bool) -> io::Result<Applied> {
         if !real_home() {
-            return Ok(Applied::Skipped("HOME isn't this account's home folder, so the Dock was left alone".into()));
+            return Ok(Applied::Skipped(
+                "The installer found a different home folder for this account. Your Dock hasn't changed. Drag Switchboard to the Dock to add it yourself.".into(),
+            ));
         }
         let mut dock = plist::Value::from_reader(io::Cursor::new(run(Command::new("/usr/bin/defaults").args([
             "export",

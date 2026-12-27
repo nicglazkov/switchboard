@@ -344,7 +344,7 @@ class ReadinessTest(unittest.TestCase):
         r = self.ready(devices=[dev('tower')])
         self.assertFalse(r['ready'])
         self.assertEqual([(b['kind'], b['machine'], b['paired']) for b in r['blockers']], [('machine', 'lab', False)])
-        self.assertIn('Lab box is not paired', r['blockers'][0]['text'])
+        self.assertIn('Pair Lab box with a link or code', r['blockers'][0]['text'])
 
     def test_a_paired_computer_never_seen_through_the_tunnel_blocks_it(self):
         for never in (None, 0, False, 'soon'):

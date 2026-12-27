@@ -526,7 +526,7 @@ impl own::Lists for MemberLists {
 
 struct HomeSide {
     paired: Arc<Paired>,
-    offers: Offers,
+    offers: Arc<Offers>,
     name: String,
     /// Signs the list of devices.
     key: DeviceKey,
@@ -546,9 +546,35 @@ struct HomeSide {
     asked: Mutex<HashMap<String, Asked>>,
     /// Held while the hub is told to forget a computer, and while a new token is made for one, so a late
     /// "forget it" never takes the new token away.
-    tokens: tokio::sync::Mutex<()>,
+    tokens: Arc<tokio::sync::Mutex<()>>,
     /// The computers on the list, as this home computer reaches them to ask which list they hold (home.rs).
     witness: Arc<Others>,
+}
+
+/// What a home computer goes on with when only its endpoint is made again.
+#[derive(Clone)]
+struct Kept {
+    /// Whose it is, and the settings it ran with: used for nothing else.
+    id: DeviceId,
+    print: String,
+    paired: Arc<Paired>,
+    offers: Arc<Offers>,
+    tokens: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Kept {
+    fn of(rt: &Runtime) -> Option<Kept> {
+        let h = rt.home.as_ref()?;
+        let (paired, offers, tokens) = (h.paired.clone(), h.offers.clone(), h.tokens.clone());
+        Some(Kept { id: rt.id, print: rt.print.clone(), paired, offers, tokens })
+    }
+}
+
+/// Ends the short codes, and with them the endpoints that wait for them (`answer_code`).
+fn end_codes(offers: &Offers) {
+    for c in offers.codes(unix_now()) {
+        offers.revoke(&Secret::from(c));
+    }
 }
 
 /// What came of asking a linked computer to switch to keys.
@@ -678,6 +704,8 @@ pub struct Runtime {
     tasks: Mutex<Vec<JoinHandle<()>>>,
     /// From here on it writes nothing that belongs to the home computer.
     stopped: AtomicBool,
+    /// Held by each pairing from where it may change the list of devices until its answer is out or taken back.
+    pairing: Arc<tokio::sync::RwLock<()>>,
     home: Option<HomeSide>,
     member: Option<MemberSide>,
 }
@@ -739,6 +767,13 @@ pub struct Shared {
     control_said: Mutex<Option<String>>,
     /// Why keys could not start, when they could not.
     trouble: Mutex<Option<String>>,
+    /// Set while a home computer's endpoint is made again, and only as long as this process has the key.
+    kept: Mutex<Option<Kept>>,
+    /// When an endpoint here last ended by itself.
+    last_end: Mutex<Option<std::time::Instant>>,
+    /// Where the next endpoint runs, so that a test can end it.
+    #[cfg(test)]
+    on: Mutex<Option<tokio::runtime::Handle>>,
     /// Moving the home computer, keeping a copy of it, bringing it back (home.rs).
     pub kit: home::Kit,
 }
@@ -852,6 +887,10 @@ impl Shared {
             control: Mutex::new(None),
             control_said: Mutex::new(None),
             trouble: Mutex::new(None),
+            kept: Mutex::new(None),
+            last_end: Mutex::new(None),
+            #[cfg(test)]
+            on: Mutex::new(None),
         })
     }
 
@@ -1029,6 +1068,7 @@ impl Shared {
     }
 
     fn drop_lock(&self) {
+        self.forget_kept(); // (another process may change the list of devices from here on)
         *inside(&self.lock) = None;
         self.look_for_move.store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -1050,13 +1090,30 @@ impl Shared {
         *t = why;
     }
 
+    fn forget_kept(&self) {
+        if let Some(k) = inside(&self.kept).take() {
+            end_codes(&k.offers);
+        }
+    }
+
     async fn stop(&self) {
+        self.forget_kept();
+        if let Some(h) = self.runtime().as_ref().and_then(|rt| rt.home.as_ref()) {
+            end_codes(&h.offers);
+        }
+        self.stop_runtime().await;
+    }
+
+    /// Stops what runs, and returns once no pairing of it can change the list of devices any more. Its short codes go
+    /// on.
+    async fn stop_runtime(&self) {
         let old = self.runtime.write().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(rt) = old {
             rt.stopped.store(true, Ordering::SeqCst);
             // (a list that is being signed right now is on the disk before anything else is done with the files)
             drop(self.kit.claiming.lock().unwrap_or_else(|e| e.into_inner()));
             rt.stop().await;
+            drop(rt.pairing.write().await);
         }
     }
 
@@ -1121,15 +1178,22 @@ impl Shared {
         let print = print_of(&role, &relay.0);
         let mut was_on = false;
         if let Some(rt) = self.runtime() {
-            if rt.print == print {
+            let ended = rt.ep.ended();
+            if rt.print == print && !ended {
                 self.upkeep(&rt, cfg.as_ref());
                 self.start_control().await; // (its port can have been taken when this one started)
                 return self.prove(&rt).await;
             }
             if role != Role::Off {
-                log("keys: the settings changed, starting again");
+                let why = if ended { "the connection's endpoint stopped by itself" } else { "the settings changed" };
+                log(format!("keys: {why}, starting again"));
             }
-            self.stop().await;
+            if ended && rt.print == print {
+                self.stop_runtime().await;
+                *inside(&self.kept) = Kept::of(&rt);
+            } else {
+                self.stop().await;
+            }
             was_on = true;
         }
         if role == Role::Off {
@@ -1138,6 +1202,7 @@ impl Shared {
             if was_on {
                 log("keys: off");
             }
+            self.forget_kept();
             if !self.kit.unfinished() {
                 self.drop_lock();
                 *inside(&self.next) = None;
@@ -1177,7 +1242,12 @@ impl Shared {
         match self.start(&role, relay, print).await {
             Ok(rt) => {
                 *self.runtime.write().unwrap_or_else(|e| e.into_inner()) = Some(rt.clone());
+                if rt.home.is_some() {
+                    *inside(&self.kept) = None; // (it is in use again)
+                }
+                self.forget_kept();
                 self.set_trouble(None);
+                self.look_when_ended(&rt);
                 self.prove(&rt).await;
             }
             Err(e) if inside(&self.next).is_some() => self.give_back(e).await,
@@ -1190,6 +1260,23 @@ impl Shared {
                 self.set_trouble(Some(e));
             }
         }
+    }
+
+    /// Looks at once when the endpoint of `rt` ends by itself, and a little later when the last one did so a moment ago:
+    /// one that ends each time is not made again without a pause.
+    fn look_when_ended(self: &Arc<Shared>, rt: &Runtime) {
+        let (me, mut ending) = (Arc::downgrade(self), rt.ep.ending());
+        tokio::spawn(async move {
+            if ending.wait_for(|ended| *ended).await.is_err() {
+                return; // (closed here, for another reason)
+            }
+            let Some(me) = me.upgrade() else { return };
+            let last = inside(&me.last_end).replace(std::time::Instant::now());
+            if last.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            me.tick().await;
+        });
     }
 
     async fn start_control(self: &Arc<Shared>) {
@@ -1248,6 +1335,10 @@ impl Shared {
             tunnel,
             pair,
             clocks: self.clocks.clone(),
+            #[cfg(test)]
+            on: inside(&self.on).take(),
+            #[cfg(not(test))]
+            on: None,
         }
     }
 
@@ -1259,7 +1350,14 @@ impl Shared {
         gate: Arc<dyn sb_link::endpoint::Gate>,
     ) -> std::io::Result<(Arc<LinkEndpoint>, Option<u16>)> {
         if opts.bind.is_some() {
-            return Ok((LinkEndpoint::bind(key, opts, gate).await?, None));
+            // (the port this computer had a moment ago can still be in use, as in port.rs)
+            let end = std::time::Instant::now() + port::LET_GO_IN;
+            loop {
+                match LinkEndpoint::bind(key, opts.clone(), gate.clone()).await {
+                    Err(_) if std::time::Instant::now() < end => tokio::time::sleep(Duration::from_millis(100)).await,
+                    r => return Ok((r?, None)),
+                }
+            }
         }
         port::take(&self.places.port, port::LET_GO_IN, |ports| {
             let (opts, gate) = (Options { ports, ..opts.clone() }, gate.clone());
@@ -1289,10 +1387,16 @@ impl Shared {
         match role {
             Role::Off => Err("keys are off".into()),
             Role::Home => {
-                let paired = Arc::new(Paired::load(&self.places.paired));
-                if let Some(t) = paired.trouble() {
-                    log(format!("keys: {t}"));
-                }
+                let kept = inside(&self.kept).clone().filter(|k| k.id == id && k.print == print);
+                let Kept { paired, offers, tokens, .. } = kept.unwrap_or_else(|| {
+                    self.forget_kept();
+                    let paired = Paired::load(&self.places.paired);
+                    if let Some(t) = paired.trouble() {
+                        log(format!("keys: {t}"));
+                    }
+                    let (paired, offers) = (Arc::new(paired), Arc::new(Offers::new()));
+                    Kept { id, print: print.clone(), paired, offers, tokens: Arc::default() }
+                });
                 let (ep, port_in_use) =
                     self.listen(&key, self.options(&relay.0, true, true), paired.clone()).await.map_err(bound)?;
                 {
@@ -1307,7 +1411,7 @@ impl Shared {
                 let just_arrived = self.kit.just_arrived();
                 let home = HomeSide {
                     paired,
-                    offers: Offers::new(),
+                    offers,
                     name: crate::hostname_label(),
                     key: DeviceKey::from_bytes(*key.secret_bytes()),
                     held: held.clone(),
@@ -1316,7 +1420,7 @@ impl Shared {
                     looked: tokio::sync::Mutex::new(just_arrived.then(std::time::Instant::now)),
                     took: Mutex::default(),
                     asked: Mutex::default(),
-                    tokens: tokio::sync::Mutex::new(()),
+                    tokens,
                     witness: {
                         let me = Arc::downgrade(self);
                         let take: sb_link::reach::Take = Arc::new(move |envelope: &Envelope| match me.upgrade() {
@@ -1341,6 +1445,7 @@ impl Shared {
                     print,
                     tasks: Mutex::default(),
                     stopped: AtomicBool::new(false),
+                    pairing: Arc::default(),
                     home: Some(home),
                     member: None,
                 });
@@ -1507,6 +1612,7 @@ impl Shared {
                     print,
                     tasks: Mutex::new(tasks),
                     stopped: AtomicBool::new(false),
+                    pairing: Arc::default(),
                     home: None,
                     member: Some(MemberSide {
                         home: home.clone(),
@@ -1657,25 +1763,41 @@ impl Shared {
             ep.close().await;
             return Err("the relay didn't answer".into());
         }
+        if let Some(home) = &rt.home {
+            self.answer_code(ep, home.offers.clone(), code, until);
+        }
+        Ok(())
+    }
+
+    /// Pairs whoever comes to `ep` with the code, for as long as the code is good. It doesn't belong to one `Runtime`:
+    /// the code goes on when the home computer's own endpoint is made again, and ends with `end_codes`.
+    fn answer_code(self: Arc<Shared>, ep: Arc<LinkEndpoint>, offers: Arc<Offers>, code: ShortCode, until: u64) {
         let (tx, mut rx) = mpsc::channel::<PairIncoming>(4);
         let serving = ep.clone();
         let serve = tokio::spawn(async move { serving.serve(Targets { api: None, hub: None }, tx).await });
-        let r = rt.clone();
-        rt.spawn(async move {
-            let live = |r: &Runtime| r.home.as_ref().is_some_and(|h| h.offers.codes(unix_now()).contains(&code));
-            while live(&r) && unix_now() < until {
-                tokio::select! {
-                    inc = rx.recv() => match inc {
-                        Some(inc) => self.clone().host_one(r.clone(), inc, Some(code.clone())).await,
-                        None => break,
-                    },
-                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-                }
+        tokio::spawn(async move {
+            let live = || unix_now() < until && offers.codes(unix_now()).contains(&code);
+            while live() {
+                let inc = tokio::select! {
+                    inc = rx.recv() => inc,
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                };
+                let Some(inc) = inc else { break };
+                // (none while the endpoint is made again)
+                let ours = |rt: &Arc<Runtime>| rt.home.as_ref().is_some_and(|h| Arc::ptr_eq(&h.offers, &offers));
+                let rt = loop {
+                    match self.runtime().filter(ours) {
+                        None if live() => tokio::time::sleep(Duration::from_millis(50)).await,
+                        rt => break rt,
+                    }
+                };
+                let Some(rt) = rt else { break };
+                self.clone().host_one(rt, inc, Some(code.clone())).await;
             }
             serve.abort();
+            let _ = serve.await;
             ep.close().await;
         });
-        Ok(())
     }
 
     /// One device's pairing exchange.
@@ -1688,14 +1810,20 @@ impl Shared {
             Some(c) => Select::Code(c),
             None => Select::Link,
         };
-        let me = self.clone();
-        let minting = rt.clone();
-        let mint = |req: Request| async move { me.mint(&minting, req).await };
+        let (me, minting) = (self.clone(), rt.clone());
+        let turn = Mutex::new(None);
+        let held = &turn;
+        let mint = |req: Request| async move {
+            let now = minting.pairing.clone().read_owned().await;
+            *inside(held) = Some(now);
+            me.mint(&minting, req).await
+        };
         let joiner = inc.joiner;
         match pairing::host(&mut inc.stream, &home.offers, select, &binding, &about, unix_now(), mint).await {
             Ok(j) => {
                 log(format!("keys: paired {} ({})", j.about.name, j.id.short()));
-                self.publish(&rt).await;
+                *inside(&turn) = None;
+                self.publish_while_up(&rt).await;
             }
             Err(PairError::Undelivered { error, .. }) => {
                 // it was added and never heard so: take it out again, here and at the hub
@@ -1705,7 +1833,23 @@ impl Shared {
             }
             Err(e) => log(format!("keys: a pairing attempt failed: {e}")),
         }
-        inc.finish().await;
+        *inside(&turn) = None;
+        // (whatever still holds an endpoint that ended keeps its port from the next one)
+        let mut ending = rt.ep.ending();
+        drop(rt);
+        tokio::select! {
+            _ = ending.wait_for(|ended| *ended), if code.is_none() => {}
+            _ = inc.finish() => {}
+        }
+    }
+
+    /// `publish`, given up when the endpoint ends: the next one does it at its start.
+    async fn publish_while_up(&self, rt: &Runtime) {
+        let mut ending = rt.ep.ending();
+        tokio::select! {
+            _ = ending.wait_for(|ended| *ended) => {}
+            _ = self.publish(rt) => {}
+        }
     }
 
     async fn hub(&self, method: &str, path: &str, body: Option<&Value>, secs: u64) -> Result<(u16, Value), String> {
@@ -1719,6 +1863,12 @@ impl Shared {
             return Err(home::MOVING.into());
         }
         let home = Shared::home_of(rt)?;
+        // (the answer couldn't get back, or this home's list is no longer `rt`'s to change)
+        let over = || match rt.stopped.load(Ordering::SeqCst) || rt.ep.ended() {
+            true => Err("the home computer is starting its connection again, so try again in a moment".to_string()),
+            false => Ok(()),
+        };
+        over()?;
         if self.kit.stood_down().is_some() {
             return Err(self.idle().text);
         }
@@ -1777,11 +1927,12 @@ impl Shared {
             paired: unix_now(),
             via: req.via,
         };
-        if let Err(e) = home.paired.add(device) {
+        let couldnt = |e| format!("the list of paired devices couldn't be saved ({e})");
+        if let Err(why) = over().and_then(|()| home.paired.add(device).map_err(couldnt)) {
             if let Some(m) = &grant.machine {
                 let _ = self.hub("POST", &format!("/internal/unpair/{m}"), Some(&json!({})), 20).await;
             }
-            return Err(format!("the list of paired devices couldn't be saved ({e})"));
+            return Err(why);
         }
         Ok(grant)
     }
@@ -1840,7 +1991,7 @@ impl Shared {
             log(removed_line(device.as_ref(), id));
             // the other computers hear it now: the list is signed without it and sent to each of them
             let (me, r) = (self.clone(), rt.clone());
-            tokio::spawn(async move { me.publish(&r).await });
+            tokio::spawn(async move { me.publish_while_up(&r).await });
         }
         if !was {
             return Ok(None);

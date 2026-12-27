@@ -46,7 +46,11 @@ fn sig(a: &Ask) -> String {
 
 /// The line under the card once Send is done with: what went in, or that the terminal never opened for it.
 fn sent_note(text: &str, ok: bool) -> String {
-    if ok { format!("Sent: {text}") } else { "Not sent because its terminal didn't open. Try Send again.".into() }
+    if ok {
+        format!("Sent: {text}")
+    } else {
+        "Couldn't open the terminal. Your answer wasn't sent. Choose Send to try again.".into()
+    }
 }
 
 /// A reply from the card to chat `key` sets off, unless one is still on its way there.
@@ -164,16 +168,16 @@ impl BoardView {
         let note_carry = carry.as_ref().map(|f| val(&f.note, cx)).unwrap_or_default();
         let free_carry = carry.as_ref().map(|f| f.free.read(cx).value().to_string()).unwrap_or_default();
 
-        let note = cx.new(|cx| InputState::new(window, cx).placeholder("Anything to change? (optional)"));
+        let note = cx.new(|cx| InputState::new(window, cx).placeholder("Changes to your answer (optional)"));
         let typed: Vec<Entity<InputState>> = a
             .questions
             .iter()
             .map(|q| {
-                let ph = if q.multi { "Anything else..." } else { "Or type it..." };
+                let ph = if q.multi { "Add another answer" } else { "Type your own answer" };
                 cx.new(|cx| InputState::new(window, cx).placeholder(ph))
             })
             .collect();
-        let ph = if a.kind == AskKind::Task { "What went wrong?" } else { "Type your answer..." };
+        let ph = if a.kind == AskKind::Task { "Describe the problem" } else { "Type your answer" };
         let free = cx.new(|cx| TextareaState::new(window, cx).placeholder(ph).auto_grow(2, 6));
         if !note_carry.is_empty() {
             note.update(cx, |n, cx| n.set_value(note_carry, window, cx));
@@ -277,20 +281,22 @@ impl BoardView {
         let k = |n: f64| fmt::k(n.max(0.0).round() as u64);
         let cost = match &s.cost {
             Some(c) if s.cache_left(now) > 0 => {
-                format!("About {} up front, because the cache is warm.", k(c.resume.warm))
+                format!("Estimated startup cost with the current cache: {}.", k(c.resume.warm))
             }
             Some(c) => format!(
-                "About {} up front, since the cache is cold and all {} gets read again.",
-                k(c.resume.cold),
-                s.ctx_label()
+                "The cache has expired. Restarting reads {} again and costs about {}.",
+                s.ctx_label(),
+                k(c.resume.cold)
             ),
-            None if s.cache_left(now) > 0 => "The cache is warm, so it's cheap right now.".to_string(),
+            None if s.cache_left(now) > 0 => {
+                "The chat's recent context is still cached. Restarting should use less of your plan.".to_string()
+            }
             None => format!("It re-reads {} of context.", s.ctx_label()),
         };
         let conf = Confirm {
             title: format!("Restart {} with Chrome?", s.topic),
             body: format!(
-                "Relaunches the chat with --chrome and --resume, so it keeps its history and can drive the browser. {cost}"
+                "Claude Code will restart with --chrome and --resume. It keeps the chat history and gains access to your browser. {cost}"
             ),
             ok: "Restart with Chrome".into(),
             cancel: "Cancel".into(),
@@ -307,7 +313,7 @@ impl BoardView {
         let core = self.app.read(cx).core.clone();
         self.chrome_pending = Some(key.clone());
         if let Some(f) = self.form_mut(&key) {
-            f.sent = Some("Restarting it with Chrome...".into());
+            f.sent = Some("Restarting the chat with Chrome. Check the progress notice on the board.".into());
         }
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -328,7 +334,12 @@ impl BoardView {
                             f.sent = None;
                         }
                         v.app.update(cx, |s, cx| {
-                            s.toast(format!("Couldn't restart it with Chrome: {e}"), None, true, cx)
+                            s.toast(
+                                format!("Couldn't restart the chat with Chrome. {e} Check the terminal and try again."),
+                                None,
+                                true,
+                                cx,
+                            )
                         });
                     }
                 }
@@ -345,10 +356,12 @@ impl BoardView {
         }
         self.chrome_pending = None;
         let msg = match cmd {
-            None => "Restarting it with Chrome. You can follow it in the corner.".to_string(),
+            None => "Restarting the chat with Chrome. Check the progress notice on the board.".to_string(),
             Some((command, error)) => {
                 crate::state::copy_text(cx, command.clone());
-                format!("{error} The command is copied: {command}")
+                format!(
+                    "{error} Switchboard copied the restart command. Review it before running it in a terminal. {command}"
+                )
             }
         };
         if let Some(f) = self.form_mut(key) {
@@ -393,7 +406,14 @@ impl BoardView {
                 .gap_x(px(8.))
                 .gap_y(px(4.))
                 .when(a.todo.is_none(), |d| d.child(kind_tag(&t, a.kind)))
-                .children(a.caption().map(|cap| div().min_w_0().text_size(px(12.)).text_color(t.dim).child(cap)))
+                .children(
+                    a.caption(
+                        sb_core::accounts::Agent::known(s.agent.as_deref())
+                            .map(|ag| ag.name())
+                            .unwrap_or_else(|| s.agent.as_deref().filter(|ag| !ag.is_empty()).unwrap_or("Claude Code")),
+                    )
+                    .map(|cap| div().min_w_0().text_size(px(12.)).text_color(t.dim).child(cap)),
+                )
                 .child(
                     div().min_w_0().text_size(px(12.)).text_color(if parked { t.dim } else { t.need }).child(waited),
                 ),
@@ -410,7 +430,7 @@ impl BoardView {
             let key = s.key.clone();
             let b = btn(&t, SharedString::from(format!("ask-list-{}", s.key)), true, false)
                 .child(ui::icon("list", 14., t.on_accent))
-                .child(label("Open the list".to_string()))
+                .child(label("View tasks".to_string()))
                 .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| this.open_list(key.clone(), cx)));
             return Some(card.child(div().flex().child(b)).into_any_element());
         }
@@ -489,7 +509,7 @@ impl BoardView {
                                         .text_size(px(11.))
                                         .font_weight(FontWeight::NORMAL)
                                         .text_color(t.dim)
-                                        .child("Claude recommends"),
+                                        .child("Suggested answer"),
                                 )
                             })
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -504,7 +524,7 @@ impl BoardView {
                 let mut sec = section(&t);
                 if !a.assumptions.is_empty() {
                     sec = sec.child(
-                        ui::wrap("Its assumptions (untick any that are wrong)")
+                        ui::wrap("Assumptions. Clear any that are wrong.")
                             .text_size(px(12.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.ink2),
@@ -598,7 +618,7 @@ impl BoardView {
                                     div()
                                         .text_size(px(11.5))
                                         .text_color(t.faint)
-                                        .child("About you, so it didn't guess"),
+                                        .child("This question needs your own answer."),
                                 )
                             })
                             .children(f.typed.get(qi).map(|e| field(&t, e))),
@@ -622,7 +642,7 @@ impl BoardView {
                                     .min_w_0()
                                     .text_size(px(12.))
                                     .text_color(t.faint)
-                                    .child("Answer every question first, with a chip or by typing."),
+                                    .child("Choose or type an answer for every question."),
                             )
                         }),
                 );
@@ -651,11 +671,11 @@ impl BoardView {
                         .flex()
                         .flex_wrap()
                         .gap(px(6.))
-                        .child(send_btn("done", "Done", Some(ask::compose_task(&a))))
+                        .child(send_btn("done", "Send confirmation", Some(ask::compose_task(&a))))
                         .when(!f.free_open, |d| {
                             d.child(
                                 btn(&t, SharedString::from(format!("ask-problem-{}", s.key)), false, false)
-                                    .child(label("Hit a problem..."))
+                                    .child(label("Report a problem"))
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         if let Some(f) = this.form_mut(&k) {
                                             f.free_open = true;
@@ -719,7 +739,7 @@ impl BoardView {
         }
         if offline {
             card = card.child(
-                ui::wrap(format!("{} is offline, so you can't send answers right now.", s.machine_label))
+                ui::wrap(format!("{} is offline. You can send answers when it reconnects.", s.machine_label))
                     .text_size(px(12.))
                     .text_color(t.dim),
             );
@@ -727,7 +747,9 @@ impl BoardView {
             card = card.child(ui::wrap(sent.clone()).text_size(px(12.)).line_height(relative(1.45)).text_color(t.warm));
         } else if a.kind != AskKind::Fix {
             card = card.child(
-                ui::wrap("Send opens its terminal and types this in for you.").text_size(px(11.5)).text_color(t.faint),
+                ui::wrap("Send opens the chat's terminal and submits your answer.")
+                    .text_size(px(11.5))
+                    .text_color(t.faint),
             );
         }
         Some(card.into_any_element())

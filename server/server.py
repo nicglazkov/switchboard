@@ -16,6 +16,7 @@ import alerts as alerts_mod  # noqa: E402
 import phones as phones_mod  # noqa: E402
 import features as features_mod  # noqa: E402
 import flags as flags_mod  # noqa: E402
+import subchats as subchats_mod  # noqa: E402
 import models as models_mod  # noqa: E402
 import notes as notes_mod  # noqa: E402
 import notesfeed as notesfeed_mod  # noqa: E402
@@ -26,6 +27,7 @@ import keys as keys_mod  # noqa: E402
 import ports as ports_mod  # noqa: E402
 import homestate  # noqa: E402
 import logfile  # noqa: E402
+import provider_icons as provider_icons_mod  # noqa: E402
 import releases as releases_mod  # noqa: E402
 import serverctl  # noqa: E402
 import updates as updates_mod  # noqa: E402
@@ -51,19 +53,96 @@ JOB_KEEP, WATCH_FOR, WATCH_GRACE = 3600, 1800, 6
 LAND_KEEP = 43200  # a computer has a start's job at least this long after it was sent
 LIVE_END_RETRY = (3, 15)  # seconds before a Live Activity's last push is tried again, when Apple could not be reached
 COMPACT_MAX = 40  # the newest chats of a thread that compacting reads
+AGENT_LABELS = {'claude': 'Claude Code', 'codex': 'Codex', 'antigravity': 'Antigravity', 'opencode': 'OpenCode', 'copilot': 'GitHub Copilot'}
 DONE_TITLES = {'fresh': 'Fresh chat ready', 'start': 'New chat ready', 'resume': 'Chat resumed',
                'continue': 'Continued on {where}', 'handoff': 'Handoff saved', 'relaunch': 'Relaunched with new flags',
                'stop': 'Stopped once its work finished', 'message': 'Message sent', 'compact': 'Thread compacted into a fresh chat',
-               'handover': 'Switched to another model'}
+               'handover': 'Switched to {target}'}
 FAIL_TITLES = {'fresh': "Start fresh didn't finish", 'start': "New chat didn't start", 'resume': "Resume didn't finish",
-               'continue': "Continue didn't finish", 'handoff': "Handoff didn't finish", 'relaunch': "Relaunch didn't finish",
-               'stop': "Stop didn't finish", 'message': "Message wasn't sent", 'compact': "Compacting the thread didn't finish",
-               'handover': "Switching didn't finish"}
+               'continue': "Couldn't continue on the other computer", 'handoff': "Handoff didn't finish", 'relaunch': "Couldn't restart the chat",
+               'stop': "Couldn't confirm the chat stopped", 'message': "Message wasn't sent", 'compact': "Compacting the thread didn't finish",
+               'handover': "Couldn't complete the switch"}
 ONE_JOB = {'relaunch': 'relaunched', 'message': 'sent a message', 'continue': 'moved', 'compact': 'compacted', 'handover': 'switched'}  # one of these per chat at a time (_submit)
 HANDOVER_SAY, HANDOVER_NOTE = 18_000, 100_000  # = agent/sb.py
 HANDOVER_AGAIN = 60  # seconds in which the same switch asked for once more is the one that was just made
 SAY_MAX = 20_000  # characters in what one start of a chat can be told (agent/sb.py: "message too long")
-AGAIN_OK = {'mkdir', 'handoff_text', 'thread_pieces'}  # job steps that only read, or make what may already be there
+AGAIN_OK = {'mkdir', 'handoff_text', 'thread_pieces', 'export_chat'}  # job steps that only read, or make what may already be there
+MOVE_MODES = ('summary', 'whole')
+WHOLE_FIT_MAX = 0.85        # leave at least 15% of the new model's context for replies
+WHOLE_RECOMMEND_PCT = 40    # recommend "whole" when it fills <= 40% of target context, else "summary"
+MOVE_AGENT_NAMES = {'claude': 'Claude Code', 'codex': 'Codex', 'antigravity': 'Antigravity', 'opencode': 'OpenCode', 'copilot': 'GitHub Copilot'}
+
+
+def _pct_words(tokens, limit):
+    """(rounded_pct, plain phrase like 'about 12%' or 'less than 1%')."""
+    tokens = max(0, int(tokens or 0))
+    limit = max(1, int(limit or 200_000))
+    if tokens == 0:
+        return 0, 'less than 1%'
+    raw = tokens * 100.0 / limit
+    if raw < 1.0:
+        return 1, 'less than 1%'
+    pct = int(round(raw))
+    return pct, f'about {pct}%'
+
+
+def _move_choices(summary_tokens, whole_tokens, ctx_limit, delivery='full_text', whole_reason=None, summary_reason=None,
+                  model_label='the new model', native_note=''):
+    """Builds the two choices ('summary' and 'whole') for moving or handing over a chat, with one plain line each
+    (what comes along + context fill) and one marked recommended by chat size."""
+    sum_pct, sum_words = _pct_words(summary_tokens, ctx_limit)
+    whole_pct, whole_words = _pct_words(whole_tokens, ctx_limit)
+    if whole_reason is None and whole_tokens > int(ctx_limit * WHOLE_FIT_MAX):
+        wk = max(1, int(round(whole_tokens / 1000)))
+        lk = max(1, int(round(ctx_limit / 1000)))
+        whole_reason = f'This chat is too long for {model_label} (about {wk}k tokens, over its {lk}k context). Send a summary instead.'
+    whole_ok = whole_reason is None
+    summary_ok = summary_reason is None
+    if whole_ok and whole_pct <= WHOLE_RECOMMEND_PCT:
+        rec = 'whole'
+    elif summary_ok:
+        rec = 'summary'
+    elif whole_ok:
+        rec = 'whole'
+    else:
+        rec = None
+    sum_line = f"Sends a short summary with the goal, decisions, and current state. Fills {sum_words} of {model_label}'s context."
+    if delivery == 'native_file':
+        whole_line = f"Moves the chat's own file so it goes on as the same conversation. Fills {whole_words} of {model_label}'s context."
+    elif native_note:
+        whole_line = f"Sends the full conversation text ({native_note}). Fills {whole_words} of {model_label}'s context."
+    else:
+        whole_line = f"Sends the full conversation text in the form it reads best. Fills {whole_words} of {model_label}'s context."
+    choices = [
+        {'mode': 'summary', 'label': 'Send a summary', 'line': sum_line, 'available': summary_ok,
+         'recommended': rec == 'summary', 'tokens_guess': int(summary_tokens or 0), 'context_pct': sum_pct,
+         'delivery': 'summary', **({'reason': summary_reason} if summary_reason else {})},
+        {'mode': 'whole', 'label': 'Send the whole chat', 'line': whole_line, 'available': whole_ok,
+         'recommended': rec == 'whole', 'tokens_guess': int(whole_tokens or 0), 'context_pct': whole_pct,
+         'delivery': delivery, **({'reason': whole_reason} if whole_reason else {})},
+    ]
+    return choices, rec
+
+
+def _move_done_summary(mode, delivery, src_label, dst_label, uncommitted=0, dropped_flags=(), left_out=None):
+    """Builds (note, carried, not_carried) reported when a cross-computer move finishes."""
+    carried, not_carried = [], []
+    if mode == 'whole' and delivery == 'native_file':
+        carried.append(f"The chat's own file moved to {dst_label}, so it goes on as the same conversation.")
+    elif mode == 'whole':
+        carried.append(f'The full conversation text moved to {dst_label}.')
+    else:
+        carried.append(f'A summary of the chat moved to {dst_label}.')
+    if uncommitted > 0:
+        not_carried.append(f"{uncommitted} uncommitted file{'s' if uncommitted != 1 else ''} stayed on {src_label}.")
+    else:
+        not_carried.append(f'Local files stayed on {src_label}.')
+    if dropped_flags:
+        not_carried.append(f"Some settings couldn't carry over: {', '.join(dropped_flags[:6])}.")
+    if left_out:
+        not_carried.append(left_out)
+    note = ' '.join([carried[0], *not_carried])
+    return note, carried, not_carried
 QUICK_FOR, QUICK_POLL = 20, 1  # a job's machine is asked every second for its first 20 s: most resumes end by then
 WAIT_CHECKS = 20  # an action that waits for a chat asks its computer every 20 polls of a job: once a minute (_wait_on)
 WAIT_SOON = 15  # and as often as a job is polled for this many seconds after the chat said something ended
@@ -499,6 +578,7 @@ class App:
         self.guard = GuardTimer(guard_delay, self._push_guard, clock=clock)
         self.clock, self.sleep, self.poll_every, self.retry_waits = clock, sleep, poll_every, retry_waits
         self.jobs, self.jobs_lock = {}, threading.Lock()
+        self._move_asks = {}
         # no copy is kept beside it: a copy is a step behind, and a launch that has since reached its computer would be
         # reported as one that never did
         self.jobs_mem = durable.Memory(self.state_dir / 'jobs.json', self._take_jobs, bak=False)
@@ -565,11 +645,11 @@ class App:
                 d.pop(tok)
                 self._save_json(file, d)
 
-    def _push(self, title, body, url, kind='jobs', group=None):
+    def _push(self, title, body, url, kind='jobs', group=None, force=False):
         """One notification to every iPhone, unless its kind is turned off in Settings. `group`: pushes with the same
         one replace each other on the phone instead of piling up. The log gets only the kind: a title can be a chat's name or a
         question, and the link names the chat."""
-        if not options_mod.notify_clean(self._prefs_raw().get('notify')).get(kind, True):
+        if not force and not options_mod.notify_clean(self._prefs_raw().get('notify')).get(kind, True):
             log(f'push {kind} not sent: these notifications are off')
             return
         p = self.prefs()
@@ -585,7 +665,44 @@ class App:
         except Exception:
             log(f'push {kind} failed: ' + traceback.format_exc())
 
+    @staticmethod
+    def _is_chat_message(j):
+        """Whether job `j` is a chat writing to another chat or a server-sent message
+        (send/run_on, tell_chat, tell_parent, automatic upward reports, continue/handover messages
+        sent by a chat or the server)."""
+        plan = (j or {}).get('plan') or {}
+        if plan.get('sent'):
+            return True
+        if plan.get('by') in ('chat', 'subchat', 'claude', 'server'):
+            return True
+        req = plan.get('req') or {}
+        if req.get('origin') in ('chat', 'subchat', 'claude', 'server'):
+            return True
+        said = [x for x in (plan.get('said') or ()) if isinstance(x, dict)]
+        if any((x.get('by') or {}).get('app') in ('chat', 'subchat', 'claude', 'server') for x in said):
+            return True
+        return False
+
+    @staticmethod
+    def _non_person_sender(body, origin, ua):
+        """True when a request to message/continue/handover came from a chat, helper or script rather than a person in an app."""
+        if isinstance(body, dict) and (body.get('by') in ('chat', 'subchat', 'claude', 'server', 'queue') or isinstance(body.get('from'), dict)):
+            return True
+        if origin not in features_mod.APP_ORIGINS and any(tok in (ua or '') for tok in ('Python-urllib', 'curl/', 'Switchboard')):
+            return True
+        return False
+
+    def _is_sub_chat(self, name, sid):
+        """Whether this chat is an agent-started sub-chat (which reports to its parent rather than alerting the user).
+        Manually nested chats started by the person ('by' == 'you') keep normal alerts."""
+        if not (isinstance(name, str) and isinstance(sid, str) and getattr(self, 'feat', None)):
+            return False
+        link = self.feat.subs.of(f'{name}/{sid}')
+        return bool(link and link.get('by') == 'chat')
+
     def _push_guard(self, evt):
+        if self._is_sub_chat(evt.get('machine'), evt.get('session_id')) and not self.prefs()['sub_notify']:
+            return
         num = lambda v: int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v < 1e12 else 0  # a hook's own words
         title = (str(evt.get('title') or '').strip() or 'A chat')[:80]
         body = f'{title} has {num(evt.get("ctx")) // 1000}k of context and has been idle {fmt_idle(num(evt.get("idle")))}. Tap to start it fresh.'
@@ -701,7 +818,7 @@ class App:
                 raise HttpError(502, str(e))
             except OSError as e:
                 log(f'terminal key: {e}')
-                raise HttpError(500, "Switchboard couldn't read its terminal key.")
+                raise HttpError(500, "Switchboard couldn't read the terminal key. Check the hub on your home computer before trying again.")
         return r
 
     def _setup_need(self, name, op, body):
@@ -729,7 +846,7 @@ class App:
         known = agent != 'claude' or st.get('agents_ok') is not False or never
         if (n or not known) and body.get('anyway') is not True:
             say = f'{n} {label} chat{"s are" if n > 1 else " is"} running on {self._label(name)}.' if n else \
-                f"Switchboard can't tell right now whether {label} chats are running on {self._label(name)}."
+                f"Couldn't check for running {label} chats on {self._label(name)}. Check the connection and try again."
             return {'ok': False, 'need': 'running', 'running': n or None, 'error': f'{say} An {op} can disturb a chat while it runs.'}
         return {'agent': agent, 'running': n}
 
@@ -750,7 +867,7 @@ class App:
         checked: not a guess, and not "it needs an update"."""
         st = self.fleet.state.get(name) or {}
         if not st.get('updated') and not st.get('features'):
-            raise HttpError(409, f"Switchboard hasn't heard from {self._label(name)} yet, so it can't check {what}. Try again when it's on.")
+            raise HttpError(409, f"{self._label(name)} hasn't responded yet. Switchboard can't check {what}. Check that the computer is online and try again.")
 
     def _new_codex(self, name, body, origin, go=None):
         """POST /api/new for a Codex chat (agent: codex, or a Codex account): its own options (flags.parse_codex),
@@ -848,7 +965,7 @@ class App:
         if when not in (None, 'idle', 'now'):
             raise HttpError(400, 'when is "idle" or "now"')
         if not model and not effort:
-            raise HttpError(400, 'Pick another model or effort.')
+            raise HttpError(400, 'Choose a different model or effort level before switching.')
         s = self._session(name, sid, look=True)[1]
         if say and say.strip() and s.get('status') == 'waiting' and when != 'now':  # as in message()
             raise HttpError(409, 'This chat is asking something. Answer that first, then send your message.')
@@ -869,9 +986,9 @@ class App:
         if there.get('state') == 'signed_out' and there.get('can_sign_in') is False:
             raise HttpError(409, f"Antigravity can't start on {self._label(name)} yet. {fleet_mod.AGY_FAR}")
 
-    def _new_acp(self, name, body, origin, go=None):
+    def _new_acp(self, name, body, origin, go=None, free=False, sub_update=False):
         """POST /api/new with agent: antigravity, opencode or copilot. A mode can't be picked yet, so asking for one is refused.
-        go: as in _new_codex."""
+        go: as in _new_codex. free: no question about the folder (SubChats.free); the computer checks by itself that it may be so."""
         agent, word = body['agent'], fleet_mod.ACP[body['agent']]['name']
         if name == 'auto':
             raise HttpError(400, f'Pick a computer for a chat with {word}.')
@@ -895,8 +1012,14 @@ class App:
         if by not in features_mod.STARTED_BY:
             raise HttpError(400, 'by is "you" or "claude"')
         when = self.feat.later.parse(body.get('when'), name, None)
-        if not req.get('trust') and not self._asks_later(name, when) and set(fleet_mod.NOT_WINDOWS) & set(self.fleet.state[name].get('features') or []):
-            self._call(name, {'verb': 'folder_check', 'folder': folder, 'agent': agent}, timeout=20)  # a 409 while the app can still ask. The start checks it too
+        if not free and not req.get('trust') and not self._asks_later(name, when) and set(fleet_mod.NOT_WINDOWS) & set(self.fleet.state[name].get('features') or []):
+            try:
+                self._call(name, {'verb': 'folder_check', 'folder': folder, 'agent': agent}, timeout=20)  # a 409 while the app can still ask. The start checks it too
+            except HttpError as e:
+                if sub_update and e.code == 409 and (e.extra or {}).get('need') == 'trust':
+                    shown = (e.extra or {}).get('folder_shown') or folder or 'that folder'
+                    raise HttpError(409, f'Update Switchboard on {self._label(name)} so {word} sub-chats can start in {shown} without asking.')
+                raise
         return (go or self._start)(name, {'req': req, 'mkdir': folder if body.get('create') else None, 'chrome_machine': None,
                                           'tools': None, 'by': by, **self.feat.subs.person(body)}, when)
 
@@ -934,27 +1057,55 @@ class App:
             err.maybe_delivered = True
             raise err
         if not r.get('ok'):
-            extra = {'need': r['need'], **{k: r[k] for k in ('folder_shown', 'declined', 'own') if k in r},
+            extra = {'need': r['need'], **{k: r[k] for k in ('folder_shown', 'declined', 'own', 'agent', 'account') if k in r},
                      **({'other': {'machine': name, 'sid': r['other']}} if isinstance(r.get('other'), str) else {})} \
-                if r.get('need') in ('trust', 'install', 'sign_in', 'other_chat') else None
+                if r.get('need') in ('trust', 'install', 'sign_in', 'other_chat', 'native_unsupported') else None
             err = HttpError(409 if extra else 400, r.get('error') or 'request failed', extra)
             err.retry_s = r.get('retry_s')  # "do not ask again before": a check the machine makes once a day
             raise err
         return r
 
-    def check_folder(self, name, folder, trust):
-        """Before New or Continue starts a chat outside the Claude folder: may Claude work there? A 409 with
-        need: trust asks the app to show the folder and send trust: true once the user says yes."""
+    def check_folder(self, name, folder, trust, agent='claude', account=None, skip_trust=False, sub_update=False):
+        """Before New or Continue starts a chat in a folder: may `agent` work there? A 409 with need: trust asks the
+        app to show the folder (bound to agent, folder, and account) and send trust: true once the user says yes.
+        skip_trust: folder membership is still checked by the helper, but the persistent trust question is skipped."""
+        if agent in fleet_mod.ACP:
+            if trust:
+                return
+            try:
+                self._call(name, {'verb': 'folder_check', 'folder': folder or '', 'agent': agent}, timeout=20)
+            except HttpError as e:
+                if e.extra.get('need') == 'trust':
+                    e.extra.setdefault('agent', agent)
+                    e.extra.setdefault('folder', folder or '')
+                raise
+            return
         if not folder or trust or not str(folder).startswith(('~', '@')):
             return
         if 'places' not in (self.fleet.state.get(name, {}).get('features') or []):
             raise HttpError(409, f'Update Switchboard on {self._label(name)} to start chats outside its Claude folder.')
-        r = self._call(name, {'verb': 'folder_check', 'folder': folder}, timeout=20)
+        ask = {'verb': 'folder_check', 'folder': folder}
+        if agent != 'claude' or account and 'move_whole' in self.fleet.state[name].get('features', []):
+            ask['agent'] = agent
+            if account:
+                ask['account'] = account
+        r = self._call(name, ask, timeout=20)
+        account = r.get('account') or account
+        if skip_trust:
+            return account
         if r.get('trust') != 'yes':
             shown = r.get('shown') or folder
-            raise HttpError(409, f'You said no to Claude working in {shown} before. Allow it to start a chat there.'
-                            if r.get('trust') == 'no' else f"Claude hasn't worked in {shown} yet. Allow it to start a chat there.",
-                            {'need': 'trust', 'folder_shown': shown, 'declined': r.get('trust') == 'no'})
+            if sub_update:
+                raise HttpError(409, f'Update Switchboard on {self._label(name)} so sub-chats can start in {shown} without asking.')
+            who = 'Codex' if agent == 'codex' else 'Claude'
+            named = 'Codex' if agent == 'codex' else 'Claude Code'
+            msg = (f'You said no to {who} working in {shown} before. Allow it to start a chat there.'
+                   if r.get('trust') == 'no' else f'{named} needs permission to work in {shown}. Review the folder before allowing access.')
+            extra = {'need': 'trust', 'folder_shown': shown, 'declined': r.get('trust') == 'no', 'agent': agent, 'folder': folder}
+            if account:
+                extra['account'] = account
+            raise HttpError(409, msg, extra)
+        return account
 
     # ---- files dropped or pasted into a terminal: to the session's machine, in chunks small enough for a hub link
     def upload(self, query, data):
@@ -1050,7 +1201,7 @@ class App:
             for a in fleet_mod.ACP:
                 there = m.pop(a, None)
                 if there and prefs[a]:
-                    m[a] = fleet_mod.acp_view(there, m.get('os'), a)
+                    m[a] = fleet_mod.acp_view(there, m.get('os'), a, skew=m.get('skew') or 0.0)
             m['features'] = self._features(m['name'], m.get('features'))
             m['agent_setup'] = fleet_mod.setup_view(m.get('agent_setup'), m.get('os'))
         try:  # first: what is hidden is in nothing that follows (the counts, the top line, the cleanup card)
@@ -1067,7 +1218,7 @@ class App:
                               'summary_model': prefs['summary_model'], 'auto_stop_h': prefs['auto_stop_h'],
                               'cmd_stop_h': prefs['cmd_stop_h'], 'show_claude_procs': prefs['show_claude_procs'],
                               'show_all_chats': prefs['show_all_chats'], 'antigravity': prefs['antigravity'], 'opencode': prefs['opencode'], 'copilot': prefs['copilot'], 'compact_at': prefs['compact_at'],
-                              'chat_starts': prefs['chat_starts'], 'continue_at_reset': prefs['continue_at_reset'],
+                              'chat_starts': prefs['chat_starts'], 'sub_ask': prefs['sub_ask'], 'never_ask': prefs['never_ask'], 'sub_notify': prefs['sub_notify'], 'chat_notify': prefs['chat_notify'], 'sub_limits': prefs['sub_limits'], 'continue_at_reset': prefs['continue_at_reset'],
                               'hide_alert_text': prefs['hide_alert_text']},
                              **options_mod.clean(prefs))
         optional = options_mod.pending(self._prefs_raw())
@@ -1079,7 +1230,7 @@ class App:
         """The status line under the plan gauges (notes.py)."""
         try:
             self.feat.dispatch.mark(machines)  # a task a chat sent waits for the person only at a prompt
-            return notes_mod.pick(machines, summary, self.clock(), self.guard.held)
+            return notes_mod.pick(machines, summary, self.clock(), self.guard.held, sub_notify=self.prefs()['sub_notify'])
         except Exception:
             log('note failed: ' + traceback.format_exc(limit=2))
             return None
@@ -1363,15 +1514,15 @@ class App:
 
     # ---- answering a chat without its terminal (docs/specs/2026-12-24-feature-push/answering.md)
     def _answerable(self, body, asleep_ok=False):
-        """(computer, chat) of a request to answer, message or stop a Claude chat there. asleep_ok: a sleeping Codex chat too."""
+        """(computer, chat) of a request to answer, message or stop a Claude chat there. asleep_ok: a Codex chat too."""
         name, sid = self._machine(body), body.get('sid')
         if not isinstance(sid, str) or not SID_RE.fullmatch(sid):
             raise HttpError(400, 'bad session id')
         if 'answer' not in ((self.fleet.state.get(name) or {}).get('features') or []):
             raise HttpError(409, f'Update Switchboard on {self._label(name)} to answer its chats from here.')
         m = next((m for m in self.fleet.snapshot()['machines'] if m['name'] == name), None)
-        if any(s.get('sid') == sid and s.get('agent') == 'codex' and not (asleep_ok and s.get('status') in (None, 'stopped'))
-               for s in (m or {}).get('sessions') or []):
+        if not asleep_ok and any(s.get('sid') == sid and s.get('agent') == 'codex'
+                                 for s in (m or {}).get('sessions') or []):
             raise HttpError(409, "Codex chats can't be answered this way yet. Use the chat's terminal.")
         return name, sid
 
@@ -1395,13 +1546,70 @@ class App:
                **{k: body[k] for k in ('id', 'choice', 'answers', 'message') if body.get(k) is not None}}
         try:
             return self._call(name, req)
+        except HttpError as e:
+            if 'already answered' in str(e).lower():
+                extra = body.get('message') if isinstance(body.get('message'), str) and body.get('message').strip() else ''
+                if not extra and isinstance(body.get('answers'), list):
+                    parts = [a.get('text').strip() for a in body['answers'] if isinstance(a, dict) and isinstance(a.get('text'), str) and a.get('text').strip()]
+                    extra = '\n'.join(parts)
+                note = 'Already answered.'
+                if extra:
+                    try:
+                        self.message({'machine': name, 'sid': sid, 'text': extra, 'when': 'idle'}, origin, peer)
+                        note = 'Already answered. Your text was sent as a message.'
+                    except Exception:
+                        pass
+                return {'ok': True, 'already': True, 'note': note}
+            raise
         finally:
             self._poll_soon(name, 0.3)
+            self.alerts.soon(0)
+            self.bump()
+
+    def _answer_waiting(self, name, sid, s, text, by, as_parent=False):
+        """When a chat waits at a prompt, answer it with `text`: as the answer to a question, or as
+        'no, do this instead' (never yes) for a permission/plan prompt. Returns (result_or_None, extra_note_dict)."""
+        try:
+            r = self._call(name, {'verb': 'asks', 'sid': sid}, timeout=20)
+            asks = r.get('asks') or []
+        except HttpError:
+            return None, {}
+        if not asks or not isinstance(asks[0], dict) or not asks[0].get('id'):
+            return None, {}
+        q = asks[0]
+        qid, kind, acp = q['id'], q.get('kind'), s.get('agent') in fleet_mod.ACP
+        send_after = False
+        if kind == 'question' and isinstance(q.get('questions'), list) and q['questions']:
+            req = {'verb': 'answer', 'sid': sid, 'id': qid, 'choice': 'answer',
+                   'answers': [{'pick': [], 'text': text[:2000]} for _ in q['questions']], 'by': by}
+        elif acp:
+            # ACP cannot carry a message with deny: deny closes the permission card, then text goes as a normal message
+            req = {'verb': 'answer', 'sid': sid, 'id': qid, 'choice': 'deny', 'by': by}
+            send_after = True
+        else:
+            choice = 'keep' if kind == 'plan' and 'keep' in (q.get('choices') or ()) else 'deny'
+            msg = f'No, do this instead: {text}' if as_parent else text
+            req = {'verb': 'answer', 'sid': sid, 'id': qid, 'choice': choice, 'message': msg[:2000], 'by': by}
+        try:
+            ans = self._call(name, req, timeout=30)
+        except HttpError as e:
+            low = str(e).lower()
+            if 'already answered' in low or "isn't open" in low:
+                return None, {'already': True, 'note': 'That question was already answered, so your message was sent to the chat.'}
+            return None, {}
+        self._poll_soon(name, 0.3)
+        self.alerts.soon(0)
+        self.bump()
+        if ans.get('already'):
+            return None, {'already': True, 'note': 'That question was already answered, so your message was sent to the chat.'}
+        if send_after:
+            return None, {'answered': True, 'answered_id': qid}
+        return {'ok': True, 'answered': True, 'id': qid, 'choice': req['choice']}, {}
 
     def message(self, body, origin, peer, agreed=None, queue=None):
         """POST /api/message {machine, sid, text, when?, id?, device?}: the chat is resumed with the text as its next
-        prompt. The same id sent twice is one message. agreed: what the person said yes to for it (subchats.py).
-        queue: it waited in the queue (later.py): {jid, start_id} of its job, and `still`, the stop its chat must still stand at."""
+        prompt. While a question or permission prompt is open, the text answers it (permission prompts get 'no, do this
+        instead', never yes). The same id sent twice is one message."""
         ids = {k: queue[k] for k in ('jid', 'start_id')} if queue else {}
         name, sid = self._answerable(body, asleep_ok=True)
         text, mid, when = body.get('text'), body.get('id'), body.get('when')
@@ -1421,23 +1629,29 @@ class App:
         _, s = self._session(name, sid, look=True)
         if s.get('kind') == 'interactive' and s.get('status') not in (None, 'stopped'):
             return {'ok': False, 'need': 'terminal', 'error': f'This chat is open in a terminal on {self._label(name)}. Type your message there.'}
-        if s.get('status') == 'waiting':
-            raise HttpError(409, 'This chat is asking something. Answer that first, then send your message.')
         if origin in features_mod.APP_ORIGINS:
             self.feat.subs.wrote(name, sid)
+        extra_out = {}
+        if s.get('status') == 'waiting':
+            done_ans, extra_out = self._answer_waiting(name, sid, s, text.strip(), self._who(body, origin, peer), as_parent=(origin == 'chat'))
+            if done_ans is not None:
+                return done_ans
         if s.get('agent') in fleet_mod.ACP:  # nothing is resumed there: that computer takes it, and it waits its turn
-            return self._submit('message', name, {'req': {'verb': 'say', 'sid': sid, 'text': text, **({'cut': True} if when == 'now' else {}), **(agreed or {})},
-                                                  # the same message always goes under the same id there, and is taken once
-                                                  'in_turn': True, 'want': mid and hashlib.sha256(f'{sid}/{mid}'.encode()).hexdigest()[:12],
-                                                  'said': [{'text': text, 'id': mid, 'by': self._who(body, origin, peer)}]}, self._title(name, sid), **ids)
-        if s.get('agent') == 'codex':  # asleep: it starts with the message as its next prompt
-            return self._submit('message', name, {'req': {'verb': 'resume', 'sid': sid, 'relaunch': True, 'prompt': text}, 'wait_idle': True,
-                                                  'said': [{'text': text, 'id': mid, 'by': self._who(body, origin, peer)}]}, self._title(name, sid), **ids)
+            r = self._submit('message', name, {'req': {'verb': 'say', 'sid': sid, 'text': text, **({'cut': True} if when == 'now' else {}), **(agreed or {})},
+                                               # the same message always goes under the same id there, and is taken once
+                                               'in_turn': True, 'want': mid and hashlib.sha256(f'{sid}/{mid}'.encode()).hexdigest()[:12],
+                                               'said': [{'text': text, 'id': mid, 'by': self._who(body, origin, peer)}]}, self._title(name, sid), **ids)
+            return dict(r, **extra_out) if extra_out else r
+        if s.get('agent') == 'codex':  # asleep or waiting: it starts with the message as its next prompt
+            r = self._submit('message', name, {'req': {'verb': 'resume', 'sid': sid, 'relaunch': True, 'prompt': text}, 'wait_idle': True,
+                                               'said': [{'text': text, 'id': mid, 'by': self._who(body, origin, peer)}]}, self._title(name, sid), **ids)
+            return dict(r, **extra_out) if extra_out else r
         need = self.busy_need(name, sid, when, BUSY_THEN['message'])
         if need:
             return need
-        return self.relaunch_edit({'machine': name, 'sid': sid, 'flags': {}, 'when': when or 'idle'},
-                                  {'text': text, 'id': mid, 'by': self._who(body, origin, peer)}, queue)
+        r = self.relaunch_edit({'machine': name, 'sid': sid, 'flags': {}, 'when': when or 'idle'},
+                               {'text': text, 'id': mid, 'by': self._who(body, origin, peer)}, queue)
+        return dict(r, **extra_out) if extra_out else r
 
     def _sent_before(self, name, sid, mid, text):  # caller holds jobs_lock
         for jid, j in self.jobs.items() if mid else ():
@@ -1582,26 +1796,32 @@ class App:
                 raise HttpError(400, f'{k} can have up to {most:,} characters.')
         if when not in (None, 'idle', 'now'):
             raise HttpError(400, 'when is "idle" or "now"')
+        mode = body.get('mode')
+        if mode is not None and mode not in MOVE_MODES:
+            raise HttpError(400, 'mode is "summary" or "whole"')
         agent, model, effort, say = body.get('agent') or 'claude', body.get('model') or None, body.get('effort') or None, body.get('say') or ''
         if agent not in ('claude', 'codex', *fleet_mod.ACP):
             raise HttpError(400, fleet_mod.AGENTS_ARE)
         self.sure_of(name, 'whether a chat can be switched there')
-        if 'handover' not in ((self.fleet.state.get(name) or {}).get('features') or []):
+        feats = (self.fleet.state.get(name) or {}).get('features') or []
+        if 'handover' not in feats:
             raise HttpError(409, f'Update Switchboard on {self._label(name)} to switch its chats to another model.')
+        if mode == 'whole' and body.get('preview') is not True and 'move_whole' not in feats:
+            raise HttpError(409, f'Update Switchboard on {self._label(name)} to send the whole chat.')
         _, s = self._session(name, sid, look=True)
         was, mine = s.get('agent') or 'claude', s.get('account') or fleet_mod.ACCOUNT_DEFAULT
         acct = body.get('account') or None
         if agent in fleet_mod.ACP:
             self._acp_starts(name, agent)
             if acct not in (None, agent):
-                raise HttpError(400, 'That account is for another agent.')
+                raise HttpError(400, f'This account belongs to another agent. Choose an account for {AGENT_LABELS.get(agent, agent)}.')
             acct = None
         elif acct:
             acct = self.feat.account_arg(acct)
             if acct not in self.fleet.accounts_of(name):
-                raise HttpError(400, f'{self._label(name)} does not have that account.')
+                raise HttpError(400, f"This account isn't available on {self._label(name)}. Choose another account or add it there.")
             if (self._account_agent(name, acct) or 'claude') != agent:
-                raise HttpError(400, 'That account is for another agent.')
+                raise HttpError(400, f'This account belongs to another agent. Choose an account for {AGENT_LABELS.get(agent, agent)}.')
         same = agent == was and (acct is None or acct == mine)
         opts = {}
         if agent in fleet_mod.ACP:  # (the effort alone is for the model the chat has)
@@ -1614,20 +1834,38 @@ class App:
             except flags_mod.FlagError as e:
                 raise HttpError(400, str(e))
         elif not self.model_ok(model, acct or (mine if same else None)) or not self.effort_ok(effort):
-            raise HttpError(400, 'unknown model or effort')
+            raise HttpError(400, "The selected model or effort isn't available. Reload the model list and choose again.")
         ask = {'verb': 'handover', 'sid': sid, 'agent': agent, **({'account': acct} if acct else {}), **({'same': True} if same else {}),
-               **({'trust': True} if body.get('trust') is True else {}), **(opts if agent in fleet_mod.ACP else {})}
+               **({'trust': True} if body.get('trust') is True else {}), **({'mode': mode} if mode else {}),
+               **(opts if agent in fleet_mod.ACP else {})}
         if body.get('preview') is True:
             r = self._call(name, dict(ask, preview=True), timeout=90)
-            return {'ok': True, **{k: r.get(k) for k in ('note', 'messages', 'tokens_guess', 'carries', 'lost')}}
+            out = {'ok': True, **{k: r.get(k) for k in ('note', 'messages', 'tokens_guess', 'carries', 'lost')}}
+            if not same:
+                snap = self.fleet.snapshot()['machines']
+                ctx_limit = models_mod.context_limit(agent, model, acct or (mine if same else None), snap)
+                note_text = r.get('note') or ''
+                sum_tok = r.get('summary_tokens') if isinstance(r.get('summary_tokens'), (int, float)) else max(1, len(note_text) // 4)
+                whole_tok = r.get('whole_tokens') if isinstance(r.get('whole_tokens'), (int, float)) else int(r.get('tokens_guess') or 0)
+                whole_reason = None
+                if 'move_whole' not in feats:
+                    whole_reason = f'Update Switchboard on {self._label(name)} to send the whole chat.'
+                elif (r.get('messages') or 0) <= 0:
+                    whole_reason = 'This chat has no messages yet.'
+                target_label = model or MOVE_AGENT_NAMES.get(agent, 'the new model')
+                choices, rec = _move_choices(sum_tok, whole_tok, ctx_limit, delivery='full_text',
+                                             whole_reason=whole_reason, model_label=target_label)
+                out.update(context_limit=ctx_limit, recommended=rec, choices=choices, uncommitted=int(r.get('uncommitted') or 0))
+            return out
         self.need_jobs()
         if same:
             return self._other_model(name, sid, was, model, effort, say, when, self._who(body, origin, peer))
         if s.get('status') == 'waiting' and when != 'now':
-            err = 'This chat is asking something. Answer that first, or switch now, which stops it.'
+            err = 'The chat is waiting for an answer. Answer it before switching, or stop the current reply and switch now.'
             return {'ok': False, 'need': 'busy', 'busy': dict(self.busy(name, sid), live=True), 'error': err}
         req = {'verb': 'start', 'agent': agent, 'sid': sid, 'prompt': say, 'origin': origin,
-               'handover': {'sid': sid, **({'note': body['note']} if body.get('note') is not None else {}), **({'cut': True} if when == 'now' else {})},
+               'handover': {'sid': sid, **({'note': body['note']} if body.get('note') is not None else {}),
+                            **({'mode': mode} if mode else {}), **({'cut': True} if when == 'now' else {})},
                **{k: ask[k] for k in ('account', 'trust') if k in ask}}
         title = self._title(name, sid)
         if title:
@@ -1663,14 +1901,181 @@ class App:
     def _handed(plan):
         """What a switch was asked to do, to tell the same one asked twice from another one."""
         r = (plan or {}).get('req') or {}
-        return [r.get(k) for k in ('sid', 'agent', 'account', 'model', 'effort', 'codex', 'prompt')] + [(r.get('handover') or {}).get('note')]
+        h = r.get('handover') or {}
+        return [r.get(k) for k in ('sid', 'agent', 'account', 'model', 'effort', 'codex', 'prompt')] + [h.get('note'), h.get('mode')]
+
+    @staticmethod
+    def _continued(plan):
+        """What a cross-computer move was asked to do, to tell the same one asked twice from another one."""
+        p = plan or {}
+        return [p.get(k) for k in ('src', 'sid', 'dst', 'folder', 'account', 'src_agent', 'dst_agent', 'model', 'mode')]
+
+    def _chat_agent(self, machine, sid):
+        s = next((x for x in (self.fleet.state.get(machine) or {}).get('sessions') or [] if x.get('sid') == sid), None)
+        return (s or {}).get('agent') or 'claude'
+
+    def continue_chat(self, body, by='you'):
+        """POST /api/continue {machine, sid, to, folder?, create?, account?, model?, agent?, mode?, when?, trust?, preview?, request_id?}.
+        Moves a chat to another computer as either a summary or the whole chat (native session file for the same agent
+        when possible, else full conversation text). preview returns both choices with context estimates and starts nothing."""
+        src, dst = self._machine(body.get('machine')), self._machine(body.get('to'))
+        sid = body.get('sid')
+        if not isinstance(sid, str) or not SID_RE.fullmatch(sid):
+            raise HttpError(400, 'bad session id')
+        mode = body.get('mode')
+        if mode is not None and mode not in MOVE_MODES:
+            raise HttpError(400, 'mode is "summary" or "whole"')
+        rid = body.get('request_id')
+        if rid is not None and (not isinstance(rid, str) or not re.fullmatch(r'[A-Za-z0-9_-]{8,64}', rid)):
+            raise HttpError(400, 'bad request_id')
+        src_agent = self._chat_agent(src, sid)
+        dst_agent = body.get('agent') or src_agent
+        if dst_agent not in ('claude', 'codex', *fleet_mod.ACP):
+            raise HttpError(400, fleet_mod.AGENTS_ARE)
+        src_st, dst_st = self.fleet.state.get(src) or {}, self.fleet.state.get(dst) or {}
+        src_feats, dst_feats = src_st.get('features') or [], dst_st.get('features') or []
+        model = body.get('model') or None
+        if body.get('preview') is True:
+            return self._continue_preview(src, dst, sid, src_agent, dst_agent, model, body.get('account'))
+        if mode == 'whole':
+            if 'move_whole' not in src_feats:
+                raise HttpError(409, f'Update Switchboard on {self._label(src)} to send the whole chat.')
+            if 'move_whole' not in dst_feats:
+                raise HttpError(409, f'Update Switchboard on {self._label(dst)} to send the whole chat.')
+        if src_agent != 'claude' or dst_agent != 'claude':
+            if 'move_whole' not in src_feats:
+                raise HttpError(409, f'Update Switchboard on {self._label(src)} to move {MOVE_AGENT_NAMES.get(src_agent, src_agent)} chats.')
+            if 'move_whole' not in dst_feats:
+                raise HttpError(409, f'Update Switchboard on {self._label(dst)} to move {MOVE_AGENT_NAMES.get(dst_agent, dst_agent)} chats.')
+        if dst_agent == 'claude':
+            if not self.model_ok(model, body.get('account') if isinstance(body.get('account'), str) else self._chat_account(src, sid)):
+                raise HttpError(400, 'unknown model')
+        # the chat keeps its account where it goes: the one asked for, else its own. Never another by itself.
+        if body.get('account'):
+            acct = self.feat.account_arg(body['account'])
+        elif dst_agent == src_agent:
+            acct = self._chat_account(src, sid)
+        else:
+            acct = None if dst_agent == 'codex' else fleet_mod.ACCOUNT_DEFAULT
+        if dst_agent == 'codex' and acct == fleet_mod.ACCOUNT_DEFAULT and not body.get('account'):
+            acct = None
+        if acct and dst_agent not in fleet_mod.ACP and acct != fleet_mod.ACCOUNT_DEFAULT and acct not in self.fleet.accounts_of(dst):
+            raise HttpError(400, f'{self._label(dst)} does not have this chat\'s account. Add it there first.')
+        folder = body.get('folder') or ''
+        # Desktop retries carry the same dialog id. Bind that answer to the exact question.
+        choice = (src, sid, dst, dst_agent, folder, acct)
+        with self.jobs_lock:
+            asked = self._move_asks.pop(rid, None) if rid else None
+        tf = body.get('trust_for')
+        bound = isinstance(tf, dict) and acct is not None and all(tf.get(k) == v for k, v in (
+            ('agent', dst_agent), ('folder', folder), ('account', acct), ('to', dst)))
+        trust = body.get('trust') is True and (bound or bool(asked and asked[0] == choice))
+        if trust and asked and asked[0] == choice:
+            acct = asked[1]
+        title = self._title(src, sid)
+        need = self.busy_need(src, sid, body.get('when'), BUSY_THEN['continue'])
+        if need:
+            return need
+        if not body.get('create'):
+            try:
+                acct = self.check_folder(dst, folder, trust, agent=dst_agent, account=acct) or acct
+            except HttpError as e:
+                if e.extra.get('need') == 'trust':
+                    e.extra['to'] = dst
+                    if rid:
+                        with self.jobs_lock:
+                            if len(self._move_asks) >= 256:
+                                self._move_asks.pop(next(iter(self._move_asks)))
+                            self._move_asks[rid] = (choice, e.extra.get('account') or acct)
+                raise
+        was = next((s.get('folder') for s in (src_st.get('sessions') or []) if s.get('sid') == sid), None)
+        plan = {'src': src, 'sid': sid, 'dst': dst, 'folder': folder, 'src_folder': was,
+                'account': acct, 'create': bool(body.get('create')), 'model': model, 'topic': title,
+                'trust': trust, 'wait_idle': body.get('when') == 'idle',
+                'mode': mode or 'summary', 'src_agent': src_agent, 'dst_agent': dst_agent, 'by': by,
+                **({'request_id': rid} if rid else {})}
+        plan['want'] = os.urandom(6).hex()
+        return self._submit('continue', dst, plan, title)
+
+    def _continue_preview(self, src, dst, sid, src_agent, dst_agent, model, account):
+        """What moving this chat to `dst` would send, with both choices ('summary' and 'whole'). Starts nothing."""
+        src_st, dst_st = self.fleet.state.get(src) or {}, self.fleet.state.get(dst) or {}
+        src_feats, dst_feats = src_st.get('features') or [], dst_st.get('features') or []
+        src_label, dst_label = self._label(src), self._label(dst)
+        snap = self.fleet.snapshot()['machines']
+        sess_row = next((s for s in (src_st.get('sessions') or []) if s.get('sid') == sid), None) or {}
+        eff_model = model or (sess_row.get('model') if dst_agent == src_agent else None)
+        eff_acct = account or (sess_row.get('account') if dst_agent == src_agent else None)
+        ctx_limit = models_mod.context_limit(dst_agent, eff_model, eff_acct, snap)
+        model_label = eff_model or MOVE_AGENT_NAMES.get(dst_agent, 'the new model')
+        src_off = src_st.get('online') is False
+        dst_off = dst_st.get('online') is False
+        summary_reason, whole_reason, native_ok, native_note = None, None, False, ''
+        messages, sum_tok, whole_tok, uncommitted = 0, 800, 0, 0
+        if src_off:
+            msg = f'{src_label} is offline right now.'
+            summary_reason = whole_reason = msg
+        elif 'move_whole' in src_feats:
+            try:
+                r = self._call(src, {'verb': 'move_preview', 'sid': sid, 'to_agent': dst_agent}, timeout=60)
+                messages = int(r.get('messages') or 0)
+                sum_tok = int(r.get('summary_tokens') or 0)
+                whole_tok = int(r.get('whole_tokens') or 0)
+                uncommitted = int(r.get('uncommitted') or 0)
+                native_ok = bool(r.get('native_ok')) and dst_agent == src_agent and (
+                    dst_agent != 'claude' or (eff_acct in (None, 'default') and sess_row.get('account') in (None, 'default')))
+                if r.get('unreadable'):
+                    summary_reason = whole_reason = r['unreadable']
+                elif messages <= 0:
+                    whole_reason = 'This chat has no messages yet.'
+                elif dst_agent == src_agent and not native_ok and r.get('native_reason'):
+                    if dst_agent in fleet_mod.ACP:
+                        native_note = f"{MOVE_AGENT_NAMES.get(dst_agent, dst_agent)} keeps its own session files locally"
+                    else:
+                        native_note = 'full conversation text'
+            except HttpError as e:
+                summary_reason = whole_reason = str(e)
+        else:
+            whole_reason = f'Update Switchboard on {src_label} to send the whole chat.'
+            if src_agent != 'claude' or dst_agent != 'claude':
+                summary_reason = f'Update Switchboard on {src_label} to move {MOVE_AGENT_NAMES.get(src_agent, src_agent)} chats.'
+        if dst_off:
+            msg = f'{dst_label} is offline right now.'
+            summary_reason = msg if not src_off else summary_reason
+            whole_reason = msg if not src_off else whole_reason
+        elif 'move_whole' not in dst_feats:
+            whole_reason = whole_reason or f'Update Switchboard on {dst_label} to send the whole chat.'
+            if src_agent != 'claude' or dst_agent != 'claude':
+                summary_reason = summary_reason or f'Update Switchboard on {dst_label} to move {MOVE_AGENT_NAMES.get(dst_agent, dst_agent)} chats.'
+        elif dst_agent == 'codex' and (dst_st.get('os') or '').lower() == 'windows':
+            msg = f'{dst_label} runs Windows, and Codex chats run on macOS and Linux for now.'
+            summary_reason = summary_reason or msg
+            whole_reason = whole_reason or msg
+        elif dst_agent in fleet_mod.ACP and not self.prefs().get(dst_agent):
+            msg = f'{MOVE_AGENT_NAMES.get(dst_agent, dst_agent)} is turned off in Switchboard.'
+            summary_reason = summary_reason or msg
+            whole_reason = whole_reason or msg
+        delivery = 'native_file' if native_ok else 'full_text'
+        choices, rec = _move_choices(sum_tok, whole_tok, ctx_limit, delivery=delivery,
+                                     whole_reason=whole_reason, summary_reason=summary_reason,
+                                     model_label=model_label, native_note=native_note)
+        carries = [f"The chat's own file (continues as the same conversation on {dst_label})" if native_ok else
+                   f'The chat history or summary you pick, started on {dst_label}',
+                   'Model, effort, and compatible settings']
+        lost = [f"{uncommitted} uncommitted file{'s' if uncommitted != 1 else ''} on {src_label} (commit or copy them if {dst_label} needs them)"
+                if uncommitted > 0 else f'Local files stay on {src_label}',
+                'Any git worktree stays on the original computer']
+        return {'ok': True, 'agent': src_agent, 'to_agent': dst_agent, 'messages': messages,
+                'tokens_guess': whole_tok, 'context_limit': ctx_limit, 'recommended': rec,
+                'choices': choices, 'carries': carries, 'lost': lost,
+                'uncommitted': uncommitted, 'native_file': native_ok}
 
     def _other_model(self, name, sid, agent, model, effort, say, when, by):
         """The same chat goes on with another model: its real transcript stays, and nothing is summarized."""
         if agent in fleet_mod.ACP:
             return self._acp_switch(name, sid, model, effort, say, when, by)
         if not model and not effort:
-            raise HttpError(400, 'Pick another model or effort.')
+            raise HttpError(400, 'Choose a different model or effort level before switching.')
         need = self.busy_need(name, sid, when, BUSY_THEN['handover'])
         if need:
             return need
@@ -1695,12 +2100,12 @@ class App:
             if b.get('status') == 'stopped':
                 pass  # by the switch, or before it. Its files can look busy (live) for minutes after a reply was cut off
             elif b['live'] or b.get('status') == 'waiting':
-                say = 'The old chat is still open, because something runs in it. When that ends, the old chat can go on by itself. Stop it if you no longer need it.'
+                say = 'The original chat still has work running. It may continue when that work finishes. Stop it if you no longer need it.'
             else:
                 self._call(name, {'verb': 'stop', 'sid': sid}, timeout=60)
         except Exception as e:
             log(f'the old chat of a switch was left open: {e}')
-            say = "The old chat couldn't be stopped, so it's still open. Stop it if you no longer need it."
+            say = "Switchboard couldn't stop the original chat. Check it before continuing in the new chat. Both may change the same files."
         had = res.get('note') if isinstance(res.get('note'), str) else ''
         return dict(res, note=had or say) if had or say else res  # (one from its computer says more: it is open in a terminal)
 
@@ -2244,7 +2649,7 @@ class App:
                         'root': m.get('root'), 'online': s.get('online'), 'root_shown': self._root_shown(m, s),
                         'roam': m.get('roam', s.get('roam')),  # what was chosen here, else what the computer says. None: not known
                         # answer_file: the file answer.on is there, which allows answers whatever the setting says
-                        **{k: m.get(k) is True for k in fleet_mod.ANSWERS}, 'answer_file': s.get('answer_file') is True,
+                        **{k: m.get(k) is True for k in fleet_mod.GRANTS}, 'sub_max': m.get('sub_max'), 'answer_file': s.get('answer_file') is True,
                         'needs_root': not m.get('root') and s.get('root_set') is False, 'root_suggest': s.get('root_suggest'),
                         'versions': s.get('versions'), 'features': self._features(m['name'], s.get('features')), 'updated': s.get('updated'),
                         'compact': s.get('compact'),  # its own compact window, as its Claude Code settings hold it
@@ -2272,8 +2677,11 @@ class App:
             req['path'] = ((query or {}).get('path') or [''])[0]
         return self._call(name, req, timeout=20)
 
-    def machines_post(self, body):
+    def machines_post(self, body, origin='web'):
         """Settings: rename, reorder, remove, set a machine's folder, or add one reached over ssh."""
+        if body.get('op') == 'sub_max' or body.get('op') == fleet_mod.AGY_FREE and body.get(fleet_mod.AGY_FREE) is not False:
+            self._by_person(origin)
+        said = None
         if not self.fleet_open():
             raise HttpError(503, "The list of computers (fleet.json) can't be opened right now, so nothing was changed. Try again in a moment.")
         op, before, self._fleet_error = body.get('op'), self.fleet.config(), None
@@ -2290,6 +2698,19 @@ class App:
                     raise HttpError(409, f'Update Switchboard on {self._label(name)} to turn this on.')
                 self.fleet.set_answers(name, op, body.get(op))
                 self._poll_soon(name, 0)
+            elif op == fleet_mod.AGY_FREE:  # Antigravity sub-chats start there without a question (subchats.py)
+                name, on = self._machine(body), body.get(op)
+                if on is True and op not in (self.fleet.state[name].get('features') or []):
+                    raise HttpError(409, f'Update Switchboard on {self._label(name)} to turn this on.')
+                if on is True and body.get('understood') is not True:  # an app says it once the person has read what it means
+                    raise HttpError(400, f'Say first what this means: {subchats_mod.FREE_MEANS.format(on=self._label(name))}')
+                if self.fleet.set_answers(name, op, on):
+                    said = f"{name}: Antigravity sub-chats {'start without asking' if on else 'ask first again'}, changed in the app ({origin})"
+                self._poll_soon(name, 0)
+            elif op == 'sub_max':  # how many chats that other chats started work on it at a time
+                if 'sub_max' not in body:
+                    raise HttpError(400, 'Say the number, 0 for no limit, or null for the same as on the others.')
+                self.fleet.set_sub_max(self._machine(body), body['sub_max'])
             elif op == 'caps':  # Auto: on or off, tools to leave out, the user's own lines
                 name = self._machine(body)
                 self.feat.auto.set_setting(name, body)
@@ -2326,6 +2747,10 @@ class App:
             if isinstance(self._fleet_error, durable.Unsure):
                 raise HttpError(503, str(self._fleet_error))
             raise HttpError(503, "The list of computers (fleet.json) couldn't be saved, so nothing was changed. Try again in a moment.")
+        if said:
+            log(said)
+        if op == 'sub_max':
+            self.feat.later.tick()  # a higher limit counts at once for what waits in line
         return self.machines_view()
 
     # ---- names given in Switchboard, and the New sheet's settings
@@ -2411,9 +2836,67 @@ class App:
                      'copilot': d.get('copilot') is True,  # and GitHub Copilot's (#716)
                      'model_notes_updates': d.get('model_notes_updates') is not False,  # the daily look (notesfeed.py)
                      # chats may start chats of their own (#627). Off while the file is lost: someone may have turned it off
-                     'chat_starts': d.get('chat_starts') is not False and not durable.broken(self.state_dir / 'prefs.json'),
+                     'chat_starts': self._bool_pref(d, 'chat_starts', True, lost=False),
+                     # Per-provider "Never ask me before using this provider" (all True by default). Replaces sub_ask as what counts
+                     'never_ask': self._never_ask_pref(d),
+                     # Kept for older apps: True when every provider asks (all False in never_ask)
+                     'sub_ask': not any(self._never_ask_pref(d).values()),
+                     # "Notify me about sub-chats too", off by default (including on existing installs without changing settings)
+                     'sub_notify': self._bool_pref(d, 'sub_notify', False),
+                     # "Messages between chats", off by default; requires explicit confirmation in an app to turn on
+                     'chat_notify': self._bool_pref(d, 'chat_notify', False),
+                     'sub_limits': subchats_mod.limits(d.get('sub_limits')),  # how many of the chats that chats start work at a time
                      'continue_at_reset': d.get('continue_at_reset') is True,  # chats at a plan limit carry on by themselves (carryon.py)
                      'compact_at': options_mod.compact_at(d.get('compact_at'))}, **options_mod.clean(d))
+
+    def _bool_pref(self, d, key, default, lost=None):
+        """A boolean preference: `default` when absent or unreadable, logged once when unreadable or prefs.json is broken.
+        lost: what counts while prefs.json is broken, where the default could undo what the person chose."""
+        broken = durable.broken(self.state_dir / 'prefs.json')
+        if broken and lost is not None:
+            default = lost
+        v = d.get(key)
+        if broken or (v is not None and not isinstance(v, bool)):
+            seen = getattr(self, '_logged_prefs', None)
+            if seen is None:
+                seen = self._logged_prefs = set()
+            why = 'broken' if broken else 'bad'
+            if (key, why) not in seen:
+                seen.add((key, why))
+                log(f'prefs.json: {key} could not be read, falling back to default ({default})')
+            return default
+        return default if v is None else v
+
+    def _never_ask_pref(self, d):
+        broken = durable.broken(self.state_dir / 'prefs.json')
+        seen = getattr(self, '_logged_prefs', None)
+        if seen is None:
+            seen = self._logged_prefs = set()
+        if broken:
+            if ('never_ask', 'broken') not in seen:
+                seen.add(('never_ask', 'broken'))
+                log('prefs.json: never_ask could not be read, so sub-chats ask until it is saved again')
+            return {p: False for p in subchats_mod.PROVIDERS}
+
+        def bad(k):
+            if (k, 'bad') not in seen:
+                seen.add((k, 'bad'))
+                log(f'prefs.json: {k} could not be read, falling back to default (true)')
+
+        return subchats_mod.never_ask_clean(d.get('never_ask'), d.get('sub_ask') if isinstance(d.get('sub_ask'), bool) else None, bad)
+
+    def sub_limits(self):
+        return subchats_mod.limits(self._prefs_raw().get('sub_limits'))
+
+    def sub_max(self, name, most):
+        """The limit of one computer: its own, else the one for every computer."""
+        return (self.fleet.machines.get(name) or {}).get('sub_max', most['computer'])
+
+    @staticmethod
+    def _by_person(origin):
+        """For what only the person may change, in an app. A chat's tools and hooks and our helpers don't come as one."""
+        if origin not in features_mod.APP_ORIGINS:
+            raise HttpError(403, 'Only a person can change this, in the Switchboard app.')
 
     def _tell_helpers(self, raw):
         """What every poll says of the settings: only what someone chose here. The hub may have computers that another server
@@ -2422,6 +2905,9 @@ class App:
         self.fleet.summary_model = None if 'summary_model' in wait else d['summary_model']
         self.fleet.options = options_mod.sent(d, wait)  # the opt-in settings (options.py)
         self.fleet.options_wait = wait
+        self.fleet.sub_limits = d['sub_limits']
+        self.fleet.never_ask = d['never_ask']
+        self.fleet.sub_ask = d['sub_ask']
         self.fleet.compact_at = None if 'compact_at' in wait else d['compact_at']  # where long chats compact, beside its switch
 
     def options(self):
@@ -2447,6 +2933,16 @@ class App:
         d = self.prefs()
         existing = status != durable.ABSENT
         opts, done, ran = options_mod.migrate(d, existing)
+        if options_mod.NOTIFY_QUIET_MIGRATION not in done:
+            chosen = set(raw.get('notify_chosen') or []) if isinstance(raw.get('notify_chosen'), list) else set()
+            if existing and isinstance(raw.get('notify'), dict):
+                n = dict(d['notify'])
+                for k in options_mod.NOTIFY_DEFAULT_OFF:
+                    if k not in chosen:
+                        n[k] = False
+                d['notify'] = n
+            done = done + [options_mod.NOTIFY_QUIET_MIGRATION]
+            ran = True
         if not ran:
             return
         d.update(opts, migrations=done)
@@ -2492,11 +2988,22 @@ class App:
             raise HttpError(400, str(e))
         return out
 
-    def set_prefs(self, body):
+    def set_prefs(self, body, origin='web'):
         with self.prefs_lock:  # two devices saving at once: each change lands on top of the other, none is lost
-            return self._set_prefs(body)
+            out = self._set_prefs(body, origin=origin)
+        if 'sub_limits' in body:
+            self.feat.later.tick()  # a higher limit counts at once for what waits in line
+        if 'sub_ask' in body or 'never_ask' in body:
+            for name in list(self.fleet.machines):
+                self._poll_soon(name, 0)
+        if 'sub_notify' in body:
+            self.alerts.soon(0)
+            self.bump()
+        elif 'chat_notify' in body:
+            self.bump()
+        return out
 
-    def _set_prefs(self, body, answered=False):
+    def _set_prefs(self, body, answered=False, origin='web'):
         raw, lost = self._prefs_raw(), durable.broken(self.state_dir / 'prefs.json')
         d = self.prefs(raw)
         if lost:  # saved by hand now: never "an older install"
@@ -2558,6 +3065,42 @@ class App:
             if not isinstance(body['chat_starts'], bool):
                 raise HttpError(400, 'chat_starts is true or false')
             d['chat_starts'] = body['chat_starts']
+        if 'sub_ask' in body:
+            if not isinstance(body['sub_ask'], bool):
+                raise HttpError(400, 'sub_ask is true or false')
+            if body['sub_ask'] != d['sub_ask']:
+                log(f"sub-chats {'ask before they act' if body['sub_ask'] else 'act without asking'}, changed in the app ({origin})")
+            d['sub_ask'] = body['sub_ask']
+            d['never_ask'] = {p: not body['sub_ask'] for p in subchats_mod.PROVIDERS}
+        if 'never_ask' in body:
+            try:
+                was = dict(d['never_ask'])
+                d['never_ask'] = subchats_mod.never_ask_check(body['never_ask'], was)
+            except ValueError as e:
+                raise HttpError(400, str(e))
+            for p, v in d['never_ask'].items():
+                if v != was.get(p):
+                    log(f"{p}: sub-chats {'act without asking' if v else 'ask before they act'}, changed in the app ({origin})")
+            d['sub_ask'] = not any(d['never_ask'].values())
+        if 'sub_notify' in body:
+            if not isinstance(body['sub_notify'], bool):
+                raise HttpError(400, 'sub_notify is true or false')
+            if body['sub_notify'] != d['sub_notify']:
+                log(f"sub-chat notifications {'on' if body['sub_notify'] else 'off'}, changed in the app ({origin})")
+            d['sub_notify'] = body['sub_notify']
+        if 'chat_notify' in body:
+            if not isinstance(body['chat_notify'], bool):
+                raise HttpError(400, 'chat_notify is true or false')
+            if body['chat_notify'] and body.get('chat_notify_confirm') is not True:
+                raise HttpError(400, 'Turning on "Messages between chats" requires explicit confirmation (chat_notify_confirm: true).')
+            if body['chat_notify'] != d['chat_notify']:
+                log(f"messages between chats notifications {'on' if body['chat_notify'] else 'off'}, changed in the app ({origin})")
+            d['chat_notify'] = body['chat_notify']
+        if 'sub_limits' in body:  # {limit: number} for the limits given; the others stay as they were
+            try:
+                d['sub_limits'] = subchats_mod.limits_check(body['sub_limits'], d['sub_limits'])
+            except ValueError as e:
+                raise HttpError(400, str(e))
         if 'continue_at_reset' in body:
             if not isinstance(body['continue_at_reset'], bool):
                 raise HttpError(400, 'continue_at_reset is true or false')
@@ -2566,7 +3109,10 @@ class App:
             n = body['notify']
             if not isinstance(n, dict) or any(k not in options_mod.NOTIFY_KEYS + options_mod.NOTIFY_OLD or not isinstance(v, bool) for k, v in n.items()):
                 raise HttpError(400, 'notify is {kind: true or false} for ' + ', '.join(options_mod.NOTIFY_KEYS))
-            d['notify'] = dict(d['notify'], **{k: v for k, v in n.items() if k in options_mod.NOTIFY_KEYS})
+            picked = {k: v for k, v in n.items() if k in options_mod.NOTIFY_KEYS}
+            d['notify'] = dict(d['notify'], **picked)
+            chosen = set(raw.get('notify_chosen') or []) if isinstance(raw.get('notify_chosen'), list) else set()
+            d['notify_chosen'] = sorted(chosen | set(picked))
         if 'quiet_hours' in body:  # {on, from, to}: no phone notifications between two times of day
             try:
                 d['quiet_hours'] = options_mod.quiet_check(body['quiet_hours'], d['quiet_hours'])
@@ -2651,7 +3197,8 @@ class App:
     # The machine is reached with retries, the launch is watched to the end, and a push says how it went.
     def _jobs_save(self):  # caller holds jobs_lock
         now, told = self.clock(), self.feat.told_since()  # what the queue and the sent tasks couldn't hear yet stays
-        for jid in [k for k, j in self.jobs.items() if told is not None and j.get('finished') and now - max(j['finished'], told) > JOB_KEEP]:
+        for jid in [k for k, j in self.jobs.items() if told is not None and j.get('finished') and now - max(j['finished'], told) > JOB_KEEP
+                    and not (j.get('kind') == 'continue' and j.get('unclear') and j.get('want'))]:
             del self.jobs[jid]
         try:
             self.jobs_mem.save(self.jobs)
@@ -2679,6 +3226,15 @@ class App:
                   'summary': (0.4, 'Writing the summary, about a minute'), 'starting': (0.65, 'Starting the new chat'),
                   'running': (0.7, 'Starting Claude')}
 
+    @staticmethod
+    def _handover_target(j, hide=False):
+        if hide:
+            return 'another agent or model'
+        req = (j.get('plan') or {}).get('req') or {}
+        model = req.get('model') or (req.get('codex') or {}).get('model')
+        agent = AGENT_LABELS.get(req.get('agent'))
+        return model or agent or 'another agent or model'
+
     def live_state(self, j):
         """A job as the iPhone app's Live Activity draws it (JobActivityAttributes.ContentState). With "Hide text" on it
         names no chat and no computer."""
@@ -2687,7 +3243,7 @@ class App:
             sid = j.get('sid')
             link = f'switchboard://session/{"-" if hide else j["machine"]}/{sid}' if sid and SID_RE.fullmatch(sid) else None
             where = 'another computer' if hide else self._label(j['machine'])
-            return {'step': (not hide and j.get('name')) or DONE_TITLES[j['kind']].format(where=where), 'progress': 1.0,
+            return {'step': (not hide and j.get('name')) or DONE_TITLES[j['kind']].format(where=where, target=self._handover_target(j, hide=hide)), 'progress': 1.0,
                     'done': True, 'failed': False, 'link': link}
         if j.get('state') == 'error':
             step = FAIL_TITLES[j['kind']] if hide else (j.get('error') or 'Something went wrong.')[:120]
@@ -2702,6 +3258,8 @@ class App:
         self.phones.sync_quietly(log)
         with self.jobs_lock:
             j = dict(self.jobs.get(jid) or {})
+        if self._is_chat_message(j) and not self.prefs()['chat_notify']:
+            return
         tok = j.get('live')
         if not tok:
             return
@@ -2766,7 +3324,7 @@ class App:
 
     def need_jobs(self):
         if not self.jobs_open():
-            raise HttpError(503, "Switchboard can't read its list of jobs right now, so nothing was started or changed. Try again in a moment.")
+            raise HttpError(503, "Switchboard couldn't read its task list. Nothing started or changed. Wait a moment and try again.")
 
     def _take_jobs(self, jobs, status):  # under jobs_lock
         """After a restart: keep watching launches already handed to a machine, and go on waiting with the ones that
@@ -2881,7 +3439,7 @@ class App:
                     if asked - j['out'] > LAND_KEEP:
                         break
                     self._set(jid, start_id=None)  # this id is called off: the next try needs another
-                    raise HttpError(502, f"This didn't reach {self._label(name)}. Try again." if j.get('no_answer') else
+                    raise HttpError(502, f"The request didn't reach {self._label(name)}. Check its connection and try again." if j.get('no_answer') else
                                     f'Switchboard restarted before this reached {self._label(name)}. Try again.')
             if self.clock() - began > WATCH_FOR:
                 break
@@ -2902,6 +3460,29 @@ class App:
         req = (plan or {}).get('req') or {}
         self.need_jobs()
         with self.jobs_lock:
+            if kind == 'continue':
+                src, sid, rid = plan['src'], plan['sid'], plan.get('request_id')
+                for other, j in self.jobs.items():
+                    if j.get('kind') != 'continue':
+                        continue
+                    jp = j.get('plan') or {}
+                    same_rid = bool(rid and jp.get('request_id') == rid)
+                    same_plan = self._continued(jp) == self._continued(plan)
+                    if same_rid and not same_plan:
+                        raise HttpError(409, 'This request was for a different move. Check the chat list first.')
+                    if j.get('unclear') and j.get('want') and (jp.get('src'), jp.get('sid')) == (src, sid):
+                        if not same_plan:
+                            raise HttpError(409, 'The earlier move may have started. Check its destination first.')
+                        # Retry only the status lookup, even after a restart or a long outage.
+                        if j.get('state') == 'error' and j.get('out'):
+                            j.update(state='running', step='starting', watched=now)
+                            for key in ('finished', 'error', 'unclear', 'maybe_sent'):
+                                j.pop(key, None)
+                            self._jobs_save()
+                            threading.Thread(target=self._rewatch, args=(other,), daemon=True).start()
+                        return {'ok': True, 'job': other, 'machine': 'server'}
+                    if same_rid and j.get('state') != 'error' and not j.get('cancel'):
+                        return {'ok': True, 'job': other, 'machine': 'server'}
             if start_id and kind in ONE_JOB and any(j.get('state') not in ('done', 'error') and self._chat_of(j.get('kind'), j.get('machine'), j.get('plan'))
                                                     == self._chat_of(kind, machine, plan) for j in self.jobs.values()):
                 raise HttpError(502, 'This chat is doing something else right now.')  # never added to that: the queue waits for it
@@ -2996,9 +3577,10 @@ class App:
         if kind == 'continue':
             p = {k: v for k, v in plan.items() if k not in ('changes', 'said')}
             if j['kind'] == 'continue':
-                if not p.get('model') and p.get('account') == old.get('account'):
+                same_target = p.get('dst_agent') == old.get('dst_agent') and p.get('account') == old.get('account')
+                if not p.get('model') and same_target:
                     p['model'] = old.get('model')
-                where = ('dst', 'folder', 'account', 'create', 'trust')
+                where = ('dst', 'folder', 'account', 'create', 'trust', 'dst_agent', 'mode')
                 if all(p.get(k) == old.get(k) for k in (*where, 'model')):
                     return None
                 if any(p.get(k) != old.get(k) for k in where):
@@ -3052,8 +3634,7 @@ class App:
                 with self.jobs_lock:
                     j = dict(self.jobs.get(k) or {'state': 'done'})
                 if j.get('state') == 'error' and me['plan']['req']['verb'] == 'say' and j['plan']['req']['verb'] == 'resume':
-                    raise HttpError(409, "The change of the model before this message didn't go through, so the message wasn't sent. "
-                                         "Check the chat's model, then send it again.")
+                    raise HttpError(409, "Couldn't change the model. Your message wasn't sent. Choose a model and try again.")
                 if j.get('inner') or j.get('state') in ('done', 'error'):  # (its computer has it)
                     break
                 self.sleep(min(self.poll_every, QUICK_POLL))
@@ -3068,15 +3649,16 @@ class App:
             self._sure_acp(name, req['agent'])  # (one that waited, and its computer has an older helper now)
         with self.jobs_lock:
             kept = self.jobs[jid].get('start_id') or (self.jobs[jid].get('plan') or {}).get('want')
-        if req.get('verb') in ('start', 'say') and 'start_id' in ((self.fleet.state.get(name) or {}).get('features') or []):
+        if (req.get('verb') in ('start', 'say') or (req.get('verb') == 'import_chat' and req.get('stage') != 'chunk')) \
+                and 'start_id' in ((self.fleet.state.get(name) or {}).get('features') or []):
             mark = {'want': kept or os.urandom(6).hex(), 'machine': name}
             req = dict(req, job=mark['want'])
         for wait in (*self.retry_waits, None):
             if req.get('verb') not in AGAIN_OK:
                 self._set(jid, out=self.clock(), **mark)
                 if self._jobs_unsaved:  # after a restart it would look as if this never went out
-                    raise HttpError(507, f"The home computer couldn't save this, so it wasn't sent to {self._label(name)}. "
-                                         'Its disk may be full.')
+                    raise HttpError(507, f"Your home computer couldn't save the request. Nothing was sent to {self._label(name)}. "
+                                         "Check the home computer's storage and try again.")
             try:
                 return self._call(name, req)
             except HttpError as e:
@@ -3142,14 +3724,13 @@ class App:
                 res = self._watch(jid, name, inner)
             if j['kind'] == 'continue' and res.get('state') == 'done':
                 self._superseded(plan, name, res)
-                if plan.get('left_out') and not res.get('note'):
-                    res = dict(res, note=plan['left_out'])
+                res = self._continued_done(plan, name, res)
             if j['kind'] == 'handover' and res.get('state') == 'done':
                 res = self._handed_over(j, name, res)
         except HttpError as e:
             with self.jobs_lock:
                 j = self.jobs[jid]
-                ask = e.maybe_delivered and (j.get('start_id') or j['kind'] == 'handover') and j.get('want') and not j.get('inner')
+                ask = e.maybe_delivered and (j.get('start_id') or j['kind'] in ('handover', 'continue')) and j.get('want') and not j.get('inner')
                 if ask:
                     j['no_answer'] = True
             if ask:  # nobody looks at this one, so its computer is asked whether the start got there
@@ -3167,6 +3748,7 @@ class App:
             res = self._watch(jid, j['machine'], j.get('inner') or self._landed(jid, j))
             if j['kind'] == 'continue' and res.get('state') == 'done' and (j.get('plan') or {}).get('src'):
                 self._superseded(j['plan'], j['machine'], res)  # as _drive does: the old chat steps aside
+                res = self._continued_done(j['plan'], j['machine'], res)
             if j['kind'] == 'handover' and res.get('state') == 'done':
                 res = self._handed_over(j, j['machine'], res)
         except HttpError as e:
@@ -3183,46 +3765,213 @@ class App:
         return {'state': 'error', 'error': str(e), 'unclear': e.maybe_delivered, 'unsent': e.code == 502 and not e.maybe_delivered,
                 'need': e.extra.get('need')}
 
+    def _continued_done(self, plan, dst, res):
+        """Adds what came along and what didn't (e.g. uncommitted files) to a finished cross-computer move."""
+        info = plan.get('move_summary')
+        if not info:
+            if plan.get('left_out') and not res.get('note'):
+                return dict(res, note=plan['left_out'])
+            return res
+        note, carried, not_carried = _move_done_summary(
+            info.get('mode') or 'summary', info.get('delivery') or 'summary',
+            self._label(plan['src']), self._label(dst),
+            uncommitted=int(info.get('uncommitted') or 0),
+            dropped_flags=res.get('dropped_flags') or (),
+            left_out=plan.get('left_out'),
+        )
+        out = dict(res, carried=carried, not_carried=not_carried)
+        if not out.get('note'):
+            out['note'] = note
+        return out
+
     def _continue_steps(self, jid, p):
         src, dst = p['src'], p['dst']
-        self._set(jid, state='running', step='handoff')
-        hj = self._reach(jid, src, {'verb': 'handoff', 'sid': p['sid']})['job']
-        r = self._watch(jid, src, hj, step='handoff')
-        if r.get('state') == 'error':
-            raise HttpError(400, r.get('error') or 'the handoff did not finish')
-        ht = self._reach(jid, src, {'verb': 'handoff_text', 'sid': p['sid']})
-        text, carry = ht['text'], ht.get('carry') or {}
-        self._set(jid, step='starting')
-        if not (self.fleet.state.get(dst) or {}).get('updated'):  # just after a restart: what it can take is not known yet
+        mode = p.get('mode') or 'summary'
+        src_agent = p.get('src_agent') or 'claude'
+        dst_agent = p.get('dst_agent') or src_agent
+        # Only the built-in Claude account has a known standard endpoint.
+        standard = (p.get('account') == fleet_mod.ACCOUNT_DEFAULT and
+                    self._chat_account(src, p['sid']) == fleet_mod.ACCOUNT_DEFAULT)
+        if mode == 'summary' and src_agent == 'claude' and dst_agent == 'claude' and standard:
+            self._set(jid, state='running', step='handoff')
+            hj = self._reach(jid, src, {'verb': 'handoff', 'sid': p['sid']})['job']
+            r = self._watch(jid, src, hj, step='handoff')
+            if r.get('state') == 'error':
+                raise HttpError(400, r.get('error') or 'the handoff did not finish')
+            ht = self._reach(jid, src, {'verb': 'handoff_text', 'sid': p['sid']})
+            text, carry = ht['text'], ht.get('carry') or {}
+            self._set(jid, step='starting')
+            if not (self.fleet.state.get(dst) or {}).get('updated'):  # just after a restart: what it can take is not known yet
+                self.fleet.poll_one(dst)
+            folder = p['folder']
+            if p.get('create'):
+                folder = self._reach(jid, dst, {'verb': 'mkdir', 'folder': folder}).get('folder') or folder
+            req = {'verb': 'start', 'folder': folder, 'handoff_text': text, 'from': self._label(src)}
+            if p.get('account') and (p['account'] != fleet_mod.ACCOUNT_DEFAULT or self._has_accounts(dst)):
+                req['account'] = p['account']  # the default one too: a folder there tied to another account must not win
+            if p.get('trust'):
+                req['trust'] = True
+            if p.get('topic'):
+                req['topic'] = p['topic']
+            if carry.get('chrome') is True:  # what the old chat could do comes along: Claude in Chrome, its effort, its model
+                req['chrome'] = True
+            if isinstance(carry.get('effort'), str):
+                req['effort'] = carry['effort']
+            if p.get('model') or isinstance(carry.get('model'), str):
+                req['model'] = p.get('model') or carry['model']
+            flags = [f for f in carry.get('flags') or [] if isinstance(f, list) and f and all(isinstance(x, str) for x in f)] \
+                if isinstance(carry.get('flags'), list) else []
+            if p.get('changes'):  # what was asked of the chat while the move waited
+                self._add_changes(dst, p, req, flags)
+                flags = req.pop('flags')
+            if p.get('said'):
+                req['prompt'] = '\n\n'.join(x['text'].strip() for x in p['said'])
+            flags = self._carried_flags(dst, flags)  # and how it ran: permissions, folders, agent, instructions
+            if flags:
+                req['flags'] = flags
+            req = self.feat.library.ready(dst, p, req, jid)  # the chat's tools come along
+            if 'move_whole' in ((self.fleet.state.get(src) or {}).get('features') or []):
+                p['move_summary'] = {'mode': 'summary', 'delivery': 'summary', 'uncommitted': int(ht.get('uncommitted') or 0)}
+            return dst, self._reach(jid, dst, req)['job']
+        if not (self.fleet.state.get(dst) or {}).get('updated'):
             self.fleet.poll_one(dst)
+        if 'move_whole' not in (self.fleet.state.get(src) or {}).get('features', []):
+            raise HttpError(409, 'Update Switchboard on the source computer before moving this chat.')
+        if not {'start_id', 'move_whole'}.issubset((self.fleet.state.get(dst) or {}).get('features') or []):
+            raise HttpError(409, 'Update Switchboard on the destination before moving this chat.')
+        # Whole-chat move (native session file for Claude/Codex same-agent, or full conversation text)
+        # or non-Claude summary move
+        if self.busy(src, p['sid'])['live']:
+            raise HttpError(409, 'The chat is still working. Wait for it to finish or stop it before moving.')
+        self._set(jid, state='running', step='reading')
         folder = p['folder']
         if p.get('create'):
             folder = self._reach(jid, dst, {'verb': 'mkdir', 'folder': folder}).get('folder') or folder
-        req = {'verb': 'start', 'folder': folder, 'handoff_text': text, 'from': self._label(src)}
+        if mode == 'summary':
+            exp = self._reach(jid, src, {'verb': 'export_chat', 'sid': p['sid'], 'kind': 'summary'})
+            actual_src_agent = exp.get('agent') or src_agent
+            p['snapshot_at'] = exp.get('snapshot_at')
+            carry = exp.get('carry') or {}
+            p['move_summary'] = {'mode': 'summary', 'delivery': 'summary', 'uncommitted': int(exp.get('uncommitted') or 0)}
+            self._set(jid, step='starting')
+            req = {'verb': 'import_chat', 'stage': 'finish', 'kind': 'summary', 'agent': dst_agent,
+                   'folder': folder, 'text': exp['text'], 'word': exp.get('word') or '', 'from': self._label(src)}
+            if self.busy(src, p['sid'])['live']:
+                raise HttpError(409, 'The chat resumed during the move. Wait for it to finish and try again.')
+            self._attach_move_opts(dst, dst_agent, actual_src_agent, p, req, carry, jid)
+            self._save_move_details(jid, p)
+            return dst, self._reach(jid, dst, req)['job']
+        # Whole-chat transfer: stream from an immutable export snapshot, verifying the real source agent before
+        # forwarding any native bytes, and falling back to masked whole_text if the destination cannot create a
+        # Claude project directory for a long path.
+        want_native = src_agent == dst_agent and (src_agent == 'codex' or src_agent == 'claude' and standard)
+        kind = 'native' if want_native else 'whole_text'
+
+        def cleanup_export(eid):
+            if eid:
+                try:
+                    self._call(src, {'verb': 'export_chat', 'export_id': eid, 'cleanup': True}, timeout=15)
+                except Exception:
+                    pass
+
+        def export_and_send(send_kind):
+            ask_exp = {'verb': 'export_chat', 'sid': p['sid'], 'kind': send_kind, 'offset': 0}
+            if send_kind == 'native':
+                ask_exp['expect_agent'] = dst_agent
+            try:
+                first = self._reach(jid, src, ask_exp)
+            except HttpError as e:
+                if send_kind == 'native' and not e.maybe_delivered and e.code != 502:
+                    raise HttpError(409, str(e), {'need': 'native_unsupported'})
+                raise
+            eid = first.get('export_id')
+            try:
+                actual_agent = first.get('agent') or src_agent
+                p['snapshot_at'] = first.get('snapshot_at')
+                if send_kind == 'native' and first.get('agent') != dst_agent:
+                    # Source helper reported a different agent than dst_agent: never forward raw native bytes!
+                    raise HttpError(409, 'agent mismatch', {'need': 'native_unsupported'})
+                carry = first.get('carry') or {}
+                p['move_summary'] = {'mode': 'whole', 'delivery': 'native_file' if send_kind == 'native' else 'full_text',
+                                     'uncommitted': int(first.get('uncommitted') or 0)}
+                self._set(jid, step='transfer')
+                with self.jobs_lock:
+                    want_id = self.jobs[jid].get('start_id') or (self.jobs[jid].get('plan') or {}).get('want') or os.urandom(6).hex()
+                    self.jobs[jid].setdefault('plan', {})['want'] = want_id
+                    self._jobs_save()
+                chunk = first
+                while not chunk.get('done'):
+                    self._reach(jid, dst, {'verb': 'import_chat', 'stage': 'chunk', 'job': want_id,
+                                           'offset': chunk['offset'], 'data': chunk['data']})
+                    nxt_ask = {'verb': 'export_chat', 'sid': p['sid'], 'kind': send_kind, 'offset': chunk['next_offset']}
+                    if eid:
+                        nxt_ask['export_id'] = eid
+                    chunk = self._reach(jid, src, nxt_ask)
+                if self.busy(src, p['sid'])['live']:
+                    raise HttpError(409, 'The chat resumed during the move. Wait for it to finish and try again.')
+                self._set(jid, step='starting')
+                req = {'verb': 'import_chat', 'stage': 'finish', 'kind': send_kind, 'agent': dst_agent,
+                       'folder': folder, 'offset': chunk['offset'], 'data': chunk['data'],
+                       'sha256': chunk.get('sha256') or '', 'from': self._label(src),
+                       **({'src_sid': first.get('src_sid'), 'src_cwd': first.get('src_cwd')} if send_kind == 'native' else {}),
+                       **({'word': first.get('word')} if first.get('word') else {})}
+                self._attach_move_opts(dst, dst_agent, actual_agent, p, req, carry, jid)
+                self._save_move_details(jid, p)
+                return self._reach(jid, dst, req)['job']
+            finally:
+                cleanup_export(eid)
+
+        if kind == 'native':
+            try:
+                return dst, export_and_send('native')
+            except HttpError as e:
+                if e.extra.get('need') != 'native_unsupported':
+                    raise
+                return dst, export_and_send('whole_text')
+        return dst, export_and_send('whole_text')
+
+    def _save_move_details(self, jid, plan):
+        # Recovery follows the stored plan, not the worker's private copy.
+        with self.jobs_lock:
+            self.jobs[jid]['plan'].update(snapshot_at=plan.get('snapshot_at'), move_summary=plan['move_summary'])
+            self._jobs_save()
+
+    def _attach_move_opts(self, dst, dst_agent, src_agent, p, req, carry, jid):
+        """Attaches account, trust, topic, prompt, and compatible model/effort/flags to a move's import_chat request.
+        Model, effort, chrome, and flags carry over only between the same agent; across agents, only an explicitly
+        selected destination model is forwarded."""
+        same_agent = src_agent == dst_agent and (dst_agent != 'claude' or
+                    (p.get('account') == 'default' and self._chat_account(p['src'], p['sid']) == 'default'))
         if p.get('account') and (p['account'] != fleet_mod.ACCOUNT_DEFAULT or self._has_accounts(dst)):
-            req['account'] = p['account']  # the default one too: a folder there tied to another account must not win
+            req['account'] = p['account']
         if p.get('trust'):
             req['trust'] = True
         if p.get('topic'):
             req['topic'] = p['topic']
-        if carry.get('chrome') is True:  # what the old chat could do comes along: Claude in Chrome, its effort, its model
-            req['chrome'] = True
-        if isinstance(carry.get('effort'), str):
-            req['effort'] = carry['effort']
-        if p.get('model') or isinstance(carry.get('model'), str):
-            req['model'] = p.get('model') or carry['model']
-        flags = [f for f in carry.get('flags') or [] if isinstance(f, list) and f and all(isinstance(x, str) for x in f)] \
-            if isinstance(carry.get('flags'), list) else []
-        if p.get('changes'):  # what was asked of the chat while the move waited
-            self._add_changes(dst, p, req, flags)
-            flags = req.pop('flags')
+        if dst_agent == 'claude':
+            if same_agent and carry.get('chrome') is True:
+                req['chrome'] = True
+            if same_agent and isinstance(carry.get('effort'), str):
+                req['effort'] = carry['effort']
+            if p.get('model') or (same_agent and isinstance(carry.get('model'), str)):
+                req['model'] = p.get('model') or carry['model']
+            flags = [f for f in carry.get('flags') or [] if isinstance(f, list) and f and all(isinstance(x, str) for x in f)] \
+                if same_agent and isinstance(carry.get('flags'), list) else []
+            if same_agent and p.get('changes'):
+                self._add_changes(dst, p, req, flags)
+                flags = req.pop('flags')
+            flags = self._carried_flags(dst, flags)
+            if flags:
+                req['flags'] = flags
+            opts = self.feat.library.ready(dst, p, dict(req, verb='resume'), jid)
+            req.update(opts, verb='import_chat')
+        else:
+            if p.get('model') or (same_agent and isinstance(carry.get('model'), str)):
+                req['model'] = p.get('model') or carry['model']
+            if same_agent and isinstance(carry.get('effort'), str):
+                req['effort'] = carry['effort']
         if p.get('said'):
             req['prompt'] = '\n\n'.join(x['text'].strip() for x in p['said'])
-        flags = self._carried_flags(dst, flags)  # and how it ran: permissions, folders, agent, instructions
-        if flags:
-            req['flags'] = flags
-        req = self.feat.library.ready(dst, p, req, jid)  # the chat's tools come along
-        return dst, self._reach(jid, dst, req)['job']
 
     def _add_changes(self, dst, p, req, flags):
         """The start of a moved chat (`req`) with the changes that waited along with the move."""
@@ -3242,7 +3991,7 @@ class App:
         if 'computer' in req and ('computer_use' not in ((self.fleet.state.get(dst) or {}).get('features') or [])
                                   or ((self.feat.auto.detected(dst) or {}).get('computer_use') or {}).get('supported') is False):
             if req.pop('computer'):
-                p['left_out'] = f"Computer use isn't available on {self._label(dst)}, so the chat goes on without it."
+                p['left_out'] = f"Computer use is unavailable on {self._label(dst)}. Turn it off or choose a computer that supports it."
 
     def _carried_flags(self, dst, flags):
         """The flags a chat ran with, for the machine it continues on: each checked like a new chat's, and left out
@@ -3282,7 +4031,7 @@ class App:
         t = self.feat.threads.thread(name, sid)
         chats = [c for c in (t or {}).get('chats') or [] if c.get('machine') in self.fleet.machines]
         if len(chats) < 2:
-            raise HttpError(400, 'This chat has no earlier chats to compact with.')
+            raise HttpError(400, 'There are no earlier chats to include. Use Start fresh to summarize this chat alone.')
         return chats[-COMPACT_MAX:]
 
     def _pieces(self, chats, measure, jid=None):
@@ -3294,7 +4043,7 @@ class App:
         got = {}
         for m, sids in by.items():
             if 'compact' not in (self.fleet.state.get(m, {}).get('features') or []):
-                raise HttpError(400, f'{self._label(m)} needs the Switchboard update before it can compact a thread.')
+                raise HttpError(400, f'Update Switchboard on {self._label(m)}, then try combining the chats again.')
             req = {'verb': 'thread_pieces', 'sids': sids, 'measure': measure}
             r = self._reach(jid, m, req) if jid else self._call(m, req, timeout=60)
             for p in r.get('pieces') or []:
@@ -3349,7 +4098,9 @@ class App:
         if res.get('unchecked') and not res.get('sid'):
             return
         try:
-            self._call(plan['src'], {'verb': 'supersede', 'sid': plan['sid'], 'by': {'machine': dst, 'sid': res.get('sid') or ''}}, timeout=20)
+            self._call(plan['src'], {'verb': 'supersede', 'sid': plan['sid'],
+                                     **({'snapshot_at': plan['snapshot_at']} if plan.get('snapshot_at') else {}),
+                                     'by': {'machine': dst, 'sid': res.get('sid') or ''}}, timeout=20)
             self._refresh_soon(plan['src'], 0.5)
         except Exception as e:
             log(f'could not mark {plan["sid"]} as continued: {e}')
@@ -3368,7 +4119,11 @@ class App:
             keep['dropped_flags'] = [str(x)[:60] for x in res['dropped_flags']][:24]
         state = 'done' if res.get('state') == 'done' else 'error'
         if state == 'done' and isinstance(res.get('note'), str) and res['note'].strip():
-            keep['note'] = res['note'][:300]
+            keep['note'] = res['note'][:500]
+        if state == 'done' and isinstance(res.get('carried'), list):
+            keep['carried'] = [str(x)[:200] for x in res['carried']][:12]
+        if state == 'done' and isinstance(res.get('not_carried'), list):
+            keep['not_carried'] = [str(x)[:200] for x in res['not_carried']][:12]
         if state == 'done' and res.get('unchecked') is True:
             keep['unchecked'] = True
         if state == 'error' and not keep.get('error'):
@@ -3377,7 +4132,14 @@ class App:
             j = self.jobs[jid]
             if state == 'error':
                 keep['maybe_sent'] = self._maybe_sent(j, res)
+                if j.get('kind') == 'continue' and j.get('want') and keep['maybe_sent']:
+                    keep['unclear'] = True
+                    keep['error'] += ' The new chat may have started. Retrying checks that same start.'
                 keep['error'] = self._unsent(j, keep['maybe_sent']) + keep['error']
+                if j.get('kind') in ('continue', 'handover') and res.get('stopped') is not True:
+                    low = keep['error'].lower()
+                    if not any(w in low for w in ('unchanged', 'still there', 'nothing is lost', 'nothing changed', 'nothing was moved')):
+                        keep['error'] = keep['error'].rstrip() + ' The old chat is still there, unchanged and usable.'
             j.update(keep, state=state, step=state, finished=now)  # not the last watch's "queued"
             watched = now - j.get('watched', 0) <= WATCH_GRACE
             j = dict(j)
@@ -3403,19 +4165,25 @@ class App:
 
     def _tell(self, j):
         """The notification for a job that is over."""
-        state = j['state']
-        if (j.get('plan') or {}).get('sent'):  # a task a chat sent (run_on): the chat hears how it went, not the phone
-            return
-        try:  # nor a chat Claude started some other way, or anything done to one, while such chats are hidden
-            hide, about = self.feat.started.hider(), ((j.get('plan') or {}).get('req') or {}).get('sid') or j.get('sid')
-            if (self.feat.started.job_by(j) == 'claude' and not self.feat.started.show_all()) or \
-                    (isinstance(about, str) and hide(f'{j["machine"]}/{about}')):
+        state, plan = j['state'], j.get('plan') or {}
+        is_chat_msg = self._is_chat_message(j)
+        if is_chat_msg:
+            if not self.prefs()['chat_notify']:
                 return
-        except Exception:
-            log('started failed: ' + traceback.format_exc(limit=2))
+        else:
+            about = (plan.get('req') or {}).get('sid') or j.get('sid')
+            if (plan.get('sub') or plan.get('parent') or self._is_sub_chat(j.get('machine'), about)) and not self.prefs()['sub_notify']:
+                return
+            try:  # nor a chat Claude started some other way, or anything done to one, while such chats are hidden
+                hide = self.feat.started.hider()
+                if (self.feat.started.job_by(j) == 'claude' and not self.feat.started.show_all()) or \
+                        (isinstance(about, str) and hide(f'{j["machine"]}/{about}')):
+                    return
+            except Exception:
+                log('started failed: ' + traceback.format_exc(limit=2))
         where, what = self._label(j['machine']), j.get('name') or j.get('title') or 'The chat'
         if state == 'done':
-            title = DONE_TITLES[j['kind']].format(where=where)
+            title = DONE_TITLES[j['kind']].format(where=where, target=self._handover_target(j))
             body = f'{what} on {where}.' + ('' if j['kind'] in ('handoff', 'stop') else ' Tap to open it.')
             if j.get('unchecked'):
                 title, body = "Couldn't check the new chat", f'{what} on {where}. {j.get("note") or ""}'.strip()
@@ -3429,7 +4197,10 @@ class App:
         url = f'/s/{j["machine"]}/{j["sid"]}' if state == 'done' and j.get('sid') and SID_RE.fullmatch(j['sid']) else '/'
         if state == 'error' and ((j.get('plan') or {}).get('req') or {}).get('sid'):
             url = f'/s/{j["machine"]}/{j["plan"]["req"]["sid"]}'
-        self._push(title, body[:220], url, 'jobs')
+        if is_chat_msg:
+            self._push(title, body[:220], url, 'jobs', None, True)
+        else:
+            self._push(title, body[:220], url, 'jobs')
 
     def _chrome_carry(self, j):
         """A finished job's new chat gets the Chrome machine picked for it, or the one the chat it came from had."""
@@ -3459,7 +4230,8 @@ class App:
             if not j:
                 raise HttpError(404, 'unknown job')
             return {'ok': True, **{k: j.get(k) for k in ('state', 'step', 'note', 'error', 'url', 'name', 'sid', 'bg_id', 'kind', 'picked', 'by',
-                                                          'missing_tools', 'dropped_flags', 'maybe_sent', 'need', 'stopped') if k not in ('need', 'stopped') or j.get(k)},
+                                                          'missing_tools', 'dropped_flags', 'maybe_sent', 'need', 'stopped', 'carried', 'not_carried')
+                                   if k not in ('need', 'stopped', 'carried', 'not_carried') or j.get(k)},
                     'machine': j['machine'], 'label': self._label(j['machine'])}
         r = self._call(self._machine(name), {'verb': 'job', 'id': jid})
         if r['state'] != 'queued':
@@ -3484,7 +4256,13 @@ class App:
             raise HttpError(400, str(e))
         except OSError as e:
             log(f'terminal key: {e}')
-            raise HttpError(500, "Switchboard couldn't read its terminal key.")
+            raise HttpError(500, "Switchboard couldn't read the terminal key. Check the hub on your home computer before trying again.")
+
+    def provider_icons(self):
+        return {'icons': provider_icons_mod.list_icons(self.state_dir)}
+
+    def provider_icon(self, name):
+        return provider_icons_mod.read_icon(self.state_dir, name)
 
     # ---- routes
     def get(self, path, query=None, host='', peer=None):
@@ -3495,6 +4273,8 @@ class App:
             return chatnames.titled_for_apps(self.sessions(all=(query or {}).get('all', [''])[0] == '1'))
         if path == '/api/machines':
             return self.machines_view()
+        if path == '/api/provider-icons':
+            return self.provider_icons()
         if path == '/api/setup/options':
             return self.setup_options()
         if path == '/api/alerts':
@@ -3683,13 +4463,13 @@ class App:
             except OSError as e:
                 raise HttpError(502, f'The node on this computer could not remove it ({e}).')
         if path == '/api/machines':
-            return self.machines_post(body)
+            return self.machines_post(body, origin)
         if path == '/api/relaunch':
             return self.relaunch(body)
         if path == '/api/answer':
             return self.answer(body, origin, peer)
         if path == '/api/message':
-            return self.message(body, origin, peer)
+            return self.message(body, 'chat' if self._non_person_sender(body, origin, ua) else origin, peer)
         if path == '/api/interrupt':
             return self.interrupt(body, origin, peer, host)
         if path == '/api/compact':
@@ -3713,6 +4493,8 @@ class App:
                 j = self.jobs.get(jid) if isinstance(jid, str) else None
                 if not j:
                     raise HttpError(404, 'unknown job')
+                if self._is_chat_message(j) and not self.prefs()['chat_notify']:
+                    return {'ok': True, 'done': j.get('state') in ('done', 'error'), 'suppressed': True}
                 now_live = {'live': tok, 'live_device': owner.get('device'), 'live_paired': owner.get('paired', False)}
                 if any(j.get(k) != v for k, v in now_live.items()):
                     j.update(now_live)
@@ -3884,31 +4666,10 @@ class App:
             self._remember(asked)
             return dict(r, note=note) if note else r
         if path == '/api/continue':
-            src, dst = self._machine(body.get('machine')), self._machine(body.get('to'))
-            sid = body.get('sid')
-            if not isinstance(sid, str) or not SID_RE.fullmatch(sid):
-                raise HttpError(400, 'bad session id')
-            model = body.get('model') or None
-            if not self.model_ok(model, body.get('account') if isinstance(body.get('account'), str) else self._chat_account(src, sid)):
-                raise HttpError(400, 'unknown model')
-            title = self._title(src, sid)
-            need = self.busy_need(src, sid, body.get('when'), BUSY_THEN['continue'])
-            if need:
-                return need
-            if not body.get('create'):
-                self.check_folder(dst, body.get('folder') or '', body.get('trust') is True)
-            # the chat keeps its account where it goes: the one asked for, else its own. Never another by itself.
-            acct = self.feat.account_arg(body.get('account')) if body.get('account') else self._chat_account(src, sid)
-            if acct != fleet_mod.ACCOUNT_DEFAULT and acct not in self.fleet.accounts_of(dst):
-                raise HttpError(400, f'{self._label(dst)} does not have this chat\'s account. Add it there first.')
-            was = next((s.get('folder') for s in (self.fleet.state.get(src) or {}).get('sessions') or [] if s.get('sid') == sid), None)
-            return self._submit('continue', dst, {'src': src, 'sid': sid, 'dst': dst, 'folder': body.get('folder') or '', 'src_folder': was,
-                                                  'account': acct,
-                                                  'create': bool(body.get('create')), 'model': model, 'topic': title,
-                                                  'trust': body.get('trust') is True,
-                                                  'wait_idle': body.get('when') == 'idle'}, title)
+            by = 'chat' if self._non_person_sender(body, origin, ua) else ('you' if origin in features_mod.APP_ORIGINS else 'web')
+            return self.continue_chat(body, by)
         if path == '/api/handover':
-            return self.handover(body, origin, peer)
+            return self.handover(body, 'chat' if self._non_person_sender(body, origin, ua) else origin, peer)
         if path == '/api/event':
             ev = body.get('event')
             if not isinstance(body.get('machine'), str) or body['machine'] not in self.fleet.machines \
@@ -3926,7 +4687,9 @@ class App:
             self._poll_soon(body['machine'], 0.3)
             return {'ok': True}
         if path == '/api/prefs':
-            return self.set_prefs(body)
+            if any(k in body for k in ('sub_limits', 'sub_ask', 'never_ask', 'sub_notify', 'chat_notify')):
+                self._by_person(origin)
+            return self.set_prefs(body, origin=origin)
         if path == '/api/setup/options':
             return self.set_setup_options(body)
         if path == '/api/setup/options/answer':
@@ -4201,6 +4964,15 @@ def make_handler(app):
             finally:
                 app.stream_slot(False)
 
+        def _provider_icon(self, query):
+            if self._refused():
+                return
+            names = query.get('name') or []
+            data = app.provider_icon(names[0]) if len(names) == 1 else None
+            if data is None:
+                return self._send(404, {'ok': False, 'error': 'not found'})
+            self._send(200, data, 'image/png', 'no-store')
+
         def do_GET(self):
             u = urlsplit(self.path)
             path = u.path
@@ -4208,6 +4980,8 @@ def make_handler(app):
                 return self._stream()
             if path.startswith('/api/app/files/'):
                 return self._app_file(path[len('/api/app/files/'):])
+            if path == '/api/provider-icon':
+                return self._provider_icon(parse_qs(u.query, keep_blank_values=True))
             if path.startswith('/api/'):
                 return self._guarded(lambda: app.get(path, parse_qs(u.query, keep_blank_values=True),
                                                      self.headers.get('Host') or '',

@@ -41,7 +41,7 @@ pub struct Args {
 fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut a = Args::default();
     while let Some(arg) = it.next() {
-        let mut path = |name: &str| it.next().map(PathBuf::from).ok_or_else(|| format!("{name} needs a path"));
+        let mut path = |name: &str| it.next().map(PathBuf::from).ok_or_else(|| format!("Enter a path after {name}."));
         match arg.as_str() {
             "--quiet" | "-q" => a.quiet = true,
             "--uninstall" => a.uninstall = true,
@@ -56,7 +56,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--eject" => a.opts.eject = true,
             // macOS adds this when an app is opened from Finder the first time.
             s if s.starts_with("-psn_") => {}
-            other => return Err(format!("unknown option {other} (see --help)")),
+            other => return Err(format!("Unknown option {other}. Run with --help to see the available options.")),
         }
     }
     Ok(a)

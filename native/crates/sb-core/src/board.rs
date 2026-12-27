@@ -1,7 +1,7 @@
 //! The Swimlanes board: machines top to bottom, states left to right. A chat drifts right as it cools,
 //! inside its own machine's lane. Pure: the UI decides caps and folds, this decides membership and order.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -113,14 +113,21 @@ pub struct Lane {
     /// line. The counts have them.
     #[serde(default)]
     pub more: Vec<(String, u32)>,
-    /// Sub-chats that need the person and have neither a card nor a part in such a line: they are rows under chats of
-    /// this lane. A folded lane adds them to its number.
+    /// Sub-chats that need the person and have neither a card, nor a part in such a line, nor a place in another lane's
+    /// `waiting`: they are rows under chats of this lane. A folded lane adds them to its number.
     #[serde(default)]
     pub rows_asking: u32,
-    /// The chats that need the person here while the computer is offline, and that no chat elsewhere has a row or a
-    /// line for. An offline lane draws no cards.
+    /// The chats that need the person here while the computer is offline, sub-chats too, but for the ones a line in
+    /// `more` counts. An offline lane draws no cards.
     #[serde(default)]
     pub waiting: Vec<String>,
+    /// How many of the Quiet cell's rows show, from the top: the rest are in History.
+    #[serde(default)]
+    pub quiet_shown: usize,
+    /// While the computer is offline: its chats that have sub-chats elsewhere. They are drawn with their tree under the
+    /// lane's sentence.
+    #[serde(default)]
+    pub trees: Vec<String>,
 }
 
 /// At most this many cards in Needs you for the sub-chats of one chat.
@@ -178,7 +185,7 @@ pub fn subs_drawn(b: &Board, snap: &Snapshot, parent: &str, now: f64, set: Optio
     if keys.is_empty() {
         return SubsDrawn::default();
     }
-    let (need, run) = subs_count(keys.iter().filter_map(|k| snap.session(k)), now);
+    let (need, run, _) = subs_count(keys.iter().filter_map(|k| snap.session(k)), now);
     let folded = subs_folded(set, keys.len(), need + run > 0);
     let mut rows = subs_rows(b, snap, parent, now);
     let (can, many) = (rows.len(), keys.len() > SUB_KEEP);
@@ -205,12 +212,12 @@ pub fn subs_folded(set: Option<bool>, n: usize, busy: bool) -> bool {
     set.unwrap_or(!busy) && (n > 1 || !busy)
 }
 
-/// How many of these need the person, and how many work.
-pub fn subs_count<'a>(list: impl IntoIterator<Item = &'a Session>, now: f64) -> (usize, usize) {
-    list.into_iter().fold((0, 0), |(need, run), s| match Column::of(s.lamp(now)) {
-        Column::Need => (need + 1, run),
-        Column::Run => (need, run + 1),
-        _ => (need, run),
+/// How many of these need the person, how many work, and how many are parked.
+pub fn subs_count<'a>(list: impl IntoIterator<Item = &'a Session>, now: f64) -> (usize, usize, usize) {
+    list.into_iter().fold((0, 0, 0), |(need, run, parked), s| match Column::of(s.lamp(now)) {
+        Column::Need => (need + 1, run, parked),
+        Column::Run => (need, run + 1, parked),
+        _ => (need, run, parked + s.parked(now) as usize),
     })
 }
 
@@ -223,27 +230,24 @@ pub fn sub_rank(s: &Session, now: f64) -> u8 {
     }
 }
 
-/// Every sub-chat of a chat the server still names: the ones that ask, then working, then done, the newest first. The
-/// board leaves some of these out (days old, or drawn on their own), the list doesn't.
+/// Every sub-chat of a chat the server still names, however deep: the ones that ask, then working, then done, the newest
+/// first. The board leaves some of these out (drawn on their own), the list doesn't.
 pub fn subs_of<'a>(snap: &'a Snapshot, now: f64, hidden: &HashSet<String>, parent: &str) -> Vec<&'a Session> {
-    let below = |s: &Session| {
-        let mut at = s.parent.as_deref();
-        // (data that names itself in a circle ends here too)
-        for _ in 0..8 {
-            match at {
-                Some(k) if k == parent => return s.key != parent,
-                Some(k) => at = snap.session(k).and_then(|p| p.parent.as_deref()),
-                None => return false,
-            }
+    let mut kids: BTreeMap<&str, Vec<&Session>> = BTreeMap::new();
+    for s in snap.machines.iter().flat_map(|m| &m.sessions) {
+        if let Some(p) = s.parent.as_deref() {
+            kids.entry(p).or_default().push(s);
         }
-        false
-    };
-    let mut out: Vec<&Session> = snap
-        .machines
-        .iter()
-        .flat_map(|m| &m.sessions)
-        .filter(|s| s.parent.is_some() && !hidden.contains(&s.key) && below(s))
-        .collect();
+    }
+    let mut out: Vec<&Session> = Vec::new();
+    // (data that names itself in a circle ends too: each chat's sub-chats are taken once)
+    let mut next: Vec<&Session> = kids.remove(parent).unwrap_or_default();
+    while let Some(s) = next.pop() {
+        next.extend(kids.remove(s.key.as_str()).unwrap_or_default());
+        if s.key != parent && !hidden.contains(&s.key) {
+            out.push(s);
+        }
+    }
     out.sort_by(|a, b| {
         sub_rank(a, now).cmp(&sub_rank(b, now)).then(b.active.total_cmp(&a.active)).then(a.key.cmp(&b.key))
     });
@@ -295,71 +299,90 @@ pub fn hold_order(rows: &mut [&Session], was: &[String], now: f64) {
     rows.sort_by_key(|s| (sub_rank(s, now), at.get(s.key.as_str()).copied().unwrap_or(0)));
 }
 
-/// "3 sub-chats, 1 needs you, 1 working": the line over a group.
-pub fn subs_line(n: usize, asking: usize, working: usize) -> String {
+/// "3 sub-chats, 1 needs you, 1 working, 1 parked": the line over a group. The phones say the same.
+pub fn subs_line(n: usize, asking: usize, working: usize, parked: usize) -> String {
     let mut out = if n == 1 { "1 sub-chat".to_string() } else { format!("{n} sub-chats") };
     match asking {
         0 => {}
         1 => out.push_str(", 1 needs you"),
         k => out.push_str(&format!(", {k} need you")),
     }
-    if working > 0 {
-        out.push_str(&format!(", {working} working"));
+    for (k, word) in [(working, "working"), (parked, "parked")] {
+        if k > 0 {
+            out.push_str(&format!(", {k} {word}"));
+        }
     }
     out
 }
 
 /// The same line for a card: when all of it is too long, what matters most stays.
-pub fn subs_line_in(n: usize, asking: usize, working: usize, w: f32) -> String {
-    let all = subs_line(n, asking, working);
-    if asking > 0 && all.len() as f32 * 6.2 > w { subs_line(n, asking, 0) } else { all }
+pub fn subs_line_in(n: usize, asking: usize, working: usize, parked: usize, w: f32) -> String {
+    let fits = |line: &String| line.len() as f32 * 6.2 <= w;
+    let all = subs_line(n, asking, working, parked);
+    if fits(&all) || asking + working == 0 {
+        return all;
+    }
+    let less = subs_line(n, asking, working, 0);
+    if fits(&less) || asking == 0 { less } else { subs_line(n, asking, 0, 0) }
 }
 
 fn working(s: &Session, now: f64) -> bool {
     matches!(s.lamp(now), Lamp::Run | Lamp::Stall)
 }
 
-/// Which chat each sub-chat sits under: child key to parent key. A chat stays on its own when its parent isn't on this
-/// board (gone, hidden, on a computer that's offline or that this window doesn't show, or in `off`). Data that nests
-/// deeper lands under the topmost chat, so there is only ever one level.
-fn nested(
-    snap: &Snapshot,
-    now: f64,
-    hidden: &HashSet<String>,
-    only: Option<&str>,
-    off: &HashSet<String>,
+/// Something that keeps a chat, and the tree it is in, on the board whatever is newer: it asks, works or is warm, or it
+/// is starred or parked. Everything else is plain idle.
+fn keeps(s: &Session, now: f64) -> bool {
+    s.star || s.parked(now) || matches!(Column::of(s.lamp(now)), Column::Need | Column::Run | Column::Warm)
+}
+
+/// Resolve the entire fleet before selecting a lane. Hidden and sent parents break a tree.
+pub fn tree_roots(snap: &Snapshot, now: f64, hidden: &HashSet<String>) -> BTreeMap<String, String> {
+    let sessions: HashMap<_, _> = snap
+        .machines
+        .iter()
+        .flat_map(|m| &m.sessions)
+        .filter(|s| !hidden.contains(&s.key))
+        .map(|s| (s.key.as_str(), s))
+        .collect();
+    resolve_roots(sessions.keys().copied(), |k| {
+        let p = sessions.get(k)?.parent.as_deref()?;
+        sessions.get(p).filter(|s| !in_sent_group(s, now)).map(|s| s.key.as_str())
+    })
+}
+
+fn resolve_roots<'a>(
+    keys: impl Iterator<Item = &'a str>,
+    mut parent: impl FnMut(&'a str) -> Option<&'a str>,
 ) -> BTreeMap<String, String> {
-    let shows = |k: &str| {
-        snap.session(k).filter(|p| {
-            !hidden.contains(k)
-                && !off.contains(k)
-                && !in_sent_group(p, now)
-                && only.is_none_or(|o| o == p.machine)
-                && snap.machine(&p.machine).is_some_and(|m| !m.is_offline())
-        })
-    };
+    // An unfinished path and a cycle both resolve to None. Every key is visited at most once.
+    let mut roots: HashMap<&str, Option<&str>> = HashMap::new();
+    let mut path = Vec::new();
     let mut out = BTreeMap::new();
-    for s in snap.machines.iter().flat_map(|m| &m.sessions).filter(|s| s.parent.is_some() && !hidden.contains(&s.key)) {
-        let mut seen = HashSet::from([s.key.as_str()]);
-        let mut top: Option<&Session> = None;
-        let mut at = s;
-        while let Some(p) = at.parent.as_deref().and_then(shows) {
-            if !seen.insert(p.key.as_str()) {
-                top = None; // they name each other: nobody is the parent
-                break;
+    for key in keys {
+        let mut at = key;
+        let root = loop {
+            if let Some(&known) = roots.get(at) {
+                break known;
             }
-            top = Some(p);
-            at = p;
-        }
-        if let Some(p) = top {
-            out.insert(s.key.clone(), p.key.clone());
+            roots.insert(at, None);
+            path.push(at);
+            let Some(next) = parent(at) else { break Some(at) };
+            at = next;
+        };
+        for k in path.drain(..) {
+            roots.insert(k, root);
+            if let Some(p) = root.filter(|p| *p != k) {
+                out.insert(k.to_owned(), p.to_owned());
+            }
         }
     }
     out
 }
 
 /// Quiet rows per computer: the newest this many idle chats stay on the board, whatever their age; past it they are in
-/// History.
+/// History. A tree in which every chat is plain idle is one of them, on its parent's computer, and goes to History
+/// whole. A chat or a tree that `keeps` its place takes none of these.
 pub const QUIET_KEEP: usize = 8;
 
 /// Current sessions on one machine (not stale, not hidden), newest first.
@@ -371,53 +394,32 @@ pub fn current<'a>(snap: &'a Snapshot, machine: &str, hidden: &HashSet<String>) 
 
 /// The whole board. `only` limits it to one machine (a torn-off lane window).
 pub fn build(snap: &Snapshot, now: f64, hidden: &HashSet<String>, only: Option<&str>) -> Board {
-    // A parent past the Quiet rows that show is in History: its sub-chats go on by themselves, which can move Quiet
-    // again. Each round takes at least one more parent out, so this ends.
-    let mut off: HashSet<String> = HashSet::new();
-    loop {
-        let under = nested(snap, now, hidden, only, &off);
-        let mut board = place(snap, now, hidden, only, &under);
-        let mut on: HashSet<&String> = HashSet::new();
-        for lane in &board.lanes {
-            for (i, cell) in lane.cells.iter().enumerate() {
-                let n = if i == Column::Quiet.index() && only.is_none() { QUIET_KEEP } else { usize::MAX };
-                on.extend(cell.iter().take(n));
-            }
-        }
-        let gone: Vec<String> = board.subs.keys().filter(|k| !on.contains(k)).cloned().collect();
-        if gone.is_empty() {
-            // The ones nobody used for days count too, last, under a chat that's here anyway.
-            let on: HashSet<String> = on.into_iter().cloned().collect();
-            let mut old: Vec<&Session> =
-                under.iter().filter(|(_, p)| on.contains(*p)).filter_map(|(k, _)| snap.session(k)).collect();
-            old.retain(|s| s.stale);
-            old.sort_by(|a, b| b.active.total_cmp(&a.active));
-            for s in old {
-                board.subs.entry(under[&s.key].clone()).or_default().push(s.key.clone());
-            }
-            // (one of those can still ask)
-            for list in board.subs.values_mut() {
-                list.sort_by_key(|k| snap.session(k).map(|s| sub_rank(s, now)));
-            }
-            few_ask(&mut board, snap, &under, now);
-            return board;
-        }
-        off.extend(gone);
+    let under = tree_roots(snap, now, hidden);
+    let mut board = place(snap, now, hidden, only, &under);
+    few_ask(&mut board, snap, &under, now);
+    if let Some(lane) = board.lanes.first().filter(|_| only.is_some()) {
+        let cards = if dark(snap, &lane.machine) { lane.waiting.len() } else { lane.cells[Column::Need.index()].len() };
+        board.column_counts[Column::Need.index()] =
+            cards as u32 + lane.more.iter().map(|(_, n)| n).sum::<u32>() + lane.rows_asking;
     }
+    let trees: Vec<Vec<String>> = board.lanes.iter().map(|l| board.trees_off(snap, l)).collect();
+    for (lane, keys) in board.lanes.iter_mut().zip(trees) {
+        lane.trees = keys;
+    }
+    board
+}
+
+fn machine_of(key: &str) -> &str {
+    key.split_once(':').map_or("", |(m, _)| m)
 }
 
 /// Leaves ASK_KEEP cards for the asking sub-chats of one chat, over all computers. The rest go into `Lane::more`, as one
 /// number in the lane of the last card that stays. That number has all without a card, so the ones on an offline
-/// computer too. With no card at all there is no line: they are rows under their chat.
+/// computer too. With no card at all there is no line: one on an offline computer is in that lane's `waiting`.
 fn few_ask(board: &mut Board, snap: &Snapshot, under: &BTreeMap<String, String>, now: f64) {
     // by parent: its cards so far, and the lane of the last one that stays
     let mut cards: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
-    for (i, lane) in board.lanes.iter_mut().enumerate() {
-        if dark(snap, &lane.machine) {
-            let need = &lane.cells[Column::Need.index()];
-            lane.waiting = need.iter().filter(|k| !under.contains_key(*k)).cloned().collect();
-            continue;
-        }
+    for (i, lane) in board.lanes.iter_mut().enumerate().filter(|(_, l)| !dark(snap, &l.machine)) {
         lane.cells[Column::Need.index()].retain(|k| {
             let Some(p) = under.get(k) else { return true };
             let (n, at) = cards.entry(p.as_str()).or_default();
@@ -428,25 +430,32 @@ fn few_ask(board: &mut Board, snap: &Snapshot, under: &BTreeMap<String, String>,
             *n <= ASK_KEEP
         });
     }
-    for (p, (n, at)) in cards {
-        let here = |k: &&String| k.split_once(':').is_some_and(|(m, _)| board.lane(m).is_some());
-        let all = board.under(p).iter().filter(here).filter(|k| asks(snap, k, now)).count();
-        let left = all.saturating_sub(n.min(ASK_KEEP));
+    for (p, (n, at)) in &cards {
+        let all = board.under(p).iter().filter(|k| asks(snap, k, now)).count();
+        let left = all.saturating_sub(*n.min(&ASK_KEEP));
         if left > 0 {
-            board.lanes[at].more.push((p.to_string(), left as u32));
+            board.lanes[*at].more.push((p.to_string(), left as u32));
         }
     }
-    let below = |lane: &Lane| {
-        let kids = lane.cells.iter().flatten().flat_map(|p| board.under(p).iter().map(move |k| (p, k)));
-        kids.filter(|(p, k)| asks(snap, k, now) && !board.in_needs(snap, p, k)).count() as u32
+    let waiting = |lane: &Lane| -> Vec<String> {
+        if !dark(snap, &lane.machine) {
+            return Vec::new();
+        }
+        let own = lane.cells[Column::Need.index()].iter().filter(|k| !under.contains_key(*k));
+        let subs = board.subs.iter().filter(|(p, _)| !cards.contains_key(p.as_str())).flat_map(|(_, l)| l);
+        own.chain(subs.filter(|k| machine_of(k) == lane.machine && asks(snap, k, now))).cloned().collect()
     };
-    let below: Vec<u32> = board.lanes.iter().map(below).collect();
+    let waiting: Vec<Vec<String>> = board.lanes.iter().map(waiting).collect();
+    for (lane, keys) in board.lanes.iter_mut().zip(waiting) {
+        lane.waiting = keys;
+    }
+    let below: Vec<u32> = board.lanes.iter().map(|l| board.asking_rows(snap, l, now).len() as u32).collect();
     for (lane, n) in board.lanes.iter_mut().zip(below) {
         lane.rows_asking = n;
     }
 }
 
-/// An offline computer's lane says so in one sentence, and draws none of its chats.
+/// An offline computer's lane says so in one sentence, and draws none of its chats but the ones in `Lane::trees`.
 fn dark(snap: &Snapshot, machine: &str) -> bool {
     snap.machine(machine).is_some_and(|m| m.is_offline())
 }
@@ -459,10 +468,9 @@ fn place(
     under: &BTreeMap<String, String>,
 ) -> Board {
     let mut board = Board { column_counts: vec![0; 5], ..Default::default() };
-    // A sub-chat nobody used for days doesn't keep its parent on the board (`build` adds it to the count).
     let mut subs: BTreeMap<String, Vec<&Session>> = BTreeMap::new();
-    for (k, p) in under {
-        if let Some(s) = snap.session(k).filter(|s| !s.stale) {
+    for s in snap.machines.iter().flat_map(|m| &m.sessions) {
+        if let Some(p) = under.get(&s.key) {
             subs.entry(p.clone()).or_default().push(s);
         }
     }
@@ -476,10 +484,27 @@ fn place(
     }
     // A chat is as recent as the newest of its sub-chats, so it stays on the board while they do.
     let last = |s: &Session| subs.get(&s.key).into_iter().flatten().map(|x| x.active).fold(s.active, f64::max);
+    // A tree is here for as long as one of its chats would be. A sub-chat nobody used for days keeps nothing.
+    let kids = |s: &Session| subs.get(&s.key).into_iter().flatten().copied();
+    let here = |s: &Session| subs.contains_key(&s.key) && (keeps(s, now) || kids(s).any(|x| !x.stale || keeps(x, now)));
+    let stays = |s: &Session| keeps(s, now) || kids(s).any(|x| keeps(x, now));
     for m in snap.machines.iter().filter(|m| only.is_none_or(|o| o == m.name)) {
         let mut all = current(snap, &m.name, hidden);
         all.retain(|s| !under.contains_key(&s.key) || Column::of(s.lamp(now)) == Column::Need);
-        all.extend(m.sessions.iter().filter(|s| s.stale && subs.contains_key(&s.key) && !under.contains_key(&s.key)));
+        all.extend(m.sessions.iter().filter(|s| s.stale && here(s) && !under.contains_key(&s.key)));
+        // A torn-off lane uses the same columns for every matching tree. Include its
+        // parent and questions from other computers, leaving other descendants nested.
+        if let Some(machine) = only {
+            let roots: HashSet<_> = m.sessions.iter().filter_map(|s| under.get(&s.key)).collect();
+            let away = snap.machines.iter().filter(|x| x.name != machine).flat_map(|x| &x.sessions);
+            all.extend(away.filter(|s| {
+                roots.contains(&s.key)
+                    || under.get(&s.key).is_some_and(|p| {
+                        (machine_of(p) == machine || roots.contains(p)) && Column::of(s.lamp(now)) == Column::Need
+                    })
+            }));
+            all.sort_by(|a, b| b.active.total_cmp(&a.active));
+        }
         // Tasks a chat sent are not the person's chats: they leave the columns and the counts for one line of
         // their own, and leave that too once they are finished and old (Session::sent_on_board).
         let (sent, cur): (Vec<&Session>, Vec<&Session>) = all.into_iter().partition(|s| in_sent_group(s, now));
@@ -490,29 +515,32 @@ fn place(
             cells[Column::of(s.lamp(now)).index()].push(s);
         }
         // Quiet keeps a computer's QUIET_KEEP newest idle chats however old they are: one last used three days ago
-        // stays until QUIET_KEEP newer ones push it to History. Older chats (stale) fill in behind the recent ones.
-        {
+        // stays until QUIET_KEEP newer ones push it to History. Older chats (stale) fill in behind the recent ones. The
+        // ones that stay whatever is newer are on top of that number, each at its age.
+        let quiet_shown = {
             let q = &mut cells[Column::Quiet.index()];
-            q.sort_by(|a, b| last(b).total_cmp(&last(a)));
-            if q.len() < QUIET_KEEP {
-                let mut old: Vec<&Session> = snap
-                    .machine(&m.name)
-                    .map(|mm| {
-                        let rest = |s: &&Session| {
-                            s.stale
-                                && !s.is_sent()
-                                && !hidden.contains(&s.key)
-                                && !under.contains_key(&s.key)
-                                && !subs.contains_key(&s.key)
-                        };
-                        mm.sessions.iter().filter(rest).collect()
-                    })
-                    .unwrap_or_default();
-                old.sort_by(|a, b| b.active.total_cmp(&a.active));
-                let room = QUIET_KEEP - q.len();
-                q.extend(old.into_iter().take(room));
+            let newest = |a: &&Session, b: &&Session| last(b).total_cmp(&last(a));
+            let (mut shown, mut plain): (Vec<&Session>, Vec<&Session>) =
+                q.drain(..).partition(|s| s.machine != m.name || stays(s));
+            plain.sort_by(newest);
+            if plain.len() < QUIET_KEEP {
+                let rest = |s: &&Session| {
+                    s.stale && !s.is_sent() && !hidden.contains(&s.key) && !under.contains_key(&s.key) && !here(s)
+                };
+                let mut old: Vec<&Session> = m.sessions.iter().filter(rest).collect();
+                old.sort_by(newest);
+                old.truncate(QUIET_KEEP - plain.len());
+                plain.append(&mut old);
             }
-        }
+            let more = plain.split_off(plain.len().min(QUIET_KEEP));
+            shown.append(&mut plain);
+            shown.sort_by(newest);
+            let n = shown.len();
+            q.append(&mut shown);
+            q.extend(more);
+            // (a window of one lane shows them all)
+            if only.is_some() { q.len() } else { n }
+        };
         // Warm: the one about to go cold first.
         cells[Column::Warm.index()].sort_by_key(|s| s.cache_left(now));
         for (i, c) in cells.iter().enumerate() {
@@ -528,8 +556,13 @@ fn place(
             more: Vec::new(),
             rows_asking: 0,
             waiting: Vec::new(),
+            quiet_shown,
+            trees: Vec::new(),
         });
     }
+    // (one whose parent is in History is there with it)
+    let on: HashSet<&String> = board.lanes.iter().flat_map(|l| l.cells.iter().flatten()).collect();
+    subs.retain(|p, _| on.contains(p));
     board.subs = subs.into_iter().map(|(k, v)| (k, v.iter().map(|s| s.key.clone()).collect())).collect();
     board
 }
@@ -546,7 +579,27 @@ impl Board {
     fn in_needs(&self, snap: &Snapshot, parent: &str, key: &str) -> bool {
         self.card_at(key).is_some_and(|(i, _, _)| !dark(snap, &self.lanes[i].machine))
             || self.lanes.iter().any(|l| l.more.iter().any(|(p, _)| p == parent))
-                && key.split_once(':').is_some_and(|(m, _)| self.lane(m).is_some())
+    }
+    /// The sub-chats that need the person and are only rows under chats of this lane (`Lane::rows_asking`).
+    pub fn asking_rows(&self, snap: &Snapshot, lane: &Lane, now: f64) -> Vec<String> {
+        let kids = lane.cells.iter().flatten().flat_map(|p| self.under(p).iter().map(move |k| (p, k)));
+        let waits = |k: &String| self.lane(machine_of(k)).is_some_and(|l| l.waiting.contains(k));
+        let only_row = |(p, k): &(&String, &String)| asks(snap, k, now) && !self.in_needs(snap, p, k) && !waits(k);
+        kids.filter(only_row).map(|(_, k)| k.clone()).collect()
+    }
+    /// Every retained tree stays visible, even when all its computers are offline.
+    fn trees_off(&self, snap: &Snapshot, lane: &Lane) -> Vec<String> {
+        if !dark(snap, &lane.machine) {
+            return Vec::new();
+        }
+        let (quiet, rest) = lane.cells.split_last().expect("five columns");
+        let shown = rest.iter().flatten().chain(&quiet[..lane.quiet_shown]);
+        shown.filter(|p| !self.under(p).is_empty()).cloned().collect()
+    }
+    /// How many chats of an offline lane only its sentence tells of: not the ones in `Lane::trees`, and not a sub-chat
+    /// that asks, which is a row under its chat.
+    pub fn in_sentence(&self, lane: &Lane) -> usize {
+        lane.cells.iter().flatten().filter(|k| !lane.trees.contains(k) && self.parent_of(k).is_none()).count()
     }
     /// The chat whose tree `key` is a row of.
     pub fn parent_of(&self, key: &str) -> Option<&str> {
@@ -689,10 +742,99 @@ mod tests {
         assert!(hidden.subs.is_empty());
         assert_eq!(hidden.column_counts[Column::Run.index()], 3);
         let window = build(&s, NOW, &HashSet::new(), Some("laptop"));
-        assert_eq!(window.lanes[0].cells[Column::Run.index()], ["laptop:far"], "its parent isn't in this window");
-        let mut away = s.clone();
-        away.machines[0].online = Some(false);
-        assert!(on(&away).lanes[1].cells[Column::Run.index()].contains(&"laptop:far".to_string()));
+        assert!(window.lanes[0].cells[Column::Run.index()].is_empty());
+    }
+
+    #[test]
+    fn a_parent_on_an_offline_computer_keeps_its_tree() {
+        let mut chats: Vec<Chat> = vec![
+            ("studio", "boss", "quiet", 10., None),
+            ("studio", "sub", "working", 5., BOSS),
+            ("laptop", "far", "working", 5., BOSS),
+            ("laptop", "asks", "needs", 5., BOSS),
+            ("studio", "alone", "quiet", 10., None),
+            ("studio", "home", "quiet", 10., Some(("studio", "alone"))),
+        ];
+        let off = |chats: &[Chat], only: Option<&str>| {
+            let mut s = snap(chats);
+            s.machines[0].online = Some(false);
+            build(&s, NOW, &HashSet::new(), only)
+        };
+        let b = off(&chats, None);
+        assert_eq!(b.under("studio:boss"), ["laptop:asks", "laptop:far", "studio:sub"]);
+        assert_eq!(b.lanes[0].trees, ["studio:boss", "studio:alone"]);
+        assert_eq!(b.lanes[1].cells.iter().flatten().collect::<Vec<_>>(), ["laptop:asks"], "only the card");
+        assert_eq!(b.in_sentence(&b.lanes[0]), 0);
+        assert_eq!(off(&chats, Some("studio")).lanes[0].trees, ["studio:boss", "studio:alone"]);
+        let mut asks = chats.clone();
+        asks.push(("studio", "here", "needs", 5., BOSS));
+        let b = off(&asks, None);
+        assert_eq!(b.lanes[0].cells[Column::Need.index()], ["studio:here"]);
+        assert_eq!(b.in_sentence(&b.lanes[0]), 0, "one that asks shows under boss");
+        // A hundred quiet ones on the computer that is there are no rows of their own either.
+        chats.truncate(1);
+        chats.extend((0..100).map(|i| ("laptop", &*format!("s{i}").leak(), "quiet", 60. + i as f64, BOSS)));
+        let b = off(&chats, None);
+        assert!(b.lanes[1].cells.iter().all(Vec::is_empty));
+        assert_eq!((b.lanes[0].trees.len(), b.under("studio:boss").len()), (1, 100));
+    }
+
+    #[test]
+    fn offline_children_still_have_a_visible_tree() {
+        let mut s = snap(&[("studio", "boss", "quiet", 10., None), ("laptop", "a", "working", 2., BOSS)]);
+        for m in &mut s.machines {
+            m.online = Some(false);
+        }
+        let b = on(&s);
+        assert_eq!(b.lanes[0].trees, ["studio:boss"]);
+        assert_eq!(b.under("studio:boss"), ["laptop:a"]);
+    }
+
+    #[test]
+    fn a_lane_includes_the_whole_chain_from_either_end() {
+        let s = snap(&[
+            ("studio", "boss", "quiet", 10., None),
+            ("laptop", "a", "quiet", 5., BOSS),
+            ("studio", "b", "working", 2., Some(("laptop", "a"))),
+        ]);
+        let lane = |m| build(&s, NOW, &HashSet::new(), Some(m));
+        assert_eq!(lane("studio").under("studio:boss"), ["studio:b", "laptop:a"]);
+        assert_eq!(lane("laptop").under("studio:boss"), ["studio:b", "laptop:a"]);
+    }
+
+    #[test]
+    fn each_matching_lane_keeps_the_tree_and_counts_its_questions_once() {
+        let s = snap(&[
+            ("studio", "boss", "quiet", 40., None),
+            ("laptop", "run", "working", 20., BOSS),
+            ("laptop", "ask", "needs", 10., Some(("laptop", "run"))),
+            ("laptop", "idle", "quiet", 5., BOSS),
+        ]);
+        for only in [None, Some("studio"), Some("laptop")] {
+            let b = build(&s, NOW, &HashSet::new(), only);
+            assert_eq!(b.under("studio:boss"), ["laptop:ask", "laptop:run", "laptop:idle"]);
+            assert_eq!(b.column_counts, [1, 0, 0, 0, 1]);
+            assert_eq!(b.lanes.iter().map(|l| l.quiet_shown).sum::<usize>(), 1);
+        }
+        let mut chats = vec![("studio", "boss", "quiet", 1., None), ("laptop", "idle", "quiet", 2., BOSS)];
+        for id in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+            chats.push(("laptop", id, "quiet", 300_000., None));
+        }
+        let b = build(&snap(&chats), NOW, &HashSet::new(), Some("laptop"));
+        assert_eq!(b.lanes[0].quiet_shown, QUIET_KEEP + 1);
+    }
+
+    #[test]
+    fn a_deep_chain_looks_up_each_parent_once() {
+        let ids: Vec<_> = (0..600).map(|i| i.to_string()).collect();
+        let mut visits = 0;
+        let roots = resolve_roots(ids.iter().rev().map(String::as_str), |k| {
+            visits += 1;
+            k.parse::<usize>().unwrap().checked_sub(1).map(|i| ids[i].as_str())
+        });
+        assert_eq!(visits, ids.len());
+        assert_eq!(roots.len(), 599);
+        assert!(roots.values().all(|k| k == "0"));
     }
 
     #[test]
@@ -721,12 +863,132 @@ mod tests {
         let n = chats.len();
         chats[n - 1] = ("studio", "sub", "quiet", 299_000., BOSS);
         assert!(on(&snap(&chats)).subs.is_empty());
-        // Quiet for less long than the others are: past the rows that show, so the sub-chat goes on alone.
+        // Quiet for less long than the others are: past the rows that show, and the sub-chat went along.
         chats[n - 2] = ("studio", "boss", "quiet", 5000., None);
         chats[n - 1] = ("studio", "sub", "quiet", 4000., BOSS);
         let b = on(&snap(&chats));
-        assert!(b.subs.is_empty());
-        assert!(b.lanes[0].cells[Column::Quiet.index()].contains(&"studio:sub".to_string()));
+        let q = &b.lanes[0].cells[Column::Quiet.index()];
+        assert_eq!((q.len(), b.lanes[0].quiet_shown), (10, QUIET_KEEP));
+        assert!(q[QUIET_KEEP..].contains(&"studio:boss".to_string()) && !q.contains(&"studio:sub".to_string()));
+        assert_eq!(b.under("studio:boss"), ["studio:sub"]);
+        // Anything but plain idle keeps the tree, on top of the ones that show.
+        for (state, ago) in [("working", 4000.), ("held", 4000.), ("needs", 4000.), ("parked", 299_000.)] {
+            chats[n - 1] = ("studio", "sub", state, ago, BOSS);
+            let b = on(&snap(&chats));
+            let lane = &b.lanes[0];
+            assert_eq!(lane.quiet_shown, QUIET_KEEP + 1, "{state}");
+            assert!(
+                lane.cells[Column::Quiet.index()][..lane.quiet_shown].contains(&"studio:boss".to_string()),
+                "{state}"
+            );
+        }
+        chats[n - 1] = ("studio", "sub", "quiet", 299_000., BOSS);
+        let mut s = snap(&chats);
+        for m in &mut s.machines {
+            m.sessions.iter_mut().filter(|x| x.sid == "sub").for_each(|x| x.star = true);
+        }
+        assert_eq!(on(&s).lanes[0].quiet_shown, QUIET_KEEP + 1, "starred");
+    }
+
+    #[test]
+    fn a_hundred_sub_chats_of_a_quiet_parent_are_never_a_hundred_rows() {
+        // The parent anywhere among the quiet chats, on this computer or the other one, its sub-chats on both.
+        let ids: Vec<&'static str> = (0..100).map(|i| &*format!("s{i}").leak()).collect();
+        let quiet: Vec<&'static str> = (0..12).map(|i| &*format!("q{i}").leak()).collect();
+        for age in [1., 5000., 150_000., 300_000.] {
+            for home in ["studio", "laptop"] {
+                let boss = Some((home, "boss"));
+                let mut chats: Vec<Chat> = vec![(home, "boss", "quiet", age, None)];
+                chats.extend(quiet.iter().enumerate().map(|(i, q)| ("studio", *q, "quiet", 100. + i as f64, None)));
+                for (i, id) in ids.iter().enumerate() {
+                    chats.push((if i % 2 == 0 { "studio" } else { "laptop" }, *id, "quiet", age + i as f64, boss));
+                }
+                let b = on(&snap(&chats));
+                let top: Vec<&String> = b.lanes.iter().flat_map(|l| l.cells.iter().flatten()).collect();
+                assert!(top.iter().all(|k| !k.contains(":s")), "{home} {age}");
+                assert!(
+                    b.lanes.iter().all(|l| l.quiet_shown <= QUIET_KEEP),
+                    "a tree is one row of its parent's computer"
+                );
+                assert_eq!(b.lane("laptop").unwrap().quiet_shown, (home == "laptop") as usize, "{home} {age}");
+            }
+        }
+    }
+
+    /// The made-up lists of chats that Android and the iPhone are tested with too (tests/fixtures).
+    #[test]
+    fn the_shared_fleets_stand_as_they_do_on_the_phones() {
+        #[derive(Deserialize)]
+        struct Fleet {
+            off: Vec<String>,
+            chats: Vec<(String, String, String, f64, String, String)>,
+            under: BTreeMap<String, String>,
+            lines: BTreeMap<String, String>,
+            stays: Vec<String>,
+        }
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../tests/fixtures/sub_chat_fleets.json");
+        let fleets: Vec<Fleet> = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let (mut history, mut dark_trees) = (0, 0);
+        for (run, f) in fleets.iter().enumerate() {
+            let rows = |m: &str| -> Vec<serde_json::Value> {
+                let row = |(_, sid, state, ago, parent, marks): &(String, String, String, f64, String, String)| {
+                    let up = parent.split_once('/').map(|(m, s)| serde_json::json!({"machine": m, "sid": s}));
+                    let warm = marks.contains('w');
+                    serde_json::json!({
+                        "sid": sid, "title": sid, "folder": "", "mtime": NOW - ago, "active": NOW - ago, "ctx": 1000,
+                        "activity": state, "cache": if warm { "warm" } else { "unknown" },
+                        "cold_at": warm.then_some(NOW + 1800.), "kind": "background", "status": "idle",
+                        "stale": *ago > 200_000., "star": marks.contains('s'), "parent": up,
+                        "sent": marks.contains('r').then(|| serde_json::json!({"machine": "alpha", "label": "Alpha", "sid": "zz"})),
+                    })
+                };
+                f.chats.iter().filter(|c| c.0 == m).map(row).collect()
+            };
+            let machines: Vec<serde_json::Value> = ["alpha", "beta"]
+                .iter()
+                .map(|m| {
+                    let online = !f.off.iter().any(|o| o == m);
+                    serde_json::json!({"name": m, "label": m, "online": online, "updated": NOW, "sessions": rows(m)})
+                })
+                .collect();
+            let s = serde_json::from_value(serde_json::json!({"now": NOW, "machines": machines})).unwrap();
+            let s = normalize(&s, NOW);
+            let key = |k: &String| k.replacen('/', ":", 1);
+            let under: BTreeMap<String, String> = f.under.iter().map(|(k, p)| (key(k), key(p))).collect();
+            assert_eq!(tree_roots(&s, NOW, &HashSet::new()), under, "fleet {run}");
+            let b = on(&s);
+            let shown = |l: &Lane| -> Vec<String> {
+                let quiet = l.cells[Column::Quiet.index()][..l.quiet_shown].iter();
+                l.cells[..Column::Quiet.index()].iter().flatten().chain(quiet).cloned().collect()
+            };
+            let top: Vec<String> = b.lanes.iter().flat_map(shown).collect();
+            for (p, line) in &f.lines {
+                let (p, stays) = (key(p), f.stays.contains(p));
+                let subs = || under.iter().filter(|(_, x)| **x == p).map(|(k, _)| k);
+                assert!(!stays || top.contains(&p), "fleet {run}: {p} stays");
+                let cards: Vec<_> = subs().filter(|k| top.contains(*k)).collect();
+                assert!(cards.iter().all(|k| asks(&s, k, NOW)), "fleet {run}: {p} is in one piece");
+                if b.under(&p).is_empty() {
+                    assert!(!stays && subs().all(|k| b.locate(k).is_none()), "fleet {run}: {p} is in History whole");
+                    history += 1;
+                    continue;
+                }
+                assert_eq!(b.under(&p).len(), subs().count(), "fleet {run}: {p}");
+                let (need, run_, parked) = subs_count(b.under(&p).iter().filter_map(|k| s.session(k)), NOW);
+                assert_eq!(&subs_line(b.under(&p).len(), need, run_, parked), line, "fleet {run}: {p}");
+                history += !top.contains(&p) as usize;
+            }
+            for l in &b.lanes {
+                let quiet = l.cells[Column::Quiet.index()][..l.quiet_shown].iter();
+                let idle = |k: &&String| {
+                    let own = s.session(k).is_some_and(|x| keeps(x, NOW));
+                    !own && !b.under(k).iter().any(|x| s.session(x).is_some_and(|x| keeps(x, NOW)))
+                };
+                assert!(quiet.filter(idle).count() <= QUIET_KEEP, "fleet {run}");
+                dark_trees += l.trees.len();
+            }
+        }
+        assert!(history > 5 && dark_trees > 50, "the fleets have both: {history} {dark_trees}");
     }
 
     #[test]
@@ -737,9 +999,11 @@ mod tests {
         assert!(!subs_folded(Some(false), 9, false) && subs_folded(Some(true), 9, true));
         assert!(!subs_folded(Some(true), 1, true), "one alone at work has nothing to fold into");
         assert_eq!((sub_keep(900.), sub_keep(600.)), (3, 1));
-        assert_eq!(subs_line_in(100, 3, 15, 300.), "100 sub-chats, 3 need you, 15 working");
-        assert_eq!(subs_line_in(100, 3, 15, 190.), "100 sub-chats, 3 need you");
-        assert_eq!(subs_line_in(100, 0, 15, 100.), "100 sub-chats, 15 working");
+        assert_eq!(subs_line_in(100, 3, 15, 2, 280.), "100 sub-chats, 3 need you, 15 working");
+        assert_eq!(subs_line_in(100, 3, 15, 2, 190.), "100 sub-chats, 3 need you");
+        assert_eq!(subs_line_in(100, 3, 15, 2, 400.), "100 sub-chats, 3 need you, 15 working, 2 parked");
+        assert_eq!(subs_line_in(100, 0, 15, 2, 100.), "100 sub-chats, 15 working");
+        assert_eq!(subs_line_in(3, 0, 0, 1, 50.), "3 sub-chats, 1 parked", "the only thing it has to say");
     }
 
     #[test]
@@ -755,7 +1019,7 @@ mod tests {
         let list = subs_of(&s, NOW, &HashSet::new(), "studio:boss");
         let ids = |l: &[&Session]| l.iter().map(|s| s.sid.clone()).collect::<Vec<_>>();
         assert_eq!(ids(&list), ["asks", "far", "deep", "old"]);
-        assert_eq!(subs_count(list.iter().copied(), NOW), (1, 1));
+        assert_eq!(subs_count(list.iter().copied(), NOW), (1, 1, 0));
         // the card counts the same ones
         assert_eq!(on(&s).under("studio:boss").len(), 4);
         assert_eq!(on(&s).under("studio:boss").last().unwrap(), "studio:old");
@@ -764,6 +1028,12 @@ mod tests {
         assert_eq!(of(SubFilter::Done), ["deep", "old"]);
         assert!(sub_matches(list[1], "LAPTOP far") && sub_matches(list[1], "") && !sub_matches(list[1], "far studio"));
         // rows stay put while the list is open, and a new one goes on top
+        // a long chain is one tree, all of it in the list
+        let names: Vec<&'static str> = (0..50).map(|i| &*format!("c{i:02}").leak()).collect();
+        let chain = |i: usize| ("studio", names[i], "quiet", 10., (i > 0).then(|| ("studio", names[i - 1])));
+        let deep = snap(&(0..50).map(chain).collect::<Vec<Chat>>());
+        assert_eq!(subs_of(&deep, NOW, &HashSet::new(), "studio:c00").len(), 49);
+        assert_eq!(on(&deep).under("studio:c00").len(), 49);
         let mut held = list.clone();
         hold_order(&mut held, &["studio:old".into(), "studio:asks".into(), "laptop:far".into()], NOW);
         assert_eq!(ids(&held), ["asks", "far", "deep", "old"]);
@@ -824,7 +1094,13 @@ mod tests {
                             let all = s.machines.iter().flat_map(|m| &m.sessions).filter(|x| asks(&s, &x.key, NOW));
                             // (an old one with no chat above it here is in History, like any chat)
                             let all: Vec<_> = all
-                                .filter(|x| b.parent_of(&x.key).is_some() || !x.stale && b.lane(&x.machine).is_some())
+                                .filter(|x| {
+                                    if boss != "gone" && (x.parent.is_some() || x.sid == "boss") {
+                                        true // the tree has both a local worker and a held message elsewhere
+                                    } else {
+                                        !x.stale && only.is_none_or(|m| m == x.machine)
+                                    }
+                                })
                                 .collect();
                             for x in &all {
                                 let card = |k: &str| {
@@ -839,8 +1115,8 @@ mod tests {
                                         .iter()
                                         .any(|l| !dark(&s, &l.machine) && l.more.iter().any(|m| m.0 == p));
                                     let listed = d.folded && d.head || d.all;
-                                    line && b.lane(&x.machine).is_some()
-                                        || card(p) && (listed || d.rows.contains(&x.key))
+                                    let drawn = card(p) || b.lanes.iter().any(|l| l.trees.iter().any(|k| k == p));
+                                    line || drawn && (listed || d.rows.contains(&x.key))
                                 });
                                 let waits = b.lanes.iter().any(|l| l.waiting.contains(&x.key));
                                 assert!(
@@ -878,7 +1154,8 @@ mod tests {
         };
         let (b, s) = off(&chats);
         assert_eq!(subs_rows(&b, &s, "studio:boss", NOW), ["laptop:far"], "no card, so a row");
-        assert_eq!((b.lanes[0].rows_asking, b.lanes[0].more.len()), (1, 0));
+        assert_eq!((b.lanes[0].rows_asking, b.lanes[0].more.len()), (0, 0));
+        assert_eq!(b.lanes[1].waiting, ["laptop:far"], "and its computer's lane says that one needs you");
         chats.push(("studio", "near", "needs", 5., BOSS));
         let (b, s) = off(&chats);
         assert!(subs_rows(&b, &s, "studio:boss", NOW).is_empty());

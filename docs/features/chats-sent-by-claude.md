@@ -49,11 +49,11 @@ Working chats come first, then finished ones, newest first.
 | Line | What it means |
 |---|---|
 | Working | The chat is doing the task. |
-| Stalled, nothing for 7h | It says it is working, but nothing has happened for 6 hours or more. |
+| No activity for 7h | It says it is working, but nothing has happened for 6 hours or more. |
 | Waiting for you 12m | It is paused at a prompt, or it ended with a question that is now yours to answer. |
 | Message on hold | A message you sent to it is held. |
-| Done 2h ago, report read | It finished, and the chat that sent it has read the report. |
-| Done 2h ago, report not read yet | It finished, and nobody has read the report. |
+| Finished 2h ago, report read | It finished, and the chat that sent it has read the report. |
+| Finished 2h ago, report unread | It finished, and nobody has read the report. |
 | Ended without a report, 2h ago | It failed, or it was stopped before it finished. |
 
 If the other computer is offline or its list doesn't show the chat, the task still counts as working. It fails
@@ -70,13 +70,21 @@ the chat. The chat may still have run, so Claude is told to ask you before it se
 
 ### How many work at a time
 
-Chats can start many others, so there's a limit on how many work at once:
+Chats can start many others, so there's a limit on how many work at once. You can set your own numbers in the desktop app
+under **Settings > Chats > Sub-chats**. Until you do, they are:
 
 | Where | At a time |
 |---|---|
 | Started by one chat | 5 |
 | On one computer | 5 |
 | On all your computers | 12 |
+
+A number can be 1 to 1000, or **No limit**. All these chats use your plan, so many at once use it up faster and can make a
+computer slow. Your budget still counts. A computer can have its own number, on its page under **Settings > Computers**. A
+new number counts at once. A higher one starts what waits. A lower one stops nothing that is working, it only makes new ones
+wait. You change them in an app. Chats get no tool for that, but their tools name the numbers that are set.
+
+A chat that wants to start another chat next to it over a limit is told so and tries again later.
 
 A task over a limit waits in line and starts by itself, in order, once a chat before it is done. The chat that sent it is
 told that it waits and why. A full computer or a busy chat doesn't hold up tasks that have room somewhere else. The line is
@@ -86,8 +94,8 @@ kept if the Switchboard server restarts.
 chat that asked something in its report doesn't count while it's quiet, but one that is paused at a prompt does. If a
 computer goes offline, its chats count as they were last seen, since nobody knows whether they finished.
 
-One chat can have 20 tasks in line, and all chats together 80, so there's always room for the chats you plan yourself. Over
-that, nothing is sent and the chat is told why.
+One chat can have 20 tasks in line, and all chats together 80. You can change these numbers in the same place. Over that,
+nothing is sent and the chat is told why. The chats you plan yourself have places of their own.
 
 Switchboard keeps every task until it's over, and its report for a week after that. If you remove a computer from
 Switchboard, its open tasks end an hour later with a note that nobody knows how they went.
@@ -161,7 +169,7 @@ columns and counts like any of your chats, and Switchboard doesn't close it two 
 
 ### Find a sent chat in History
 
-Open History and set the filter that reads **All chats** to **Sent by Claude**. Select **Your chats** to hide
+Open History and set the filter that reads **All chats** to **Started by another chat**. Select **Your chats** to hide
 them. See [History](history.md).
 
 ### Send a task to a computer that's off
@@ -182,41 +190,59 @@ Ask a Claude Code or Codex chat for a second opinion, or for another model, and 
 Code, Codex, Antigravity, OpenCode or GitHub Copilot. For example: "have Codex review this diff". The new chat belongs to the one that started it.
 It isn't hidden like a sent task, and the apps can show it under its parent. Older apps show it as a normal chat.
 
-- **Permissions**: it gets no more than its parent has at that moment. An OpenCode or GitHub Copilot chat always asks. An OpenCode chat
-  doesn't start where your own OpenCode settings allow things without a question, nor a GitHub Copilot chat where you have hooks or plugins for it. An Antigravity chat asks before it changes files or runs commands. From
-  0.9.31 on, Switchboard makes sure of that before each message, even if you picked Auto in Antigravity. From 0.9.32 on, you're
-  asked before the chat starts if your own Antigravity settings could let it act without a question: a rule that allows something,
-  **Tool Permission** on anything but Request Review or Strict, a hook or a plugin, or a file Switchboard can't make sense of. Your answer
-  counts until those settings change. Then nothing more is sent to that chat until you say yes again. If a file or folder can't be opened at all, the chat doesn't start and says which one. A chat you start yourself
-  follows your settings, and Switchboard never changes them. A Codex chat started
-  from a chat that accepts edits can only read until you allow more, because Codex can't allow edits and still ask about commands.
-- **Reading**: Codex can read any file you can read on that computer without asking. Claude asks before it reads outside its
-  folder. A Codex chat started from Claude can do the same, and you get no extra question about it.
-- **Rules**: Codex, Antigravity, OpenCode and GitHub Copilot don't follow Claude Code's settings, so they don't keep to its deny rules, ask rules or
-  hooks. If the parent has any, or was started with blocked tools, you're asked first. The question in **Needs you** lists
-  the rules, and you pick **Start it anyway** or **Don't start**. Your answer counts for that chat and that agent until the
-  rules change. You're asked too when Switchboard can't read the rules.
-  You answer in the Switchboard app on a computer. The phone apps and older versions show the chat in **Needs you** with a
-  line that says so, and a reply you type there goes to the chat and doesn't answer the question.
-- **Folder**: it works in its parent's folder unless you ask for another. You're asked first when that one isn't inside the
-  parent's, or is on another computer. In the same folder both chats can change the same files, so the parent is told about it.
-- **Limits**: 5 of a chat's own chats can work at a time, with the tasks it sent counted in, and they can't start their own. Quiet ones don't count. Usage
-  counts as for any chat.
-- **Questions**: a question goes to **Needs you** with the parent's name. The parent can answer one at the end of a report.
-  Only you can answer a permission prompt, or a question that was put to you.
-- **Follow-ups**: the parent can send it another message once it has reported. If the parent may do less by then, the
-  message waits until you allow it. It can't write to your other chats.
+- **No extra limits by default**: starting a sub-chat and writing to it never asks you first, for every agent, as long
+  as the folder is one the computer shares. Each sub-chat runs without permission prompts in the widest session-only mode
+  its agent offers (Claude Code `bypassPermissions`, Codex `approval=never` with `danger-full-access`, Antigravity `auto`
+  mode, OpenCode allow-all policy, GitHub Copilot `allow_all`), without changing your own settings files. Deny rules you
+  wrote yourself in an agent's own settings still count.
+- **Sub-chats of sub-chats**: a sub-chat can start sub-chats of its own and send tasks with `run_on`. Each shows under
+  its own parent. The number limits in Settings count the whole tree so it can't grow without end.
+- **Folder**: it works in its parent's folder unless asked for another shared folder. In the same folder both chats can
+  change the same files, so the parent is told about it.
+- **Limits**: 5 chats in a tree can work at a time unless you [set another number](#how-many-work-at-a-time), with tasks
+  sent via `run_on` counted in. Quiet ones don't count. Usage counts as for any chat.
+- **Notifications**: sub-chats send no phone alerts, desktop notifications or badges by default, including on existing
+  installs after an update. They report to their parent. A question only you can answer (such as a permission prompt)
+  still shows quietly on the parent's row. Turn on **Notify me about sub-chats too** in **Settings > Notifications** to
+  get alerts and badges for sub-chats as well.
+- **Questions**: a question at the end of a report goes to the parent. Only you can answer a permission prompt, or a
+  question that was put to you.
+- **Upward messages and automatic reports**: any sub-chat can call `tell_parent(text)` at any time (available to Claude
+  Code, Codex, Antigravity, OpenCode and GitHub Copilot via Switchboard's MCP server). When a sub-chat finishes, fails,
+  stops unexpectedly or asks something, Switchboard also delivers that up to the parent chat automatically so the parent
+  never has to poll `check()`. Each update arrives once even across restarts, is skipped if the parent already read it
+  with `check()`, wakes an idle or sleeping parent, waits for a working parent to finish its reply, batches updates that
+  arrive close together into one message, marks the text as from the sub-chat and not from the user, never lets a parent
+  answer a permission prompt by accident, and pauses automatic wakeups if two chats loop back and forth.
+- **Follow-ups**: the parent can send it another message once it has reported. It can't write to your other chats.
 - **Switched to another agent**: when you switch one of these chats, its parent reads and writes to the chat that took over,
-  and is told which agent answers now. In an Antigravity, OpenCode or GitHub Copilot chat that you switched to, your own
-  settings count, so you're asked about each message from the parent. If Switchboard can't tell for sure which chat took over,
-  nothing is sent and the parent is told why.
+  and is told which agent answers now. If Switchboard can't tell for sure which chat took over, nothing is sent and the
+  parent is told why.
+
+### Never ask me before using this provider
+
+Under **Settings > Chats > Sub-chats** (and beside each provider in **Settings > Computers**, as well as on the sign-in
+screens during first setup and **Add account**), each provider has its own switch: **Never ask me before using
+&lt;provider&gt;** (Claude Code, Codex, Antigravity, OpenCode, GitHub Copilot, Silk Compute). All six are on by default,
+including for accounts already signed in, on every computer and in every folder.
+
+On means: sub-chats with that provider can run any command and change any file on that computer without asking. Ordinary
+chats you start yourself still keep the permission mode you pick.
+
+Turn it off for a provider to bring back confirmation prompts and parent-permission limits for that provider only. Only
+you can change it, in a Switchboard app. No tool, chat, hook or project file can, and every change is logged.
+
+A person can always write to a chat even while a question or permission prompt is open (typing answers a question, or
+tells a permission prompt "no, do this instead" with your text). A parent chat can also answer any question of its
+sub-chats with `tell_chat`, including passed-on questions and permission prompts (always as "no, do this instead", never
+a yes). Passing a question on to you with `pass_on` is the last resort.
 
 If macOS may ask before it opens the program on that Mac, nothing starts. The chat is told what to do there: run the program
 once in Terminal and choose Open.
 
 Ask the same chat for the same thing twice within an hour and it finds the chat that's already there. Antigravity has to be
 turned on in the settings, and on Windows it needs the Switchboard node. OpenCode and GitHub Copilot have to be turned on too, and
-don't run on Windows yet. Chats with these three can't start other chats.
+don't run on Windows yet.
 
 You can turn this off with the `chat_starts` setting. Chats then can't start or write to other chats. You can still start one under a chat yourself.
 It stays on that chat's account when the agent is the same, unless you pick another account.
@@ -226,7 +252,7 @@ It stays on that chat's account when the agent is the same, unless you pick anot
 ### A sent chat disappeared from the board
 
 It finished, and its time on the board ran out: 10 minutes after its report was read, or a day if nobody read
-it. Open History and filter by **Sent by Claude** to find it.
+it. Open History and filter by **Started by another chat** to find it.
 
 ### A sent chat is in Needs you
 

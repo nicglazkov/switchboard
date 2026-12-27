@@ -335,6 +335,43 @@ async fn the_tunnel_comes_back_after_home_restarts() {
     assert_eq!(second.ep.peers().len(), 1);
 }
 
+/// A runtime of its own for an endpoint: ending it ends the endpoint, as it ends by itself on a computer.
+fn doomed() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_endpoint_that_ends_by_itself_says_so_and_is_not_dialled_on() {
+    // the side that is dialled: its accept loop is over
+    let on = doomed();
+    let opts = Options { bind: loopback(0), tunnel: true, on: Some(on.handle().clone()), ..Options::default() };
+    let ep = LinkEndpoint::bind(&DeviceKey::generate(), opts, Arc::new(Nobody)).await.unwrap();
+    let mut ending = ep.ending();
+    let serving = tokio::spawn({
+        let ep = ep.clone();
+        async move { ep.serve(Targets { api: None, hub: None }, mpsc::channel(1).0).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!ep.ended());
+    on.shutdown_background();
+    timeout(LONG, ending.wait_for(|e| *e)).await.expect("it says so").unwrap();
+    timeout(LONG, serving).await.expect("nothing is served any more").unwrap();
+
+    // the side that dials, and takes nothing: found out by dialling
+    let home = home(Targets { api: None, hub: None }).await;
+    let on = doomed();
+    let opts = Options { bind: loopback(0), clocks: quick(), on: Some(on.handle().clone()), ..Options::default() };
+    let ep = LinkEndpoint::bind(&DeviceKey::generate(), opts, Arc::new(Nobody)).await.unwrap();
+    let tunnel = Tunnel::new(ep.clone(), home.peer());
+    let dialling = tokio::spawn(tunnel.clone().run());
+    until("home answered", || tunnel.status().refused).await;
+    assert!(!ep.ended(), "being turned away is not the endpoint's end");
+    on.shutdown_background();
+    timeout(LONG, dialling).await.expect("it stops dialling").unwrap();
+    assert!(ep.ended() && !tunnel.status().connected);
+    timeout(LONG, ep.close()).await.expect("it can still be closed");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn removing_a_device_cuts_it_off() {
     let (api, count) = http_server("hello").await;

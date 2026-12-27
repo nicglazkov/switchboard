@@ -47,6 +47,8 @@ pub enum PalRun {
     Local(String),
     /// v2: the session browser window.
     Browse,
+    /// Look for this in every message (History's Messages).
+    Said(String),
     /// The harbor (true) or the board.
     Harbor(bool),
     /// v2: Files and Add a machine windows.
@@ -406,6 +408,12 @@ impl BoardView {
             out.push(PalItem::Head(name));
             out.extend(rows.into_iter().map(PalItem::Row));
         }
+        // Last, so it never takes the place of a name or a command that matches.
+        if self.solo.is_none() && q.chars().nth(1).is_some() {
+            out.push(PalItem::Head("Messages"));
+            let title = format!("Search every message for \"{q}\"");
+            out.push(PalItem::Row(row(title, None, PalIcon::Icon("search".into()), None, PalRun::Said(q))));
+        }
         out
     }
 
@@ -471,6 +479,7 @@ impl BoardView {
             PalRun::Local(id) => self.open_local(Some(&id), cx),
             PalRun::Harbor(on) => self.show_harbor(on, window, cx),
             PalRun::Browse => crate::browser::open(cx),
+            PalRun::Said(q) => self.look_for(q, window, cx),
             PalRun::Files => crate::files::open_files(cx),
             PalRun::Accounts => crate::accounts::open(None, cx),
             PalRun::Pair => crate::files::open_pair(cx),
@@ -623,10 +632,12 @@ fn pal_at(idx: usize, n: usize) -> Option<usize> {
 /// What the palette says when it has no rows.
 fn pal_empty(q: &str, chats: bool) -> String {
     match (q.is_empty(), chats) {
-        (true, true) => "No chats to open yet. Press N on the board to start one.".into(),
-        (true, false) => "Nothing to show yet.".into(),
-        (false, true) => format!("No chat matches \"{q}\". Try part of its name, its folder or its computer."),
-        (false, false) => format!("Nothing matches \"{q}\". Try part of a chat's name, a computer or a command."),
+        (true, true) => "No chats yet. Press N on the board to start one.".into(),
+        (true, false) => "No commands or chats available yet.".into(),
+        (false, true) => {
+            format!("No chats match \u{201c}{q}\u{201d}. Try part of a chat name, folder or computer name.")
+        }
+        (false, false) => format!("No results for \u{201c}{q}\u{201d}. Try a chat name, computer name or command."),
     }
 }
 
@@ -704,9 +715,9 @@ mod tests {
 
     #[test]
     fn an_empty_palette_never_quotes_an_empty_search() {
-        assert!(!pal_empty("", true).contains('"'));
-        assert!(!pal_empty("", false).contains('"'));
-        assert!(pal_empty("zz", true).contains("\"zz\""));
-        assert!(pal_empty("zz", false).contains("\"zz\""));
+        assert!(!pal_empty("", true).contains('\u{201c}') && !pal_empty("", true).contains('"'));
+        assert!(!pal_empty("", false).contains('\u{201c}') && !pal_empty("", false).contains('"'));
+        assert!(pal_empty("zz", true).contains("\u{201c}zz\u{201d}"));
+        assert!(pal_empty("zz", false).contains("\u{201c}zz\u{201d}"));
     }
 }

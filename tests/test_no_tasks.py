@@ -166,6 +166,19 @@ class NoTasksTest(unittest.TestCase):
         sb = fresh_sb(self.tmp)
         self.assertEqual((sb._agy_candidates(), sb._codex_candidates(), os.path.isfile(sb._claude_exe())), ([], [], False))
 
+    def test_a_folder_link_that_the_system_does_not_follow_hides_them_too(self):
+        # (Codex puts such a link on PATH on Windows, and over ssh Windows refuses to follow it)
+        real, far = os.path.realpath, os.path.abspath(os.path.join(os.sep, 'sbt-far'))
+
+        def refuse(path, *a, **kw):
+            if os.fsdecode(path).startswith(far):
+                raise OSError(22, 'The path cannot be traversed because it contains an untrusted mount point')
+            return real(path, *a, **kw)
+        with mock.patch('os.path.realpath', refuse):
+            self.assertTrue(no_tasks.hidden(os.path.join(far, 'codex.exe')))
+            self.assertFalse(no_tasks.hidden(str(self.tmp / 'codex.exe')))
+            self.assertFalse(no_tasks.of_a_test(os.path.join(far, 'schtasks.exe'), {}))
+
     @unittest.skipIf(os.name == 'nt', 'a shell script')
     def test_a_tests_own_stand_in_is_used(self):
         f = self.tmp / 'systemctl'

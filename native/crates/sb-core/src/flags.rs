@@ -150,7 +150,7 @@ impl Opts {
             return Some("An agent's name uses letters, digits, dots, dashes and underscores, with no spaces.".into());
         }
         if !self.style.is_empty() && !is_word(&self.style, 40) {
-            return Some("That output style's name can't be passed on.".into());
+            return Some("Switchboard can't use this output style name. Choose another style.".into());
         }
         let text = one_line(&self.append);
         if !text.is_empty() && !text_ok(&text) {
@@ -254,7 +254,7 @@ pub fn words(text: &str) -> Result<Vec<String>, String> {
         if ch == '\\' {
             match it.next() {
                 Some(next) => cur.get_or_insert_with(String::new).push(next),
-                None => return Err("A \\ at the end has nothing after it.".into()),
+                None => return Err("Remove the final backslash or add the character it belongs with.".into()),
             }
         } else if ch == '"' || ch == '\'' {
             q = Some(ch);
@@ -268,7 +268,7 @@ pub fn words(text: &str) -> Result<Vec<String>, String> {
         }
     }
     if q.is_some() {
-        return Err("A quote isn't closed.".into());
+        return Err("Add the closing quotation mark.".into());
     }
     out.extend(cur);
     Ok(out)
@@ -303,14 +303,16 @@ pub fn check_other(
         let raw = eq.map_or(w.as_str(), |e| &w[..e]);
         let name = aliases.get(raw).cloned().unwrap_or_else(|| raw.to_string());
         if !name.starts_with("--") {
-            return Some(format!("{} isn't a flag. Flags start with --.", cut(w)));
+            return Some(format!("Flags must begin with --. Check {}.", cut(w)));
         }
         let chip = name == "--model" || name == "--effort";
         if !takes.contains_key(&name) && !chip {
-            return Some(format!("{} isn't a flag Switchboard passes to Claude Code.", cut(&name)));
+            return Some(format!("Switchboard doesn't support {} for Claude Code. Remove it to continue.", cut(&name)));
         }
         if name == "--chrome" && o.chrome {
-            return Some("Claude in Chrome is already on above.".into());
+            return Some(
+                "You've already set Claude in Chrome. Remove the duplicate flag or change the selection above.".into(),
+            );
         }
         let set = match name.as_str() {
             "--worktree" => o.worktree,
@@ -323,29 +325,37 @@ pub fn check_other(
             _ => false,
         };
         if set {
-            return Some(format!("{name} is already set in More options."));
+            return Some(format!(
+                "You've already set {name}. Remove the duplicate flag or change the selection above."
+            ));
         }
         if name == "--permission-mode" && !o.perm.is_empty() {
-            return Some("Permissions are already picked above.".into());
+            return Some(
+                "You've already set permissions. Remove the duplicate flag or change the selection above.".into(),
+            );
         }
         if name == "--model" && (!model.is_empty() || mode == "ultracode") {
-            return Some("The model is already picked above.".into());
+            return Some(
+                "You've already set the model. Remove the duplicate flag or change the selection above.".into(),
+            );
         }
         if name == "--effort" && (!o.effort.is_empty() || effort_locked(mode)) {
-            return Some("The effort is already picked above.".into());
+            return Some(
+                "You've already set the effort. Remove the duplicate flag or change the selection above.".into(),
+            );
         }
         if seen.contains(&name) && name != "--add-dir" {
-            return Some(format!("{name} is given twice."));
+            return Some(format!("Remove the duplicate {name}."));
         }
         seen.push(name.clone());
         let needs = chip || takes.get(&name).copied().unwrap_or(false);
         if !needs && eq.is_some() {
-            return Some(format!("{name} takes no value."));
+            return Some(format!("Remove the value after {name}."));
         }
         if needs && eq.is_none() {
             let bare = i + 1 >= ws.len() || ws[i + 1].starts_with("--");
             if bare && !OPTIONAL.contains(&name.as_str()) {
-                return Some(format!("{name} needs a value."));
+                return Some(format!("Enter a value after {name}."));
             }
             if !bare {
                 i += 1;
@@ -516,28 +526,31 @@ mod tests {
         assert!(chk("--worktree").is_none());
         assert!(chk("-w --verbose").is_none());
         assert!(chk("--worktree fix --verbose").is_none());
-        assert_eq!(chk("--agent --verbose").unwrap(), "--agent needs a value.");
-        assert_eq!(chk("--worktree fix extra").unwrap(), "extra isn't a flag. Flags start with --.");
+        assert_eq!(chk("--agent --verbose").unwrap(), "Enter a value after --agent.");
+        assert_eq!(chk("--worktree fix extra").unwrap(), "Flags must begin with --. Check extra.");
     }
 
     #[test]
     fn other_flags_are_checked() {
         let (t, a) = takes();
         let chk = |other: &str, o: Opts| check_other(&Opts { other: other.into(), ..o }, "", "normal", &t, &a);
-        assert_eq!(chk("agent x", Opts::default()).unwrap(), "agent isn't a flag. Flags start with --.");
-        assert_eq!(chk("--nope", Opts::default()).unwrap(), "--nope isn't a flag Switchboard passes to Claude Code.");
-        assert_eq!(chk("--agent", Opts::default()).unwrap(), "--agent needs a value.");
-        assert_eq!(chk("--agent 'x", Opts::default()).unwrap(), "A quote isn't closed.");
+        assert_eq!(chk("agent x", Opts::default()).unwrap(), "Flags must begin with --. Check agent.");
+        assert_eq!(
+            chk("--nope", Opts::default()).unwrap(),
+            "Switchboard doesn't support --nope for Claude Code. Remove it to continue."
+        );
+        assert_eq!(chk("--agent", Opts::default()).unwrap(), "Enter a value after --agent.");
+        assert_eq!(chk("--agent 'x", Opts::default()).unwrap(), "Add the closing quotation mark.");
         assert_eq!(
             chk("--chrome", Opts { chrome: true, ..Default::default() }).unwrap(),
-            "Claude in Chrome is already on above."
+            "You've already set Claude in Chrome. Remove the duplicate flag or change the selection above."
         );
-        assert_eq!(chk("--verbose=1", Opts::default()).unwrap(), "--verbose takes no value.");
-        assert_eq!(chk("--agent a --agent b", Opts::default()).unwrap(), "--agent is given twice.");
+        assert_eq!(chk("--verbose=1", Opts::default()).unwrap(), "Remove the value after --verbose.");
+        assert_eq!(chk("--agent a --agent b", Opts::default()).unwrap(), "Remove the duplicate --agent.");
         assert_eq!(
             check_other(&Opts { other: "--model opus".into(), ..Default::default() }, "sonnet", "normal", &t, &a)
                 .unwrap(),
-            "The model is already picked above."
+            "You've already set the model. Remove the duplicate flag or change the selection above."
         );
         assert!(chk("-w feat --agent \"code reviewer\" --add-dir a --add-dir=b", Opts::default()).is_none());
         assert!(
@@ -606,6 +619,9 @@ mod tests {
         assert!(bad(Opts { allowed: "Bash(rm -rf ~)".into(), ..Default::default() }));
         let (t, a) = takes();
         let o = Opts { agent: "reviewer".into(), other: "--agent other".into(), ..Default::default() };
-        assert_eq!(check_other(&o, "", "normal", &t, &a).unwrap(), "--agent is already set in More options.");
+        assert_eq!(
+            check_other(&o, "", "normal", &t, &a).unwrap(),
+            "You've already set --agent. Remove the duplicate flag or change the selection above."
+        );
     }
 }

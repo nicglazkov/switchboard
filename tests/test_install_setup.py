@@ -303,8 +303,8 @@ class Choosing(unittest.TestCase):
         said = self.run_step(api, 'c', 'n', 'y', *['n'] * (self.N - 3), 'yes', '')
         self.assertEqual(api.on(), ['ai_chat_names', 'notifications'])
         self.assertEqual(api.posts, [{'ai_chat_names': True, 'notifications': True}])
-        self.assertIn('Name new chats  (Settings, AI and your Claude setup)', said)
-        self.assertIn('Phone notifications  (Settings, Notifications)', said)
+        self.assertIn('Name new chats  (Settings > AI and agent settings)', said)
+        self.assertIn('Phone notifications  (Settings > Notifications)', said)
 
     def test_going_back_changes_an_answer(self):
         api = FakeApi()

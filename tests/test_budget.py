@@ -283,6 +283,7 @@ class SnapshotTest(Base):
 
 class HardLimitTest(Base):
     def over(self):
+        self.app.post('/api/prefs', {'notify': {'budget': True}})  # off unless the person turns it on (#965)
         self.post(op='set', hard={'on': True, 'daily': 20})
         self.sample(at(2026, 10, 13, 0, 5), 18)
         self.sample(NOW, 40)                         # 22 today

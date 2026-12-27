@@ -217,7 +217,9 @@ fn reviving_text(held: typeahead::Held, step: &str) -> String {
     match held {
         typeahead::Held::Nothing => format!("{}. It opens here as soon as it's running.", step.trim_end_matches('.')),
         typeahead::Held::Waiting => "What you typed is sent when it's awake.".into(),
-        typeahead::Held::Dropped => "It took too long, so what you typed wasn't sent.".into(),
+        typeahead::Held::Dropped => {
+            "The connection timed out. Your text wasn't sent. Reconnect before typing again.".into()
+        }
     }
 }
 
@@ -240,7 +242,7 @@ fn waking_text(held: typeahead::Held) -> &'static str {
     match held {
         typeahead::Held::Nothing => "Connecting…",
         typeahead::Held::Waiting => "Connecting… what you typed is sent when it's open",
-        typeahead::Held::Dropped => "Connecting… what you typed wasn't sent",
+        typeahead::Held::Dropped => "Connecting. Your text wasn't sent.",
     }
 }
 
@@ -249,7 +251,7 @@ fn reconnecting_text(held: typeahead::Held) -> &'static str {
     match held {
         typeahead::Held::Nothing => "Reconnecting…",
         typeahead::Held::Waiting => "Reconnecting… what you typed is sent when it's back",
-        typeahead::Held::Dropped => "Reconnecting… what you typed wasn't sent",
+        typeahead::Held::Dropped => "Reconnecting. Your text wasn't sent.",
     }
 }
 
@@ -453,7 +455,7 @@ pub struct TermTab {
     prefer_bg: bool,
     /// A sign-in tab (Start::Login): the account it signs in, and the sign-in try that opened it.
     login: Option<(String, u64)>,
-    /// The window for several computers holds it and says how it goes: no card over the text.
+    /// Install & sign in (agents_win.rs) holds it and says how it goes: no card over the text.
     far: bool,
     /// An Antigravity (#95) or OpenCode (#715) chat: it has no terminal, so this tab shows its page and none of the rest
     /// runs.
@@ -647,6 +649,10 @@ impl TermTab {
         let foryou_line = cx.new(|cx| crate::foryou::Line::new(&foryou, cx));
         let changes = cx.new(|cx| crate::changes::Line::new(app.clone(), cx));
         let opens = cx.subscribe(&changes, |this, _, _: &crate::changes::OpenChanges, cx| this.view_changes(cx));
+        let says = cx.subscribe(&changes, |this, _, ev: &crate::changes::AskChat, cx| {
+            this.close_changes(false, cx);
+            this.paste_when_open(ev.0.clone(), cx);
+        });
         let find = cx.new(|cx| crate::find::FindBar::new(app.clone(), cx));
         let finds = cx.subscribe(&find, |this, bar, ev, cx| this.on_find(&bar, ev, cx));
         let found = cx.observe(&find, |_, _, cx| cx.notify());
@@ -755,12 +761,12 @@ impl TermTab {
             park_task: None,
             waking: false,
             ended_at: None,
-            _subs: vec![sub, list, sends, opens, finds, found],
+            _subs: vec![sub, list, sends, opens, says, finds, found],
         };
         match start {
             Start::Chat(key) | Start::Stopped(key) if app.read(cx).snap.session(&key).is_none() => {
                 tab.key = Some(key);
-                tab.phase = Phase::Failed("This chat isn't in the list anymore.".into());
+                tab.phase = Phase::Failed("This chat is no longer on the board. Look for it in History.".into());
             }
             Start::Chat(key) => {
                 tab.fill(&key, cx);
@@ -840,7 +846,11 @@ impl TermTab {
                 self.page = Some(page);
                 self.phase = Phase::Open;
             }
-            (None, None) => self.phase = Phase::Failed("Switchboard doesn't know which chat this is.".into()),
+            (None, None) => {
+                self.phase = Phase::Failed(
+                    "Switchboard couldn't identify this chat. Open it again from the board or History.".into(),
+                )
+            }
         }
         self.changed(cx);
     }
@@ -949,19 +959,21 @@ impl TermTab {
         let (app, line) = (self.app.clone(), self.changes.clone());
         let v = cx.new(|cx| crate::changes_view::View::new(app, line, key, cx));
         let sub = cx.subscribe(&v, |this, _, ev: &crate::changes_view::ChangesEvent, cx| match ev {
-            crate::changes_view::ChangesEvent::Close { esc } => {
-                this.viewing = None;
-                if *esc {
-                    this.finding.esc = Some(Instant::now()); // (the rest of it isn't for the program)
-                }
-                this.back = true;
-                this.pause_keys(cx);
-                cx.notify();
-            }
+            crate::changes_view::ChangesEvent::Close { esc } => this.close_changes(*esc, cx),
         });
         // (the keyboard moves there when it's drawn)
         self.back = true;
         self.viewing = Some((v, sub));
+        cx.notify();
+    }
+
+    fn close_changes(&mut self, esc: bool, cx: &mut Context<Self>) {
+        self.viewing = None;
+        if esc {
+            self.finding.esc = Some(Instant::now()); // (the rest of it isn't for the program)
+        }
+        self.back = true;
+        self.pause_keys(cx);
         cx.notify();
     }
 
@@ -1413,7 +1425,9 @@ impl TermTab {
         self.exit_code = None;
         self.ended_at = None;
         let Some(req) = term_request(&self.machine, self.bg.as_deref(), self.sid.as_deref(), self.prefer_bg) else {
-            self.phase = Phase::Failed("Switchboard doesn't know which chat this is.".into());
+            self.phase = Phase::Failed(
+                "Switchboard couldn't identify this chat. Open it again from the board or History.".into(),
+            );
             return self.changed(cx);
         };
         let core = self.app.read(cx).core.clone();
@@ -1651,7 +1665,9 @@ impl TermTab {
                     let what = if self.is_codex(cx) { "The Codex terminal" } else { "claude attach" };
                     self.exit_code = Some(code);
                     self.exit_note = Some(note.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| match code {
-                        Some(c) if c != 0 => format!("{what} ended with code {c}. The chat may have stopped."),
+                        Some(c) if c != 0 => format!(
+                            "{what} ended with code {c}. Check the board to see whether the chat is still running."
+                        ),
                         _ => format!("{what} ended. Reconnect to attach again."),
                     }));
                 }
@@ -2750,7 +2766,7 @@ impl TermTab {
         let wait = self.link_away() || self.settling();
         if self.phase != Phase::Open && !wait {
             if self.local.is_none() {
-                self.not_pasted_note("The terminal isn't connected. Paste again once it is.", cx);
+                self.not_pasted_note("The terminal is disconnected. Reconnect, then paste again.", cx);
             }
             return;
         }
@@ -3164,12 +3180,20 @@ impl TermTab {
 
     /// The card of a sign-in or installer tab that ended.
     fn login_card(&self, note: &str, retry: bool, cx: &App) -> (String, String, Option<&'static str>) {
-        let (title, body) = match self.sign_in_took(cx) {
+        let took = self.sign_in_took(cx);
+        let (title, body) = match took {
             // (however its program ended: Ctrl+C is a way to leave it, too)
             Some(Some(true)) => return ("Finished".into(), "You're signed in. You can close this tab.".into(), None),
-            _ if retry => return ("Couldn't finish".into(), ensure_stop(note), Some("Try again")),
-            Some(Some(false)) => ("Couldn't finish", "Nobody is signed in there yet."),
-            Some(None) => ("The sign-in ended", "Settings shows if it worked."),
+            _ if retry => {
+                let title = if took.is_some() { "Sign-in didn't finish" } else { "Installation didn't finish" };
+                return (title.into(), ensure_stop(note), Some("Try again"));
+            }
+            Some(Some(false)) => {
+                ("Sign-in didn't finish", "The account is still signed out. Start sign-in again from Accounts.")
+            }
+            Some(None) => {
+                ("Sign-in ended", "Switchboard couldn't confirm the result. Check the account before signing in again.")
+            }
             None => ("Finished", note),
         };
         (title.into(), body.into(), None)
@@ -3200,9 +3224,11 @@ impl TermTab {
             Phase::Ended { note, retry, code: Some(_) } if self.local.is_some() => {
                 ("The shell exited".into(), note.clone(), retry.then_some("Restart"))
             }
-            Phase::Failed(m) if self.local.is_some() => {
-                ("Couldn't start the shell".into(), ensure_stop(m), Some("Try again"))
-            }
+            Phase::Failed(m) if self.local.is_some() => (
+                "Couldn't start the shell. Check the error below and try again.".into(),
+                ensure_stop(m),
+                Some("Try again"),
+            ),
             Phase::Ticket | Phase::Dial | Phase::Hub => {
                 let step = match self.phase {
                     Phase::Ticket => "Asking Switchboard for a terminal.",
@@ -3229,7 +3255,7 @@ impl TermTab {
                     Some((sb_core::JobKind::Auto, l)) if l != sb_core::jobs::AUTO => {
                         format!("Starting the chat on {l}")
                     }
-                    Some((sb_core::JobKind::Auto, _)) => "Claude is picking the computer".into(),
+                    Some((sb_core::JobKind::Auto, _)) => "Auto is choosing a computer".into(),
                     _ => REVIVING.into(),
                 };
                 let body = if self.reviving {
@@ -3249,23 +3275,25 @@ impl TermTab {
             // (a sleeping chat has its own view, asleep.rs; this is one the tab doesn't know)
             Phase::Need { need: Need::Resume, message } => (sb_core::asleep::TITLE.into(), ensure_stop(message), None),
             Phase::Need { need: Need::Terminal, .. } => (
-                format!("It's open in a terminal on {label}"),
+                format!("This chat is open in a terminal on {label}"),
                 if self.url.is_some() {
-                    format!("Only background chats open here. Type in it on {label}, or open it in Claude.")
+                    "Reply there, or open it in Claude. Only background chats can open here.".to_string()
                 } else {
-                    format!("Only background chats open here. Type in it on {label}.")
+                    "Reply there. Only background chats can open here.".to_string()
                 },
                 self.url.is_some().then_some("Open in Claude"),
             ),
             Phase::Need { need: Need::Offline, .. } => (
                 format!("{label} is offline"),
-                format!("Switchboard can't reach {label} right now. Its chats open here again once it's back."),
+                "Check its connection, then choose Try again.".to_string(),
                 Some("Try again"),
             ),
             // (there is no chat to open: only New chat can try that again)
-            Phase::Failed(m) if self.talk.is_some() && self.sid.is_none() => {
-                ("The chat didn't start".into(), ensure_stop(m), None)
-            }
+            Phase::Failed(m) if self.talk.is_some() && self.sid.is_none() => (
+                "Couldn't start the chat. Check the error below, then open New chat to try again.".into(),
+                ensure_stop(m),
+                None,
+            ),
             Phase::Failed(m) => ("Couldn't open the terminal".into(), ensure_stop(m), Some("Try again")),
         };
         // keys that waited for a resume that did not bring the chat back: said here, never dropped in silence
@@ -3676,7 +3704,7 @@ impl TermTab {
                 .gap(px(8.))
                 .child(dot)
                 .child(div().flex_none().text_color(t.ink2).child(if quiet {
-                    "The server isn't answering…"
+                    "Waiting for your home computer to respond"
                 } else if self.waking {
                     waking_text(self.ahead.state(Instant::now()))
                 } else {
@@ -4512,7 +4540,7 @@ mod link_tests {
         assert_eq!(reconnecting_text(ahead.state(t0)), "Reconnecting…");
         ahead.key(b"y\r", t0);
         assert_eq!(reconnecting_text(ahead.state(t0)), "Reconnecting… what you typed is sent when it's back");
-        assert_eq!(reconnecting_text(ahead.state(t0 + KEEP)), "Reconnecting… what you typed wasn't sent");
+        assert_eq!(reconnecting_text(ahead.state(t0 + KEEP)), "Reconnecting. Your text wasn't sent.");
         assert_eq!(ahead.state(t0 + KEEP), Held::Dropped);
     }
 
@@ -4530,7 +4558,7 @@ mod link_tests {
         let later = t0 + Duration::from_secs(60);
         assert_eq!(reviving_text(ahead.state(later), "x"), "What you typed is sent when it's awake.");
         assert_eq!(ahead.state(t0 + REVIVE_KEEP), Held::Dropped);
-        assert!(reviving_text(Held::Dropped, "x").ends_with("wasn't sent."));
+        assert!(reviving_text(Held::Dropped, "x").contains("wasn't sent."));
         // plain words, no dashes
         for s in [REVIVING.to_string(), reviving_text(Held::Waiting, "x"), reviving_text(Held::Dropped, "x")] {
             assert!(!s.contains('\u{2014}') && !s.contains('\u{2013}'), "{s}");
@@ -4782,10 +4810,10 @@ mod login_tests {
         let (app, tab) = signing_in(cx);
         end(&tab, vec![FromHub::Exit { code: Some(0), note: None }, FromHub::Closed(Closed::Normal)], cx);
         let title = |retry, cx: &mut TestAppContext| tab.read_with(cx, |t, cx| t.login_card("x", retry, cx).0);
-        assert_eq!(title(false, cx), "The sign-in ended", "not known yet");
+        assert_eq!(title(false, cx), "Sign-in ended", "not known yet");
         app.update(cx, |s, _| s.sign_ins[0].state = SignInState::Failed("Sign-in didn't finish.".into()));
-        assert_eq!(title(false, cx), "Couldn't finish");
-        assert_eq!(title(true, cx), "Couldn't finish");
+        assert_eq!(title(false, cx), "Sign-in didn't finish");
+        assert_eq!(title(true, cx), "Sign-in didn't finish");
         app.update(cx, |s, _| s.sign_ins[0].state = SignInState::Done);
         assert_eq!(title(false, cx), "Finished");
         assert_eq!(title(true, cx), "Finished", "signed in, then left with Ctrl+C");
@@ -5048,6 +5076,16 @@ mod held_paste_tests {
         assert_eq!(sent(&rx), "");
         cx.simulate_keystrokes("d");
         assert_eq!(sent(&rx), "d");
+        // Asking for a push puts the words in the chat's box. The person sends them.
+        tab.update(cx, |t, cx| t.view_changes(cx));
+        cx.run_until_parked();
+        let ask = crate::changes::AskChat("Push the branch fix to GitHub.".into());
+        tab.update(cx, |t, cx| t.changes.update(cx, |_, cx| cx.emit(ask)));
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("changes-view").is_none());
+        let put = sent(&rx);
+        assert!(put.contains("Push the branch fix to GitHub.") && !put.contains(['\r', '\n']), "{put:?}");
     }
 
     /// Walks every button there is on and over the terminal, so a new one is in here by itself.

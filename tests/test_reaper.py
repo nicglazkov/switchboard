@@ -887,6 +887,7 @@ class StopRulesTest(unittest.TestCase):
 
     def test_a_chat_with_a_scheduled_task_is_looked_at_once_a_day_and_the_user_told_once(self):
         app = self.new()
+        app.post('/api/prefs', {'notify': {'jobs': True}})  # off unless the person turns it on (#965)
         self.m.sessions['desk'] = [cold(1, 30, sched=True), cold(2, 5, sched=True)]
         self.m.sched[sid(1)] = {'action': 'tell_user', 'text': 'The nightly check failed  three times: the token expired.'}
         for _ in range(5):
@@ -923,6 +924,7 @@ class StopRulesTest(unittest.TestCase):
 
     def test_the_days_look_is_made_with_stop_idle_chats_off_and_nothing_else_is(self):
         app = self.new({'auto_stop_h': 0})
+        app.post('/api/prefs', {'notify': {'jobs': True}})  # off unless the person turns it on (#965)
         self.m.sessions['desk'] = [cold(1, 30, sched=True), cold(2, 30), cold(3, 30, status='busy', state='blocked', turn_open=False)]
         self.m.mem['desk'] = {'orphans': [{'pid': 501, 'mb': 410, 'age_h': 30.0, 'by': 'claude', 'cmd': 'claude --bg-spare'}]}
         self.m.sched[sid(1)] = {'action': 'tell_user', 'text': 'Its scheduled tasks look finished. Stop it if you no longer need it.'}

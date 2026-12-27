@@ -166,7 +166,7 @@ For a chat that another chat starts, you're [asked about those settings first](c
 ## Turn the summary on or off
 
 1. Open **Settings**.
-2. Select **AI and your Claude setup**.
+2. Select **AI and agent settings**.
 3. Turn **Summarize waiting chats** on or off.
 
 See [Settings](../settings.md).
