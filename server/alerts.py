@@ -273,6 +273,12 @@ class Alerts:
 
     def _tell(self, k, m, s, kind, text, now):
         a = self.open[k] = self._alert(m, s, kind, text, now)
+        act = getattr(getattr(self.app, 'feat', None), 'activity', None)
+        if act is not None:
+            try:
+                act.record_alert(a)
+            except Exception:
+                pass
         self._out.append(lambda: self.app._push(a['title'], f'{a["where"]}: {a["text"]}', a['url'], kind, f'chat-{a["sid"]}'))
 
     def _close(self, k, now):

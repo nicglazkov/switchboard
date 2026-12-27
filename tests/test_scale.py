@@ -1,0 +1,210 @@
+"""Scale test (#212): 1,000 computers and 10,000 chats on 127.0.0.1 using stand-ins.
+
+Measures wall time, CPU time, memory (tracemalloc), and response bytes at 30, 300,
+1,000, and 10,000 chats for board data (/api/sessions), list (/api/browse, /api/machines),
+and search (/api/browse?q=..., /api/chats?q=...), asserting each stays under 1.0 s at
+1,000 computers and 10,000 chats.
+"""
+import gzip, http.client, json, sys, tempfile, threading, time, tracemalloc, unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
+import fleet, server  # noqa: E402
+
+TARGET_S = 1.0
+TIERS = (
+    (3, 30),
+    (30, 300),
+    (100, 1000),
+    (1000, 10000),
+)
+
+
+def _make_fleet_data(n_machines, n_chats, now=1791782400.0):
+    """Build synthetic machine list and per-machine session lists without touching real computers."""
+    machines = [
+        {'name': f'm{i:04d}', 'label': f'Host {i:04d}', 'target': f'me@h{i:04d}'}
+        for i in range(n_machines)
+    ]
+    per = {m['name']: [] for m in machines}
+    statuses = ('idle', 'busy', 'waiting', 'stopped')
+    topics = ('Fix payment retries', 'Update cache limits', 'Review parser rules', 'Check deploy logs')
+    folders = ('checkout', 'web-ui', 'worker', 'docs')
+    for c in range(n_chats):
+        mi = c % n_machines
+        mname = f'm{mi:04d}'
+        sid = f'{c:08x}-{mi:04x}-4000-8000-{c:012x}'
+        st = statuses[c % len(statuses)]
+        topic = topics[c % len(topics)]
+        folder = folders[c % len(folders)]
+        per[mname].append({
+            'sid': sid,
+            'name': f'{topic} #{c}',
+            'title': f'{topic} #{c}',
+            'folder': folder,
+            'project': folder,
+            'cwd': f'/srv/work/{folder}',
+            'status': st,
+            'state': st,
+            'alive': st != 'stopped',
+            'agent': 'claude' if c % 3 else 'codex',
+            'account': 'default',
+            'model': 'claude-opus-4-6' if c % 3 else 'gpt-5.4',
+            'ctx': 8000 + (c % 50) * 1000,
+            'mtime': now - (c % 7200),
+            'active': now - (c % 7200),
+            'started': now - 7200 - (c % 3600),
+            'first_prompt': f'{topic} on {folder} batch {c}',
+            'last_prompt': f'Verify step {c % 10} for {folder}',
+        })
+    return machines, per
+
+
+def _http_get(port, path, use_gzip=True):
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=30)
+    hdrs = {'Accept-Encoding': 'gzip'} if use_gzip else {}
+    t0 = time.perf_counter()
+    c0 = time.process_time()
+    conn.request('GET', path, headers=hdrs)
+    resp = conn.getresponse()
+    raw = resp.read()
+    wall = time.perf_counter() - t0
+    cpu = time.process_time() - c0
+    enc = resp.getheader('Content-Encoding')
+    status = resp.status
+    conn.close()
+    body = gzip.decompress(raw) if enc == 'gzip' else raw
+    return status, wall, cpu, len(raw), len(body), json.loads(body)
+
+
+def _setup_app(n_machines, n_chats):
+    now = 1791782400.0
+    machines, per = _make_fleet_data(n_machines, n_chats, now=now)
+    tmp = Path(tempfile.mkdtemp(prefix='sb-scale-'))
+    state_dir, cfg_dir = tmp / 'state', tmp / 'cfg'
+    state_dir.mkdir()
+    cfg_dir.mkdir()
+
+    def rpc(target, req, timeout):
+        return {'ok': True, 'sessions': []}
+
+    fl = fleet.Fleet(machines, rpc)
+    app = server.App(fl, state_dir=state_dir, web_dir=state_dir, sleep=lambda s: None,
+                     poll_every=0, retry_waits=(0, 0), cfg_dir=cfg_dir, clock=lambda: now)
+    # Seed fleet state directly from stand-in data (no real SSH/node calls) and populate browse/threads indexes.
+    with fl.lock:
+        for m in machines:
+            n = m['name']
+            fl.state[n] = {
+                'online': True,
+                'updated': now - 2.0,
+                'sessions': per[n],
+                'os': 'linux',
+                'features': ['flags', 'places', 'browse'],
+                'accounts': [{'id': 'default', 'name': 'Default', 'agent': 'claude', 'installed': True, 'signed_in': True}],
+                'replaced': [],
+            }
+    # Populate browse index directly as stand-ins would return from browse RPC.
+    with app.feat.browse.lock:
+        for m in machines:
+            n = m['name']
+            rows = {}
+            for s in per[n]:
+                rows[s['sid']] = {
+                    'sid': s['sid'],
+                    'title': s['name'],
+                    'folder': s['folder'],
+                    'cwd': s['cwd'],
+                    'model': s['model'],
+                    'ctx': s['ctx'],
+                    'size': 1024,
+                    'last': s['active'],
+                    'mtime': s['mtime'],
+                    'started': s['started'],
+                    'state': s['state'],
+                    'status': s['status'],
+                    'agent': s['agent'],
+                    'account': s['account'],
+                    'first_prompt': s['first_prompt'],
+                    'last_prompt': s['last_prompt'],
+                }
+            app.feat.browse.idx[n] = {'at': now, 'rows': rows, 'error': None, 'partial': False}
+    app.feat.threads.observe(app.fleet.snapshot()['machines'])
+    # Prevent background refresh_all from spawning 1,000 threads during the read benchmark.
+    app.feat.browse.refresh_all = lambda *a, **kw: None
+    return app
+
+
+def _run_server(app):
+    srv = server.make_server('127.0.0.1', 0, app)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True)
+    t.start()
+    return srv, port
+
+
+class ScaleTest(unittest.TestCase):
+    def test_scale_tiers_and_1000_computers_10000_chats_under_one_second(self):
+        try:
+            report = []
+            for n_mach, n_chats in TIERS:
+                app = _setup_app(n_mach, n_chats)
+                srv, port = _run_server(app)
+                try:
+                    st_b, w_board, c_board, wire_b, raw_b, board_json = _http_get(port, '/api/sessions')
+                    st_l, w_list, c_list, wire_l, raw_l, list_json = _http_get(port, '/api/browse?limit=50')
+                    st_s, w_search, c_search, wire_s, raw_s, search_json = _http_get(port, '/api/browse?q=payment&limit=50')
+                    st_c, w_chats, c_chats, wire_c, raw_c, chats_json = _http_get(port, '/api/chats?q=payment')
+                    tracemalloc.start()  # after the clock: following every allocation makes the same request twice as slow
+                    for path in ('/api/sessions', '/api/browse?limit=50', '/api/browse?q=payment&limit=50', '/api/chats?q=payment'):
+                        _http_get(port, path)
+                    cur_mem, peak_mem = tracemalloc.get_traced_memory()
+                    tracemalloc.stop()
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
+                self.assertEqual((st_b, st_l, st_s, st_c), (200, 200, 200, 200))
+                self.assertEqual(len(board_json['machines']), n_mach)
+                self.assertEqual(list_json['total'], n_chats)
+                self.assertGreater(search_json['total'], 0)
+                self.assertGreater(len(chats_json['chats']), 0)
+
+                row = {
+                    'machines': n_mach,
+                    'chats': n_chats,
+                    'board_s': round(w_board, 4),
+                    'board_cpu_s': round(c_board, 4),
+                    'board_kb': round(wire_b / 1024.0, 1),
+                    'list_s': round(w_list, 4),
+                    'list_cpu_s': round(c_list, 4),
+                    'list_kb': round(wire_l / 1024.0, 1),
+                    'search_s': round(w_search, 4),
+                    'search_cpu_s': round(c_search, 4),
+                    'search_kb': round(wire_s / 1024.0, 1),
+                    'chats_q_s': round(w_chats, 4),
+                    'mem_mb': round(cur_mem / (1024.0 * 1024.0), 1),
+                    'peak_mb': round(peak_mem / (1024.0 * 1024.0), 1),
+                }
+                report.append(row)
+                print(
+                    f"scale {n_mach:4d}m/{n_chats:5d}c: "
+                    f"board={row['board_s']:.3f}s ({row['board_kb']}KB) "
+                    f"list={row['list_s']:.3f}s ({row['list_kb']}KB) "
+                    f"search={row['search_s']:.3f}s ({row['search_kb']}KB) "
+                    f"chats_q={row['chats_q_s']:.3f}s "
+                    f"mem={row['mem_mb']}MB peak={row['peak_mb']}MB",
+                    flush=True,
+                )
+
+            top = report[-1]
+            self.assertLess(top['board_s'], TARGET_S, f"board too slow at 1000m/10000c: {top}")
+            self.assertLess(top['list_s'], TARGET_S, f"list too slow at 1000m/10000c: {top}")
+            self.assertLess(top['search_s'], TARGET_S, f"search too slow at 1000m/10000c: {top}")
+            self.assertLess(top['chats_q_s'], TARGET_S, f"chats search too slow at 1000m/10000c: {top}")
+        finally:
+            tracemalloc.stop()
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -30,8 +30,10 @@ mod history;
 mod inspector;
 mod lanes;
 mod library;
+mod limit_switch;
 mod link;
 mod logs;
+mod master;
 mod menu;
 mod menubar;
 mod modelcard;
@@ -43,9 +45,12 @@ mod palette;
 mod panics;
 mod perf;
 mod place;
+mod prep;
 mod provider_icons;
 mod pull_form;
 mod qr;
+#[cfg(unix)]
+mod removal;
 mod rename;
 mod requests;
 mod said;
@@ -58,6 +63,7 @@ mod sheet;
 mod slider;
 mod startask;
 mod state;
+mod status_item;
 mod stop;
 mod sublist;
 mod subs;
@@ -70,6 +76,7 @@ mod ui;
 mod update;
 mod usage;
 mod view;
+mod voice;
 mod waiting;
 mod wake;
 
@@ -81,7 +88,36 @@ use crate::theme::{Mode, Theme};
 /// When main() began, for SB_TIMING.
 pub static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
+fn open_alert(app: &gpui::Entity<AppState>, key: String, cx: &mut App) {
+    for w in cx.windows() {
+        let Some(board) = w.downcast::<view::BoardView>() else { continue };
+        if board
+            .update(cx, |v, window, cx| {
+                if v.solo.is_some() {
+                    return false;
+                }
+                window.activate_window();
+                if app.read(cx).snap.session(&key).is_some_and(|s| s.alive && (s.background() || s.is_acp())) {
+                    v.enter(key.clone(), cx);
+                } else {
+                    v.set_tab(0, cx);
+                    app.update(cx, |s, cx| s.select(key.clone(), cx));
+                }
+                true
+            })
+            .unwrap_or(false)
+        {
+            return;
+        }
+    }
+}
+
 fn main() {
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--status-item") {
+        status_item::run();
+        return;
+    }
     STARTED.get_or_init(std::time::Instant::now);
     panics::install();
     if std::env::args().any(|a| a == "--version" || a == "-V") {
@@ -98,7 +134,22 @@ fn main() {
     update::at_launch();
     #[cfg(target_os = "windows")]
     update::sweep_old();
-    gpui_platform::application().with_assets(assets::Assets).run(|cx: &mut App| {
+    let application = gpui_platform::application().with_assets(assets::Assets);
+    let (links, incoming) = std::sync::mpsc::channel();
+    for arg in std::env::args_os().skip(1).filter_map(|s| s.into_string().ok()) {
+        if let Some(key) = alerts::session_link(&arg) {
+            let _ = links.send(key);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    application.on_open_urls(move |urls| {
+        for url in urls {
+            if let Some(key) = alerts::session_link(&url) {
+                let _ = links.send(key);
+            }
+        }
+    });
+    application.run(move |cx: &mut App| {
         // Windows shows notifications only for an app with an AppUserModelID (the Start menu shortcut carries the
         // same one, so the taskbar groups the window with it).
         #[cfg(target_os = "windows")]
@@ -127,7 +178,8 @@ fn main() {
         if mode != Mode::System {
             app.update(cx, |s, _| s.settings.theme = mode.name().map(str::to_string));
         }
-        (if dark { Theme::dark() } else { Theme::light() }).install(cx);
+        let season = theme::active_season(&app.read(cx).settings, state::AppState::now());
+        Theme::for_look(dark, season).install(cx);
 
         view::bind_keys(cx);
         perf::watch(cx);
@@ -141,7 +193,7 @@ fn main() {
         cx.on_system_notification_response(move |r, cx| {
             cx.activate(true);
             let key = r.tag.to_string();
-            a2.update(cx, |s, cx| s.select(key, cx));
+            open_alert(&a2, key, cx);
         });
 
         // The main window closing quits; a torn-off lane closing does not.
@@ -153,6 +205,12 @@ fn main() {
             })
             .detach();
         }
+        status_item::install(app.clone(), incoming, cx);
+        cx.on_app_quit(|_| {
+            status_item::show(None);
+            async {}
+        })
+        .detach();
         // Setup's picture may still be giving its graphics memory back: closing the window dropped it a moment ago. After
         // the window's own handler, so what that one saves is saved first.
         cx.on_app_quit(|_| {

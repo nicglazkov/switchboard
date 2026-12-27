@@ -653,6 +653,161 @@ impl Board {
     }
 }
 
+/// True when the fleet has at most one computer: the board hides computer grouping and computer badges (#228).
+pub fn hide_computers(snap: &Snapshot) -> bool {
+    snap.machines.len() <= 1
+}
+
+/// One project row on the project-grouped board (#228).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProjectLane {
+    pub id: String,
+    pub name: String,
+    /// Machine names that have a copy of this project or a chat in it.
+    pub machines: Vec<String>,
+    /// Human labels of `machines`.
+    pub machine_labels: Vec<String>,
+    /// When the fleet has multiple computers and this project only lives on one, that computer's label.
+    pub only_on: Option<String>,
+    /// First known relative folder address for starting a new chat in this project.
+    pub folder: String,
+    /// Session keys per column, in display order.
+    pub cells: Vec<Vec<String>>,
+    pub tally: Tally,
+    #[serde(default)]
+    pub quiet_shown: usize,
+}
+
+/// Board grouped by canonical project instead of by computer (#228).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProjectBoard {
+    pub lanes: Vec<ProjectLane>,
+    pub column_counts: Vec<u32>,
+    pub cold_ctx: u64,
+    #[serde(default)]
+    pub subs: BTreeMap<String, Vec<String>>,
+}
+
+/// Groups the current board's chats by canonical project across all computers (#228).
+/// Chats on different computers that belong to the same project appear in one project lane.
+pub fn build_by_project(snap: &Snapshot, now: f64, hidden: &HashSet<String>) -> ProjectBoard {
+    let base = build(snap, now, hidden, None);
+    let mut proj_by_id: HashMap<&str, &crate::api::ApiProjectSummary> = HashMap::new();
+    for p in &snap.projects {
+        if !p.id.is_empty() {
+            proj_by_id.insert(p.id.as_str(), p);
+        }
+    }
+    struct Acc {
+        id: String,
+        name: String,
+        machines: Vec<String>,
+        folder: String,
+        cells: Vec<Vec<String>>,
+        sessions: Vec<String>,
+        latest: f64,
+    }
+    let mut accs: BTreeMap<String, Acc> = BTreeMap::new();
+    for lane in &base.lanes {
+        if dark(snap, &lane.machine) {
+            continue;
+        }
+        for (col_idx, keys) in lane.cells.iter().enumerate() {
+            let lim = if col_idx == Column::Quiet.index() { lane.quiet_shown.min(keys.len()) } else { keys.len() };
+            for k in keys.iter().take(lim) {
+                let Some(s) = snap.session(k) else { continue };
+                let (pid, pname, pfolder) = if let Some(id) = s.project_id.as_deref() {
+                    let meta = proj_by_id.get(id).copied();
+                    let name = meta.map(|m| m.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| {
+                        if s.project.is_empty() { s.folder_short.clone() } else { s.project.clone() }
+                    });
+                    let folder = meta
+                        .and_then(|m| m.copies.first().map(|c| c.folder.clone()))
+                        .unwrap_or_else(|| s.folder_addr.clone());
+                    (id.to_string(), name, folder)
+                } else if !s.project.is_empty() && s.project != "Home folder" && s.project != "Claude" {
+                    (format!("folder:{}", s.project.to_lowercase()), s.project.clone(), s.folder_addr.clone())
+                } else {
+                    ("general".to_string(), "General".to_string(), String::new())
+                };
+                let entry = accs.entry(pid.clone()).or_insert_with(|| {
+                    let mut machines = Vec::new();
+                    if let Some(meta) = proj_by_id.get(pid.as_str()) {
+                        for c in &meta.copies {
+                            if !c.machine.is_empty() && !machines.contains(&c.machine) {
+                                machines.push(c.machine.clone());
+                            }
+                        }
+                    }
+                    Acc {
+                        id: pid,
+                        name: pname,
+                        machines,
+                        folder: pfolder,
+                        cells: vec![Vec::new(); 5],
+                        sessions: Vec::new(),
+                        latest: 0.0,
+                    }
+                });
+                if !entry.machines.contains(&s.machine) {
+                    entry.machines.push(s.machine.clone());
+                }
+                if entry.folder.is_empty() && !s.folder_addr.is_empty() {
+                    entry.folder = s.folder_addr.clone();
+                }
+                entry.cells[col_idx].push(k.clone());
+                entry.sessions.push(k.clone());
+                if s.active > entry.latest {
+                    entry.latest = s.active;
+                }
+            }
+        }
+    }
+    let multi = snap.machines.len() > 1;
+    let mut ranked: Vec<(u32, u32, f64, ProjectLane)> = accs
+        .into_values()
+        .map(|mut a| {
+            for cell in &mut a.cells {
+                cell.sort_by(|x, y| {
+                    let ax = snap.session(x).map_or(0.0, |s| s.active);
+                    let ay = snap.session(y).map_or(0.0, |s| s.active);
+                    ay.total_cmp(&ax).then_with(|| x.cmp(y))
+                });
+            }
+            let sess_refs: Vec<&Session> = a.sessions.iter().filter_map(|k| snap.session(k)).collect();
+            let t = tally(sess_refs, now);
+            let machine_labels: Vec<String> =
+                a.machines.iter().map(|m| snap.label_of(m).unwrap_or_else(|| m.clone())).collect();
+            let only_on = if multi && machine_labels.len() == 1 { machine_labels.first().cloned() } else { None };
+            let quiet_shown = a.cells[Column::Quiet.index()].len();
+            let lane = ProjectLane {
+                id: a.id,
+                name: a.name,
+                machines: a.machines,
+                machine_labels,
+                only_on,
+                folder: a.folder,
+                cells: a.cells,
+                tally: t.clone(),
+                quiet_shown,
+            };
+            (t.need, t.run, a.latest, lane)
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.total_cmp(&a.2))
+            .then_with(|| a.3.name.to_lowercase().cmp(&b.3.name.to_lowercase()))
+    });
+    ProjectBoard {
+        lanes: ranked.into_iter().map(|(_, _, _, l)| l).collect(),
+        column_counts: base.column_counts,
+        cold_ctx: base.cold_ctx,
+        subs: base.subs,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1181,5 +1336,54 @@ mod tests {
         assert_eq!((b.under("studio:boss").len(), b.under("studio:b2").len()), (100, 100));
         assert_eq!(b.under("studio:boss")[..2], ["studio:s0", "studio:s1"], "the ones that ask come first");
         assert_eq!(b.column_counts, [8, 2, 0, 0, 0], "only the ones that ask have a card of their own");
+    }
+
+    #[test]
+    fn project_board_groups_across_computers_and_marks_single_computer_projects() {
+        let raw = serde_json::json!({
+            "now": NOW,
+            "projects": [
+                {"id": "p-shared", "name": "switchboard", "copies": [
+                    {"machine": "studio", "label": "Studio", "folder": "switchboard"},
+                    {"machine": "laptop", "label": "Laptop", "folder": "work/switchboard"}
+                ]},
+                {"id": "p-solo", "name": "notes", "copies": [
+                    {"machine": "studio", "label": "Studio", "folder": "notes"}
+                ]}
+            ],
+            "machines": [
+                {"name": "studio", "label": "Studio", "online": true, "sessions": [
+                    {"sid": "a", "title": "UI work", "folder": "switchboard", "project": "p-shared", "activity": "working", "active": NOW - 10.0, "status": "busy"},
+                    {"sid": "b", "title": "Draft notes", "folder": "notes", "project": "p-solo", "activity": "needs", "active": NOW - 5.0, "status": "waiting"}
+                ]},
+                {"name": "laptop", "label": "Laptop", "online": true, "sessions": [
+                    {"sid": "c", "title": "Server tests", "folder": "work/switchboard", "project": "p-shared", "activity": "quiet", "active": NOW - 20.0, "status": "idle"}
+                ]}
+            ]
+        });
+        let s = crate::model::normalize(&serde_json::from_value(raw).unwrap(), NOW);
+        assert!(!hide_computers(&s));
+        let pb = build_by_project(&s, NOW, &HashSet::new());
+        assert_eq!(pb.lanes.len(), 2);
+        // Project with Needs you sorts first and reports Only on Studio
+        assert_eq!(pb.lanes[0].id, "p-solo");
+        assert_eq!(pb.lanes[0].only_on.as_deref(), Some("Studio"));
+        // Shared project merges Studio and Laptop chats into one lane with only_on = None
+        assert_eq!(pb.lanes[1].id, "p-shared");
+        assert_eq!(pb.lanes[1].only_on, None);
+        assert_eq!(pb.lanes[1].machines.len(), 2);
+        assert_eq!(pb.lanes[1].tally.n, 2);
+
+        // Single-computer fleet hides computer concepts completely
+        let single_raw = serde_json::json!({
+            "now": NOW,
+            "machines": [{"name": "studio", "label": "Studio", "online": true, "sessions": [
+                {"sid": "a", "title": "Solo", "folder": "app", "activity": "working", "active": NOW - 10.0, "status": "busy"}
+            ]}]
+        });
+        let single = crate::model::normalize(&serde_json::from_value(single_raw).unwrap(), NOW);
+        assert!(hide_computers(&single));
+        let pb_single = build_by_project(&single, NOW, &HashSet::new());
+        assert_eq!(pb_single.lanes[0].only_on, None);
     }
 }

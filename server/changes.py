@@ -143,6 +143,11 @@ class Changes:
         name, sid = self.app._machine(body), body.get('sid')
         if not isinstance(sid, str) or not re.fullmatch(SID, sid):
             raise self.HttpError(400, 'bad session id')
+        fo = getattr(getattr(self.app, 'feat', None), 'failover', None)
+        if fo is not None:
+            blocked = fo.push_blocked_reason(name, sid=sid)
+            if blocked:
+                raise self.HttpError(409, blocked, {'need': 'resolve_failover'})
         req = {'verb': 'pr_open', 'sid': sid}
         for k, most in (('title', 256), ('body', 60_000), ('sent', 64), *PR_SEEN.items()):
             v = body.get(k)

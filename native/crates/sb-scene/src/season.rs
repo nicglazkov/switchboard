@@ -126,22 +126,99 @@ const WINTER: Season = Season(
     1.,
 );
 
+const SPRING: Season = Season(
+    [
+        Raw {
+            sky: [0x82bae8, 0xbfe0f5, 0xddf0f2, 0xfff5e4],
+            glowing: 0.25,
+            stars: 0.,
+            sun: 0xfff8ec,
+            power: 3.4,
+            from: v3(-0.56, 0.58, 0.55),
+            up: 0xdff0ff,
+            up_power: 1.25,
+            room: 0.42,
+            sea: [0x4c8ec9, 0x67a7dd, 0xa2d2ea, 0xf2f9fc],
+            beam: 0.55,
+            lamps: 0.45,
+        },
+        Raw {
+            sky: [0x243b76, 0x7685be, 0xe8b5ba, 0xffb199],
+            glowing: 0.75,
+            stars: 0.8,
+            sun: 0xffb8a4,
+            power: 1.45,
+            from: v3(-0.7, 0.33, 0.32),
+            up: 0x8ea8f2,
+            up_power: 0.95,
+            room: 0.22,
+            sea: [0x1c3a74, 0x355c9e, 0x7696c9, 0xd4dcf4],
+            beam: 1.,
+            lamps: 1.,
+        },
+    ],
+    [0xf0e8d6, 0xa8c89e, 0x8fa6b5],
+    0.,
+);
+
+const AUTUMN: Season = Season(
+    [
+        Raw {
+            sky: [0x7c9ec9, 0xc3cee2, 0xe8d9c8, 0xffe4bc],
+            glowing: 0.42,
+            stars: 0.,
+            sun: 0xffe8c6,
+            power: 3.1,
+            from: v3(-0.62, 0.46, 0.52),
+            up: 0xe6e4f2,
+            up_power: 1.15,
+            room: 0.38,
+            sea: [0x4b74a6, 0x668db8, 0x9fb5cb, 0xf3eee6],
+            beam: 0.65,
+            lamps: 0.65,
+        },
+        Raw {
+            sky: [0x242e5c, 0x7a6588, 0xd98964, 0xff8a4c],
+            glowing: 0.95,
+            stars: 0.85,
+            sun: 0xff8f54,
+            power: 1.4,
+            from: v3(-0.74, 0.26, 0.28),
+            up: 0x9987c2,
+            up_power: 0.85,
+            room: 0.22,
+            sea: [0x1b2e5e, 0x34497e, 0x7879a4, 0xd9c2ba],
+            beam: 1.,
+            lamps: 1.15,
+        },
+    ],
+    [0xe6d6bc, 0xc69869, 0x968c94],
+    0.,
+);
+
 impl Look {
     /// At the hour `t`, `winter` of the way from summer to winter.
     pub fn at(t: f32, winter: f32) -> Look {
-        let (t, w) = (t.clamp(0., 1.), winter.clamp(0., 1.));
+        Self::at_seasons(t, 0., 0., winter)
+    }
+
+    /// At the hour `t`, blending summer with spring, autumn, and winter weights in [0, 1].
+    pub fn at_seasons(t: f32, spring: f32, autumn: f32, winter: f32) -> Look {
+        let t = t.clamp(0., 1.);
+        let (sp, au, wi) = (spring.clamp(0., 1.), autumn.clamp(0., 1.), winter.clamp(0., 1.));
+        let total = sp + au + wi;
+        let (sp, au, wi, su) =
+            if total > 1. { (sp / total, au / total, wi / total, 0.) } else { (sp, au, wi, 1. - total) };
         let c = |h: u32| V3::from(hex(h));
-        let (s, n) = (&SUMMER, &WINTER);
+        let seasons: [(&Season, f32); 4] = [(&SUMMER, su), (&SPRING, sp), (&AUTUMN, au), (&WINTER, wi)];
         let num = |f: &dyn Fn(&Raw) -> f32| {
-            let of = |s: &Season| f(&s.0[0]) + (f(&s.0[1]) - f(&s.0[0])) * t;
-            of(s) + (of(n) - of(s)) * w
+            seasons.iter().map(|(s, w)| (f(&s.0[0]) + (f(&s.0[1]) - f(&s.0[0])) * t) * *w).sum::<f32>()
         };
         let mix = |f: &dyn Fn(&Raw) -> V3| {
-            let of = |s: &Season| f(&s.0[0]).lerp(f(&s.0[1]), t);
-            of(s).lerp(of(n), w)
+            seasons.iter().fold(V3::ZERO, |acc, (s, w)| acc + f(&s.0[0]).lerp(f(&s.0[1]), t) * *w)
         };
-        let ground = |i: usize| c(s.1[i]).lerp(c(n.1[i]), w);
-        let snow = s.2 + (n.2 - s.2) * w;
+        let ground = |i: usize| seasons.iter().fold(V3::ZERO, |acc, (s, w)| acc + c(s.1[i]) * *w);
+        let snow: f32 = seasons.iter().map(|(s, w)| s.2 * *w).sum();
         Look {
             top: mix(&|r| c(r.sky[0])),
             low: mix(&|r| c(r.sky[1])),
@@ -167,5 +244,24 @@ impl Look {
             snow,
             fall: snow,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn four_seasons_have_distinct_looks_and_only_winter_has_snow() {
+        let su = Look::at_seasons(0., 0., 0., 0.);
+        let sp = Look::at_seasons(0., 1., 0., 0.);
+        let au = Look::at_seasons(0., 0., 1., 0.);
+        let wi = Look::at_seasons(0., 0., 0., 1.);
+        assert_eq!(su, Look::at(0., 0.));
+        assert_eq!(wi, Look::at(0., 1.));
+        assert_ne!(sp.hill, su.hill);
+        assert_ne!(au.hill, su.hill);
+        assert_ne!(sp.hill, au.hill);
+        assert_eq!((su.snow, sp.snow, au.snow, wi.snow), (0., 0., 0., 1.));
     }
 }

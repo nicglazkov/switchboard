@@ -259,6 +259,9 @@ pub struct Session {
     pub folder_addr: String,
     pub folder_short: String,
     pub project: String,
+    /// Canonical project id from the server (projects.py), shared across computers.
+    #[serde(default)]
+    pub project_id: Option<String>,
     pub active: f64,
     pub ctx: u64,
     /// Where this chat compacts, in tokens, as its computer reports it; 0 when its helper is older and does not
@@ -298,6 +301,7 @@ pub struct Session {
     pub keep: bool,
     /// Starred: its tab sits at the left and is restored on launch even when the chat has stopped.
     pub star: bool,
+    pub chat_icon: Option<String>,
     /// Not running, and last active before its machine last started: the restart (a power cut, an update) ended
     /// it, nobody stopped it. A tab it had comes back on launch saying so, with Resume.
     #[serde(default)]
@@ -343,6 +347,8 @@ pub struct Session {
     /// "auto" or "pick": how its tools were chosen (None on older servers).
     #[serde(default)]
     pub tools_mode: Option<String>,
+    #[serde(default)]
+    pub codex_tools_missing: bool,
     /// What a waiting chat wants from you ("confirm option 1 or 2"), from its background job. None on older servers.
     #[serde(default)]
     pub needs: Option<String>,
@@ -1259,6 +1265,11 @@ impl Mem {
 }
 
 impl Machine {
+    /// Earlier Windows helpers could install Codex but had no terminal host.
+    pub fn needs_windows_codex_update(&self) -> bool {
+        self.os.as_deref() == Some("windows") && !self.features.iter().any(|f| f == "codex_windows")
+    }
+
     /// How `agent` (Antigravity, OpenCode) stands there, while it is on.
     pub fn acp(&self, agent: crate::accounts::Agent) -> Option<&crate::talk::ApiAcp> {
         match agent {
@@ -1449,6 +1460,8 @@ impl Plan {
 /// Everything one refresh brought, normalized.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
+    #[serde(default)]
+    pub master_jobs: Vec<crate::master::Summary>,
     pub machines: Vec<Machine>,
     pub plan: Plan,
     /// Local time this data was fetched (seconds since the epoch).
@@ -1493,6 +1506,17 @@ pub struct Snapshot {
     /// "Notify me about sub-chats too" from GET /api/sessions prefs (off by default).
     #[serde(default)]
     pub sub_notify: bool,
+    #[serde(default)]
+    pub schedules: Vec<crate::later::Schedule>,
+    /// Synced activity history across devices (#171).
+    #[serde(default)]
+    pub activity: crate::activity::ActivityFeed,
+    /// Canonical projects across computers (#228).
+    #[serde(default)]
+    pub projects: Vec<crate::api::ApiProjectSummary>,
+    /// Sleep failover settings, checkpoints and diverged copies (#227).
+    #[serde(default)]
+    pub failover: crate::failover::FailoverSnapshot,
 }
 
 fn root_label(root: &str) -> String {
@@ -1729,6 +1753,7 @@ pub fn session_at(
         folder_addr: s.folder.clone().unwrap_or_default(),
         folder,
         project,
+        project_id: s.project.clone().filter(|p| !p.is_empty()),
         active,
         ctx,
         ctx_limit: ctx_limit.unwrap_or(0),
@@ -1754,6 +1779,7 @@ pub fn session_at(
         flags: Flags::from_api(s.flags.as_ref()),
         keep: s.keep.unwrap_or(false),
         star: s.star.unwrap_or(false),
+        chat_icon: s.chat_icon.clone(),
         cut: cut_by_restart(alive(s.kind.as_deref(), status), active, local(m.boot)),
         chrome_missing: s.chrome_missing.unwrap_or(false),
         by_claude: s.started_by.as_deref() == Some("claude"),
@@ -1767,6 +1793,7 @@ pub fn session_at(
         handoff_fresh: s.handoff_fresh.unwrap_or(false),
         cost: s.cost.clone().filter(|c| c.ctx > 0.0 || !c.text.cold.is_empty()),
         tools: s.tools.clone(),
+        codex_tools_missing: s.codex_tools_missing,
         tools_mode: s.tools_mode.clone().filter(|m| m == "auto" || m == "pick"),
         account: s.account.clone().filter(|a| !a.trim().is_empty()),
         agent: s.agent.clone().filter(|a| !a.trim().is_empty() && a != "claude"),
@@ -1904,6 +1931,7 @@ pub fn normalize(raw: &ApiSessions, fetched_at: f64) -> Snapshot {
         .collect();
     let s = &raw.summary;
     Snapshot {
+        master_jobs: raw.master_jobs.clone(),
         features: raw.features.clone(),
         machines,
         plan: Plan {
@@ -1929,6 +1957,10 @@ pub fn normalize(raw: &ApiSessions, fetched_at: f64) -> Snapshot {
         optional: raw.optional.clone().filter(|o| !o.ask.is_empty() || !o.new.is_empty()),
         later: raw.later.iter().filter(|i| !i.id.is_empty()).cloned().collect(),
         sub_notify: raw.prefs.as_ref().and_then(|p| p.sub_notify).unwrap_or(false),
+        schedules: raw.schedules.iter().filter(|s| !s.id.is_empty()).cloned().collect(),
+        activity: raw.activity.clone(),
+        projects: raw.projects.clone(),
+        failover: raw.failover.clone(),
     }
 }
 
@@ -1950,8 +1982,13 @@ impl Snapshot {
             away: None,
             optional: None,
             later: Vec::new(),
+            schedules: Vec::new(),
+            activity: crate::activity::ActivityFeed::default(),
             alerts: None,
+            master_jobs: Vec::new(),
             sub_notify: false,
+            projects: Vec::new(),
+            failover: Default::default(),
         }
     }
     /// A time of the server's on this computer's clock.
@@ -2045,6 +2082,42 @@ impl Snapshot {
     /// v2: Auto can pick a machine: at least one machine that is not offline shares what it can do.
     pub fn auto_ready(&self) -> bool {
         self.machines.iter().any(|m| m.has_caps && !m.is_offline())
+    }
+    /// Auto can pick an online machine that shares its capabilities and has `agent` ready (installed and signed in).
+    pub fn auto_ready_for(&self, agent: crate::accounts::Agent, account: Option<&str>) -> bool {
+        use crate::accounts::{Agent, state_of};
+        use crate::setup::{CodexThere, codex_there};
+        use crate::talk::AgyState;
+        self.machines.iter().any(|m| {
+            if !m.has_caps || m.is_offline() {
+                return false;
+            }
+            match agent {
+                Agent::Claude => {
+                    let missing =
+                        m.agent_setup.as_ref().and_then(|s| s.get("claude")).is_some_and(|s| {
+                            !s.slow() && s.version.is_none() && s.action.as_deref() == Some("install")
+                        });
+                    if missing {
+                        return false;
+                    }
+                    let rows: Vec<_> = m
+                        .accounts
+                        .iter()
+                        .filter(|a| Agent::known(a.agent.as_deref()).unwrap_or(Agent::Claude) == Agent::Claude)
+                        .collect();
+                    if let Some(id) = account.filter(|id| !id.is_empty() && *id != "default") {
+                        rows.iter().any(|a| a.id == id && state_of(a).ok())
+                    } else if !rows.is_empty() {
+                        rows.iter().any(|a| state_of(a).ok())
+                    } else {
+                        true
+                    }
+                }
+                Agent::Codex => matches!(codex_there(m, account), CodexThere::Ready(_)),
+                a => self.acp_on(a) && m.acp(a).is_some_and(|x| x.state() == AgyState::Ready),
+            }
+        })
     }
     /// The tasks a chat sent that are still on the board (`Session::sent_on_board`), newest first.
     pub fn sent_from(&self, key: &str, now: f64) -> Vec<&Session> {

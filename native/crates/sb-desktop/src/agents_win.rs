@@ -23,9 +23,8 @@ pub(crate) use draw::names;
 pub const TITLE: &str = "Install & sign in";
 /// What those buttons say it does.
 pub const ABOUT: &str = "Install agents and sign in across your computers.";
-/// An account of Switchboard's is for chats, and Codex on Windows is only for a terminal there so far.
-pub const CODEX_WINDOWS: &str =
-    "Run codex login in a terminal on that computer. Switchboard can't run Codex chats on Windows yet.";
+/// Earlier Windows helpers could install Codex but could not start its terminal.
+pub const CODEX_WINDOWS: &str = "Update Switchboard on that Windows computer to run Codex chats.";
 
 /// Opens the window, or brings it forward. `machine`: ticked from the start.
 pub fn open(agent: Option<Agent>, machine: Option<String>, cx: &mut App) {
@@ -88,7 +87,7 @@ fn blocked(m: &Machine, far: &Far) -> Option<String> {
     if m.acp(far.agent).is_some_and(|a| !a.may_sign_in()) {
         return Some(talk::NO_SIGN_IN.into());
     }
-    if far.agent == Agent::Codex && m.os.as_deref() == Some("windows") {
+    if far.agent == Agent::Codex && m.needs_windows_codex_update() {
         return Some(CODEX_WINDOWS.into());
     }
     let old = far.feature.is_some_and(|f| !m.features.iter().any(|x| x == f));

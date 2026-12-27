@@ -180,7 +180,7 @@ printf "$FAKE_APP" > "build/ddev/Build/Products/$2-iphoneos/Switchboard.app/Swit
         for f in ('server/server.py', 'native/target/big', 'native/dist/app', '.claude/worktrees/w/x'):
             (repo / f).parent.mkdir(parents=True, exist_ok=True)
             (repo / f).write_text('x')
-        for f in ('serverctl.py', 'durable.py', 'releases.py', 'logfile.py', 'ports.py'):  # (serverctl.py works out the checksum in VERSION)
+        for f in ('serverctl.py', 'durable.py', 'releases.py', 'logfile.py', 'ports.py', 'winhome.py'):  # (serverctl.py works out the checksum in VERSION)
             shutil.copy(ROOT / 'server' / f, repo / 'server' / f)
         (repo / 'server/switchboard.service').write_text('[Unit]\n')
         (repo / 'agent').mkdir()

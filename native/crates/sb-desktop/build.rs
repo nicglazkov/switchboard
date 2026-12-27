@@ -9,6 +9,30 @@ fn main() {
     println!("cargo:rerun-if-changed=../../packaging/windows/app.ico");
     #[cfg(windows)]
     windows_resources();
+    #[cfg(target_os = "macos")]
+    speech();
+}
+
+#[cfg(target_os = "macos")]
+fn speech() {
+    use std::process::Command;
+    let out = std::env::var("OUT_DIR").unwrap();
+    let obj = format!("{out}/speech.o");
+    let arch = if std::env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "aarch64" { "arm64" } else { "x86_64" };
+    println!("cargo:rerun-if-changed=src/voice/speech.m");
+    assert!(
+        Command::new("clang")
+            .args(["-arch", arch, "-fobjc-arc", "-fblocks", "-c", "src/voice/speech.m", "-o", &obj])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(Command::new("ar").args(["rcs", &format!("{out}/libspeech_bridge.a"), &obj]).status().unwrap().success());
+    println!("cargo:rustc-link-search=native={out}");
+    println!("cargo:rustc-link-lib=static=speech_bridge");
+    for framework in ["Speech", "AVFoundation", "Foundation"] {
+        println!("cargo:rustc-link-lib=framework={framework}");
+    }
 }
 
 #[cfg(windows)]

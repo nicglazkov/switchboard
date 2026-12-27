@@ -1424,19 +1424,85 @@ class SubChats:
             had = self.held.get(did)
         if had and not self._theirs(had, home, up['sid']):
             raise self.HttpError(404, NO_CHAT)
-        target = body.get('machine') or home
+        key = hashlib.sha256(json.dumps([task.strip()] + [body.get(k) or None for k in ('agent', 'model', 'account', 'machine', 'folder', 'name')])
+                             .encode()).hexdigest()[:24]
+        raw_machine = (body.get('machine') or '').strip()
+        prior = (had or {}).get('routed') or {}
+        acct = prior.get('account') or body.get('account') or None
+        raw_agent = (body.get('agent') or '').strip().lower()
+        if raw_machine and raw_machine != 'auto' and raw_machine not in app.fleet.machines:
+            raise bad(f'There is no computer called {raw_machine[:40]}. machines() lists them.')
+        if raw_agent:
+            agent = raw_agent
+        elif acct:
+            check = [raw_machine] if raw_machine and raw_machine != 'auto' else list(app.fleet.machines)
+            agent = next((a for m in check if (a := app._account_agent(m, acct))), None) or up.get('agent') or CLAUDE
+        else:
+            agent = up.get('agent') or CLAUDE
+        if agent not in AGENTS:
+            raise bad(fleet_mod.AGENTS_ARE)
+        auto_note, routed = [], {}
+        want_folder = prior.get('folder') or body.get('folder')
+        if raw_machine == 'auto':
+            if agent == CODEX and not acct and up.get('agent') == CODEX:
+                acct = up.get('account')
+            # Repeated requests match the original task even if Auto would now pick another computer.
+            # On approval, check the same destination again, never silently route somewhere else.
+            pick = prior or app.feat.auto.route(task, want_folder or '', rules_only=True, agent=agent, account=acct)
+            target = pick['machine']
+            if agent == CODEX and acct and app._account_agent(target, acct) != CODEX:
+                raise bad('That computer does not have the chosen Codex account.')
+            if not want_folder and pick.get('folder'):
+                want_folder = pick['folder']
+            routed = {'machine': target, 'folder': pick.get('folder'), 'account': acct}
+            lbl = pick.get('label') or app._label(target)
+            why_s = pick.get('why') or ''
+            auto_note.append(f'Auto picked {lbl}. {why_s}'.strip())
+        elif not raw_machine:
+            # start_chat without a computer uses the same Auto picker when Auto has candidates for this agent.
+            cands, snap = app.feat.auto.candidates(account=acct, agent=agent)
+            if prior and prior.get('machine'):
+                target = prior['machine']
+                routed = dict(prior)
+            elif cands:
+                hint_folder = want_folder or up.get('folder') or ''
+                pick = app.feat.auto.route(task, hint_folder, rules_only=True, agent=agent, account=acct)
+                target = pick['machine']
+                if not want_folder and pick.get('folder'):
+                    want_folder = pick['folder']
+                routed = {'machine': target, 'folder': pick.get('folder'), 'account': acct}
+                lbl = pick.get('label') or app._label(target)
+                why_s = pick.get('why') or ''
+                auto_note.append(f'Auto picked {lbl}. {why_s}'.strip())
+            else:
+                # Auto is off or has no caps for this agent: keep home if it is online and ready, else pick an online
+                # computer that has the agent ready (with fewest busy chats), never picking one known to be off.
+                by = {m['name']: m for m in snap['machines']}
+                home_m = by.get(home) or {}
+                if home_m.get('online') and (app.feat.auto._agent_ok(home_m, agent, acct) or not any(
+                        m.get('online') and app.feat.auto._agent_ok(m, agent, acct) for m in snap['machines'])):
+                    target = home
+                else:
+                    ready = [m for m in snap['machines'] if m.get('online') and app.feat.auto._agent_ok(m, agent, acct)]
+                    if ready:
+                        busy_of = lambda m: sum(1 for s in m.get('sessions') or [] if s.get('status') == 'busy' and not s.get('stalled'))
+                        best = min(ready, key=lambda m: (busy_of(m), 0 if m['name'] == home else 1))
+                        target = best['name']
+                        auto_note.append(f'Auto picked {app._label(target)} (has {AGENT_WORD[agent]} ready).')
+                    else:
+                        target = home
+        else:
+            target = raw_machine
         if target not in app.fleet.machines:
             raise bad(f'There is no computer called {target[:40]}. machines() lists them.')
         label = app._label(target)
         there = app.fleet.state.get(target) or {}
         if not there.get('online'):
             raise self.HttpError(409, f"{label} is off or can't be reached, so nothing was started.")
-        acct = body.get('account') or None
-        agent = (body.get('agent') or '').strip().lower() or (acct and app._account_agent(target, acct)) or up.get('agent') or CLAUDE
-        if agent not in AGENTS:
-            raise bad(fleet_mod.AGENTS_ARE)
         self._opens(target, agent)
-        folder, shares, note = self._folder(home, up, target, body.get('folder'))
+        folder, shares, note = self._folder(home, up, target, want_folder)
+        self._check_folder_exists(target, folder)
+        note = auto_note + note
         same_agent = (up.get('agent') or CLAUDE) == agent
         if agent not in ACP and not acct and same_agent and (up.get('account') or fleet_mod.ACCOUNT_DEFAULT) in app.fleet.accounts_of(target):
             acct = up.get('account') or fleet_mod.ACCOUNT_DEFAULT  # its own account, as run_on has it. Never one picked by usage
@@ -1476,8 +1542,6 @@ class SubChats:
                 got[0]['req']['sub'] = True
         self.fits(target, got[0]['req'])
         plan = dict(got[0], by='chat', sent=True, sub=True)  # sent: no push for its launch
-        key = hashlib.sha256(json.dumps([task.strip()] + [body.get(k) or None for k in ('agent', 'model', 'account', 'machine', 'folder', 'name')])
-                             .encode()).hexdigest()[:24]
         rec = {'job': app.new_job(), 'from': {'machine': home, 'sid': up['sid']}, 'machine': target, 'task': task[:300], 'folder': folder,
                'name': title, 'created': app.clock(), 'state': 'starting', 'account': acct or (agent if agent in ACP else fleet_mod.ACCOUNT_DEFAULT),
                'sub': True, 'agent': agent, 'key': key}
@@ -1491,7 +1555,7 @@ class SubChats:
             needs = self._open_needs(home, up['sid'], needs)
             if needs:
                 return self._hold('start', did, dict(body, id=did), home, up, agent, needs,
-                                  {'model': body.get('model') or None, 'machine': target, 'folder': folder}, key=key, name=title)
+                                  {'model': body.get('model') or None, 'machine': target, 'folder': folder}, key=key, name=title, routed=routed)
             with d.placing:
                 self._room(home, up['sid'], did, target)  # (a task may have taken the last place since)
                 with d.lock:  # before its launch goes out: a server that ends in between still knows it
@@ -1539,6 +1603,25 @@ class SubChats:
         if model:
             req['model'] = model
         return {'req': req, 'mkdir': None, 'chrome_machine': None, 'tools': None}
+
+    def _check_folder_exists(self, target, folder):
+        """Check that the target folder exists before asking the person or starting (#922). Never asks about trust."""
+        if not folder:
+            return
+        there = self.app.fleet.state.get(target) or {}
+        if 'places' not in (there.get('features') or []):
+            return
+        try:
+            self.app._call(target, {'verb': 'folder_check', 'folder': folder}, timeout=20)
+        except self.HttpError as e:
+            if e.code != 400:
+                raise
+            label = self.app._label(target)
+            main = self.app._root_shown(self.app.fleet.machines.get(target) or {}, there)
+            msg = str(e)
+            if main and 'folder does not exist' in msg.lower():
+                msg = f"{msg} (relative folders on {label} count from its main folder: {main})."
+            raise self.HttpError(400, msg)
 
     def _folder(self, home, up, target, asked):
         """(folder, is it the one the parent works in, what to say about it)."""

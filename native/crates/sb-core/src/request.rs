@@ -49,6 +49,11 @@ pub struct Reply {
 }
 
 impl Reply {
+    pub fn has_text(&self) -> bool {
+        self.message.as_ref().is_some_and(|s| !s.trim().is_empty())
+            || self.answers.iter().flatten().any(|a| !a.text.trim().is_empty())
+    }
+
     pub fn just(choice: Choice) -> Reply {
         Reply { choice, message: None, answers: None }
     }
@@ -142,6 +147,14 @@ impl ApiRequest {
             .collect();
         let r = Reply { choice: Choice::Answer, message: None, answers: Some(answers) };
         self.fits(&r).then_some(r)
+    }
+
+    /// A typed note goes only with a refusal. No button can silently discard it.
+    pub fn with_note(&self, choice: Choice, words: &str) -> Option<Reply> {
+        let words = words.trim();
+        let message = (!words.is_empty()).then(|| words.to_string());
+        let reply = Reply { message, ..Reply::just(choice) };
+        self.fits(&reply).then_some(reply)
     }
 
     /// What it's called on the card.
@@ -286,6 +299,10 @@ mod tests {
     fn words_go_only_with_a_no() {
         let r = req(json!({"id": "q", "line": "ls", "choices": ["allow", "deny"]}));
         let say = |choice, m: &str| Reply { choice, message: Some(m.into()), answers: None };
+        assert!(!Reply::just(Choice::Deny).has_text());
+        assert!(say(Choice::Deny, "use git").has_text());
+        assert_eq!(r.with_note(Choice::Allow, "use git"), None);
+        assert_eq!(r.with_note(Choice::Deny, " use git "), Some(say(Choice::Deny, "use git")));
         assert!(r.fits(&say(Choice::Deny, "use git")) && !r.fits(&say(Choice::Allow, "use git")));
         assert!(!r.fits(&say(Choice::Deny, &"x".repeat(SAY_MAX + 1))));
     }

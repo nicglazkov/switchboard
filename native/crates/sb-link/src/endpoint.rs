@@ -425,16 +425,23 @@ pub struct Peer {
     pub addrs: Vec<SocketAddr>,
 }
 
-fn addr_of(peer: &Peer) -> io::Result<EndpointAddr> {
+/// Validate with both the pairing link rules and the transport before saving a setting.
+pub fn can_use_relay(url: &str) -> bool {
+    crate::code::valid_relay(url) && url.parse::<RelayUrl>().is_ok()
+}
+
+// A cached roster or older pairing can still name a relay after a local opt-out.
+fn addr_of(peer: &Peer, allowed: Option<&str>) -> io::Result<EndpointAddr> {
     let id = EndpointId::from_bytes(peer.id.as_bytes()).map_err(|_| other("that id is not a key"))?;
     let mut addr = EndpointAddr::new(id);
-    if let Some(r) = &peer.relay {
+    let relay = peer.relay.as_deref().filter(|r| Some(*r) == allowed);
+    if let Some(r) = relay {
         addr = addr.with_relay_url(r.parse::<RelayUrl>().map_err(|e| other(format!("relay {r}: {e}")))?);
     }
     // A Mac's background programs may not start traffic to an address on the local network, and the attempt
     // fails without a word (plan section 7, point 1). With a relay to start on, the stored addresses are left
     // out there, and the direct path forms when the other side sends first.
-    let skip = cfg!(target_os = "macos") && peer.relay.is_some();
+    let skip = cfg!(target_os = "macos") && relay.is_some();
     if !skip {
         for a in &peer.addrs {
             addr = addr.with_ip_addr(*a);
@@ -808,7 +815,7 @@ impl LinkEndpoint {
 
     /// Connects to `peer` to pair with it and opens the one stream the exchange runs on.
     pub async fn pair_dial(&self, peer: &Peer) -> io::Result<PairOutgoing> {
-        let addr = addr_of(peer)?;
+        let addr = addr_of(peer, self.relay.as_deref())?;
         let conn = tokio::time::timeout(self.clocks.dial, self.ep.connect(addr, ALPN_PAIR))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the other computer did not answer"))?
@@ -822,7 +829,7 @@ impl LinkEndpoint {
     /// returns what it sent back: nothing, or the list it holds itself.
     pub async fn show(&self, peer: &Peer, list: &[u8]) -> io::Result<Vec<u8>> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let addr = addr_of(peer)?;
+        let addr = addr_of(peer, self.relay.as_deref())?;
         let exchange = async {
             let conn = self.ep.connect(addr, ALPN_LIST).await.map_err(|e| other(format!("{e:#}")))?;
             let (send, recv) = conn.open_bi().await.map_err(other)?;
@@ -890,7 +897,7 @@ impl Tunnel {
         let mut wait = clocks.backoff_first;
         loop {
             let began = Instant::now();
-            let dialled = match addr_of(&self.peer()) {
+            let dialled = match addr_of(&self.peer(), self.ep.relay.as_deref()) {
                 Ok(addr) => match tokio::time::timeout(clocks.dial, self.ep.ep.connect(addr, ALPN_TUNNEL)).await {
                     Ok(Ok(conn)) => Ok(conn),
                     Ok(Err(e)) if stopped(&e) => {

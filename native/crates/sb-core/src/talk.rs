@@ -243,6 +243,94 @@ pub struct ApiItem {
     /// A note the app can help with: "sign_in", "agy_answers", "opencode_answers", "copilot_answers".
     #[serde(default, deserialize_with = "lenient_opt")]
     pub code: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub plan: Option<String>,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub todos: Vec<ChatTask>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub todo: Option<ChatTask>,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub questions: Vec<ChatQuestion>,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub patch: Vec<(String, i64, i64, String)>,
+    #[serde(default, alias = "patchLeft", deserialize_with = "lenient_opt")]
+    pub patch_left: Option<usize>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub add: Option<usize>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub cut: Option<usize>,
+    #[serde(skip)]
+    pub details: String,
+    #[serde(skip)]
+    pub described: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct ChatTask {
+    pub t: Option<String>,
+    pub s: Option<String>,
+    pub n: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct ChatQuestion {
+    pub q: String,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub options: Vec<String>,
+}
+
+impl ApiItem {
+    fn describe(&mut self) {
+        if let Some(plan) = self.plan.take() {
+            self.details = plan;
+        }
+        for task in self.todos.iter().chain(self.todo.iter()) {
+            let status = match task.s.as_deref() {
+                Some("completed") => "Done",
+                Some("in_progress") => "Working",
+                Some("pending") => "To do",
+                _ => "Task",
+            };
+            let title = task.t.as_ref().filter(|t| !t.is_empty()).or(task.n.as_ref());
+            if let Some(title) = title {
+                self.details.push_str(&format!("{status}  {title}\n"));
+            }
+        }
+        for q in &self.questions {
+            self.details.push_str(&format!("{}\n{}\n", q.q, q.options.join(" / ")));
+        }
+        if !self.patch.is_empty() || self.patch_left.is_some() || self.add.is_some() || self.cut.is_some() {
+            let out = self.out.get_or_insert_with(String::new);
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            if let (Some(add), Some(cut)) = (self.add, self.cut) {
+                out.push_str(&format!("+{add} -{cut}\n"));
+            } else if let Some(add) = self.add {
+                out.push_str(&format!("+{add}\n"));
+            }
+            for (kind, old, new, text) in self.patch.drain(..) {
+                if old == 0 && new == 0 && kind != "gap" {
+                    let sign = match kind.as_str() {
+                        "a" => "+",
+                        "d" => "-",
+                        _ => " ",
+                    };
+                    out.push_str(&format!("{sign}  {text}\n"));
+                    continue;
+                }
+                match kind.as_str() {
+                    "a" => out.push_str(&format!("+ {new}  {text}\n")),
+                    "d" => out.push_str(&format!("- {old}  {text}\n")),
+                    "gap" => out.push_str("…\n"),
+                    _ => out.push_str(&format!("  {new}  {text}\n")),
+                }
+            }
+            if let Some(n) = self.patch_left.filter(|n| *n > 0) {
+                out.push_str(&format!("{n} more lines not shown"));
+            }
+        }
+    }
 }
 
 /// GET /api/asks/<machine>/<sid>
@@ -435,10 +523,41 @@ pub enum SendState {
     Unsure,
 }
 
+/// One chat's uploads, shared by all windows until the last file is accounted for.
+#[derive(Default)]
+pub struct Attachments {
+    pub pending: usize,
+    pub failed: Vec<String>,
+}
+
+impl Attachments {
+    pub fn finish(&mut self, draft: &str, result: Result<String, String>) -> Option<String> {
+        self.pending = self.pending.saturating_sub(1);
+        match result {
+            Ok(path) => {
+                let sep = if draft.is_empty() || draft.ends_with(char::is_whitespace) { "" } else { " " };
+                let path = if path.contains(' ') { format!("\"{path}\"") } else { path };
+                Some(format!("{draft}{sep}{path} "))
+            }
+            Err(why) => {
+                self.failed.push(why);
+                None
+            }
+        }
+    }
+
+    pub fn ready(&self) -> bool {
+        self.pending == 0 && self.failed.is_empty()
+    }
+}
+
 /// One chat's messages as far as they are read, and what is on its way.
 #[derive(Debug, Clone, Default)]
 pub struct Page {
     items: Vec<ApiItem>,
+    rows: Vec<(usize, bool)>,
+    results: HashMap<String, usize>,
+    last_answers: Option<usize>,
     start: u64,
     end: u64,
     more: bool,
@@ -524,6 +643,7 @@ impl Page {
             self.join(t.items);
             at
         };
+        self.index(new);
         self.end = t.end;
         if let Some(w) = t.working {
             self.working = w;
@@ -550,12 +670,13 @@ impl Page {
 
     /// Older messages, read back from `asked`.
     pub fn take_older(&mut self, asked: u64, t: ApiTranscript) {
-        if self.before() != Some(asked) {
+        if self.before() != Some(asked) || t.start >= asked {
             return;
         }
         let mut items = t.items;
         items.append(&mut self.items);
         self.items = items;
+        self.index(0);
         self.start = t.start;
         self.more = t.more;
     }
@@ -596,9 +717,17 @@ impl Page {
         }
     }
 
+    /// A terminal has no request IDs. Keep this distinction even when the page is reopened.
+    pub fn terminal_send(&mut self, text: &str) -> Option<Sending> {
+        self.send(text)?;
+        let s = self.out.last_mut()?;
+        s.id.insert_str(0, "tty-");
+        Some(s.clone())
+    }
+
     /// Try the one again that may not have arrived: the same id, so the server takes it once.
     pub fn send_again(&mut self) -> Option<Sending> {
-        let s = self.out.iter_mut().find(|s| s.state == SendState::Unsure)?;
+        let s = self.out.iter_mut().find(|s| s.state == SendState::Unsure && !s.id.starts_with("tty-"))?;
         s.state = SendState::Going;
         Some(s.clone())
     }
@@ -637,54 +766,100 @@ impl Page {
         self.items.is_empty() && self.out.is_empty()
     }
 
-    /// What the page draws: a tool and its result are one row.
-    pub fn rows(&self) -> Vec<Row<'_>> {
-        let results: HashMap<&str, &ApiItem> =
-            self.items.iter().filter(|i| i.k == "result").filter_map(|i| Some((i.id.as_deref()?, i))).collect();
-        let mut out = Vec::new();
-        for i in &self.items {
-            let text = i.text.as_deref().filter(|t| !t.trim().is_empty());
-            let paste = i.paste.as_deref().filter(|t| i.k == "user" && !t.trim().is_empty());
-            match (i.k.as_str(), text) {
-                ("user", Some(t)) => out.push(Row::You(t)),
-                ("text", Some(t)) => out.push(Row::Said(t)),
-                ("think", Some(t)) => out.push(Row::Thought(t)),
-                ("note", Some(text)) => {
-                    let code = |c| i.code.as_deref() == Some(c);
-                    out.push(Row::Note {
-                        text,
-                        sign_in: code("sign_in"),
-                        answers: Agent::ACP.iter().any(|a| code(a.answers())),
-                    })
-                }
-                // (this one comes with no words of its own)
-                ("note", None) if i.what.as_deref() == Some("stopped") => {
-                    out.push(Row::Note { text: "Stopped.", sign_in: false, answers: false })
-                }
-                ("tool", _) => {
-                    let res = i.id.as_deref().and_then(|id| results.get(id));
-                    let state = match res {
-                        Some(r) if r.stopped == Some(true) => ToolState::Stopped,
-                        Some(r) if r.err == Some(true) => ToolState::Failed,
-                        None if self.working => ToolState::Going,
-                        None => ToolState::NoResult,
-                        Some(_) => ToolState::Done,
-                    };
-                    let what = [&i.arg, &i.path, &i.name].into_iter().flatten().find(|s| !s.trim().is_empty());
-                    out.push(Row::Tool {
-                        id: i.id.as_deref(),
-                        verb: i.verb.as_deref().unwrap_or("Used"),
-                        what: what.map_or("a tool", |s| s.as_str()),
-                        cmd: i.cmd.as_deref().filter(|c| !c.trim().is_empty()),
-                        out: res.and_then(|r| r.out.as_deref()).filter(|o| !o.trim().is_empty()),
-                        state,
-                    });
-                }
-                _ => {}
-            }
-            out.extend(paste.map(|text| Row::Pasted { o: i.o, text }));
+    /// Index new items once. Drawing a row needs one lookup even in a long transcript.
+    fn index(&mut self, start: usize) {
+        if start == 0 {
+            self.rows.clear();
+            self.results.clear();
+            self.last_answers = None;
         }
-        out
+        for n in start..self.items.len() {
+            let i = &mut self.items[n];
+            if !i.described {
+                i.describe();
+                i.described = true;
+            }
+            if i.k == "result" {
+                if let Some(id) = &i.id {
+                    self.results.insert(id.clone(), n);
+                }
+                continue;
+            }
+            let paste = i.k == "user" && i.paste.as_ref().is_some_and(|t| !t.trim().is_empty());
+            if let Some(row) = self.item_row(n) {
+                if matches!(row, Row::Note { answers: true, .. }) {
+                    self.last_answers = Some(self.rows.len());
+                }
+                self.rows.push((n, false));
+            }
+            if paste {
+                self.rows.push((n, true));
+            }
+        }
+    }
+
+    pub fn latest_answers(&self, n: usize) -> bool {
+        self.last_answers == Some(n)
+    }
+
+    pub fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn rows(&self) -> Vec<Row<'_>> {
+        (0..self.row_count()).filter_map(|n| self.row(n)).collect()
+    }
+
+    pub fn row(&self, n: usize) -> Option<Row<'_>> {
+        let &(item, paste) = self.rows.get(n)?;
+        let i = &self.items[item];
+        if paste {
+            return Some(Row::Pasted { o: i.o, text: i.paste.as_deref()? });
+        }
+        self.item_row(item)
+    }
+
+    fn item_row(&self, n: usize) -> Option<Row<'_>> {
+        let i = &self.items[n];
+        let text = i.text.as_deref().filter(|t| !t.trim().is_empty());
+
+        match (i.k.as_str(), text) {
+            ("user", Some(t)) => Some(Row::You(t)),
+            ("text", Some(t)) => Some(Row::Said(t)),
+            ("think", Some(t)) => Some(Row::Thought(t)),
+            ("note", Some(text)) => {
+                let code = |c| i.code.as_deref() == Some(c);
+                Some(Row::Note {
+                    text,
+                    sign_in: code("sign_in"),
+                    answers: Agent::ACP.iter().any(|a| code(a.answers())),
+                })
+            }
+            // (this one comes with no words of its own)
+            ("note", None) if i.what.as_deref() == Some("stopped") => {
+                Some(Row::Note { text: "Stopped.", sign_in: false, answers: false })
+            }
+            ("tool", _) => {
+                let res = i.id.as_deref().and_then(|id| self.results.get(id).map(|n| &self.items[*n]));
+                let state = match res {
+                    Some(r) if r.stopped == Some(true) => ToolState::Stopped,
+                    Some(r) if r.err == Some(true) => ToolState::Failed,
+                    None if self.working => ToolState::Going,
+                    None => ToolState::NoResult,
+                    Some(_) => ToolState::Done,
+                };
+                let what = [&i.arg, &i.path, &i.name].into_iter().flatten().find(|s| !s.trim().is_empty());
+                Some(Row::Tool {
+                    id: i.id.as_deref(),
+                    verb: i.verb.as_deref().unwrap_or("Used"),
+                    what: what.map_or("a tool", |s| s.as_str()),
+                    cmd: i.cmd.as_deref().or(Some(i.details.as_str())).filter(|c| !c.trim().is_empty()),
+                    out: res.and_then(|r| r.out.as_deref()).filter(|o| !o.trim().is_empty()),
+                    state,
+                })
+            }
+            _ => None,
+        }
     }
 }
 
@@ -710,6 +885,73 @@ mod tests {
         let mut p = Page::default();
         p.take(None, slice(serde_json::json!({"items": [said("user", "0.0", "hello")], "start": 0, "end": 40})));
         p
+    }
+
+    #[test]
+    fn files_join_the_latest_draft_and_a_failure_holds_the_message() {
+        let mut a = Attachments { pending: 3, ..Default::default() };
+        let first = a.finish("Look", Ok("one".into())).unwrap();
+        assert!(!a.ready());
+        assert_eq!(a.finish(&first, Err("missing".into())), None);
+        let last = a.finish(&format!("{first}and"), Ok("two words".into())).unwrap();
+        assert_eq!(last, "Look one and \"two words\" ");
+        assert!(!a.ready());
+        a.failed.clear();
+        assert!(a.ready());
+    }
+
+    #[test]
+    fn a_terminal_message_cannot_be_replayed_even_after_reopening() {
+        let mut p = page();
+        let s = p.terminal_send("hello").unwrap();
+        p.sent(&s.id, Outcome::Unsure);
+        assert!(p.send_again().is_none());
+        let mut reopened = page();
+        reopened.hold(&s.id, &s.text);
+        assert!(reopened.send_again().is_none());
+        assert_eq!(reopened.forget().as_deref(), Some("hello"));
+        p.take(Some(40), slice(serde_json::json!({"start":40,"end":50,"items":[said("user","1","hello")]})));
+        assert!(p.can_send());
+    }
+
+    #[test]
+    fn paging_cannot_duplicate_a_nonadvancing_slice() {
+        let mut p = Page::default();
+        let t = slice(serde_json::json!({"start":10,"more":true,"end":20,"items":[said("text","1","hi")]}));
+        p.take(None, t.clone());
+        p.take_older(10, t);
+        assert_eq!(p.row_count(), 1);
+    }
+
+    #[test]
+    fn indexed_rows_join_late_results_and_survive_paging() {
+        let mut p = Page::default();
+        p.take(
+            None,
+            slice(serde_json::json!({"start":10,"more":true,"end":20,"items":[
+                {"k":"tool","id":"edit","path":"example.rs"},
+                {"k":"tool","id":"list","todos":[{"t":"Read","s":"completed"}]},
+                {"k":"tool","id":"plan","plan":"Check the result"}
+            ]})),
+        );
+        p.take(
+            Some(20),
+            slice(serde_json::json!({"start":20,"end":30,"items":[
+                {"k":"result","id":"edit","patch":[["d",1,0,"old"],["a",0,1,"new"]],"patch_left":2}
+            ]})),
+        );
+        p.take_older(
+            10,
+            slice(serde_json::json!({"start":0,"end":10,"items":[
+                {"k":"user","text":"edit","paste":"example"}
+            ]})),
+        );
+        assert_eq!(p.row_count(), 5);
+        assert!(matches!(p.row(1), Some(Row::Pasted { text: "example", .. })));
+        assert!(matches!(p.row(2), Some(Row::Tool { out: Some(s), .. })
+            if s.contains("- 1  old\n+ 1  new") && s.contains("2 more")));
+        assert!(matches!(p.row(3), Some(Row::Tool { cmd: Some("Done  Read\n"), .. })));
+        assert!(matches!(p.row(4), Some(Row::Tool { cmd: Some("Check the result"), .. })));
     }
 
     #[test]

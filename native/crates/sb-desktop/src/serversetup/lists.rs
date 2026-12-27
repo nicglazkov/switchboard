@@ -45,7 +45,7 @@ pub(super) struct Wrong {
 
 /// A name setup changed.
 pub(super) struct Renamed {
-    of: Of,
+    pub(super) of: Of,
     was: String,
     now: String,
 }
@@ -140,7 +140,7 @@ impl BoardView {
     /// What there is to do before an agent's accounts here. None: it's known to be on this computer.
     fn first(app: &AppState, agent: Agent) -> Option<Next> {
         let m = Self::here_name(app).and_then(|h| app.snap.machine(&h));
-        if agent == Agent::Codex && m.is_some_and(|m| m.os.as_deref() == Some("windows")) {
+        if agent == Agent::Codex && m.is_some_and(sb_core::Machine::needs_windows_codex_update) {
             return Some(Next::Never); // (it installs there, for a terminal: Settings has that)
         }
         if let Some(of) = m.and_then(|m| m.agent_setup.as_ref()?.get(agent.key())) {
@@ -278,6 +278,9 @@ impl BoardView {
         let want = Self::names_here(app, s);
         let there = Self::here_name(app).map(|_| Self::others(app).into_iter().map(|o| o.0).collect());
         let Some(s) = &mut self.setup else { return };
+        if s.page == Page::Connections && s.relay_field.is_none() {
+            s.relay_field = Some(cx.new(|cx| InputState::new(window, cx).placeholder(keys::RELAY_PLACEHOLDER)));
+        }
         if s.old_computers.is_none() {
             s.old_computers = there;
         }
@@ -432,6 +435,19 @@ impl BoardView {
         let Some(s) = &mut self.setup else { return };
         match res {
             Ok(()) => {
+                if let Of::Computer(id) = of
+                    && was != name
+                {
+                    // One step for each computer, from its first name to its last. Back to the first: nothing to undo.
+                    let at = s.undo.iter().position(|c| matches!(c, undo::Change::Name { id: i, .. } if i == id));
+                    let first = match at.map(|i| s.undo.remove(i)) {
+                        Some(undo::Change::Name { was, .. }) => was,
+                        _ => was.to_owned(),
+                    };
+                    if first != name {
+                        s.undo.push(undo::Change::Name { id: id.clone(), was: first, now: name.into() });
+                    }
+                }
                 match s.renamed.iter_mut().find(|r| r.of == *of) {
                     Some(r) => r.now = name.into(),
                     None => s.renamed.push(Renamed { of: of.clone(), was: was.into(), now: name.into() }),
@@ -528,8 +544,8 @@ impl BoardView {
             None => ui::loading(&t, "setup-home-load", "Waiting for this computer to appear on the board")
                 .into_any_element(),
         };
-        let next = main_btn(&t, "setup-home-next", "Choose optional settings")
-            .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| this.open_options(cx)));
+        let next = main_btn(&t, "setup-home-next", "Choose how to connect")
+            .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| this.setup_page(Page::Connections, cx)));
         Strip {
             title: "This is your home computer".into(),
             sub: "The server is running. Your other computers and phones can now connect to it.".into(),
@@ -537,6 +553,98 @@ impl BoardView {
             buttons: vec![next.into_any_element()],
             ..Default::default()
         }
+    }
+
+    pub(super) fn setup_connections(&self, c: &Ctx, s: &Setup) -> Strip {
+        let t = c.t;
+        let mut body = div().flex().flex_col().gap(px(8.)).text_size(px(13.)).text_color(t.ink2);
+        for (id, label, detail) in keys::CONNECTIONS {
+            if id == "switchboard" && keys::offered_relay().is_none() {
+                body = body.child(ui::wrap(keys::NO_RELAY));
+                continue;
+            }
+            let selected = s.connection.as_deref() == Some(id);
+            let choice = side_btn(&t, id, if selected { format!("Selected: {label}") } else { label.to_string() })
+                .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if let Some(s) = this.setup.as_mut().filter(|s| !s.connecting) {
+                        s.connection = Some(id.into());
+                        s.err = None;
+                        cx.notify();
+                    }
+                }));
+            body = body.child(div().flex().child(choice)).child(ui::wrap(detail));
+            if id == "custom"
+                && selected
+                && let Some(field) = &s.relay_field
+            {
+                body = body.child(div().h(px(34.)).border_1().border_color(t.line).child(gpui_base::Input::new(field)));
+            }
+        }
+        let mut links = div().flex().flex_wrap();
+        for (label, url) in keys::TAILSCALE_LINKS {
+            links = links.child(side_btn(&t, label, label).on_click(move |_: &ClickEvent, _, cx| cx.open_url(url)));
+        }
+        body = body.child(links).children(Self::said_err(&t, s, c.app));
+        let mut buttons = vec![];
+        if s.connecting {
+            body = body.child(ui::wrap("Saving connection…"));
+        } else {
+            buttons.push(self.back(c, s));
+            buttons.push(
+                side_btn(&t, "later", "Choose later")
+                    .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| this.open_options(cx)))
+                    .into_any_element(),
+            );
+            if s.connection.is_some() {
+                buttons.push(
+                    main_btn(&t, "apply-method", "Use this connection")
+                        .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| this.apply_connection(cx)))
+                        .into_any_element(),
+                );
+            }
+        }
+        Strip {
+            title: "How should your devices connect?".into(),
+            sub: "Turn on device keys in Settings > Devices to use this choice. Choose later keeps your current settings. Change them in Settings > Connections.".into(),
+            body: Some(body.into_any_element()),
+            buttons,
+            ..Default::default()
+        }
+    }
+
+    fn apply_connection(&mut self, cx: &mut Context<Self>) {
+        let Some(s) = self.setup.as_mut().filter(|s| !s.connecting && s.page == Page::Connections) else { return };
+        let Some(mut value) = s.connection.clone() else { return };
+        if value == "custom" {
+            let Some(field) = &s.relay_field else { return };
+            match keys::custom_relay(&field.read(cx).value()) {
+                Ok(url) => value = url,
+                Err(e) => {
+                    s.err = Some(e);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        s.connecting = true;
+        s.err = None;
+        let node = self.app.read(cx).node.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { node.set_relay(&value) }).await;
+            let _ = this.update(cx, |v, cx| {
+                let Some(s) = v.setup.as_mut().filter(|s| s.connecting) else { return };
+                s.connecting = false;
+                if let Err(e) = result {
+                    s.err = Some(format!("Couldn't save the connection. {e} Try again or choose later."));
+                } else if s.page == Page::Connections {
+                    v.app.update(cx, |a, cx| a.load_keys(cx));
+                    v.open_options(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     // ------------------------------------------------------------------------------------------- accounts
@@ -630,9 +738,7 @@ impl BoardView {
         let how = match (&next, agent) {
             (Next::Install(Some(_)), _) if tab => Some("Finish the installation in the terminal tab."),
             (Next::Install(_), _) => Some("This agent isn't installed on this computer."),
-            (Next::Never, _) => Some(
-                "Switchboard can't run Codex chats on Windows yet. You can use Codex in a terminal on this computer.",
-            ),
+            (Next::Never, _) => Some("Update Switchboard on that Windows computer to run Codex chats."),
             (Next::Ask(_) | Next::Unsure, _) if off => {
                 Some("This computer is offline. Reconnect it, then check again to see whether the agent is installed.")
             }
@@ -1168,6 +1274,10 @@ impl BoardView {
             v.push((what, "Removes this account from Switchboard.".into(), Some(b.into_any_element())));
         }
         for (i, r) in s.renamed.iter().enumerate().rev() {
+            if matches!(&r.of, Of::Computer(id) if s.undo.iter().any(|step| matches!(step, undo::Change::Name { id: machine, .. } if machine == id)))
+            {
+                continue;
+            }
             let what = format!("{} was renamed to {}", r.was, r.now);
             let (of, now, was) = (r.of.clone(), r.now.clone(), r.was.clone());
             let b = btn(format!("setup-undo-name-{i}"), "Restore previous name", &what).on_click(
@@ -1189,10 +1299,14 @@ impl BoardView {
                 Some(b.into_any_element()),
             ));
         }
-        if !s.again && s.install.steps.iter().all(|x| x.state == StepState::Done) {
+        if !s.again
+            && !s.before
+            && !s.undo.iter().any(|step| matches!(step, undo::Change::Server { .. }))
+            && s.install.steps.iter().all(|x| x.state == StepState::Done)
+        {
             v.push((
                 "The server is running on this computer".into(),
-                "To remove it, run switchboard uninstall in a terminal. Your settings and history stay.".into(),
+                "Undo keeps the server because its folders may contain your files.".into(),
                 None,
             ));
         }
@@ -1202,7 +1316,7 @@ impl BoardView {
     pub(super) fn setup_so_far(&self, c: &Ctx, s: &Setup) -> Strip {
         let t = c.t;
         let all = self.so_far(c, s);
-        let none = all.is_empty();
+        let none = all.is_empty() && s.undo.is_empty() && s.undo_notes.is_empty();
         let rows = all.into_iter().enumerate().map(|(i, (what, undo, b))| {
             div()
                 .px(px(14.))
@@ -1218,7 +1332,8 @@ impl BoardView {
             .flex()
             .flex_col()
             .gap(px(12.))
-            .when(!none, |d| d.child(card(&t).children(rows)))
+            .child(self.undo_panel(c, s))
+            .when(!none && !s.saving, |d| d.child(card(&t).children(rows)))
             .children(Self::said_err(&t, s, c.app));
         let from = s.from;
         let back = main_btn(&t, "setup-sofar-back", "Back to setup")
@@ -1236,7 +1351,7 @@ impl BoardView {
             .into(),
             wide: true,
             body: (!none).then(|| body.into_any_element()),
-            buttons: vec![leave.into_any_element(), back.into_any_element()],
+            buttons: if s.saving { vec![] } else { vec![leave.into_any_element(), back.into_any_element()] },
             ..Default::default()
         }
     }

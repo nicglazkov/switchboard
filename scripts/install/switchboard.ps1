@@ -13,9 +13,40 @@ $ErrorActionPreference = 'Stop'
 # (SWITCHBOARD_BASE and the ports below are for this script's own tests, and for a server run on other ports beside
 # the real one)
 $RealBase = Join-Path $env:LOCALAPPDATA 'Switchboard'
+# Resolve symlinks and junctions so comparing folders compares the folders themselves, not their names (#519).
+function Real-Folder([string]$p) {
+    if (-not $p) { return '' }
+    $full = try { [System.IO.Path]::GetFullPath($p).TrimEnd('\', '/') } catch { return $p.TrimEnd('\', '/') }
+    $root = [System.IO.Path]::GetPathRoot($full)
+    $rest = $full.Substring($root.Length)
+    $cur = $root.TrimEnd('\', '/')
+    if ($root -match '^[A-Za-z]:\\?$') { $cur = $root.Substring(0, 2) + '\' } elseif (-not $cur) { $cur = '/' }
+    foreach ($part in ($rest -split '[\\/]' | Where-Object { $_ })) {
+        $cur = Join-Path $cur $part
+        for ($i = 0; $i -lt 8; $i++) {
+            $item = Get-Item -LiteralPath $cur -Force -ErrorAction SilentlyContinue
+            if (-not $item) { break }
+            $tgt = if ($item.PSObject.Properties['LinkTarget'] -and $item.LinkTarget) { $item.LinkTarget }
+                   elseif ($item.PSObject.Properties['Target'] -and $item.Target) { @($item.Target)[0] }
+                   else { $null }
+            if (-not $tgt) { break }
+            $tgt = ($tgt -replace '^\\\?\?\\', '').TrimEnd('\', '/')
+            $next = if ([System.IO.Path]::IsPathRooted($tgt)) { $tgt } else { Join-Path (Split-Path $cur -Parent) $tgt }
+            $next = try { [System.IO.Path]::GetFullPath($next).TrimEnd('\', '/') } catch { $next.TrimEnd('\', '/') }
+            if ($next -eq $cur) { break }
+            $cur = $next
+        }
+    }
+    return $cur.TrimEnd('\', '/')
+}
+function Same-Folder([string]$a, [string]$b) {
+    if (-not $a -or -not $b) { return $false }
+    return [string]::Equals((Real-Folder $a), (Real-Folder $b), [StringComparison]::OrdinalIgnoreCase)
+}
 # (a server in a folder of its own has this script in it, which is for that one)
 $InBase = @('by-hand.txt', 'python.txt', 'app\server\server.py', 'uninstall\leftovers.py' | Where-Object { Test-Path (Join-Path $PSScriptRoot $_) }).Count -gt 0
 $Base = if ($env:SWITCHBOARD_BASE) { $env:SWITCHBOARD_BASE } elseif ($InBase) { $PSScriptRoot } else { $RealBase }
+$IsRealBase = Same-Folder $Base $RealBase
 # install-server.ps1 -NoTasks leaves this file: nothing starts when you sign in, and this command starts and stops
 # every part itself, the node too.
 $ByHand = Test-Path (Join-Path $Base 'by-hand.txt')
@@ -41,7 +72,7 @@ $Cfg = Join-Path $Me '.config\switchboard'
 # The ports: from the environment, else from ports.json (server\ports.py writes it when another program had one of the
 # usual ones), else the usual ones. A server in a folder of its own has them in env.txt.
 $PortsFile = Join-Path $(if ($env:SWITCHBOARD_CONFIG_DIR) { $env:SWITCHBOARD_CONFIG_DIR } else { Join-Path $Me '.config\switchboard' }) 'ports.json'
-$KeptPorts = if ($Base.TrimEnd('\') -eq $RealBase.TrimEnd('\')) { try { Get-Content -Raw -LiteralPath $PortsFile -ErrorAction Stop | ConvertFrom-Json } catch { $null } }
+$KeptPorts = if ($IsRealBase) { try { Get-Content -Raw -LiteralPath $PortsFile -ErrorAction Stop | ConvertFrom-Json } catch { $null } }
 function PortOf([string]$set, [string]$name, [string]$usual) {
     if ($set) { return $set }
     if ($KeptPorts -and "$($KeptPorts.$name)" -match '^\d+$') { return "$($KeptPorts.$name)" }
@@ -64,7 +95,7 @@ $NodeExe = Join-Path $Base 'switchboard-node.exe'
 $KeysPy = Join-Path $App 'server\keys.py'
 function Procs {
     Get-CimInstance Win32_Process -Filter "Name = 'python.exe' OR Name = 'pythonw.exe'" |
-        Where-Object { $_.CommandLine -and ($_.CommandLine -like "*$App\server\server.py*" -or $_.CommandLine -like "*$App\server\downloads.py*" -or ($Base -eq $RealBase -and $_.CommandLine -like '*http.server 8131*')) }
+        Where-Object { $_.CommandLine -and ($_.CommandLine -like "*$App\server\server.py*" -or $_.CommandLine -like "*$App\server\downloads.py*" -or ($IsRealBase -and $_.CommandLine -like '*http.server 8131*')) }
     $exes = @($HubExe); if ($ByHand) { $exes += $NodeExe }
     Get-CimInstance Win32_Process -Filter "Name = 'switchboard-hub.exe' OR Name = 'switchboard-node.exe'" |
         Where-Object { $_.ExecutablePath -and ($exes -contains $_.ExecutablePath) }
@@ -90,7 +121,7 @@ function Start-Parts {
 # server that is ended, and keeps app in use. Only the one for this server's port, by its exact command, and
 # none when nothing says which port a server in its own folder has.
 function Announcer {
-    if (-not $env:SWITCHBOARD_PORT -and ($Base.TrimEnd('\') -ne $RealBase.TrimEnd('\') -or ($ByHand -and -not (Test-Path $EnvFile)))) { return }
+    if (-not $env:SWITCHBOARD_PORT -and (-not $IsRealBase -or ($ByHand -and -not (Test-Path $EnvFile)))) { return }
     Get-CimInstance Win32_Process -Filter "Name = 'dns-sd.exe'" | Where-Object { $_.CommandLine -like "* _switchboard._tcp local $Port url=*" }
 }
 function Stop-Parts { @(Procs) + @(Announcer) | Where-Object { $_ } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } }
@@ -341,14 +372,14 @@ function Uninstall {
     $yes = @($Rest | Where-Object { $_ -in '--yes', '-y', '-Yes', '-yes' }).Count -gt 0
     $odd = @($Rest | Where-Object { $_ -notin '--purge', '-Purge', '-purge', '--yes', '-y', '-Yes', '-yes' })
     if ($odd.Count) { Write-Host 'usage: switchboard.ps1 uninstall [--purge] [--yes]'; exit 2 }
-    if (-not $env:SWITCHBOARD_BASE -and -not $InBase -and $PSScriptRoot.TrimEnd('\') -ne $RealBase.TrimEnd('\')) {
+    if (-not $env:SWITCHBOARD_BASE -and -not $InBase -and -not (Same-Folder $PSScriptRoot $RealBase)) {
         Write-Host "This copy of switchboard.ps1 is not in a server's folder, so it can't tell which server to remove. Nothing was removed."
         Write-Host "Set SWITCHBOARD_BASE to the server's folder and run it again. The usual one is $RealBase"
         exit 1
     }
     # Beside another server, when no logon task starts this one or when the usual folder has a server too: settings,
     # keys and the helper are for the whole PC, so they stay.
-    $beside = $Base.TrimEnd('\') -ne $RealBase.TrimEnd('\') -and
+    $beside = (-not $IsRealBase) -and
         ((Test-Path (Join-Path $RealBase 'app\server\server.py')) -or -not @($Tasks | Where-Object { Task-Here $_ }).Count)
     # The list of what is outside this folder (server\leftovers.py, the one the installer uses too), where a run
     # that was stopped halfway finds it again.
@@ -458,7 +489,7 @@ function Uninstall {
     }
     # (the real folder is Switchboard's alone, the app's cache and logs included; one named in SWITCHBOARD_BASE may
     # have been there before)
-    $mine = if ($Base.TrimEnd('\') -eq $RealBase.TrimEnd('\')) { @('*') } else { $BaseNames }
+    $mine = if ($IsRealBase) { @('*') } else { $BaseNames }
     $go = @(Get-ChildItem -Force $Base -ErrorAction SilentlyContinue | ForEach-Object { $_.Name } |
         Where-Object { $n = $_; ($mine | Where-Object { $n -like $_ }) -and -not ($keep | Where-Object { $n -like $_ }) })
     if ($go.Count) { Remove-Names $go }

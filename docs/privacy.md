@@ -90,7 +90,7 @@ A paired phone keeps these in the app. The phone apps that pair are not released
 | A task sent to Auto and its folder, and each computer's ID, display name, system, processor, graphics card, memory, tools, connected phones, up to 40 repo folders, how many chats are working, and what you wrote that it can do | Claude, on your own plan | Only with **Let Claude choose a computer for Auto** on |
 | What an unused command is doing, or a chat's scheduled task, last messages and recent tool errors | Claude, on your own plan | Only with **Check unused commands and scheduled tasks** on, at most once a day per chat for each kind of check |
 | A condensed copy of a chat | Claude, on your own plan | When you use **Start fresh**, **Continue** or **Compact into one chat**, which write a summary |
-| Encrypted traffic between two of your computers | The relay | Only with device keys, a relay set, and no direct path between the two |
+| Device IDs, network addresses, timing, traffic volume and encrypted traffic the relay carries | The relay operator | With device keys and a relay enabled. Devices can contact the relay even while their data travels directly. |
 
 The four switches are in **Settings**, **AI and agent settings**, and use Haiku. Summaries use Opus, or
 Sonnet if you pick it. All of them run Claude Code on your own computers, on your own plan.
@@ -132,8 +132,8 @@ computer stops answering by address. See [Connections](concepts/connections.md).
 
 ### A relay
 
-A relay is a small server that passes traffic between two of your devices when they can't reach each other
-directly. It is used only with device keys, and only when one is set. It can't read the traffic. It can see:
+A relay helps devices find each other. It can carry encrypted traffic while they connect and when a direct
+path is unavailable. A direct path can still leave a connection to the relay open. Its operator can see
 
 - Which device ids talk to each other. An id is the public half of a device key.
 - The network address each device connects from.
@@ -141,8 +141,7 @@ directly. It is used only with device keys, and only when one is set. It can't r
 
 It can't see your chats, your files, your terminals or the names of your computers, and it can't connect to
 your home computer itself. While a short pairing code is live, the relay also sees the meeting point worked out
-from that code. That value is slow to compute, so nobody can work back from it to the code within the code's ten
-minutes.
+from that code. Keep the code and pairing link private.
 
 For keyed connections, Switchboard contacts only the relay it is given and uses no lookup service to find your
 computers. You can run the relay yourself. See

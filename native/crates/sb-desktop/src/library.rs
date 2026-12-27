@@ -124,7 +124,6 @@ pub fn secret_command(os: Option<&str>, tool: &str, name: &str) -> String {
 }
 
 /// The keychain item the agent reads a tool's secrets from (agent/sb.py KEY_SERVICE, account "tool/NAME").
-#[cfg(target_os = "macos")]
 const KEY_SERVICE: &str = "switchboard-library";
 
 /// A machine name as the server takes it: 1 to 32 lowercase letters or digits (agent/sb.py MACHINE_RE).
@@ -234,7 +233,97 @@ fn keychain_set(tool: &str, name: &str, value: String) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
+pub fn local_keys(name: &str, os: Option<&str>) -> bool {
+    if cfg!(target_os = "macos") {
+        return this_mac().is_some_and(|h| is_this_mac(name, os, h));
+    }
+    let platform = if cfg!(windows) { "windows" } else { "linux" };
+    os == Some(platform) && key_machine().as_deref() == Some(name)
+}
+
+fn key_machine() -> Option<String> {
+    if cfg!(target_os = "macos") {
+        return this_mac().map(str::to_owned);
+    }
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?;
+    let dir = std::env::var_os("SB_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(home).join(".claude/switchboard"));
+    let text = std::fs::read_to_string(dir.join("agent.json")).ok()?;
+    let v = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+    v["machine"].as_str().filter(|n| valid_machine(n)).map(str::to_owned)
+}
+
+#[cfg(target_os = "linux")]
+fn keychain_set(tool: &str, name: &str, value: String) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    check_secret_value(&value)?;
+    let account = format!("{tool}/{name}");
+    let error = "Could not save the key. Install libsecret-tools and unlock the desktop keyring.";
+    let mut child = sb_core::quiet::command("/usr/bin/secret-tool")
+        .args(["store", "--label", &format!("Switchboard {account}"), "service", KEY_SERVICE, "account", &account])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| error)?;
+    let wrote = child.stdin.take().is_some_and(|mut pipe| pipe.write_all(value.as_bytes()).is_ok());
+    if child.wait().is_ok_and(|s| s.success()) && wrote { Ok(()) } else { Err(error.into()) }
+}
+
+#[cfg(windows)]
+fn keychain_set(tool: &str, name: &str, value: String) -> Result<(), String> {
+    check_secret_value(&value)?;
+    if value.len() > 2560 {
+        return Err("Credential Manager accepts at most 2,560 characters.".into());
+    }
+    // CREDENTIALW, matching WinCredentials in sb.py. Generic credentials store the UTF-8 bytes.
+    #[repr(C)]
+    struct Credential {
+        flags: u32,
+        kind: u32,
+        target: *const u16,
+        comment: *const u16,
+        written: [u32; 2],
+        size: u32,
+        blob: *const u8,
+        persist: u32,
+        count: u32,
+        attrs: *const core::ffi::c_void,
+        alias: *const u16,
+        user: *const u16,
+    }
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn CredWriteW(item: *const Credential, flags: u32) -> i32;
+    }
+    let wide = |s: String| s.encode_utf16().chain([0]).collect::<Vec<_>>();
+    let target = wide(format!("{KEY_SERVICE}:{tool}/{name}"));
+    let user = wide(format!("{tool}/{name}"));
+    let item = Credential {
+        flags: 0,
+        kind: 1,
+        target: target.as_ptr(),
+        comment: std::ptr::null(),
+        written: [0; 2],
+        size: value.len() as u32,
+        blob: value.as_ptr(),
+        persist: 2,
+        count: 0,
+        attrs: std::ptr::null(),
+        alias: std::ptr::null(),
+        user: user.as_ptr(),
+    };
+    // SAFETY: both terminated wide strings and the bounded blob live through this synchronous call.
+    if unsafe { CredWriteW(&item, 0) } != 0 {
+        Ok(())
+    } else {
+        Err("Windows Credential Manager could not save this key.".into())
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn keychain_set(_: &str, _: &str, _: String) -> Result<(), String> {
     Err("This window can save keys only on a Mac. Use the terminal command shown for other computers.".into())
 }
@@ -258,7 +347,7 @@ impl AppState {
                     Ok(l) => {
                         st.lib_shown = seq;
                         // Keys saved on this Mac are forgotten once the server no longer lists them as missing here.
-                        if let Some(mine) = this_mac().and_then(|h| l.machines.get(h)) {
+                        if let Some(mine) = key_machine().and_then(|h| l.machines.get(&h)) {
                             st.lib_keys_here.retain(|k| {
                                 k.split_once('/').is_some_and(|(t, n)| {
                                     mine.get(t).is_some_and(|x| x.missing_secrets.iter().any(|m| m == n))
@@ -486,7 +575,7 @@ impl AppState {
                 st.lib_busy.remove(&busy);
                 if res.is_ok() {
                     st.lib_keys_here.insert(format!("{t}/{n}"));
-                    st.toast(format!("Saved {n} in this Mac's keychain"), None, false, cx);
+                    st.toast(format!("Saved {n} on this computer"), None, false, cx);
                     st.load_library(cx);
                 }
                 cx.defer(move |cx| done(res, cx));

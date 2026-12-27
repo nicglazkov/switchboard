@@ -3,6 +3,7 @@ that newer versions take, and then nothing in the file runs."""
 import ast
 import re
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 
@@ -34,6 +35,7 @@ def new_only(source):
 
 
 class OldPythonTest(unittest.TestCase):
+    @unittest.skipIf(sys.version_info < (3, 12), 'this Python refuses them by itself')
     def test_the_check_finds_them(self):
         for s in (r'''f"{a or 'it\'s'}"''', '''f'{a['b']}' ''', '''f"{a or '#'}"'''):
             self.assertEqual(new_only(s), [1], s)
@@ -46,7 +48,8 @@ class OldPythonTest(unittest.TestCase):
                 with self.subTest(str(p.relative_to(ROOT))):
                     source = p.read_text(encoding='utf-8')
                     ast.parse(source, feature_version=(3, 9))
-                    self.assertEqual(new_only(source), [])
+                    if sys.version_info >= (3, 12):  # (an older one refused it already, and says a wrong place for what is inside {})
+                        self.assertEqual(new_only(source), [])
 
     @unittest.skipUnless(Path('/usr/bin/xcode-select').exists(), "only a Mac has Apple's Python")
     def test_apples_python_reads_the_helper(self):

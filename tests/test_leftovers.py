@@ -73,10 +73,8 @@ class Home(scripts.Installs):
         (self.bin / 'switchboard-node').chmod(0o755)
 
     def files(self):
-        # Until #680 is done: Apple's own Python keeps compiled copies of our programs here, and uninstall leaves them.
-        apple = self.home / 'Library' / 'Caches' / 'com.apple.python'
         return sorted(str(p.relative_to(self.home)) for p in self.home.rglob('*')
-                      if (not p.is_dir() or p.is_symlink()) and apple not in p.parents)
+                      if not p.is_dir() or p.is_symlink())
 
     def uninstall(self, *args, **env):
         return self.run_script(self.bin / 'switchboard', 'uninstall', *args, **env)
@@ -93,6 +91,22 @@ else:
 
 
 class WholeTest(Home):
+    def test_uninstall_cleans_only_switchboard_apple_python_cache(self):
+        self.laid_out(system='Darwin')
+        base = self.home / 'Library' / 'Caches' / 'com.apple.python'
+        h = str(self.home).lstrip('/')
+        sb_srv = base / h / '.local/share/switchboard/app/server/server.pyc'
+        sb_hlp = base / h / '.claude/switchboard/sb.pyc'
+        other = base / 'Users/someone/other-tool/app.pyc'
+        for p in (sb_srv, sb_hlp, other):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b'pyc')
+        code, out = self.uninstall('--yes')
+        self.assertEqual(code, 0, out)
+        self.assertFalse(sb_srv.exists(), 'server pycache under com.apple.python removed')
+        self.assertFalse(sb_hlp.exists(), 'helper pycache under com.apple.python removed')
+        self.assertTrue(other.exists(), 'unrelated user pycache untouched')
+
     def test_purge_leaves_only_what_is_the_persons_own_and_names_it(self):
         self.put('.claude/settings.json', text='{"model": "opus"}')
         self.put('.claude/CLAUDE.md', text='# Mine\n')
@@ -694,6 +708,17 @@ class WindowsTest(unittest.TestCase):
         code, out, calls = self.ps(self.real, '--purge', '--yes', custom=False)
         self.assertTrue(f.exists(), out)
         self.assertRegex(out, r'home-backup  backups of the home computer')
+
+    def test_uninstall_through_link_to_usual_folder_is_not_treated_as_second_server(self):
+        # Reaching the usual folder via a symlink/junction (even with by-hand.txt) is still the usual server (#519)
+        (self.real / 'by-hand.txt').write_text('x')
+        link = self.tmp / 'link-to-usual'
+        os.symlink(self.real, link, target_is_directory=True)
+        code, out, calls = self.ps(link, '--purge', '--yes', custom=False)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn('other Switchboard uses them', out)
+        self.assertFalse((self.me / '.config/switchboard/server.json').exists(), out)
+        self.assertFalse((self.me / '.claude/switchboard/sb.py').exists(), out)
 
     def test_the_real_one_goes_whole(self):
         code, out, calls = self.ps(self.real, '--purge', '--yes', custom=False)

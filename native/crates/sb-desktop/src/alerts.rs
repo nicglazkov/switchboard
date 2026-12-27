@@ -83,6 +83,49 @@ impl Alerts {
     }
 }
 
+/// A chat can report completion to its sender. Only a real prompt can need a person then.
+pub fn for_person(kind: &str, sent: bool, needs: bool) -> bool {
+    match kind {
+        "ask" => !sent || needs,
+        "finished" => !sent,
+        _ => false,
+    }
+}
+
+pub fn session_link(url: &str) -> Option<String> {
+    let (machine, sid) = url.strip_prefix("switchboard://session/")?.split_once('/')?;
+    if [machine, sid].iter().any(|part| {
+        part.is_empty()
+            || part.len() > 128
+            || !part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    }) {
+        return None;
+    }
+    Some(format!("{machine}:{sid}"))
+}
+
+#[cfg(test)]
+#[test]
+fn messages_between_chats_stay_quiet() {
+    assert!(!for_person("finished", true, false));
+    assert!(!for_person("ask", true, false));
+    assert!(!for_person("message", false, true));
+    assert!(for_person("ask", true, true));
+    assert!(for_person("finished", false, false));
+}
+
+#[cfg(test)]
+#[test]
+fn only_chat_links_target_a_tab() {
+    let sid = "00000000-0000-0000-0000-000000000001";
+    assert_eq!(session_link(&format!("switchboard://session/a/{sid}")), Some(format!("a:{sid}")));
+    assert_eq!(session_link("switchboard://session/work-1/s_2"), Some("work-1:s_2".into()));
+    assert_eq!(session_link("switchboard://session/work/../x"), None);
+    assert_eq!(session_link("switchboard://session/work/x?resume=1"), None);
+    assert_eq!(session_link("switchboard://pair/1"), None);
+    assert_eq!(session_link(&format!("switchboard://session/a/{sid}/more")), None);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

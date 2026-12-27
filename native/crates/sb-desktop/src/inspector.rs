@@ -2,7 +2,7 @@
 //! (its width set by a drag handle and saved), floating on narrow ones, and on the right of the Archive sheet.
 
 use gpui::{
-    AnyElement, ClickEvent, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
+    AnyElement, ClickEvent, Context, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, prelude::*, px, relative,
 };
 use sb_core::actions::{self as acts, Action, ActionId, Pick};
@@ -461,6 +461,7 @@ impl BoardView {
             .child(self.ins_choice(c, s, offline))
             .child(self.ins_places(c, s, offline))
             .child(self.ins_facts(c, s))
+            .children(self.ins_project_notes(c, s))
             .when(!s.is_acp(), |d| d.child(self.ins_flags(c, s)))
             // (tools, Chrome and computer use are Claude Code's)
             .children(self.ins_tools(c, s).filter(|_| s.is_claude()))
@@ -939,6 +940,9 @@ impl BoardView {
         let k = s.key.clone();
         let chips = s.chips(true);
         div()
+            .when(s.codex_tools_missing, |d| {
+                d.child(ui::wrap("Switchboard tools are missing. Update Codex and reopen this chat.").text_color(t.bad))
+            })
             .mt(px(16.))
             .flex()
             .flex_col()
@@ -1855,6 +1859,175 @@ impl BoardView {
                 None => {}
             }))
             .into_any_element()
+    }
+
+    /// Fetch read-only project notes from other computers for this chat's project (#223).
+    pub(crate) fn load_project_notes(&mut self, key: String, machine: String, sid: String, cx: &mut Context<Self>) {
+        self.proj_notes = Some((key.clone(), None));
+        let core = self.app.read(cx).core.clone();
+        cx.spawn(async move |this, cx| {
+            let (m2, s2) = (machine.clone(), sid.clone());
+            let res = cx.background_executor().spawn(async move { core.project_notes(&m2, &s2) }).await;
+            let _ = this.update(cx, |v, cx| {
+                if v.proj_notes.as_ref().is_some_and(|(k, _)| k == &key) {
+                    v.proj_notes = Some((key, Some(res.map_err(|e| e.to_string()))));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Read-only project notes kept by agents on other computers for this chat's project (#223).
+    fn ins_project_notes(&self, c: &Ctx, s: &Session) -> Option<AnyElement> {
+        if (s.project.is_empty() && s.folder.is_empty()) || c.app.snap.machines.len() <= 1 {
+            return None;
+        }
+        let t = c.t;
+        let project = if s.project.is_empty() { s.folder_short.as_str() } else { s.project.as_str() };
+        let cur = self.proj_notes.as_ref().filter(|(k, _)| k == &s.key);
+        let key_ref = s.key.clone();
+        let mach_ref = s.machine.clone();
+        let sid_ref = s.sid.clone();
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .child(
+                div().flex().items_center().gap(px(6.)).child(ui::lbl("Notes on other computers", t.label)).child(
+                    div()
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(t.bg2)
+                        .text_size(px(10.5))
+                        .text_color(t.faint)
+                        .child("Read-only"),
+                ),
+            )
+            .child(ui::ghost(&t, "ins-pnotes-refresh", Some("Refresh"), None).on_click(c.cx.listener(
+                move |this, _: &ClickEvent, _, cx| {
+                    this.load_project_notes(key_ref.clone(), mach_ref.clone(), sid_ref.clone(), cx);
+                    cx.notify();
+                },
+            )));
+
+        let body: AnyElement = match cur {
+            None | Some((_, None)) => div()
+                .text_size(px(12.))
+                .text_color(t.faint)
+                .child(format!("Checking other computers for {project} notes..."))
+                .into_any_element(),
+            Some((_, Some(Err(e)))) => div()
+                .text_size(px(12.))
+                .text_color(t.bad)
+                .child(ui::wrap(format!("Couldn't check other computers: {e}")))
+                .into_any_element(),
+            Some((_, Some(Ok(data)))) => {
+                let mut col = div().flex().flex_col().gap(px(8.));
+                if data.notes.is_empty() {
+                    col = col.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(t.dim)
+                            .child(format!("No notes for {project} on other online computers.")),
+                    );
+                } else {
+                    for note in &data.notes {
+                        let nk = format!("{}:{}:{}", note.machine, note.agent, note.name);
+                        let open = self.proj_notes_open.contains(&nk);
+                        let nk_click = nk.clone();
+                        let preview = note.text.as_deref().map(|txt| {
+                            if open || txt.chars().count() <= 240 {
+                                txt.to_string()
+                            } else {
+                                let short: String = txt.chars().take(240).collect();
+                                format!("{short}...")
+                            }
+                        });
+                        let long = note.text.as_deref().is_some_and(|txt| txt.chars().count() > 240);
+                        let mut card = div()
+                            .p(px(10.))
+                            .rounded(px(ui::R_CTRL))
+                            .border_1()
+                            .border_color(t.line)
+                            .bg(t.bg)
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(ui::state_pill(&t, &note.label, t.accent))
+                                    .child(ui::state_pill(&t, &note.agent_label, t.dim))
+                                    .child(
+                                        ui::line(note.name.clone())
+                                            .font_family(NUM)
+                                            .text_size(px(11.5))
+                                            .text_color(t.ink),
+                                    ),
+                            );
+                        if let Some(why) = &note.refused {
+                            card = card.child(
+                                div().text_size(px(11.5)).text_color(t.bad).child(ui::wrap(format!("Hidden: {why}"))),
+                            );
+                        } else if let Some(txt) = preview {
+                            card = card.child(
+                                div()
+                                    .text_size(px(12.))
+                                    .line_height(relative(1.45))
+                                    .text_color(t.ink2)
+                                    .child(ui::wrap(txt)),
+                            );
+                            if long {
+                                card = card.child(
+                                    div()
+                                        .id(SharedString::from(format!("ins-pnote-toggle-{nk}")))
+                                        .cursor_pointer()
+                                        .text_size(px(11.5))
+                                        .text_color(t.accent)
+                                        .child(if open { "Show less" } else { "Show more" })
+                                        .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                            if !this.proj_notes_open.remove(&nk_click) {
+                                                this.proj_notes_open.insert(nk_click.clone());
+                                            }
+                                            cx.notify();
+                                        })),
+                                );
+                            }
+                        }
+                        col = col.child(card);
+                    }
+                }
+                for sk in data.offline.iter().chain(&data.unsupported) {
+                    col = col.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(t.faint)
+                            .child(format!("Couldn't check {} ({}).", sk.label, sk.reason)),
+                    );
+                }
+                col.into_any_element()
+            }
+        };
+
+        Some(
+            div()
+                .mt(px(16.))
+                .pt(px(12.))
+                .border_t_1()
+                .border_color(t.rule)
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(header)
+                .child(body)
+                .into_any_element(),
+        )
     }
 }
 

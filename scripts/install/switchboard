@@ -5,6 +5,7 @@
 # install-server.sh puts this in ~/.local/bin. It works the same whichever way the server runs:
 # systemd user services (Linux), LaunchAgents (macOS), or plain background processes (a machine with neither).
 set -uo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 
 SHARE="$HOME/.local/share/switchboard"
 APP="$SHARE/app"
@@ -115,7 +116,7 @@ load_agent() {  # $1 = uid, $2 = label, $3 = plist
 # gives it 20 seconds before it kills it, so each one that isn't gone is looked at again for a little longer than that.
 # Apple doesn't promise what `launchctl print` writes: a part it doesn't clearly call running by then is started too.
 start_missing() {  # $1 = uid
-  local left="$PARTS" looks="${SWITCHBOARD_SETTLE:-25}" i p f next said rc
+  local left="$PARTS" looks="${SWITCHBOARD_SETTLE:-25}" i p f next said rc bad=0
   for i in $(seq 0 "$looks"); do
     [ "$i" = 0 ] || sleep "${SWITCHBOARD_RETRY_SLEEP:-1}"
     next=""
@@ -128,27 +129,33 @@ start_missing() {  # $1 = uid
         if printf '%s\n' "$said" | grep '^[[:space:]]*state = running$' >/dev/null; then continue; fi
       fi
       launchctl bootout "gui/$1/$(label "$p")" 2>/dev/null
-      load_agent "$1" "$(label "$p")" "$f"
+      load_agent "$1" "$(label "$p")" "$f" || bad=1
     done
     left="$next"
-    [ -n "$left" ] || return 0
+    [ -n "$left" ] || return "$bad"
   done
+  return "$bad"
 }
 
 start() {  # --missing: start only the parts that don't run (selfupdate.py, after an installer that failed)
-  local verb=restart; [ "${1:-}" = --missing ] && verb=start
+  local verb=restart rc=0; [ "${1:-}" = --missing ] && verb=start
   case "$(mode)" in
     systemd) for p in $PARTS; do
-               [ -f "$HOME/.config/systemd/user/$(unit "$p").service" ] && systemctl --user "$verb" "$(unit "$p")"
-             done ;;
+               local u; u=$(unit "$p")
+               if [ -f "$HOME/.config/systemd/user/$u.service" ]; then
+                 systemctl --user "$verb" "$u" || { echo "switchboard: could not start $u" >&2; rc=1; }
+               fi
+             done
+             return "$rc" ;;
     launchd) local uid; uid=$(id -u)
              [ "$verb" = restart ] || { start_missing "$uid"; return; }
              for p in $PARTS; do
                local f="$HOME/Library/LaunchAgents/$(label "$p").plist"
                [ -f "$f" ] || continue
                launchctl bootout "gui/$uid/$(label "$p")" 2>/dev/null
-               load_agent "$uid" "$(label "$p")" "$f"
-             done ;;
+               load_agent "$uid" "$(label "$p")" "$f" || rc=1
+             done
+             return "$rc" ;;
     plain)   mkdir -p "$RUN" "$LOGS"
              [ -f "$SHARE/env" ] && . "$SHARE/env"
              # (with --missing, one told to stop may still be on its way out: looked at again, as in start_missing)
@@ -473,6 +480,7 @@ EOF
   for d in app app.old app.new downloads downloads.new downloads.old update env env.new no-service install.lock; do rm -rf "${SHARE:?}/$d"; done
   # (what an update that was killed can leave)
   rm -rf "${SHARE:?}/app.gone" "${SHARE:?}"/app.bad* "${SHARE:?}"/python.bad* "$BIN/switchboard-hub.new" "$BIN/switchboard-hub.old.new" "$BIN/switchboard.new"
+  clean_apple_pycache
   removed "the switchboard command"
 
   # 5. the list, while there is still a terminal to print it in
@@ -508,6 +516,24 @@ EOF
   if [ "$purge" = 1 ] && [ "$had_keys" = 1 ] && [ ! -f "$CFG/device.key" ] && [ ! -f "$SHARE/paired.json" ]; then
     echo "This computer's key and its list of paired devices are removed: every device that was paired with this computer will need to pair again."
   fi
+}
+clean_apple_pycache() {  # #680: Apple's Python 3.9 cached bytecode for our own paths only; never touch other programs
+  local base="$HOME/Library/Caches/com.apple.python" h real sub d
+  [ -d "$base" ] || return 0
+  real=$(cd "$HOME" 2>/dev/null && pwd -P || printf '%s' "$HOME")
+  for h in "$HOME" "$real"; do
+    for sub in ".local/share/switchboard" ".claude/switchboard"; do
+      d="$base$h/$sub"
+      [ -e "$d" ] || continue
+      rm -rf "$d"
+      d="${d%/*}"
+      while [ "$d" != "$base" ] && [ "${d#"$base"/}" != "$d" ]; do
+        rmdir "$d" 2>/dev/null || break
+        d="${d%/*}"
+      done
+    done
+  done
+  rmdir "$base" 2>/dev/null || true
 }
 uninstall_hub() {
   rm -f "$BIN/switchboard-hub" "$BIN/switchboard-hub.old"

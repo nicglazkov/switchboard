@@ -44,7 +44,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-/// The relay this build uses when nothing else names one. Empty: none.
+/// The relay this build offers for explicit selection. Empty: unavailable.
 pub const BUILT_IN_RELAY: &str = match option_env!("SB_RELAY_DEFAULT") {
     Some(r) => r,
     None => "",
@@ -741,6 +741,8 @@ pub struct Shared {
     runtime: RwLock<Option<Arc<Runtime>>>,
     /// Held while keys are started, stopped or paired, so those never overlap.
     busy: tokio::sync::Mutex<()>,
+    // A short code has its own endpoint, independent of runtime restarts.
+    code_endpoints: Mutex<Vec<std::sync::Weak<LinkEndpoint>>>,
     /// Set by `shutdown`: nothing here starts again after it.
     over: std::sync::atomic::AtomicBool,
     reload: tokio::sync::Notify,
@@ -867,12 +869,13 @@ impl Shared {
             kit,
             places,
             ports,
-            env_relay,
-            built_in: built_in.to_string(),
+            env_relay: env_relay.filter(|s| !s.trim().is_empty()),
+            built_in: built_in.trim().to_string(),
             clock: Clock::default(),
             clocks: Clocks::default(),
             runtime: RwLock::new(None),
             busy: tokio::sync::Mutex::new(()),
+            code_endpoints: Mutex::default(),
             over: std::sync::atomic::AtomicBool::new(false),
             reload: tokio::sync::Notify::new(),
             lock: Mutex::new(None),
@@ -933,11 +936,17 @@ impl Shared {
     }
 
     fn relay_for(&self, cfg: Option<&NodeConfig>, home: Option<&HomeConfig>) -> (Option<String>, &'static str) {
+        // A bundled relay is an option, never permission to contact it.
+        match cfg.and_then(|c| c.relay.as_deref()) {
+            Some("tailscale") => return (None, "tailscale"),
+            Some("same_network") => return (None, "same_network"),
+            _ => {}
+        }
         resolve_relay(
             self.env_relay.as_deref(),
             cfg.and_then(|c| c.relay.as_deref()),
             home.and_then(|h| h.relay.as_deref()),
-            &self.built_in,
+            "",
         )
     }
 
@@ -1098,6 +1107,12 @@ impl Shared {
 
     async fn stop(&self) {
         self.forget_kept();
+        let codes = std::mem::take(&mut *inside(&self.code_endpoints));
+        for code in codes {
+            if let Some(ep) = code.upgrade() {
+                ep.close().await;
+            }
+        }
         if let Some(h) = self.runtime().as_ref().and_then(|rt| rt.home.as_ref()) {
             end_codes(&h.offers);
         }
@@ -1175,7 +1190,7 @@ impl Shared {
             _ => None,
         };
         let relay = self.relay_for(cfg.as_ref(), home);
-        let print = print_of(&role, &relay.0);
+        let print = format!("{} {}", print_of(&role, &relay.0), relay.1);
         let mut was_on = false;
         if let Some(rt) = self.runtime() {
             let ended = rt.ep.ended();
@@ -1717,6 +1732,7 @@ impl Shared {
 
     /// A new short code and link, good for ten minutes.
     pub async fn pair_new(self: &Arc<Shared>) -> Result<PairNew, Refusal> {
+        let _busy = self.busy.lock().await;
         if self.kit.frozen() {
             return Err(Refusal::new("moving", home::MOVING));
         }
@@ -1764,6 +1780,10 @@ impl Shared {
             return Err("the relay didn't answer".into());
         }
         if let Some(home) = &rt.home {
+            let mut codes = inside(&self.code_endpoints);
+            codes.retain(|c| c.strong_count() > 0);
+            codes.push(Arc::downgrade(&ep));
+            drop(codes);
             self.answer_code(ep, home.offers.clone(), code, until);
         }
         Ok(())
@@ -2579,7 +2599,7 @@ impl Shared {
         let own = self.relay_for(Some(&cfg), cfg.home.as_ref()).0;
         let (peer, secret) = match input {
             PairInput::Link(link) => {
-                let relay = link.relay.clone().or(own);
+                let relay = if cfg.relay.is_some() || self.env_relay.is_some() { own } else { link.relay.clone() };
                 (Peer { id: link.home, relay, addrs: addrs.clone() }, Secret::from(&link))
             }
             PairInput::Code(code) => {
@@ -2674,15 +2694,58 @@ impl Shared {
         Ok(welcome)
     }
 
-    /// Sets, or with None clears, the relay in node.json.
-    pub fn set_relay(&self, url: Option<&str>) -> Result<(), String> {
-        if let Some(u) = url
-            && !valid_relay(u)
-        {
-            return Err(format!("{u} isn't a relay address. It should look like https://relay.example.com"));
+    fn offered_relay(&self) -> Option<&str> {
+        let url = self.built_in.as_str();
+        (url.starts_with("https://") && sb_link::endpoint::can_use_relay(url)).then_some(url)
+    }
+
+    pub fn connection(&self) -> Value {
+        let cfg = self.config();
+        let (url, source) = self.relay_for(cfg.as_ref(), cfg.as_ref().and_then(|c| c.home.as_ref()));
+        let method = match url.as_deref() {
+            Some(u) if Some(u) == self.offered_relay() => "switchboard",
+            Some(_) => "custom",
+            None if source == "tailscale" => "tailscale",
+            None => "same_network",
+        };
+        json!({"ok": true, "method": method, "url": url, "source": source,
+               "available": self.offered_relay().is_some(),
+               "active": self.runtime().is_some_and(|rt| rt.relay.0 == url)})
+    }
+
+    pub async fn change_connection(&self, url: Option<&str>) -> Result<(), String> {
+        let _busy = self.busy.lock().await;
+        let before = self.config();
+        let old = self.relay_for(before.as_ref(), before.as_ref().and_then(|c| c.home.as_ref()));
+        self.set_relay(url)?;
+        let new = self.relay_for(self.config().as_ref(), None);
+        if old != new || self.runtime().is_some_and(|rt| rt.relay != new) {
+            self.stop().await;
         }
-        let mut cfg = self.config().unwrap_or_default();
-        cfg.relay = url.map(str::to_string);
+        self.reload.notify_one();
+        Ok(())
+    }
+
+    /// Explicit direct choices must override even the relay remembered at pairing.
+    pub fn set_relay(&self, url: Option<&str>) -> Result<(), String> {
+        if self.env_relay.is_some() {
+            return Err("Remove SWITCHBOARD_RELAY from the helper's startup settings first.".into());
+        }
+        let value = match url {
+            None | Some("same_network") => "same_network",
+            Some("tailscale") => "tailscale",
+            Some("switchboard") => self.offered_relay().ok_or_else(|| {
+                "Switchboard relay isn't available yet. Use Tailscale or connect on the same network.".to_string()
+            })?,
+            Some(u) if sb_link::endpoint::can_use_relay(u) => u,
+            _ => return Err("Enter a relay address such as https://relay.example.com.".into()),
+        };
+        let mut cfg = match self.config() {
+            Some(c) => c,
+            None if !self.places.config.exists() => NodeConfig::default(),
+            None => return Err("Couldn't read the helper settings. Check node.json and try again.".into()),
+        };
+        cfg.relay = Some(value.to_string());
         crate::save_to(&self.places.config, &cfg).map_err(|e| format!("The settings couldn't be saved ({e})."))?;
         self.reload.notify_one();
         Ok(())
@@ -2739,6 +2802,9 @@ impl Shared {
         let mut away = None;
         let mut forwarders = vec![];
         if let Some(m) = &rt.member {
+            if self.roster().is_some_and(|r| r.body.relay != relay.url) {
+                problems.push("Home changed its relay. Check Settings > Connections on both computers.".into());
+            }
             let s = m.tunnel.status();
             if !s.connected {
                 match &s.error {

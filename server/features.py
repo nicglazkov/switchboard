@@ -8,22 +8,29 @@ import json, math, os, re, threading, time, traceback, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import activity as activity_mod
 import budget as budget_mod
 import changes as changes_mod
 import chatnames
 from fleet import ACCOUNT_DEFAULT
 import durable
+import failover as failover_mod
 import flags as flags_mod
 import fleet as fleet_mod
 import later as later_mod
+import limit_switch as limit_switch_mod
 import library as library_mod
+import master as master_mod
 import nodes as nodes_mod
+import prep as prep_mod
 import projects as projects_mod
 import senttasks
 import serverctl
 import sleep as sleep_mod
 import subchats as subchats_mod
+import syncfiles as syncfiles_mod
 import todo as todo_mod
+import workspace as workspace_mod
 
 SID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 LIVE = ('idle', 'busy', 'waiting')  # a background session that is running (stopped ones report 'stopped' or nothing)
@@ -361,7 +368,8 @@ class Reaper:
 
         def chats(ks):  # anything else (an older key, a tab still starting) is left out, not the whole list
             ms = [re.fullmatch(r'([a-z0-9]{1,32})[:/]([0-9a-f-]{36})', k) for k in ks if isinstance(k, str)]
-            return [f'{m.group(1)}/{m.group(2)}' for m in ms if m]
+            master = getattr(getattr(self.app, 'feat', None), 'master', None)
+            return [f'{m.group(1)}/{m.group(2)}' for m in ms if m and not (master and master.is_worker(f'{m.group(1)}/{m.group(2)}'))]
         out = chats(keys)
         with self.lock:
             now = self.app.clock()
@@ -1121,14 +1129,15 @@ class Reaper:
             self.auto_marks(items, snap, now)
         except Exception:
             pass  # unmarked, a chat is offered for a click: the safe side
-        live ={(m['name'], s.get('sid')): s for m in self.app.fleet.snapshot()['machines']
-                for s in (m.get('sessions') or []) + (m.get('replaced') or [])}
+        entries = self.entries()
+        live = ({(m['name'], s.get('sid')): s for m in (snap if snap is not None else self.app.fleet.snapshot())['machines']
+                 for s in (m.get('sessions') or []) + (m.get('replaced') or [])} if entries else {})
         stopped, shown = [], set()
         try:  # a chat Claude started that the lists leave out is not named here either
             hide = self.app.feat.started.hider()
         except Exception:
             hide = lambda k, s=None: False
-        for r in reversed(self.entries()):
+        for r in reversed(entries):
             k = (r.get('machine'), r.get('sid'))
             if r.get('error') or r.get('dry_run') or not r.get('sid') or k in shown or now - (r.get('at') or 0) > STOPPED_SHOW:
                 continue
@@ -1263,6 +1272,43 @@ def repo_key(cwd):
 
 def ck(machine, sid):
     return f'{machine}/{sid}'
+
+
+CHAT_EMOJI = ('📚', '🧩', '🪴', '🛠️', '🎨', '🚲', '📌', '🔎')
+
+
+class ChatIcons:
+    def __init__(self, path):
+        self.path, self.lock = path, threading.Lock()
+        self.art = {}
+
+    def choose(self, root, others, emoji):
+        with self.lock:
+            data = jload(self.path, {})
+            if durable.broken(self.path):
+                raise OSError('Chat icons could not be read. Restore the saved icons and try again.')
+            for sid in others:
+                data.pop(sid, None)
+            if emoji:
+                data[root] = emoji
+            else:
+                data.pop(root, None)
+            jsave(self.path, data)
+
+    def decorate(self, snap):
+        data = jload(self.path, {})
+        for m in snap['machines']:
+            for s in m.get('sessions') or []:
+                root = s.get('thread') or s.get('sid') or ''
+                png = s.pop('project_png', None)
+                fallback = '◇○□△⬡✧◐▤'[sum(str(root).encode()) % 8]
+                with self.lock:
+                    if root and root not in self.art and isinstance(png, str) and len(png) <= 16384 and png.startswith('89504e470d0a1a0a'):
+                        if len(self.art) >= 512:
+                            self.art.pop(next(iter(self.art)))
+                        self.art[root] = png
+                    art = self.art.get(root, fallback)
+                s['chat_icon'] = data.get(root) or data.get(s.get('sid')) or art
 
 
 class Stars:
@@ -1978,10 +2024,11 @@ def clean_why(s):
     return s if s[-1] in '.!?' else s + '.'
 
 
-def rules_pick(cands, prompt, folder=''):
-    """cands: [(name, label, caps)]. (name, folder, why) by keywords, then a named repo, then free memory."""
+def rules_pick(cands, prompt, folder='', busy=None):
+    """cands: [(name, label, caps)]. (name, folder, why) by keywords, then a named repo, then room (busy chats, free memory)."""
     needs = [k for k, rx in NEED_RE if rx.search(prompt or '')]
     free = lambda c: (c.get('ram_free_gb') if isinstance(c.get('ram_free_gb'), (int, float)) else c.get('ram_gb') or 0)
+    runs = lambda n: (busy or {}).get(n, 0)
 
     def score(item):
         name, _, caps = item
@@ -1989,12 +2036,14 @@ def rules_pick(cands, prompt, folder=''):
         t = caps.get('tools') or {}
         bonus = (('ios' in met and t.get('iphone') == 'connected') or ('android' in met and bool(t.get('adb_devices'))))
         repo = repo_match(caps.get('repos'), folder) if folder else (repos_named(caps.get('repos'), prompt) or [None])[0]
-        return (len(met) + len(extras_hit(caps.get('also'), prompt)), bonus, bool(repo), free(caps)), met, repo
+        return (len(met) + len(extras_hit(caps.get('also'), prompt)), bonus, bool(repo), -runs(name), free(caps)), met, repo
 
     best = max(cands, key=lambda it: score(it)[0])
-    (_, _, _, mem), met, repo = score(best)
+    (_, _, _, neg_busy, mem), met, repo = score(best)
     name, _, caps = best
     also = extras_hit(caps.get('also'), prompt)
+    b = -neg_busy
+    busy_decided = bool(busy) and any(runs(n) > b and free(c) >= mem for n, _, c in cands if n != name)
     if also and not met:
         why = clean_why(f'You said it {also[0][0].lower() + also[0][1:]}') if re.match(r'(?i)(can|has|runs|is)\b', also[0]) else clean_why(f'You noted: {also[0]}')
         return name, (repo or folder or ''), why
@@ -2004,6 +2053,9 @@ def rules_pick(cands, prompt, folder=''):
         why = f'Has {repo.rsplit("/", 1)[-1]} checked out.'
     elif needs:
         why = f'No online computer has {and_join([NEED_NAME[k] for k in needs])}. This one has the most free memory.'
+    elif busy_decided:
+        chats = 'no busy chats' if b == 0 else f'{b} busy chat{"s" if b != 1 else ""}'
+        why = f'Most room right now ({chats}, {mem:g} GB free).' if mem else f'Most room right now ({chats}).'
     else:
         why = f'Most free memory right now ({mem:g} GB).' if mem else 'The only computer online.' if len(cands) == 1 else 'Most free memory right now.'
     return name, (repo or folder or ''), why
@@ -2222,28 +2274,85 @@ class Auto:
             return have[0], f'{self.app._label(have[0])} is the only computer online with Claude in Chrome.'
         return None
 
-    def candidates(self, account=None):
-        """Online machines that share what they can do; with another account named, only those that have it (Auto
-        picks a machine, never an account)."""
+    def _agent_ok(self, m, agent='claude', account=None):
+        """Whether online machine `m` has `agent` installed, enabled and signed in (and `account` when named)."""
+        agent = (agent or 'claude').strip().lower()
+        need_of = self.app._account_need
+        if agent == 'claude':
+            setup = (m.get('agent_setup') or {}).get('claude') or {}
+            if setup.get('here') is False:
+                return False
+            rows = [a for a in (m.get('accounts') or []) if (a.get('agent') or 'claude') == 'claude']
+            if account not in (None, '', ACCOUNT_DEFAULT):
+                row = next((a for a in rows if a.get('id') == account), None)
+                return bool(row) and need_of(row) is None
+            if rows:
+                return any(need_of(a) is None for a in rows)
+            return True
+        if agent == 'codex':
+            feats = m.get('features') or []
+            if 'codex' not in feats:
+                return False
+            if m.get('os') == 'windows' and 'codex_windows' not in feats:
+                return False
+            setup = (m.get('agent_setup') or {}).get('codex') or {}
+            if setup.get('here') is False:
+                return False
+            rows = [a for a in (m.get('accounts') or []) if (a.get('agent') or 'claude') == 'codex']
+            if account:
+                row = next((a for a in rows if a.get('id') == account), None)
+                return bool(row) and need_of(row) is None
+            if rows:
+                return any(need_of(a) is None for a in rows)
+            return bool(setup.get('here') and setup.get('version') and setup.get('signed_in') is True)
+        if agent in fleet_mod.ACP:
+            if not self.app.prefs().get(agent):
+                return False
+            if agent not in (m.get('features') or []):
+                return False
+            info = m.get(agent)
+            return isinstance(info, dict) and info.get('state') == 'ok' and info.get('signed_in') is not False
+        return False
+
+    def candidates(self, account=None, agent=None):
+        """Online machines that share what they can do and can run `agent` (installed and signed in); with an account
+        named, only those that have it ready (Auto picks a machine, never an account)."""
         snap = self.app.fleet.snapshot()
-        has = lambda m: account in (None, ACCOUNT_DEFAULT) or any(a.get('id') == account for a in m.get('accounts') or [])
-        out = [(m['name'], m.get('label') or m['name'], self.caps(m['name'])) for m in snap['machines'] if m.get('online') and has(m)]
+        ag = (agent or 'claude').strip().lower()
+        out = [(m['name'], m.get('label') or m['name'], self.caps(m['name']))
+               for m in snap['machines'] if m.get('online') and self._agent_ok(m, ag, account)]
         return [x for x in out if x[2]], snap
 
-    def _cands(self, account):
-        return self.candidates() if account in (None, ACCOUNT_DEFAULT) else self.candidates(account)
+    def _cands(self, account, agent=None):
+        ag = (agent or 'claude').strip().lower()
+        if account in (None, '', ACCOUNT_DEFAULT) and ag == 'claude':
+            return self.candidates()
+        return self.candidates(account, agent=ag)
 
-    def none_reason(self):
-        return ('Auto is off: no computer shares what it can do yet.' if not self.enabled()
-                else 'No computer Auto can use is online right now.')
+    def none_reason(self, agent=None):
+        if not self.enabled():
+            return 'Auto is off: no computer shares what it can do yet.'
+        ag = (agent or 'claude').strip().lower()
+        if ag != 'claude':
+            word = {'codex': 'Codex', **{k: a['name'] for k, a in fleet_mod.ACP.items()}}.get(ag, ag)
+            if ag in fleet_mod.ACP and not self.app.prefs().get(ag):
+                return f'{word} is turned off in Switchboard.'
+            return f'No online computer Auto can use has {word} ready right now.'
+        return 'No computer Auto can use is online right now.'
 
-    def route(self, prompt, folder='', rules_only=False, chrome=False, chrome_machine=None, account=None):
+    def route(self, prompt, folder='', rules_only=False, chrome=False, chrome_machine=None, account=None, agent=None, codex=False):
         """{'machine', 'label', 'folder', 'create', 'why', 'by'}: Claude's pick when the user turned that on
         (ai_auto_machine), else the rules'; the rules' also when Claude cannot. "ai": False says Claude picks are off. A
         session with Chrome goes to its own Chrome machine (chrome_machine), or the only one that has it."""
         prompt, folder = str(prompt or '')[:8000], str(folder or '').strip().strip('/\\')
-        if chrome:
-            names = None if account in (None, ACCOUNT_DEFAULT) else [n for n, _, _ in self._cands(account)[0]]
+        ag = 'codex' if codex else (agent or 'claude').strip().lower()
+        if ag == 'codex':
+            # Codex work stays within the selected provider; never send its prompt to Claude.
+            rules_only = True
+        if ag not in ('claude', 'codex', *fleet_mod.ACP):
+            raise self.HttpError(400, fleet_mod.AGENTS_ARE)
+        if chrome and ag == 'claude':
+            names = None if account in (None, '', ACCOUNT_DEFAULT) else [n for n, _, _ in self._cands(account, ag)[0]]
             got = self.chrome_pick(names, want=chrome_machine)
             if got:
                 name, why = got
@@ -2251,25 +2360,28 @@ class Auto:
                 given = folder and repo_match(caps.get('repos'), folder)
                 return {'ok': True, 'machine': name, 'label': self.app._label(name), 'why': why, 'by': 'chrome',
                         'folder': given or folder, 'create': bool(folder and caps.get('repos') is not None and not given)}
-        cands, snap = self._cands(account)
+        cands, snap = self._cands(account, ag)
         fresh = False
         if not cands and not rules_only and any(m.get('online') and self.enabled().get(m['name']) for m in snap['machines']):
             # a first start: machines are online but none has said what it can do yet, so ask before saying none can
             self.refresh([m for m in snap['machines'] if self.enabled().get(m['name'])], force=True, wait=CAPS_FRESH_S)
-            cands, snap, fresh = *self._cands(account), True
-        if chrome:  # several machines with Chrome and the chosen one is away: Auto picks among them
+            cands, snap, fresh = *self._cands(account, ag), True
+        if chrome and ag == 'claude':  # several machines with Chrome and the chosen one is away: Auto picks among them
             with_chrome = [x for x in cands if (self.chrome(x[0]) or {}).get('connector')]
             cands = with_chrome or cands
         if not cands:
-            raise self.HttpError(400, self.none_reason())
+            raise self.HttpError(400, self.none_reason(ag))
         if not rules_only and not fresh:
             self.refresh([m for m in snap['machines'] if self.enabled().get(m['name'])], force=True, wait=CAPS_FRESH_S)
             keep = {n for n, _, _ in cands}
-            cands, snap = self._cands(account)
+            cands, snap = self._cands(account, ag)
             cands = [x for x in cands if x[0] in keep] or cands
             if not cands:
-                raise self.HttpError(400, self.none_reason())
-        name, rfolder, why = rules_pick(cands, prompt, folder)
+                raise self.HttpError(400, self.none_reason(ag))
+        by = {m['name']: m for m in snap['machines']}
+        busy = {n: sum(1 for s in (by.get(n) or {}).get('sessions') or [] if s.get('status') == 'busy' and not s.get('stalled'))
+                for n, _, _ in cands}
+        name, rfolder, why = rules_pick(cands, prompt, folder, busy=busy)
         pick = {'machine': name, 'folder': rfolder, 'why': why, 'by': 'rules'}
         ai = self.ai_on()
         if not rules_only and not ai:  # Claude picks are opt-in (Settings): the rules pick, and the app says why
@@ -2344,12 +2456,22 @@ class Auto:
         app._set(jid, step='choosing')
         plan = j['plan']
         req, auto = dict(plan['req']), plan.get('auto') or {}
+        agent = (auto.get('agent') or req.get('agent') or 'claude').strip().lower()
         pick = self.route(req.get('prompt') or auto.get('task') or '', auto.get('folder') or '', chrome=req.get('chrome') is True,
-                          chrome_machine=plan.get('chrome_machine'), **({'account': req['account']} if req.get('account') else {}))
-        if req.get('flags') and 'flags' not in (app.fleet.state.get(pick['machine'], {}).get('features') or []):
-            raise self.HttpError(400, f'{pick["label"]} needs the Switchboard update before it can take these flags.')
-        if req.get('flags'):  # "Asks first" by the name the picked machine's Claude Code takes
-            req['flags'] = flags_mod.fit_perm(req['flags'], app.ask_mode(pick['machine']))
+                          chrome_machine=plan.get('chrome_machine'), agent=agent,
+                          **({'account': req['account']} if req.get('account') else {}))
+        if agent == 'codex':
+            if 'codex' not in (app.fleet.state.get(pick['machine'], {}).get('features') or []):
+                raise self.HttpError(409, f'Update Switchboard on {pick["label"]} to start Codex chats there.')
+        elif agent in fleet_mod.ACP:
+            app._acp_starts(pick['machine'], agent)
+            if auto.get('model') or auto.get('effort'):
+                req.update(app._acp_pick(pick['machine'], agent, auto.get('model'), auto.get('effort')))
+        else:
+            if req.get('flags') and 'flags' not in (app.fleet.state.get(pick['machine'], {}).get('features') or []):
+                raise self.HttpError(400, f'{pick["label"]} needs the Switchboard update before it can take these flags.')
+            if req.get('flags'):  # "Asks first" by the name the picked machine's Claude Code takes
+                req['flags'] = flags_mod.fit_perm(req['flags'], app.ask_mode(pick['machine']))
         req['folder'] = pick['folder']
         plan = dict(plan, req=req, mkdir=pick['folder'] if pick['create'] else None)
         picked = f'Auto picked {pick["label"]}. {pick["why"]}'
@@ -2843,41 +2965,50 @@ class Dispatch:
             self._open()
             origins, tasks = dict(self.o), {k: dict(v) for k, v in self.d.items()}
         titles = {}
-        for m in machines:
-            for s in (m.get('sessions') or []) + (m.get('replaced') or []):
-                titles[ck(m['name'], s.get('sid'))] = s.get('title')
+        if origins:
+            for m in machines:
+                mn = m['name']
+                for part in ('sessions', 'replaced'):
+                    for s in m.get(part) or ():
+                        titles[f'{mn}/{s.get("sid")}'] = s.get('title')
         chats = self.threads.chats if self.threads else {}
         # the name's tag is cut to letters, digits and spaces (start): the machines' labels are cut the same way
         labels = {re.sub(r'[^A-Za-z0-9 ]', '', self.app._label(n))[:20].strip().lower(): n for n in self.app.fleet.machines}
         labels.pop('', None)
+        has_subs = bool(self.subs and self.subs.has_any()) if hasattr(self.subs, 'has_any') else bool(self.subs)
         for m in machines:
-            for s in (m.get('sessions') or []) + (m.get('replaced') or []):
-                s.pop('sent', None)
-                k = ck(m['name'], s.get('sid'))
-                if self.subs and self.subs.of(k, parents):
-                    continue
-                rec, own = self._origin_of(origins, k, parents)
-                if rec is None:
-                    tag = FOR_TAG_RE.search(' '.join(str(s.get('title') or '').split()))
-                    name = labels.get(tag.group(1).strip().lower()) if tag else None
-                    if name and not self._settled(origins, k, parents):
-                        s['sent'] = {'machine': name, 'label': self.app._label(name)}
-                    continue
-                src = ck(rec['machine'], rec.get('sid'))
-                out = {'machine': rec['machine'], 'label': self.app._label(rec['machine']), 'sid': rec.get('sid'),
-                       'title': titles.get(src) or (chats.get(src) or {}).get('title')}
-                t = tasks.get(rec.get('id')) if own else None
-                if own:
-                    out['id'] = rec.get('id')
-                if t:
-                    for a, b in (('done_at', 'done_at'), ('read_at', 'read_at'), ('stopped_at', 'stopped')):
-                        if isinstance(t.get(b), (int, float)) and t[b] > 0:
-                            out[a] = t[b]
-                    if t.get('state') in ('failed', 'stopped'):
-                        out['failed'] = True  # either way it ended without a report
-                    if t.get('state') == 'asked':
-                        out.update(asked_at=t.get('asked_at'), question='' if t.get('blocked') else t.get('question') or '')
-                s['sent'] = out
+            mn = m['name']
+            for part in ('sessions', 'replaced'):
+                for s in m.get(part) or ():
+                    if 'sent' in s:
+                        del s['sent']
+                    k = f'{mn}/{s.get("sid")}'
+                    if has_subs and self.subs.of(k, parents):
+                        continue
+                    rec, own = self._origin_of(origins, k, parents) if origins else (None, False)
+                    if rec is None:
+                        title = s.get('title')
+                        if title and '(' in str(title):
+                            tag = FOR_TAG_RE.search(' '.join(str(title).split()))
+                            name = labels.get(tag.group(1).strip().lower()) if tag else None
+                            if name and (not origins or not self._settled(origins, k, parents)):
+                                s['sent'] = {'machine': name, 'label': self.app._label(name)}
+                        continue
+                    src = ck(rec['machine'], rec.get('sid'))
+                    out = {'machine': rec['machine'], 'label': self.app._label(rec['machine']), 'sid': rec.get('sid'),
+                           'title': titles.get(src) or (chats.get(src) or {}).get('title')}
+                    t = tasks.get(rec.get('id')) if own else None
+                    if own:
+                        out['id'] = rec.get('id')
+                    if t:
+                        for a, b in (('done_at', 'done_at'), ('read_at', 'read_at'), ('stopped_at', 'stopped')):
+                            if isinstance(t.get(b), (int, float)) and t[b] > 0:
+                                out[a] = t[b]
+                        if t.get('state') in ('failed', 'stopped'):
+                            out['failed'] = True  # either way it ended without a report
+                        if t.get('state') == 'asked':
+                            out.update(asked_at=t.get('asked_at'), question='' if t.get('blocked') else t.get('question') or '')
+                    s['sent'] = out
 
     def surface(self, machines):
         """A task's question goes to the chat that sent it. Once that chat can't take it (_persons), the task's row
@@ -4027,19 +4158,23 @@ class Started:
 
     # ---- the list the apps get
     def hider(self, show=None):
-        """hide(key, row=None): is this chat left out of everything the apps list? Never one that needs the person.
-        One look at the setting and the threads for as many chats as are asked about."""
+        """hide(key, row=None): is this chat left out of everything the apps list? Never one that needs the person,
+        except master job workers which stay off the board, counts, tabs, and search unless the job is opened."""
+        master = getattr(self, 'master', None)
         if self.show_all() if show is None else show:
-            return lambda k, s=None: False
+            return (lambda k, s=None: master.is_worker(k)) if master else (lambda k, s=None: False)
         ctx = self._threads()
         held = lambda k: self.app.guard.held(*k.split('/', 1))  # the guard's word: a list not yet overlaid lacks it
-        return lambda k, s=None: (self.resolve(k, s, ctx, keep=False) == 'claude'
-                                  and not (s is not None and (needs_person(s) or held(k))))
+        return lambda k, s=None: (bool(master and master.is_worker(k))
+                                  or (self.resolve(k, s, ctx, keep=False) == 'claude'
+                                      and not (s is not None and (needs_person(s) or held(k)))))
 
     def apply(self, snap, show=None):
         """Every row says who started it (started_by). Unless all chats are shown, Claude's leave the list here,
-        before anything is counted or decorated from it; one that needs the person stays."""
+        before anything is counted or decorated from it; one that needs the person stays. Master job workers always
+        stay off the board until the job is opened."""
         show = self.show_all() if show is None else show
+        master = getattr(self, 'master', None)
         try:
             self.dispatch.mark(snap['machines'])  # the old "(for <a computer>)" names count as sent
         except Exception:
@@ -4049,12 +4184,20 @@ class Started:
             for part in ('sessions', 'replaced'):
                 rows = []
                 for s in m.get(part) or []:
-                    if isinstance(s.get('sid'), str):
-                        s['started_by'] = self.resolve(ck(m['name'], s['sid']), s, ctx)
+                    k = ck(m['name'], s['sid']) if isinstance(s.get('sid'), str) else None
+                    if k and master and master.is_worker(k):
+                        continue
+                    if k:
+                        s['started_by'] = self.resolve(k, s, ctx)
                     if show or s.get('started_by') != 'claude' or (part == 'sessions' and needs_person(s)):
                         rows.append(s)
                 if part in m:
                     m[part] = rows
+        try:
+            if master:
+                master.mark_escalated(snap['machines'])
+        except Exception:
+            log('started: could not mark master escalated questions: ' + traceback.format_exc(limit=1))
         try:
             if self.dispatch.subs:
                 self.dispatch.subs.mark(snap['machines'])
@@ -4070,7 +4213,7 @@ class Started:
 
 
 class Features:
-    ACTIONS = ('keep', 'link', 'unlink', 'rename', 'star', 'adopt', 'mark')
+    ACTIONS = ('keep', 'link', 'unlink', 'rename', 'star', 'chat_icon', 'adopt', 'mark')
 
     def __init__(self, app, cfg_dir, http_error):
         self.app, self.cfg_dir, self.HttpError = app, Path(cfg_dir), http_error
@@ -4085,7 +4228,9 @@ class Features:
         self.later.dispatch = self.dispatch
         self.subs = self.dispatch.subs = self.threads.subs = subchats_mod.SubChats(app, self.dispatch, http_error, log)
         self.todo = self.dispatch.todo = todo_mod.Todo(app, self.dispatch, self.subs, http_error, log)
+        self.master = master_mod.MasterJobs(app, http_error, log)
         self.started = Started(app, self.threads, self.dispatch)
+        self.started.master = self.master
         if hasattr(app.fleet, 'asked'):
             app.fleet.asked = self.reaper.asked
         if hasattr(app.fleet, 'hider'):
@@ -4093,11 +4238,18 @@ class Features:
         self.browse = Browse(app, self.threads)
         self.search = Search(app, self.browse, self.started)
         self.library = library_mod.Library(app, http_error)
+        self.syncfiles = syncfiles_mod.SharedFiles(app, http_error)
         self.projects = projects_mod.Projects(app, self.cfg_dir, http_error)
+        self.icons = ChatIcons(self.cfg_dir / 'chat-icons.json')
         self.stars = self.dispatch.stars = Stars(self.cfg_dir / 'stars.json', self.threads)
         self.groups = Groups(self.cfg_dir / 'groups.json', http_error)
         self.budget = budget_mod.Budget(app, self.cfg_dir, http_error)
         self.changes = changes_mod.Changes(app, self.cfg_dir, http_error, lambda: self.started.hider())
+        self.limit_switch = limit_switch_mod.LimitSwitch(app, http_error)
+        self.activity = activity_mod.Activity(app, http_error)
+        self.workspace = workspace_mod.Workspace(app, self.cfg_dir, http_error)
+        self.prep = prep_mod.Prep(app, self.cfg_dir, http_error)
+        self.failover = failover_mod.Failover(app, self.cfg_dir, http_error)
         if not app.options().get(OWN_CODEX):  # turned off just before the server stopped
             self.forget_own_codex()
         self.budgets, self._http_error = {}, http_error  # each other Claude Code account's own budget (budget_for)
@@ -4169,13 +4321,28 @@ class Features:
             self.todo.tick()
         except Exception:
             log('checklists failed: ' + traceback.format_exc())
+        try:
+            self.master.after_poll()
+        except Exception:
+            log('master jobs failed: ' + traceback.format_exc())
+        try:
+            self.activity.observe(self.app.fleet.snapshot()['machines'])
+            with self.dispatch.lock:
+                sent_recs = {k: dict(v) for k, v in self.dispatch.d.items()}
+            self.activity.observe_sent(sent_recs)
+        except Exception:
+            log('activity failed: ' + traceback.format_exc())
+        try:
+            self.failover.after_poll()
+        except Exception:
+            log('failover failed: ' + traceback.format_exc())
 
     def decorate(self, snap):
         for m in snap['machines']:  # the fleet's stored rows stay as the machines sent them
             m['replaced'] = [dict(r) for r in m.get('replaced') or []]
         # stars, groups and who sent a chat after threads: they follow a thread. Stars before the cleanup card: it
         # never offers a starred chat
-        for part in (self.threads, self.stars, self.reaper, self.auto, self.projects, self.library, self.groups, self.budget, self.dispatch, self.later, self.changes):
+        for part in (self.threads, self.icons, self.stars, self.reaper, self.auto, self.projects, self.library, self.groups, self.budget, self.dispatch, self.later, self.changes, self.master, self.activity, self.failover):
             try:
                 part.decorate(snap)
             except Exception:
@@ -4186,10 +4353,16 @@ class Features:
         query = query or {}
         if path.startswith('/api/library'):
             return self.library.get(path, query)
+        if path == '/api/shared_files' or path == '/api/project_notes':
+            return self.syncfiles.get(path, query)
         if path in ('/api/cleanup', '/api/reaper'):
             return self.reaper.report()
-        if path == '/api/projects':
+        if path in ('/api/projects', '/api/projects/status'):
             return self.projects.get(path, query)
+        if path == '/api/prep':
+            return self.prep.get(query)
+        if path == '/api/failover':
+            return self.failover.get(query)
         if path == '/api/groups':
             return {'ok': True, 'groups': self.groups.all()}
         if path == '/api/budget':
@@ -4237,6 +4410,16 @@ class Features:
             return self.todo.one(m.group(1), m.group(2))
         if path == '/api/later':
             return {'ok': True, 'items': self.later.all()}
+        if path == '/api/schedules':
+            return {'ok': True, 'schedules': self.later.schedules.all(), 'tz': self.later.schedules._default_tz()}
+        m = re.fullmatch(r'/api/schedules/(sch-[0-9a-f]{12})', path)
+        if m:
+            return self.later.schedules.get(m.group(1))
+        if path == '/api/limit-switch':
+            one_q = lambda k: (query.get(k) or [None])[0]
+            return self.limit_switch.options(one_q('machine'), one_q('sid'))
+        if path == '/api/activity':
+            return self.activity.view()
         m = re.fullmatch(r'/api/later/(q-[0-9a-f]{12})', path)
         if m:
             return self.later.get(m.group(1))
@@ -4246,20 +4429,41 @@ class Features:
         m = re.fullmatch(r'/api/dispatch/(d-[0-9a-f]{12})', path)
         if m:
             return self.dispatch.status(m.group(1), {'machine': one('machine'), 'sid': one('sid')})
+        m = re.fullmatch(r'/api/remote_run/(r-[0-9a-f]{12})', path)
+        if m:
+            return self.workspace.poll_remote_run(m.group(1), query)
+        m = re.fullmatch(r'/api/remote_run/(r-[0-9a-f]{12})/file', path)
+        if m:
+            return self.workspace.fetch_remote_file(m.group(1), query)
+        if path == '/api/master':
+            return self.master.list_jobs()
+        m = re.fullmatch(r'/api/master/(m-[0-9a-f]{12})', path)
+        if m:
+            return self.master.get_job(m.group(1))
         return None
 
     def post(self, path, body, origin='web', peer=None):
         if path.startswith('/api/library/'):
             return self.library.post(path, body)
+        if path.startswith('/api/shared_files/'):
+            return self.syncfiles.post(path, body, origin)
         if path == '/api/route':
             prompt, folder = body.get('prompt') or '', body.get('folder') or ''
             if not isinstance(prompt, str) or not isinstance(folder, str):
                 raise self.HttpError(400, 'prompt and folder are text')
             cm = body.get('chrome_machine') if isinstance(body.get('chrome_machine'), str) else None
+            ag = body.get('agent') if isinstance(body.get('agent'), str) else None
+            ac = body.get('account') if isinstance(body.get('account'), str) else None
             return self.auto.route(prompt, folder, rules_only=body.get('rules') is True, chrome=body.get('chrome') is True,
-                                   chrome_machine=cm)
+                                   chrome_machine=cm, account=ac, agent=ag)
         if path == '/api/later':
             return self.later.post(body)
+        if path == '/api/schedules':
+            return self.later.schedules.post(body, origin=origin)
+        if path == '/api/limit-switch':
+            return self.limit_switch.post(body, origin=origin, peer=peer)
+        if path == '/api/activity':
+            return self.activity.post(body)
         if path == '/api/dispatch':
             return self.dispatch.start(body)
         if path == '/api/todo':
@@ -4299,11 +4503,47 @@ class Features:
                 raise self.HttpError(400, str(e))
         if path == '/api/projects':
             return self.projects.post(path, body)
+        if path == '/api/prep':
+            return self.prep.post(body, origin=origin)
+        if path == '/api/failover':
+            return self.failover.post(body, origin=origin)
+        if path == '/api/continue/preview':
+            return self.workspace.preview_continue(body)
+        if path == '/api/remote_run':
+            return self.workspace.start_remote_run(body)
+        m = re.fullmatch(r'/api/remote_run/(r-[0-9a-f]{12})/stop', path)
+        if m:
+            return self.workspace.stop_remote_run(m.group(1), body)
         if path == '/api/groups':
             return self.groups.op(body)
         if path == '/api/budget':
             body = dict(body)
             return self.budget_for(self.account_arg(body.pop('account', None))).op(body)
+        if path.startswith('/api/master') and path not in ('/api/master/tool', '/api/master/estimate'):
+            self.app._by_person(origin)
+        if path == '/api/master/estimate':
+            return self.master.estimate(body)
+        if path == '/api/master':
+            return self.master.create(body)
+        if path == '/api/master/tool':
+            return self.master.tool(body)
+        m = re.fullmatch(r'/api/master/(m-[0-9a-f]{12})/(pause|resume|stop|replace_master|limits|answer|checks)', path)
+        if m:
+            jid, act = m.group(1), m.group(2)
+            if act == 'pause':
+                return self.master.pause(jid)
+            if act == 'resume':
+                return self.master.resume(jid)
+            if act == 'stop':
+                return self.master.stop(jid)
+            if act == 'checks':
+                return self.master.action(jid, body)
+            if act == 'replace_master':
+                return self.master.replace_master(jid, body)
+            if act == 'limits':
+                return self.master.update_limits(jid, body)
+            if act == 'answer':
+                return self.master.answer_escalated(jid, body)
         return None
 
     def budget_for(self, aid):
@@ -4399,6 +4639,17 @@ class Features:
             return {'ok': True, 'started_by': by}
         if verb == 'adopt':  # a task a chat sent becomes the person's own chat (on), or goes back (off)
             return {'ok': True, 'mine': self.dispatch.adopt(k, body.get('on') is not False)}
+        if verb == 'chat_icon':
+            emoji = body.get('emoji')
+            if emoji not in ('',) + CHAT_EMOJI:
+                raise self.HttpError(400, 'Choose an icon from the list.')
+            t = self.threads.thread(name, sid) or {}
+            try:
+                self.icons.choose(t.get('thread') or sid, [c.get('sid') for c in t.get('chats') or []], emoji)
+            except OSError:
+                raise self.HttpError(503, "Could not save chat icons. Check the home computer's storage and try again.")
+            self.app.bump()
+            return {'ok': True}
         if verb == 'star':  # a favorite: the chat and every later part of its thread
             on = body.get('on')
             t = self.threads.thread(name, sid) or {}
@@ -4466,6 +4717,10 @@ class Features:
             self.started.job_done(job)
         except Exception:
             log('job_done failed: ' + traceback.format_exc())
+        try:
+            self.activity.record_job(job, jid=jid)
+        except Exception:
+            log('activity job_done failed: ' + traceback.format_exc())
         try:
             kind, plan = job.get('kind'), job.get('plan') or {}
             if job.get('state') != 'done' or not job.get('sid') or kind not in ('fresh', 'resume', 'continue', 'relaunch', 'message', 'compact', 'handover'):

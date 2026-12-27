@@ -17,6 +17,9 @@ const KEEP_S: f64 = 30.0 * 86400.0;
 #[derive(Clone, Serialize, Deserialize)]
 struct Text {
     text: String,
+    // A draft written in Chat must not be pasted into Terminal on reconnect.
+    #[serde(default)]
+    in_chat: bool,
     /// When it last changed.
     at: f64,
 }
@@ -75,7 +78,7 @@ impl Typed {
             }
             self.save(now);
         } else {
-            self.by.insert(chat.to_string(), Text { text: text.to_string(), at: now });
+            self.by.insert(chat.to_string(), Text { text: text.to_string(), at: now, in_chat: false });
             self.behind = true;
         }
     }
@@ -85,6 +88,17 @@ impl Typed {
         if let Some(rest) = self.get(chat).and_then(|t| t.strip_prefix(text)).map(str::to_string) {
             self.put(chat, &rest, now);
         }
+    }
+
+    pub fn keep_in_chat(&mut self, chat: &str) {
+        if let Some(t) = self.by.get_mut(chat) {
+            t.in_chat = true;
+            self.behind = true;
+        }
+    }
+
+    pub fn in_chat(&self, chat: &str) -> bool {
+        self.by.get(chat).is_some_and(|t| t.in_chat)
     }
 
     pub fn flush(&mut self, now: f64) {
@@ -103,6 +117,7 @@ impl Typed {
             Some(has) => {
                 has.text = format!("{}\n\n{}", has.text, t.text);
                 has.at = now;
+                has.in_chat |= t.in_chat;
             }
             None => {
                 self.by.insert(to.to_string(), t);
@@ -144,6 +159,22 @@ mod tests {
 
     fn on_disk() {
         crate::save::wait(Duration::from_secs(20));
+    }
+
+    #[test]
+    fn a_chat_draft_stays_out_of_the_terminal_after_reopening() {
+        let path = crate::testdir::path("sb-chat-draft").join("typed.json");
+        let mut drafts = Typed::load(Some(path.clone()), 1000.);
+        drafts.put("a:1", "draft", 1000.);
+        drafts.keep_in_chat("a:1");
+        drafts.put("b:1", "other", 1000.);
+        drafts.flush(1000.);
+        on_disk();
+        let mut saved = Typed::load(Some(path), 1001.);
+        assert!(saved.in_chat("a:1"));
+        assert!(!saved.in_chat("b:1"));
+        saved.put("a:1", "", 1002.);
+        assert!(!saved.in_chat("a:1"));
     }
 
     #[test]

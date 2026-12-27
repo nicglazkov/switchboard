@@ -186,6 +186,14 @@ class StartTest(Base):
         self.assertEqual(self.listed(sid)['parent']['sid'], FROM)
         self.assertEqual(self.check(did)['state'], 'working')
 
+    def test_auto_for_a_codex_sub_chat_keeps_the_account(self):
+        app = self.make()
+        with mock.patch.object(app.feat.auto, 'route', return_value={'machine': 'desk'}) as route:
+            c = self.start(machine='auto', account='openai', agent='codex')
+            self.until(c['id'], 'working')
+            self.assertEqual(route.call_args.kwargs['account'], 'openai')
+        self.assertEqual([r['account'] for r in self.starts()], ['openai'])
+
     def test_codex_and_antigravity(self):
         self.make()
         c = self.start(agent='codex', model='gpt-5.5-codex')
@@ -227,6 +235,8 @@ class StartTest(Base):
 
     def test_a_program_that_macos_may_ask_about_is_not_started(self):
         self.make()
+        self.f.features = FEATURES + ['codex_windows']  # (tower runs Windows)
+        self.app.fleet.poll()
         held = {'here': True, 'held': True, 'version': None, 'update': None}
         self.f.setup['tower'], self.f.agy['tower'] = {'claude': held, 'codex': held}, {'state': 'unknown', 'held': True}
         self.app.fleet.poll()
@@ -1860,6 +1870,18 @@ class AskTest(Base):
         self.assertIn('Waiting for the user', r['note'])
         return r['id']
 
+    def test_auto_uses_the_computer_the_person_approved(self):
+        app = self.make()
+        self.f.rules = self.RULES
+        with mock.patch.object(app.feat.auto, 'route', return_value={'machine': 'desk'}) as route:
+            first = self.start(machine='auto', agent='codex', account='openai')
+            self.assertEqual(first['state'], 'waiting')
+            self.assertFalse(self.starts())
+            self.answer(0)
+            self.until(first['id'], 'working')
+            self.assertEqual(route.call_count, 1)
+            self.assertEqual(len(self.starts()), 1)
+
     def test_nothing_is_asked_by_default(self):
         self.make(sub_ask=False)
         self.f.rules = self.RULES
@@ -2262,15 +2284,49 @@ class HelperTest(unittest.TestCase):
         self.assertIn(flags[1], argv)
         tool = self.sb.codex_tool(run)
         listed = self.sb.mcp_handle({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'}, tool, self.sb.CODEX_TOOLS)['result']['tools']
-        self.assertEqual({t['name'] for t in listed}, {'machines', 'start_chat', 'tell_chat', 'tell_parent', 'check', 'tasks', 'stop_task', 'user_todo'})
-        no = self.sb.mcp_handle({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': 'run_on'}}, tool, self.sb.CODEX_TOOLS)
+        self.assertEqual({t['name'] for t in listed}, {'machines', 'start_chat', 'tell_chat', 'tell_parent', 'check', 'tasks', 'stop_task', 'user_todo',
+                                                       'usage', 'library', 'continue_on', 'run_on', 'run_cmd'})
+        no = self.sb.mcp_handle({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': 'publish_tool'}}, tool, self.sb.CODEX_TOOLS)
         self.assertEqual(no['error']['code'], -32602)
+        original = next(t for t in self.sb.MCP_TOOLS if t['name'] == 'continue_on')
+        self.assertIn('Claude Code', original['inputSchema']['properties']['account']['description'])
         self.sb.hub = lambda method, path, body=None: self.sent.append(body) or {'ok': True, 'id': body['id'], 'machine': 'desk'}
         with mock.patch.dict(os.environ, {'CLAUDE_SESSION_ID': OTHER}):  # Codex may itself have been started from a Claude chat
             self.assertTrue(tool('start_chat', {'task': 'x'})[1])
             self.sb._jput(self.sb._codex_run_path(run), {'run': run, 'sid': FROM, 'account': 'w'})
             self.assertFalse(tool('start_chat', {'task': 'x'})[1])
         self.assertEqual([b['from']['sid'] for b in self.sent], [FROM])
+
+    def test_codex_tools_use_the_record_and_keep_approval(self):
+        run = 'ab' * 10
+        self.sb.remember_identity({'options': {'chat_starts': True}, 'machine': 'desk'})
+        self.sb._jput(self.sb._codex_run_path(run), {'run': run, 'sid': FROM, 'account': 'work', 'cwd': '/srv/site'})
+        tool = self.sb.codex_tool(run)
+        def hub(method, path, body=None):
+            self.sent.append((path, body))
+            return {'state': 'waiting', 'id': 'd-0123456789ab', 'job': 'j', 'tools': [{'name': 'one'}],
+                    'status': {'summary': 'Half left'}, 'mac': {'repos': ['code/site']}}
+        self.sb.hub = hub
+        out, bad = tool('run_on', {'task': 'read', 'machine': 'auto', 'sid': OTHER, 'trust': True, 'agent': 'claude'})
+        self.assertEqual((bad, out['state']), (False, 'waiting'))
+        path, body = self.sent[-1]
+        self.assertEqual((path, body['from']['sid'], body['agent'], body['account']), ('/api/subchats', FROM, 'codex', 'work'))
+        self.assertNotIn('trust', body)
+        self.assertEqual(tool('usage', {'account': 'other'}), ('Half left', False))
+        self.assertEqual(self.sent[-1][0], '/api/budget?account=work')
+        self.assertFalse(tool('library', {})[0]['tools'][0]['in_this_chat'])
+        self.assertFalse(tool('continue_on', {'machine': 'mac', 'mode': 'whole', 'sid': OTHER})[1])
+        post = self.sent[-1][1]
+        self.assertEqual((post['sid'], post['account'], post['folder'], post['when']), (FROM, 'work', 'code/site', 'idle'))
+        self.sb.remember_identity({'options': {'chat_starts': False}, 'machine': 'desk'})
+        self.assertTrue(tool('run_on', {'machine': 'mac', 'task': 'x'})[1])
+        self.sb.codex_run_update(run, {'ended': 123})
+        self.assertTrue(tool('usage', {})[1])
+
+    def test_probe_never_launches_a_chat(self):
+        with mock.patch.object(self.sb.subprocess, 'run', return_value=mock.Mock(returncode=1)) as run:
+            self.assertFalse(self.sb.codex_accepts_tools('codex', ['-c', 'x'], {}, '/work'))
+            self.assertEqual(run.call_args.args[0], ['codex', '-c', 'x', 'mcp', 'get', 'switchboard'])
 
     def test_codex_says_which_sandbox_its_last_turn_ran_in(self):
         for box, want in (({'type': 'workspace-write', 'network_access': False}, 'workspace-write'), ({'mode': 'read-only'}, 'read-only'), (None, None)):
@@ -2362,6 +2418,46 @@ class HelperTest(unittest.TestCase):
                                                                                  {'k': 'text', 'text': 'Second', 'ts': 3})))
         r = sb.rpc_report({'sid': CHILD})
         self.assertEqual((r['text'], r['at'], r['open']), ('Second', 3, False))
+
+    def test_missing_sub_chat_folder_refused_before_asking_and_machines_lists_main_folder(self):
+        # 1) resolve_folder names the full path it looked for
+        with tempfile.TemporaryDirectory() as d:
+            top = Path(d).resolve()
+            with mock.patch.dict(os.environ, {'SB_ROOT': str(top), 'SB_USER_HOME': str(top), 'SB_CLAUDE_DIR': str(top / '.claude')}):
+                with self.assertRaises(ValueError) as ctx:
+                    self.sb.resolve_folder('missing-repo')
+                self.assertIn('folder does not exist', str(ctx.exception))
+                self.assertIn('missing-repo', str(ctx.exception))
+        # 2) machines() includes each computer's main_folder
+        snap = {'machines': [{'name': 'studio', 'label': 'Studio', 'online': True, 'root_shown': '~/Claude', 'sessions': []}]}
+        out, bad = self.sb.mcp_tool('machines', {}, call=lambda m, p, b=None: snap, me='studio')
+        self.assertFalse(bad)
+        self.assertEqual(out['machines'][0]['main_folder'], '~/Claude')
+        # 3) start_chat with a missing folder is refused with 400 naming main folder BEFORE asking the person
+        base = Base()
+        base.setUp()
+        try:
+            base.make()
+            base.f.features.append('places')
+            base.f.rules = ['Bash(rm:*)']  # would hold in Needs you if folder weren't checked first
+            base.app.fleet.machines['desk']['root'] = '~'
+            base.app.fleet.poll()
+            orig_call = base.app._call
+
+            def fake_call(name, req, **kw):
+                if req.get('verb') == 'folder_check' and req.get('folder') == 'nope':
+                    raise server.HttpError(400, 'folder does not exist: ~/nope')
+                return orig_call(name, req, **kw)
+
+            with mock.patch.object(base.app, '_call', side_effect=fake_call):
+                with self.assertRaises(server.HttpError) as ctx:
+                    base.start(folder='nope', task='Work')
+                self.assertEqual(ctx.exception.code, 400)
+                self.assertIn('~/nope', str(ctx.exception))
+                self.assertIn('main folder: ~', str(ctx.exception))
+            self.assertEqual(base.app.feat.subs.asks('desk', FROM), [], 'nobody was asked')
+        finally:
+            base.tearDown()
 
 
 if __name__ == '__main__':

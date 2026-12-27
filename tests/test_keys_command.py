@@ -436,9 +436,9 @@ class InstallWithKeys(scripts.Installs):
     def test_a_first_install_with_keys_ends_with_a_code_and_a_link_for_the_next_computer(self):
         out = self.go('1.0.0', '--keys')
         self.assertIn('== This computer\nThis computer is linked to its own server, so its chats show on the board.\n', out)
-        self.assertIn('\n== Keys\n'
-                      'Keys are on: other computers can join this home computer with a code or a link.\n'
-                      "For the next computer (this works once, for a few minutes; 'switchboard code' gives another):\n"
+        self.assertIn('\n== Keys\n%s\n' % 'Keys are on: use a pairing link, or a short code if a relay is set.', out)
+        # (made last, so that a relay chosen during setup is in it)
+        self.assertIn("\nFor the next computer (this works once, for a few minutes; 'switchboard code' gives another):\n"
                       '  Code: ABCD-EFGH\n'
                       '  Link: switchboard://pair/1?h=x\n'
                       'On that computer, run install-agent.sh (or install-agent.ps1 on Windows) with: '
@@ -625,7 +625,7 @@ class WindowsScripts(unittest.TestCase):
                      'This computer could not be linked to its own server:',
                      'The server is installed and running. To link this computer, run: ',
                      'Keys could not be turned on:', 'The server is installed and running. To turn keys on, run: ',
-                     'Keys are on: other computers can join this home computer with a code or a link.',
+                     'Keys are on: use a pairing link, or a short code if a relay is set.',
                      'A code for the next computer could not be made:',
                      'On that computer, run install-agent.sh (or install-agent.ps1 on Windows) with: --pair <the code or the link>'):
             self.assertIn(said, inst)

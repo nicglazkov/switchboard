@@ -154,7 +154,8 @@ class PreviewTest(Old, RpcBase):
             self.assertEqual(self.ask('handover', ok=False, sid=SID, preview=True, agent='antigravity')['error'], self.sb.AGY_SHUT)
         self.sb.agy_wire = lambda now: {'state': 'ok', 'can_sign_in': True}
         self.ask('handover', sid=SID, preview=True, agent='antigravity')
-        self.assertIn('macOS and Linux', self.ask('handover', ok=False, sid=SID, preview=True, agent='codex')['error'])
+        with mock.patch.object(self.sb, '_win_codex_check', side_effect=ValueError('Update Windows')):
+            self.assertIn('Update Windows', self.ask('handover', ok=False, sid=SID, preview=True, agent='codex')['error'])
 
 
 class ClaudeTest(Old, Chats):

@@ -480,6 +480,9 @@ pub struct ContinueRequest {
     /// Only what would move (choices, context fill, uncommitted warning). Nothing starts.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub preview: bool,
+    /// Bring uncommitted git changes and untracked files along into a new isolated worktree (#179).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub carry_work: bool,
     /// Stable client id for an unresolved move so retries after a lost answer never start a second chat.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
@@ -529,6 +532,10 @@ struct RouteBody<'a> {
     chrome: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     chrome_machine: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account: Option<&'a str>,
 }
 
 pub struct Client {
@@ -789,8 +796,12 @@ impl Client {
 
     /// GET /api/sessions. Returns the parsed reply, the raw bytes (for the cache) and the server it came from.
     pub fn sessions(&self) -> Result<(ApiSessions, Vec<u8>, String), CoreError> {
+        self.sessions_at("/api/sessions")
+    }
+
+    pub(crate) fn sessions_at(&self, path: &str) -> Result<(ApiSessions, Vec<u8>, String), CoreError> {
         self.with_base(|base| {
-            let raw = self.get_bytes(base, "/api/sessions")?;
+            let raw = self.get_bytes(base, path)?;
             let parsed: ApiSessions =
                 serde_json::from_slice(&raw).map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))?;
             Ok((parsed, raw, base.to_string()))
@@ -905,6 +916,11 @@ impl Client {
         self.with_base(|base| self.post_json(base, "/api/action", &body).map(|_| ()))
     }
 
+    pub fn chat_icon(&self, machine: &str, sid: &str, emoji: &str) -> Result<(), CoreError> {
+        let body = serde_json::json!({"machine":machine,"sid":sid,"verb":"chat_icon","emoji":emoji});
+        self.with_base(|base| self.post_json(base, "/api/action", &body).map(|_| ()))
+    }
+
     /// Star on or off (`on` None toggles). Returns what the server stored.
     pub fn star(&self, machine: &str, sid: &str, on: Option<bool>) -> Result<bool, CoreError> {
         let body = ActionBody {
@@ -994,11 +1010,79 @@ impl Client {
         chrome: bool,
         chrome_machine: Option<&str>,
     ) -> Result<ApiRoute, CoreError> {
-        let body = RouteBody { prompt, folder, rules, chrome, chrome_machine };
+        self.route_for(prompt, folder, rules, chrome, chrome_machine, None, None)
+    }
+
+    /// POST /api/route for a specific agent/account.
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_for(
+        &self,
+        prompt: &str,
+        folder: &str,
+        rules: bool,
+        chrome: bool,
+        chrome_machine: Option<&str>,
+        agent: Option<&str>,
+        account: Option<&str>,
+    ) -> Result<ApiRoute, CoreError> {
+        let body = RouteBody { prompt, folder, rules, chrome, chrome_machine, agent, account };
         self.with_base(|base| {
             let raw = self.post_json(base, "/api/route", &body)?;
             serde_json::from_slice(&raw).map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))
         })
+    }
+
+    /// GET /api/shared_files (#222)
+    pub fn shared_files(&self) -> Result<crate::shared_files::ApiSharedFiles, CoreError> {
+        self.get_json("/api/shared_files")
+    }
+
+    /// POST /api/shared_files/mode (#222)
+    pub fn shared_file_mode(&self, id: &str, mode: &str, source: Option<&str>) -> Result<(), CoreError> {
+        let mut body = serde_json::json!({"id": id, "mode": mode});
+        if let Some(s) = source {
+            body["source"] = s.into();
+        }
+        self.with_base(|base| self.post_json(base, "/api/shared_files/mode", &body).map(|_| ()))
+    }
+
+    /// POST /api/shared_files/diff (#222)
+    pub fn shared_file_diff(&self, id: &str, source: &str) -> Result<crate::shared_files::ApiSharedDiff, CoreError> {
+        let body = serde_json::json!({"id": id, "source": source});
+        self.with_base(|base| {
+            let raw = self.post_json(base, "/api/shared_files/diff", &body)?;
+            serde_json::from_slice(&raw).map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))
+        })
+    }
+
+    /// POST /api/shared_files/apply (#222)
+    pub fn shared_file_apply(
+        &self,
+        id: &str,
+        source: &str,
+        source_sha256: &str,
+        expected: &std::collections::HashMap<String, Option<String>>,
+    ) -> Result<crate::shared_files::ApiSharedApply, CoreError> {
+        let body = serde_json::json!({"id": id, "source": source, "source_sha256": source_sha256,
+                                      "targets": expected.keys().collect::<Vec<_>>(), "expected": expected});
+        self.with_base(|base| {
+            let raw = self.post_json(base, "/api/shared_files/apply", &body)?;
+            serde_json::from_slice(&raw).map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))
+        })
+    }
+
+    /// POST /api/shared_files/undo (#222)
+    pub fn shared_file_undo(&self, id: &str) -> Result<crate::shared_files::ApiSharedUndo, CoreError> {
+        let body = serde_json::json!({"id": id});
+        self.with_base(|base| {
+            let raw = self.post_json(base, "/api/shared_files/undo", &body)?;
+            serde_json::from_slice(&raw).map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))
+        })
+    }
+
+    /// GET /api/project_notes (#223)
+    pub fn project_notes(&self, machine: &str, sid: &str) -> Result<crate::project_notes::ApiProjectNotes, CoreError> {
+        self.get_json(&format!("/api/project_notes?machine={}&sid={}", enc(machine), enc(sid)))
     }
 
     fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, CoreError> {
@@ -1077,6 +1161,10 @@ impl Client {
     pub fn server_logs(&self, part: &str, lines: u32) -> Result<String, CoreError> {
         self.get_json::<crate::api::ApiServerLogs>(&format!("/api/server/logs?part={}&lines={lines}", enc(part)))
             .map(|l| l.text)
+    }
+
+    pub fn server_login(&self, on: bool) -> Result<(), CoreError> {
+        self.with_base(|base| self.post_json(base, "/api/server/login", &serde_json::json!({"on":on})).map(|_| ()))
     }
 
     /// POST /api/server/restart: the server, the hub and the downloads stop and start again.
@@ -1203,8 +1291,15 @@ impl Client {
         self.get_json::<crate::api::ApiModels>(&format!("/api/models?account={}", enc(account)))
     }
 
-    /// GET /api/models?agent=<codex|antigravity>&machine=<name>: what that computer's agent of that kind lists. (An older
-    /// server, and Codex, answer for every computer.)
+    pub fn models_of_on(&self, account: &str, machine: &str) -> Result<crate::api::ApiModels, CoreError> {
+        self.get_json::<crate::api::ApiModels>(&format!(
+            "/api/models?account={}&machine={}",
+            enc(account),
+            enc(machine)
+        ))
+    }
+
+    /// Models reported by one computer. Older servers may return a fleet-wide list.
     pub fn models_for(&self, agent: &str, machine: &str) -> Result<crate::api::ApiModels, CoreError> {
         self.get_json::<crate::api::ApiModels>(&format!("/api/models?agent={}&machine={}", enc(agent), enc(machine)))
     }
@@ -1214,6 +1309,34 @@ impl Client {
     pub fn set_chrome(&self, machine: &str, sid: &str, chrome_machine: Option<&str>) -> Result<(), CoreError> {
         let body = serde_json::json!({ "machine": machine, "sid": sid, "chrome_machine": chrome_machine });
         self.with_base(|base| self.post_json(base, "/api/chrome", &body).map(|_| ()))
+    }
+
+    // Never retry a control on another home after a lost reply.
+    pub fn master_job(
+        &self,
+        home: &str,
+        id: &str,
+        op: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, CoreError> {
+        if self.base().as_deref() != Some(home)
+            || !crate::master::valid(id)
+            || !matches!(op, "" | "pause" | "resume" | "stop" | "limits" | "checks")
+        {
+            return Err(CoreError::Bad("Reopen the job from the board.".into()));
+        }
+        let path = format!("/api/master/{id}");
+        let bytes = if op.is_empty() {
+            self.get_bytes(home, &path)?
+        } else {
+            self.post_json(home, &format!("{path}/{op}"), body)?
+        };
+        let mut reply: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|_| CoreError::Bad("Could not read the job.".into()))?;
+        if reply["ok"] != true || reply["job"]["id"] != id {
+            return Err(CoreError::Bad("Could not confirm the job.".into()));
+        }
+        Ok(reply["job"].take())
     }
 
     /// POST /api/budget with {op: set|lift|unlift, ...}: the budget after the change.
@@ -1238,6 +1361,26 @@ impl Client {
         })
     }
 
+    pub fn schedules_op(&self, body: &serde_json::Value) -> Result<Vec<crate::later::Schedule>, CoreError> {
+        self.with_base(|base| {
+            serde_json::from_slice::<crate::later::ApiSchedules>(&self.post_json(base, "/api/schedules", body)?)
+                .map(|d| d.schedules)
+                .map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))
+        })
+    }
+
+    /// POST /api/activity with {op, ...}: synced read/unread/clear/keep updates.
+    pub fn activity_op(&self, body: &serde_json::Value) -> Result<crate::activity::ActivityFeed, CoreError> {
+        self.with_base(|base| {
+            serde_json::from_slice::<crate::activity::ActivityFeed>(&self.post_json(base, "/api/activity", body)?)
+                .map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))
+        })
+    }
+
+    pub fn schedule_item(&self, id: &str) -> Result<crate::later::Schedule, CoreError> {
+        self.get_json::<crate::later::ApiScheduleItem>(&format!("/api/schedules/{id}")).map(|r| r.schedule)
+    }
+
     /// POST /api/groups with {op, ...} (groups.rs builds it).
     pub fn groups(&self, body: &serde_json::Value) -> Result<ApiGroupsReply, CoreError> {
         self.with_base(|base| {
@@ -1247,7 +1390,20 @@ impl Client {
     }
 
     pub fn set_prefs(&self, body: &serde_json::Value) -> Result<(), CoreError> {
-        self.with_base(|base| self.post_json(base, "/api/prefs", body).map(|_| ()))
+        let res = self.with_base(|base| self.post_json(base, "/api/prefs", body).map(|_| ()));
+        match res {
+            Ok(()) => Ok(()),
+            Err(err @ (CoreError::Unreachable | CoreError::Timeout)) => {
+                // #621: if the reply was lost after the server saved, re-read /api/prefs and accept what is saved.
+                if let Ok(live) = self.get_json::<serde_json::Value>("/api/prefs")
+                    && prefs_saved(&live, body)
+                {
+                    return Ok(());
+                }
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// v2: GET /api/browse?<query>, the query already encoded.
@@ -1338,6 +1494,11 @@ impl Client {
     }
 
     /// POST /api/keys/devices {"remove": id}: turns one device's key off.
+    pub fn rename_phone(&self, id: &str, name: &str) -> Result<(), CoreError> {
+        let body = serde_json::json!({"rename": id, "name": name});
+        self.with_base(|base| self.post_json(base, "/api/keys/devices", &body).map(|_| ()))
+    }
+
     pub fn keys_remove_device(&self, id: &str) -> Result<(), CoreError> {
         let body = serde_json::json!({ "remove": id });
         self.with_base(|base| self.post_json(base, "/api/keys/devices", &body).map(|_| ()))
@@ -1485,9 +1646,22 @@ impl Client {
     /// `stream`, given up as a dead link once nothing came for `idle`. The stream is read from a socket of its own
     /// (see `open_stream`), which closes the moment this returns: nothing is left reading a dead link.
     fn stream_idle(&self, idle: Duration, mut seen: impl FnMut(u64) -> bool) -> Result<(), CoreError> {
+        self.stream_data(idle, "", |_, data| seen(legacy_version(data).unwrap_or(0)))
+    }
+
+    pub(crate) fn board_data(&self, since: &str, seen: impl FnMut(&str, &str) -> bool) -> Result<(), CoreError> {
+        self.stream_data(STREAM_IDLE, &format!("?changes=1&since={since}"), seen)
+    }
+
+    fn stream_data(
+        &self,
+        idle: Duration,
+        query: &str,
+        mut seen: impl FnMut(&str, &str) -> bool,
+    ) -> Result<(), CoreError> {
         use std::io::BufRead;
         let base = self.resolver.resolve().ok_or(CoreError::Unreachable)?;
-        let mut lines = match open_stream(&base, &self.user_agent, idle) {
+        let mut lines = match open_stream(&base, &self.user_agent, idle, query) {
             Ok(l) => l,
             Err(e) => {
                 if e == CoreError::Unreachable {
@@ -1513,13 +1687,10 @@ impl Client {
             if began.elapsed() > STREAM_FOR {
                 break;
             }
-            if let Some(data) = line.trim_end().strip_prefix("data:") {
-                let v = serde_json::from_str::<serde_json::Value>(data.trim())
-                    .ok()
-                    .and_then(|j| j.get("v").and_then(|v| v.as_u64()));
-                if !seen(v.unwrap_or(0)) {
-                    break;
-                }
+            if let Some(data) = line.trim_end().strip_prefix("data:")
+                && !seen(&base, data.trim())
+            {
+                break;
             }
         }
         Ok(())
@@ -1571,6 +1742,46 @@ impl Client {
         self.with_base(|base| parse_reply(&self.post_json(base, "/api/library/new", body)?))
     }
 
+    pub fn projects(&self, body: Option<&serde_json::Value>) -> Result<serde_json::Value, CoreError> {
+        let id = crate::talk::new_id();
+        self.with_base(|base| {
+            let bytes = if let Some(op) = body {
+                let (status, out) = self.post_raw_as(base, "/api/projects", op, Some(&id))?;
+                check(status, &out)?;
+                out
+            } else {
+                self.get_bytes(base, "/api/projects")?
+            };
+            serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .filter(|v| v["ok"] == true && v["projects"].is_array() && v["computers"].is_object())
+                .ok_or_else(|| CoreError::Bad("Could not read projects. Reload the list.".into()))
+        })
+    }
+
+    pub fn queue_start(&self, req: &NewRequest, when: serde_json::Value, id: &str) -> Result<(), CoreError> {
+        let mut body = serde_json::to_value(req).map_err(|e| CoreError::Bad(e.to_string()))?;
+        body["when"] = when;
+        self.with_base(|base| {
+            // An older server might ignore when and start immediately.
+            let list = self.get_bytes(base, "/api/later")?;
+            if !serde_json::from_slice::<serde_json::Value>(&list)
+                .is_ok_and(|v| v["ok"] == true && v["items"].is_array())
+            {
+                return Err(CoreError::Bad("Update the home server to schedule chats.".into()));
+            }
+            let (status, out) = self.post_raw_as(base, "/api/new", &body, Some(id))?;
+            check(status, &out)?;
+            if serde_json::from_slice::<serde_json::Value>(&out).is_ok_and(|v| {
+                v["ok"] == true && v["queued"] == true && v["later"].as_str().is_some_and(|s| !s.is_empty())
+            }) {
+                Ok(())
+            } else {
+                Err(CoreError::Bad("Check Starts later before trying again.".into()))
+            }
+        })
+    }
+
     pub fn new_session(&self, req: &NewRequest) -> Result<ApiPostReply, CoreError> {
         self.with_base(|base| parse_reply(&self.post_json(base, "/api/new", req)?))
     }
@@ -1582,6 +1793,12 @@ impl Client {
             check(status, &out)?;
             parse_reply(&out)
         })
+    }
+
+    /// Voice sends one text turn. Never surface a raw error or response body.
+    pub fn voice(&self, body: &serde_json::Value) -> Option<serde_json::Value> {
+        let raw = self.with_base(|base| self.post_json(base, "/api/voice", body)).ok()?;
+        serde_json::from_slice(&raw).ok()
     }
 
     /// POST /api/handover with preview: what would go over. Nothing starts.
@@ -1600,6 +1817,33 @@ impl Client {
     pub fn handover(&self, req: &crate::handover::HandoverRequest, id: &str) -> Result<ApiPostReply, CoreError> {
         self.with_base(|base| {
             let (status, out) = self.post_raw_as(base, "/api/handover", req, Some(id))?;
+            check(status, &out)?;
+            parse_reply(&out)
+        })
+    }
+
+    /// GET /api/limit-switch?machine=...&sid=...: other accounts with limits and cost notes (#167).
+    pub fn limit_switch_options(&self, machine: &str, sid: &str) -> Result<crate::limit_switch::Options, CoreError> {
+        self.get_json(&format!("/api/limit-switch?machine={}&sid={}", enc(machine), enc(sid)))
+    }
+
+    /// POST /api/limit-switch {op: "preview", ...}: what comes along, what stays behind, and token estimate.
+    pub fn limit_switch_preview(&self, body: &serde_json::Value) -> Result<crate::handover::Preview, CoreError> {
+        self.with_base(|base| {
+            let (status, out) = self.post_raw_as(base, "/api/limit-switch", body, None)?;
+            check(status, &out)?;
+            serde_json::from_slice(&out).map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))
+        })
+    }
+
+    /// POST /api/limit-switch {op: "confirm", confirmed: true, ...}: starts the confirmed switch.
+    pub fn limit_switch_confirm(
+        &self,
+        req: &crate::limit_switch::ConfirmRequest,
+        id: &str,
+    ) -> Result<ApiPostReply, CoreError> {
+        self.with_base(|base| {
+            let (status, out) = self.post_raw_as(base, "/api/limit-switch", req, Some(id))?;
             check(status, &out)?;
             parse_reply(&out)
         })
@@ -1738,7 +1982,7 @@ impl Client {
     /// POST /api/answer. The same answer twice goes in once.
     pub fn answer(&self, machine: &str, sid: &str, id: &str, choice: crate::talk::Choice) -> Result<(), CoreError> {
         let body = serde_json::json!({"machine": machine, "sid": sid, "id": id, "choice": choice.key()});
-        self.with_base(|base| self.post_json(base, "/api/answer", &body).map(|_| ()))
+        self.with_base(|base| chat_receipt(&self.post_json(base, "/api/answer", &body)?).map(|_| ()))
     }
 
     /// POST /api/answer with all an answer can hold: a message with a no, or the answers to a question.
@@ -1756,7 +2000,7 @@ impl Client {
         if let Some(a) = &reply.answers {
             body["answers"] = a.iter().map(|a| serde_json::json!({"pick": a.pick, "text": a.text})).collect();
         }
-        self.with_base(|base| self.post_json(base, "/api/answer", &body).map(|_| ()))
+        self.with_base(|base| chat_receipt(&self.post_json(base, "/api/answer", &body)?).map(|_| ()))
     }
 
     /// POST /api/answer to a question of the server's own: yes or no. What it gives back is why nothing started although
@@ -1773,7 +2017,7 @@ impl Client {
     /// POST /api/message: a job. `id` is the message's own.
     pub fn message(&self, machine: &str, sid: &str, text: &str, id: &str) -> Result<ApiPostReply, CoreError> {
         let body = serde_json::json!({"machine": machine, "sid": sid, "text": text, "id": id});
-        self.with_base(|base| parse_reply(&self.post_json(base, "/api/message", &body)?))
+        self.with_base(|base| chat_receipt(&self.post_json(base, "/api/message", &body)?))
     }
 
     /// POST /api/interrupt
@@ -1793,13 +2037,96 @@ impl Client {
             serde_json::from_slice(&out).map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))
         })
     }
+
+    pub fn prep_plan(
+        &self,
+        machine: &str,
+        folder: &str,
+        project: Option<&str>,
+    ) -> Result<crate::prep::PrepPlan, CoreError> {
+        let mut body = serde_json::json!({
+            "op": "plan",
+            "machine": machine,
+            "folder": folder,
+        });
+        if let Some(pid) = project.filter(|s| !s.is_empty()) {
+            body["project"] = serde_json::json!(pid);
+        }
+        self.with_base(|base| {
+            let (status, out) = self.post_raw_as(base, "/api/prep", &body, None)?;
+            check(status, &out)?;
+            serde_json::from_slice(&out).map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))
+        })
+    }
+
+    pub fn prep_run(&self, req: &crate::prep::PrepRunRequest) -> Result<crate::prep::PrepRunResult, CoreError> {
+        self.with_base(|base| {
+            let (status, out) = self.post_raw_as(base, "/api/prep", req, None)?;
+            check(status, &out)?;
+            serde_json::from_slice(&out).map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))
+        })
+    }
+
+    pub fn failover_set_machine(&self, machine: &str, enabled: bool) -> Result<(), CoreError> {
+        let body = serde_json::json!({"op": "setting", "machine": machine, "enabled": enabled});
+        self.with_base(|base| self.post_json(base, "/api/failover", &body).map(|_| ()))
+    }
+
+    pub fn failover_mark_safe(&self, machine: &str, sid: &str, safe: bool) -> Result<(), CoreError> {
+        let body = serde_json::json!({"op": "mark_safe", "machine": machine, "sid": sid, "safe": safe});
+        self.with_base(|base| self.post_json(base, "/api/failover", &body).map(|_| ()))
+    }
+
+    pub fn failover_carry_on(
+        &self,
+        machine: &str,
+        sid: &str,
+        to: Option<&str>,
+    ) -> Result<crate::failover::ForkSummary, CoreError> {
+        let mut body = serde_json::json!({"op": "carry_on", "machine": machine, "sid": sid});
+        if let Some(dst) = to.filter(|s| !s.is_empty()) {
+            body["to"] = serde_json::json!(dst);
+        }
+        self.with_base(|base| {
+            let (status, out) = self.post_raw_as(base, "/api/failover", &body, None)?;
+            check(status, &out)?;
+            let r: crate::failover::ForkReply =
+                serde_json::from_slice(&out).map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))?;
+            Ok(r.fork)
+        })
+    }
+
+    pub fn failover_resolve(&self, fork_id: &str, choice: &str) -> Result<crate::failover::ForkSummary, CoreError> {
+        let body = serde_json::json!({"op": "resolve", "fork_id": fork_id, "choice": choice});
+        self.with_base(|base| {
+            let (status, out) = self.post_raw_as(base, "/api/failover", &body, None)?;
+            check(status, &out)?;
+            let r: crate::failover::ForkReply =
+                serde_json::from_slice(&out).map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))?;
+            Ok(r.fork)
+        })
+    }
+}
+
+pub(crate) fn legacy_version(data: &str) -> Option<u64> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Version {
+        v: u64,
+    }
+    serde_json::from_str::<Version>(data).ok().map(|x| x.v)
 }
 
 /// Opens GET /api/stream at `base` and answers a reader of its lines, the headers already read. Done by hand over a
 /// plain socket because the socket's own read timeout is what ends a silent stream: a read gives up after `idle`,
 /// and dropping the reader closes the connection. (The HTTP client's reads can't be interrupted, so it took a
 /// thread per stream that stayed blocked on a dead link for up to eleven minutes.)
-fn open_stream(base: &str, user_agent: &str, idle: Duration) -> Result<Box<dyn std::io::BufRead>, CoreError> {
+fn open_stream(
+    base: &str,
+    user_agent: &str,
+    idle: Duration,
+    query: &str,
+) -> Result<Box<dyn std::io::BufRead>, CoreError> {
     use std::io::{BufRead, Write};
     use std::net::{TcpStream, ToSocketAddrs};
     let Some(rest) = base.strip_prefix("http://") else {
@@ -1819,7 +2146,7 @@ fn open_stream(base: &str, user_agent: &str, idle: Duration) -> Result<Box<dyn s
     sock.set_write_timeout(Some(Duration::from_secs(6))).map_err(io)?;
     let _ = sock.set_nodelay(true);
     let ask = format!(
-        "GET /api/stream HTTP/1.1\r\nHost: {hostport}\r\nUser-Agent: {user_agent}\r\nX-Switchboard: 1\r\n\
+        "GET /api/stream{query} HTTP/1.1\r\nHost: {hostport}\r\nUser-Agent: {user_agent}\r\nX-Switchboard: 1\r\n\
          Accept: text/event-stream\r\nConnection: close\r\n\r\n"
     );
     sock.write_all(ask.as_bytes()).map_err(io)?;
@@ -1899,6 +2226,15 @@ impl<R: std::io::BufRead> std::io::Read for Dechunk<R> {
         self.left -= n;
         Ok(n)
     }
+}
+
+// A successful HTTP status alone does not tell us whether the message or answer arrived.
+fn chat_receipt(raw: &[u8]) -> Result<ApiPostReply, CoreError> {
+    let reply = parse_reply(raw)?;
+    if reply.ok != Some(true) && reply.job.as_deref().is_none_or(str::is_empty) {
+        return Err(CoreError::Bad("Not sure it arrived. Check the chat.".into()));
+    }
+    Ok(reply)
 }
 
 fn parse_reply(raw: &[u8]) -> Result<ApiPostReply, CoreError> {
@@ -1991,6 +2327,53 @@ pub fn enc(s: &str) -> String {
     out
 }
 
+/// Whether the server's live `GET /api/prefs` JSON already holds every key/value in a `POST /api/prefs` body (#621).
+fn prefs_saved(got: &serde_json::Value, want: &serde_json::Value) -> bool {
+    let (Some(gm), Some(wm)) = (got.as_object(), want.as_object()) else {
+        return false;
+    };
+    if wm.is_empty() {
+        return false;
+    }
+    wm.iter().all(|(k, wv)| {
+        if k == "notify" {
+            let Some(wn) = wv.as_object() else { return false };
+            return wn.iter().all(|(nk, nv)| match gm.get("notify") {
+                Some(serde_json::Value::Array(items)) => {
+                    items
+                        .iter()
+                        .find(|x| x.get("key").and_then(|v| v.as_str()) == Some(nk.as_str()))
+                        .and_then(|x| x.get("on"))
+                        == Some(nv)
+                }
+                Some(serde_json::Value::Object(m)) => m.get(nk) == Some(nv),
+                _ => false,
+            });
+        }
+        if let Some(gv) = gm.get(k) {
+            return pref_val_eq(gv, wv);
+        }
+        if let Some(serde_json::Value::Array(opts)) = gm.get("options")
+            && let Some(item) = opts.iter().find(|x| x.get("key").and_then(|v| v.as_str()) == Some(k.as_str()))
+        {
+            return item.get("on") == Some(wv);
+        }
+        false
+    })
+}
+
+fn pref_val_eq(got: &serde_json::Value, want: &serde_json::Value) -> bool {
+    match (got, want) {
+        (serde_json::Value::Object(gm), serde_json::Value::Object(wm)) => {
+            wm.iter().all(|(k, wv)| gm.get(k).is_some_and(|gv| pref_val_eq(gv, wv)))
+        }
+        (serde_json::Value::Number(a), serde_json::Value::Number(b)) => {
+            a == b || a.as_f64().zip(b.as_f64()).is_some_and(|(x, y)| (x - y).abs() < 1e-6)
+        }
+        _ => got == want,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2006,6 +2389,15 @@ mod tests {
 
     fn c(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn an_empty_response_never_confirms_a_chat_message() {
+        for body in ["", "{}", "not json"] {
+            assert!(matches!(chat_receipt(body.as_bytes()), Err(CoreError::Bad(_))));
+        }
+        assert!(chat_receipt(br#"{"ok":true}"#).is_ok());
+        assert!(chat_receipt(br#"{"job":"123"}"#).is_ok());
     }
 
     #[test]
@@ -2201,6 +2593,74 @@ mod tests {
         assert_eq!(n.load(Ordering::SeqCst), 1, "one new chat, not two");
         assert_eq!(client.summary().err(), Some(CoreError::Unreachable));
         assert_eq!(n.load(Ordering::SeqCst), 3, "a GET is still asked again");
+    }
+
+    #[test]
+    fn set_prefs_rereads_after_lost_reply_and_only_errors_when_not_saved() {
+        use std::io::{BufRead, Read, Write};
+        // Stand-in server: drops the connection after POST /api/prefs (simulating lost reply), answers GET /api/prefs.
+        let run = |live_json: &'static str, drop_get: bool| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", l.local_addr().unwrap());
+            let gets = Arc::new(AtomicUsize::new(0));
+            let g = gets.clone();
+            thread::spawn(move || {
+                for s in l.incoming() {
+                    let Ok(mut s) = s else { continue };
+                    let mut r = std::io::BufReader::new(s.try_clone().unwrap());
+                    let mut first = String::new();
+                    if r.read_line(&mut first).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let mut len = 0;
+                    loop {
+                        let mut line = String::new();
+                        if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let _ = r.read_exact(&mut vec![0u8; len]);
+                    if first.starts_with("POST /api/prefs") {
+                        continue; // hang up without replying
+                    }
+                    if first.starts_with("GET /api/prefs") {
+                        g.fetch_add(1, Ordering::SeqCst);
+                        if !drop_get {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                live_json.len(),
+                                live_json
+                            );
+                            let _ = s.write_all(resp.as_bytes());
+                        }
+                    }
+                }
+            });
+            (base, gets)
+        };
+
+        // 1) Server saved the setting before reply dropped -> Ok(()), works for plain switches, notify array, options array
+        let (base, gets) = run(
+            r#"{"antigravity": true, "notify": [{"key": "ask", "on": true}], "options": [{"key": "ai_chat_names", "on": true}]}"#,
+            false,
+        );
+        let client = client_at(&base);
+        assert_eq!(client.set_prefs(&serde_json::json!({"antigravity": true})), Ok(()));
+        assert_eq!(client.set_prefs(&serde_json::json!({"notify": {"ask": true}})), Ok(()));
+        assert_eq!(client.set_prefs(&serde_json::json!({"ai_chat_names": true})), Ok(()));
+        assert_eq!(gets.load(Ordering::SeqCst), 3);
+
+        // 2) Server really still has the old value -> error stays
+        let (base2, gets2) = run(r#"{"antigravity": false}"#, false);
+        assert_eq!(client_at(&base2).set_prefs(&serde_json::json!({"antigravity": true})), Err(CoreError::Unreachable));
+        assert_eq!(gets2.load(Ordering::SeqCst), 1);
+
+        // 3) Server cannot be reached at all -> error stays
+        let (base3, _) = run("{}", true);
+        assert_eq!(client_at(&base3).set_prefs(&serde_json::json!({"antigravity": true})), Err(CoreError::Unreachable));
     }
 
     #[test]
@@ -2580,12 +3040,15 @@ mod tests {
         assert!(serde_json::to_value(&c).unwrap().get("trust").is_none());
         assert!(serde_json::to_value(&c).unwrap().get("mode").is_none());
         assert!(serde_json::to_value(&c).unwrap().get("preview").is_none());
+        assert!(serde_json::to_value(&c).unwrap().get("carry_work").is_none());
         assert!(serde_json::to_value(&c).unwrap().get("request_id").is_none());
         c.trust = true;
         c.mode = Some("whole".into());
+        c.carry_work = true;
         c.request_id = Some("move-12345678".into());
         assert_eq!(serde_json::to_value(&c).unwrap()["trust"], serde_json::json!(true));
         assert_eq!(serde_json::to_value(&c).unwrap()["mode"], serde_json::json!("whole"));
+        assert_eq!(serde_json::to_value(&c).unwrap()["carry_work"], serde_json::json!(true));
         assert_eq!(serde_json::to_value(&c).unwrap()["request_id"], serde_json::json!("move-12345678"));
     }
 }

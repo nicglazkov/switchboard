@@ -32,8 +32,9 @@ use crate::view::{BoardView, Ctx, Go, Leave};
 
 mod agy;
 mod lists;
+mod undo;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Page {
     /// The first page when setup is opened again.
     Again,
@@ -44,6 +45,7 @@ pub enum Page {
     Failed,
     /// The server has just been set up: this computer's name.
     Home,
+    Connections,
     /// The optional settings, once the server runs. Three pages of them (`Setup::opt`).
     Options,
     Account,
@@ -156,7 +158,42 @@ pub fn installing_confirm(is: Installing, restart: bool, busy: Option<String>) -
 }
 
 /// Setup's state.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Progress {
+    page: Page,
+    again: bool,
+    server: u64,
+    opt: usize,
+    picks: Vec<(String, bool)>,
+    #[serde(default)]
+    undo: Vec<undo::Change>,
+    laptop: bool,
+    other_ports: bool,
+    connection: Option<String>,
+}
+
+fn server_tag(base: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    base.hash(&mut h);
+    h.finish()
+}
+
+fn resume_page(page: Page, installed: bool, again: bool) -> Page {
+    match page {
+        Page::Running | Page::Failed | Page::Confirm | Page::Checks => Page::Checks,
+        Page::Intro | Page::Again => page,
+        _ if !again && !installed => Page::Checks,
+        _ => page,
+    }
+}
+
 pub struct Setup {
+    restore: Option<Progress>,
+    reset_ask: bool,
+    undo: Vec<undo::Change>,
+    undo_notes: Vec<String>,
+    undo_ask: Option<bool>,
     pub page: Page,
     /// Opened again from Settings: the server was there before.
     again: bool,
@@ -189,6 +226,9 @@ pub struct Setup {
     turned: Vec<String>,
     /// The names that can be changed on the page that shows.
     fields: Vec<lists::Field>,
+    relay_field: Option<gpui::Entity<gpui_base::input::InputState>>,
+    connection: Option<String>,
+    connecting: bool,
     /// The names that weren't saved, and the ones that were changed.
     wrong: Vec<lists::Wrong>,
     renamed: Vec<lists::Renamed>,
@@ -260,6 +300,11 @@ impl Setup {
 
     fn new(cx: &mut App) -> Setup {
         Setup {
+            restore: None,
+            reset_ask: false,
+            undo: vec![],
+            undo_notes: vec![],
+            undo_ask: None,
             page: Page::Intro,
             again: false,
             base: hostsetup::local_url(),
@@ -279,6 +324,9 @@ impl Setup {
             tried: vec![],
             turned: vec![],
             fields: vec![],
+            relay_field: None,
+            connection: None,
+            connecting: false,
             wrong: vec![],
             renamed: vec![],
             sight: Default::default(),
@@ -316,7 +364,15 @@ impl Setup {
     }
 
     /// The optional settings have arrived.
-    fn show_choices(&mut self, c: Choices, cx: &mut App) {
+    fn show_choices(&mut self, mut c: Choices, cx: &mut App) {
+        if let Some(saved) = self.restore.take() {
+            self.opt = saved.opt.min(setupscene::option_pages(&c).len().saturating_sub(1));
+            for row in &mut c.rows {
+                if let Some((_, on)) = saved.picks.iter().find(|(key, _)| key == &row.key) {
+                    row.on = *on;
+                }
+            }
+        }
         self.rows = c.rows.iter().map(|_| cx.focus_handle().tab_stop(true)).collect();
         self.choices = Some(c);
         self.turn(Page::Options);
@@ -324,6 +380,7 @@ impl Setup {
 
     /// Another page: it starts at its top and takes the keyboard.
     fn turn(&mut self, page: Page) {
+        self.undo_ask = None;
         self.page = page;
         (self.fresh, self.scroll) = (true, ScrollHandle::new());
         self.sight.borrow_mut().clear();
@@ -357,9 +414,66 @@ enum Said {
 }
 
 impl BoardView {
+    fn remember_setup(&self, cx: &mut Context<Self>) {
+        let Some(s) = self.setup.as_ref().filter(|s| !s.shot) else { return };
+        let page = s.behind();
+        let picks = s
+            .choices
+            .as_ref()
+            .map(|c| c.rows.iter().filter(|o| c.changed(&o.key)).map(|o| (o.key.clone(), o.on)).collect())
+            .or_else(|| s.restore.as_ref().map(|r| r.picks.clone()))
+            .unwrap_or_default();
+        let saved = (page != Page::Done).then(|| Progress {
+            page,
+            undo: s.undo.clone(),
+            again: s.again,
+            server: server_tag(&s.base),
+            opt: s.restore.as_ref().map_or(s.opt, |r| r.opt),
+            picks,
+            laptop: s.laptop_yes,
+            other_ports: s.other_ports,
+            connection: s.connection.clone().filter(|id| keys::CONNECTIONS.iter().any(|(k, _, _)| *k == id.as_str())),
+        });
+        if self.app.read(cx).settings.setup_progress != saved {
+            self.app.update(cx, |a, _| {
+                a.settings.setup_progress = saved;
+                a.save_settings();
+            });
+        }
+    }
+
+    pub fn resume_setup(&mut self, cx: &mut Context<Self>) {
+        let Some(saved) = self.app.read(cx).settings.setup_progress.clone() else { return };
+        let mut s = Setup::new(cx);
+        if saved.again {
+            let core = &self.app.read(cx).core;
+            s.base = core.server().or_else(|| core.servers().first().cloned()).unwrap_or_else(hostsetup::local_url);
+        }
+        if server_tag(&s.base) != saved.server {
+            return;
+        }
+        s.again = saved.again;
+        s.undo = saved.undo.iter().filter(|step| undo::reversible(step)).cloned().collect();
+        s.connection = saved.connection.clone();
+        s.laptop_yes = saved.laptop;
+        s.installed = !s.again && hostsetup::server_installed(s.os);
+        let page = resume_page(saved.page, s.installed, s.again);
+        s.restore = Some(saved);
+        self.setup = Some(s);
+        if page == Page::Options {
+            self.open_options(cx);
+        } else {
+            self.setup_page(page, cx);
+        }
+        if !matches!(page, Page::Intro | Page::Checks) {
+            self.watch_phone(cx);
+        }
+    }
+
     pub fn open_setup(&mut self, cx: &mut Context<Self>) {
         self.view_board(cx);
         self.setup = Some(Setup::new(cx));
+        self.resume_setup(cx);
     }
 
     /// From Settings: the same steps again on the server in use, from the optional settings on. A setup that is open
@@ -373,6 +487,16 @@ impl BoardView {
             (s.again, s.page) = (true, Page::Again);
             self.setup = Some(s);
             self.watch_phone(cx);
+            if self
+                .app
+                .read(cx)
+                .settings
+                .setup_progress
+                .as_ref()
+                .is_some_and(|r| r.server == server_tag(&self.setup.as_ref().unwrap().base))
+            {
+                self.resume_setup(cx);
+            }
         }
         cx.notify();
     }
@@ -384,6 +508,9 @@ impl BoardView {
     /// Closes setup to show `to`. False: setup stays in front, because the installer runs, or because switches were
     /// picked and not saved. Then it asks first, and OK goes on to `to`.
     pub fn leave_setup(&mut self, to: Go, cx: &mut Context<Self>) -> bool {
+        if self.setup.as_ref().is_some_and(|s| s.page == Page::SoFar && s.saving) {
+            return false;
+        }
         self.save_names(cx);
         if self.setup.as_ref().is_some_and(|s| s.page == Page::Running) {
             return false;
@@ -396,6 +523,15 @@ impl BoardView {
             cx.notify();
         }
         true
+    }
+
+    pub fn discard_setup_choices(&mut self, cx: &mut Context<Self>) {
+        if let Some(s) = self.setup.as_mut() {
+            s.choices = None;
+            s.restore = None;
+        }
+        self.remember_setup(cx);
+        self.drop_setup();
     }
 
     /// Closes setup without saving, as was asked. A save that hasn't left yet doesn't leave any more.
@@ -510,6 +646,9 @@ impl BoardView {
                     && s.pass == pass
                 {
                     (s.power, s.python, s.busy, s.kit) = (Some(looked.0), Some(looked.1), Some(looked.2), looked.3);
+                    if let Some(saved) = s.restore.take() {
+                        s.other_ports = saved.other_ports && s.busy.as_ref().is_some_and(|ports| !ports.is_empty());
+                    }
                     s.kit_looked = true;
                     (s.installed, s.who) = (looked.4, looked.5);
                     s.install = Install::new(&hostsetup::plan(s.os, s.hub()));
@@ -684,6 +823,11 @@ impl BoardView {
                         a.use_server(&hostsetup::local_url(), cx)
                     });
                     s.base = hostsetup::local_url(); // (the installer may have picked another port)
+                    if !s.before {
+                        s.connection = sb_core::cache::settings_dir()
+                            .and_then(|p| std::fs::read_to_string(p.join(keys::CONNECTION_HINT)).ok())
+                            .filter(|v| keys::CONNECTIONS.iter().any(|(id, _, _)| *id == v.as_str()));
+                    }
                     s.turn(Page::Home);
                     self.watch_phone(cx);
                 } else {
@@ -792,6 +936,15 @@ impl BoardView {
                     Ok(_) => {
                         s.turned.retain(|l| c.rows.iter().any(|o| o.on && o.label == *l));
                         s.turned.extend(c.turning_on());
+                        for o in &c.rows {
+                            if o.key != "notifications" && c.changed(&o.key) {
+                                s.undo.push(undo::Change::Switch {
+                                    key: o.key.clone(),
+                                    label: o.label.clone(),
+                                    on: o.on,
+                                });
+                            }
+                        }
                         c.keep();
                         s.choices = Some(c);
                         if matches!(v.leave_asked(), Some(Leave::Setup(_))) {
@@ -818,6 +971,7 @@ impl BoardView {
 
     /// Gives a page the keyboard when it opens (from render, which has the window). Not under a sheet: that has it.
     pub fn setup_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.remember_setup(cx);
         let free = self.overlay.is_none();
         // Setup closed, and what had the keyboard went with it: the board has it, unless something else took it.
         let closed = std::mem::replace(&mut self.setup_seen, self.setup.is_some()) && self.setup.is_none();
@@ -845,6 +999,9 @@ impl BoardView {
     /// default, so that Enter held down on the page before it installs nothing.
     pub fn setup_enter(&mut self, cx: &mut Context<Self>) {
         let Some(s) = &self.setup else { return };
+        if s.saving || s.reset_ask {
+            return;
+        }
         match s.page {
             Page::Again => self.open_options(cx),
             Page::Intro => self.setup_page(Page::Checks, cx),
@@ -856,7 +1013,8 @@ impl BoardView {
             }
             Page::Confirm | Page::Running => {}
             Page::Failed => self.setup_page(Page::Checks, cx),
-            Page::Home => self.open_options(cx),
+            Page::Home => self.setup_page(Page::Connections, cx),
+            Page::Connections => {}
             Page::Options if s.choices.is_none() && s.choices_err.is_some() => self.open_options(cx),
             Page::Options => self.next_options(cx),
             Page::Account => self.setup_page(Page::Phone, cx),
@@ -896,7 +1054,13 @@ impl BoardView {
         let page = s.behind();
         let step = match page {
             Page::Again => Step::Open,
-            Page::Intro | Page::Checks | Page::Confirm | Page::Running | Page::Failed | Page::Home => Step::Home,
+            Page::Intro
+            | Page::Checks
+            | Page::Confirm
+            | Page::Running
+            | Page::Failed
+            | Page::Home
+            | Page::Connections => Step::Home,
             Page::Options => Step::Options(s.opt_page().map_or(0, |o| o.0)),
             Page::Account => Step::Account,
             Page::Phone => Step::Phone,
@@ -977,6 +1141,7 @@ impl BoardView {
             Page::Confirm => self.setup_confirm(c, s),
             Page::Running | Page::Failed => self.setup_running(c, s),
             Page::Home => self.setup_home(c, s),
+            Page::Connections => self.setup_connections(c, s),
             Page::Options => self.setup_options(c, s),
             Page::Account => self.setup_account(c, s),
             Page::Phone => self.setup_phone(c, s),
@@ -1017,17 +1182,76 @@ impl BoardView {
                 .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| this.close_setup(cx)));
             // Once the server runs there may be something to undo.
             let early = [Page::Again, Page::Intro, Page::Checks, Page::Confirm, Page::Failed, Page::SoFar];
-            let done = (!early.contains(&s.page)).then(|| {
-                named(ui::line_btn(&t, "setup-sofar", 30.).px(px(12.)).bg(t.panel2).occlude(), "Review changes")
-                    .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| {
+            let done = (!early.contains(&s.page) || (!s.undo.is_empty() && s.page != Page::SoFar)).then(|| {
+                named(ui::line_btn(&t, "setup-sofar", 30.).px(px(12.)).bg(t.panel2).occlude(), "Stop or undo").on_click(
+                    c.cx.listener(|this, _: &ClickEvent, _, cx| {
                         if let Some(s) = this.setup.as_mut().filter(|s| !s.saving) {
                             s.from = s.page;
                             this.setup_page(Page::SoFar, cx);
                         }
-                    }))
+                    }),
+                )
             });
             let row = div().absolute().top(px(12.)).right(px(12.)).flex().items_center().gap(px(8.));
-            over.push(row.children(done).child(x).into_any_element());
+            let reset = named(
+                ui::line_btn(&t, "setup-reset", 30.).bg(t.panel2).occlude(),
+                if s.reset_ask { "Clear choices" } else { "Start over" },
+            )
+            .on_click(c.cx.listener(|v, _: &ClickEvent, _, cx| {
+                let Some(old) = v.setup.as_mut().filter(|s| !s.saving && !s.connecting && s.dropping.is_none()) else {
+                    return;
+                };
+                if !old.reset_ask {
+                    old.reset_ask = true;
+                    cx.notify();
+                    return;
+                }
+                old.restore = None;
+                old.reset_ask = false;
+                old.choices = None;
+                old.fields.clear();
+                old.wrong.clear();
+                old.relay_field = None;
+                old.connection = None;
+                old.laptop_yes = false;
+                old.other_ports = false;
+                old.opt = 0;
+                old.pass += 1;
+                let page = if old.again {
+                    Page::Again
+                } else if hostsetup::server_installed(old.os)
+                    && !matches!(old.page, Page::Intro | Page::Checks | Page::Confirm | Page::Failed)
+                {
+                    Page::Home
+                } else {
+                    Page::Intro
+                };
+                old.turn(page);
+                v.remember_setup(cx);
+                cx.notify();
+            }));
+            if s.reset_ask {
+                over.push(
+                    div()
+                        .absolute()
+                        .top(px(52.))
+                        .right(px(12.))
+                        .w(px(300.))
+                        .bg(t.panel)
+                        .p(px(12.))
+                        .child(ui::wrap("Clear unfinished choices? Installed programs, chats and saved changes stay."))
+                        .child(side_btn(&t, "cancel-reset", "Cancel").on_click(c.cx.listener(
+                            |v, _: &ClickEvent, _, cx| {
+                                if let Some(s) = &mut v.setup {
+                                    s.reset_ask = false;
+                                }
+                                cx.notify();
+                            },
+                        )))
+                        .into_any_element(),
+                );
+            }
+            over.push(row.children(done).child(reset).child(x).into_any_element());
         }
         self.scene_screen(c, strip, Held { focus: Some(&s.focus), scroll: Some(&s.scroll), over })
     }
@@ -1043,6 +1267,7 @@ impl BoardView {
         let page = s.page;
         side_btn(&c.t, "setup-back", "Back")
             .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| match page {
+                Page::Connections => this.setup_page(Page::Home, cx),
                 Page::Options => match this.setup.as_mut().filter(|s| !s.saving) {
                     Some(s) if s.opt > 0 => {
                         s.opt -= 1;
@@ -1050,7 +1275,7 @@ impl BoardView {
                         cx.notify();
                     }
                     Some(s) => {
-                        let first = if s.again { Page::Again } else { Page::Home };
+                        let first = if s.again { Page::Again } else { Page::Connections };
                         this.setup_page(first, cx)
                     }
                     None => {}
@@ -1977,6 +2202,16 @@ mod tests {
     }
 
     #[gpui::test]
+    fn home_setup_waits_for_a_connection_choice(cx: &mut TestAppContext) {
+        let (v, _, cx) = in_setup(cx);
+        go(&v, Page::Home, cx);
+        for _ in 0..2 {
+            v.update(cx, |v, cx| v.setup_enter(cx));
+            assert_eq!(page(&v, cx), Some(Page::Connections));
+        }
+    }
+
+    #[gpui::test]
     fn picked_switches_are_not_lost_without_a_question(cx: &mut TestAppContext) {
         let (v, key, cx) = in_setup(cx);
         picked(&v, cx);
@@ -2436,10 +2671,17 @@ mod tests {
             v.name_said(&lists::Of::Computer("studio".into()), "Studio", "Tower", Ok(()), cx);
             let all = done(v, cx);
             assert_eq!(all[0], "Work was added to Claude Code but isn't signed in");
-            assert_eq!(all[1..], ["Studio was renamed to Tower"]);
+            // A computer's name is in the list of changes that can be undone.
+            assert_eq!(all.len(), 1);
+            let name =
+                |was: &str, now: &str| undo::Change::Name { id: "studio".into(), was: was.into(), now: now.into() };
+            assert_eq!(v.setup.as_ref().unwrap().undo, [name("Studio", "Tower")]);
+            v.name_said(&lists::Of::Computer("studio".into()), "Tower", "Attic", Ok(()), cx);
+            assert_eq!(v.setup.as_ref().unwrap().undo, [name("Studio", "Attic")]);
             // Back to the old name: nothing was changed.
-            v.name_said(&lists::Of::Computer("studio".into()), "Tower", "Studio", Ok(()), cx);
+            v.name_said(&lists::Of::Computer("studio".into()), "Attic", "Studio", Ok(()), cx);
             assert_eq!(done(v, cx).len(), 1);
+            assert!(v.setup.as_ref().unwrap().undo.is_empty());
         });
     }
 
@@ -2617,4 +2859,12 @@ mod tests {
         v.update(cx, |v, cx| v.look_at("ai_chat_names", false, cx));
         assert_eq!(hot(&v, cx), None);
     }
+}
+
+#[test]
+fn resume_never_runs_an_installer_from_a_saved_page() {
+    assert_eq!(resume_page(Page::Running, true, false), Page::Checks);
+    assert_eq!(resume_page(Page::Options, false, false), Page::Checks);
+    assert_eq!(resume_page(Page::Options, true, false), Page::Options);
+    assert_eq!(resume_page(Page::Phone, false, true), Page::Phone);
 }

@@ -410,6 +410,19 @@ pub fn find_shells(cx: &mut App) {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Settings {
+    #[serde(default)]
+    pub hide_chat_icons: bool,
+    #[serde(default)]
+    pub background_alerts: bool,
+    #[serde(default)]
+    pub pending_queue: Option<String>,
+    /// Local view choice, indexed by the full chat key. Absence opens Terminal.
+    #[serde(default)]
+    pub chat_views: std::collections::BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_progress: Option<crate::serversetup::Progress>,
+    #[serde(default)]
+    pub last_chat: Option<(String, String, String, Option<String>, String, String)>,
     /// Setup notices ignored from the Notices tray ("machine:id"): gone until the problem changes.
     #[serde(default)]
     pub setup_seen: Vec<String>,
@@ -430,6 +443,15 @@ pub struct Settings {
     /// "dark" | "light" | absent (follow the system).
     #[serde(default)]
     pub theme: Option<String>,
+    /// Seasonal themes (#506): absent/"off" (default), "auto", "spring", "summer", "autumn", or "winter".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season_theme: Option<String>,
+    /// Flips Automatic seasonal themes by 6 months for the southern hemisphere without asking for location.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub south_hemisphere: bool,
+    /// Cross-platform UI text scale (#209): 1.0 (default) to 1.5, applied via window rem size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_text_scale: Option<f32>,
     /// The terminal's color scheme id, "match", or absent (the default dark scheme). Synced through /api/prefs; this is
     /// the offline cache.
     #[serde(default)]
@@ -447,6 +469,9 @@ pub struct Settings {
     /// The first tab shows the harbor instead of the board.
     #[serde(default)]
     pub harbor: bool,
+    /// Group board lanes by project across computers instead of by computer (#228).
+    #[serde(default)]
+    pub group_by_project: bool,
     /// Folded lanes, by machine name.
     #[serde(default)]
     pub shut: Vec<String>,
@@ -471,6 +496,8 @@ pub struct Settings {
     /// The details panel's width, as its drag handle left it (absent: the default for the window's width).
     #[serde(default)]
     pub inspector_w: Option<f32>,
+    #[serde(default)]
+    pub voice_key: Option<String>,
     /// The board window's terminal tabs (chat keys, in order) and which one showed (0: the board), reopened on launch.
     #[serde(default)]
     pub tabs: Vec<String>,
@@ -619,6 +646,10 @@ pub enum AppEvent {
         key: String,
         resume: bool,
     },
+    /// Open the confirmation sheet to switch a chat stopped at a plan limit to another account (#167).
+    OpenLimitSwitch {
+        key: String,
+    },
     /// Start fresh clicked in a chat's terminal: the window asks first (its confirm), then `fresh_in_tab`.
     AskFresh {
         key: String,
@@ -691,7 +722,12 @@ pub enum AppEvent {
         key: String,
         job: String,
     },
-    /// v2, the flags drawer: the chat is open in a terminal Switchboard does not own; run this there instead.
+    ModelRefused {
+        uncertain: bool,
+        key: String,
+        error: String,
+    },
+    /// The chat is open in a terminal Switchboard does not own. Run this there instead.
     RelaunchCmd {
         key: String,
         command: String,
@@ -796,6 +832,7 @@ pub enum BusyRetry {
         key: String,
         to: String,
         mode: Option<String>,
+        carry_work: bool,
         request_id: String,
     },
     /// v2, the flags drawer: relaunch with this body (the plan's {model, effort, flags}).
@@ -818,10 +855,18 @@ pub struct TrustAsk {
 }
 
 pub enum TrustRetry {
-    Continue { key: String, to: String, when: Option<&'static str>, mode: Option<String>, request_id: String },
+    Continue {
+        key: String,
+        to: String,
+        when: Option<&'static str>,
+        mode: Option<String>,
+        carry_work: bool,
+        request_id: String,
+    },
 }
 
-/// Choice dialog before moving a chat to another computer: "Send a summary" vs "Send the whole chat".
+/// Choice dialog before moving a chat to another computer: "Send a summary" vs "Send the whole chat",
+/// plus optional uncommitted work transfer into a new worktree (#966, #179).
 pub struct MoveAsk {
     pub key: String,
     pub to: String,
@@ -830,6 +875,7 @@ pub struct MoveAsk {
     pub title: String,
     pub preview: Option<Result<sb_core::handover::Preview, String>>,
     pub mode: String,
+    pub carry_work: bool,
     pub request_id: String,
 }
 
@@ -886,6 +932,8 @@ pub struct AppState {
     pub limit_quiet: crate::ui::Quiet<Vec<String>>,
     /// The items of the queue whose last change the server took.
     pub later_took: HashSet<String>,
+    /// Schedules whose create/update the server just accepted ("new" or schedule id).
+    pub schedules_took: HashSet<String>,
     /// What chats ask themselves, and the answers given here (requests.rs).
     pub requests: crate::requests::Requests,
     /// Chats whose Start fresh was clicked in their own terminal: that tab opens the new chat when it is ready.
@@ -985,6 +1033,9 @@ pub struct AppState {
     /// "needs you" and back, or is held again with nothing new, is not notified twice.
     notified: HashMap<String, i64>,
     inflight: bool,
+    listening: bool,
+    last_delta: Option<std::time::Instant>,
+    pending_delta: Option<(String, Snapshot)>,
     /// The address typed on the empty board whose first try has not come back yet (`use_server`).
     pub trying: Option<String>,
     again: bool,
@@ -994,6 +1045,9 @@ pub struct AppState {
     /// Tests: what was asked of the queue.
     #[cfg(test)]
     pub(crate) later_sent: Vec<serde_json::Value>,
+    /// Tests: what was asked of the activity feed.
+    #[cfg(test)]
+    pub(crate) activity_sent: Vec<serde_json::Value>,
     seq: u64,
     settings_path: Option<PathBuf>,
     typed: crate::typed::Typed,
@@ -1001,6 +1055,7 @@ pub struct AppState {
     typed_wait: gpui::Task<()>,
     /// The chats whose text is on its way into a terminal (`typed_hold`).
     typed_held: HashMap<String, std::rc::Weak<()>>,
+    pub chat_uploads: HashMap<String, talk::Attachments>,
     /// The minute last drawn, so ages like "14m" move on without a redraw every second.
     minute: i64,
     /// The last `tick` found something that counts in seconds: one more redraw when it stops.
@@ -1084,6 +1139,10 @@ fn keys_after(
 }
 
 impl EventEmitter<AppEvent> for AppState {}
+
+/// Hidden workers can change even when every visible board row stayed the same.
+pub struct BoardFetched;
+impl EventEmitter<BoardFetched> for AppState {}
 
 /// The card's id for a row: "machine/sid", or "machine/pid:123" for a leftover process.
 /// From Settings: the board window opens setup again.
@@ -1202,6 +1261,7 @@ impl AppState {
                 start_shut: HashSet::new(),
                 limit_quiet: Default::default(),
                 later_took: HashSet::new(),
+                schedules_took: HashSet::new(),
                 requests: Default::default(),
                 fresh_here: HashSet::new(),
                 stop_off: HashSet::new(),
@@ -1255,15 +1315,21 @@ impl AppState {
                 alerts: Default::default(),
                 asks_from: false,
                 inflight: false,
+                listening: false,
+                last_delta: None,
+                pending_delta: None,
                 trying: None,
                 again: false,
                 edits: 0,
                 #[cfg(test)]
                 later_sent: Vec::new(),
+                #[cfg(test)]
+                activity_sent: Vec::new(),
                 seq: 0,
                 typed: crate::typed::Typed::load(settings_path.as_deref().map(crate::typed::path), AppState::now()),
                 typed_wait: gpui::Task::ready(()),
                 typed_held: HashMap::new(),
+                chat_uploads: HashMap::new(),
                 settings_path,
                 minute: 0,
                 counted: false,
@@ -1310,7 +1376,6 @@ impl AppState {
                 return s;
             }
             s.refresh(cx);
-            s.listen(cx);
             s.load_prefs(|_, _| {}, cx);
             s.load_library(cx);
             s.load_keys(cx);
@@ -1320,7 +1385,11 @@ impl AppState {
                 loop {
                     cx.background_executor().timer(if away { REFRESH_AWAY } else { REFRESH }).await;
                     let Ok(now) = this.update(cx, |s, cx| {
-                        s.refresh(cx);
+                        // A quiet changes stream sends a fresh board every 30 seconds.
+                        let quiet = s.last_delta.is_none_or(|t| t.elapsed() > Duration::from_secs(40));
+                        if away || s.error.is_some() || quiet {
+                            s.refresh(cx);
+                        }
                         s.away().is_some()
                     }) else {
                         break;
@@ -1390,15 +1459,25 @@ impl AppState {
         let edits = self.edits;
         let trying = self.trying.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx.background_executor().spawn(async move { core.refresh() }).await;
+            let res = cx.background_executor().spawn(async move { core.refresh_live() }).await;
             let _ = this.update(cx, |s, cx| {
                 s.inflight = false;
+                if !s.listening {
+                    s.listening = true;
+                    s.listen(cx);
+                }
                 // a refresh that left after the address was typed has tried it
                 if trying.is_some() && s.trying == trying {
                     s.trying = None;
                 }
-                if res.is_ok() && overtaken(edits, s.edits) {
+                let pending = s.pending_delta.take();
+                if overtaken(edits, s.edits) {
                     s.again = true;
+                } else if let Some((base, snap)) = pending
+                    && s.core.server().as_ref() == Some(&base)
+                    && res.as_ref().ok().is_none_or(|full| snap.server_now >= full.server_now)
+                {
+                    s.take(Ok(snap), cx);
                 } else {
                     s.take(res, cx);
                 }
@@ -1410,15 +1489,15 @@ impl AppState {
         .detach();
     }
 
-    /// v2: the server's live stream. A change loads the board at once; the ten second poll stays as the fallback.
+    /// Keep the ten second poll for older servers and broken streams.
     fn listen(&mut self, cx: &mut Context<Self>) {
-        let (tx, rx) = smol::channel::unbounded::<u64>();
+        let (tx, rx) = smol::channel::bounded(1);
         let core = self.core.clone();
         let spawned = std::thread::Builder::new().name("sb-live".into()).spawn(move || {
             let mut wait = 2u64;
             loop {
                 let began = std::time::Instant::now();
-                let res = core.stream(|v| tx.send_blocking(v).is_ok());
+                let res = core.board_stream(|v, board| tx.send_blocking((v, board)).is_ok());
                 if tx.is_closed() {
                     break;
                 }
@@ -1436,13 +1515,26 @@ impl AppState {
         }
         let timing = std::env::var_os("SB_TIMING").is_some();
         cx.spawn(async move |this, cx| {
-            while let Ok(v) = rx.recv().await {
+            while let Ok((v, board)) = rx.recv().await {
                 if timing {
                     eprintln!("sb-timing live v={v} epoch={:.3}", fmt::now_epoch());
                 }
                 let gone = this
                     .update(cx, |s, cx| {
-                        if v == 0 || s.snap.v != Some(v) {
+                        if let Some((base, snap)) = board {
+                            if s.core.server().as_ref() != Some(&base) {
+                                s.refresh(cx);
+                            } else {
+                                s.last_delta = Some(std::time::Instant::now());
+                                if s.inflight {
+                                    // Keep only the latest, without starting a chain of full reads.
+                                    s.pending_delta = Some((base, snap));
+                                } else {
+                                    s.take(Ok(snap), cx);
+                                }
+                            }
+                        } else if v == 0 || s.snap.v != Some(v) {
+                            s.last_delta = None;
                             s.refresh(cx);
                         }
                     })
@@ -1477,6 +1569,9 @@ impl AppState {
                 let settled = before != self.before;
                 self.before = before;
                 self.snap = snap;
+                if !self.settings.hide_chat_icons {
+                    crate::provider_icons::projects(&self.snap, cx);
+                }
                 self.settle_sign_ins();
                 self.settle_starts();
                 self.settle_limits();
@@ -1515,6 +1610,9 @@ impl AppState {
                 self.hidden.retain(|k, t| {
                     now - *t < HIDE_SECS && (snap.session(k).is_some() || snap.replaced_row(k).is_some())
                 });
+                if !snap.master_jobs.is_empty() {
+                    cx.emit(BoardFetched);
+                }
                 if same && hidden == self.hidden.len() && !settled {
                     return;
                 }
@@ -1771,6 +1869,15 @@ impl AppState {
         cx.notify();
     }
 
+    /// Switches board grouping between projects and computers (#228).
+    pub fn set_group_by_project(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.settings.group_by_project != on {
+            self.settings.group_by_project = on;
+            self.save_settings();
+            cx.notify();
+        }
+    }
+
     pub fn notify_on(&self) -> bool {
         self.settings.notify != Some(false)
     }
@@ -1939,11 +2046,58 @@ impl AppState {
             .collect()
     }
 
-    /// (everything in the tray, not looked at yet).
+    /// (everything in the tray + synced activity, not looked at yet).
     pub fn tray_count(&self) -> (usize, usize) {
         let parked = self.setup_parked().len();
         let optional = usize::from(self.optional_waits());
-        (self.settings.notices.len() + parked + optional, self.settings.notices.iter().filter(|n| n.new).count())
+        let local = self.settings.notices.len() + parked + optional;
+        let local_new = self.settings.notices.iter().filter(|n| n.new).count();
+        (local + self.snap.activity.items.len(), local_new + self.snap.activity.unread)
+    }
+
+    /// Updates synced read/unread state on the server (#171). Quiet: never fires notifications.
+    pub fn activity_op(&mut self, body: serde_json::Value, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        self.activity_sent.push(body.clone());
+        match body["op"].as_str() {
+            Some("read") | Some("unread") => {
+                if let Some(id) = body["id"].as_str() {
+                    let want = body["op"].as_str() == Some("read");
+                    if let Some(it) = self.snap.activity.items.iter_mut().find(|i| i.id == id) {
+                        it.read = want;
+                        self.snap.activity.recount();
+                    }
+                }
+            }
+            Some("read_all") => {
+                for it in &mut self.snap.activity.items {
+                    it.read = true;
+                }
+                self.snap.activity.recount();
+            }
+            Some("clear") => {
+                self.snap.activity.items.clear();
+                self.snap.activity.unread = 0;
+            }
+            _ => {}
+        }
+        self.edits += 1;
+        cx.notify();
+        self.call(
+            cx,
+            move |core| core.activity_op(&body),
+            move |st, res, cx| {
+                match res {
+                    Ok(feed) => {
+                        st.snap.activity = feed;
+                        st.edits += 1;
+                    }
+                    Err(e) => st.toast("Couldn't update activity", Some(e.to_string()), true, cx),
+                }
+                st.refresh(cx);
+                cx.notify();
+            },
+        );
     }
 
     /// The tray was opened: nothing in it is new any more.
@@ -2227,8 +2381,14 @@ impl AppState {
             return;
         }
         for a in &step.new {
-            if self.is_hidden(&a.key())
-                || (!sub_notify && self.snap.session(&a.key()).is_some_and(|s| s.parent.is_some()))
+            let key = a.key();
+            let chat = self.snap.session(&key);
+            if !crate::alerts::for_person(
+                &a.kind,
+                chat.is_some_and(|s| s.is_sent()),
+                chat.is_some_and(|s| s.needs_you(now)),
+            ) || self.is_hidden(&key)
+                || (!sub_notify && chat.is_some_and(|s| s.parent.is_some()))
             {
                 continue;
             }
@@ -2397,8 +2557,8 @@ impl AppState {
         let Some(w) = when else { return };
         match ask.retry {
             BusyRetry::Act { id, key } => self.act_when(id, &key, Some(w), cx),
-            BusyRetry::Continue { key, to, mode, request_id } => {
-                self.continue_when(&key, &to, Some(w), mode, request_id, cx)
+            BusyRetry::Continue { key, to, mode, carry_work, request_id } => {
+                self.continue_when(&key, &to, Some(w), mode, carry_work, request_id, cx)
             }
             BusyRetry::Relaunch { key, body } => self.relaunch(&key, body, Some(w), cx),
         }
@@ -2595,7 +2755,15 @@ impl AppState {
         self.typed_changed(chat, cx);
     }
 
-    /// The hub has all of `text` from the box of `chat`.
+    pub fn keep_in_chat(&mut self, chat: &str) {
+        self.typed.keep_in_chat(chat);
+    }
+
+    pub fn in_chat(&self, chat: &str) -> bool {
+        self.typed.in_chat(chat)
+    }
+
+    /// The hub has all of the text from the message box.
     pub fn typed_taken(&mut self, chat: &str, text: &str, cx: &mut Context<Self>) {
         self.typed.taken(chat, text, Self::now());
         self.typed_changed(chat, cx);
@@ -4142,6 +4310,36 @@ impl AppState {
         );
     }
 
+    /// Creates, updates, pauses, runs, or deletes a schedule (server/schedules.py, #165).
+    pub fn schedules_op(&mut self, body: serde_json::Value, cx: &mut Context<Self>) {
+        let key = body["id"].as_str().unwrap_or("new").to_string();
+        let busy = format!("schedule:{key}");
+        if !self.busy.insert(busy.clone()) {
+            return;
+        }
+        self.schedules_took.remove(&key);
+        #[cfg(test)]
+        self.later_sent.push(body.clone());
+        cx.notify();
+        self.call(
+            cx,
+            move |core| core.schedules_op(&body),
+            move |st, res, cx| {
+                st.busy.remove(&busy);
+                match res {
+                    Ok(schedules) => {
+                        st.snap.schedules = schedules;
+                        st.schedules_took.insert(key);
+                        st.edits += 1;
+                    }
+                    Err(e) => st.toast("Couldn't update schedule", Some(e.to_string()), true, cx),
+                }
+                st.refresh(cx);
+                cx.notify();
+            },
+        );
+    }
+
     pub fn group_op(&mut self, op: sb_core::groups::Op, cx: &mut Context<Self>) -> String {
         use sb_core::groups::Op;
         let now = Self::now();
@@ -4471,6 +4669,7 @@ impl AppState {
             title: s.title.clone(),
             preview: None,
             mode: "summary".to_string(),
+            carry_work: false,
             request_id: preview_id.clone(),
         });
         let req = ContinueRequest {
@@ -4483,6 +4682,7 @@ impl AppState {
             trust: false,
             mode: None,
             preview: true,
+            carry_work: false,
             request_id: None,
         };
         let key_s = key.to_string();
@@ -4517,6 +4717,18 @@ impl AppState {
         }
     }
 
+    pub fn toggle_move_work(&mut self, cx: &mut Context<Self>) {
+        if let Some(ask) = &mut self.move_ask {
+            let allowed = ask.preview.as_ref().is_some_and(|r| {
+                r.as_ref().ok().and_then(|p| p.work.as_ref()).is_some_and(|w| w.supported && w.can_carry)
+            });
+            if allowed {
+                ask.carry_work = !ask.carry_work;
+                cx.notify();
+            }
+        }
+    }
+
     pub fn cancel_move(&mut self, cx: &mut Context<Self>) {
         self.move_ask = None;
         cx.notify();
@@ -4529,19 +4741,21 @@ impl AppState {
             return;
         }
         let mode = Some(ask.mode);
-        self.continue_with(&ask.key, &ask.to, None, false, mode, ask.request_id, cx);
+        self.continue_with(&ask.key, &ask.to, None, false, mode, ask.carry_work, ask.request_id, cx);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn continue_when(
         &mut self,
         key: &str,
         to: &str,
         when: Option<&'static str>,
         mode: Option<String>,
+        carry_work: bool,
         request_id: String,
         cx: &mut Context<Self>,
     ) {
-        self.continue_with(key, to, when, false, mode, request_id, cx)
+        self.continue_with(key, to, when, false, mode, carry_work, request_id, cx)
     }
 
     /// The user's answer to a need "trust": yes sends the move again with `trust: true`; no (None) drops it.
@@ -4552,8 +4766,8 @@ impl AppState {
             return;
         }
         match ask.retry {
-            TrustRetry::Continue { key, to, when, mode, request_id } => {
-                self.continue_with(&key, &to, when, true, mode, request_id, cx)
+            TrustRetry::Continue { key, to, when, mode, carry_work, request_id } => {
+                self.continue_with(&key, &to, when, true, mode, carry_work, request_id, cx)
             }
         }
     }
@@ -4566,6 +4780,7 @@ impl AppState {
         when: Option<&'static str>,
         trust: bool,
         mode: Option<String>,
+        carry_work: bool,
         request_id: String,
         cx: &mut Context<Self>,
     ) {
@@ -4584,6 +4799,7 @@ impl AppState {
             trust,
             mode: mode.clone(),
             preview: false,
+            carry_work,
             request_id: Some(request_id.clone()),
         };
         let to_s = to.to_string();
@@ -4608,7 +4824,7 @@ impl AppState {
                         "Move it",
                         message,
                         busy,
-                        BusyRetry::Continue { key, to: to_s, mode, request_id },
+                        BusyRetry::Continue { key, to: to_s, mode, carry_work, request_id },
                         cx,
                     ),
                     Err(CoreError::Trust { folder_shown, declined, .. }) => {
@@ -4616,7 +4832,7 @@ impl AppState {
                             shown: folder_shown,
                             declined,
                             on: dst,
-                            retry: TrustRetry::Continue { key, to: to_s, when, mode, request_id },
+                            retry: TrustRetry::Continue { key, to: to_s, when, mode, carry_work, request_id },
                         });
                     }
                     Err(e) => st.toast(e.to_string(), None, true, cx),
@@ -4663,19 +4879,23 @@ impl AppState {
                             );
                             cx.emit(AppEvent::Relaunching { key });
                         }
-                        None => st.toast(
-                            r.error.unwrap_or_else(|| {
-                                "Switchboard couldn't restart the chat. Check its terminal before trying again.".into()
-                            }),
-                            None,
-                            true,
-                            cx,
-                        ),
+                        None => {
+                            let error = r.error.unwrap_or_else(|| "Check the terminal before trying again.".into());
+                            cx.emit(AppEvent::ModelRefused { key, error: error.clone(), uncertain: true });
+                            st.toast(error, None, true, cx);
+                        }
                     },
                     Err(CoreError::Busy { message, busy }) => {
                         st.ask_busy("Relaunch it", message, busy, BusyRetry::Relaunch { key, body }, cx)
                     }
-                    Err(e) => st.toast(e.to_string(), None, true, cx),
+                    Err(e) => {
+                        cx.emit(AppEvent::ModelRefused {
+                            key,
+                            error: e.to_string(),
+                            uncertain: matches!(talk::outcome::<()>(&Err(e.clone())), talk::Outcome::Unsure),
+                        });
+                        st.toast(e.to_string(), None, true, cx);
+                    }
                 }
                 cx.notify();
             },
@@ -4708,8 +4928,19 @@ impl AppState {
                         st.start_job(&job, JobKind::Relaunch, Some(key.clone()), &label, &label, Some(title), None, cx);
                         cx.emit(AppEvent::Relaunching { key });
                     }
-                    Ok(None) => {}
-                    Err(e) => st.toast(e.to_string(), None, true, cx),
+                    Ok(None) => {
+                        let error = "No change was confirmed. Check the chat before trying again.".to_string();
+                        cx.emit(AppEvent::ModelRefused { key, error: error.clone(), uncertain: true });
+                        st.toast(error, None, true, cx);
+                    }
+                    Err(e) => {
+                        cx.emit(AppEvent::ModelRefused {
+                            key,
+                            error: e.to_string(),
+                            uncertain: matches!(talk::outcome::<()>(&Err(e.clone())), talk::Outcome::Unsure),
+                        });
+                        st.toast(e.to_string(), None, true, cx);
+                    }
                 }
                 cx.notify();
             },
@@ -5542,12 +5773,15 @@ mod list_tests {
                 title: "Lights".into(),
                 preview: None,
                 mode: "summary".into(),
+                carry_work: false,
                 request_id: "move-req-1234".into(),
             };
             assert!(!ask.accepts("earlier-dialog"));
             assert!(ask.accepts("move-req-1234"));
             assert!(!ask.can_send(), "pending preview must block send");
             s.move_ask = Some(ask);
+            s.toggle_move_work(cx);
+            assert!(!s.move_ask.as_ref().unwrap().carry_work, "cannot toggle carry_work before preview allows it");
             s.confirm_move(cx);
             assert!(s.move_ask.is_some(), "confirm_move (Enter) must not submit before preview finishes");
             let blocked: sb_core::handover::Preview = serde_json::from_value(serde_json::json!({
@@ -5566,10 +5800,15 @@ mod list_tests {
                 "choices": [
                     {"mode": "summary", "title": "Send a summary", "detail": "x", "available": true},
                     {"mode": "whole", "title": "Send the whole chat", "detail": "x", "available": true}
-                ]
+                ],
+                "work": {"supported": true, "can_carry": true, "dirty": true, "counts": {"staged": 1, "unstaged": 1, "untracked": 0}}
             })).unwrap();
             s.move_ask.as_mut().unwrap().preview = Some(Ok(ready));
             assert!(s.move_ask.as_ref().unwrap().can_send());
+            s.toggle_move_work(cx);
+            assert!(s.move_ask.as_ref().unwrap().carry_work, "carry_work toggles on when preview allows it");
+            s.toggle_move_work(cx);
+            assert!(!s.move_ask.as_ref().unwrap().carry_work);
             s.move_ask.as_mut().unwrap().preview = Some(Err("older server".into()));
             assert!(s.move_ask.as_ref().unwrap().can_send());
         });

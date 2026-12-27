@@ -87,6 +87,10 @@ if [ -n "${SB_SIGN_IDENTITY:-}" ]; then
   bash scripts/sign-python.sh dist/Switchboard.app/Contents/Resources/server-kit/python "$SB_SIGN_IDENTITY" --options runtime --timestamp
   for app in dist/Switchboard.app "$I"; do
     codesign --force --deep --options runtime --timestamp -s "$SB_SIGN_IDENTITY" "$app"
+    # Only the main executable gets microphone access, never the installer or nested tools.
+    if [ "$app" = dist/Switchboard.app ]; then
+      codesign --force --options runtime --timestamp --entitlements packaging/macos/Voice.entitlements -s "$SB_SIGN_IDENTITY" "$app"
+    fi
     codesign --verify --deep --strict "$app"
   done
   # The node and hub that Add a machine and the server kit hand out. macOS keeps a program's Local Network

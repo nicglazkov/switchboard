@@ -1007,7 +1007,12 @@ struct Line {
 }
 
 impl Line {
-    async fn open(shared: &Shared, key: &DeviceKey, peer: Peer) -> Result<Line, String> {
+    async fn open(shared: &Shared, key: &DeviceKey, mut peer: Peer) -> Result<Line, String> {
+        if let Some(cfg) = shared.config()
+            && matches!(cfg.relay.as_deref(), Some("tailscale" | "same_network"))
+        {
+            peer.relay = None;
+        }
         // (on a port of its own: the port this computer is known at is where the others look for home)
         let mut options = shared.options(&peer.relay, false, false);
         options.bind = options.bind.map(|a| SocketAddr::new(a.ip(), 0));

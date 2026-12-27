@@ -147,7 +147,8 @@ first.**
 
 ## Limitations
 
-- The computer has to be online. New chat can't queue a chat for a computer that is asleep or off yet. A chat can
+- On desktop and iPhone, choose a computer and schedule a chat for when it comes online, a time, or a plan reset.
+  Check Starts later before retrying a chat that may already have started. A chat can
   already do that with a task it sends: see [Send a task to a computer that's
   off](chats-sent-by-claude.md#send-a-task-to-a-computer-thats-off).
 - With an empty first message, Auto has only free memory to go by.

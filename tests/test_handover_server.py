@@ -73,6 +73,14 @@ class HandoverServerTest(unittest.TestCase):
         self.assertEqual(r['recommended'], 'summary')
         self.assertEqual((self.m.got('start'), self.m.got('stop'), dict(app.jobs)), ([], [], {}))
 
+    def test_phone_limit_preview_to_codex_starts_nothing(self):
+        app = self.app()
+        response = app.post('/api/limit-switch', dict(op='preview', machine='desk', sid=SID,
+                            agent='codex', account='cx', mode='summary'), 'SwitchboardApp/2')
+        self.assertTrue(response['ok'])
+        self.assertEqual(response['note'], 'N')
+        self.assertEqual((self.m.got('start'), self.m.got('stop')), ([], []))
+
     def test_another_agent_takes_over(self):
         app = self.app()
         r = self.ask(app, account='cx', model='gpt-6-codex', effort='high', say='Go on', note='Mine')
@@ -123,6 +131,11 @@ class HandoverServerTest(unittest.TestCase):
         self.assertEqual((q['relaunch'], q['model'], q['prompt']), (True, 'opus', 'Go on'))
         self.assertEqual((self.m.got('start'), self.m.got('handover')), ([], []))
         self.fails(app, 400, agent='claude')
+
+    def test_once_is_never_silently_permanent(self):
+        app = self.app(agent='codex', account='cx')
+        self.fails(app, 400, model='gpt-6-codex', when='once')
+        self.assertEqual(self.m.got('resume'), [])
 
     def test_a_codex_chat_changes_its_model_the_same_way(self):
         app = self.app(agent='codex', account='cx')

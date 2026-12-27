@@ -469,5 +469,162 @@ class TwoChangesAtOnce(unittest.TestCase):
         self.assertEqual({n: v['on'] for n, v in app.feat.auto.settings().items()}, {'desk': False, 'tower': False})
 
 
+class AutoAllAgents(unittest.TestCase):
+    """#221: Auto works for every agent (installed, signed in, folder, most room), /api/new and start_chat."""
+    make = AutoServer.make
+
+    def _ready_fleet(self):
+        app = self.make()
+        app.post('/api/prefs', {'ai_auto_machine': False, 'antigravity': True, 'opencode': True, 'copilot': True})
+        app.fleet.state['desk'].update(
+            os='mac',
+            features=['flags', 'places', 'codex', 'antigravity', 'opencode', 'copilot', 'acp_report', 'sub_free'],
+            accounts=[
+                {'id': 'default', 'name': 'Default', 'agent': 'claude', 'installed': True, 'signed_in': True},
+                {'id': 'codex-default', 'name': 'Default', 'agent': 'codex', 'installed': True, 'signed_in': True},
+            ],
+            antigravity={'state': 'ok', 'signed_in': True, 'version': '1.2.0'},
+            opencode={'state': 'ok', 'signed_in': True, 'version': '0.9.0'},
+            copilot={'state': 'ok', 'signed_in': True, 'version': '0.5.0'},
+            sessions=[],
+        )
+        app.fleet.state['tower'].update(
+            os='linux',
+            features=['flags', 'places', 'codex', 'antigravity', 'opencode', 'copilot', 'acp_report', 'sub_free'],
+            accounts=[
+                {'id': 'default', 'name': 'Default', 'agent': 'claude', 'installed': True, 'signed_in': True},
+                {'id': 'codex-default', 'name': 'Default', 'agent': 'codex', 'installed': True, 'signed_in': True},
+            ],
+            antigravity={'state': 'signed_out', 'signed_in': False, 'version': '1.2.0'},
+            opencode={'state': 'missing', 'signed_in': None},
+            copilot={'state': 'ok', 'signed_in': True, 'version': '0.5.0'},
+            sessions=[],
+        )
+        return app
+
+    def test_route_for_every_agent_checks_installed_and_signed_in(self):
+        app = self._ready_fleet()
+        # Antigravity: only Desk is signed in (Tower is signed_out)
+        r = app.post('/api/route', {'prompt': 'Refactor the parser', 'agent': 'antigravity', 'rules': True})
+        self.assertEqual(r['machine'], 'desk')
+        # OpenCode: only Desk is installed (Tower is missing)
+        r = app.post('/api/route', {'prompt': 'Refactor the parser', 'agent': 'opencode', 'rules': True})
+        self.assertEqual(r['machine'], 'desk')
+        # Copilot: both ready, Tower has more free RAM (44 vs 12.5)
+        r = app.post('/api/route', {'prompt': 'Refactor the parser', 'agent': 'copilot', 'rules': True})
+        self.assertEqual(r['machine'], 'tower')
+        # Codex: both ready, Tower has garden-app checked out
+        r = app.post('/api/route', {'prompt': 'Check tests', 'folder': 'garden-app', 'agent': 'codex', 'rules': True})
+        self.assertEqual((r['machine'], r['folder']), ('tower', 'garden-app'))
+        # Codex: Tower signed out -> picks Desk even for garden-app
+        app.fleet.state['tower']['accounts'][1]['signed_in'] = False
+        r = app.post('/api/route', {'prompt': 'Check tests', 'folder': 'garden-app', 'agent': 'codex', 'rules': True})
+        self.assertEqual(r['machine'], 'desk')
+
+    def test_most_room_prefers_fewer_busy_chats_before_free_memory(self):
+        app = self._ready_fleet()
+        # Tower has 44 GB free vs Desk 12.5 GB, but Tower has 3 busy chats while Desk has 0
+        app.fleet.state['tower']['sessions'] = [
+            {'sid': f's{i}', 'status': 'busy', 'stalled': False} for i in range(3)
+        ]
+        r = app.post('/api/route', {'prompt': 'Summarize notes', 'agent': 'claude', 'rules': True})
+        self.assertEqual(r['machine'], 'desk')
+        self.assertIn('Most room right now', r['why'])
+
+    def test_new_session_on_auto_for_codex_and_acp(self):
+        app = self._ready_fleet()
+        r = app.post('/api/new', {'machine': 'auto', 'agent': 'codex', 'prompt': 'Check garden-app', 'folder': 'garden-app'})
+        j = AutoServer.wait(self, r['job'])
+        self.assertEqual((j['state'], j['machine']), ('done', 'tower'))
+        self.assertIn('Auto picked Tower.', j['picked'])
+
+        r2 = app.post('/api/new', {'machine': 'auto', 'agent': 'antigravity', 'prompt': 'Review PR', 'folder': 'switchboard'})
+        j2 = AutoServer.wait(self, r2['job'])
+        self.assertEqual((j2['state'], j2['machine']), ('done', 'desk'))
+        self.assertIn('Auto picked Desk.', j2['picked'])
+
+        r3 = app.post('/api/new', {'machine': 'auto', 'agent': 'copilot', 'prompt': 'Summarize notes', 'folder': ''})
+        j3 = AutoServer.wait(self, r3['job'])
+        self.assertEqual((j3['state'], j3['machine']), ('done', 'tower'))
+
+    def test_start_chat_without_machine_uses_auto(self):
+        parent_sid = 'aa' * 4 + '-1111-2222-3333-444444444444'
+        parent_row = {
+            'sid': parent_sid, 'agent': 'claude', 'status': 'busy', 'state': 'busy', 'alive': True,
+            'folder': 'garden-app', 'account': 'default', 'name': 'Main', 'mtime': time.time(),
+        }
+
+        class ReadyFake(Fake):
+            def __call__(self, target, req, timeout):
+                r = super().__call__(target, req, timeout)
+                if req['verb'] == 'list':
+                    if target != 'me@x':
+                        r = dict(r, sessions=[parent_row])
+                    r = dict(r, features=['flags', 'places', 'codex', 'antigravity', 'opencode', 'copilot', 'acp_report', 'sub_free'],
+                             os='mac' if target == 'me@x' else 'linux',
+                             accounts=[
+                                 {'id': 'default', 'name': 'Default', 'agent': 'claude', 'installed': True, 'signed_in': True},
+                                 {'id': 'codex-default', 'name': 'Default', 'agent': 'codex', 'installed': True, 'signed_in': True},
+                             ],
+                             antigravity={'state': 'ok', 'signed_in': True, 'version': '1.2.0'} if target == 'me@x' else {'state': 'signed_out', 'signed_in': False},
+                             opencode={'state': 'ok', 'signed_in': True, 'version': '0.9.0'} if target == 'me@x' else {'state': 'missing'},
+                             copilot={'state': 'ok', 'signed_in': True, 'version': '0.5.0'})
+                return r
+
+        app = self.make(fake=ReadyFake())
+        app.post('/api/prefs', {'ai_auto_machine': False, 'chat_starts': True, 'antigravity': True, 'opencode': True, 'copilot': True})
+        app.fleet.poll()
+        # Tower is parent, but Antigravity is only signed in on Desk -> start_chat without machine picks Desk
+        res = app.post('/api/subchats', {
+            'from': {'machine': 'tower', 'sid': parent_sid},
+            'agent': 'antigravity',
+            'task': 'Check switchboard logs',
+        })
+        self.assertEqual(res['machine'], 'desk')
+        self.assertIn('Auto picked Desk.', res.get('note', ''))
+        # Explicit machine='auto' with Codex and folder garden-app picks Tower (has garden-app)
+        res2 = app.post('/api/subchats', {
+            'from': {'machine': 'tower', 'sid': parent_sid},
+            'machine': 'auto',
+            'agent': 'codex',
+            'folder': 'garden-app',
+            'task': 'Run tests',
+        })
+        self.assertEqual(res2['machine'], 'tower')
+
+    def test_fifty_deterministic_routing_cases(self):
+        """Exercise 50+ combinations of agent, online/offline, signed-in/out, repos, busy load, and free RAM."""
+        cases = []
+        agents = ['claude', 'codex', 'antigravity', 'opencode', 'copilot']
+        for ag in agents:
+            for d_on, t_on in [(True, True), (True, False), (False, True)]:
+                for d_busy, t_busy in [(0, 0), (0, 2), (2, 0)]:
+                    for folder in ('', 'switchboard', 'garden-app'):
+                        cases.append((ag, d_on, t_on, d_busy, t_busy, folder))
+        self.assertGreaterEqual(len(cases), 50)
+        app = self._ready_fleet()
+        # Make both machines ready for all 5 agents in the matrix
+        app.fleet.state['tower']['antigravity'] = {'state': 'ok', 'signed_in': True, 'version': '1.2.0'}
+        app.fleet.state['tower']['opencode'] = {'state': 'ok', 'signed_in': True, 'version': '0.9.0'}
+        for ag, d_on, t_on, d_busy, t_busy, folder in cases:
+            app.fleet.state['desk']['online'] = d_on
+            app.fleet.state['tower']['online'] = t_on
+            app.fleet.state['desk']['sessions'] = [{'sid': f'd{i}', 'status': 'busy', 'stalled': False} for i in range(d_busy)]
+            app.fleet.state['tower']['sessions'] = [{'sid': f't{i}', 'status': 'busy', 'stalled': False} for i in range(t_busy)]
+            r = app.post('/api/route', {'prompt': 'Do the work', 'folder': folder, 'agent': ag, 'rules': True})
+            picked = r['machine']
+            # Never picks an offline computer
+            self.assertTrue(app.fleet.state[picked]['online'], f'picked offline in {(ag, d_on, t_on, d_busy, t_busy, folder)}')
+            if d_on and t_on:
+                if folder == 'switchboard':
+                    self.assertEqual(picked, 'desk')
+                elif folder == 'garden-app':
+                    self.assertEqual(picked, 'tower')
+                elif d_busy != t_busy:
+                    self.assertEqual(picked, 'desk' if d_busy < t_busy else 'tower')
+                else:
+                    self.assertEqual(picked, 'tower')  # Tower has 44 GB free vs Desk 12.5 GB
+
+
 if __name__ == '__main__':
     unittest.main()

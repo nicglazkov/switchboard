@@ -87,6 +87,7 @@ pub struct View {
     app: Entity<AppState>,
     line: Entity<Line>,
     pub key: String,
+    pub from_job: bool,
     pub focus: FocusHandle,
     /// Only what isn't committed yet.
     uncommitted: bool,
@@ -114,6 +115,7 @@ impl View {
             app,
             line,
             key,
+            from_job: false,
             focus: cx.focus_handle(),
             uncommitted: false,
             list,
@@ -307,8 +309,8 @@ impl View {
             .child(
                 ui::icon_btn(t, "changes-back", "back", 28.)
                     .role(Role::Button)
-                    .aria_label("Back to the chat")
-                    .tooltip(ui::tip("Back to the chat (Esc)"))
+                    .aria_label(if self.from_job { "Back to the job" } else { "Back to the chat" })
+                    .tooltip(ui::tip(if self.from_job { "Back to the job (Esc)" } else { "Back to the chat (Esc)" }))
                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ChangesEvent::Close { esc: false }))),
             )
             .when(w >= NARROW, |d| {

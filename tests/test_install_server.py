@@ -384,6 +384,37 @@ class ServerUpdate(Installs):
         self.assertEqual(code, 0, out)
         self.assertIsNone(self.answer(within=0.5))
 
+    def test_put_back_names_refused_part_when_launcher_refuses_it(self):
+        # macOS launchd stand-in: initial install works, then on put-back launchd refuses com.switchboard.hub (#565)
+        self.shim('uname', UNAME % 'Darwin')
+        self.shim('launchctl', '''#!/bin/sh
+echo "launchctl $*" >> "$FAKE_LOG"
+case "$1" in
+  print)
+    case "$2" in *com.switchboard.hub) exit 113 ;; esac
+    printf '    state = running\\n'
+    exit 0 ;;
+  bootstrap|kickstart)
+    if [ -f "$FAKE_LOG.refuse_hub" ]; then
+      case "$*" in *com.switchboard.hub*) echo "Bootstrap failed: 5" >&2; exit 5 ;; esac
+    fi
+    exit 0 ;;
+esac
+exit 0
+''')
+        kit1 = self.kit('1.0.0')
+        code, out = self.run_script(kit1, '--yes', '--no-setup', '--plain', '--no-start', '--hub-binary', self.hub('A'))
+        self.assertEqual(code, 0, out)
+        Path(self.env['FAKE_LOG'] + '.refuse_hub').write_text('1')
+        kit2 = self.kit('2.0.0', server=BAD_SERVER)
+        code, out = self.run_script(kit2, '--yes', '--no-setup', '--plain', '--hub-binary', self.hub('B'),
+                                    SWITCHBOARD_INSTALL_WAIT='2', SWITCHBOARD_SETTLE='1')
+        self.assertEqual(code, 1, out)
+        last = [l for l in out.splitlines() if l.strip()][-1]
+        self.assertNotIn('started again', last)
+        self.assertIn('did not start: hub', last)
+        self.assertIn('switchboard start --missing', last)
+
     def has_hub(self):
         """What the installed server would say (serverctl.hub_installed)."""
         code = 'import serverctl; serverctl.mode = lambda: "plain"; print(serverctl.hub_installed())'
@@ -878,7 +909,7 @@ class KeysStay(Installs):
     def test_a_new_install_with_keys_still_has_them_after_setup(self):
         self.server_json.write_text('{"bind": ["0.0.0.0"], "hosts": ["tower"], "origins": [], "peers": ["203.0.113.0/24"]}')
         out = self.go('1.0.0')
-        self.assertIn('Keys are on: other computers can join', out)
+        self.assertIn('Keys are on: use a pairing link', out)
         code, out = self.run_script(self.bin / 'switchboard', 'setup', '--yes', '--address', '192.0.2.9')
         self.assertEqual(code, 0, out)
         d = json.loads(self.server_json.read_text())

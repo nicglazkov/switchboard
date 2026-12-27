@@ -130,8 +130,12 @@ pub fn icon(name: &str, size: f32, color: Hsla) -> Svg {
 }
 
 /// An icon that breathes: something queued, waiting its turn rather than working.
+/// Stands still when Reduce motion is on (macOS, Windows, and Linux).
 pub fn pulse_icon(id: impl Into<gpui::ElementId>, name: &str, size: f32, color: Hsla) -> gpui::AnyElement {
     use gpui::AnimationExt;
+    if crate::acct_ui::reduce_motion() {
+        return icon(name, size, color).into_any_element();
+    }
     icon(name, size, color)
         .with_animation(
             id,
@@ -147,9 +151,12 @@ pub fn pulse_icon(id: impl Into<gpui::ElementId>, name: &str, size: f32, color: 
 /// How long every fade takes (a toast, a sheet, a drawer coming in): quick enough to read as the app answering.
 pub const FADE: std::time::Duration = std::time::Duration::from_millis(120);
 
-/// How a corner card or toast comes in: up a few pixels and into view.
+/// How a corner card or toast comes in: up a few pixels and into view (instant when Reduce motion is on).
 pub fn rise<E: gpui::IntoElement + gpui::Styled + 'static>(el: E, id: impl Into<gpui::ElementId>) -> gpui::AnyElement {
     use gpui::AnimationExt;
+    if crate::acct_ui::reduce_motion() {
+        return el.into_any_element();
+    }
     el.with_animation(id, gpui::Animation::new(FADE).with_easing(gpui::ease_out_quint()), |d, k| {
         d.opacity(k).top(gpui::px(8. * (1. - k)))
     })
@@ -157,14 +164,21 @@ pub fn rise<E: gpui::IntoElement + gpui::Styled + 'static>(el: E, id: impl Into<
 }
 
 /// The one loading mark: a ring turning, over a faint full ring, while something is read or asked for.
+/// Stands still when Reduce motion is on.
 pub fn spinner(id: impl Into<gpui::ElementId>, size: f32, color: Hsla) -> gpui::AnyElement {
     use gpui::AnimationExt;
-    let arc =
-        svg().path("icons/spinner.svg").absolute().top_0().left_0().size(px(size)).text_color(color).with_animation(
-            id,
-            gpui::Animation::new(std::time::Duration::from_millis(800)).repeat().with_max_fps(SPIN_FPS),
-            |s, k| s.with_transformation(gpui::Transformation::rotate(gpui::percentage(k))),
-        );
+    let arc_base = svg().path("icons/spinner.svg").absolute().top_0().left_0().size(px(size)).text_color(color);
+    let arc: gpui::AnyElement = if crate::acct_ui::reduce_motion() {
+        arc_base.into_any_element()
+    } else {
+        arc_base
+            .with_animation(
+                id,
+                gpui::Animation::new(std::time::Duration::from_millis(800)).repeat().with_max_fps(SPIN_FPS),
+                |s, k| s.with_transformation(gpui::Transformation::rotate(gpui::percentage(k))),
+            )
+            .into_any_element()
+    };
     div()
         .relative()
         .flex_none()
@@ -417,6 +431,7 @@ pub fn ghost(t: &Theme, id: impl Into<gpui::ElementId>, label: Option<&str>, ic:
     let hover = t.hover;
     let press = t.press;
     focusable_flat(div().id(id.into()), t)
+        .role(gpui::Role::Button)
         .flex_none()
         .h(px(24.))
         .px(px(6.))
@@ -430,7 +445,7 @@ pub fn ghost(t: &Theme, id: impl Into<gpui::ElementId>, label: Option<&str>, ic:
         .hover(move |s| s.bg(hover))
         .active(move |s| s.bg(press))
         .when_some(ic, |d, i| d.child(icon(i, 13., t.dim)))
-        .when_some(label, |d, l| d.child(SharedString::from(l.to_string())))
+        .when_some(label, |d, l| d.aria_label(l.to_string()).child(SharedString::from(l.to_string())))
 }
 
 /// A bordered button (Cancel, + New).
@@ -438,6 +453,7 @@ pub fn line_btn(t: &Theme, id: impl Into<gpui::ElementId>, h: f32) -> gpui::Stat
     let hover = t.hover;
     let press = t.press;
     focusable(div().id(id.into()), t)
+        .role(gpui::Role::Button)
         .flex_none()
         .h(px(h))
         .px(px(10.))
@@ -458,6 +474,7 @@ pub fn primary_btn(t: &Theme, id: impl Into<gpui::ElementId>, h: f32) -> gpui::S
     let hov = crate::theme::mix(t.accent, t.ink, 0.1);
     let down = crate::theme::mix(t.accent, t.ink, 0.2);
     focusable(div().id(id.into()), t)
+        .role(gpui::Role::Button)
         .flex_none()
         .h(px(h))
         .px(px(12.))
@@ -474,11 +491,12 @@ pub fn primary_btn(t: &Theme, id: impl Into<gpui::ElementId>, h: f32) -> gpui::S
         .active(move |s| s.bg(down))
 }
 
-/// A square icon button (close, tear off).
+/// A square icon button (close, tear off). Always pair with `.aria_label(...)`.
 pub fn icon_btn(t: &Theme, id: impl Into<gpui::ElementId>, ic: &str, size: f32) -> gpui::Stateful<Div> {
     let hover = t.hover;
     let press = t.press;
     focusable(div().id(id.into()), t)
+        .role(gpui::Role::Button)
         .flex_none()
         .size(px(size))
         .flex()
@@ -534,6 +552,8 @@ pub fn seg_btn(t: &Theme, id: impl Into<gpui::ElementId>, on: bool, disabled: bo
     let down = t.line;
     let b = div().id(id.into());
     if disabled { b } else { focusable(b, t) }
+        .role(gpui::Role::RadioButton)
+        .aria_selected(on)
         .flex_none()
         .h(px(26.))
         .px(px(10.))
@@ -635,6 +655,7 @@ pub fn mixed(parts: &[(&str, &'static str, Hsla)]) -> gpui::StyledText {
 }
 
 /// An on/off switch (Settings: Auto for a machine, each of its tools). `dim` when what it belongs to is off.
+/// Always pair with `.aria_label(...)`.
 pub fn switch(t: &Theme, id: impl Into<gpui::ElementId>, on: bool, dim: bool) -> gpui::Stateful<Div> {
     let knob = div().size(px(16.)).rounded_full().bg(gpui::white()).shadow(vec![gpui::BoxShadow {
         color: gpui::black().opacity(0.25),
@@ -644,6 +665,8 @@ pub fn switch(t: &Theme, id: impl Into<gpui::ElementId>, on: bool, dim: bool) ->
         inset: false,
     }]);
     focusable(div().id(id.into()), t)
+        .role(gpui::Role::Switch)
+        .aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False })
         .flex_none()
         .w(px(34.))
         .h(px(20.))
@@ -672,6 +695,9 @@ pub fn check_chip(
     let (hover, accent, press) = (t.hover, t.accent, t.press);
     let b = div().id(id.into());
     if locked { b } else { focusable(b, t).active(move |s| s.bg(press)) }
+        .role(gpui::Role::CheckBox)
+        .aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False })
+        .aria_label(label.to_string())
         .flex_none()
         .h(px(30.))
         .px(px(10.))
@@ -712,6 +738,9 @@ pub fn check_mark(t: &Theme, on: bool, locked: bool) -> Div {
 pub fn check_line(t: &Theme, id: impl Into<gpui::ElementId>, on: bool, label: &str) -> gpui::Stateful<Div> {
     let (hover, press) = (t.hover, t.press);
     focusable(div().id(id.into()), t)
+        .role(gpui::Role::CheckBox)
+        .aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False })
+        .aria_label(label.to_string())
         .flex_none()
         .h(px(24.))
         .px(px(6.))

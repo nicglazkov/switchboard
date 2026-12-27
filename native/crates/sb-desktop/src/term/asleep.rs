@@ -57,7 +57,7 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 impl Asleep {
-    pub(super) fn shown_page(&self) -> Option<Entity<ChatPage>> {
+    pub(crate) fn shown_page(&self) -> Option<Entity<ChatPage>> {
         self.page.as_ref().map(|(p, _)| p.clone())
     }
 }
@@ -340,7 +340,10 @@ impl TermTab {
             self.hand = None;
             self.wrote_gone(&Wrote::Box(chat.clone()));
         }
-        self.hand_in(chat, cx);
+        let app = self.app.read(cx);
+        if !app.settings.chat_views.contains(&chat) && !app.in_chat(&chat) {
+            self.hand_in(chat, cx);
+        }
     }
 
     /// Puts what was typed for this chat into its terminal's prompt, not sent, once that reads it: a prompt that
@@ -420,7 +423,10 @@ impl TermTab {
         let ours = |h: &&Hand| h.epoch == epoch && self.epoch == epoch && h.at == HandAt::Waits;
         let chat = self.hand.as_ref().filter(ours)?.chat.clone();
         // (sent or emptied in another tab meanwhile)
-        let text = self.box_text(&chat, cx).filter(|_| self.live());
+        let text = self.box_text(&chat, cx).filter(|_| {
+            let app = self.app.read(cx);
+            self.live() && !app.in_chat(&chat) && !app.settings.chat_views.contains(&chat)
+        });
         if text.is_none() {
             self.hand = None;
             self.wrote_gone(&Wrote::Box(chat.clone()));
@@ -468,7 +474,7 @@ impl TermTab {
 
     /// The same, asked of the chat's computer now, because the list can be behind. Nobody can say it for a Codex
     /// chat: there only the list and the screen tell.
-    fn asks_now(&self, chat: &str, cx: &App) -> gpui::Task<Option<bool>> {
+    pub(super) fn asks_now(&self, chat: &str, cx: &App) -> gpui::Task<Option<bool>> {
         #[cfg(test)]
         if let Some(says) = tests::SAYS.get() {
             return gpui::Task::ready(says);
@@ -485,7 +491,7 @@ impl TermTab {
 
     /// The screen shows a text box with the keyboard in it, not a permission or a menu.
     /// (No while the list doesn't have the chat: whose box it would be isn't known.)
-    fn at_box(&self, cx: &App) -> bool {
+    pub(super) fn at_box(&self, cx: &App) -> bool {
         let Some(codex) = self.chat(cx).filter(|s| !s.is_acp()).map(|s| s.is_codex()) else { return false };
         if !self.takes_input() || !self.pending.is_empty() {
             return false;
@@ -662,7 +668,7 @@ impl TermTab {
         let page = self.asleep_page(cx);
         // (with a message in doubt no other can go: the chat starts, and this one waits in its prompt)
         let p = page.read(cx);
-        let can = p.can_send() && self.sid.as_ref() == Some(&p.sid);
+        let can = p.can_send(cx) && self.sid.as_ref() == Some(&p.sid);
         if sends && can && !p.typed().trim().is_empty() {
             self.asleep.open = false;
             self.asleep.answers = false; // (they go along with it)

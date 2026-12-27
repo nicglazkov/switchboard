@@ -570,8 +570,8 @@ fn an_endpoint_that_ends_by_itself_is_made_again_on_the_same_ports() {
         let inner = lock(&phone.inner);
         was.ended() && inner.running.as_ref().unwrap().link.as_ref().is_some_and(|(ep, ..)| !Arc::ptr_eq(ep, &was))
     });
-    until("it is connected again", || phone.status().state == LinkState::Connected);
-    assert!(ok(ports.api, &ports.gate));
+    // (the state can still be the old connection's for a moment, and the first answer the one for "home is away")
+    until("it is connected again", || phone.status().state == LinkState::Connected && ok(ports.api, &ports.gate));
     assert_eq!(phone.start(info).unwrap(), ports);
     assert_eq!(home.paired.list().len(), 1, "the phone is who it was");
 }
@@ -832,7 +832,7 @@ fn what_cannot_work_is_said_before_anything_is_sent() {
     assert!(matches!(p.pair(String::new(), "x".into()), Err(LinkError::Input { .. })));
     assert_eq!(says(p.pair("ABCD".into(), "x".into())), "Enter 8 letters and digits. You've entered 4.");
     assert!(says(p.pair("https://example.com/x".into(), "x".into())).starts_with("Invalid pairing link."));
-    if BUILT_IN_RELAY.is_empty() {
+    {
         assert_eq!(says(p.pair("ABCD-EFGH".into(), "x".into())), words::NEEDS_LINK);
         let link = PairLink::new(DeviceKey::generate().id(), None, "Studio").to_string();
         assert_eq!(says(p.pair(link, "x".into())), words::NEEDS_ADDRESS);
@@ -867,4 +867,14 @@ fn a_key_and_its_id() {
 
 fn phone_with(key: Vec<u8>) -> Arc<HomeLink> {
     HomeLink::with_clocks(key, scratch("phone").to_string_lossy().into_owned(), None, quick()).unwrap()
+}
+
+#[test]
+fn a_direct_phone_never_uses_a_relay_from_an_old_link() {
+    for method in ["tailscale", "same_network"] {
+        let dir = scratch("direct").to_string_lossy().into_owned();
+        let p = HomeLink::new(vec![7; 32], dir, Some(method.into())).unwrap();
+        assert_eq!(p.selected_relay(Some("https://relay.example")), None);
+        assert!(p.pair_with_address("invalid".into(), "Phone".into(), "bad".into()).is_err());
+    }
 }

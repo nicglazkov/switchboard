@@ -1,0 +1,656 @@
+"""Shared instruction and rule files across computers (#222).
+
+Manages only the person's own instruction files:
+  - ~/.claude/CLAUDE.md
+  - ~/.claude/rules/<rel>.md (and .txt)
+  - ~/.claude/agents/<rel>.md
+  - ~/.codex/AGENTS.md
+  - ~/.gemini/GEMINI.md
+
+Never touches hooks, sign-in files, tokens, permission settings, or any file
+that looks like it holds a key or secret. Only a person's click in the app can
+change sharing mode, apply writes, or undo. Every write saves a backup beside
+the state folder (and on the target computer) so one click undoes it.
+"""
+import concurrent.futures, difflib, hashlib, json, os, re, tempfile, threading, time, uuid
+from pathlib import Path
+
+import durable
+
+MODES = ('only_here', 'shared')
+SYNC_FILE_MAX = 256 * 1024
+BACKUP_KEEP = 20
+
+# Strict allowlist for manageable file IDs.
+FIXED_IDS = {
+    'claude:CLAUDE.md': ('~/.claude/CLAUDE.md', 'claude', 'Instructions'),
+    'codex:AGENTS.md': ('~/.codex/AGENTS.md', 'codex', 'Instructions'),
+    'gemini:GEMINI.md': ('~/.gemini/GEMINI.md', 'gemini', 'Instructions'),
+}
+_SEG_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$')
+_FORBIDDEN_PART_RE = re.compile(
+    r'(^|[._-])(hook|hooks|token|tokens|secret|secrets|auth|cred|creds|credentials|key|keys|password|passwd|permission|permissions|settings)([._-]|$)',
+    re.I,
+)
+_FORBIDDEN_EXTS = {'.json', '.jsonl', '.key', '.pem', '.p12', '.pfx', '.env', '.sh', '.bash', '.zsh', '.ps1', '.bat', '.cmd', '.py', '.js', '.ts'}
+
+# Content secret/key patterns: if a file looks like it holds a key, refuse with the reason.
+_SECRET_RULES = (
+    (re.compile(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----'), 'Looks like it contains a private key block.'),
+    (re.compile(r'\bsk-ant-[A-Za-z0-9_-]{16,}\b'), 'Looks like it contains an Anthropic API key.'),
+    (re.compile(r'\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}\b'), 'Looks like it contains an API key (sk-...).'),
+    (re.compile(r'\bAIza[0-9A-Za-z_-]{30,}\b'), 'Looks like it contains a Google API key.'),
+    (re.compile(r'\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b'),
+     'Looks like it contains a GitHub token.'),
+    (re.compile(r'\bAKIA[0-9A-Z]{16}\b'), 'Looks like it contains an AWS access key.'),
+    (re.compile(r'\bxox[baprs]-[0-9A-Za-z-]{16,}\b'), 'Looks like it contains a Slack token.'),
+    (re.compile(r'\bhf_[A-Za-z0-9]{20,}\b'), 'Looks like it contains a Hugging Face token.'),
+    (re.compile(r'\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b'),
+     'Looks like it contains a JWT token.'),
+    (re.compile(r'(?i)\bAuthorization\s*:\s*Bearer\s+[A-Za-z0-9._~+/=-]{20,}'),
+     'Looks like it contains a Bearer authorization token.'),
+    (re.compile(r'(?im)\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|private[_-]?key|bearer[_-]?token|password|passwd)\b\s*[:=]\s*[\'"]?([A-Za-z0-9_/+=-]{16,})[\'"]?'),
+     'Looks like it contains a hardcoded API key, token, or password.'),
+)
+_PLACEHOLDER_RE = re.compile(r'(?i)^(your[_-]|example|placeholder|changeme|replace|dummy|fake|test[_-]|xxx+|000+|\*+|<|\$\{)')
+
+
+def scan_secret(text):
+    """Return a plain refusal reason if text looks like it holds a key or secret, else None."""
+    if not isinstance(text, str) or not text:
+        return None
+    for rx, reason in _SECRET_RULES:
+        for m in rx.finditer(text):
+            val = m.group(1) if m.lastindex else m.group(0)
+            if _PLACEHOLDER_RE.match(val):
+                continue
+            if len(set(val)) <= 2:  # e.g. xxxxxxxxxxxxxxxx
+                continue
+            return reason
+    return None
+
+
+def check_file_id(file_id):
+    """Validate and describe an allowlisted file_id -> (path_shown, agent, group). Raises ValueError if forbidden."""
+    if not isinstance(file_id, str) or not file_id or '\x00' in file_id or '\\' in file_id:
+        raise ValueError('Invalid file id.')
+    if file_id in FIXED_IDS:
+        return FIXED_IDS[file_id]
+    for prefix, shown_root, group, exts, max_depth in (
+        ('claude:rules/', '~/.claude/rules/', 'Rules', ('.md', '.txt'), 4),
+        ('claude:agents/', '~/.claude/agents/', 'Saved agents', ('.md',), 3),
+    ):
+        if file_id.startswith(prefix):
+            rel = file_id[len(prefix):]
+            parts = rel.split('/')
+            if not parts or len(parts) > max_depth:
+                raise ValueError('That file path is not allowed for sharing.')
+            for p in parts:
+                if not _SEG_RE.fullmatch(p) or p in ('.', '..'):
+                    raise ValueError('That file path is not allowed for sharing.')
+                if _FORBIDDEN_PART_RE.search(p):
+                    raise ValueError('Hooks, sign-in files, tokens, and permission settings are never synced.')
+            low = parts[-1].lower()
+            if any(low.endswith(ext) for ext in _FORBIDDEN_EXTS) or not any(low.endswith(ext) for ext in exts):
+                raise ValueError('Only plain Markdown/text instruction files can be shared.')
+            return f'{shown_root}{rel}', 'claude', group
+    raise ValueError('Only ~/.claude/CLAUDE.md, ~/.claude/rules/, ~/.claude/agents/, ~/.codex/AGENTS.md, and ~/.gemini/GEMINI.md can be shared.')
+
+
+def _sha256(text):
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+def _unified_diff(old_text, new_text, path_shown, source_label, target_label):
+    old_lines = (old_text or '').splitlines(keepends=True)
+    new_lines = (new_text or '').splitlines(keepends=True)
+    lines = list(difflib.unified_diff(
+        old_lines,
+        new_lines,
+        fromfile=f'{target_label}:{path_shown}',
+        tofile=f'{source_label}:{path_shown}',
+        n=3,
+    ))
+    return ''.join(lines)
+
+
+def _atomic_write_text(path, text):
+    """Write UTF-8 text via a temporary file in the same directory, fsync, and os.replace."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix='.sb-tmp-', dir=str(path.parent))
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(text.encode('utf-8'))
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+class SharedFiles:
+    def __init__(self, app, http_error):
+        self.app, self.HttpError = app, http_error
+        self.file = Path(app.state_dir) / 'shared_files.json'
+        self.backup_dir = Path(app.state_dir) / 'shared-backups'
+        self.lock = threading.RLock()
+        self.state = {'modes': {}, 'sources': {}, 'synced': {}, 'history': {}}
+        self.mem = durable.Memory(self.file, self._take)
+        self.mem.open()
+
+    def _take(self, d, status):
+        d = d if isinstance(d, dict) else {}
+        self.state = {
+            'modes': {k: v for k, v in (d.get('modes') or {}).items() if isinstance(k, str) and v in MODES},
+            'sources': {k: v for k, v in (d.get('sources') or {}).items() if isinstance(k, str) and isinstance(v, str)},
+            'synced': {
+                k: {m: s for m, s in v.items() if isinstance(m, str) and isinstance(s, str)}
+                for k, v in (d.get('synced') or {}).items() if isinstance(k, str) and isinstance(v, dict)
+            },
+            'history': {k: list(v)[-BACKUP_KEEP:] for k, v in (d.get('history') or {}).items() if isinstance(k, str) and isinstance(v, list)},
+        }
+
+    def _save(self):
+        self.mem.open()
+        self.mem.save(self.state)
+
+    def _save_server_backup(self, batch_id, machine, file_id, existed, text):
+        """Keep a backup copy beside the state folder via atomic temp-file writes."""
+        try:
+            self.backup_dir.mkdir(parents=True, exist_ok=True)
+            safe = re.sub(r'[^A-Za-z0-9._-]+', '_', f'{batch_id}_{machine}_{file_id}')[:180]
+            meta = {'batch_id': batch_id, 'machine': machine, 'id': file_id, 'existed': existed,
+                    'at': self.app.clock(), 'sha256': _sha256(text) if existed and isinstance(text, str) else None}
+            _atomic_write_text(self.backup_dir / f'{safe}.json', json.dumps(meta, indent=2))
+            if existed and isinstance(text, str):
+                _atomic_write_text(self.backup_dir / f'{safe}.bak', text)
+        except OSError:
+            pass
+
+    def _fetch_all(self, names=None):
+        """Query online computers for their allowlisted files in parallel. Returns (machines_info, per_machine_files)."""
+        snap = self.app.fleet.snapshot()['machines']
+        wanted = set(names) if names is not None else None
+        machines_info, online = [], []
+        for m in snap:
+            n = m['name']
+            if wanted is not None and n not in wanted:
+                continue
+            label = m.get('label') or n
+            is_on = bool(m.get('online'))
+            feats = m.get('features') or []
+            supported = (not feats) or ('shared_files' in feats)
+            info = {'name': n, 'label': label, 'online': is_on, 'supported': supported, 'error': None}
+            machines_info.append(info)
+            if is_on and supported:
+                online.append(info)
+
+        per_machine = {}
+
+        def ask(info):
+            try:
+                r = self.app._call(info['name'], {'verb': 'sync_files_list'}, timeout=15)
+                rows = r.get('files') if isinstance(r.get('files'), list) else []
+                by_id = {}
+                for row in rows:
+                    if not isinstance(row, dict) or not isinstance(row.get('id'), str):
+                        continue
+                    try:
+                        path_shown, agent, group = check_file_id(row['id'])
+                    except ValueError:
+                        continue
+                    text = row.get('text') if isinstance(row.get('text'), str) else None
+                    refused = row.get('refused') if isinstance(row.get('refused'), str) and row.get('refused') else None
+                    if text is not None and not refused:
+                        refused = scan_secret(text)
+                        if refused:
+                            text = None
+                    by_id[row['id']] = {
+                        'id': row['id'],
+                        'path_shown': path_shown,
+                        'agent': agent,
+                        'group': group,
+                        'exists': bool(row.get('exists')),
+                        'sha256': None if refused else (row.get('sha256') or (_sha256(text) if text is not None else None)),
+                        'size': row.get('size') if isinstance(row.get('size'), int) else (len(text.encode('utf-8')) if text else 0),
+                        'mtime': row.get('mtime'),
+                        'text': text,
+                        'refused': refused,
+                    }
+                return info['name'], by_id, None
+            except Exception as e:
+                msg = str(e)
+                if 'unknown verb' in msg.lower():
+                    info['supported'] = False
+                    return info['name'], {}, 'Update Switchboard on this computer to share files with it.'
+                return info['name'], {}, msg[:200]
+
+        if online:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(online))) as ex:
+                for n, by_id, err in ex.map(ask, online):
+                    per_machine[n] = by_id
+                    if err:
+                        for info in machines_info:
+                            if info['name'] == n:
+                                info['error'] = err
+        return machines_info, per_machine
+
+    def list_all(self):
+        machines_info, per_machine = self._fetch_all()
+        found_ids = set()
+        for by_id in per_machine.values():
+            found_ids.update(by_id.keys())
+        with self.lock:
+            modes = dict(self.state['modes'])
+            sources = dict(self.state['sources'])
+            history = {k: list(v) for k, v in self.state['history'].items()}
+        # Always include any fixed file that exists anywhere, plus any configured file, plus discovered rules/agents.
+        all_ids = sorted(found_ids | set(modes.keys()) | set(FIXED_IDS.keys()),
+                         key=lambda x: (0 if x == 'claude:CLAUDE.md' else 1 if x == 'codex:AGENTS.md'
+                                        else 2 if x == 'gemini:GEMINI.md' else 3 if x.startswith('claude:rules/') else 4, x))
+        out_files = []
+        for fid in all_ids:
+            try:
+                path_shown, agent, group = check_file_id(fid)
+            except ValueError:
+                continue
+            copies, refused_list, hashes, existing_count, checked_online = [], [], set(), 0, 0
+            for m in machines_info:
+                n, label = m['name'], m['label']
+                if not m['online'] or not m['supported'] or m['error']:
+                    copies.append({'machine': n, 'label': label, 'online': m['online'], 'supported': m['supported'],
+                                   'exists': None, 'sha256': None, 'size': 0, 'mtime': None, 'refused': None,
+                                   'error': m['error'] or ('Offline' if not m['online'] else 'Update needed')})
+                    continue
+                checked_online += 1
+                row = (per_machine.get(n) or {}).get(fid)
+                if row and row.get('exists'):
+                    existing_count += 1
+                    if row.get('refused'):
+                        refused_list.append({'machine': n, 'label': label, 'reason': row['refused']})
+                    elif row.get('sha256'):
+                        hashes.add(row['sha256'])
+                    copies.append({'machine': n, 'label': label, 'online': True, 'supported': True, 'exists': True,
+                                   'sha256': row.get('sha256'), 'size': row.get('size') or 0, 'mtime': row.get('mtime'),
+                                   'refused': row.get('refused'), 'error': None})
+                else:
+                    copies.append({'machine': n, 'label': label, 'online': True, 'supported': True, 'exists': False,
+                                   'sha256': None, 'size': 0, 'mtime': None, 'refused': None, 'error': None})
+            # Skip fixed files that don't exist on any checked computer and aren't configured, unless none exist at all
+            # (keep the three fixed top-level files listed so the user sees where they live even if empty on one computer).
+            if fid not in FIXED_IDS and existing_count == 0 and fid not in modes:
+                continue
+            if refused_list:
+                status = 'refused'
+            elif checked_online == 0:
+                status = 'unknown'
+            elif existing_count == 0:
+                status = 'empty'
+            elif existing_count == checked_online and len(hashes) == 1:
+                status = 'same'
+            elif existing_count == 1 and checked_online > 1:
+                status = 'only_on_one'
+            elif len(hashes) > 1 or existing_count < checked_online:
+                status = 'different'
+            else:
+                status = 'same'
+            hist = history.get(fid) or []
+            last = hist[-1] if hist else None
+            src = sources.get(fid)
+            if not src or not any(c['machine'] == src and c['exists'] for c in copies):
+                src = next((c['machine'] for c in copies if c['exists'] and not c['refused']), None)
+            out_files.append({
+                'id': fid,
+                'path_shown': path_shown,
+                'agent': agent,
+                'group': group,
+                'mode': modes.get(fid, 'only_here'),
+                'source': src,
+                'status': status,
+                'refused': refused_list,
+                'copies': copies,
+                'can_undo': bool(last and last.get('backups')),
+                'last_apply': {'batch_id': last['batch_id'], 'at': last['at'], 'source': last['source'],
+                               'targets': sorted((last.get('backups') or {}).keys())} if last else None,
+            })
+        return {'ok': True, 'machines': machines_info, 'files': out_files}
+
+    def set_mode(self, body, origin):
+        self.app._by_person(origin)
+        fid = body.get('id')
+        try:
+            check_file_id(fid)
+        except ValueError as e:
+            raise self.HttpError(400, str(e))
+        mode = body.get('mode')
+        if mode not in MODES:
+            raise self.HttpError(400, 'mode must be "only_here" or "shared"')
+        src = body.get('source')
+        if src is not None and (not isinstance(src, str) or src not in self.app.fleet.machines):
+            raise self.HttpError(400, 'unknown source computer')
+        with self.lock:
+            self.state['modes'][fid] = mode
+            if src:
+                self.state['sources'][fid] = src
+            self._save()
+        return {'ok': True, 'id': fid, 'mode': mode, 'source': self.state['sources'].get(fid)}
+
+    def _resolve_plan(self, body):
+        fid = body.get('id')
+        try:
+            path_shown, agent, group = check_file_id(fid)
+        except ValueError as e:
+            raise self.HttpError(400, str(e))
+        source = body.get('source')
+        if not isinstance(source, str) or source not in self.app.fleet.machines:
+            raise self.HttpError(400, 'Choose a source computer.')
+        targets = body.get('targets')
+        if targets is not None:
+            if not isinstance(targets, list) or not all(isinstance(t, str) and t in self.app.fleet.machines for t in targets):
+                raise self.HttpError(400, 'targets must be a list of known computers')
+            targets = [t for t in targets if t != source]
+        else:
+            targets = [m for m in self.app.fleet.machines if m != source]
+        machines_info, per_machine = self._fetch_all([source, *targets])
+        by_info = {m['name']: m for m in machines_info}
+        s_info = by_info.get(source)
+        if not s_info or not s_info['online']:
+            raise self.HttpError(409, f'{self.app._label(source)} is offline.')
+        if not s_info['supported']:
+            raise self.HttpError(409, f'Update Switchboard on {self.app._label(source)} to share files from it.')
+        if s_info['error']:
+            raise self.HttpError(502, s_info['error'])
+        src_row = (per_machine.get(source) or {}).get(fid)
+        if not src_row or not src_row.get('exists'):
+            raise self.HttpError(400, f'{path_shown} does not exist on {self.app._label(source)}.')
+        if src_row.get('refused'):
+            raise self.HttpError(400, f'Refused to share {path_shown}: {src_row["refused"]}')
+        src_text = src_row.get('text')
+        if not isinstance(src_text, str):
+            raise self.HttpError(400, f'Could not read {path_shown} on {self.app._label(source)}.')
+        secret_why = scan_secret(src_text)
+        if secret_why:
+            raise self.HttpError(400, f'Refused to share {path_shown}: {secret_why}')
+        return fid, path_shown, source, targets, by_info, per_machine, src_row, src_text
+
+    def diff(self, body):
+        fid, path_shown, source, targets, by_info, per_machine, src_row, src_text = self._resolve_plan(body)
+        src_sha = src_row.get('sha256') or _sha256(src_text)
+        src_label = self.app._label(source)
+        with self.lock:
+            synced_map = dict(self.state['synced'].get(fid) or {})
+        diffs, skipped_offline = [], []
+        for t in targets:
+            t_info = by_info.get(t) or {'name': t, 'label': self.app._label(t), 'online': False, 'supported': False, 'error': 'Offline'}
+            if not t_info['online']:
+                skipped_offline.append({'machine': t, 'label': t_info['label'], 'reason': 'Offline'})
+                continue
+            if not t_info['supported'] or t_info['error']:
+                skipped_offline.append({'machine': t, 'label': t_info['label'], 'reason': t_info['error'] or 'Update needed'})
+                continue
+            row = (per_machine.get(t) or {}).get(fid)
+            if row and row.get('refused'):
+                diffs.append({'machine': t, 'label': t_info['label'], 'changed': False, 'target_exists': True,
+                              'target_sha256': None, 'changed_since_share': False, 'refused': row['refused'], 'diff': ''})
+                continue
+            t_exists = bool(row and row.get('exists'))
+            t_text = (row.get('text') or '') if t_exists else ''
+            t_sha = (row.get('sha256') or _sha256(t_text)) if t_exists else None
+            changed = (not t_exists) or (t_sha != src_sha)
+            last_sha = synced_map.get(t)
+            changed_since_share = last_sha is not None and t_sha != last_sha
+            udiff = _unified_diff(t_text if t_exists else '', src_text, path_shown, src_label, t_info['label']) if changed else ''
+            diffs.append({'machine': t, 'label': t_info['label'], 'changed': changed, 'target_exists': t_exists,
+                          'target_sha256': t_sha, 'changed_since_share': changed_since_share, 'refused': None, 'diff': udiff})
+        return {
+            'ok': True,
+            'id': fid,
+            'path_shown': path_shown,
+            'source': source,
+            'source_label': src_label,
+            'source_sha256': src_sha,
+            'diffs': diffs,
+            'skipped_offline': skipped_offline,
+        }
+
+    def apply(self, body, origin):
+        self.app._by_person(origin)
+        fid, path_shown, source, targets, by_info, per_machine, src_row, src_text = self._resolve_plan(body)
+        src_sha = src_row.get('sha256') or _sha256(src_text)
+        if body.get('source_sha256') != src_sha or _sha256(src_text) != src_sha:
+            raise self.HttpError(409, 'The source no longer matches the preview. Preview the changes again.')
+        expected = body.get('expected') if isinstance(body.get('expected'), dict) else {}
+        with self.lock:
+            synced_map = dict(self.state['synced'].get(fid) or {})
+        batch_id = f'sb-{uuid.uuid4().hex[:12]}'
+        written, unchanged, refused, offline, backups = [], [], [], [], {}
+        for t in targets:
+            t_info = by_info.get(t)
+            if not t_info or not t_info['online'] or not t_info['supported'] or t_info['error']:
+                offline.append({'machine': t, 'label': self.app._label(t),
+                                'reason': (t_info or {}).get('error') or 'Offline'})
+                continue
+            row = (per_machine.get(t) or {}).get(fid)
+            if row and row.get('refused'):
+                refused.append({'machine': t, 'label': t_info['label'], 'reason': row['refused']})
+                continue
+            t_exists = bool(row and row.get('exists'))
+            t_sha = row.get('sha256') if t_exists else None
+            if t_exists and t_sha == src_sha:
+                unchanged.append(t)
+                continue
+            # Never overwrite a target file that changed on that computer since the last share.
+            last_sha = synced_map.get(t)
+            if last_sha is not None and t_sha != last_sha:
+                refused.append({
+                    'machine': t,
+                    'label': t_info['label'],
+                    'reason': f'{path_shown} changed on {t_info["label"]} since the last share, so it was not overwritten.',
+                })
+                continue
+            # Always pass expected_sha256 so a concurrent edit on the helper is never overwritten either.
+            if t not in expected or expected[t] != t_sha:
+                refused.append({'machine': t, 'label': t_info['label'],
+                                'reason': 'The file no longer matches the preview. Preview the changes again.'})
+                continue
+            # Older helpers treat null as permission to overwrite anything.
+            exp_sha = t_sha or ''
+            req = {'verb': 'sync_file_write', 'id': fid, 'text': src_text, 'expected_sha256': exp_sha}
+            self._save_server_backup(batch_id, t, fid, t_exists, row.get('text') if t_exists else None)
+            try:
+                r = self.app._call(t, req, timeout=20)
+                backups[t] = r.get('backup_id')
+                written.append(t)
+            except Exception as e:
+                refused.append({'machine': t, 'label': t_info['label'], 'reason': str(e)[:200]})
+        with self.lock:
+            self.state['modes'][fid] = 'shared'
+            self.state['sources'][fid] = source
+            if written or unchanged:
+                smap = self.state['synced'].setdefault(fid, {})
+                smap[source] = src_sha
+                for m in written + unchanged:
+                    smap[m] = src_sha
+            if backups:
+                hist = self.state['history'].setdefault(fid, [])
+                hist.append({'batch_id': batch_id, 'at': self.app.clock(), 'source': source, 'backups': backups,
+                             'written_sha256': src_sha})
+                del hist[:-BACKUP_KEEP]
+            self._save()
+        return {
+            'ok': True,
+            'id': fid,
+            'path_shown': path_shown,
+            'batch_id': batch_id,
+            'written': written,
+            'unchanged': unchanged,
+            'refused': refused,
+            'offline': offline,
+        }
+
+    def undo(self, body, origin):
+        self.app._by_person(origin)
+        fid = body.get('id')
+        try:
+            path_shown, _, _ = check_file_id(fid)
+        except ValueError as e:
+            raise self.HttpError(400, str(e))
+        want_batch = body.get('batch_id')
+        with self.lock:
+            hist = list(self.state['history'].get(fid) or [])
+        if not hist:
+            raise self.HttpError(404, f'There is no backup to undo for {path_shown}.')
+        idx = next((i for i in range(len(hist) - 1, -1, -1) if not want_batch or hist[i].get('batch_id') == want_batch), None)
+        if idx is None:
+            raise self.HttpError(404, 'That backup batch was not found.')
+        entry = hist[idx]
+        backups = dict(entry.get('backups') or {})
+        restored, offline, errors = [], [], []
+        remaining = {}
+        snap = {m['name']: m for m in self.app.fleet.snapshot()['machines']}
+        _, copies = self._fetch_all(list(backups))
+        for m, bid in backups.items():
+            if not (snap.get(m) or {}).get('online'):
+                offline.append({'machine': m, 'label': self.app._label(m), 'reason': 'Offline'})
+                remaining[m] = bid
+                continue
+            current = (copies.get(m) or {}).get(fid) or {}
+            if not current.get('sha256') or current['sha256'] != entry.get('written_sha256'):
+                errors.append({'machine': m, 'label': self.app._label(m),
+                               'reason': 'Could not confirm that the file still matches the shared copy.'})
+                remaining[m] = bid
+                continue
+            try:
+                self.app._call(m, {'verb': 'sync_file_undo', 'id': fid, 'backup_id': bid}, timeout=20)
+                restored.append(m)
+            except Exception as e:
+                errors.append({'machine': m, 'label': self.app._label(m), 'reason': str(e)[:200]})
+                remaining[m] = bid
+        with self.lock:
+            cur = self.state['history'].get(fid) or []
+            for i in range(len(cur) - 1, -1, -1):
+                if cur[i].get('batch_id') == entry.get('batch_id'):
+                    if remaining:
+                        cur[i]['backups'] = remaining
+                    else:
+                        cur.pop(i)
+                    break
+            smap = self.state['synced'].get(fid)
+            if isinstance(smap, dict):
+                for m in restored:
+                    smap.pop(m, None)
+            self._save()
+        return {'ok': True, 'id': fid, 'path_shown': path_shown, 'restored': restored, 'offline': offline, 'errors': errors}
+
+    def project_notes(self, query):
+        """GET /api/project_notes (#223): read-only notes kept by other computers' agents for the same project."""
+        one = lambda k: (query.get(k) or [None])[0]
+        machine = (one('machine') or '').strip()
+        sid = (one('sid') or '').strip()
+        project = (one('project') or '').strip()
+        folder = (one('folder') or '').strip()
+        exclude = (one('exclude') or machine or '').strip()
+        if machine and sid and not project:
+            try:
+                _, s = self.app._session(machine, sid, look=False)
+            except Exception:
+                s = None
+            if isinstance(s, dict):
+                folder = folder or str(s.get('folder') or '').strip()
+                project = str(s.get('project') or '').strip()
+                if not project and folder:
+                    project = folder.rstrip('/\\').replace('\\', '/').rsplit('/', 1)[-1]
+        if not project and folder:
+            project = folder.rstrip('/\\').replace('\\', '/').rsplit('/', 1)[-1]
+        if not project:
+            return {'ok': True, 'project': '', 'notes': [], 'offline': [], 'unsupported': []}
+
+        snap = self.app.fleet.snapshot()['machines']
+        targets, offline, unsupported = [], [], []
+        for m in snap:
+            n = m['name']
+            if n == exclude:
+                continue
+            label = m.get('label') or n
+            if not m.get('online'):
+                offline.append({'machine': n, 'label': label, 'reason': 'Offline'})
+                continue
+            feats = m.get('features') or []
+            if feats and 'project_notes' not in feats:
+                unsupported.append({'machine': n, 'label': label,
+                                    'reason': 'Update Switchboard on this computer to view its project notes.'})
+                continue
+            targets.append((n, label))
+
+        notes = []
+
+        def ask(item):
+            n, label = item
+            try:
+                r = self.app._call(n, {'verb': 'project_notes', 'project': project, 'folder': folder}, timeout=12)
+                rows = r.get('notes') if isinstance(r.get('notes'), list) else []
+                out = []
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    text = row.get('text') if isinstance(row.get('text'), str) else None
+                    refused = row.get('refused') if isinstance(row.get('refused'), str) and row.get('refused') else None
+                    if text is not None and not refused:
+                        refused = scan_secret(text)
+                        if refused:
+                            text = None
+                    out.append({
+                        'machine': n,
+                        'label': label,
+                        'agent': str(row.get('agent') or 'claude'),
+                        'agent_label': str(row.get('agent_label') or row.get('agent') or 'Agent'),
+                        'name': str(row.get('name') or 'note.md'),
+                        'title': str(row.get('title') or row.get('name') or 'Note'),
+                        'text': text,
+                        'truncated': bool(row.get('truncated')),
+                        'mtime': row.get('mtime'),
+                        'refused': refused,
+                    })
+                return n, label, out, None
+            except Exception as e:
+                return n, label, [], str(e)[:200]
+
+        if targets:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(targets))) as ex:
+                for n, label, out, err in ex.map(ask, targets):
+                    if err:
+                        if 'unknown verb' in err.lower():
+                            unsupported.append({'machine': n, 'label': label,
+                                                'reason': 'Update Switchboard on this computer to view its project notes.'})
+                        else:
+                            offline.append({'machine': n, 'label': label, 'reason': err})
+                    else:
+                        notes.extend(out)
+        notes.sort(key=lambda x: (0 if x['name'].upper() == 'MEMORY.MD' else 1, -(x.get('mtime') or 0), x['label'].lower()))
+        return {'ok': True, 'project': project, 'notes': notes, 'offline': offline, 'unsupported': unsupported}
+
+    def get(self, path, query=None):
+        if path == '/api/shared_files':
+            return self.list_all()
+        if path == '/api/project_notes':
+            return self.project_notes(query or {})
+        return None
+
+    def post(self, path, body, origin='web'):
+        if path == '/api/shared_files/mode':
+            return self.set_mode(body, origin)
+        if path == '/api/shared_files/diff':
+            return self.diff(body)
+        if path == '/api/shared_files/apply':
+            return self.apply(body, origin)
+        if path == '/api/shared_files/undo':
+            return self.undo(body, origin)
+        return None

@@ -158,6 +158,37 @@ fn os_name(os: Option<&str>) -> String {
 }
 
 impl BoardView {
+    fn face(&self, c: &Ctx, s: &Session, size: f32) -> Option<AnyElement> {
+        if c.app.settings.hide_chat_icons {
+            return None;
+        }
+        let key = s.key.clone();
+        let tile = crate::provider_icons::project(s.chat_icon.as_deref().unwrap_or("◇"), size);
+        Some(
+            ui::focusable_flat(tile.id("chat-face"), &c.t)
+                .relative()
+                .flex_none()
+                .cursor_pointer()
+                .role(gpui::Role::Button)
+                .aria_label("Choose chat icon")
+                .child(
+                    div()
+                        .absolute()
+                        .right_0()
+                        .bottom_0()
+                        .rounded_full()
+                        .bg(c.t.panel)
+                        .child(crate::acct_ui::said_mark(&c.t, c.app.runs(s), 12.)),
+                )
+                .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.icon_for = Some(key.clone());
+                    cx.notify();
+                }))
+                .into_any_element(),
+        )
+    }
+
     /// `tail`: the room the floating details panel covers at the right (Geo::tail; 0 when it is shut). The grid
     /// keeps its width either way; with a tail it can be scrolled sideways to bring the covered columns out.
     /// `panel`: that panel, placed against the area the columns have. It starts under the status line,
@@ -222,17 +253,28 @@ impl BoardView {
                 .into_any_element();
         }
         let hidden = app.hidden_set();
-        let b = board::build(&app.snap, c.now, &hidden, self.solo.as_deref());
-        let heads: Vec<AnyElement> =
-            Column::ALL.iter().map(|col| self.lane_head(c, *col, b.column_counts[col.index()] as usize)).collect();
-        let rows: Vec<AnyElement> = b
-            .lanes
-            .iter()
-            .map(|lane| {
-                let shut = self.solo.is_none() && app.is_shut(&lane.machine);
-                self.machine_row(c, &b, lane, g, shut)
-            })
-            .collect();
+        let by_project = self.solo.is_none() && app.settings.group_by_project;
+        let (heads, rows): (Vec<AnyElement>, Vec<AnyElement>) = if by_project {
+            let pb = board::build_by_project(&app.snap, c.now, &hidden);
+            let b = board::build(&app.snap, c.now, &hidden, None);
+            let heads =
+                Column::ALL.iter().map(|col| self.lane_head(c, *col, pb.column_counts[col.index()] as usize)).collect();
+            let rows = pb.lanes.iter().map(|plane| self.project_row(c, &b, plane, g)).collect();
+            (heads, rows)
+        } else {
+            let b = board::build(&app.snap, c.now, &hidden, self.solo.as_deref());
+            let heads =
+                Column::ALL.iter().map(|col| self.lane_head(c, *col, b.column_counts[col.index()] as usize)).collect();
+            let rows = b
+                .lanes
+                .iter()
+                .map(|lane| {
+                    let shut = self.solo.is_none() && app.is_shut(&lane.machine);
+                    self.machine_row(c, &b, lane, g, shut)
+                })
+                .collect();
+            (heads, rows)
+        };
         let head = crate::view::grid_row((g.label > 0.).then(|| self.show_all_cell(c, g)), heads)
             .border_b_1()
             .border_color(t.line);
@@ -317,6 +359,7 @@ impl BoardView {
             .flex_col()
             // The status line sits above the sheet's top edge, so only what is beside the sheet makes room for it.
             .child(self.sub_bar(c, g))
+            .children(self.failover_banners(c, g))
             .child(
                 div()
                     .relative()
@@ -367,6 +410,37 @@ impl BoardView {
         if let Some(away) = c.app.away() {
             return self.away_bar(c, g, away).into_any_element();
         }
+        if let Some(s) = self.icon_for.as_deref().and_then(|k| c.app.snap.session(k)) {
+            let mut row = div().flex().flex_wrap().gap(px(3.)).bg(t.panel);
+            for (i, label) in
+                ["📚", "🧩", "🪴", "🛠️", "🎨", "🚲", "📌", "🔎", "Project icon", "Cancel"].into_iter().enumerate()
+            {
+                let (machine, sid) = (s.machine.clone(), s.sid.clone());
+                row = row.child(
+                    ui::ghost(&t, ("face", i), Some(label), None).role(gpui::Role::Button).aria_label(label).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.icon_for = None;
+                            cx.notify();
+                            if i == 9 {
+                                return;
+                            }
+                            let (m, id) = (machine.clone(), sid.clone());
+                            this.app.update(cx, |app, cx| {
+                                app.call(
+                                    cx,
+                                    move |core| core.chat_icon(&m, &id, if i == 8 { "" } else { label }),
+                                    |app, res, cx| match res {
+                                        Ok(()) => app.refresh(cx),
+                                        Err(e) => app.toast("Couldn't change the icon", Some(e.to_string()), true, cx),
+                                    },
+                                )
+                            });
+                        }),
+                    ),
+                );
+            }
+            return row.into_any_element();
+        }
         let note = c.app.snap.plan.note.clone();
         let (dot, text) = match &note {
             Some(n) => (
@@ -416,10 +490,257 @@ impl BoardView {
                     }))
                     .into_any_element()
             }))
+            .child(
+                ui::line_btn(&t, "quick-chat", 30.)
+                    .child("Quick chat")
+                    .on_click(cx.listener(|v, _: &ClickEvent, window, cx| v.open_quick(window, cx))),
+            )
             .child(self.waiting.clone())
+            .child(ui::line_btn(&t, "voice-open", 30.).px(px(10.)).child("Voice").on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    this.voice.update(cx, |voice, cx| voice.toggle(cx));
+                },
+            )))
             .child(self.foryou.clone())
+            .children(self.group_switch(c))
             .children(self.view_switch(c))
             .into_any_element()
+    }
+
+    /// Projects | Computers toggle on the board bar (#228). Hidden on a single-computer setup.
+    fn group_switch(&self, c: &Ctx) -> Option<AnyElement> {
+        if self.solo.is_some() || board::hide_computers(&c.app.snap) || self.harbor_picked(c.app) {
+            return None;
+        }
+        let on = c.app.settings.group_by_project;
+        let btn = |id: &'static str, label: &'static str, is: bool| {
+            ui::seg_btn(&c.t, id, is, false).role(gpui::Role::Button).aria_label(label).aria_selected(is).child(label)
+        };
+        Some(
+            ui::seg_box(&c.t)
+                .child(btn("group-projects", "Projects", on).on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.app.update(cx, |s, cx| s.set_group_by_project(true, cx))
+                })))
+                .child(btn("group-computers", "Computers", !on).on_click(c.cx.listener(
+                    |this, _: &ClickEvent, _, cx| this.app.update(cx, |s, cx| s.set_group_by_project(false, cx)),
+                )))
+                .into_any_element(),
+        )
+    }
+
+    /// One project lane across all computers (#228): project name and computer availability on the left, five state cells across.
+    fn project_row(&self, c: &Ctx, b: &board::Board, plane: &board::ProjectLane, g: Geo) -> AnyElement {
+        let t = c.t;
+        let single_computer = board::hide_computers(&c.app.snap);
+        let where_line = if single_computer {
+            None
+        } else if let Some(only) = &plane.only_on {
+            Some(format!("Only on {only}"))
+        } else if !plane.machine_labels.is_empty() {
+            Some(plane.machine_labels.join(", "))
+        } else {
+            None
+        };
+        let target_machine = if plane.machines.len() == 1 {
+            plane.machines.first().cloned().unwrap_or_default()
+        } else {
+            "auto".to_string()
+        };
+        let prep_machine = plane.machines.first().cloned().unwrap_or_default();
+        let prep_folder = plane.folder.clone();
+        let prep_pid = plane.id.clone();
+        let target_folder = plane.folder.clone();
+        let pid_id = plane.id.clone();
+        let label = (g.label > 0.).then(|| {
+            div()
+                .w(px(g.label))
+                .flex_none()
+                .pt(px(14.))
+                .pb(px(14.))
+                .pr(px(12.))
+                .pl(px(4.))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(14.5))
+                        .line_height(relative(1.35))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(t.ink)
+                        .child(plane.name.clone()),
+                )
+                .child(div().text_size(px(12.5)).text_color(t.faint).child(plural(plane.tally.n as usize, "chat")))
+                .when_some(where_line, |d, line| {
+                    d.child(
+                        ui::wrap(line)
+                            .text_size(px(12.))
+                            .line_height(relative(1.35))
+                            .text_color(if plane.only_on.is_some() { t.dim } else { t.faint }),
+                    )
+                })
+                .when(!target_machine.is_empty(), |d| {
+                    d.child(
+                        ui::ghost(&t, SharedString::from(format!("new-proj-{pid_id}")), None, None)
+                            .when_some(c.app.away_reason(), |d, why| d.opacity(ui::OFF).tooltip(ui::tip_text(why)))
+                            .mt(px(4.))
+                            .h(px(28.))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("+ New chat")
+                            .on_click(c.cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                if this.app.read(cx).away().is_none() {
+                                    this.open_new_in(target_machine.clone(), target_folder.clone(), window, cx);
+                                }
+                            })),
+                    )
+                })
+                .when(!prep_machine.is_empty() && !prep_folder.is_empty(), |d| {
+                    d.child(
+                        ui::ghost(&t, SharedString::from(format!("prep-proj-{prep_pid}")), None, None)
+                            .when_some(c.app.away_reason(), |d, why| d.opacity(ui::OFF).tooltip(ui::tip_text(why)))
+                            .h(px(26.))
+                            .text_size(px(12.))
+                            .child("Prepare...")
+                            .on_click(c.cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                if this.app.read(cx).away().is_none() {
+                                    this.open_prep(
+                                        prep_machine.clone(),
+                                        prep_folder.clone(),
+                                        Some(prep_pid.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            })),
+                    )
+                })
+                .into_any_element()
+        });
+        let stub = board::Lane {
+            machine: plane.id.clone(),
+            cells: plane.cells.clone(),
+            tally: plane.tally.clone(),
+            sent: Vec::new(),
+            sent_working: 0,
+            more: Vec::new(),
+            rows_asking: 0,
+            waiting: Vec::new(),
+            quiet_shown: plane.quiet_shown,
+            trees: Vec::new(),
+        };
+        let cells: Vec<AnyElement> =
+            plane.cells.iter().enumerate().map(|(i, keys)| self.cell(c, b, &stub, Column::ALL[i], keys)).collect();
+        div().border_b_1().border_color(t.line).child(crate::view::grid_row(label, cells)).into_any_element()
+    }
+
+    /// Banners shown when a sleeping computer wakes up and both copies were kept (#227).
+    fn failover_banners(&self, c: &Ctx, g: Geo) -> Vec<AnyElement> {
+        let t = c.t;
+        let diverged = c.app.snap.failover.diverged_forks();
+        if diverged.is_empty() {
+            return Vec::new();
+        }
+        diverged
+            .into_iter()
+            .map(|fork| {
+                let fid1 = fork.id.clone();
+                let fid2 = fork.id.clone();
+                let fid3 = fork.id.clone();
+                let orig_label = fork.orig_label.clone();
+                let dst_label = fork.dst_label.clone();
+                let msg = format!(
+                    "Both copies kept: {orig_label} woke up while a copy ran on {dst_label}. Pushing and deploying stay paused until you choose."
+                );
+                div()
+                    .id(SharedString::from(format!("fo-banner-{}", fork.id)))
+                    .flex_none()
+                    .px(px(g.pad))
+                    .py(px(8.))
+                    .bg(t.panel2)
+                    .border_b_1()
+                    .border_color(t.line)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(ui::wrap(msg).text_size(px(12.5)).text_color(t.cold))
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                ui::line_btn(&t, SharedString::from(format!("fo-moved-{fid1}")), 26.)
+                                    .px(px(8.))
+                                    .text_size(px(12.))
+                                    .child(format!("Keep {dst_label}"))
+                                    .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        let core = this.app.read(cx).core.clone();
+                                        let id = fid1.clone();
+                                        cx.spawn(async move |this, cx| {
+                                            let _ = cx
+                                                .background_executor()
+                                                .spawn(async move { core.failover_resolve(&id, "keep_moved") })
+                                                .await;
+                                            let _ = this.update(cx, |v, cx| {
+                                                v.app.update(cx, |s, cx| {
+                                                    s.refresh_in(std::time::Duration::from_millis(200), cx)
+                                                });
+                                            });
+                                        })
+                                        .detach();
+                                    })),
+                            )
+                            .child(
+                                ui::line_btn(&t, SharedString::from(format!("fo-orig-{fid2}")), 26.)
+                                    .px(px(8.))
+                                    .text_size(px(12.))
+                                    .child(format!("Keep {orig_label}"))
+                                    .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        let core = this.app.read(cx).core.clone();
+                                        let id = fid2.clone();
+                                        cx.spawn(async move |this, cx| {
+                                            let _ = cx
+                                                .background_executor()
+                                                .spawn(async move { core.failover_resolve(&id, "keep_original") })
+                                                .await;
+                                            let _ = this.update(cx, |v, cx| {
+                                                v.app.update(cx, |s, cx| {
+                                                    s.refresh_in(std::time::Duration::from_millis(200), cx)
+                                                });
+                                            });
+                                        })
+                                        .detach();
+                                    })),
+                            )
+                            .child(
+                                ui::ghost(&t, SharedString::from(format!("fo-both-{fid3}")), Some("Keep both"), None)
+                                    .h(px(26.))
+                                    .text_size(px(12.))
+                                    .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        let core = this.app.read(cx).core.clone();
+                                        let id = fid3.clone();
+                                        cx.spawn(async move |this, cx| {
+                                            let _ = cx
+                                                .background_executor()
+                                                .spawn(async move { core.failover_resolve(&id, "keep_both") })
+                                                .await;
+                                            let _ = this.update(cx, |v, cx| {
+                                                v.app.update(cx, |s, cx| {
+                                                    s.refresh_in(std::time::Duration::from_millis(200), cx)
+                                                });
+                                            });
+                                        })
+                                        .detach();
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            })
+            .collect()
     }
 
     /// The status line while the home computer is away: the helper's own line ("Home is away. Showing chats
@@ -655,7 +976,7 @@ impl BoardView {
                 }),
             )
             .child(ui::lamp(&t, lamp, 7.))
-            .child(crate::acct_ui::said_mark(&t, c.app.runs(s), 20.))
+            .children(self.face(c, s, 20.))
             .child(
                 div()
                     .id(SharedString::from(format!("sent-n-{}", s.key)))
@@ -756,6 +1077,7 @@ impl BoardView {
             .items_center()
             .child(
                 ui::icon_btn(&t, SharedString::from(format!("tear-{machine}")), "popout", 22.)
+                    .aria_label(format!("Pop out {label} in a new window"))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.tear(m2.clone(), cx))),
             )
             .child(
@@ -765,6 +1087,8 @@ impl BoardView {
                     if shut { "chev" } else { "down" },
                     22.,
                 )
+                .aria_label(if shut { format!("Expand {label}") } else { format!("Collapse {label}") })
+                .aria_expanded(!shut)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let s = this.app.read(cx).is_shut(&m3);
                     let m = m3.clone();
@@ -1074,8 +1398,12 @@ impl BoardView {
                 && s.ctx > 0
                 && size_fits(c.card_w, &state_len, l, stale)
         });
-        div()
-            .id(SharedString::from(format!("card-{}", s.key)))
+        let card_a11y =
+            format!("{}, on {}, {}{}", s.topic, s.machine_label, state, if needs { ", needs you" } else { "" });
+        ui::focusable(div().id(SharedString::from(format!("card-{}", s.key))), &t)
+            .role(gpui::Role::ListBoxOption)
+            .aria_label(card_a11y)
+            .aria_selected(on)
             .relative()
             .rounded(px(ui::R_CARD))
             .bg(t.panel)
@@ -1124,7 +1452,7 @@ impl BoardView {
                     .flex()
                     .items_start()
                     .gap_x(px(8.))
-                    .child(crate::acct_ui::said_mark(&t, c.app.runs(s), 13.5 * 1.38))
+                    .children(self.face(c, s, 20.))
                     .child(
                         div()
                             .flex_1()
@@ -1209,7 +1537,97 @@ impl BoardView {
                     .when(!by_claude, |d| d.child(ui::spacer()))
                     .when(by_claude, |d| d.child(ui::tag(&t, CLAUDE_TAG).ml_auto()))
                     .children(list)
+                    .child({
+                        let key = s.key.clone();
+                        ui::ghost(&t, SharedString::from(format!("model-{key}")), Some("Model"), None)
+                            .aria_label("Change model and effort")
+                            .on_click(c.cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.open_terminal(key.clone(), false, cx);
+                                if let Some(i) = this.tab_for(&key, cx) {
+                                    let sw = this.tabs[i].read(cx).switcher(cx);
+                                    sw.update(cx, |panel, cx| {
+                                        panel.set(Some(&key), None, false, cx);
+                                        panel.show(window, cx);
+                                    });
+                                }
+                            }))
+                    })
                     .child(div().flex_none().child(self.flags_btn(c, s))),
+            )
+            // When grouped by project across multiple computers, show which computer runs this chat (one click opens details).
+            .when(c.app.settings.group_by_project && !board::hide_computers(&c.app.snap), |d| {
+                let ml = c.app.snap.machine(&s.machine).map(|m| m.lamp()).unwrap_or(sb_core::MachineLamp::Warn);
+                d.child(
+                    div()
+                        .pt(px(2.))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .text_size(px(11.5))
+                        .text_color(t.faint)
+                        .child(div().size(px(6.)).rounded_full().bg(t.machine(ml)))
+                        .child(s.machine_label.clone()),
+                )
+            })
+            .when_some(c.app.snap.master_jobs.iter().find(|j| j.master.matches(&s.key)), |d, j| {
+                let id = j.id.clone();
+                d.child(
+                    ui::line_btn(&t, SharedString::from(format!("master-{id}")), 26.)
+                        .child(ui::icon("list", 14., t.accent))
+                        .child(format!("Open job · {}/{} done", j.workers_done, j.workers_total))
+                        .on_click(c.cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_master(id.clone(), window, cx);
+                        })),
+                )
+            })
+            .when_some(
+                {
+                    let offline = c.app.snap.machine(&s.machine).is_some_and(|m| m.is_offline());
+                    if c.app.snap.failover.can_carry_on(&s.machine, &s.sid, offline) {
+                        c.app
+                            .snap
+                            .machines
+                            .iter()
+                            .find(|m| !m.is_offline() && m.name != s.machine)
+                            .map(|dst| (dst.name.clone(), dst.label.clone()))
+                    } else {
+                        None
+                    }
+                },
+                |d, (dst_name, dst_label)| {
+                    let orig_m = s.machine.clone();
+                    let orig_sid = s.sid.clone();
+                    let orig_label = s.machine_label.clone();
+                    d.child(
+                        ui::line_btn(&t, SharedString::from(format!("carry-{orig_m}-{orig_sid}")), 26.)
+                            .mt(px(2.))
+                            .px(px(8.))
+                            .text_size(px(12.))
+                            .tooltip(ui::tip_text(format!(
+                                "Start an isolated copy on {dst_label} from the last checkpoint. {orig_label} may have newer work."
+                            )))
+                            .child(format!("Carry on on {dst_label}"))
+                            .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                let core = this.app.read(cx).core.clone();
+                                let (m, sid, to) = (orig_m.clone(), orig_sid.clone(), dst_name.clone());
+                                cx.spawn(async move |this, cx| {
+                                    let _ = cx
+                                        .background_executor()
+                                        .spawn(async move { core.failover_carry_on(&m, &sid, Some(&to)) })
+                                        .await;
+                                    let _ = this.update(cx, |v, cx| {
+                                        v.app.update(cx, |s, cx| {
+                                            s.refresh_in(std::time::Duration::from_millis(200), cx)
+                                        });
+                                    });
+                                })
+                                .detach();
+                            })),
+                    )
+                },
             )
             .when_some(cost_below, |d, e| d.child(div().flex().child(crate::chrome::cost_badge(&t, &e, stale))))
             .when_some(quick.or(request), |d, q| d.child(div().mt(px(2.)).child(q)))
@@ -1298,12 +1716,7 @@ impl BoardView {
                     this.select(Some(key.clone()), cx);
                 }
             }))
-            .child(
-                crate::acct_ui::chat_mark(&t, runs.clone(), 26.)
-                    .id("runs-on")
-                    .role(gpui::Role::Image)
-                    .aria_label(runs.name().to_string()),
-            )
+            .children(self.face(c, s, 26.))
             .child(ui::line(s.topic.clone()).flex_1())
             // No cold pill here: nearly every quiet chat is cold, so a pill on each row said nothing and cut the
             // names short. A pill that says something else stays (`quiet_pill`), and a scheduled-task check with
@@ -1380,6 +1793,11 @@ impl BoardView {
                 d.child(hint(&["J", "K"], "chats")).child(hint(&["H", "L"], "columns")).child(hint(&["F"], "fresh"))
             })
             .child(ui::spacer())
+            .when(!c.app.snap.master_jobs.is_empty(), |d| {
+                d.child(link("sb-master", "list", "Jobs".into()).on_click(
+                    cx.listener(|this, _: &ClickEvent, window, cx| this.open_master(String::new(), window, cx)),
+                ))
+            })
             .child(
                 link("sb-files", "folder", "Files".into())
                     .when_some(c.app.away_reason(), |d, why| d.opacity(ui::OFF).tooltip(ui::tip_text(why)))

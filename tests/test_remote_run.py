@@ -1,0 +1,388 @@
+"""End-to-end tests for running one command on another computer against a #224 copy (#225)."""
+import base64
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'agent'))
+sys.path.insert(0, str(ROOT / 'server'))
+import sb  # noqa: E402
+import server as srv  # noqa: E402
+import workspace as ws_mod  # noqa: E402
+
+
+def _git(cwd, *args):
+    e = {k: v for k, v in os.environ.items() if not k.upper().startswith('GIT_')}
+    e.update(
+        GIT_AUTHOR_NAME='Test', GIT_AUTHOR_EMAIL='test@example.com',
+        GIT_COMMITTER_NAME='Test', GIT_COMMITTER_EMAIL='test@example.com',
+        GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
+    )
+    r = subprocess.run(['git', *args], cwd=str(cwd), env=e, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f'git {args} failed ({r.returncode}): {r.stderr}')
+    return r.stdout
+
+
+class _FakeFleet:
+    def __init__(self, states, remote_run=None):
+        self.state = states
+        remote_run = remote_run or {}
+        self.machines = {k: {'label': k.title(), **({'remote_run': True} if remote_run.get(k) else {})} for k in states}
+
+
+class _FakeApp:
+    def __init__(self, states, dispatch_rpc, state_dir, remote_run=None):
+        self.fleet = _FakeFleet(states, remote_run=remote_run)
+        self.dispatch_rpc = dispatch_rpc
+        self.workspace = ws_mod.Workspace(self, state_dir, srv.HttpError)
+
+    def _machine(self, name):
+        if not isinstance(name, str) or name not in self.fleet.machines:
+            raise srv.HttpError(400, 'unknown machine')
+        return name
+
+    def _label(self, name):
+        return self.fleet.machines[name]['label']
+
+    def _call(self, machine, req, timeout=30):
+        res = self.dispatch_rpc(machine, req)
+        if not res.get('ok'):
+            raise srv.HttpError(400, res.get('error') or 'rpc failed')
+        return res
+
+
+class RemoteCommandTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='sb-run-test-')).resolve()
+        self._old_sb_home = sb.SB_HOME
+        self._old_env = {k: os.environ.get(k) for k in ('HOME', 'SWITCHBOARD_HUB_URL', 'SWITCHBOARD_NODE_CONTROL')}
+        os.environ['SWITCHBOARD_HUB_URL'] = 'http://127.0.0.1:1'
+        os.environ['SWITCHBOARD_NODE_CONTROL'] = '127.0.0.1:1'
+
+        self.machines = {}
+        for m in ('laptop', 'studio'):
+            h = self.tmp / m / 'home'
+            c = h / 'Claude'
+            s = h / '.switchboard'
+            c.mkdir(parents=True)
+            s.mkdir(parents=True)
+            self.machines[m] = {'home': h, 'claude': c, 'sb_home': s}
+
+        origin = self.tmp / 'origin.git'
+        origin.mkdir()
+        _git(origin, 'init', '--bare', '-b', 'main')
+
+        self.src = self.machines['laptop']['claude'] / 'app'
+        self.src.mkdir()
+        _git(self.src, 'init', '-b', 'main')
+        _git(self.src, 'remote', 'add', 'origin', str(origin))
+        (self.src / 'version.txt').write_text('1.0.0\n', encoding='utf-8')
+        (self.src / '.gitignore').write_text('.env\ndist/\n*.key\n', encoding='utf-8')
+        _git(self.src, 'add', '.')
+        _git(self.src, 'commit', '-m', 'init')
+        _git(self.src, 'push', '-u', 'origin', 'main')
+
+        self.dst = self.machines['studio']['claude'] / 'app'
+        _git(self.machines['studio']['claude'], 'clone', str(origin), str(self.dst))
+
+    def tearDown(self):
+        sb.SB_HOME = self._old_sb_home
+        for k, v in self._old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _run_on_machine(self, machine, req):
+        info = self.machines[machine]
+        sb.SB_HOME = info['sb_home']
+        with (
+            mock.patch.object(sb, 'machine_root', return_value=info['claude']),
+            mock.patch.object(sb, 'user_home', return_value=info['home']),
+            mock.patch.object(sb, 'look_root', return_value=info['claude']),
+        ):
+            return sb.rpc(req, 0)
+
+    def _make_app(self, studio_ok=True, studio_allowed=True):
+        states = {
+            'laptop': {'ok': True, 'platform': 'darwin', 'features': ['workspace_snap', 'remote_run']},
+            'studio': {'ok': studio_ok, 'platform': 'darwin', 'features': ['workspace_snap', 'remote_run']},
+        }
+        agent_json = self.machines['studio']['sb_home'] / 'agent.json'
+        if studio_allowed:
+            agent_json.write_text(json.dumps({'remote_run': True}), encoding='utf-8')
+        elif agent_json.exists():
+            agent_json.unlink()
+        return _FakeApp(states, self._run_on_machine, self.tmp / 'server_state', remote_run={'studio': studio_allowed})
+
+    def test_snapshot_run_streams_output_and_fetches_artifact_while_blocking_keys(self):
+        # Uncommitted edit + secret on Laptop
+        (self.src / 'version.txt').write_text('2.0.0-rc1\n', encoding='utf-8')
+        (self.src / '.env').write_text('LAPTOP_SECRET=stayhere123\n', encoding='utf-8')
+        # Studio main checkout has its own file that must stay untouched
+        (self.dst / 'version.txt').write_text('studio-local\n', encoding='utf-8')
+
+        py_cmd = (
+            "import os, pathlib, sys, time; "
+            "v = pathlib.Path('version.txt').read_text().strip(); "
+            "print('BUILDING ' + v, flush=True); "
+            "time.sleep(0.15); "
+            "pathlib.Path('dist').mkdir(exist_ok=True); "
+            "pathlib.Path('dist/app.signed').write_text('SIGNED-' + v + '\\n'); "
+            "pathlib.Path('signing.key').write_text('PRIVATE-SIGNING-MATERIAL\\n'); "
+            "pathlib.Path('.env').write_text('STUDIO_TOKEN=neverleave999\\n'); "
+            "print('DONE ' + v, flush=True)"
+        )
+        app = self._make_app()
+        started = app.workspace.start_remote_run({
+            'machine': 'laptop', 'src_folder': 'app', 'to': 'studio', 'folder': 'app',
+            'command': [sys.executable, '-c', py_cmd],
+        })
+        self.assertTrue(started['ok'], started)
+        self.assertIn('.env', started['excluded_secrets'])
+        run_id = started['run_id']
+
+        # Stream output incrementally using offset -> next_offset
+        chunks, offset = [], 0
+        deadline = time.monotonic() + 15
+        last = None
+        while time.monotonic() < deadline:
+            last = app.workspace.poll_remote_run(run_id, {'offset': [str(offset)], 'wait_s': ['2']})
+            if last['output']:
+                chunks.append(last['output'])
+            offset = last['next_offset']
+            if last['done'] and not last['truncated']:
+                break
+        self.assertIsNotNone(last)
+        self.assertTrue(last['done'], last)
+        self.assertEqual(last['state'], 'done')
+        self.assertEqual(last['exit_code'], 0)
+        full_out = ''.join(chunks)
+        self.assertIn('BUILDING 2.0.0-rc1', full_out)
+        self.assertIn('DONE 2.0.0-rc1', full_out)
+
+        # Named non-secret artifact returns cleanly with matching sha256
+        art = app.workspace.fetch_remote_file(run_id, {'path': ['dist/app.signed']})
+        self.assertTrue(art['ok'], art)
+        raw = base64.b64decode(art['b64'])
+        self.assertEqual(raw, b'SIGNED-2.0.0-rc1\n')
+        self.assertEqual(art['sha256'], hashlib.sha256(raw).hexdigest())
+
+        # Secret / key files and traversal attempts are strictly refused (keys stay on Studio)
+        for blocked in ('signing.key', '.env', '../outside.txt'):
+            with self.assertRaises(srv.HttpError) as ctx:
+                app.workspace.fetch_remote_file(run_id, {'path': [blocked]})
+            self.assertIn(ctx.exception.code, (400, 403), blocked)
+
+        # Studio's main checkout stayed untouched
+        self.assertEqual((self.dst / 'version.txt').read_text(encoding='utf-8'), 'studio-local\n')
+
+        # Cleanup worktree via stop(drop=True)
+        app.workspace.stop_remote_run(run_id, {'drop': True})
+        self.assertEqual(_git(self.dst, 'for-each-ref', 'refs/switchboard/snap/').strip(), '')
+
+    def test_lost_connection_idempotency_never_runs_twice(self):
+        counter = self.tmp / 'count.log'
+        cmd = [sys.executable, '-c', f"open({str(counter)!r}, 'a').write('tick\\n')"]
+        run_id = 'r-112233445566'
+        app = self._make_app()
+
+        first = app.workspace.start_remote_run({
+            'run_id': run_id, 'machine': 'laptop', 'src_folder': 'app', 'to': 'studio', 'folder': 'app',
+            'command': cmd,
+        })
+        self.assertTrue(first['ok'] and not first['again'], first)
+
+        # Wait for first run to complete
+        p = app.workspace.poll_remote_run(run_id, {'offset': ['0'], 'wait_s': ['10']})
+        self.assertTrue(p['done'] and p['exit_code'] == 0, p)
+
+        # Retry at server layer with same run_id -> returns existing run, does not run twice
+        second = app.workspace.start_remote_run({
+            'run_id': run_id, 'machine': 'laptop', 'src_folder': 'app', 'to': 'studio', 'folder': 'app',
+            'command': cmd,
+        })
+        self.assertTrue(second['ok'] and second['again'], second)
+
+        restarted = self._make_app()
+        recovered = restarted.workspace.start_remote_run({
+            'to': 'studio', 'run_id': run_id, 'command': cmd, 'reattach': True,
+        })
+        self.assertTrue(recovered['again'])
+        with self.assertRaises(srv.HttpError):
+            restarted.workspace.start_remote_run({
+                'to': 'studio', 'run_id': 'r-000000000000', 'command': cmd, 'reattach': True,
+            })
+
+        # Retry directly at helper layer (simulating server restart after dropped reply) -> still does not run twice
+        direct = self._run_on_machine('studio', {
+            'verb': 'cmd_run', 'run_id': run_id, 'folder': first['folder'], 'command': cmd,
+        })
+        self.assertTrue(direct['ok'] and direct['again'], direct)
+
+        lines = counter.read_text(encoding='utf-8').splitlines()
+        self.assertEqual(lines, ['tick'])
+
+    def test_lost_command_reply_preserves_work_and_lookup(self):
+        app = self._make_app()
+        calls = []
+
+        def lost(machine, req, timeout=30):
+            calls.append(req['verb'])
+            if req['verb'] == 'cmd_run':
+                raise srv.HttpError(502, 'lost')
+            return {'ok': True, 'state': 'running'}
+
+        app._call = lost
+        body = {'run_id': 'r-123456789abc', 'machine': 'laptop', 'src_folder': 'app',
+                'to': 'studio', 'folder': 'app', 'command': 'echo ok'}
+        work = {'snap_id': 's-0123456789ab', 'folder': 'snap:s-0123456789ab',
+                'excluded_secrets': [], 'included_ignored': [], 'ignored_files': []}
+        with mock.patch.object(app.workspace, 'transfer', return_value=work):
+            with self.assertRaises(srv.HttpError):
+                app.workspace.start_remote_run(body)
+            self.assertTrue(app.workspace.start_remote_run(body)['again'])
+        self.assertEqual(calls, ['cmd_run', 'cmd_poll'])
+
+    def test_destination_own_rules_refuse_and_rollback(self):
+        cfg_path = self.machines['studio']['sb_home'] / 'config.json'
+        app = self._make_app()
+
+        # Deny pattern on destination
+        cfg_path.write_text(json.dumps({'remote_run': {'deny_patterns': ['curl', 'rm -rf']}}), encoding='utf-8')
+        with self.assertRaises(srv.HttpError) as ctx:
+            app.workspace.start_remote_run({
+                'machine': 'laptop', 'src_folder': 'app', 'to': 'studio', 'folder': 'app',
+                'command': 'curl https://example.com',
+            })
+        self.assertEqual(ctx.exception.code, 403)
+        self.assertIn('rules', str(ctx.exception).lower())
+        # Snapshot worktree was rolled back cleanly
+        self.assertEqual(_git(self.dst, 'for-each-ref', 'refs/switchboard/snap/').strip(), '')
+
+        # Allowlist on destination
+        cfg_path.write_text(json.dumps({'remote_run': {'allow_patterns': ['^echo ok$']}}), encoding='utf-8')
+        with self.assertRaises(srv.HttpError) as ctx2:
+            app.workspace.start_remote_run({
+                'machine': 'laptop', 'src_folder': 'app', 'to': 'studio', 'folder': 'app',
+                'command': 'echo nope',
+            })
+        self.assertEqual(ctx2.exception.code, 403)
+        ok_r = app.workspace.start_remote_run({
+            'machine': 'laptop', 'src_folder': 'app', 'to': 'studio', 'folder': 'app',
+            'command': 'echo ok',
+        })
+        self.assertTrue(ok_r['ok'], ok_r)
+        until = time.monotonic() + 20  # the output can be there a moment before the command has ended
+        while True:
+            poll = app.workspace.poll_remote_run(ok_r['run_id'], {'offset': ['0'], 'wait_s': ['5']})
+            if poll['done'] or time.monotonic() > until:
+                break
+            time.sleep(0.05)
+        self.assertTrue(poll['done'] and 'ok' in poll['output'], poll)
+
+        # Disabled entirely on destination
+        cfg_path.write_text(json.dumps({'remote_run': {'enabled': False}}), encoding='utf-8')
+        with self.assertRaises(srv.HttpError) as ctx3:
+            app.workspace.start_remote_run({
+                'machine': 'laptop', 'src_folder': 'app', 'to': 'studio', 'folder': 'app',
+                'command': 'echo ok',
+            })
+        self.assertEqual(ctx3.exception.code, 403)
+        self.assertIn('does not allow', str(ctx3.exception).lower())
+
+    def test_offline_computer_returns_plain_message(self):
+        app = self._make_app(studio_ok=False)
+        with self.assertRaises(srv.HttpError) as ctx:
+            app.workspace.start_remote_run({
+                'machine': 'laptop', 'src_folder': 'app', 'to': 'studio', 'folder': 'app',
+                'command': 'echo hi',
+            })
+        self.assertEqual(ctx.exception.code, 409)
+        self.assertIn('offline', str(ctx.exception).lower())
+
+    def test_only_the_enabled_computer_gets_the_grant(self):
+        fleet = srv.fleet_mod.Fleet([{'name': 'work', 'target': 'node:work'},
+                                    {'name': 'personal', 'target': 'node:personal'}], lambda *args: None)
+        fleet.set_answers('work', 'remote_run', True)
+        self.assertTrue(fleet._list_req(fleet.machines['work'])['remote_run'])
+        self.assertFalse(fleet._list_req(fleet.machines['personal']).get('remote_run'))
+        fleet.set_answers('work', 'remote_run', False)
+        self.assertFalse(fleet._list_req(fleet.machines['work']).get('remote_run'))
+
+    def test_remote_run_is_off_by_default_and_tools_cannot_enable_it(self):
+        # Off by default at server layer (no Settings grant)
+        app = self._make_app(studio_allowed=False)
+        with self.assertRaises(srv.HttpError) as ctx:
+            app.workspace.start_remote_run({
+                'machine': 'laptop', 'src_folder': 'app', 'to': 'studio', 'folder': 'app',
+                'command': 'echo hi',
+            })
+        self.assertEqual(ctx.exception.code, 403)
+        self.assertIn('settings', str(ctx.exception).lower())
+        # No snapshot worktree was created when refused
+        self.assertEqual(_git(self.dst, 'for-each-ref', 'refs/switchboard/snap/').strip(), '')
+
+        # Local policy may narrow but never grant permission.
+        (self.machines['studio']['sb_home'] / 'config.json').write_text(
+            json.dumps({'remote_run': {'enabled': True}}), encoding='utf-8')
+        direct = self._run_on_machine('studio', {
+            'verb': 'cmd_run', 'run_id': 'r-aabbccddeeff', 'folder': 'app', 'command': 'echo hi',
+        })
+        self.assertFalse(direct['ok'])
+        self.assertIn('settings', direct['error'].lower())
+
+        # Non-app origins (MCP tool / chat / agent) cannot enable remote_run on the server
+        fake_srv = srv.App.__new__(srv.App)
+        for bad_origin in ('mcp', 'tool', 'agent', 'hook', ''):
+            with self.assertRaises(srv.HttpError) as ctx_o:
+                fake_srv.machines_post({'op': 'remote_run', 'machine': 'studio', 'remote_run': True}, origin=bad_origin)
+            self.assertEqual(ctx_o.exception.code, 403)
+
+    def test_symlink_secret_fetch_blocked_output_masks_keys_and_owner_only_perms(self):
+        app = self._make_app(studio_allowed=True)
+        secret_tok = 'sk-' + 'ant-api03-' + '1234567890abcdefghijklmnopqrstuvwxyz1234567890'
+        py_cmd = (
+            "import os, pathlib; "
+            "pathlib.Path('.env').write_text('FOO=bar\\n'); "
+            "os.symlink('.env', 'artifact.bin'); "
+            f"print('TOKEN=' + {secret_tok!r}, flush=True)"
+        )
+        started = app.workspace.start_remote_run({
+            'machine': 'laptop', 'src_folder': 'app', 'to': 'studio', 'folder': 'app',
+            'command': [sys.executable, '-c', py_cmd],
+        })
+        self.assertTrue(started['ok'], started)
+        rid = started['run_id']
+        poll = app.workspace.poll_remote_run(rid, {'offset': ['0'], 'wait_s': ['10']})
+        self.assertTrue(poll['done'], poll)
+        # Printed secret is masked before leaving the computer
+        self.assertNotIn(secret_tok, poll['output'])
+        self.assertIn(sb.REDACTED, poll['output'])
+
+        # Symlink pointing at .env cannot be fetched even under a benign name
+        with self.assertRaises(srv.HttpError) as ctx:
+            app.workspace.fetch_remote_file(rid, {'path': ['artifact.bin']})
+        self.assertIn(ctx.exception.code, (400, 403))
+
+        # Run directory, metadata, and output log are owner-only on POSIX
+        if os.name != 'nt':
+            run_dir = self.machines['studio']['sb_home'] / 'runs' / rid
+            self.assertEqual(run_dir.stat().st_mode & 0o077, 0)
+            self.assertEqual((run_dir / 'meta.json').stat().st_mode & 0o077, 0)
+            self.assertEqual((run_dir / 'output.log').stat().st_mode & 0o077, 0)
+
+
+if __name__ == '__main__':
+    unittest.main()

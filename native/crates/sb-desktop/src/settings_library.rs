@@ -8,7 +8,7 @@ use gpui::{
 use sb_core::api::{ApiLibrary, ApiLibrarySources, ApiTool};
 
 use super::{Edit, SettingsView};
-use crate::library::{check_secret_value, is_this_mac, secret_command, this_mac, valid_tool_name};
+use crate::library::{check_secret_value, local_keys, secret_command, valid_tool_name};
 use crate::state::AppState;
 use crate::theme::{NUM, Theme};
 use crate::ui;
@@ -543,7 +543,7 @@ impl SettingsView {
         let name = tool.name.clone();
         let mut st = lib.on_machine(&m.name, &name).cloned().unwrap_or_default();
         // This Mac: Set key saves straight into its keychain, and a key saved here stops showing as needed at once.
-        let here = this_mac().is_some_and(|h| is_this_mac(&m.name, m.os.as_deref(), h));
+        let here = local_keys(&m.name, m.os.as_deref());
         if here {
             st.missing_secrets.retain(|s| !app.lib_keys_here.contains(&format!("{name}/{s}")));
         }
@@ -646,7 +646,7 @@ impl SettingsView {
                         .gap(px(8.))
                         .child(
                             ui::wrap(format!(
-                                "Paste the value of {secret}. This Mac saves it in its keychain for the tool to use. \
+                                "Paste the value of {secret}. This computer saves it in the system credential store. \
                                  Switchboard doesn't send the value to your home computer."
                             ))
                             .text_size(px(12.5))

@@ -77,14 +77,18 @@ pub fn kind_tag(t: &Theme, k: AskKind) -> gpui::Div {
 /// A button whose label wraps instead of running out of a narrow card: never wider than its row, at least `h` tall.
 pub fn btn(t: &Theme, id: impl Into<gpui::ElementId>, primary: bool, on: bool) -> gpui::Stateful<gpui::Div> {
     let b = if primary { ui::primary_btn(t, id, 32.) } else { ui::line_btn(t, id, 32.) };
-    b.h_auto().min_h(px(32.)).py(px(5.)).max_w_full().text_size(px(13.)).line_height(relative(1.35)).when(
-        on && !primary,
-        |d| {
+    b.aria_selected(on)
+        .h_auto()
+        .min_h(px(32.))
+        .py(px(5.))
+        .max_w_full()
+        .text_size(px(13.))
+        .line_height(relative(1.35))
+        .when(on && !primary, |d| {
             d.bg(t.accent.alpha(if t.dark { 0.2 } else { 0.1 }))
                 .shadow(vec![Theme::ring(t.accent)])
                 .font_weight(FontWeight::SEMIBOLD)
-        },
-    )
+        })
 }
 
 pub fn label(text: impl Into<SharedString>) -> gpui::Div {
@@ -94,8 +98,10 @@ pub fn label(text: impl Into<SharedString>) -> gpui::Div {
 /// A checkbox row: the box stays its size, the text wraps beside it.
 fn check_row(t: &Theme, id: SharedString, on: bool, text: &str) -> gpui::Stateful<gpui::Div> {
     let hover = t.hover;
-    div()
-        .id(id)
+    ui::focusable(div().id(id), t)
+        .role(gpui::Role::CheckBox)
+        .aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False })
+        .aria_label(text.to_string())
         .w_full()
         .min_w_0()
         .flex()

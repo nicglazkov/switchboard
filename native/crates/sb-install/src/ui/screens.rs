@@ -41,6 +41,42 @@ impl Render for Installer {
         let body = match self.screen.clone() {
             Screen::Welcome => self.welcome(&t, cx),
             Screen::Tour(i) => self.tour(&t, i),
+            Screen::Connections => {
+                let mut column = div()
+                    .id("connections")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(title(&t, "How should your devices connect?"))
+                    .child(sub(&t, "Confirm your choice in home setup. You can change it later in Settings."));
+                for (id, label, detail) in sb_core::keys::CONNECTIONS {
+                    if id == "switchboard" && sb_core::keys::offered_relay().is_none() {
+                        column = column.child(sub(&t, sb_core::keys::NO_RELAY));
+                        continue;
+                    }
+                    column = column.child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .child(div().flex().child(secondary(&t, id, label).on_click(cx.listener(
+                                move |v, _: &ClickEvent, _, cx| {
+                                    v.connection = Some(id);
+                                    v.go(Screen::Options, cx);
+                                },
+                            ))))
+                            .child(sub(&t, detail)),
+                    );
+                }
+                let mut links = div().flex().flex_wrap();
+                for (label, url) in sb_core::keys::TAILSCALE_LINKS {
+                    links =
+                        links.child(quiet(&t, label, label).on_click(move |_: &ClickEvent, _, cx| cx.open_url(url)));
+                }
+                column.child(links).into_any_element()
+            }
             Screen::Options => self.options(&t, cx),
             Screen::Working => self.working(&t, cx),
             Screen::Done => self.done(&t, cx),
@@ -436,6 +472,8 @@ impl Installer {
                 let last = i + 1 == TOUR.len();
                 let next_label = if !last {
                     "Next"
+                } else if !chosen && self.setup.as_ref().is_ok_and(|s| s.installed.is_none()) {
+                    "Choose how to connect"
                 } else if !chosen {
                     "Review installation options"
                 } else if reinstall {
@@ -455,9 +493,26 @@ impl Installer {
                         .into_any_element(),
                 );
             }
+            Screen::Connections => {
+                right.push(
+                    secondary(t, "back", "Back")
+                        .on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
+                            v.go(Screen::Tour(TOUR.len() - 1), cx);
+                        }))
+                        .into_any_element(),
+                );
+                right.push(
+                    primary(t, "later", "Choose later")
+                        .on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
+                            v.connection = None;
+                            v.go(Screen::Options, cx);
+                        }))
+                        .into_any_element(),
+                );
+            }
             Screen::Options => {
                 let back = if self.setup.as_ref().is_ok_and(|s| s.installed.is_none()) {
-                    Screen::Tour(TOUR.len() - 1)
+                    Screen::Connections
                 } else {
                     Screen::Welcome
                 };

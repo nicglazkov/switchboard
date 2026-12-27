@@ -1,24 +1,37 @@
 ---
-description: Run OpenAI's Codex CLI from Switchboard on a Mac or Linux computer, on one or more Codex accounts, next to your Claude Code chats.
+description: Run OpenAI's Codex CLI from Switchboard on a Mac, Windows or Linux computer, on one or more Codex accounts, next to your Claude Code chats.
 ---
 
 # Codex
 
-<p class="sb-meta">Last validated: Dec 18, 2026</p>
-
-Switchboard can run Codex CLI chats on a Mac or Linux computer. They show on the board with your Claude Code
+Switchboard can run Codex CLI chats on a Mac, Windows or Linux computer. They show on the board with your Claude Code
 chats and open in the same terminal. Codex gets its own accounts in Switchboard. Every one has its own sign-in,
 limits and budget.
 
 ## What you need
 
-- Codex CLI, installed the normal way: `npm i -g @openai/codex`. Switchboard finds it on your PATH, in Homebrew's
+- On a Mac or Linux computer, install Codex CLI with `npm i -g @openai/codex`. Switchboard finds it on your PATH, in Homebrew's
   folder, or under a Node version manager (nvm, fnm, mise, asdf, nodenv, n, Volta), and runs it with the Node
   it was installed with. If you installed it under nvm, your system Node can be older and that's fine.
-- On Windows, Settings, Computers can install and update Codex with OpenAI's own installer. It's for a terminal
-  there: Switchboard can't start Codex chats on Windows yet, so you sign in there too, with `codex login`.
-- tmux (`brew install tmux` on a Mac). Codex has no background mode of its own, so Switchboard keeps each chat
-  in a tmux session on its own socket. Your own tmux sessions are never touched.
+- On Windows, use Windows 10 version 1809 or later. Install the native `codex.exe` in Settings, Computers.
+  If you already have an npm command ending in `.cmd`, put the native program first on PATH. Sign in with
+  `codex login` in PowerShell or use the sign-in steps in Switchboard.
+- On a Mac or Linux computer, install tmux (`brew install tmux` on a Mac). Switchboard keeps each chat in
+  a tmux session on its own socket. Your own tmux sessions are never touched.
+
+### On Windows
+
+Update Switchboard on the computer that will run Codex. Older helpers could install it but could not host a chat.
+Choose that computer and a Codex account in New chat. Open the chat's terminal to see prompts and type answers.
+
+Each chat runs in its own Windows pseudoconsole. Closing the app or restarting the helper leaves it running.
+Opening the terminal again replays recent output from memory and resizes the terminal to fit.
+Stop ends the chat and the processes in its Windows job. Other chats and separate terminals stay open.
+Resume uses the saved Codex chat ID. Send a first message before stopping if you want to resume later.
+Signing out of Windows or restarting Windows ends the running processes.
+
+If Switchboard cannot verify the terminal, check the computer and try again. It leaves the chat alone.
+It also skips automatic idle stops on Windows because it cannot tell whether you have unsent text.
 
 ## The Default account
 
@@ -37,7 +50,7 @@ sign it out or put an API key on it either: use `codex logout` in a terminal, or
 ## When a computer can't start one
 
 With Codex picked, New chat lists every computer. Pick one that can't start a Codex chat and it says why: it's
-offline, it runs Windows, Codex isn't installed, or it isn't signed in there. **Install** or **Sign in** opens the steps
+offline, the helper needs an update, Codex isn't installed, or it isn't signed in there. **Install** or **Sign in** opens the steps
 for that computer. When Switchboard there is too old to say, New chat says it can't tell. This is in the desktop app.
 
 ## Add another Codex account
@@ -135,15 +148,48 @@ stopped and can be resumed.
 
 A chat you started in your own terminal shows as stopped once Codex isn't running there any more, also after a
 restart or a crash, and you can resume it from Switchboard. If you open a chat that ran in Switchboard in your own
-terminal, it shows as running there, and Switchboard won't resume it until you close it. When tmux doesn't answer, the list keeps what it last
+terminal, it shows as running there, and Switchboard won't resume it until you close it. When the terminal host doesn't answer, the list keeps what it last
 knew, and starting, stopping and removing an account wait until it does.
+
+## Switchboard tools
+
+A chat you open through Switchboard gets a private connection to Switchboard for that run.
+Your own Codex settings stay as they were. If Codex can't load the tools, the chat still opens.
+Look in Chat details for a warning. Update Codex, then stop and resume the chat to try again.
+A chat you open yourself in a terminal doesn't get the connection.
+
+- `machines` lists computers and accounts. `usage` checks this chat's account.
+- `start_chat` and `run_on` start [sub-chats](chats-sent-by-claude.md#chats-a-chat-starts-next-to-it).
+  The same approval settings apply to both. For Codex, Auto uses rules to pick an online
+  computer with the selected account. Choose a computer yourself to work in a specific folder.
+- `tell_chat` sends more work. A sub-chat can report back with `tell_parent`.
+  Use `tasks`, `check` and `stop_task` to follow the work or stop it.
+- `run_cmd` runs [one command elsewhere](working-together.md#run-one-command-elsewhere) if the destination allows it.
+- `user_todo` puts a request on your checklist. `library` shows shared tools.
+  Codex can't load a Claude Code plugin through Claude's plugin loader.
+- `continue_on` moves the chat after this reply. Choose a summary or the whole chat.
+  To change agents on the same computer, open Model and review the handoff first.
+
+## Changing models
+
+Choose Model on the board or the model name in the chat. The computer lists models and
+effort levels for your account. Choosing a different model restarts Codex with the same history.
+Switchboard waits for the reply unless you choose to stop it. The chat shows model changes
+as Codex records new turns. You can also pick a model and effort when starting a chat.
 
 ## Limitations
 
-- macOS and Linux only for now.
-- Start fresh, handoff, compact and Continue on another computer are for Claude Code chats.
-- Of Switchboard's tools, a Codex chat has the ones to [start other chats](chats-sent-by-claude.md#chats-a-chat-starts-next-to-it).
-  The others, such as run_on and continue_on, are for Claude Code. Chats you start in your own terminal have none.
+- The terminal runs on macOS, Linux and supported Windows computers. Switchboard can attach only to terminals it started.
+  A paired device that only asks for Claude's own sessions won't see the separate Codex list.
+- Use Stop or Hide to tidy up. Start fresh and Compact rely on Claude's history and summary
+  format. Switchboard has no Codex command that safely replaces a running chat or compacts
+  its whole history. You can start a separate chat with `/new`.
+- Codex controls approvals and sandbox changes inside its terminal. Switchboard applies
+  launch settings on restart. It can't restore a model after exactly one message typed
+  directly in that terminal.
+- Plan usage and hard limits are available. Codex doesn't report a price for each chat or
+  a guaranteed cache lifetime, so Switchboard can't give a spending total or protect a warm cache.
+- Switchboard's computer control uses Claude Code's permission system. A Codex tool can't enable it.
 - Claude in Chrome uses the Chrome on the chat's own computer. Picking another computer's Chrome is for Claude
   chats.
 - Codex reads `AGENTS.md`, not `CLAUDE.md`. To give Codex chats your Claude instructions, memory and skills, turn on

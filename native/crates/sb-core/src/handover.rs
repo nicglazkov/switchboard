@@ -84,6 +84,61 @@ pub struct MoveChoice {
     pub reason: Option<String>,
 }
 
+/// Uncommitted file counts returned by move preview when snapshot support is present (#179).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct WorkCounts {
+    #[serde(default)]
+    pub staged: usize,
+    #[serde(default)]
+    pub unstaged: usize,
+    #[serde(default)]
+    pub untracked: usize,
+}
+
+/// Uncommitted work transfer preview included in POST /api/continue preview (#179, #966).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct WorkPreview {
+    #[serde(default)]
+    pub supported: bool,
+    #[serde(default)]
+    pub can_carry: bool,
+    #[serde(default)]
+    pub dirty: bool,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub dst_folder: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub counts: WorkCounts,
+    #[serde(default, deserialize_with = "lenient_strings")]
+    pub excluded_secrets: Vec<String>,
+    #[serde(default, deserialize_with = "lenient_strings")]
+    pub ignored_files: Vec<String>,
+}
+
+impl WorkPreview {
+    /// Short summary of staged, changed, and new files to carry into a new worktree.
+    pub fn counts_line(&self) -> String {
+        let mut parts = Vec::new();
+        if self.counts.staged > 0 {
+            parts.push(format!("{} staged", self.counts.staged));
+        }
+        if self.counts.unstaged > 0 {
+            parts.push(format!("{} changed", self.counts.unstaged));
+        }
+        if self.counts.untracked > 0 {
+            parts.push(format!("{} new", self.counts.untracked));
+        }
+        if parts.is_empty() {
+            "Clean branch; opens a matching worktree.".into()
+        } else {
+            format!("{}.", parts.join(", "))
+        }
+    }
+}
+
 /// What `preview` answers (for both /api/handover and /api/continue).
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct Preview {
@@ -103,6 +158,8 @@ pub struct Preview {
     pub uncommitted: Option<f64>,
     #[serde(default)]
     pub native_file: bool,
+    #[serde(default, deserialize_with = "crate::api::lenient_opt")]
+    pub work: Option<WorkPreview>,
     #[serde(default, deserialize_with = "lenient_strings")]
     pub carries: Vec<String>,
     #[serde(default, deserialize_with = "lenient_strings")]
@@ -363,7 +420,7 @@ fn list_groups(
             _ => None,
         };
         let list = list.and_then(|l| l.as_ref());
-        let models = if why.is_some() || loading { Vec::new() } else { models(agent, s, accts, list) };
+        let models = if why.is_some() || loading { Vec::new() } else { models(agent, s, m, list) };
         out.push(Group { agent, own, same, account, accounts, why, fix, loading, failed, note, models });
     }
     out
@@ -456,8 +513,8 @@ fn codex(m: &Machine, accts: &[Account]) -> Option<Usable> {
     if !m.features.iter().any(|f| f == "codex") {
         return None;
     }
-    if m.os.as_deref() == Some("windows") {
-        return Some((Some("Codex chats don't run on Windows yet.".into()), None)); // (nothing to install or sign in for)
+    if m.needs_windows_codex_update() {
+        return Some((Some("Update Switchboard on that Windows computer to run Codex chats.".into()), None));
     }
     let all = there(m, accts, Agent::Codex);
     if all.iter().any(|(_, s)| s.ok()) {
@@ -496,24 +553,39 @@ pub fn listed(agent: Agent, l: &ApiModels) -> Vec<ModelChoice> {
         version: v.version.clone(),
         more: false,
         about: v.about.clone(),
-        efforts: if agent == Agent::Antigravity { v.efforts.clone() } else { Vec::new() },
+        efforts: if matches!(agent, Agent::Antigravity | Agent::Codex) { v.efforts.clone() } else { Vec::new() },
     };
     if is_of(l, agent) { l.models.iter().filter(|v| !v.id.is_empty()).map(plain).collect() } else { Vec::new() }
 }
 
 /// An agent's models for the panel. With no list there is one: whatever the agent itself starts with.
-fn models(agent: Agent, s: &Session, accts: &[Account], list: Option<&ApiModels>) -> Vec<ModelChoice> {
+fn models(agent: Agent, s: &Session, machine: &Machine, list: Option<&ApiModels>) -> Vec<ModelChoice> {
     let list = list.filter(|l| is_of(l, agent));
     let rows: Vec<ModelChoice> = match agent {
         // (without a list the menu has built-in names, which may be wrong)
         Agent::Claude if list.is_some_and(|l| !l.models.is_empty()) => {
-            model_menu(list).into_iter().filter(|c| !c.id.is_empty()).collect()
+            let catalog = list.unwrap();
+            model_menu(list)
+                .into_iter()
+                .filter(|c| !c.id.is_empty())
+                .map(|mut choice| {
+                    if let Some(row) = catalog.models.iter().chain(&catalog.more).find(|r| r.id == choice.id) {
+                        choice.efforts = row.efforts.clone();
+                    }
+                    choice
+                })
+                .collect()
         }
-        Agent::Silk => accts
+        Agent::Silk => machine
+            .accounts
             .iter()
             .filter(|a| s.account.as_deref() == Some(a.id.as_str()))
             .flat_map(|a| &a.models)
-            .map(|(id, name)| ModelChoice { id: id.clone(), name: name.clone(), ..Default::default() })
+            .map(|m| ModelChoice {
+                id: m.id.clone(),
+                name: m.label.clone().unwrap_or_else(|| m.id.clone()),
+                ..Default::default()
+            })
             .collect(),
         Agent::Codex | Agent::Antigravity | Agent::OpenCode | Agent::Copilot => {
             list.map(|l| listed(agent, l)).unwrap_or_default()
@@ -825,6 +897,9 @@ mod tests {
                 for g in &g {
                     let has: Vec<_> = g.models.iter().map(|m| m.id.as_str()).filter(|id| !id.is_empty()).collect();
                     assert!(has.iter().all(|id| ids(g.agent).contains(id)), "{:?} shows {has:?}", g.agent);
+                    if g.agent == Agent::Codex && !has.is_empty() {
+                        assert!(g.models.iter().all(|m| m.efforts == ["low"]));
+                    }
                     if g.agent.is_acp() {
                         assert_eq!(has, ids(g.agent), "{agent:?}");
                         let levels = g.models.iter().all(|m| m.efforts.is_empty());
@@ -954,5 +1029,26 @@ mod tests {
         assert_eq!(p2.default_mode(), "summary");
         assert!(p2.can_send());
         assert_eq!(p2.choices[1].reason.as_deref(), Some("Too long for the new model."));
+
+        let with_work = r#"{
+            "ok": true,
+            "choices": [
+                {"mode": "summary", "label": "Send a summary", "line": "Short note", "available": true, "recommended": false},
+                {"mode": "whole", "label": "Send the whole chat", "line": "Moves the file", "available": true, "recommended": true}
+            ],
+            "work": {
+                "supported": true,
+                "can_carry": true,
+                "dirty": true,
+                "counts": {"staged": 1, "unstaged": 2, "untracked": 1},
+                "excluded_secrets": [".env"],
+                "ignored_files": ["local.cache"]
+            }
+        }"#;
+        let p3: Preview = serde_json::from_str(with_work).unwrap();
+        let w = p3.work.as_ref().unwrap();
+        assert!(w.supported && w.can_carry && w.dirty);
+        assert_eq!(w.counts_line(), "1 staged, 2 changed, 1 new.");
+        assert_eq!(w.excluded_secrets, vec![".env"]);
     }
 }

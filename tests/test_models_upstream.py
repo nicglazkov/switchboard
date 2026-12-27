@@ -225,6 +225,15 @@ class CodexServerTest(unittest.TestCase):
             threading.Event().wait(0.02)
         self.fail('no start went out')
 
+    def test_model_picker_only_uses_the_selected_computer(self):
+        snap = self.f.snapshot()
+        snap['machines'].append({'name': 'elsewhere', 'accounts': [
+            {'id': 'personal', 'agent': 'codex', 'models': [{'id': 'remote-only'}]}]})
+        self.f.snapshot = lambda: snap
+        for query in ({'account': ['personal']}, {'agent': ['codex']}):
+            models = self.app.get('/api/models', dict(query, machine=['desk']))['models']
+            self.assertEqual([m['id'] for m in models], ['gpt-7-codex', 'openai/gpt-oss-200b'])
+
     def test_codex_models_reach_api_models_and_api_new(self):
         r = self.app.get('/api/models', {'account': ['personal']})
         self.assertEqual(r['source'], 'codex')

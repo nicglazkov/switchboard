@@ -1539,6 +1539,9 @@ async fn the_relay_is_set_through_the_helper_and_checked() {
     let (_hub, hub_addr) = fake_hub().await;
     let d = scratch("relay");
     let k = computer(&d, hub_addr, hub_addr).await;
+    let offered = Shared::new(k.places.clone(), k.ports.clone(), None, "https://relay.example");
+    assert_eq!(offered.connection()["available"], true);
+    assert_eq!(offered.connection()["url"], Value::Null);
     keys_on(&d);
     k.tick().await;
     let s = k.status().unwrap();
@@ -1564,6 +1567,13 @@ async fn the_relay_is_set_through_the_helper_and_checked() {
     assert_eq!(status, 200);
     k.tick().await;
     assert_eq!(k.status().unwrap().relay.url, None);
+    assert_eq!(k.connection()["method"], "same_network");
+    assert!(k.set_relay(Some("switchboard")).is_err());
+    k.change_connection(Some("tailscale")).await.unwrap();
+    k.tick().await;
+    assert_eq!(k.connection()["method"], "tailscale");
+    assert_eq!(k.status().unwrap().relay.url, None);
+    assert!(k.pair_new().await.unwrap().code.is_none());
     k.shutdown().await;
 }
 

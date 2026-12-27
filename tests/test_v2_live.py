@@ -116,6 +116,10 @@ class PingAgentTest(RpcBase):
         self.assertFalse(self.sb.status_ping(data(60_000), {'ctx_tokens': 50_000, 'model': 'Opus'}, NOW + 0.5, ping=sent.append))
         self.assertTrue(self.sb.status_ping(data(60_000), {'ctx_tokens': 50_000, 'model': 'Opus'}, NOW + 1.5, ping=sent.append))
         self.assertEqual([e['ctx'] for e in sent], [50_000, 60_000])
+        self.assertNotIn('model_changed', sent[-1])
+        self.assertTrue(self.sb.status_ping(data(60_000, 'Other'), {'ctx_tokens': 60_000, 'model': 'Opus'},
+                                            NOW + 3, ping=sent.append))
+        self.assertIs(sent[-1]['model_changed'], True)
 
     def test_ping_server_returns_on_the_first_answer(self):
         go, late = threading.Event(), []
@@ -384,6 +388,9 @@ class LiveTest(ServerBase):
         self.app.post('/api/event', {'event': 'ping', 'why': 'status', 'machine': 'desk', 'session_id': sid(1), 'ctx': 88_000})
         self.assertEqual(self.app.sessions()['machines'][0]['sessions'][0]['ctx'], 88_000)
         self.assertEqual(polls, ['desk'], 'status pings need no confirming')
+        self.app.post('/api/event', {'event': 'ping', 'why': 'status', 'machine': 'desk', 'session_id': sid(1),
+                                     'model_changed': True})
+        self.assertEqual(polls, ['desk', 'desk'])
         self.now[0] += 2
         self.f.sessions['desk'] = [live(1, 'idle', ctx=90_000)]
         self.app.fleet.state['desk']['asked'] = self.now[0]

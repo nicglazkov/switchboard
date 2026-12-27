@@ -194,6 +194,15 @@ class AgyServerTest(unittest.TestCase):
         app.fleet.poll()
         self.fails(app, 400, '/api/relaunch', **dict(chat, model='gemini-4-neon'))
 
+    def test_once_requires_a_helper_that_can_restore_the_model(self):
+        app = self.pickable()
+        with self.assertRaises(server.HttpError):
+            app._acp_switch('desk', SID, 'gemini-4-neon', None, when='once')
+        self.m.features = self.m.features + ['model_once']
+        app.fleet.poll()
+        self.wait(app, app._acp_switch('desk', SID, 'gemini-4-neon', None, when='once')['job'])
+        self.assertTrue(self.m.got('resume')[-1]['model_once'])
+
     def test_a_message_never_overtakes_a_change_of_the_model(self):
         app = self.pickable()
         order, gate, real = [], threading.Event(), app._call

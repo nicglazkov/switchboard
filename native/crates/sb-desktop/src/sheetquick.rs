@@ -5,13 +5,38 @@ use super::*;
 use crate::acct_ui as au;
 use crate::view::StartNew;
 
-const ROWS: (usize, usize) = (1, 6);
+const ROWS: (usize, usize) = (2, 6);
 pub const ASK: &str = "What should the next chat do?";
 
 impl NewSheet {
     pub fn quick(app: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> NewSheet {
         let mut s = NewSheet::new(app, None, window, cx);
         s.quick = true;
+        let last = s.app.read(cx).settings.last_chat.clone();
+        if s.msg.read(cx).value().trim().is_empty()
+            && let Some((machine, folder, agent, account, model, effort)) = last
+            && (machine == AUTO_MACHINE || s.app.read(cx).snap.machine(&machine).is_some())
+            && let Some(agent) = sb_core::accounts::Agent::known(Some(&agent))
+        {
+            s.set_machine(machine.clone(), cx);
+            if agent.is_acp() {
+                s.pick_agent(agent, cx);
+            } else if let Some(a) =
+                s.all_accounts(cx).into_iter().find(|a| Some(&a.id) == account.as_ref() && a.agent == agent)
+            {
+                s.pick_account(&a, cx);
+                if agent == sb_core::accounts::Agent::Codex {
+                    s.codex_model = model;
+                    s.codex_effort = effort;
+                } else {
+                    s.model = model;
+                    s.opt.effort = effort;
+                }
+            }
+            if machine == s.machine {
+                s.pick_folder(folder, cx);
+            }
+        }
         // You stay in the harbor and see it sail.
         s.open_term = false;
         s.msg.update(cx, |m, cx| m.set_placeholder(ASK, window, cx));
@@ -27,7 +52,7 @@ impl NewSheet {
     }
 
     pub fn is_sending(&self) -> bool {
-        self.sending
+        self.sending || self.uploading
     }
 
     pub fn message_focused(&self, window: &Window, cx: &App) -> bool {
@@ -53,18 +78,85 @@ impl NewSheet {
 
     /// The last start of this message got no answer, now or before the box was opened.
     pub(super) fn in_doubt(&self, cx: &App) -> bool {
-        self.unsure || (self.agy_on(cx) && self.agy_doubt(&self.msg.read(cx).value(), cx).is_some())
-    }
-
-    /// The box sent its message: it's no draft any more, so a New sheet opened meanwhile can't start it again.
-    pub(super) fn quick_sent(&mut self) {
-        self.drop_draft();
+        self.unsure
+            || self.app.read(cx).settings.unsure_start.as_ref().is_some_and(|u| {
+                serde_json::from_str::<serde_json::Value>(&u.body).map_or(true, |body| {
+                    body["prompt"].as_str().map(str::trim) == Some(self.msg.read(cx).value().trim())
+                })
+            })
     }
 
     /// The start failed. The box may be out of sight, so what shows says it too.
     pub(super) fn quick_failed(&mut self, why: String, cx: &mut Context<Self>) {
         self.keep_draft(cx);
         cx.emit(SheetEvent::Failed(why));
+    }
+
+    pub(crate) fn attach_quick(
+        &mut self,
+        files: Vec<std::path::PathBuf>,
+        image: Option<(String, Vec<u8>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.uploading || self.sending {
+            return;
+        }
+        if self.is_auto() || self.offline(cx) {
+            self.error = Some("Choose an online computer before attaching files.".into());
+            cx.notify();
+            return;
+        }
+        self.uploading = true;
+        self.error = None;
+        cx.notify();
+        let machine = self.machine.clone();
+        let core = self.app.read(cx).core.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let target = machine.clone();
+            let (paths, failed) = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut paths = Vec::new();
+                    let mut failed = false;
+                    let files = files.into_iter().map(|file| {
+                        let name = file.file_name()?.to_str()?.to_owned();
+                        let meta = file.metadata().ok()?;
+                        if !meta.is_file() || meta.len() > 20 * 1024 * 1024 {
+                            return None;
+                        }
+                        Some((name, std::fs::read(file).ok()?))
+                    });
+                    for item in files.chain(image.map(Some)) {
+                        let Some((name, bytes)) = item else {
+                            failed = true;
+                            continue;
+                        };
+                        let sent = std::sync::atomic::AtomicU64::new(0);
+                        match core.upload(&target, &name, &bytes, &sent) {
+                            Ok(file) => paths.push(file.path),
+                            Err(_) => failed = true,
+                        }
+                    }
+                    (paths, failed)
+                })
+                .await;
+            let _ = this.update_in(cx, |s, window, cx| {
+                s.uploading = false;
+                if s.machine != machine {
+                    s.error = Some("Computer changed. Attach the files again.".into());
+                } else {
+                    let text = append_paths(&s.msg.read(cx).value(), &paths);
+                    s.msg.update(cx, |m, cx| m.set_value(text, window, cx));
+                    s.keep_draft(cx);
+                    if failed {
+                        s.error = Some("Some files could not be attached. Check the paths and the 20 MB limit.".into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn quick_box(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -77,7 +169,15 @@ impl NewSheet {
         let menu = self.app.read(cx).model_menu();
         let ready = self.can_start(cx) && self.msg_len > 0;
         let bad = self.offline(cx);
+        let limit = if self.agy_on(cx) {
+            None
+        } else {
+            self.shown_account(&self.all_accounts(cx), cx).and_then(|a| a.limit_words(AppState::now()))
+        };
         let place = self.where_text(cx);
+        let account = self.acp(cx).map(|a| a.name().to_string()).or_else(|| {
+            self.shown_account(&self.all_accounts(cx), cx).map(|a| format!("{} · {}", a.agent.name(), a.name))
+        });
         let doubt = self.in_doubt(cx);
         // A start left open in the New sheet comes back with its agent, which has no accounts to pick from.
         let agy = self.acp(cx).map(|agent| {
@@ -98,7 +198,7 @@ impl NewSheet {
                 format!("Switchboard couldn't confirm that the chat started. {e} Check the board before trying again.")
             }),
             Some(e) => Some(format!("Couldn't start the chat. {e} Check the computer and agent, then try again.")),
-            None => (agy.is_some() && doubt && !self.sending).then(|| maybe.to_string()),
+            None => (doubt && !self.sending).then(|| maybe.to_string()),
         };
         let start = ui::primary_btn(&t, "hb-start", 32.)
             .role(gpui::Role::Button)
@@ -117,15 +217,18 @@ impl NewSheet {
             .role(gpui::Role::Button)
             .aria_label(format!("{place}. Choose computer, folder and more"))
             .tooltip(ui::tip_text("Choose computer, folder and more"))
-            .child(ui::line(place).text_color(if bad { t.bad } else { t.dim }))
+            .child("More options")
             .child(ui::icon("down", 11., t.faint))
             .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                if !s.sending {
+                if !s.is_sending() {
                     cx.emit(SheetEvent::More)
                 }
             }));
         div()
             .id("harbor-box")
+            .on_drop(cx.listener(|s, paths: &gpui::ExternalPaths, window, cx| {
+                s.attach_quick(paths.paths().to_vec(), None, window, cx);
+            }))
             .key_context("HarborBox")
             .role(gpui::Role::Group)
             .aria_label("New chat")
@@ -149,12 +252,67 @@ impl NewSheet {
                     .text_color(t.ink)
                     .child(gpui_base::Textarea::new(&self.msg)),
             )
+            .child(
+                ui::wrap(match account {
+                    Some(a) => format!("{a} · {place}"),
+                    None => place,
+                })
+                .text_size(px(13.))
+                .text_color(if bad { t.bad } else { t.ink2 }),
+            )
+            .children(limit.map(|line| ui::wrap(line).text_size(px(13.)).text_color(t.bad)))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(
+                        ui::line_btn(&t, "quick-files", 30.)
+                            .child(if self.uploading { "Uploading…" } else { "Attach files" })
+                            .on_click(cx.listener(|_, _: &ClickEvent, window, cx| {
+                                let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+                                    files: true,
+                                    directories: false,
+                                    multiple: true,
+                                    prompt: Some("Attach".into()),
+                                });
+                                cx.spawn_in(window, async move |this, cx| {
+                                    if let Ok(Ok(Some(files))) = rx.await {
+                                        let _ =
+                                            this.update_in(cx, |s, window, cx| s.attach_quick(files, None, window, cx));
+                                    }
+                                })
+                                .detach();
+                            })),
+                    )
+                    .child(ui::line_btn(&t, "quick-paste", 30.).child("Paste file").on_click(cx.listener(
+                        |s, _: &ClickEvent, window, cx| {
+                            if let Some(item) = cx.read_from_clipboard() {
+                                for entry in item.entries() {
+                                    match entry {
+                                        gpui::ClipboardEntry::Image(img) => {
+                                            let name = format!("image.{:?}", img.format).to_lowercase();
+                                            return s.attach_quick(vec![], Some((name, img.bytes.clone())), window, cx);
+                                        }
+                                        gpui::ClipboardEntry::ExternalPaths(p) => {
+                                            return s.attach_quick(p.paths().to_vec(), None, window, cx);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            s.error = Some("Copy a file or image first.".into());
+                            cx.notify();
+                        },
+                    ))),
+            )
             .children(said.map(|e| ui::wrap(e).px(px(6.)).text_size(px(12.5)).text_color(t.bad)))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.))
+                    .flex_wrap()
                     .children(agy.or_else(|| self.switcher(&t, &menu, cx)))
                     .child(more)
                     .child(div().flex_1())
@@ -162,6 +320,23 @@ impl NewSheet {
             )
             .into_any_element()
     }
+}
+
+fn append_paths(message: &str, paths: &[String]) -> String {
+    let mut out = message.to_owned();
+    for path in paths {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(path);
+    }
+    out
+}
+
+#[test]
+fn attachment_keeps_typing_during_upload() {
+    assert_eq!(append_paths("Read this", &["a b".into(), "c".into()]), "Read this\na b\nc");
+    assert_eq!(append_paths("Draft", &[]), "Draft");
 }
 
 #[cfg(test)]
@@ -195,7 +370,8 @@ mod tests {
             s.start_quick(false, window, cx);
             assert!(s.sending);
             assert!(!s.can_start(cx), "a second Enter finds nothing to start");
-            assert_eq!(Draft::load(&draft, AppState::now()), None, "and a New sheet opened now doesn't offer it");
+            assert_eq!(Draft::load(&draft, AppState::now()).unwrap().msg, text);
+            assert!(s.in_doubt(cx), "a restored box must not start the pending draft on Enter");
         })
         .unwrap();
         // There's no server in a test, so it fails: the words are still there, and can be sent again.

@@ -178,9 +178,6 @@ class RegistryTest(CodexBase):
         self.assertIn('cli_auth_credentials_store = "file"', cfg)
         self.assertNotIn('model_provider', cfg)
         self.assertTrue(cfg.startswith(self.sb.CODEX_MARK_A))  # before any table: a top-level key
-        if self.sb.IS_WIN:  # no Codex chats there yet, so no hooks to run
-            self.assertFalse((h / 'hooks.json').exists())
-            return
         hooks = json.loads((h / 'hooks.json').read_text())['hooks']
         self.assertEqual(set(hooks), set(self.sb.CODEX_HOOK_EVENTS))
         for ev, groups in hooks.items():
@@ -819,7 +816,7 @@ class UsageTest(CodexBase):
         self.assertTrue(r['ok'])
         self.assertEqual(spawned, ['personal'])
         self.assertIn('codex', r['features'])
-        self.assertEqual(r['versions']['codex'], None if self.sb.IS_WIN else '0.178.0')
+        self.assertEqual(r['versions']['codex'], '0.178.0')
 
     def test_the_usage_verb_answers_for_a_codex_account(self):
         self.add()
@@ -854,12 +851,72 @@ def rollout(path, sid, cwd, prompt='Fix the tests', rl=None, done=True, model='g
 
 
 class ChatsTest(CodexBase):
-    def test_windows_says_it_has_none(self):
+    def test_windows_start_open_stop_resume(self):
         self.add()
-        with mock.patch.object(self.sb, 'IS_WIN', True), self.assertRaises(ValueError) as e:
-            self.sb.codex_start({'verb': 'start', 'agent': 'codex', 'folder': 'proj', 'prompt': 'x'}, NOW, runner=self.run)
-        self.assertEqual(str(e.exception), 'Codex chats run on macOS and Linux for now.')
-        self.assertEqual(self.run.calls, [])
+        sb, live, launched = self.sb, set(), []
+        sb.IS_WIN = True
+        sb._win_codex_check = lambda: None
+        sb.need_signed_in = lambda *a, **kw: None
+        sb.codex_signed_out = lambda *a: False
+        sb.codex_tmux = lambda *a: self.fail('Windows must not use tmux')
+
+        def launch(run, cmd):
+            self.assertEqual(cmd, 'codex-host')
+            live.add(run)
+            launched.append(run)
+            sb.codex_run_update(run, {'win_ready': True, 'status': 'idle', 'sid': SID_X})
+
+        def active(run, stop=False):
+            if stop:
+                live.remove(run)
+            return run in live
+
+        sb.acp_spawn = launch
+        sb._win_codex_active = active
+        req = dict(folder='proj', account='personal', agent='codex', prompt='Check')
+        self.assertTrue(sb.codex_start(req, NOW, wait_sid=0)['ok'])
+        run, = launched
+        rec = sb.codex_run_get(run)
+        self.assertEqual(sb.codex_alive(), {run})
+        with mock.patch.object(sb, '_win_codex_attach', return_value=0) as attach:
+            self.assertEqual(sb.run_term('term ' + run, isatty=lambda: True), 0)
+            attach.assert_called_once_with(rec)
+        sb.rpc_codex('resume', {}, NOW, rec, runner=self.run)
+        self.assertEqual(launched, [run])
+        live.add('another')
+        sb.rpc_codex('stop', {}, NOW, rec)
+        self.assertEqual(live, {'another'})
+        sb.rpc_codex('resume', {}, NOW + 1, sb.codex_run_get(run), runner=self.run)
+        self.assertEqual(len(launched), 2)
+        resumed = sb.codex_run_get(launched[-1])
+        self.assertEqual((resumed['resume'], resumed['cwd'], resumed['account']), (SID_X, rec['cwd'], 'personal'))
+
+    def test_windows_unknown_does_not_stop_or_resume(self):
+        sb = self.sb
+        sb.IS_WIN = True
+        rec = {'run': 'ab' * 10, 'win_ready': True, 'sid': SID_X}
+        sb._jput(sb._codex_run_path(rec['run']), rec)
+        sb._win_codex_active = lambda run: None
+        for verb in ('stop', 'resume', 'dismiss'):
+            with self.assertRaisesRegex(sb.RpcError, 'Windows terminal'):
+                sb.rpc_codex(verb, {}, NOW, rec)
+
+    def test_windows_reconnect_replays_before_live_bytes(self):
+        screen = self.sb._WinCodexScreen()
+        screen.put(b'first')
+        for n in range(2):
+            done, got = threading.Event(), []
+
+            class Viewer:
+                def send_bytes(self, data):
+                    got.append(data)
+                    if len(got) == 1:
+                        screen.put(b' next')
+                    else:
+                        done.set()
+
+            screen.follow(Viewer(), done)
+            self.assertEqual(got, [b'first' + b' next' * n, b' next'])
 
     def start(self, signed_in=True, **kw):
         if self.sb.IS_WIN:
@@ -878,6 +935,50 @@ class ChatsTest(CodexBase):
         self.assertEqual(self.run.calls, [])  # no tmux, no Codex login screen in a background terminal
         (self.chome('personal') / 'signed-in-marker').write_text('')  # signed in since: the kept "no" is asked again
         self.assertTrue(self.start(signed_in=False)['ok'])
+
+    def test_an_old_codex_gets_one_launch_without_the_settings(self):
+        self.add()
+        self.start()
+        run = self.sb.codex_runs()[0]['run']
+        proc = mock.Mock(return_value=mock.Mock(returncode=0))
+        with mock.patch.object(self.sb, 'codex_accepts_tools', return_value=False):
+            self.sb.codex_run_main(run, io.StringIO(), proc)
+        self.assertEqual(proc.call_count, 1)
+        self.assertNotIn('mcp_servers.switchboard', ' '.join(proc.call_args.args[0]))
+        self.assertTrue(self.sb.codex_run_get(run)['tools_missing'])
+
+    def test_a_refused_model_reopens_without_sending_anything(self):
+        self.add()
+        self.start()
+        run = self.sb.codex_runs()[0]['run']
+        for text, count in [('', 2), ('keep  this\n  indentation', 1)]:
+            self.sb.codex_run_update(run, {'resume': SID_X, 'sid': SID_X, 'prompt': text, 'opts': {'model': 'wrong'},
+                                           'previous_opts': {'model': 'earlier'}})
+            proc = mock.Mock(side_effect=[mock.Mock(returncode=2), mock.Mock(returncode=0)])
+            with mock.patch.object(self.sb, 'codex_accepts_tools', return_value=True), mock.patch.object(self.sb, 'codex_refusal', return_value='No.'):
+                self.sb.codex_run_main(run, io.StringIO(), proc)
+            self.assertEqual(proc.call_count, count)
+            if text:
+                self.assertEqual(proc.call_args.args[0][-1], text)
+            else:
+                self.assertEqual(self.sb.codex_run_get(run)['opts'], {'model': 'earlier'})
+                self.assertEqual(proc.call_args.args[0][-1], SID_X)
+
+    def test_a_missing_effort_does_not_stop_codex(self):
+        run, _, _ = self.chat()
+        self.sb.codex_models_put('personal', [{'id': 'gpt-6', 'efforts': ['low']}])
+        with self.assertRaisesRegex(ValueError, 'effort'):
+            self.sb.rpc_codex('resume', {'relaunch': True, 'model': 'gpt-6', 'effort': 'high'}, NOW,
+                              self.sb.codex_find(SID_X), runner=self.run)
+        self.assertEqual(self.run.alive, {run})
+
+    def test_a_model_change_marks_the_chat_once(self):
+        rows = [(i, json.dumps({'type': 'turn_context', 'payload': {'model': m}}).encode())
+                for i, m in enumerate(['one', 'one', 'two', 'two'])]
+        self.assertEqual([it['text'] for it in self.sb.codex_items(rows)], ['Now using two.'])
+        rows = [(i, json.dumps({'type': 'assistant', 'message': {'model': m, 'content': [{'type': 'text', 'text': 'hello'}]}}).encode())
+                for i, m in enumerate(['one', 'two', 'two'])]
+        self.assertEqual([it['text'] for it in self.sb.chat_items(rows) if it['k'] == 'note'], ['Model changed to two.'])
 
     def test_a_restart_ends_the_running_chat_only_for_an_account_that_is_signed_in(self):
         self.add()
@@ -996,6 +1097,7 @@ class ChatsTest(CodexBase):
             got = str(e)
         return got, time.time() - t
 
+    @unittest.skipIf(os.name == 'nt', 'uses tmux; Windows has a terminal of its own (test_codex_windows)')
     def test_a_late_refusal_is_told_and_a_good_start_waits_no_longer(self):  # (#733)
         got, took = self.launched([(1.2, {'status': 'stopped', 'ended': 1, 'rc': 1, 'refused': "Codex didn't start: no"})])
         self.assertEqual(got, "Codex didn't start: no")
@@ -1003,6 +1105,7 @@ class ChatsTest(CodexBase):
         self.assertTrue(got['ok'])
         self.assertLess(took, 1.2)
 
+    @unittest.skipIf(os.name == 'nt', 'uses tmux; Windows has a terminal of its own (test_codex_windows)')
     def test_a_run_that_ended_before_codex_came_up_did_not_start(self):  # (#733)
         no_key = 'This account has no API key yet.'
         for fields, want in (({'error': no_key}, no_key), ({'rc': 101}, "Codex didn't start, and didn't say why."),
@@ -1712,6 +1815,7 @@ class ChatsTest(CodexBase):
         self.assertEqual(self.sb.codex_rows(NOW + 900, alive=set(), procs=self.procs(), up=9e6)[0]['status'], 'busy')  # not known
         self.assertEqual(self.sb.codex_rows(NOW + 900, alive=set(), procs=self.procs(), up=300)[0]['status'], 'stopped')  # a restart
 
+    @unittest.skipIf(os.name == 'nt', 'uses tmux; Windows has a terminal of its own (test_codex_windows)')
     def test_a_terminal_chat_whose_program_is_gone_can_be_resumed(self):
         self.add()
         (self.chome('personal') / 'signed-in-marker').write_text('')
@@ -1726,6 +1830,7 @@ class ChatsTest(CodexBase):
         self.assertEqual(self.sb.rpc_codex('stop', {'sid': SID_X}, NOW + 20, self.sb.codex_find(SID_X), runner=self.run)['note'], 'not running')
         self.assertTrue(self.sb.rpc_codex('resume', {'sid': SID_X}, NOW + 20, self.sb.codex_find(SID_X), runner=self.run)['ok'])
 
+    @unittest.skipIf(os.name == 'nt', 'uses tmux; Windows has a terminal of its own (test_codex_windows)')
     def test_a_chat_that_ran_here_and_is_open_in_a_terminal_now(self):
         """Resumed by Switchboard, ended, then opened again with `codex resume` in the user's own terminal."""
         self.add()
@@ -1774,6 +1879,7 @@ class ChatsTest(CodexBase):
         self.assertTrue(rpc('resume', NOW + 8)['ok'])
         self.assertEqual(rows(NOW + 9)[0][1:], ('background', 'idle'))
 
+    @unittest.skipIf(os.name == 'nt', 'uses tmux; Windows has a terminal of its own (test_codex_windows)')
     def test_only_a_codex_that_runs_there_makes_an_ended_chat_open(self):
         """Anything else, also when nobody can tell, leaves the chat stopped, so that it can be resumed."""
         self.add()
@@ -1873,6 +1979,7 @@ class ChatsTest(CodexBase):
         self.assertEqual({a for c in calls for a in c if a.endswith('-session') or a.endswith('-sessions')}, {'list-sessions'})
         self.assertEqual(len(self.sb.codex_runs()), 1)
 
+    @unittest.skipIf(os.name == 'nt', 'uses tmux; Windows has a terminal of its own (test_codex_windows)')
     def test_what_tmux_says_when_nothing_runs(self):
         def said(rc, err, out=''):
             class R:
@@ -2650,6 +2757,35 @@ class ServerCodexTest(unittest.TestCase):
                 return sent[-1]
             threading.Event().wait(0.02)
         self.fail('no start went out')
+
+    def test_auto_accepts_only_windows_helpers_that_support_codex(self):
+        auto = self.app.feat.auto
+        machine = dict(name='desk', os='windows', online=True, features=['codex'],
+                       accounts=[dict(id='personal', agent='codex')])
+        with mock.patch.object(auto, 'caps', return_value={'repos': ['proj']}), \
+                mock.patch.object(self.app.fleet, 'snapshot', return_value={'machines': [machine]}):
+            with self.assertRaisesRegex(server.HttpError, 'Auto'):
+                auto.route('hello', 'proj', account='personal', codex=True)
+            machine['features'].append('codex_windows')
+            pick = auto.route('hello', 'proj', account='personal', codex=True)
+            self.assertEqual(pick['machine'], 'desk')
+
+    def test_auto_stays_on_the_codex_account(self):
+        with mock.patch.object(self.app.feat.auto, 'caps', return_value={'repos': ['proj']}), \
+                mock.patch.object(self.app.feat.auto, 'ask_claude') as other:
+            self.app.post('/api/new', {'machine': 'auto', 'account': 'personal', 'agent': 'codex', 'folder': 'proj', 'prompt': 'hi'})
+            sent = self.wait_start()
+            self.assertEqual((sent['agent'], sent['account'], sent['folder']), ('codex', 'personal', 'proj'))
+            other.assert_not_called()
+
+    def test_windows_codex_requires_the_new_helper(self):
+        with mock.patch.object(self.app, '_os', return_value='windows'):
+            req = {'machine': 'desk', 'folder': 'proj', 'agent': 'codex', 'prompt': 'hi'}
+            with self.assertRaisesRegex(server.HttpError, 'Update Switchboard'):
+                self.app.post('/api/new', req)
+            self.f.state['desk']['features'] = ['accounts', 'codex', 'codex_windows', 'flags']
+            self.assertTrue(self.app.post('/api/new', req)['ok'])
+            self.assertEqual(self.wait_start()['agent'], 'codex')
 
     def test_new_with_codex_options(self):
         r = self.app.post('/api/new', {'machine': 'desk', 'folder': 'proj', 'agent': 'codex', 'model': 'gpt-5.5-codex',

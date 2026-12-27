@@ -1,8 +1,7 @@
 //! The New sheet's account switcher: one button that says which account and model the chat starts on ("Work, Opus
 //! 5.5"), and a two-pane menu under it. Accounts on the left, grouped by agent, each with its week; the model and
 //! effort for the picked account on the right. A folder tied to an account opens on it, with a lock and a line
-//! saying a different pick is for this chat only. With only the default account the sheet keeps its plain Model
-//! menu.
+//! saying a different pick is for this chat only.
 
 use gpui::{
     AnyElement, App, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -15,19 +14,37 @@ use sb_core::setup::{CodexThere, codex_there};
 use super::NewSheet;
 use crate::acct_ui as au;
 use crate::modelcard::with_card;
+use crate::modelswitch::{effort_buttons, model_button};
 use crate::theme::Theme;
 use crate::ui;
 
 const ID: &str = "nw-acct";
 
-/// Codex's reasoning efforts, as the switcher offers them ("" is the account's own default).
-/// Only a stand-in until the account's Codex lists its models with their levels.
-const CODEX_EFFORTS: [(&str, &str); 5] =
-    [("", "Default"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra high")];
-
 impl NewSheet {
-    fn all_accounts(&self, cx: &App) -> Vec<Account> {
-        self.app.read(cx).accounts()
+    pub(super) fn all_accounts(&self, cx: &App) -> Vec<Account> {
+        let app = self.app.read(cx);
+        let mut accounts = app.accounts();
+        if self.is_auto() {
+            for a in accounts.iter_mut().filter(|a| a.agent == Agent::Codex) {
+                a.model_rows.clear();
+                a.models.clear();
+            }
+        } else if let Some(machine) = app.snap.machine(&self.machine) {
+            for a in accounts.iter_mut().filter(|a| a.agent == Agent::Codex || a.metered) {
+                a.model_rows = machine
+                    .accounts
+                    .iter()
+                    .find(|row| row.id == a.id)
+                    .map(|row| row.models.clone())
+                    .unwrap_or_default();
+                a.models = a
+                    .model_rows
+                    .iter()
+                    .map(|m| (m.id.clone(), m.label.clone().unwrap_or_else(|| m.id.clone())))
+                    .collect();
+            }
+        }
+        accounts
     }
 
     /// The picked folder as a full path, for matching it against the folders accounts are tied to.
@@ -54,7 +71,7 @@ impl NewSheet {
 
     /// The account the chat starts on: the one picked here while it is still listed, else the folder's, else the
     /// default. (A pick of an account removed since gives way to the folder's tie.)
-    fn shown_account(&self, accts: &[Account], cx: &App) -> Option<Account> {
+    pub(super) fn shown_account(&self, accts: &[Account], cx: &App) -> Option<Account> {
         let folder = self.folder_path(cx);
         ac::start_account(accts, self.account.as_deref(), folder.as_deref()).cloned()
     }
@@ -174,7 +191,7 @@ impl NewSheet {
             .collect()
     }
 
-    /// Codex has no Auto: with that picked, the first computer that is on, one that may get Codex before the others.
+    /// The first computer that could install Codex.
     pub(super) fn codex_first(&self, cx: &App) -> Option<String> {
         if !self.is_auto() {
             return None;
@@ -191,19 +208,29 @@ impl NewSheet {
         if was_metered || a.metered {
             self.model = String::new();
         }
+        if a.agent == Agent::Codex && self.account.as_ref() != Some(&a.id) {
+            self.codex_model.clear();
+            self.codex_effort.clear();
+        }
         self.account = Some(a.id.clone());
         self.codex_bare = false;
         if a.metered && self.mode == "ultracode" {
             self.mode = "normal";
         }
-        if a.agent == Agent::Codex {
+        if a.agent == Agent::Codex && !self.is_auto() {
             self.load_codex_list(a, cx);
-            let ok = self.codex_machines(a, cx);
-            if !ok.contains(&self.machine)
-                && let Some(m) = ok.first().cloned().or_else(|| self.codex_first(cx))
-            {
-                self.set_machine(m, cx);
+            if self.is_auto() && self.app.read(cx).snap.auto_ready_for(Agent::Codex, Some(&a.id)) {
+                self.preview(cx);
+            } else {
+                let ok = self.codex_machines(a, cx);
+                if !ok.contains(&self.machine)
+                    && let Some(m) = ok.first().cloned().or_else(|| self.codex_first(cx))
+                {
+                    self.set_machine(m, cx);
+                }
             }
+        } else if self.is_auto() {
+            self.preview(cx);
         }
         cx.notify();
     }
@@ -236,10 +263,14 @@ impl NewSheet {
         }
         let core = self.app.read(cx).core.clone();
         let id = a.id.clone();
+        let machine = self.machine.clone();
         cx.spawn(async move |this, cx| {
-            let i2 = id.clone();
-            let res = cx.background_executor().spawn(async move { core.models_of(&i2) }).await;
+            let (i2, there) = (id.clone(), machine.clone());
+            let res = cx.background_executor().spawn(async move { core.models_of_on(&i2, &there) }).await;
             let _ = this.update(cx, |s, cx| {
+                if s.machine != machine {
+                    return;
+                }
                 // (an older server answers with Claude's for an account it doesn't know)
                 if let Some(l) = res.filter(|l| sb_core::handover::is_of(l, Agent::Codex)) {
                     s.codex_list = Some((id, l));
@@ -250,54 +281,37 @@ impl NewSheet {
         .detach();
     }
 
-    /// The effort menu for a Codex chat: the levels the picked model takes (else any of the account's models), as
-    /// Codex lists them; a stand-in before it has.
+    /// Only levels reported for this model, or for the account's default.
     fn codex_efforts(&self, a: &Account) -> Vec<(String, String)> {
         let rows = self.codex_rows(a);
+        let model = rows
+            .iter()
+            .find(|m| if self.codex_model.is_empty() { m.default == Some(true) } else { m.id == self.codex_model });
         let list = sb_core::api::ApiModels {
-            efforts: rows.iter().flat_map(|m| m.efforts.clone()).fold(Vec::new(), |mut v, e| {
-                if !v.contains(&e) {
-                    v.push(e);
-                }
-                v
-            }),
+            efforts: model.map(|m| m.efforts.clone()).unwrap_or_default(),
             models: rows,
             agent: None,
             more: Vec::new(),
         };
-        sb_core::actions::effort_choices(Some(&list), &self.codex_model, &CODEX_EFFORTS, false)
+        sb_core::actions::effort_choices(Some(&list), &self.codex_model, &[], false)
     }
 
-    /// Codex models to offer: Codex's own default, then what its Codex lists (or, before it has, the ones its chats
-    /// here have run on).
-    fn codex_models(&self, cx: &App) -> Vec<(String, String)> {
-        if let Some(a) = self.codex_account(cx) {
-            let rows = self.codex_rows(&a);
-            if !rows.is_empty() {
-                return rows
-                    .into_iter()
-                    .map(|m| {
-                        let l = if m.label.is_empty() { m.id.clone() } else { m.label.clone() };
-                        (m.id, l)
-                    })
-                    .collect();
+    pub(super) fn codex_selection_valid(&self, a: &Account) -> bool {
+        (self.codex_model.is_empty() || self.codex_rows(a).iter().any(|m| m.id == self.codex_model))
+            && self.codex_efforts(a).iter().any(|(id, _)| id == &self.codex_effort)
+    }
+
+    fn choose_model(&mut self, codex: bool, model: String, effort: String, cx: &mut Context<Self>) {
+        if codex {
+            (self.codex_model, self.codex_effort) = (model, effort);
+        } else {
+            self.model = model;
+            if !flags::effort_locked(self.mode) {
+                self.opt.effort = effort;
             }
         }
-        let mut out: Vec<String> = Vec::new();
-        for s in self.app.read(cx).snap.sessions() {
-            if s.is_codex()
-                && let Some(m) = s.flags.model.clone().filter(|m| !m.is_empty())
-                && !out.contains(&m)
-            {
-                out.push(m);
-            }
-        }
-        if !self.codex_model.is_empty() && !out.contains(&self.codex_model) {
-            out.push(self.codex_model.clone());
-        }
-        out.sort();
-        out.truncate(6);
-        out.into_iter().map(|m| (m.clone(), m)).collect()
+        self.touched = true;
+        cx.notify();
     }
 
     /// Screenshots: the switcher open, on `folder` when given (a tied one shows the lock), or with account `@id`
@@ -332,7 +346,7 @@ impl NewSheet {
         self.shown_account(&accts, cx).filter(|a| a.metered)
     }
 
-    /// The switcher in place of the Model menu, or None with only the default account.
+    /// A single picker even when there is only one account.
     pub(super) fn switcher(
         &self,
         t: &Theme,
@@ -340,9 +354,6 @@ impl NewSheet {
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let accts = self.all_accounts(cx);
-        if accts.len() < 2 {
-            return None;
-        }
         let shown = self.shown_account(&accts, cx)?;
         let tied = self.tied_account(&accts, cx);
         let lock = tied.as_deref() == Some(shown.id.as_str());
@@ -361,6 +372,9 @@ impl NewSheet {
         } else {
             sb_core::actions::model_menu_name(menu, locked_model.unwrap_or(&self.model))
         };
+        let level = if shown.agent == Agent::Codex { &self.codex_effort } else { &self.opt.effort };
+        let suffix =
+            if level.is_empty() { String::new() } else { format!(" · {}", sb_core::actions::effort_word(level)) };
         let accent = t.accent;
         let trigger = ui::focusable(div().id(ID), t)
             .h(px(32.))
@@ -384,7 +398,7 @@ impl NewSheet {
             })
             .child(au::acct_mark(t, &shown, 18.))
             .child(
-                ui::line(format!("{}, {model}", shown.name))
+                ui::line(format!("{}, {model}{suffix}", shown.name))
                     .text_size(px(13.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.ink),
@@ -426,7 +440,15 @@ impl NewSheet {
     ) -> AnyElement {
         let now = crate::state::AppState::now();
         // Left: the accounts, grouped by agent.
-        let mut left = div().flex_1().min_w_0().p(px(6.)).flex().flex_col();
+        let mut left = div()
+            .id("start-accounts")
+            .max_h(px(404.))
+            .overflow_y_scroll()
+            .flex_1()
+            .min_w_0()
+            .p(px(6.))
+            .flex()
+            .flex_col();
         for agent in Agent::SHOWN {
             let group: Vec<&Account> = accts.iter().filter(|a| a.agent == agent).collect();
             if group.is_empty() {
@@ -485,77 +507,70 @@ impl NewSheet {
         // Right: model and effort for the picked account.
         let codex = shown.agent == Agent::Codex;
         let locked = self.locked() && !codex;
-        let mut models = div().flex().flex_col();
-        if codex {
-            let codex_about: Vec<(String, sb_core::api::ApiModelAbout)> =
-                self.codex_rows(shown).into_iter().filter_map(|m| Some((m.id, m.about?))).collect();
-            for (m, label) in std::iter::once((String::new(), "Default".to_string())).chain(self.codex_models(cx)) {
-                let on = self.codex_model == m;
-                let (id, name) = (format!("sw-cm-{m}"), label.clone());
-                let about = codex_about.iter().find(|x| x.0 == m).map(|x| &x.1);
-                let row = pane_item(t, id.clone(), label, on, false).on_click(cx.listener(
-                    move |this, _: &ClickEvent, _, cx| {
-                        this.codex_model = m.clone();
-                        cx.notify();
-                    },
-                ));
-                models = models.child(with_card(row, SharedString::from(id + "-card"), &name, Agent::Codex, about));
-            }
-        }
+        let mut models = div().id("start-models").max_h(px(344.)).overflow_y_scroll().flex().flex_col();
         let metered = shown.metered && !codex;
-        if metered {
-            // One without a maker's icon keeps its room beside those that have one, so the names stay in line.
-            let makers = shown.models.iter().any(|m| crate::provider_icons::maker(&m.0, t.dark, 14.).is_some());
-            let list = std::iter::once((String::new(), "Default".to_string())).chain(shown.models.iter().cloned());
-            for (id, label) in list.take(9) {
-                let on = self.model == id;
-                let icon = crate::provider_icons::maker(&id, t.dark, 14.).map(|d| d.into_any_element());
-                let icon = icon.or_else(|| makers.then(|| div().flex_none().size(px(14.)).into_any_element()));
-                models = models.child(pane_row(t, format!("sw-am-{id}"), icon, label, on, false).on_click(
-                    cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.model = id.clone();
-                        cx.notify();
-                    }),
-                ));
+        let choices: Vec<_> = if codex {
+            let rows = self.codex_rows(shown);
+            let mut items = vec![sb_core::actions::ModelChoice { name: "Default".into(), ..Default::default() }];
+            if let Some(default) = rows.iter().find(|r| r.default == Some(true)) {
+                items[0].efforts = default.efforts.clone();
             }
-        }
-        for c in menu.iter().filter(|c| !c.more && !codex && !metered) {
-            let on = if locked { c.id == sb_core::actions::ULTRA_MODEL } else { c.id == self.model };
-            let id = c.id.clone();
-            let row = pane_item(t, format!("sw-m-{}", c.id), c.name.clone(), on, locked && !on).when(!locked, |d| {
-                d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.model = id.clone();
-                    cx.notify();
-                }))
-            });
-            let card = SharedString::from(format!("sw-m-{}-card", c.id));
-            models = models.child(with_card(row, card, &c.name, Agent::Claude, c.about.as_ref()));
-        }
-        let eff_locked = flags::effort_locked(self.mode) && !codex;
-        let mut efforts = div().flex().flex_col();
-        for (v, label) in self.codex_efforts(shown).into_iter().filter(|_| codex) {
-            let on = self.codex_effort == v;
-            efforts = efforts.child(pane_item(t, format!("sw-ce-{v}"), label, on, false).on_click(cx.listener(
-                move |this, _: &ClickEvent, _, cx| {
-                    this.codex_effort = v.clone();
-                    cx.notify();
-                },
-            )));
-        }
-        for (v, label) in self.effort_menu(cx).into_iter().filter(|_| !codex) {
-            let on = self.opt.effort == v;
-            efforts =
-                efforts.child(pane_item(t, format!("sw-e-{v}"), label, on, eff_locked && !on).when(!eff_locked, |d| {
+            let list = sb_core::api::ApiModels { models: rows, agent: Some("codex".into()), ..Default::default() };
+            items.extend(sb_core::handover::listed(Agent::Codex, &list));
+            items
+        } else if metered {
+            std::iter::once((String::new(), "Default".to_string()))
+                .chain(shown.models.iter().cloned())
+                .map(|(id, name)| sb_core::actions::ModelChoice { id, name, ..Default::default() })
+                .collect()
+        } else {
+            menu.to_vec()
+        };
+        for (i, c) in choices.iter().enumerate() {
+            let on = if codex {
+                self.codex_model == c.id
+            } else if locked {
+                c.id == sb_core::actions::ULTRA_MODEL
+            } else {
+                c.id == self.model
+            };
+            let id = SharedString::from(format!("start-model-{i}"));
+            let model = c.id.clone();
+            let row = model_button(t, id.clone(), &c.name, on, false)
+                .flex_none()
+                .when(locked && !on, |d| d.opacity(ui::OFF))
+                .when(!locked, |d| {
                     d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.opt.effort = v.clone();
-                        this.touched = true;
-                        cx.notify();
+                        this.choose_model(codex, model.clone(), String::new(), cx);
                     }))
-                }));
+                });
+            models = models.child(with_card(
+                row,
+                SharedString::from(format!("{id}-card")),
+                &c.name,
+                shown.agent,
+                c.about.as_ref(),
+            ));
+            if !c.efforts.is_empty() {
+                let model = c.id.clone();
+                let cur = if codex { &self.codex_effort } else { &self.opt.effort };
+                let buttons = effort_buttons(
+                    t,
+                    cx,
+                    &id,
+                    &c.name,
+                    &c.efforts,
+                    on.then_some(cur.as_str()),
+                    !codex && flags::effort_locked(self.mode),
+                    || None,
+                    move |this, level, cx| this.choose_model(codex, model.clone(), level, cx),
+                );
+                models = models.child(buttons.flex_none());
+            }
         }
         let right = div()
             .flex_none()
-            .w(px(200.))
+            .w(px(276.))
             .p(px(6.))
             .border_l_1()
             .border_color(t.line)
@@ -567,10 +582,8 @@ impl NewSheet {
                 ui::wrap(n).px(px(8.)).pb(px(4.)).text_size(px(11.5)).line_height(relative(1.35)).text_color(t.dim)
             }))
             .child(models)
-            .child(pane_head(t, "Effort".into()))
-            .child(efforts)
             .child(
-                ui::wrap("Model and effort never change the account.")
+                ui::wrap("Choose a model for default effort, or choose an effort below it.")
                     .px(px(8.))
                     .pt(px(8.))
                     .text_size(px(11.5))
@@ -727,40 +740,4 @@ fn pane_head(t: &Theme, text: String) -> impl IntoElement {
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(t.dim)
         .child(text)
-}
-
-fn pane_item(t: &Theme, id: String, label: String, on: bool, off: bool) -> gpui::Stateful<gpui::Div> {
-    pane_row(t, id, None, label, on, off)
-}
-
-fn pane_row(
-    t: &Theme,
-    id: String,
-    icon: Option<AnyElement>,
-    label: String,
-    on: bool,
-    off: bool,
-) -> gpui::Stateful<gpui::Div> {
-    let hover = t.hover;
-    div()
-        .id(SharedString::from(id))
-        .h(px(28.))
-        .px(px(8.))
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .rounded(px(ui::R_ITEM))
-        .text_size(px(12.5))
-        .text_color(if off {
-            t.faint
-        } else if on {
-            t.ink
-        } else {
-            t.ink2
-        })
-        .when(on, |d| d.font_weight(FontWeight::SEMIBOLD))
-        .when(!off, |d| d.cursor_pointer().hover(move |s| s.bg(hover)))
-        .children(icon)
-        .child(ui::line(label).flex_1())
-        .child(div().flex_none().w(px(13.)).when(on, |d| d.child(ui::icon("check", 12., t.accent))))
 }

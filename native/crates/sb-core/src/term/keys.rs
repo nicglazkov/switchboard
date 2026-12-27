@@ -246,6 +246,19 @@ pub fn is_command(text: &str) -> bool {
     text.trim_start_matches(unseen).starts_with('!')
 }
 
+/// A single input for a live chat. No control keys or shell commands from the message box.
+pub fn chat_input(text: &str) -> Option<Vec<u8>> {
+    if text.trim().is_empty()
+        || is_command(text.trim_start())
+        || text.chars().any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+    {
+        return None;
+    }
+    let mut bytes = paste(text, true);
+    bytes.push(b'\r');
+    Some(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,6 +396,15 @@ mod tests {
         assert_eq!(k("/"), None);
         assert_eq!(encode("c", Mods { platform: true, ..Mods::NONE }, false), None);
         assert_eq!(encode("enter", Mods { platform: true, ..Mods::NONE }, false), None);
+    }
+
+    #[test]
+    fn a_chat_message_is_one_paste_with_one_return() {
+        assert_eq!(chat_input("one\ntwo").unwrap(), b"\x1b[200~one\rtwo\x1b[201~\r");
+        assert!(chat_input("/help").is_some());
+        for text in ["", " !command", "\u{200b}!command", "\x1b[201~", "a\x03"] {
+            assert!(chat_input(text).is_none());
+        }
     }
 
     #[test]

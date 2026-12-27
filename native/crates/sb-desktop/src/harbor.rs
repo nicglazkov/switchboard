@@ -349,7 +349,18 @@ impl HarborView {
             }
         }
         let hot = focused.or(self.under.as_ref()).or(self.pick.as_ref()).cloned();
-        let next = for_scene(&self.model, hot, dark, sb_core::fmt::month(now));
+        let pref_season = {
+            let st = &self.app.read(cx).settings;
+            crate::theme::active_season(st, now).map(crate::theme::Season::to_scene)
+        };
+        let mut next = for_scene(&self.model, hot, dark, sb_core::fmt::month(now));
+        if let Some(s) = pref_season {
+            next.season = s;
+        } else if crate::theme::SeasonPref::parse(self.app.read(cx).settings.season_theme.as_deref())
+            == crate::theme::SeasonPref::Off
+        {
+            next.season = Season::Summer;
+        }
         if self.told.as_ref() != Some(&next) {
             if let Some(s) = &self.stage {
                 s.set(next.clone());
@@ -1011,6 +1022,9 @@ impl BoardView {
 
     /// Makes or drops the harbor, by what's on the screen. From render, before anything is drawn.
     pub fn harbor_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay.is_none() && self.pier.quick.as_ref().is_some_and(|(q, _)| q.read(cx).trust_open()) {
+            self.quick_whole(window, cx);
+        }
         if !self.harbor_shows(cx) {
             self.pier.view = None;
             return;
@@ -1205,7 +1219,10 @@ impl BoardView {
 
     /// A New sheet is about to open beside the box. True: the box became it. A box that's sending stays as it is.
     pub fn quick_yields(&mut self, any_machine: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some((q, _)) = self.pier.quick.as_ref().filter(|(q, _)| !q.read(cx).is_sending()) else { return false };
+        let Some((q, _)) = self.pier.quick.as_ref() else { return false };
+        if q.read(cx).is_sending() {
+            return true;
+        }
         if any_machine {
             self.quick_whole(window, cx);
             return true;
@@ -1213,6 +1230,73 @@ impl BoardView {
         q.update(cx, |q, cx| q.flush_draft(cx));
         self.pier.quick = None;
         false
+    }
+
+    pub fn quick_page(&self, c: &Ctx) -> AnyElement {
+        let t = c.t;
+        let mut panel = div()
+            .w_full()
+            .max_w(px(680.))
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(ui::wrap("Start a chat").text_size(px(26.)).font_weight(FontWeight::BOLD).text_color(t.ink));
+        if let Some((sheet, _)) = &self.pier.quick {
+            panel =
+                panel.child(sheet.clone()).child(ui::line_btn(&t, "quick-back", 32.).child("Back to board").on_click(
+                    c.cx.listener(|v, _: &ClickEvent, window, cx| {
+                        if let Some((q, _)) = &v.pier.quick {
+                            if q.read(cx).is_sending() {
+                                return;
+                            }
+                            q.update(cx, |s, cx| s.flush_draft(cx));
+                        }
+                        v.pier.quick = None;
+                        window.focus(&v.focus, cx);
+                        cx.notify();
+                    }),
+                ));
+        } else {
+            panel = panel.child(
+                ui::line_btn(&t, "quick-empty", 88.)
+                    .child(QUICK_ASK)
+                    .on_drop(c.cx.listener(|v, paths: &gpui::ExternalPaths, window, cx| {
+                        v.open_quick(window, cx);
+                        if let Some((q, _)) = &v.pier.quick {
+                            q.update(cx, |s, cx| s.attach_quick(paths.paths().to_vec(), None, window, cx));
+                        }
+                    }))
+                    .on_click(c.cx.listener(|v, _: &ClickEvent, window, cx| v.open_quick(window, cx))),
+            );
+        }
+        for s in c
+            .app
+            .snap
+            .sessions()
+            .into_iter()
+            .filter(|s| matches!(s.lamp(c.now), sb_core::Lamp::Wait | sb_core::Lamp::Held))
+            .take(5)
+        {
+            let key = s.key.clone();
+            panel = panel.child(
+                ui::line_btn(&t, SharedString::from(format!("quick-{key}")), 36.)
+                    .child(ui::line(format!("Needs you · {} · {}", s.title, s.machine_label)))
+                    .on_click(c.cx.listener(move |v, _: &ClickEvent, _, cx| v.open_terminal(key.clone(), false, cx))),
+            );
+        }
+        div()
+            .id("quick-page")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .items_center()
+            .p(px(24.))
+            .child(div().flex_1())
+            .child(panel.flex_none())
+            .child(div().flex_1())
+            .into_any_element()
     }
 
     pub fn harbor_screen(&self, c: &Ctx, bar: AnyElement) -> AnyElement {

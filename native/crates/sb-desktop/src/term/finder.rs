@@ -158,7 +158,7 @@ impl TermTab {
     /// The page this tab shows in place of its terminal, when there is a conversation on it.
     fn find_page(&self, cx: &gpui::App) -> Option<Entity<ChatPage>> {
         let asleep = || self.asleep.shown_page().filter(|p| self.sleeping() && !p.read(cx).unread());
-        self.page.clone().or_else(asleep)
+        self.visible_page().or_else(asleep)
     }
 
     /// Whose transcript has what the terminal hasn't. None: a shell, or a sign-in.

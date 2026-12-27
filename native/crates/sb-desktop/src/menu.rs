@@ -24,6 +24,7 @@ fn keycap(k: &str) -> Option<&'static str> {
 }
 
 enum Item {
+    Master(String),
     Act(ActionId),
     To(String),
 }
@@ -68,6 +69,18 @@ impl BoardView {
         // Where its terminal opens comes first (a tab, a window, a floating sheet), then the rest.
         let places = (s.background() || !s.alive) && !c.app.snap.machine(&s.machine).is_some_and(|m| m.is_offline());
         let mut rows: Vec<Row> = Vec::new();
+        if let Some(j) = c.app.snap.master_jobs.iter().find(|j| j.master.matches(key)) {
+            rows.push(Row {
+                item: Item::Master(j.id.clone()),
+                title: "Open job".into(),
+                icon: "list".into(),
+                cap: None,
+                disabled: false,
+                danger: false,
+                thread: false,
+                cost: None,
+            });
+        }
         for a in acts::for_session(s, &c.app.snap, c.now) {
             if places && matches!(a.id, ActionId::Terminal | ActionId::ResumeOpen) {
                 continue;
@@ -182,7 +195,7 @@ impl BoardView {
             let k = key.clone();
             let icon_el = match &item {
                 Item::To(m) => ui::machine_icon(m, 15., ic),
-                Item::Act(_) => ui::icon(&icon, 15., ic),
+                Item::Master(_) | Item::Act(_) => ui::icon(&icon, 15., ic),
             };
             menu = menu.child(
                 div()
@@ -200,7 +213,7 @@ impl BoardView {
                     .child(ui::line(title).flex_1())
                     .when_some(cost, |d, c| d.child(div().flex_none().text_size(px(12.)).text_color(t.faint).child(c)))
                     .when_some(cap, |d, k| d.child(ui::kbd(&t, k)))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         if disabled {
                             return;
                         }
@@ -210,6 +223,7 @@ impl BoardView {
                                 let (k, to) = (k.clone(), to.clone());
                                 this.app.update(cx, |s, cx| s.continue_on(&k, &to, cx));
                             }
+                            Item::Master(id) => this.open_master(id.clone(), window, cx),
                             Item::Act(id) => this.run_action(*id, k.clone(), cx),
                         }
                         cx.notify();

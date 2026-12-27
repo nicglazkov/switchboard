@@ -199,14 +199,25 @@ async fn devices_remove(State(k): State<Arc<Shared>>, bytes: axum::body::Bytes) 
     }
 }
 
+async fn connection(State(k): State<Arc<Shared>>) -> Response {
+    answer(k.connection())
+}
+
 async fn relay(State(k): State<Arc<Shared>>, bytes: axum::body::Bytes) -> Response {
     let v = match body(&bytes) {
         Ok(v) => v,
         Err(r) => return *r,
     };
     let url = v["url"].as_str().map(str::trim).filter(|u| !u.is_empty());
-    match k.set_relay(url) {
-        Ok(()) => answer(json!({"ok": true, "relay": url})),
+    if !v.get("url").is_some_and(|u| u.is_string() || u.is_null()) {
+        return refuse(StatusCode::BAD_REQUEST, "Choose a connection method.");
+    }
+    match k.change_connection(url).await {
+        Ok(()) => {
+            let mut state = k.connection();
+            state["relay"] = state["url"].clone();
+            answer(state)
+        }
         Err(e) => refuse(StatusCode::BAD_REQUEST, e),
     }
 }
@@ -248,6 +259,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/pair/join", post(pair_join))
         .route("/devices", get(devices))
         .route("/devices/remove", post(devices_remove))
+        .route("/connection", get(connection))
         .route("/relay", post(relay))
         .route("/home/status", get(home_status))
         .route("/home/move", post(home_move))

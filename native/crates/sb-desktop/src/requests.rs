@@ -80,6 +80,14 @@ impl AppState {
         matches!(self.stand(s), Stand::Other).then(|| s.ask_now(now)).flatten()
     }
 
+    pub(crate) fn request_click(&self, ev: &ClickEvent) -> bool {
+        !self.requests.quiet.dead(Some(ev))
+    }
+
+    pub(crate) fn request_status(&self, id: &str) -> Option<&Sent> {
+        self.requests.sent.get(id)
+    }
+
     /// The whole text of a request, once it was read.
     pub fn request_text(&self, id: &str) -> Option<&ApiRequest> {
         self.requests.full.get(id)
@@ -168,6 +176,8 @@ impl AppState {
         let id = seen.id.clone();
         if self.requests.quiet.dead(None)
             || matches!(self.requests.sent.get(&id), Some(Sent::Going | Sent::Done))
+            // An answer to a closed question can turn into a new message on the server.
+            || (self.requests.sent.get(&id) == Some(&Sent::Unsure) && reply.has_text())
             || !seen.fits(&reply)
             || self.needs_home(cx)
         {
@@ -200,11 +210,11 @@ impl AppState {
 /// What is picked and typed for one request, in the window that shows the details. Text fields belong to a window; what
 /// was typed moves along.
 pub struct RequestForm {
-    id: String,
+    pub(crate) id: String,
     win: WindowId,
-    picks: Vec<Vec<usize>>,
-    typed: Vec<Entity<InputState>>,
-    say: Entity<InputState>,
+    pub(crate) picks: Vec<Vec<usize>>,
+    pub(crate) typed: Vec<Entity<InputState>>,
+    pub(crate) say: Entity<InputState>,
     _subs: Vec<Subscription>,
 }
 
@@ -248,37 +258,7 @@ impl BoardView {
             }
             return;
         };
-        let win = window.window_handle().window_id();
-        if self.request.as_ref().is_some_and(|f| f.id == r.id && f.win == win) {
-            return;
-        }
-        let carry = self.request.take().filter(|f| f.id == r.id);
-        let mut subs = Vec::new();
-        let mut make = |text: String, hint: &'static str, cx: &mut Context<Self>| {
-            let e = cx.new(|cx| InputState::new(window, cx).placeholder(hint));
-            if !text.is_empty() {
-                e.update(cx, |n, cx| n.set_value(text, window, cx));
-            }
-            subs.push(cx.subscribe_in(&e, window, |this, _, ev: &InputEvent, _, cx| this.ask_event(ev, cx)));
-            e
-        };
-        let old = |e: Option<&Entity<InputState>>, cx: &Context<Self>| {
-            e.map(|e| e.read(cx).value().to_string()).unwrap_or_default()
-        };
-        let mut typed = Vec::new();
-        for (i, q) in r.questions.iter().enumerate() {
-            let was = old(carry.as_ref().and_then(|f| f.typed.get(i)), cx);
-            typed.push(make(
-                was,
-                if q.multi == Some(true) { "Add another answer" } else { "Type your own answer" },
-                cx,
-            ));
-        }
-        let was = old(carry.as_ref().map(|f| &f.say), cx);
-        let say = make(was, "Tell the agent what to do instead (optional)", cx);
-        self.ask_focus = false;
-        let picks = carry.map_or_else(|| vec![Vec::new(); r.questions.len()], |f| f.picks);
-        self.request = Some(RequestForm { id: r.id, win, picks, typed, say, _subs: subs });
+        self.prepare_form(r, window, cx);
     }
 
     /// One button of a request. Its id has the request's, so a press that began on another one's button is no click here.
@@ -295,7 +275,11 @@ impl BoardView {
     ) -> AnyElement {
         let t = c.t;
         let going = c.app.requests.sent.get(&r.id) == Some(&Sent::Going);
-        let off = going || reply.is_none() || c.app.away().is_some();
+        let unsure = c.app.requests.sent.get(&r.id) == Some(&Sent::Unsure);
+        let off = going
+            || reply.is_none()
+            || c.app.away().is_some()
+            || (unsure && reply.as_ref().is_some_and(Reply::has_text));
         let (key, seen) = (s.key.clone(), r.clone());
         btn(&t, SharedString::from(format!("req-{}-{at}-{}", choice.key(), r.id)), false, false)
             .when(at == "b", |d| d.min_h(px(28.)).py(px(3.)).text_size(px(12.5)))
@@ -321,10 +305,7 @@ impl BoardView {
         let (text, bad) = match c.app.requests.sent.get(&r.id)? {
             Sent::Going => ("Sending your answer".to_string(), false),
             Sent::Done => return None,
-            Sent::Unsure => (
-                "Switchboard couldn't confirm your answer. You can send the same answer again. It will only count once.".to_string(),
-                true,
-            ),
+            Sent::Unsure => ("Not sure your answer arrived. Check Terminal before answering again.".to_string(), true),
             Sent::Refused(why) => (why.clone(), true),
         };
         Some(small(&t, text).when(bad, |d| d.text_color(t.bad)).into_any_element())
@@ -518,7 +499,7 @@ impl BoardView {
         let form = self.request.as_ref().filter(|f| f.id == r.id && full.is_some());
         if let Some(f) = form {
             for (qi, _) in r.questions.iter().enumerate() {
-                card = card.child(self.question(c, r, f, qi));
+                card = card.child(self.question(c.t, c.cx, r, f, qi));
             }
         }
         let offers = r.offers();
@@ -544,9 +525,7 @@ impl BoardView {
                     let typed: Vec<String> = f.typed.iter().map(|e| e.read(c.cx).value().to_string()).collect();
                     r.answered(&f.picks, &typed)
                 }),
-                x if words.is_empty() => Some(Reply::just(*x)),
-                x if no(x) => Some(Reply { message: Some(words.clone()), ..Reply::just(*x) }).filter(|y| r.fits(y)),
-                _ => None,
+                x => r.with_note(*x, &words),
             };
             let n = r.questions.len();
             let word = if *x == Choice::Answer && n > 1 { format!("Send {n} answers") } else { x.label().to_string() };
@@ -565,13 +544,56 @@ impl BoardView {
                 .into_any_element(),
         )
     }
+}
+
+pub(crate) trait HasRequest: Sized + 'static {
+    fn form(&mut self) -> &mut Option<RequestForm>;
+
+    fn form_event(&mut self, _: &InputEvent, cx: &mut Context<Self>) {
+        cx.notify();
+    }
+
+    fn reset_form_focus(&mut self) {}
+
+    fn prepare_form(&mut self, r: ApiRequest, window: &mut Window, cx: &mut Context<Self>) {
+        let win = window.window_handle().window_id();
+        if self.form().as_ref().is_some_and(|f| f.id == r.id && f.win == win) {
+            return;
+        }
+        let carry = self.form().take().filter(|f| f.id == r.id);
+        let mut subs = Vec::new();
+        let mut make = |text: String, hint: &'static str, cx: &mut Context<Self>| {
+            let e = cx.new(|cx| InputState::new(window, cx).placeholder(hint));
+            if !text.is_empty() {
+                e.update(cx, |n, cx| n.set_value(text, window, cx));
+            }
+            subs.push(cx.subscribe_in(&e, window, |this, _, ev: &InputEvent, _, cx| this.form_event(ev, cx)));
+            e
+        };
+        let old = |e: Option<&Entity<InputState>>, cx: &Context<Self>| {
+            e.map(|e| e.read(cx).value().to_string()).unwrap_or_default()
+        };
+        let mut typed = Vec::new();
+        for (i, q) in r.questions.iter().enumerate() {
+            let was = old(carry.as_ref().and_then(|f| f.typed.get(i)), cx);
+            typed.push(make(
+                was,
+                if q.multi == Some(true) { "Add another answer" } else { "Type your own answer" },
+                cx,
+            ));
+        }
+        let was = old(carry.as_ref().map(|f| &f.say), cx);
+        let say = make(was, "Tell the agent what to do instead (optional)", cx);
+        self.reset_form_focus();
+        let picks = carry.map_or_else(|| vec![Vec::new(); r.questions.len()], |f| f.picks);
+        *self.form() = Some(RequestForm { id: r.id, win, picks, typed, say, _subs: subs });
+    }
 
     /// One question with its options, and the box for an answer of one's own.
-    fn question(&self, c: &Ctx, r: &ApiRequest, f: &RequestForm, qi: usize) -> gpui::Div {
-        let t = c.t;
+    fn question(&self, t: Theme, cx: &Context<Self>, r: &ApiRequest, f: &RequestForm, qi: usize) -> gpui::Div {
         let q = &r.questions[qi];
         let multi = q.multi == Some(true);
-        let own = f.typed.get(qi).map(|e| e.read(c.cx).value().to_string()).unwrap_or_default();
+        let own = f.typed.get(qi).map(|e| e.read(cx).value().to_string()).unwrap_or_default();
         let mut opts = div().w_full().min_w_0().flex().flex_col().gap(px(6.));
         for (oi, o) in q.options.iter().enumerate() {
             // (words typed take the place of a single pick, and that shows)
@@ -591,8 +613,8 @@ impl BoardView {
                         ),
                     )
                     .when(on, |d| d.child(ui::icon("check", 13., t.accent)))
-                    .on_click(c.cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        let Some(f) = this.request.as_mut().filter(|f| f.id == id) else { return };
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        let Some(f) = this.form().as_mut().filter(|f| f.id == id) else { return };
                         let p = &mut f.picks[qi];
                         if multi {
                             if p.contains(&oi) { p.retain(|x| *x != oi) } else { p.push(oi) }
@@ -613,6 +635,20 @@ impl BoardView {
             .child(opts)
             .children(f.typed.get(qi).map(|e| field(&t, e)))
             .when(own.chars().count() > request::SAY_MAX, |d| d.child(small(&t, request::TOO_LONG).text_color(t.bad)))
+    }
+}
+
+impl HasRequest for BoardView {
+    fn form(&mut self) -> &mut Option<RequestForm> {
+        &mut self.request
+    }
+
+    fn form_event(&mut self, ev: &InputEvent, cx: &mut Context<Self>) {
+        self.ask_event(ev, cx);
+    }
+
+    fn reset_form_focus(&mut self) {
+        self.ask_focus = false;
     }
 }
 

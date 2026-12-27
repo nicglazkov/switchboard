@@ -62,7 +62,7 @@ DAY_TZ = server_tz()
 NAME_RE = re.compile(r'[a-z0-9]{1,32}')
 LABEL_RE = re.compile(r"[^\x00-\x1f<>]{1,40}")
 OSES = ('mac', 'windows', 'linux')
-FORMS = ('laptop', 'desktop')
+FORMS = ('laptop', 'desktop', 'mini', 'server')
 MACHINES_MAX = 32
 
 
@@ -116,8 +116,12 @@ def clean_machine(m):
     label = m.get('label') if isinstance(m.get('label'), str) and LABEL_RE.fullmatch(m['label'].strip() or '\x00') else None
     out = {'name': m['name'], 'label': (label or m['name']).strip(), 'target': m['target'],
            'os': m.get('os') if m.get('os') in OSES else ''}
+    if m.get('keep_awake') is True:
+        out['keep_awake'] = True
     if m.get('form') in FORMS:
         out['form'] = m['form']
+        if m.get('manual_form') is True:
+            out['manual_form'] = True
     if isinstance(m.get('root'), str) and 0 < len(m['root']) <= 400 and '\x00' not in m['root']:
         out['root'] = m['root']
     if isinstance(m.get('roam'), bool):  # may chats start anywhere in home, or only in the Claude folder. Missing: nobody chose it on this server
@@ -518,7 +522,7 @@ class Fleet:
     @staticmethod
     def _blank():
         return {'online': None, 'error': None, 'sessions': [], 'replaced': [], 'limits': None, 'account': None, 'updated': None, 'as_of': None, 'skew': 0.0, 'root': None,
-                'launcher': None, 'mem': None, 'features': [], 'versions': None, 'models': None, 'setup': [], 'root_set': None, 'root_suggest': None, 'agents_ok': True, 'boot': None, 'accounts': []}
+                'launcher': None, 'mem': None, 'disk': None, 'features': [], 'versions': None, 'models': None, 'setup': [], 'root_set': None, 'root_suggest': None, 'agents_ok': True, 'boot': None, 'accounts': []}
 
     def config(self):
         """The machine list as saved: in order, without what the machines report."""
@@ -575,6 +579,26 @@ class Fleet:
         if save:
             self._saved()
         return True
+
+    def restore_label(self, name, current, previous):
+        if not isinstance(previous, str) or not LABEL_RE.fullmatch(previous):
+            raise FleetError('The previous name is unavailable.')
+        with self.lock:
+            row = self.machines.get(name)
+            if not row or row.get('label') not in (current, previous):
+                raise FleetError('This computer was renamed elsewhere.')
+            self.machines = dict(self.machines, **{name: dict(row, label=previous)})
+        self._saved()
+
+    def set_awake(self, name, on):
+        if type(on) is not bool:
+            raise FleetError('Choose on or off.')
+        return self._edit(name, keep_awake=on)
+
+    def set_form(self, name, form):
+        if form not in (*FORMS, 'auto'):
+            raise FleetError('Choose a kind of computer.')
+        return self._edit(name, form=None if form == 'auto' else form, manual_form=form != 'auto')
 
     def rename(self, name, label):
         label = label.strip() if isinstance(label, str) else ''
@@ -666,6 +690,10 @@ class Fleet:
             old = self.machines.get(name)
             if old is None:
                 return False
+            if old.get('manual_form'):
+                info.pop('form', None)
+            elif 'device' in r and 'form' not in info and old.get('form'):
+                info['form'] = None
             # an agent from before fleet.json says nothing of where its folder came from: the folder it uses is it
             if not old.get('root') and isinstance(r.get('root'), str) and r['root'] and r.get('root_set') is not False:
                 info['root'] = r['root']
@@ -680,11 +708,20 @@ class Fleet:
         """The poll. It tells the agent the name the server knows it by, its folder and where to report, so nothing
         about a machine has to be set up on the machine itself."""
         req = {'verb': 'list', 'as': m['name']}
+        if 'keep_awake' in m:
+            req['keep_awake'] = False
+            if m.get('keep_awake') is True:
+                with self.lock:
+                    sessions = self.state.get(m['name'], {}).get('sessions') or []
+                    working = any(self._live(m['name'], s, self.clock()).get('activity') == 'working' for s in sessions)
+                req['keep_awake'] = working or m['target'] == 'node:' + str(self.own_machine() or '')
+        if getattr(self, 'master_disk', False):
+            req['master_disk'] = True
         if m.get('root'):
             req['root'] = m['root']
         if isinstance(m.get('roam'), bool):  # nobody chose it here: the computer keeps the limit it has (#597)
             req['roam'] = m['roam']
-        req.update({k: True for k in ANSWERS if m.get(k) is True})  # a helper that isn't told so has it off
+        req.update({k: True for k in (*ANSWERS, REMOTE_RUN) if m.get(k) is True})  # a helper that isn't told so has it off
         never_ask = getattr(self, 'never_ask', None)
         sub_ask = getattr(self, 'sub_ask', None)
         if isinstance(never_ask, dict):
@@ -846,6 +883,7 @@ class Fleet:
                    'limits': r.get('limits') if isinstance(r.get('limits'), dict) else None,
                    'account': clean_account(r.get('account')),
                    'updated': time.time(), 'as_of': got, 'skew': round(got - sent, 3) if sent else 0.0, 'root': r.get('root'), 'launcher': r.get('launcher'), 'mem': r.get('mem'),
+                   'disk': r.get('disk') if isinstance(r.get('disk'), dict) else None,
                    'features': r.get('features') if isinstance(r.get('features'), list) else [], 'asked': asked,
                    'versions': r.get('versions') if isinstance(r.get('versions'), dict) else None,
                    'models': r.get('models') if isinstance(r.get('models'), dict) else None,
@@ -1074,6 +1112,11 @@ class Fleet:
         return {aid: dict({k: v for k, v in r.items() if k != 'said'}, updated=round(r['updated'] - skew, 1))
                 for aid, r in rows.items() if r} or None
 
+    def _machine_snap(self):
+        """Lightweight per-machine metadata snapshot without deriving every session (#212)."""
+        with self.lock:
+            return [dict(self.machines[n], **self.state[n], target=None) for n in self.order]
+
     def limits(self, now=None, snap=None, account=ACCOUNT_DEFAULT):
         """The plan numbers every part of the server shows and budgets by. An agent from before merged limits reports
         whichever chat redrew its status line last, so its numbers jump around under the true ones; inside one window
@@ -1081,7 +1124,7 @@ class Fleet:
         the 5 hours by their own reset times), as of the last time the machine showed any number. After a restart
         the week starts from the last sample written down (WeekHistory), so it cannot dip then either."""
         now = self.clock() if now is None else now
-        snap = [dict(m) for m in (self.snapshot()['machines'] if snap is None else snap)]
+        snap = [dict(m) for m in (self._machine_snap() if snap is None else snap)]
         if account not in (None, ACCOUNT_DEFAULT):  # another account: only its own numbers, from the machines that have it
             rows = self.account_rows(snap, account)
             if any(a.get('metered') for _, a in rows):  # an API account (Silk Compute) has no plan windows at all
@@ -1162,7 +1205,7 @@ class Fleet:
         """The account's usage report for the apps: the newest any machine has, with the machine it came from, its
         times on the server's clock, and `support` (how many machines could report one, and how many are online)
         so the apps can say why there is none. One account is assumed, as for the limits."""
-        snap = self.snapshot()['machines'] if snap is None else snap
+        snap = self._machine_snap() if snap is None else snap
         best, failed = None, None
         other = account not in (None, ACCOUNT_DEFAULT)
         if other:  # another account: the report of the machines that have it
@@ -1302,8 +1345,8 @@ class Fleet:
                 out[AGY] = ACCOUNT_EVERY if seen > at + REPLY_SLACK else ACCOUNT_IDLE
             return out or None
 
-    def summary(self):
-        snap = self.snapshot()['machines']
+    def summary(self, snap=None):
+        snap = self.snapshot()['machines'] if snap is None else snap
         if self.asked:
             self.asked(snap)
         now = self.clock()
@@ -1560,8 +1603,9 @@ NOT_WINDOWS = (OPENCODE, COPILOT)  # their chats run on macOS and Linux for now
 CAN_ANSWER = {'claude_answers': 'claude_answers', **{a['answers']: a['can_answer'] for a in ACP.values()}}
 ANSWERS = tuple(CAN_ANSWER)
 AGY_FREE = 'agy_free'  # Antigravity sub-chats start and get messages there without a question to the person. Also the helper's feature for it
+REMOTE_RUN = 'remote_run'  # Other computers' chats may run one command on a snapshot copy here. Off until turned on in Settings.
 SUB_FREE = 'sub_free'  # a helper that runs sub-chats without extra permission questions unless sub_ask is on
-GRANTS = ANSWERS + (AGY_FREE,)
+GRANTS = ANSWERS + (AGY_FREE, REMOTE_RUN)
 AGENTS_ARE = 'agent is claude, codex, antigravity, opencode or copilot'
 OPTIONS_PART = 'options_part'  # a helper that leaves the opt-in settings a poll doesn't name as they are
 AGY_FAR = "Windows doesn't let Antigravity use a sign-in over SSH. Link that computer with the Switchboard node first."  # = talk.rs NO_SIGN_IN

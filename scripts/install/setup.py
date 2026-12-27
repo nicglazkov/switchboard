@@ -283,6 +283,48 @@ class Ask:
 
 
 # ---------------------------------------------------------------- steps
+def step_connection(ask, helper=None):
+    if ask.yes:
+        return
+    if helper is None:
+        sys.path.insert(0, _server_folder('nodes.py'))
+        try:
+            import nodes as helper
+        finally:
+            sys.path.pop(0)
+    try:
+        status = helper.connection()
+    except OSError as e:
+        ask.out(f"Couldn't check the helper. {e} Choose later in Settings > Connections.")
+        return
+    ask.out('How should your devices connect? You can change this in Settings > Connections.')
+    ask.out('This applies to device keys. Your server addresses stay the same.')
+    ask.out('What is Tailscale? https://tailscale.com/docs/concepts/what-is-tailscale')
+    ask.out('Set up Tailscale: https://tailscale.com/docs/how-to/quickstart')
+    choices = [
+        ('later', 'Choose later. Keep the current connection.'),
+        ('tailscale', 'My own Tailscale. Set it up on both devices. Only Tailscale may use its relay.'),
+        ('custom', 'My own relay. Its operator sees connection details and traffic volume but cannot read chats or files.'),
+        ('same_network', 'Same network. Use a pairing link and the home address. No relay.'),
+    ]
+    if status['available']:
+        choices.append(('switchboard', 'Switchboard relay. We see device IDs, addresses, who connects, when and how much. We cannot read chats or files.'))
+    else:
+        ask.out("Switchboard relay isn't available yet. Use Tailscale or connect on the same network.")
+    while True:
+        method, label = choices[ask.choose('Connection', [label for _, label in choices])]
+        if method == 'later':
+            return
+        url = ask.line('Relay HTTPS address') if method == 'custom' else None
+        if ask.choose('Changing the relay can disconnect devices.', ['Back', 'Use ' + label.split('.')[0]]):
+            try:
+                helper.set_connection(method, url)
+                ask.out('Connection saved. Update your other devices or pair them again.')
+                return
+            except (OSError, ValueError) as e:
+                ask.out(f"Couldn't confirm the connection. {e} Check Settings > Connections.")
+
+
 def step_address(api, ask, given=None):
     ask.out('\nStep 1 of 4: the server\'s address')
     ask.out('Your phone, your browser and your other computers reach Switchboard at this address.')
@@ -715,6 +757,7 @@ def main(argv=None):
             step_folder(api, name, ask, folder or None)
         return 0
     ask.out('Switchboard setup. Press Enter to take the suggested answer in [brackets].')
+    step_connection(ask)
     address = step_address(api, ask, a.address)
     api.host = address
     if ask.yes:

@@ -809,7 +809,14 @@ pub fn status_from(answer: Result<Value, NodeError>) -> Result<NodeStatus, NodeE
 
 impl NodeControl for HttpNode {
     fn status(&self) -> Result<NodeStatus, NodeError> {
-        status_from(self.call("GET", "/status", None, QUICK_WAIT))
+        let mut n = status_from(self.call("GET", "/status", None, QUICK_WAIT))?;
+        if n.relay_source.is_none()
+            && let Ok(v) = self.call("GET", "/connection", None, QUICK_WAIT)
+        {
+            n.relay = text(&v, "url");
+            n.relay_source = text(&v, "source");
+        }
+        Ok(n)
     }
 
     fn join(&self, input: &str, name: Option<&str>, addrs: &[String], replace: bool) -> Result<Joined, NodeError> {
@@ -1221,6 +1228,16 @@ pub fn home_address(n: &NodeStatus) -> Option<String> {
     let usable = |a: &&String| {
         a.parse::<std::net::SocketAddr>().is_ok_and(|s| !s.ip().is_loopback() && !s.ip().is_unspecified())
     };
+    if n.relay_source.as_deref() == Some("tailscale")
+        && let Some(addr) = n.addrs.iter().find(|a| {
+            a.parse::<std::net::SocketAddr>().is_ok_and(|s| match s.ip() {
+                std::net::IpAddr::V4(ip) => matches!(ip.octets(), [100, 64..=127, _, _]),
+                std::net::IpAddr::V6(ip) => ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+            })
+        })
+    {
+        return Some(addr.clone());
+    }
     let v4 = n.addrs.iter().filter(usable).find(|a| a.parse::<std::net::SocketAddr>().is_ok_and(|s| s.is_ipv4()));
     v4.or_else(|| n.addrs.iter().find(usable)).cloned()
 }
@@ -1969,6 +1986,72 @@ fn left_lines(r: &Readiness, now: f64) -> Vec<String> {
         }
     }
     out
+}
+
+/// Connection choices shared by the installer, home setup and Settings.
+/// The node resolves "switchboard" itself. A build setting alone is never consent.
+pub const CONNECTIONS: [(&str, &str, &str); 4] = [
+    (
+        "tailscale",
+        "My own Tailscale",
+        "Set up Tailscale on both devices. Switchboard won't contact a relay, but Tailscale may use its own.",
+    ),
+    (
+        "switchboard",
+        "Switchboard relay",
+        "Our relay can see device IDs, addresses and timing even when devices connect directly. It sees who uses it and how much it carries, but can't read chats or files.",
+    ),
+    (
+        "custom",
+        "My own relay",
+        "Use a trusted HTTPS relay. Its operator sees connection details and traffic volume, but can't read chats or files.",
+    ),
+    (
+        "same_network",
+        "Same network",
+        "Connect directly using a pairing link and the home address. No relay is used. Away from home you need a reachable address.",
+    ),
+];
+pub const TAILSCALE_LINKS: [(&str, &str); 2] = [
+    ("What is Tailscale?", "https://tailscale.com/docs/concepts/what-is-tailscale"),
+    ("Set up Tailscale", "https://tailscale.com/docs/how-to/quickstart"),
+];
+pub const NO_RELAY: &str = "Switchboard relay isn't available yet. Use Tailscale or connect on the same network.";
+pub const CONNECTION_HINT: &str = "connection-choice.txt";
+
+pub fn offered_relay() -> Option<&'static str> {
+    option_env!("SB_RELAY_DEFAULT").map(str::trim).filter(|s| s.starts_with("https://") && s.len() > 8)
+}
+
+pub fn connection_label(n: &NodeStatus) -> &'static str {
+    match n.relay.as_deref() {
+        Some(url) if Some(url) == offered_relay() => "Switchboard relay",
+        Some(_) => "My own relay",
+        None if n.relay_source.as_deref() == Some("tailscale") => "My own Tailscale",
+        None => "Same network",
+    }
+}
+
+pub fn custom_relay(text: &str) -> Result<String, String> {
+    let url = relay_input(text)?;
+    if !url.starts_with("https://") || url.contains(['@', '?', '#']) {
+        return Err("Enter the HTTPS address of a relay you trust.".into());
+    }
+    Ok(url)
+}
+
+#[test]
+fn connection_choices_keep_direct_modes_distinct() {
+    let mut n = NodeStatus::default();
+    assert_eq!(connection_label(&n), "Same network");
+    n.relay_source = Some("tailscale".into());
+    assert_eq!(connection_label(&n), "My own Tailscale");
+    n.addrs = vec!["192.0.2.1:1".into(), "100.64.0.1:2".into()];
+    assert_eq!(home_address(&n).as_deref(), Some("100.64.0.1:2"));
+    assert!(custom_relay("").is_err());
+    assert!(custom_relay("http://relay.example").is_err());
+    assert!(custom_relay("https://name@relay.example").is_err());
+    assert_eq!(custom_relay("relay.example").unwrap(), "https://relay.example");
 }
 
 #[cfg(test)]

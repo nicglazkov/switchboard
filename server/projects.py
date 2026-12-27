@@ -140,11 +140,14 @@ class Projects:
                 self._map, self._for = out, tuple(self.app.fleet.machines)
             return self._map
 
-    def project_of(self, machine, folder):
+    def project_of(self, machine, folder, table=None):
         """The project a folder on a computer is in, itself or as part of it, or None."""
         if not isinstance(folder, str):
             return None
-        t, f = self.table(), self._fold(machine, folder.replace('\\', '/'))
+        t = self.table() if table is None else table
+        if not t:
+            return None
+        f = self._fold(machine, folder.replace('\\', '/'))
         return next((t[(machine, x)][0] for x in [f, *_above(f)] if (machine, x) in t), None)
 
     def copies(self, project):
@@ -195,9 +198,21 @@ class Projects:
                  'project': p} for x, p in now if p not in (None, project)]
 
     def decorate(self, snap):
+        t = self.table()
         for m in snap['machines']:
+            name = m['name']
             for s in m.get('sessions') or []:
-                s['project'] = self.project_of(m['name'], s.get('folder'))
+                s['project'] = self.project_of(name, s.get('folder'), table=t) if t else None
+        by_p = {}
+        for (m, _), (pid, r) in t.items():
+            folder = r.get('folder') or ''
+            name = Path(folder.replace('\\', '/')).name or folder or pid
+            row = by_p.setdefault(pid, {'id': pid, 'name': name, 'copies': []})
+            label = self.app._label(m) if hasattr(self.app, '_label') else m
+            row['copies'].append({'machine': m, 'label': label, 'folder': folder})
+        for row in by_p.values():
+            row['copies'].sort(key=lambda c: (c['label'].lower(), c['folder'].lower()))
+        snap['projects'] = sorted(by_p.values(), key=lambda p: (p['name'].lower(), p['id']))
 
     # ---- asking the computers
     def _able(self, name):
@@ -307,16 +322,23 @@ class Projects:
 
     # ---- routes
     def get(self, path, query=None):
-        return self.view() if path == '/api/projects' else None
+        if path == '/api/projects':
+            return self.view()
+        if path == '/api/projects/status':
+            pid = ((query or {}).get('project') or [''])[0]
+            return self.status(pid)
+        return None
 
     def post(self, path, body):
         """POST /api/projects: {op: 'join', projects: [keep, other, ...]}, {op: 'undo', project} (the last
         join into it), {op: 'split', project, copies: [{machine,
-        folder}]}, {op: 'apart', projects: [a, b]}, {op: 'add' | 'remove', machine, folder}, {op: 'refresh'}. Answers
-        with the projects as they are now."""
+        folder}]}, {op: 'apart', projects: [a, b]}, {op: 'add' | 'remove', machine, folder}, {op: 'refresh'},
+        {op: 'status', project}. Answers with the projects as they are now (or on-demand copy status for 'status')."""
         if path != '/api/projects':
             return None
         op = body.get('op')
+        if op == 'status':
+            return self.status(body.get('project'))
         if op in ('join', 'undo', 'apart', 'split'):
             with self.lock:
                 self._writable()
@@ -332,6 +354,49 @@ class Projects:
 
     def _bad(self, msg, code=400):
         raise self.HttpError(code, msg)
+
+    def status(self, project_id):
+        """On-demand branch, commit and uncommitted state of every copy of one project (#220).
+        Never runs in background polls; offline or unreadable copies report known=False instead of clean."""
+        if not isinstance(project_id, str) or not project_id:
+            self._bad('project is required')
+        rows = [(m, r) for (m, _), (p, r) in self.table().items() if p == project_id]
+        if not rows:
+            self._bad("That project isn't there anymore.", 404)
+        copies = []
+        for m, r in sorted(rows, key=lambda x: (x[0], x[1]['folder'])):
+            folder = r['folder']
+            st = (self.app.fleet.state.get(m) or {}) if hasattr(self.app, 'fleet') else {}
+            label = self.app._label(m) if hasattr(self.app, '_label') else m
+            if st and (st.get('online') is False or st.get('ok') is False):
+                copies.append({'machine': m, 'folder': folder, 'known': False, 'reason': f'{label} is offline right now.'})
+                continue
+            feats = st.get('features')
+            if isinstance(feats, list) and 'workspace_snap' not in feats:
+                copies.append({'machine': m, 'folder': folder, 'known': False,
+                               'reason': f'Update Switchboard on {label} to check project status.'})
+                continue
+            try:
+                got = self.app._call(m, {'verb': 'project_status', 'folder': folder}, timeout=25)
+            except Exception as e:
+                copies.append({'machine': m, 'folder': folder, 'known': False, 'reason': str(e)})
+                continue
+            if not isinstance(got, dict) or not got.get('ok'):
+                copies.append({'machine': m, 'folder': folder, 'known': False,
+                               'reason': (got or {}).get('error') or f'{label} did not answer.'})
+                continue
+            entry = {'machine': m, 'folder': folder, 'known': bool(got.get('known')), 'git': got.get('git')}
+            for k in ('branch', 'detached', 'unborn', 'commit', 'short_commit', 'dirty', 'staged', 'unstaged', 'untracked', 'ahead', 'behind', 'reason'):
+                if got.get(k) is not None:
+                    entry[k] = got[k]
+            copies.append(entry)
+        git_copies = [c for c in copies if c.get('git') is True]
+        if any(not c.get('known') for c in copies) or not git_copies or len(git_copies) != len(copies):
+            same_commit = None
+        else:
+            commits = {c.get('commit') for c in git_copies}
+            same_commit = len(commits) == 1 and None not in commits and not any(c.get('dirty') for c in git_copies)
+        return {'ok': True, 'project': project_id, 'copies': copies, 'same_commit': same_commit}
 
     def _writable(self):
         if self._shut():

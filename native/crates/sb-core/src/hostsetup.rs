@@ -13,10 +13,9 @@ use crate::api::{ApiSetupOption, ApiSetupOptions};
 use crate::firstrun::Found;
 
 /// The ports the server set up on this kind of computer listens on, or will: those in ports.json, else 8130 for the
-/// server, 8131 for the downloads for Add a machine and 8132 for the hub. A Windows one has no hub.
-pub fn ports(os: Os) -> Vec<u16> {
-    let all = crate::ports::here();
-    all[..if os == Os::Windows { 2 } else { 3 }].to_vec()
+/// server, 8131 for the downloads for Add a machine and 8132 for the hub.
+pub fn ports(_os: Os) -> Vec<u16> {
+    crate::ports::here().to_vec()
 }
 
 /// Where the installer puts the server, given the home folder (`%LOCALAPPDATA%` on Windows).
@@ -513,11 +512,7 @@ pub fn checks(os: Os, f: &Facts) -> Vec<Check> {
             key: Key::Ports,
             title: format!("Ports {all} are available"),
             mark: Mark::Ok,
-            detail: if os == Os::Windows {
-                "Switchboard uses separate ports for the server and downloads.".into()
-            } else {
-                "Switchboard uses separate ports for the server, downloads and the hub.".into()
-            },
+            detail: "Switchboard uses separate ports for the server, downloads and the hub.".into(),
         },
         Some(b) => {
             let names: Vec<String> = b.iter().map(|p| p.to_string()).collect();
@@ -839,6 +834,10 @@ impl Choices {
     }
 
     /// Whether something is picked that isn't saved.
+    pub fn changed(&self, key: &str) -> bool {
+        self.rows.iter().any(|o| o.key == key && o.on != self.saved.contains(&o.key))
+    }
+
     pub fn unsaved(&self) -> bool {
         self.rows.iter().any(|o| o.on != self.saved.contains(&o.key))
     }
@@ -888,7 +887,7 @@ impl Choices {
 const TAIL: usize = 14;
 
 /// The steps the installer takes, in its words: install-server.sh's, or on Windows install-server.ps1's (which
-/// names two of them differently and has no hub). The hub step only when there is a hub.
+/// names two of them differently and includes the hub in the server step). The hub step only when there is a hub.
 pub fn plan(os: Os, hub: bool) -> Vec<&'static str> {
     if os == Os::Windows {
         return vec!["Checking this PC", "Putting the server in place", "Downloads for adding machines", "Running it"];
@@ -1213,13 +1212,12 @@ mod tests {
         assert_eq!(p.mark, Mark::Ok);
         assert_eq!(p.title, "Switchboard is already using 8131 and 8132");
         assert_eq!(verdict(&c, true), Verdict::Go);
-        // A Windows server has no hub, so 8132 is not one of its ports.
-        assert_eq!(ports(Os::Windows), &[8130, 8131]);
+        assert_eq!(ports(Os::Windows), &crate::ports::USUAL);
         assert_eq!(ports(Os::Mac), &crate::ports::USUAL);
         let c = checks(Os::Windows, &all_good());
-        assert_eq!(c.iter().find(|c| c.key == Key::Ports).unwrap().title, "Ports 8130 and 8131 are available");
+        assert_eq!(c.iter().find(|c| c.key == Key::Ports).unwrap().title, "Ports 8130, 8131 and 8132 are available");
         let c = checks(Os::Windows, &Facts { busy: Some(vec![8131]), ..all_good() });
-        assert!(c.iter().find(|c| c.key == Key::Ports).unwrap().detail.contains("uses 8130 and 8131."));
+        assert!(c.iter().find(|c| c.key == Key::Ports).unwrap().detail.contains("uses 8130, 8131 and 8132."));
         assert!(app_dir(Os::Mac, Path::new("/Users/you")).ends_with(".local/share/switchboard/app"));
         assert!(app_dir(Os::Windows, Path::new("AppData")).ends_with("Switchboard/app"));
 

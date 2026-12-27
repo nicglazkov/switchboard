@@ -1,0 +1,112 @@
+# Master agent jobs
+
+A Claude Code or Codex master plans a job, starts workers and reviews commits. The
+server saves the job, worker launch tickets, task list, events and merge queue in
+`master_jobs.json`. Use helpers that advertise `master_pinned`.
+
+## Starting and stopping
+
+Choose a repository inside the shared folder and a local integration branch that
+is not checked out anywhere. Send a unique `request_id` of 12 to 80 letters,
+digits, underscores or hyphens. Repeat the same body and ID if the reply is lost.
+To replace a confirmed dead master, send its current `master.job` as `expected_job`.
+
+Pause blocks new launches and merges. Running workers continue. Stop cancels
+queued work and asks each computer to stop its chats. Retry after reconnecting if
+a chat or a merge is unconfirmed. Keep the folders until you have reviewed the
+work and confirmed that the chats have stopped.
+
+## Workers and questions
+
+Only the current master can use the `workers` tool with its helper grant.
+The grant assumes a trusted computer and OS account. Chats sharing that account
+are not isolated from one another's files. Nested delegation through this tool is unavailable.
+
+- Save the plan with `tasks`. Use `start` with a stable `call_id` for each task.
+  Each worker gets a branch under `sb/<job>/<worker>` and a folder under
+  `.switchboard-worktrees/<job>/<worker>` inside the shared folder.
+- Poll `list` for workers and events. Ignore event sequence numbers already seen.
+  Use `read` to check a report. A waiting worker appears on the board.
+  Use `escalate` for a question that needs attention. Answer directly in the
+  worker chat. Automatic messages and forwarded answers are unavailable.
+- Use `stop` or `replace` for an individual worker. Review the saved folder
+  before removing it. Switchboard keeps branches and worktrees.
+
+## Checking a job
+
+Set each task's `check` to `review` (default), `command`, `both` or `person`.
+Use a helper with `master_checks`. A reviewer starts in a new chat and a separate
+checkout of the worker commit. Switchboard prefers another signed-in provider.
+The reviewer gets the task and the commit range. Only a complete JSON object
+with `result` set to `passed` or `failed` and a nonempty `reason` counts.
+The reviewer uses the selected account's plan or billing.
+
+In the worker details, save one command per computer and project folder.
+It applies to jobs that choose command checks in that folder. Clear it by
+saving an empty field. Enter the program and arguments without shell operators.
+Only use commands you trust with the worker's code. The program runs as your
+user in the worker checkout. Switchboard stops it after one minute and returns
+only the exit status. Without a saved command, a review runs instead.
+
+Failed work goes back to the same chat up to `retries` times (default two).
+An unconfirmed start keeps its ticket. Check the chat before acting again.
+The job lists checked, failed, unchecked and manual work separately. A final
+review checks the integration branch against the job's starting commit.
+The job keeps the review folders. Review them before removing them.
+
+## Choosing tasks
+
+Use a plain task list or select a GitHub `owner/repository` with `numbers` or
+a single `label` before starting workers. The integration computer uses its
+signed-in GitHub CLI. The server reserves each issue by repository ID and
+number when assigning it. The master uses its task ID. The worker sees the
+issue as quoted data. Only the person can choose commands or change policy.
+
+Push the reviewed branches yourself before choosing **Open draft pull request**.
+The draft links the issue. Set `comments` to true when importing to also post
+a link on the issue. This is off by default. Check GitHub if the reply is lost.
+Switchboard does not automatically push or merge a GitHub pull request.
+
+## Merging
+
+Review the worker commit and the integration commit from `read`. Pass both full
+IDs as `head` and `base_head` to `merge`. Wait for a passed check on that pair. The integration branch cannot be `main`. For remote work, both repositories need the same
+starting commit. The helper sends the branch as a Git bundle.
+
+The queue runs in order. Git prepares the merge without changing a checkout.
+The helper updates the integration branch only from the reviewed commit.
+Review changes again after a conflict. If the reply was lost, a retry can only
+check whether the branch already contains the reviewed work. An unresolved
+merge holds the queue for manual inspection.
+
+## Limits and usage
+
+There is no default worker, token or time cap. Worker placement skips the home
+computer unless `allow_home` is true or its entry in `machines` is positive.
+Set `max_workers`, `machines`, `total_workers` or `batch_size` to restrict new
+starts, including replacements. Set `min_free_mem_mb` and `min_free_disk_mb`
+to check available space before starting. Changing these limits leaves existing
+workers running. These settings apply only to the job's workers.
+
+The server refuses `time_s` and `usage_tokens` at creation and on edits.
+It cannot enforce those budgets. Usage is partial. Weekly weighted figures
+and raw tokens are separate, and missing readings can be null.
+
+## HTTP API for apps
+
+`GET /api/sessions` includes `master_jobs` (summary list) and attaches `master_job` (and `master_escalated` when open) onto each master chat's session row. `features` includes `"master_jobs"`.
+
+| Method and path | Body / response |
+|---|---|
+| `GET /api/master` | `{ok, jobs: [...]}` summary list of all master jobs, newest first. |
+| `GET /api/master/<id>` | `{ok, job: {...}}` full job detail including hidden `workers`, `tasks`, `merge_queue`, `events`, `limits`, `usage`, and `escalated_questions`. |
+| `POST /api/master/estimate` | Body: `{goal, folder?, tasks?, planned_workers?, limits?}`. Returns `{ok, preview: true, limits, home_machine, home_excluded_by_default, estimate: {planned_workers, estimated_tokens_per_worker, estimated_total_tokens, estimated_minutes, machines}, warnings}`. |
+| `POST /api/master` | Body: `{request_id, goal, folder, base_branch, machine?, agent?, model?, account?, tasks?, limits?, preview?}`. Starts a master job (or returns the estimate when `preview: true`). |
+| `POST /api/master/<id>/checks` | App only. Actions are `tasks`, `issues`, `mode`, `command`, `retries`, `check`, `inspect`, `override`, `pr` and `final`. Override and PR require the displayed worker and both commit IDs. |
+| `POST /api/master/<id>/pause` | Pause the job. Starts nothing new; running workers continue. |
+| `POST /api/master/<id>/resume` | Resume a paused job and drain queued workers and merges. |
+| `POST /api/master/<id>/stop` | Stop all workers and the master, cancel queued work, and keep the worktrees. |
+| `POST /api/master/<id>/replace_master` | Body: `{expected_job, machine?, agent?, model?, account?}`. Replaces a dead or stopped master from saved state. |
+| `POST /api/master/<id>/limits` | Body: `{limits: {...}}`. Updates user-set limits on the job. |
+| `POST /api/master/<id>/answer` | Returns 409. Answer in the worker chat. |
+| `POST /api/master/tool` | Internal endpoint used by the helper's `workers` MCP tool. |

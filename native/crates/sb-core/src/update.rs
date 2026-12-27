@@ -127,6 +127,12 @@ pub fn parse_key(b64: &str) -> Option<VerifyingKey> {
 
 /// Why this build never offers updates, in words for Settings, or None when it does.
 pub fn off_reason() -> Option<&'static str> {
+    #[cfg(target_os = "linux")]
+    if std::env::current_exe().is_ok_and(|p| p.starts_with("/usr/lib/switchboard")) {
+        return Some("Use your package manager to update Switchboard.");
+    } else if cfg!(target_arch = "aarch64") {
+        return Some("Install the latest ARM64 package to update Switchboard.");
+    }
     if key().is_none() {
         Some("This build can't verify updates. Install a signed release to enable them.")
     } else if this_build().is_none() {

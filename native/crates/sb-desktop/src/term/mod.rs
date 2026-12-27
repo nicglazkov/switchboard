@@ -343,6 +343,8 @@ impl Phase {
 pub enum Start {
     /// A running background chat, by board key.
     Chat(String),
+    /// Running worker omitted from the board. Attach by exact session ID.
+    Worker { machine: String, sid: String, label: String, title: String },
     /// A sleeping chat: its conversation, and the question whether to start it (asleep.rs).
     Stopped(String),
     /// A job already started (New session with "Open its terminal").
@@ -461,6 +463,9 @@ pub struct TermTab {
     /// runs.
     talk: Option<sb_core::accounts::Agent>,
     page: Option<Entity<ChatPage>>,
+    // A live terminal stays attached while its conversation is visible.
+    conversation: Option<Entity<ChatPage>>,
+    view_choice: Option<(String, bool)>,
     /// The model it runs on, at the strip's right end, and what can be done from there.
     pub switch: Entity<crate::modelswitch::ModelSwitch>,
     /// What its agent needs from the person (#652), and the line for it under the bar.
@@ -670,6 +675,8 @@ impl TermTab {
             far: false,
             talk: None,
             page: None,
+            conversation: None,
+            view_choice: None,
             switch: cx.new(|cx| crate::modelswitch::ModelSwitch::new(app.clone(), cx)),
             foryou,
             foryou_line,
@@ -776,6 +783,11 @@ impl TermTab {
                 tab.fill(&key, cx);
                 // (its own page: nothing starts there until a message does)
                 if tab.talk.is_some() { tab.connect(cx) } else { tab.rest(true, cx) }
+            }
+            Start::Worker { machine, sid, label, title } => {
+                tab.key = Some(format!("{machine}:{sid}"));
+                (tab.machine, tab.sid, tab.label, tab.title) = (machine, Some(sid), label, title);
+                tab.connect(cx);
             }
             Start::Asleep(c) => {
                 tab.key = Some(format!("{}:{}", c.machine, c.sid));
@@ -933,6 +945,9 @@ impl TermTab {
             self.focused = false;
             return p.update(cx, |p, _| p.hide());
         }
+        if let Some(p) = &self.conversation {
+            p.update(cx, |p, _| p.hide());
+        }
         self.asleep_hidden(cx);
         // The blink stops where the tab is drawn, and it's not drawn now.
         self.blink_task = None;
@@ -1012,12 +1027,12 @@ impl TermTab {
 
     /// The model button this tab shows: its page's own, when it has a page.
     pub fn switcher(&self, cx: &App) -> Entity<crate::modelswitch::ModelSwitch> {
-        self.page.as_ref().map_or_else(|| self.switch.clone(), |p| p.read(cx).switch.clone())
+        self.visible_page().map_or_else(|| self.switch.clone(), |p| p.read(cx).switch.clone())
     }
 
     /// The list of what this tab's agent needs: its page's own, when it has a page.
     pub fn for_you(&self, cx: &App) -> Entity<crate::foryou::ForYou> {
-        self.page.as_ref().map_or_else(|| self.foryou.clone(), |p| p.read(cx).foryou.clone())
+        self.visible_page().map_or_else(|| self.foryou.clone(), |p| p.read(cx).foryou.clone())
     }
 
     /// Screenshots: show the strip in a state (run, warm, warmend, cold, wait, parked) with no connection.
@@ -1626,6 +1641,9 @@ impl TermTab {
                 FromHub::Pasted => {
                     self.pasting = self.pasting.saturating_sub(1);
                     self.box_taken(cx);
+                    if self.conversation.is_some() {
+                        cx.notify();
+                    }
                 }
                 FromHub::CutOff => self.paste_stopped_note(cx),
                 FromHub::SnapshotBegin => {
@@ -2169,7 +2187,7 @@ impl TermTab {
     /// Pastes `text`, a path (a bracketed paste, no Enter), once the chat is ready for it. A tab that doesn't open in
     /// a couple of minutes gets nothing, and a notice says so with the path.
     pub fn paste_when_open(&mut self, text: String, cx: &mut Context<Self>) {
-        if let Some(p) = self.page.clone().or_else(|| self.sleeping().then(|| self.asleep_page(cx))) {
+        if let Some(p) = self.visible_page().or_else(|| self.sleeping().then(|| self.asleep_page(cx))) {
             return p.update(cx, |p, cx| p.add_text(&text, cx));
         }
         cx.spawn(async move |this, cx| {
@@ -3899,6 +3917,137 @@ fn clipboard_text(cx: &App) -> Option<String> {
     }
 }
 
+impl TermTab {
+    fn visible_page(&self) -> Option<Entity<ChatPage>> {
+        self.page.clone().or_else(|| {
+            let (key, chat) = self.view_choice.as_ref()?;
+            if !*chat || Some(key) != self.key.as_ref() || self.sleeping() {
+                return None;
+            }
+            self.conversation.clone()
+        })
+    }
+
+    fn sync_conversation(&mut self, cx: &mut Context<Self>) {
+        if self.local.is_some() || self.login.is_some() || self.talk.is_some() || self.page.is_some() {
+            return;
+        }
+        let Some(key) = self.key.clone() else { return };
+        let Some((machine, sid)) = key.split_once(':') else { return };
+        if self.chat(cx).is_some_and(|s| !matches!(s.agent.as_deref(), None | Some("claude" | "codex" | "silk"))) {
+            self.view_choice = None;
+            self.conversation = None;
+            return;
+        }
+        if self.view_choice.as_ref().is_none_or(|(was, _)| was != &key) {
+            self.conversation = None;
+            let chat = self.app.read(cx).settings.chat_views.contains(&key);
+            self.view_choice = Some((key.clone(), chat));
+        }
+        if self.sleeping() {
+            self.conversation = None;
+            return;
+        }
+        if matches!(self.view_choice, Some((_, true))) && self.conversation.is_none() {
+            let app = self.app.clone();
+            let tab = cx.weak_entity();
+            let agent =
+                if self.is_codex(cx) { sb_core::accounts::Agent::Codex } else { sb_core::accounts::Agent::Claude };
+            self.conversation = Some(cx.new(|cx| {
+                let mut page = ChatPage::new(app, machine.into(), sid.into(), cx);
+                page.terminal = Some(tab);
+                page.agent = agent;
+                page
+            }));
+        }
+    }
+
+    fn view_buttons(&self, t: &Theme, cx: &Context<Self>) -> Option<AnyElement> {
+        let (key, chat) = self.view_choice.as_ref()?;
+        if Some(key) != self.key.as_ref() || self.page.is_some() {
+            return None;
+        }
+        let button = |label: &'static str, show: bool| {
+            let selected = show == *chat;
+            let key = key.clone();
+            ui::ghost(t, label, Some(label), None)
+                .role(gpui::Role::Button)
+                .aria_label(label)
+                .when(selected, |d| d.bg(t.hover).text_color(t.ink))
+                .on_click(cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {
+                    if this.key.as_ref() != Some(&key) || selected {
+                        return;
+                    }
+                    this.close_colors(cx);
+                    if let Some(page) = &this.conversation {
+                        page.update(cx, |p, _| p.hide());
+                    }
+                    this.view_choice = Some((key.clone(), show));
+                    this.app.update(cx, |a, _| {
+                        if show {
+                            a.settings.chat_views.insert(key.clone());
+                        } else {
+                            a.settings.chat_views.remove(&key);
+                        }
+                        a.save_settings();
+                    });
+                    this.focus.focus(window, cx);
+                    cx.notify();
+                }))
+        };
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .px(px(12.))
+                .py(px(4.))
+                .bg(t.bg)
+                .child(button("Chat", true))
+                .child(button("Terminal", false))
+                .into_any_element(),
+        )
+    }
+
+    fn chat_wait(&self) -> Option<&'static str> {
+        if !self.ready() {
+            Some("Waiting for the connection. Open Terminal to check it.")
+        } else if self.line.draft() {
+            Some("There's text in Terminal. Send or clear it there first.")
+        } else if self.waits_behind() || self.pasting > 0 || self.replies > 0 || self.hand.is_some() {
+            Some("Waiting for earlier input in Terminal.")
+        } else {
+            None
+        }
+    }
+
+    /// Recheck identity, input ownership and the actual screen after the asynchronous question check.
+    /// One channel write keeps Return with its paste. Neither part is queued for a reconnect.
+    pub(crate) fn chat_input(&mut self, key: &str, epoch: u64, text: &str, cx: &App) -> bool {
+        if self.epoch != epoch
+            || self.chat_wait().is_some()
+            || self.visible_page().is_none()
+            || self.key.as_deref() != Some(key)
+            || self
+                .chat(cx)
+                .is_none_or(|s| s.key != key || s.status.as_deref() == Some("waiting") || !s.requests.is_empty())
+            || !self.at_box(cx)
+        {
+            return false;
+        }
+        let Some(bytes) = keys::chat_input(text) else { return false };
+        self.take_size();
+        let before = self.pasting;
+        self.send_paste(bytes);
+        self.pasting > before
+    }
+
+    pub(crate) fn chat_check(&self, key: &str, cx: &App) -> (u64, gpui::Task<Option<bool>>) {
+        (self.epoch, self.asks_now(key, cx))
+    }
+}
+
 impl Render for TermTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Screenshots: a faked live state stands for an open terminal, whatever the (fixture) connection did.
@@ -3918,14 +4067,22 @@ impl Render for TermTab {
         if let Some(v) = self.changes_over(window, cx) {
             return v;
         }
-        if let Some(page) = self.page.clone() {
+        self.sync_conversation(cx);
+        if let Some(page) = self.visible_page() {
+            if self.conversation.is_some() {
+                self.asleep_left(window, cx);
+            }
+            self.unfocused();
+            self.blink_task = None;
             if self.focus.is_focused(window) {
                 page.update(cx, |p, cx| p.focus(window, cx));
             }
             let question = self.question(&Theme::get(cx), cx);
             let source = self.find_source(cx);
             self.show_changes(None, cx);
+            let wait = self.conversation.as_ref().and_then(|_| self.chat_wait());
             page.update(cx, |p, _| {
+                p.terminal_wait = wait;
                 p.find = Some((self.find.clone(), source, 0.));
                 p.changes = Some(self.changes.clone());
             });
@@ -3935,6 +4092,7 @@ impl Render for TermTab {
                 .size_full()
                 .flex()
                 .flex_col()
+                .children(self.view_buttons(&Theme::get(cx), cx))
                 .children(question)
                 .child(div().flex_1().min_h_0().child(page))
                 .into_any_element();
@@ -4220,6 +4378,7 @@ impl Render for TermTab {
             .flex()
             .flex_col()
             .bg(pal.bg)
+            .children(self.view_buttons(&ct, cx))
             .when_some(strip, |d, s| d.child(s).child(self.foryou_line.clone()))
             .child(self.changes.clone())
             .children(question)
@@ -5039,6 +5198,39 @@ mod held_paste_tests {
             });
         });
         (tab, rx)
+    }
+
+    #[gpui::test]
+    fn switching_views_keeps_the_link_grid_and_draft(cx: &mut TestAppContext) {
+        let (tab, rx) = attached_chat(cx);
+        tab.update(cx, |t, cx| {
+            t.sync_conversation(cx);
+            assert!(t.visible_page().is_none());
+            let key = t.key.clone().unwrap();
+            let (epoch, size) = (t.epoch, t.size);
+            t.app.update(cx, |app, _| {
+                app.settings.chat_views.insert(key.clone());
+            });
+            t.view_choice = None;
+            t.sync_conversation(cx);
+            let page = t.visible_page().unwrap();
+            page.update(cx, |p, cx| p.add_text("draft", cx));
+            t.view_choice = Some((key.clone(), false));
+            t.sync_conversation(cx);
+            assert!(t.visible_page().is_none());
+            assert!(t.app.read(cx).in_chat(&key));
+            t.view_choice = Some((key.clone(), true));
+            t.sync_conversation(cx);
+            assert_eq!(t.visible_page().unwrap().read(cx).typed(), "draft");
+            assert_eq!((t.epoch, t.size), (epoch, size));
+            assert!(!t.chat_input(&key, epoch + 1, "message", cx));
+            assert!(!t.chat_input("other:1", epoch, "message", cx));
+            t.line.pasted();
+            assert!(t.chat_wait().is_some());
+            assert!(!t.chat_input(&key, epoch, "message", cx));
+            assert!(t.line.draft());
+            assert!(sent(&rx).is_empty());
+        });
     }
 
     #[gpui::test]

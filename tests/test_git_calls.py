@@ -1,7 +1,5 @@
-"""Switchboard never starts git by itself: a project's own settings can name programs that git runs, and a downloaded folder brings
-them along. What is needed from .git is read as plain files (git_project in agent/sb.py). This fails when git is started
-anywhere but in _Git (agent/sb.py), which gives git a folder of ours without those settings, and only when someone opens
-a chat's changes or its pull request."""
+"""Git runs only for changes, pull requests and explicit master job operations.
+Reads use a private Git directory. Master jobs also need guarded access to real refs and worktrees."""
 import ast, re, unittest
 from pathlib import Path
 
@@ -60,7 +58,7 @@ class GitCalls(unittest.TestCase):
             for p in sorted((ROOT / folder).rglob('*.py')):
                 text = p.read_text(encoding='utf-8')
                 allowed = range(0)
-                if p == ROOT / 'agent' / 'sb.py':  # where git is, which only _Git gets (below)
+                if p == ROOT / 'agent' / 'sb.py':  # where git is, passed only to _Git (below)
                     at = next(n for n in ast.parse(text).body if isinstance(n, ast.FunctionDef) and n.name == '_git_exe')
                     allowed = range(at.lineno, at.end_lineno + 1)
                 found += [f'{p.relative_to(ROOT)}:{n}' for n in starts(text) if n not in allowed]
@@ -70,20 +68,29 @@ class GitCalls(unittest.TestCase):
                     found.append(f'{p.relative_to(ROOT)}:{i}')
         self.assertEqual(found, [])
 
-    def test_only_a_look_at_changes_or_a_pull_request_starts_it(self):
+    def test_only_changes_pull_requests_and_master_jobs_start_it(self):
         """The whole way from a request to git, so no other code can take a part of it. pull_request_again, which the server
         asks for by itself, isn't on it."""
         tree = ast.parse((ROOT / 'agent' / 'sb.py').read_text(encoding='utf-8'))
         asked = {'change_list', 'change_diff', 'pull_request', 'pull_request_open'}
-        self.assertEqual(users(tree, '_git_exe'), {'_change_open'})
-        self.assertEqual(users(tree, '_Git'), {'_change_open'})
+        ws_asked = {'ws_probe', 'ws_have', 'ws_snapshot', 'ws_apply', 'ws_verify', 'ws_drop', 'project_status'}
+        self.assertEqual(users(tree, '_git_exe'), {'_change_open', '_ws_open', '_git_run'})
+        self.assertEqual(users(tree, '_git_run'), {
+            '_wt_default_base', '_wt_status_info', '_wt_commit', 'wt_create', 'wt_base',
+            'wt_merge', 'wt_remove', 'wt_bundle', 'wt_fetch',
+        })
+        self.assertEqual(users(tree, '_Git'), {'_change_open', '_ws_open', '_git_run'})
         self.assertEqual(users(tree, '_change_open'), asked)
+        self.assertEqual(users(tree, '_ws_open'), ws_asked)
         for name in asked:
             self.assertEqual(users(tree, name), {'rpc_changes'}, name)
+        for name in ws_asked:
+            self.assertEqual(users(tree, name), {'rpc_workspace'}, name)
         self.assertEqual({u for u in users(tree, 'exe') if u.startswith('_Git.')}, {'_Git.__init__', '_Git.run'})
-        opens = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == '_change_open')
-        gets = [n for n in ast.walk(opens) if isinstance(n, ast.Call) and any(isinstance(a, ast.Name) and a.id == 'exe' for a in n.args)]
-        self.assertEqual([n.func.id for n in gets], ['_Git'], 'what _git_exe found goes to _Git and nowhere else')
+        for opener in ('_change_open', '_ws_open', '_git_run'):
+            opens = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == opener)
+            gets = [n for n in ast.walk(opens) if isinstance(n, ast.Call) and any(isinstance(a, ast.Name) and a.id == 'exe' for a in n.args)]
+            self.assertEqual([n.func.id for n in gets], ['_Git'], f'what _git_exe found in {opener} goes to _Git and nowhere else')
 
 
 if __name__ == '__main__':

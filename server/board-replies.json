@@ -1,0 +1,123 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Switchboard board replies, version 1",
+  "description": "Times are Unix seconds. Percentages are used, from 0 to 100. Add optional fields freely. Keep old field names, meanings and types. Negotiate incompatible changes with a new changes value and preserve the old responses.",
+  "routes": {
+    "GET /api/sessions": "Board",
+    "GET /api/sessions?changes=1": "Board",
+    "POST /api/refresh": "Board",
+    "GET /api/summary": "Summary",
+    "GET /api/stream": "Hint",
+    "GET /api/stream?changes=1&since={id}": "Frame",
+    "error": "Error"
+  },
+  "oneOf": [
+    {"$ref":"#/$defs/Board"}, {"$ref":"#/$defs/Summary"}, {"$ref":"#/$defs/Hint"},
+    {"$ref":"#/$defs/Frame"}, {"$ref":"#/$defs/Error"}
+  ],
+  "$defs": {
+    "Board": {
+      "type":"object", "required":["v","machines","now","prefs","summary"],
+      "properties":{
+        "v":{"type":"integer","minimum":0}, "now":{"type":"number"},
+        "machines":{"type":"array","items":{"$ref":"#/$defs/Computer"}},
+        "prefs":{"type":"object","properties":{
+          "show_all_chats":{"type":"boolean"}, "hide_alert_text":{"type":"boolean"},
+          "sub_notify":{"type":"boolean"}, "sub_ask":{"type":"boolean"}
+        }},
+        "summary":{"$ref":"#/$defs/Summary"},
+        "alerts":{"type":"array","items":{"type":"object","properties":{
+          "id":{"type":"string"},"machine":{"type":"string"},"sid":{"type":"string"},
+          "kind":{"type":"string"},"at":{"type":"number"},"text":{"type":"string"}
+        }}},
+        "features":{"type":"array","items":{"type":"string"}},
+        "groups":{"type":"array","items":{"type":"object"}},
+        "later":{"type":"array","items":{"type":"object","properties":{
+          "id":{"type":"string"},"state":{"type":"string"},"machine":{"type":"string"}
+        }}},
+        "master_jobs":{"type":"array","items":{"type":"object","properties":{
+          "id":{"type":"string"},"state":{"type":"string"},"title":{"type":"string"},
+          "workers_total":{"type":"integer"},"workers_done":{"type":"integer"}
+        }}},
+        "optional":{"type":"object"}, "cleanup":{"type":["object","null"]}, "budget":{"type":["object","null"]},
+        "origins":{"type":"boolean"}
+      }
+    },
+    "Computer": {
+      "type":"object", "required":["name","sessions"],
+      "properties":{
+        "name":{"type":"string"}, "label":{"type":"string"}, "online":{"type":["boolean","null"]},
+        "os":{"type":"string"}, "agents_ok":{"type":["boolean","null"]}, "error":{"type":["string","null"]},
+        "updated":{"type":["number","null"]}, "as_of":{"type":["number","null"]},
+        "sessions":{"type":"array","items":{"$ref":"#/$defs/Chat"}},
+        "replaced":{"type":"array","items":{"type":"object"}},
+        "accounts":{"type":["array","null"],"items":{"type":"object"}},
+        "features":{"type":"array","items":{"type":"string"}}
+      }
+    },
+    "Chat": {
+      "type":"object","required":["sid","activity","cache"],
+      "properties":{
+        "sid":{"type":"string"}, "title":{"type":["string","null"]}, "agent":{"type":["string","null"]},
+        "account":{"type":["string","null"]}, "model":{"type":["string","null"]}, "ctx":{"type":["number","null"]},
+        "active":{"type":["number","null"]}, "mtime":{"type":["number","null"]},
+        "status":{"enum":["busy","idle","waiting","stopped","done",null]},
+        "activity":{"enum":["held","needs","parked","working","stalled","quiet"]},
+        "cache":{"enum":["warm","cold","unknown"]}, "cold_at":{"type":["number","null"]},
+        "held":{"type":"boolean"}, "star":{"type":"boolean"}, "stale":{"type":"boolean"},
+        "started_by":{"enum":["you","claude","chat"]},
+        "parent":{"type":"object","required":["machine","sid"],"properties":{"machine":{"type":"string"},"sid":{"type":"string"}}},
+        "subs":{"type":"object","required":["total","working","asking"],"properties":{
+          "total":{"type":"integer"},"working":{"type":"integer"},"asking":{"type":"integer"}
+        }}
+      }
+    },
+    "Summary": {
+      "type":"object","required":["sessions","running","cold","online","machines"],
+      "properties":{
+        "sessions":{"type":"integer"}, "running":{"type":"integer"}, "cold":{"type":"integer"},
+        "online":{"type":"integer"}, "machines":{"type":"integer"}, "machine_list":{"type":"array"},
+        "five_hour":{"type":["number","null"]}, "seven_day":{"type":["number","null"]},
+        "five_hour_reset":{"type":["number","null"]}, "seven_day_reset":{"type":["number","null"]}
+      }
+    },
+    "Hint":{"type":"object","required":["v"],"additionalProperties":false,"properties":{"v":{"type":"integer","minimum":0}}},
+    "Frame":{
+      "description":"SSE hello and change data. Start with the exact decompressed sessions bytes. Send their lowercase SHA-256 as since. Empty base means start from scratch. Otherwise base must match those bytes. Concatenate literal UTF-8 and [offset,length] ranges from that base. Verify byte size, SHA-256 id and decoded v before replacing anything. A version jump with an exact base coalesces changes. On any mismatch read sessions again.",
+      "type":"object","required":["changes","v","base","id","size","parts"],
+      "properties":{
+        "changes":{"const":1}, "v":{"type":"integer","minimum":0},
+        "base":{"type":"string","pattern":"^(?:[0-9a-f]{64})?$"}, "id":{"type":"string","pattern":"^[0-9a-f]{64}$"},
+        "size":{"type":"integer","minimum":1},
+        "parts":{"type":"array","minItems":1,"items":{"oneOf":[
+          {"type":"string","minLength":1},
+          {"type":"array","minItems":2,"maxItems":2,"prefixItems":[{"type":"integer","minimum":0},{"type":"integer","minimum":1}]}
+        ]}}
+      }
+    },
+    "Error":{"type":"object","required":["ok","error"],"properties":{"ok":{"const":false},"error":{"type":"string"}}}
+  },
+  "examples":[
+    {"v":0,"now":1800000000,"prefs":{},"machines":[],"summary":{"machines":0,"sessions":0,"running":0,"online":0,"cold":0}},
+    {"v":2,"now":1800000010,"prefs":{"show_all_chats":false,"hide_alert_text":true,"sub_notify":false},
+     "summary":{"sessions":7,"running":1,"cold":0,"online":1,"machines":2,"five_hour":100,"seven_day":35},
+     "machines":[
+       {"name":"personal","label":"Personal","online":true,"sessions":[
+         {"sid":"1","title":"Review","status":"busy","activity":"working","cache":"warm","subs":{"total":1,"working":0,"asking":1}},
+         {"sid":"2","title":"Choose a folder","status":"waiting","activity":"needs","cache":"cold","parent":{"machine":"personal","sid":"1"}},
+         {"sid":"3","title":"Later","status":"waiting","activity":"parked","cache":"unknown"},
+         {"sid":"4","title":"Waiting to send","status":"idle","activity":"held","held":true,"cache":"cold"},
+         {"sid":"5","title":"Check progress","status":"busy","activity":"stalled","cache":"unknown"},
+         {"sid":"6","title":"Finished","status":"done","activity":"quiet","cache":"warm"},
+         {"sid":"7","title":"Stopped","status":"stopped","activity":"quiet","cache":"unknown"}
+       ]},
+       {"name":"work","label":"Work","online":false,"agents_ok":false,"sessions":[
+         {"sid":"8","title":"Last seen","status":null,"activity":"quiet","cache":"unknown","stale":true}
+       ]}
+     ]},
+    {"changes": 1, "v": 0, "base": "", "id": "850b4e845f539ff7b700df1cad27db48cb5ccc92511015a8f417d6e6923e12c0", "size": 137, "parts": ["{\"v\": 0, \"now\": 1800000000, \"prefs\": {}, \"machines\": [], \"summary\": {\"machines\": 0, \"sessions\": 0, \"running\": 0, \"online\": 0, \"cold\": 0}}"]},
+    {"changes": 1, "v": 1, "base": "850b4e845f539ff7b700df1cad27db48cb5ccc92511015a8f417d6e6923e12c0", "id": "b5a3a1326528aedabdf7def05578df97b73f168c62206aaf3ffea4fe747960d4", "size": 137, "parts": [[0, 6], "1", [7, 130]]},
+    {"v":2},
+    {"ok":false,"error":"Too many live pages."}
+  ]
+}

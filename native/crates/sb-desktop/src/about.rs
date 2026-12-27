@@ -46,6 +46,41 @@ pub type Release = (&'static str, &'static [Group]);
 /// "Android:", "Server:"). scripts/changelog.py writes CHANGELOG.md from this list.
 pub const RELEASES: &[Release] = &[
     (
+        "0.9.38",
+        &[
+            Added(&[
+                "Schedule a chat to start once or repeat. Choose what to do if it misses a start. Pause it or change the instructions in Scheduled work.",
+                "Activity shows what finished, failed or needs you while you were away. Mark an entry read on one device and the others follow. The list sends no alerts.",
+                "Hit a plan limit? Review other accounts and agents on that computer. Nothing switches until you confirm.",
+                "Group chats by project across computers. Prepare shows the commands a project needs and waits for your approval before running them.",
+                "Save checkpoints between replies. If a computer sleeps, carry on from a saved copy elsewhere. When it wakes, choose which copy can push changes.",
+                "Choose Chat in a terminal tab to read messages, see tool activity and answer questions. Switch back to Terminal whenever you need it.",
+                "Choose Voice on the board to ask what needs you or start a chat. Your computer turns speech into words. Switchboard asks before acting.",
+                "A chat can run a build or test on another computer and bring the results back. Remote commands are off by default.",
+                "Share instructions, rules and saved agents between computers. Review the changes before applying them, or undo the last copy.",
+                "Quick chat can reuse your last computer, folder and account. Open More options to change them before starting.",
+                "Check on a big job, see what each worker is doing and review the checks before merging.",
+                "Codex chats started through Switchboard can use its tools to check usage, start sub-chats and send work to other computers.",
+                "Windows: run Codex in a terminal you can reopen after closing the app. Signing out of Windows ends the running chat.",
+                "Windows: manage a home computer from Server settings, including updates and whether the server starts at sign-in.",
+                "Linux: install the desktop app and its menu entry from a Debian package on Intel, AMD or ARM64 computers.",
+                "Ask a computer to stay awake while plugged in when chats are working or it runs the server. This uses more energy and is off by default.",
+                "Pick an icon for each chat. Keep alerts on after closing the window to see how many chats need you in the menu bar or system tray.",
+                "Choose a season for the app and harbor, or follow the date. Automatic uses your choice of hemisphere without asking for your location.",
+                "iPhone: schedule chats, catch up in Activity and review a switch to another account when you reach a limit.",
+                "iPhone: group chats by project, review setup commands and carry on from a sleeping computer’s saved copy.",
+                "iPhone: talk to a chat, follow a big job, manage paired devices and choose from sixteen more color themes.",
+            ]),
+            Changed(&[
+                "Auto can choose a computer for any supported agent.",
+                "Choose how paired devices connect in Settings, Connections. Use Tailscale, the same network or a configured relay.",
+                "Pause setup and come back later. Stop or undo shows which changes you can reverse.",
+                "Make interface text up to 50% larger. More controls tell screen readers what they do, and the app follows system preferences for reduced motion.",
+                "Linux: new chats can run separately from the helper so restarting it leaves them running. This needs systemd user scopes.",
+            ]),
+        ],
+    ),
+    (
         "0.9.37",
         &[Fixed(&[
             "Updating a Mac to 0.9.36 could stop halfway, because its helper didn't run on the Python that Apple includes. This version has everything from 0.9.36 and runs there.",

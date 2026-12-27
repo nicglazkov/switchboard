@@ -50,6 +50,7 @@ pub struct Places {
     /// HKCU subkeys.
     pub uninstall_key: String,
     pub run_key: String,
+    pub protocol_key: String,
     /// Where Windows looks up the name the app's notifications show (GPUI writes it the first time).
     pub aumid_key: String,
     /// Where `switchboard-node install` puts the node: %LOCALAPPDATA%\Switchboard\switchboard-node.exe.
@@ -90,6 +91,7 @@ impl Places {
             logs: local.join(NAME).join("logs"),
             node: local.join("Switchboard").join("switchboard-node.exe"),
             uninstall_key: format!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{DESKTOP_ID}"),
+            protocol_key: r"Software\Classes\switchboard".into(),
             run_key: r"Software\Microsoft\Windows\CurrentVersion\Run".into(),
             aumid_key: format!(r"Software\Classes\AppUserModelId\{DESKTOP_ID}"),
             test: false,
@@ -116,6 +118,7 @@ impl Places {
             logs: root.join("Local").join(NAME).join("logs"),
             node: root.join("Local").join("Switchboard").join("switchboard-node.exe"),
             uninstall_key: format!(r"{reg}\Uninstall\{DESKTOP_ID}"),
+            protocol_key: format!(r"{reg}\switchboard"),
             run_key: format!(r"{reg}\Run"),
             aumid_key: format!(r"{reg}\AppUserModelId\{DESKTOP_ID}"),
             test: true,
@@ -452,6 +455,14 @@ mod real {
         fn register(&self, app: &Path, version: &str) -> io::Result<String> {
             std::fs::create_dir_all(&self.places.start_menu)?;
             sys::shortcut(&self.places.start_shortcut(), &app.join(exe_name()), app)?;
+            let protocol = windows_registry::CURRENT_USER.create(&self.places.protocol_key).map_err(reg_err)?;
+            protocol.set_string("", "URL:Switchboard").map_err(reg_err)?;
+            protocol.set_string("URL Protocol", "").map_err(reg_err)?;
+            let command = format!(r#""{}" "%1""#, app.join(exe_name()).display());
+            windows_registry::CURRENT_USER
+                .create(format!(r"{}\shell\open\command", self.places.protocol_key))
+                .and_then(|key| key.set_string("", command))
+                .map_err(reg_err)?;
             let k = windows_registry::CURRENT_USER.create(&self.places.uninstall_key).map_err(reg_err)?;
             for (name, v) in uninstall_values(app, version, folder_kb(app)) {
                 match v {
@@ -465,6 +476,11 @@ mod real {
 
         fn unregister(&self, _app: &Path) -> io::Result<Applied> {
             gone(windows_registry::CURRENT_USER.remove_tree(&self.places.uninstall_key))?;
+            let command = format!(r"{}\shell\open\command", self.places.protocol_key);
+            let ours = format!(r#""{}" "%1""#, _app.join(exe_name()).display());
+            if windows_registry::CURRENT_USER.open(&command).and_then(|key| key.get_string("")).ok() == Some(ours) {
+                gone(windows_registry::CURRENT_USER.remove_tree(&self.places.protocol_key))?;
+            }
             gone(windows_registry::CURRENT_USER.remove_tree(&self.places.aumid_key))?;
             Ok(Applied::Done)
         }
@@ -542,7 +558,7 @@ mod real {
             if self.present(&p.run_key, Some(NAME)) {
                 entries.push(Item { what: What::LoginItem, path: format!(r"HKCU\{}\{NAME}", p.run_key).into() });
             }
-            for key in [&p.uninstall_key, &p.aumid_key] {
+            for key in [&p.uninstall_key, &p.aumid_key, &p.protocol_key] {
                 if self.present(key, None) {
                     entries.push(Item { what: What::Registry, path: format!(r"HKCU\{key}").into() });
                 }

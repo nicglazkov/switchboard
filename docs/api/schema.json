@@ -1,0 +1,592 @@
+{
+  "schema_version": 1,
+  "compatibility_rule": "Additive only on existing routes: new fields must be optional with safe defaults; never rename, retype, or remove a field read by an older app without gating behind a capability flag in GET /api/sessions features[]. Run python3 scripts/api_spec.py --write when changing any route or top-level response field.",
+  "routes": {
+    "/api/accounts": [
+      "server.py"
+    ],
+    "/api/action": [
+      "server.py"
+    ],
+    "/api/activity": [
+      "features.py"
+    ],
+    "/api/alerts": [
+      "server.py"
+    ],
+    "/api/answer": [
+      "server.py"
+    ],
+    "/api/app": [
+      "server.py"
+    ],
+    "/api/asks/<id>/<sid>": [
+      "server.py"
+    ],
+    "/api/browse": [
+      "features.py"
+    ],
+    "/api/budget": [
+      "features.py"
+    ],
+    "/api/caps": [
+      "features.py"
+    ],
+    "/api/chats": [
+      "features.py"
+    ],
+    "/api/chrome": [
+      "server.py"
+    ],
+    "/api/cleanup": [
+      "features.py"
+    ],
+    "/api/compact": [
+      "server.py"
+    ],
+    "/api/connections": [
+      "server.py"
+    ],
+    "/api/continue": [
+      "server.py"
+    ],
+    "/api/continue/preview": [
+      "features.py"
+    ],
+    "/api/devices": [
+      "server.py"
+    ],
+    "/api/dispatch": [
+      "features.py"
+    ],
+    "/api/dispatch/<did>": [
+      "features.py"
+    ],
+    "/api/dispatch/<did>/pass_on": [
+      "features.py"
+    ],
+    "/api/dispatch/<did>/stop": [
+      "features.py"
+    ],
+    "/api/event": [
+      "server.py"
+    ],
+    "/api/failover": [
+      "features.py"
+    ],
+    "/api/files/<id>": [
+      "server.py"
+    ],
+    "/api/flags": [
+      "server.py"
+    ],
+    "/api/folder_check/<id>": [
+      "server.py"
+    ],
+    "/api/folders/<id>": [
+      "server.py"
+    ],
+    "/api/groups": [
+      "features.py"
+    ],
+    "/api/handoff/<id>/<sid>": [
+      "server.py"
+    ],
+    "/api/handover": [
+      "server.py"
+    ],
+    "/api/interrupt": [
+      "server.py"
+    ],
+    "/api/job/<id>/<job>": [
+      "server.py"
+    ],
+    "/api/job/cancel": [
+      "server.py"
+    ],
+    "/api/keys/devices": [
+      "server.py"
+    ],
+    "/api/keys/mode": [
+      "server.py"
+    ],
+    "/api/keys/readiness": [
+      "server.py"
+    ],
+    "/api/later": [
+      "features.py"
+    ],
+    "/api/later/<qid>": [
+      "features.py"
+    ],
+    "/api/library": [
+      "library.py"
+    ],
+    "/api/library/sources": [
+      "library.py"
+    ],
+    "/api/limit-switch": [
+      "features.py"
+    ],
+    "/api/live": [
+      "server.py"
+    ],
+    "/api/machines": [
+      "server.py"
+    ],
+    "/api/machines/<id>/caps": [
+      "server.py"
+    ],
+    "/api/machines/<id>/folders": [
+      "server.py"
+    ],
+    "/api/machines/<id>/mcp": [
+      "server.py"
+    ],
+    "/api/master": [
+      "features.py"
+    ],
+    "/api/master/<mid>": [
+      "features.py"
+    ],
+    "/api/master/<mid>/answer": [
+      "features.py"
+    ],
+    "/api/master/<mid>/checks": [
+      "features.py"
+    ],
+    "/api/master/<mid>/limits": [
+      "features.py"
+    ],
+    "/api/master/<mid>/pause": [
+      "features.py"
+    ],
+    "/api/master/<mid>/replace_master": [
+      "features.py"
+    ],
+    "/api/master/<mid>/resume": [
+      "features.py"
+    ],
+    "/api/master/<mid>/stop": [
+      "features.py"
+    ],
+    "/api/master/estimate": [
+      "features.py"
+    ],
+    "/api/master/tool": [
+      "features.py"
+    ],
+    "/api/message": [
+      "server.py"
+    ],
+    "/api/models": [
+      "server.py"
+    ],
+    "/api/new": [
+      "server.py"
+    ],
+    "/api/pair": [
+      "server.py"
+    ],
+    "/api/pair_device": [
+      "server.py"
+    ],
+    "/api/places/<id>": [
+      "server.py"
+    ],
+    "/api/pr": [
+      "features.py"
+    ],
+    "/api/prefs": [
+      "server.py"
+    ],
+    "/api/prep": [
+      "features.py"
+    ],
+    "/api/privacy_settings": [
+      "server.py"
+    ],
+    "/api/project_notes": [
+      "features.py",
+      "syncfiles.py"
+    ],
+    "/api/projects": [
+      "features.py",
+      "projects.py"
+    ],
+    "/api/projects/status": [
+      "features.py",
+      "projects.py"
+    ],
+    "/api/provider-icon": [
+      "server.py"
+    ],
+    "/api/provider-icons": [
+      "server.py"
+    ],
+    "/api/push/devices": [
+      "server.py"
+    ],
+    "/api/push/test": [
+      "server.py"
+    ],
+    "/api/reaper": [
+      "features.py"
+    ],
+    "/api/refresh": [
+      "server.py"
+    ],
+    "/api/relaunch": [
+      "server.py"
+    ],
+    "/api/remote_run": [
+      "features.py"
+    ],
+    "/api/remote_run/(r-[0-9a-f]{12})": [
+      "features.py"
+    ],
+    "/api/remote_run/(r-[0-9a-f]{12})/file": [
+      "features.py"
+    ],
+    "/api/remote_run/(r-[0-9a-f]{12})/stop": [
+      "features.py"
+    ],
+    "/api/route": [
+      "features.py"
+    ],
+    "/api/schedules": [
+      "features.py"
+    ],
+    "/api/schedules/<sch>": [
+      "features.py"
+    ],
+    "/api/search": [
+      "features.py"
+    ],
+    "/api/search/index": [
+      "features.py"
+    ],
+    "/api/server": [
+      "server.py"
+    ],
+    "/api/server/login": [
+      "server.py"
+    ],
+    "/api/server/logs": [
+      "server.py"
+    ],
+    "/api/server/restart": [
+      "server.py"
+    ],
+    "/api/server/update": [
+      "server.py"
+    ],
+    "/api/sessions": [
+      "server.py"
+    ],
+    "/api/setup/options": [
+      "server.py"
+    ],
+    "/api/setup/options/answer": [
+      "server.py"
+    ],
+    "/api/setup_fix": [
+      "server.py"
+    ],
+    "/api/shared_files": [
+      "features.py",
+      "syncfiles.py"
+    ],
+    "/api/shared_files/apply": [
+      "syncfiles.py"
+    ],
+    "/api/shared_files/diff": [
+      "syncfiles.py"
+    ],
+    "/api/shared_files/mode": [
+      "syncfiles.py"
+    ],
+    "/api/shared_files/undo": [
+      "syncfiles.py"
+    ],
+    "/api/stream": [
+      "server.py"
+    ],
+    "/api/subagents/<id>/<sid>": [
+      "server.py"
+    ],
+    "/api/subchats": [
+      "features.py"
+    ],
+    "/api/subchats/<did>/tell": [
+      "features.py"
+    ],
+    "/api/subchats/tell_parent": [
+      "features.py"
+    ],
+    "/api/summary": [
+      "server.py"
+    ],
+    "/api/summary/<id>/<sid>": [
+      "features.py"
+    ],
+    "/api/tabs": [
+      "features.py"
+    ],
+    "/api/term": [
+      "server.py"
+    ],
+    "/api/thread/<id>/<sid>": [
+      "features.py"
+    ],
+    "/api/todo": [
+      "features.py"
+    ],
+    "/api/todo/<id>/<sid>": [
+      "features.py"
+    ],
+    "/api/todo/agent": [
+      "features.py"
+    ],
+    "/api/todo/send": [
+      "features.py"
+    ],
+    "/api/transcript/<id>/<sid>": [
+      "server.py"
+    ],
+    "/api/updates": [
+      "server.py"
+    ],
+    "/api/updates/later": [
+      "server.py"
+    ],
+    "/api/upload": [
+      "server.py"
+    ],
+    "/api/usage": [
+      "server.py"
+    ],
+    "/api/usage/refresh": [
+      "server.py"
+    ],
+    "/api/voice": [
+      "server.py"
+    ],
+    "/api/wake": [
+      "features.py"
+    ],
+    "/api/widget-token": [
+      "server.py"
+    ]
+  },
+  "responses": {
+    "GET /api/sessions": {
+      "activity": "object",
+      "alerts": "list",
+      "budget": "object",
+      "cleanup": "object",
+      "failover": "object",
+      "features": "list",
+      "groups": "list",
+      "later": "list",
+      "machines": "list",
+      "master_jobs": "list",
+      "now": "float",
+      "optional": "object",
+      "origins": "bool",
+      "prefs": "object",
+      "projects": "list",
+      "schedules": "list",
+      "summary": "object",
+      "v": "int"
+    },
+    "GET /api/summary": {
+      "cold": "int",
+      "five_hour": "null",
+      "five_hour_reset": "null",
+      "limits_updated": "null",
+      "limits_why": "str",
+      "machine_list": "list",
+      "machines": "int",
+      "note": "object",
+      "online": "int",
+      "running": "int",
+      "sessions": "int",
+      "seven_day": "null",
+      "seven_day_reset": "null",
+      "tz": "str",
+      "week_daily": "list",
+      "week_projected": "null",
+      "week_since": "null",
+      "week_trace": "list"
+    },
+    "GET /api/machines": {
+      "machines": "list",
+      "max": "int",
+      "ok": "bool"
+    },
+    "GET /api/models": {
+      "efforts": "list",
+      "models": "list",
+      "more": "list",
+      "ok": "bool",
+      "source": "str"
+    },
+    "GET /api/prefs": {
+      "ai_ask_cards": "bool",
+      "ai_auto_machine": "bool",
+      "ai_chat_names": "bool",
+      "ai_stop_check": "bool",
+      "aliases": "object",
+      "antigravity": "bool",
+      "appearance": "object",
+      "auto_stop_h": "float",
+      "chat_notify": "bool",
+      "chat_starts": "bool",
+      "chips": "object",
+      "chrome_machine": "null",
+      "cmd_stop_h": "int",
+      "compact": "object",
+      "compact_at": "int",
+      "continue_at_reset": "bool",
+      "copilot": "bool",
+      "flags": "list",
+      "hide_alert_text": "bool",
+      "labels": "object",
+      "last": "null",
+      "live": "object",
+      "migrations": "list",
+      "model_notes_updates": "bool",
+      "never_ask": "object",
+      "notify": "object",
+      "notify_kinds": "list",
+      "ok": "bool",
+      "opencode": "bool",
+      "options": "list",
+      "presets": "list",
+      "push": "object",
+      "quiet_hours": "object",
+      "setup_compact_window": "bool",
+      "setup_explore_agent": "bool",
+      "setup_own_codex": "bool",
+      "setup_shared_context": "bool",
+      "setup_subagent_rule": "bool",
+      "show_all_chats": "bool",
+      "show_claude_procs": "bool",
+      "sub_ask": "bool",
+      "sub_limits": "object",
+      "sub_notify": "bool",
+      "summary_model": "str",
+      "takes": "object"
+    },
+    "GET /api/groups": {
+      "groups": "list",
+      "ok": "bool"
+    },
+    "GET /api/caps": {
+      "laptop": "object",
+      "studio": "object"
+    },
+    "GET /api/alerts": {
+      "alerts": "list",
+      "now": "float",
+      "ok": "bool",
+      "quiet": "bool",
+      "settings": "object"
+    },
+    "GET /api/todo": {
+      "chats": "list",
+      "ok": "bool"
+    },
+    "GET /api/later": {
+      "items": "list",
+      "ok": "bool"
+    },
+    "GET /api/dispatch": {
+      "ok": "bool",
+      "tasks": "list"
+    },
+    "GET /api/browse": {
+      "facets": "object",
+      "index": "object",
+      "offset": "int",
+      "ok": "bool",
+      "rows": "list",
+      "total": "int"
+    },
+    "GET /api/shared_files": {
+      "files": "list",
+      "machines": "list",
+      "ok": "bool"
+    },
+    "GET /api/project_notes": {
+      "notes": "list",
+      "offline": "list",
+      "ok": "bool",
+      "project": "str",
+      "unsupported": "list"
+    },
+    "POST /api/route": {
+      "by": "str",
+      "create": "bool",
+      "folder": "str",
+      "label": "str",
+      "machine": "str",
+      "ok": "bool",
+      "why": "str"
+    }
+  },
+  "client_contracts": {
+    "rust": {
+      "files": [
+        "native/crates/sb-core/src/api.rs",
+        "native/crates/sb-core/src/shared_files.rs",
+        "native/crates/sb-core/src/project_notes.rs"
+      ],
+      "fields": [
+        "machines",
+        "sessions",
+        "sid",
+        "folder",
+        "status",
+        "online",
+        "label",
+        "shared_files",
+        "path_shown",
+        "can_undo",
+        "project",
+        "agent_label"
+      ]
+    },
+    "swift": {
+      "files": [
+        "ios/Shared/Core/Fleet.swift",
+        "ios/Shared/Core/MachineSettings.swift"
+      ],
+      "fields": [
+        "machines",
+        "sessions",
+        "sid",
+        "folder",
+        "status",
+        "online",
+        "label"
+      ]
+    },
+    "kotlin": {
+      "files": [
+        "android-native/core/src/main/kotlin/dev/switchboard/core/Fleet.kt",
+        "android-native/core/src/main/kotlin/dev/switchboard/core/NewSession.kt"
+      ],
+      "fields": [
+        "machines",
+        "sessions",
+        "sid",
+        "folder",
+        "status",
+        "online",
+        "label"
+      ]
+    }
+  }
+}

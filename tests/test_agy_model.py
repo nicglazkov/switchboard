@@ -117,6 +117,18 @@ class ChatModelTest(ModelBase):
         self.assertEqual(self.texts(), [])
         self.assertIn("wasn't sent", self.lines(sid)[-1])
 
+    def test_one_reply_returns_to_the_previous_effort(self):
+        sid = self.start('hello', model='gemini-helium', effort='low')
+        self.quiet(sid)
+        self.assertTrue(self.change(sid, model='gemini-4-neon', effort='high', model_once=True)['ok'])
+        for text, expected in [('once', ('gemini-4-neon', 'high')), ('again', ('gemini-helium', 'low'))]:
+            self.ok('say', sid=sid, text=text)
+            self.quiet(sid)
+            now = self.row(sid)['now']
+            self.assertEqual((now['model'], now['effort']), expected)
+            self.assertEqual(self.picked(sid), ('gemini-helium', 'low'))
+        self.assertEqual(self.texts(), ['hello', 'once', 'again'])
+
     def test_changed_while_open_the_chat_goes_on(self):
         sid = self.start('hello')
         self.quiet(sid)
@@ -128,7 +140,7 @@ class ChatModelTest(ModelBase):
         self.assertEqual(len(self.texts()), 1, 'nothing is sent for it')
         self.ok('say', sid=sid, text='more')
         self.quiet(sid)
-        self.assertEqual(self.lines(sid), ['user: hello', 'text: You wrote: hello', 'user: more', 'text: You wrote: more'])
+        self.assertEqual(self.lines(sid), ['user: hello', 'text: You wrote: hello', 'user: more', 'note: Now using gemini-helium (low).', 'text: You wrote: more'])
         self.assertEqual((self.runs(sid), len(self.got('session/new')), len(self.got('initialize'))), (('gemini-helium', 'low'), 1, 1))
         n = len(self.sets())
         self.ok('say', sid=sid, text='again')

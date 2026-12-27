@@ -137,7 +137,7 @@ pub fn above<'a>(items: &'a [Item], id: &str) -> Option<&'a str> {
     Some(l[at.checked_sub(1)?].id.as_str())
 }
 
-/// The button that opens the list: "3 waiting", or "2 to check" when the person has to look.
+/// The button that opens the list: "3 waiting", "2 to check", "2 scheduled", or "Schedules" when connected.
 pub fn button(items: &[Item]) -> Option<String> {
     let (look, live, _) = parts(items);
     match (look.len(), live.len()) {
@@ -145,6 +145,152 @@ pub fn button(items: &[Item]) -> Option<String> {
         (0, n) => Some(format!("{n} waiting")),
         (n, _) => Some(format!("{n} to check")),
     }
+}
+
+/// Button label taking both queued items and recurring/one-shot schedules into account.
+pub fn button_with_schedules(items: &[Item], schedules: &[Schedule]) -> Option<String> {
+    if let Some(w) = button(items) {
+        return Some(w);
+    }
+    let active = schedules.iter().filter(|s| s.enabled).count();
+    if active > 0 {
+        return Some(format!("{active} scheduled"));
+    }
+    if !schedules.is_empty() {
+        return Some("Schedules".into());
+    }
+    None
+}
+
+/// One run in a schedule's history (server/schedules.py).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ScheduleRun {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub at: f64,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub scheduled_for: Option<f64>,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub late: bool,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub reason: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub error: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub machine: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub sid: Option<String>,
+}
+
+impl ScheduleRun {
+    pub fn key(&self, fallback_machine: &str) -> Option<String> {
+        let sid = self.sid.as_deref().filter(|s| !s.is_empty())?;
+        let m = self.machine.as_deref().filter(|m| !m.is_empty()).unwrap_or(fallback_machine);
+        Some(format!("{m}:{sid}"))
+    }
+
+    pub fn says(&self) -> String {
+        let detail = self.reason.as_deref().or(self.error.as_deref()).map(str::trim).filter(|s| !s.is_empty());
+        let base = match self.state.as_str() {
+            "started" if self.late => "Started late",
+            "started" => "Started",
+            "queued" => "Queued",
+            "skipped" => "Skipped",
+            "blocked" => "Blocked by budget",
+            "failed" => "Failed",
+            "unclear" => "Unclear",
+            "cancelled" => "Cancelled",
+            other => other,
+        };
+        match detail {
+            Some(d) => format!("{base}: {d}"),
+            None => base.to_string(),
+        }
+    }
+}
+
+/// One scheduled chat (server/schedules.py, #165).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Schedule {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub prompt_cut: bool,
+    #[serde(default)]
+    pub machine: String,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub folder: String,
+    #[serde(default)]
+    pub agent: String,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub model: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub account: Option<String>,
+    #[serde(default)]
+    pub rule: serde_json::Value,
+    #[serde(default)]
+    pub summary: String,
+    /// "run" or "skip"
+    #[serde(default)]
+    pub missed: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub blocked: bool,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub next_at: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub last_run: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub history: Vec<ScheduleRun>,
+}
+
+impl Schedule {
+    pub fn title(&self) -> String {
+        let name = self.name.trim();
+        if !name.is_empty() {
+            return name.to_string();
+        }
+        self.prompt
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| "Scheduled chat".into())
+    }
+
+    pub fn on(&self) -> &str {
+        self.label.as_deref().filter(|l| !l.trim().is_empty()).unwrap_or(&self.machine)
+    }
+
+    pub fn missed_label(&self) -> &'static str {
+        if self.missed == "run" { "Run late if missed" } else { "Skip if missed" }
+    }
+}
+
+/// The answer of POST /api/schedules.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ApiSchedules {
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub schedules: Vec<Schedule>,
+}
+
+/// The answer of GET /api/schedules/<id>: one schedule with its whole prompt.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ApiScheduleItem {
+    #[serde(default)]
+    pub schedule: Schedule,
 }
 
 /// `at_limit` on a chat's row: it stopped at a plan limit and can carry on once that has reset.
@@ -270,5 +416,24 @@ mod tests {
             a(serde_json::json!({"window": "day", "limit": "daily"})).says(None),
             "This chat stopped at your hard limit for the day."
         );
+    }
+
+    #[test]
+    fn schedules_deserialize_and_label_button() {
+        let got: ApiSchedules = serde_json::from_value(serde_json::json!({
+            "schedules": [{
+                "id": "sch-1", "name": "", "prompt": "Check tests\nMore details", "machine": "studio",
+                "label": "Studio", "folder": "app", "summary": "Daily at 09:00", "missed": "run",
+                "enabled": true, "history": [{"id": "r-1", "state": "started", "late": true, "sid": "abc"}]
+            }]
+        }))
+        .unwrap();
+        assert_eq!(got.schedules.len(), 1);
+        let s = &got.schedules[0];
+        assert_eq!(s.title(), "Check tests");
+        assert_eq!(s.missed_label(), "Run late if missed");
+        assert_eq!(s.history[0].says(), "Started late");
+        assert_eq!(s.history[0].key("studio").as_deref(), Some("studio:abc"));
+        assert_eq!(button_with_schedules(&[], &got.schedules).as_deref(), Some("1 scheduled"));
     }
 }

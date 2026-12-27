@@ -1588,15 +1588,15 @@ class BusyRecordTest(ChatBase):
 
     def test_a_model_that_cannot_be_put_back_does_not_hide_why(self):
         sid = self.start('')
-        real, n = self.sb.acp_set, []
+        real, n = self.sb.locked_update, []
 
-        def put(sid, **new):
-            n.append(new)
+        def put(path, change, *a, **k):
+            n.append(path)
             if len(n) > 1:
                 raise PermissionError(errno.EACCES, 'busy')
-            return real(sid, **new)
+            return real(path, change, *a, **k)
         rec = self.sb.acp_get(sid)
-        with mock.patch.object(self.sb, 'acp_set', put), mock.patch.object(self.sb, 'acp_say', side_effect=self.sb.RpcError('not taken')), \
+        with mock.patch.object(self.sb, 'locked_update', put), mock.patch.object(self.sb, 'acp_say', side_effect=self.sb.RpcError('not taken')), \
                 mock.patch.object(self.sb.acp_of(rec).__class__, 'pick', lambda *a: {'model': 'm'}):
             with self.assertRaisesRegex(self.sb.RpcError, 'not taken'):
                 self.sb.acp_switch(rec, {'model': 'm', 'prompt': 'x'}, time.time())

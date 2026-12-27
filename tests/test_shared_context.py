@@ -376,8 +376,7 @@ class ForCodexTest(Base):
         (self.repo / 'docs' / 'b.md').write_text(f'NEXT file. {ref}')
         (loose / 'a.md').write_text(f'NO repo. {ref} @../code/fine.md')  # a download with no .git
         (self.home / 'code' / 'fine.md').write_text('FINE notes')
-        # (a full path with a drive letter isn't understood yet: #547)
-        (self.cdir / 'CLAUDE.md').write_text('GLOBAL @~/code/app/a.md @~/loose/a.md'.replace('~/code/app', '~/code/app' if os.name == 'nt' else str(self.repo)))
+        (self.cdir / 'CLAUDE.md').write_text(f'GLOBAL @{self.repo}/a.md @~/loose/a.md')
         out = self.for_codex()
         for w in ('FROM repo', 'NEXT file', 'NO repo', 'FINE notes'):
             self.assertIn(w, out)
@@ -403,6 +402,46 @@ class ForCodexTest(Base):
         self.assertNotIn(str(big), seen)
         self.assertNotIn('OUTSIDE', out)
         self.assertIn(str(Path('.claude/rules')), out[out.index('Left out'):])
+
+    def test_windows_drive_letter_imports_and_unc_paths(self):
+        # 1) Regex captures drive-letter imports with both slashes and UNC paths
+        found = [m.group(1) for m in self.sb._IMPORT_RE.finditer(r'Read @C:\notes\a.md and @C:/notes/b.md and @\\srv\share\c.md')]
+        self.assertEqual(found, [r'C:\notes\a.md', 'C:/notes/b.md', r'\\srv\share\c.md'])
+        # 2) On non-Windows, drive-letter imports and UNC paths are named under Left out and never followed
+        (self.repo / 'CLAUDE.md').write_text(r'Mine. @C:\notes\a.md @C:/notes/b.md @\\srv\share\c.md')
+        out = self.for_codex()
+        left = out[out.index('Left out'):]
+        for ref in (r'@C:\notes\a.md', '@C:/notes/b.md', r'@\\srv\share\c.md'):
+            self.assertIn(ref, left)
+        # 3) On Windows (simulated via IS_WIN=True + drive-mapped Path), both slashes bring files in when allowed,
+        #    outside files go to Left out, and UNC paths are still never followed
+        allowed = self.repo / 'notes' / 'a.md'
+        allowed_fwd = self.repo / 'notes' / 'b.md'
+        outside = self.home / 'outside' / 'secret.md'
+        for p, txt in ((allowed, 'WIN BACKSLASH NOTE'), (allowed_fwd, 'WIN SLASH NOTE'), (outside, 'SECRET OUTSIDE')):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(txt)
+        drive_map = {
+            r'C:\notes\a.md': allowed,
+            'C:/notes/b.md': allowed_fwd,
+            r'C:\outside\secret.md': outside,
+        }
+        RealPath = Path
+
+        def fake_path(arg, *rest):
+            if not rest and isinstance(arg, str) and arg in drive_map:
+                return drive_map[arg]
+            return RealPath(arg, *rest)
+
+        (self.repo / 'CLAUDE.md').write_text(r'Mine. @C:\notes\a.md @C:/notes/b.md @C:\outside\secret.md @\\srv\share\c.md')
+        with mock.patch.object(self.sb, 'IS_WIN', True), mock.patch.object(self.sb, 'Path', side_effect=fake_path):
+            out = self.for_codex()
+        self.assertIn('WIN BACKSLASH NOTE', out)
+        self.assertIn('WIN SLASH NOTE', out)
+        self.assertNotIn('SECRET OUTSIDE', out)
+        left = out[out.index('Left out'):]
+        self.assertIn(r'@C:\outside\secret.md', left)
+        self.assertIn(r'@\\srv\share\c.md', left)
 
     def test_a_home_folder_that_is_a_repository_opens_nothing(self):
         self.private()

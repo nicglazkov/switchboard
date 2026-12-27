@@ -219,7 +219,32 @@ impl SettingsView {
         .detach();
     }
 
+    fn server_login(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.srv.sending || self.srv.loading || self.srv.waiting.is_some() {
+            return;
+        }
+        self.srv.sending = true;
+        self.srv.error = None;
+        cx.notify();
+        let core = self.app.read(cx).core.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { core.server_login(on) }).await;
+            let _ = this.update(cx, |v, cx| {
+                v.srv.sending = false;
+                if let Err(e) = result {
+                    v.srv.error = Some(e.to_string());
+                }
+                v.server_load(false, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn server_restart(&mut self, cx: &mut Context<Self>) {
+        if self.srv.sending {
+            return;
+        }
         let now = AppState::now();
         match super::arm_click(self.srv.restart_armed, now) {
             super::ArmClick::Go => {}
@@ -364,8 +389,34 @@ impl SettingsView {
             }
             Some(Ok(i)) => i,
         };
-        page.child(self.server_status(t, info, &addr, now))
-            .child(self.server_updates(t, info, now, cx))
+        let mut page = page.child(self.server_status(t, info, &addr, now));
+        if info.mode == "windows" {
+            let action = info.start_at_login.map(|on| {
+                let busy = self.srv.sending || self.srv.loading || self.srv.waiting.is_some();
+                ui::line_btn(t, "srv-login", 32.)
+                    .child(if busy {
+                        "Checking"
+                    } else if on {
+                        "Turn off"
+                    } else {
+                        "Turn on"
+                    })
+                    .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.server_login(!on, cx)))
+                    .into_any_element()
+            });
+            let login = match info.start_at_login {
+                Some(true) => "On. The server starts when you sign in. Turning this off leaves it running now.",
+                Some(false) => "Off. After signing in, start the server with switchboard.ps1 start.",
+                None => "Could not confirm the sign-in tasks. Check Task Scheduler on this PC.",
+            };
+            page = page.child(Self::group(t, "Windows home computer", None, vec![
+                Self::crow(t, "Start at sign-in", Some(login.into()), action),
+                Self::crow(t, "Availability", Some("This PC needs a signed-in user. Signing out or sleeping interrupts access and alerts.".into()), None),
+                Self::crow(t, "Tool keys", Some("Set keys on the PC that runs the tool. Windows Credential Manager keeps them for that user.".into()), None),
+                Self::crow(t, "Local terminals", Some("Windows cannot always identify the program in a terminal. Switchboard asks before closing an open shell.".into()), None),
+            ]));
+        }
+        page.child(self.server_updates(t, info, now, cx))
             .child(self.server_care(t, info, &addr, now, cx))
             .child(Self::setup_again(t))
             .into_any_element()

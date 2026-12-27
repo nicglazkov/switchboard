@@ -1,0 +1,52 @@
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
+import phones
+
+
+class Everyday(unittest.TestCase):
+    def test_names_follow_ids(self):
+        app = SimpleNamespace(_load_json=lambda _: {'b': 'Phone'})
+        names = phones.Phones(app, ValueError)
+        rows = [dict(id='b', name='Tablet', kind='phone'), dict(id='a', name='Phone', kind='phone')]
+        result = names.named(dict(devices=rows))
+        self.assertEqual([r['name'] for r in result['devices']], ['Phone (2)', 'Phone'])
+        self.assertEqual(result['devices'][0]['given'], 'Phone')
+
+    def test_manual_kind_survives_poll(self):
+        import fleet
+        f = fleet.Fleet([dict(name='desk', label='Desk', target='node:desk')])
+        f.set_form('desk', 'mini')
+        f.learn('desk', {'device': {'form': 'desktop'}})
+        self.assertEqual(f.config()[0]['form'], 'mini')
+        f.set_form('desk', 'auto')
+        f.learn('desk', {'device': {'form': 'server'}})
+        self.assertEqual(f.config()[0]['form'], 'server')
+        f.learn('desk', {'device': {}})
+        self.assertIsNone(f.config()[0].get('form'))
+
+    def test_phone_rename_persists_for_the_same_id(self):
+        from threading import Lock
+        from unittest.mock import patch
+        state = {}
+        app = SimpleNamespace(_load_json=lambda _: dict(state), _save_json=lambda _, d: state.update(d), prefs_lock=Lock())
+        names = phones.Phones(app, ValueError)
+        device = dict(id='abcdefgh', kind='phone', name='Tablet')
+        with patch.object(phones.nodes_mod, 'devices', return_value=dict(devices=[device])):
+            names.rename(dict(rename=device['id'], name='Study'))
+            self.assertEqual(names.listed(), {'abcdefgh': 'Study'})
+            with self.assertRaises(ValueError):
+                names.rename(dict(rename='ijklmnop', name='Study'))
+
+    def test_undo_wont_overwrite_a_later_rename(self):
+        import fleet
+        f = fleet.Fleet([dict(name='desk', label='Desk', target='node:desk')])
+        f.rename('desk', 'Work')
+        f.restore_label('desk', 'Work', 'Desk')
+        f.rename('desk', 'Study')
+        with self.assertRaises(fleet.FleetError):
+            f.restore_label('desk', 'Work', 'Desk')
+        self.assertEqual(f.config()[0]['label'], 'Study')

@@ -39,6 +39,15 @@ class LeanStartTest(unittest.TestCase):
         self.assertIsNotNone(self.argv('mcp', exe=sys.executable))
         self.assertTrue(pyc.exists())
 
+    def test_apple_python_cache_redirects_into_helper_folder(self):
+        apple_cache = Path(self.tmp) / 'Library' / 'Caches' / 'com.apple.python'
+        with mock.patch.object(sys, 'pycache_prefix', str(apple_cache)):
+            got = self.argv('mcp', env={}, exe=sys.executable)
+            self.assertIsNotNone(got)
+            self.assertEqual(sys.pycache_prefix, str(self.copy.resolve().parent / 'pycache'))
+            self.assertFalse(apple_cache.exists(), 'nothing written under com.apple.python')
+            self.assertTrue((self.copy.resolve().parent / 'pycache').exists())
+
     def test_a_folder_that_cannot_keep_bytecode_runs_as_before(self):
         with mock.patch('py_compile.compile', side_effect=OSError('read-only')):
             self.assertIsNone(self.argv('mcp', exe=sys.executable))

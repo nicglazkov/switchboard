@@ -1,0 +1,170 @@
+//! Master job summaries travel with the board. Reports are read only on demand.
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Summary {
+    pub id: String,
+    pub title: String,
+    pub state: String,
+    pub workers_total: usize,
+    pub workers_done: usize,
+    pub master: Chat,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Chat {
+    pub machine: Option<String>,
+    pub sid: Option<String>,
+}
+
+impl Chat {
+    pub fn matches(&self, key: &str) -> bool {
+        key.split_once(':').is_some_and(|(m, s)| self.machine.as_deref() == Some(m) && self.sid.as_deref() == Some(s))
+    }
+
+    pub fn key(&self) -> Option<String> {
+        let (m, s) = (self.machine.as_deref()?, self.sid.as_deref()?);
+        (!m.is_empty() && !s.is_empty() && !m.contains(':') && !s.contains(':')).then(|| format!("{m}:{s}"))
+    }
+}
+
+pub fn valid(id: &str) -> bool {
+    id.len() == 14 && id.starts_with("m-") && id[2..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn text<'a>(row: &'a Value, key: &str) -> &'a str {
+    row[key].as_str().unwrap_or("").trim()
+}
+
+pub fn rows<'a>(job: &'a Value, key: &str) -> &'a [Value] {
+    job[key].as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+pub fn reason(w: &Value) -> String {
+    let state = text(w, "state");
+    let message = [text(w, "error"), text(&w["question"], "text"), text(&w["check"], "reason"), text(w, "note")]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .unwrap_or(match state {
+            "asked" => "Open the chat to answer.",
+            "failed" => "The worker failed. Check the chat.",
+            "conflict" => "Resolve the merge conflict.",
+            "queued" => "Waiting for a place to start.",
+            _ => "",
+        });
+    message.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub const GROUPS: [&str; 6] = ["Needs attention", "Working", "Merging", "Starting", "Queued", "Finished"];
+
+pub fn groups(job: &Value, offline: impl Fn(&str) -> bool) -> [Vec<&Value>; 6] {
+    let mut groups: [Vec<&Value>; 6] = Default::default();
+    for w in rows(job, "workers") {
+        let i = match text(w, "state") {
+            _ if !text(w, "error").is_empty() => 0,
+            "working" | "starting" | "merging" if offline(text(w, "machine")) => 0,
+            "done" if w["check"]["status"] == "checking" => 1,
+            "done" if !w["check"].is_null() && w["check"]["status"] != "passed" => 0,
+            "working" => 1,
+            "merging" => 2,
+            "starting" => 3,
+            "queued" => 4,
+            "done" | "merged" | "stopped" => 5,
+            _ => 0,
+        };
+        groups[i].push(w);
+    }
+    groups
+}
+
+pub fn limit_body(old: &Value, input: Option<&str>) -> Result<Value, &'static str> {
+    let mut next = old.as_object().ok_or("Reload the job to see its limits.")?.clone();
+    if let Some(input) = input {
+        let n = input.trim().parse::<u64>().ok().filter(|n| *n > 0).ok_or("Enter a whole number above zero.")?;
+        next.insert("max_workers".into(), n.into());
+    } else {
+        next.remove("max_workers");
+    }
+    Ok(json!({"limits": next, "expected_limits": old}))
+}
+
+pub fn issue_pick(repo: &str, selection: &str, label: bool, comments: bool) -> Result<Value, &'static str> {
+    let mut body = json!({"action":"issues", "github":repo.trim(), "comments":comments});
+    if selection.trim().is_empty() {
+        return Err("Enter a label or issue numbers.");
+    }
+    if label {
+        body["label"] = selection.trim().into();
+    } else {
+        let numbers = selection
+            .split(',')
+            .map(|n| n.trim().parse::<u64>().ok().filter(|n| *n > 0))
+            .collect::<Option<Vec<_>>>()
+            .ok_or("Separate issue numbers with commas.")?;
+        body["numbers"] = json!(numbers);
+    }
+    Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_limit_keeps_placement_and_total() {
+        let old = json!({"machines":{"work":2},"total_workers":300});
+        let body = limit_body(&old, Some(" 120 ")).unwrap();
+        assert_eq!(body["expected_limits"], old);
+        assert_eq!(body["limits"]["max_workers"], 120);
+        assert_eq!(limit_body(&body["limits"], None).unwrap()["limits"], old);
+        for bad in ["", "0", "-1", "1.5"] {
+            assert!(limit_body(&old, Some(bad)).is_err());
+        }
+    }
+
+    #[test]
+    fn all_workers_once_and_problems_first() {
+        let mut workers = vec![json!({"state":"done"}); 100];
+        workers[0] = json!({"state":"working"});
+        workers[1] = json!({"state":"asked","question":{"text":"Which\n branch?"}});
+        workers[2] = json!({"state":"merging","error":"Check the merge."});
+        let job = json!({"workers":workers});
+        let g = groups(&job, |_| false);
+        assert_eq!(reason(g[0][0]), "Which branch?");
+        assert_eq!(groups(&job, |_| true)[0].len(), 3);
+        assert_eq!(g.map(|v| v.len()), [2, 1, 0, 0, 0, 97]);
+    }
+
+    #[test]
+    fn summaries_come_from_the_board_without_reports() {
+        let raw: crate::api::ApiSessions = serde_json::from_value(json!({
+            "master_jobs": [null, {"id":"m-012345abcdef", "title":"Work", "state":"running",
+                "master":{"machine":"work", "sid":"a"}, "workers_total":30, "workers_done":5}]
+        }))
+        .unwrap();
+        let snap = crate::model::normalize(&raw, 1.);
+        assert_eq!(snap.master_jobs.len(), 1);
+        assert!(snap.master_jobs[0].master.matches("work:a"));
+        assert!(!snap.master_jobs[0].master.matches("personal:a"));
+        assert!(crate::model::Snapshot::empty().master_jobs.is_empty());
+    }
+
+    #[test]
+    fn issues_require_a_deliberate_selection() {
+        assert!(issue_pick("work/app", "4,other", false, false).is_err());
+        let pick = issue_pick("work/app", "4, 7", false, false).unwrap();
+        assert_eq!(pick["numbers"], json!([4, 7]));
+        assert_eq!(pick["comments"], false);
+        assert_eq!(issue_pick("work/app", "4", true, false).unwrap()["label"], "4");
+    }
+
+    #[test]
+    fn job_and_chat_routes() {
+        assert!(valid("m-012345abcdef"));
+        assert!(!valid("m-012345/stop"));
+        assert_eq!(Chat::default().key(), None);
+        let chat = Chat { machine: Some("work".into()), sid: Some("a".into()) };
+        assert_eq!(chat.key().as_deref(), Some("work:a"));
+    }
+}

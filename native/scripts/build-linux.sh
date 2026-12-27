@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Build the Linux x86_64 binary on the Linux host (SB_LINUX_HOST, see hosts.sh) and bring it back.
+# Build the native Linux binary on the Linux host (SB_LINUX_HOST, see hosts.sh) and bring it back.
 #   native/scripts/build-linux.sh
-# Output: native/dist/Switchboard-linux-x86_64          plain binary (curl, chmod +x, run)
-#         native/dist/Switchboard-linux-x86_64.tar.gz   binary + .desktop + icon + license notices + server kit, for a
+# Output: native/dist/Switchboard-linux-${arch}          plain binary (curl, chmod +x, run)
+#         native/dist/Switchboard-linux-${arch}.tar.gz   binary + .desktop + icon + license notices + server kit, for a
 #                                                       launcher entry
 #         native/dist/symbols/<version>-<build>/         *.debug files for crash backtraces, not shipped
 # Runtime needs Vulkan (mesa or vendor driver), libxkbcommon, and X11 or Wayland.
@@ -10,8 +10,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 . scripts/hosts.sh
 . scripts/remote-dir.sh
-sb_hosts SB_LINUX_HOST
-H=$SB_LINUX_HOST
+arch=${SB_LINUX_ARCH:-x86_64}
+case "$arch" in
+  arm64) sb_hosts SB_LINUX_ARM_HOST; H=$SB_LINUX_ARM_HOST ;;
+  x86_64) sb_hosts SB_LINUX_HOST; H=$SB_LINUX_HOST ;;
+  *) exit 2 ;;
+esac
 sb_update_env
 REMOTE=${SB_REMOTE:-switchboard-native-build}
 
@@ -27,15 +31,22 @@ rsync -a --delete --exclude __pycache__ ../scripts/install $H:$REMOTE/kit/script
 # its pinned SHA-256. Without it the installer uses the computer's own Python, or downloads the pinned build itself.
 if [ "${SB_KIT_PYTHON:-0}" = 1 ]; then
   PYTMP=$(mktemp -d)
-  bash ../scripts/install/fetch-python.sh "$PYTMP" linux-x86_64
+  bash ../scripts/install/fetch-python.sh "$PYTMP" linux-${arch}
   rsync -a --delete "$PYTMP/" $H:$REMOTE/kit/python/
   rm -rf "$PYTMP"
 else
   ssh -q $H "rm -rf $REMOTE/kit/python"
 fi
-ssh -q $H "SB_BUILD='${SB_BUILD:-}' SB_UPDATE_PUBKEY='$SB_UPDATE_PUBKEY' SB_UPDATE_FEED='$SB_UPDATE_FEED' SB_RELAY_DEFAULT='$SB_RELAY_DEFAULT' bash $REMOTE/scripts/remote/linux-build.sh"
+ssh -q $H "SB_LINUX_ARCH=$arch SB_BUILD='${SB_BUILD:-}' SB_UPDATE_PUBKEY='$SB_UPDATE_PUBKEY' SB_UPDATE_FEED='$SB_UPDATE_FEED' SB_RELAY_DEFAULT='$SB_RELAY_DEFAULT' bash $REMOTE/scripts/remote/linux-build.sh"
 mkdir -p dist
-scp -q $H:$REMOTE/dist/Switchboard-linux-x86_64 $H:$REMOTE/dist/Switchboard-linux-x86_64.build $H:$REMOTE/dist/Switchboard-linux-x86_64.tar.gz $H:$REMOTE/dist/switchboard-node-linux $H:$REMOTE/dist/switchboard-hub-linux dist/
-rsync -a $H:$REMOTE/dist/symbols/ dist/symbols/
-chmod +x dist/Switchboard-linux-x86_64 dist/switchboard-node-linux dist/switchboard-hub-linux
-ls -l dist/Switchboard-linux-x86_64 dist/Switchboard-linux-x86_64.tar.gz
+base=Switchboard-linux-$arch
+scp -q "$H:$REMOTE/dist/$base" "$H:$REMOTE/dist/$base.build" "$H:$REMOTE/dist/$base.tar.gz" "$H:$REMOTE/dist/$base.deb" dist/
+suffix=""
+if [ "$arch" = arm64 ]; then suffix=-arm64; fi
+for bin in switchboard-node-linux switchboard-hub-linux; do
+  scp -q "$H:$REMOTE/dist/$bin" "dist/$bin$suffix"
+  chmod +x "dist/$bin$suffix"
+done
+rsync -a "$H:$REMOTE/dist/symbols/" dist/symbols/
+chmod +x "dist/$base"
+ls -l "dist/$base" "dist/$base.tar.gz" "dist/$base.deb"

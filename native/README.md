@@ -129,3 +129,17 @@ Every dependency is pinned in `native/Cargo.toml` and `Cargo.lock`, and every bu
   numbers and Manrope Bold for the wordmark.
 - The release profile is `opt-level = 3` with fat LTO and one codegen unit, stripped. Debug symbols are kept
   outside the shipped app.
+
+### Linux packages
+
+Use a Debian or Ubuntu builder with dpkg-deb and the development libraries listed above.
+Run `native/scripts/build-linux.sh` for amd64. For ARM use a native ARM64 builder configured
+as SB_LINUX_ARM_HOST and run `SB_LINUX_ARCH=arm64 native/scripts/build-linux.sh`.
+The builder checks its architecture. ARM needs its own native graphics libraries.
+
+Install or upgrade with `sudo apt install ./Switchboard-linux-x86_64.deb` from native/dist
+(use `Switchboard-linux-arm64.deb` on ARM). Remove with `sudo apt remove switchboard`.
+Debian packages cover both systems, register the menu entry and icon, and give dpkg an exact
+file list. There are no install or removal hooks. Separately installed services and personal
+files stay. Use the archive on other distributions. Distribute packages through a trusted
+channel. The script does not sign an apt repository.

@@ -578,6 +578,18 @@ class RealHubTest(unittest.TestCase):
             self.assertIn('the hub is not reachable', said)
         self.assertEqual(os.environ['SWITCHBOARD_HUB_URL'], 'http://127.0.0.1:1')
 
+    def test_a_test_without_its_own_node_cannot_reach_the_real_node(self):
+        code = ('import sys, tests\nsys.path.insert(0, "server")\nimport nodes\nprint(nodes.CONTROL)\n'
+                'try:\n    nodes.control_call("GET", "/devices")\nexcept OSError as e:\n    print(e)')
+        for real in (None, 'http://127.0.0.1:8137'):
+            env = {k: v for k, v in os.environ.items() if k != 'SWITCHBOARD_NODE_CONTROL'}
+            r = subprocess.run([sys.executable, '-c', code], env=dict(env, **({'SWITCHBOARD_NODE_CONTROL': real} if real else {})),
+                               cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True)
+            where, said = (r.stdout.splitlines() + ['', ''])[:2]
+            self.assertEqual(where, 'http://127.0.0.1:1', r.stderr)
+            self.assertTrue(said, 'control_call must fail on the closed port')
+        self.assertEqual(os.environ['SWITCHBOARD_NODE_CONTROL'], 'http://127.0.0.1:1')
+
 
 if __name__ == '__main__':
     unittest.main()

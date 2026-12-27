@@ -34,12 +34,47 @@ class Phones:
         self.lock = threading.Lock()  # removed_phones.json: read, change and save as one step
         self._silent = float('-inf')  # when the node last did not answer
 
+    def named(self, result):
+        names = self.app._load_json('phone-names.json')
+        rows = [dict(row) for row in result['devices']]
+        result = dict(result, devices=rows)
+        for row in rows:
+            if row.get('kind') == 'phone':
+                row['name'] = names.get(row['id']) or row.get('name') or 'Phone'
+        used = {str(r.get('name')).casefold() for r in rows if r.get('kind') != 'phone'}
+        for row in sorted(rows, key=lambda r: r['id']):
+            if row.get('kind') != 'phone':
+                continue
+            base = row['name']
+            n = 1
+            while row['name'].casefold() in used:
+                n += 1
+                row['name'] = f'{base} ({n})'
+            if n > 1:
+                row['given'] = base
+            used.add(row['name'].casefold())
+        return result
+
+    def rename(self, body):
+        dev, name = body.get('rename'), body.get('name')
+        if not isinstance(name, str) or not name.strip() or len(name) > 64 or not name.isprintable():
+            raise self.HttpError(400, 'Use a name with 1 to 64 characters.')
+        if not isinstance(dev, str) or not nodes_mod.DEVICE_ID_RE.fullmatch(dev):
+            raise self.HttpError(400, 'Choose a paired phone or tablet.')
+        if not any(r['id'] == dev and r.get('kind') == 'phone' for r in nodes_mod.devices()['devices']):
+            raise self.HttpError(409, 'Check the paired devices again.')
+        with self.app.prefs_lock:
+            names = self.app._load_json('phone-names.json')
+            names[dev] = name.strip()
+            self.app._save_json('phone-names.json', names)
+        return {'ok': True}
+
     def listed(self):
         """{id: name} of the paired devices, or None when that is not known: the node did not answer (keys are off, it
         is down, or it cannot read its list), or its list is empty. A node from before #160 also answers with an empty
         list when it cannot read it, so an empty one never counts as "every phone was removed"."""
         try:
-            return {d['id']: d.get('name') for d in nodes_mod.devices()['devices']} or None
+            return {d['id']: d.get('name') for d in self.named(nodes_mod.devices())['devices']} or None
         except OSError:
             return None
 

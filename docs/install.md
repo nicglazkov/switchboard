@@ -337,10 +337,16 @@ The helper on your other computers and the app stay until you remove them there.
 A device reaches your home computer from another network in one of two ways: over a VPN (virtual private
 network), or by device key. Never forward the ports to the internet.
 
-Device keys are off until you turn them on. A paired computer or phone finds the home computer by its key from
-any network, directly where it can and through a relay where it can't, with no VPN. The phone apps that pair are
-not released yet. See [Pair a computer](features/pair-a-computer.md) and
-[Pair a phone](features/pair-a-phone.md).
+Device keys are off until you turn them on. They identify your devices and encrypt the connection.
+You also need a way to reach the home computer. Choose one in **Settings > Connections**.
+
+- **My own Tailscale** uses your existing network. Set up Tailscale on both devices.
+- **Same network** uses a reachable home address. It does not restrict connections to a particular Wi-Fi network.
+- **My own relay** uses an HTTPS relay you provide. Its operator can see connection details even when data travels directly.
+- **Switchboard relay** is available only in builds with a relay address, and only if you choose it.
+
+Changing this choice leaves existing server addresses alone. See [Pair a computer](features/pair-a-computer.md)
+and [Pair a phone](features/pair-a-phone.md).
 
 Without device keys, use a VPN. With [Tailscale](https://tailscale.com):
 
@@ -358,7 +364,8 @@ leaves home, pick the Tailscale name in `switchboard setup` before you add it.
     Device keys are off until you turn them on.
 
 A device key is a key that a computer or phone makes for itself. With device keys, a computer joins your home
-computer with a short code or a link, and there is no address to type. Turn keys on at install, as below, or
+computer with a pairing link. Without a relay, also enter the home IP address and port shown in **Settings > Devices**.
+A short code needs a relay both devices can reach. Turn keys on at install, as below, or
 later, from the desktop app or with `switchboard keys on`. See
 [Pair a computer](features/pair-a-computer.md#turn-keys-on).
 

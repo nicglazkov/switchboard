@@ -97,6 +97,7 @@ pub fn close_window_of(tab: &Entity<TermTab>, cx: &mut App) {
 
 /// A terminal in a window of its own. Closing the window detaches; the chat keeps running.
 pub struct TermWindow {
+    voice: Entity<crate::voice::Voice>,
     tab: Entity<TermTab>,
     /// The window's title, for the title bar a Linux window draws when the system draws none.
     title: String,
@@ -176,7 +177,14 @@ impl TermWindow {
                 });
                 let f = tab.read(cx).focus.clone();
                 window.focus(&f, cx);
-                TermWindow { tab, title, _subs: vec![sub, rel, follow] }
+                let voice = cx.new(|_| crate::voice::Voice::new(app.clone()));
+                let redraw = cx.observe(&voice, |_, _, cx| cx.notify());
+                let active = cx.observe_window_activation(window, |this: &mut TermWindow, window, cx| {
+                    if !window.is_window_active() {
+                        this.voice.update(cx, |voice, cx| voice.close(cx));
+                    }
+                });
+                TermWindow { tab, title, voice, _subs: vec![sub, rel, follow, redraw, active] }
             })
         });
         if let Err(e) = res {
@@ -189,8 +197,14 @@ impl Render for TermWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::get(cx);
         // Cmd+W here closes this window (the board's own Cmd+W never reaches it).
+        let mut keys = gpui::KeyContext::new_with_defaults();
+        keys.add("TermWindow");
+        keys.add(self.voice.read(cx).key(cx));
         let body = div()
-            .key_context("TermWindow")
+            .key_context(keys)
+            .on_action(cx.listener(|this, _: &crate::view::ToggleVoice, _, cx| {
+                this.voice.update(cx, |voice, cx| voice.toggle(cx));
+            }))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
                 if !this.ask_before_close(cx) {
                     window.remove_window();
@@ -208,7 +222,8 @@ impl Render for TermWindow {
             .bg(t.bg)
             .font_family(crate::theme::UI)
             .text_color(t.ink)
-            .child(self.tab.clone());
+            .child(self.tab.clone())
+            .child(self.voice.clone());
         crate::frame::framed(window, &t, &self.title, body)
     }
 }
@@ -370,7 +385,13 @@ impl BoardView {
         let others = groups.iter().filter(|g| Some(&g.id) != own.as_ref()).count();
         // Where "Add to group" sits, for its list beside the menu: the menu's top and padding, the star and rename
         // rows and their rule, then "Add to new group".
-        let top_rows = can_star as u8 + can_rename as u8;
+        let job = self
+            .tabs
+            .get(i)
+            .and_then(|tab| tab.read(cx).key.as_ref())
+            .and_then(|key| c.app.snap.master_jobs.iter().find(|j| j.master.matches(key)))
+            .map(|j| j.id.clone());
+        let top_rows = can_star as u8 + can_rename as u8 + job.is_some() as u8;
         let sub_top = ui::header() + 2. + 7. + if top_rows > 0 { 32. * top_rows as f32 + 9. } else { 0. } + 32. - 6.;
         let sub = if can_group && others > 0 { self.group_submenu(c, id, x, sub_top, w, own.as_deref()) } else { None };
         let row = |id: &'static str, ic: &'static str, title: &str, keys: String| {
@@ -420,6 +441,14 @@ impl BoardView {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .flex()
                         .flex_col()
+                        .when_some(job, |d, job| {
+                            d.child(row("tm-master", "list", "Open job", String::new()).on_click(cx.listener(
+                                move |this, _: &ClickEvent, window, cx| {
+                                    this.tab_menu = None;
+                                    this.open_master(job.clone(), window, cx);
+                                },
+                            )))
+                        })
                         .when(can_star, |d| {
                             d.child(
                                 row(

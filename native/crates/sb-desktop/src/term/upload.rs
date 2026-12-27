@@ -67,7 +67,7 @@ fn mb(n: u64) -> String {
 
 /// A file to send, read whole, or why it can't be. Run off the UI thread: a file on a slow disk or a network share
 /// can take a while.
-fn read_file(p: &Path) -> Result<Vec<u8>, String> {
+pub(crate) fn read_file(p: &Path) -> Result<Vec<u8>, String> {
     if p.is_dir() {
         return Err("You can't attach a folder. Choose the files inside it.".into());
     }

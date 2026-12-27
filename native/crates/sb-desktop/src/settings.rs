@@ -27,6 +27,8 @@ mod library_ui;
 mod phones_ui;
 #[path = "settings_server.rs"]
 mod server_ui;
+#[path = "settings_shared.rs"]
+mod shared_ui;
 #[path = "settings_subs.rs"]
 mod subs_ui;
 
@@ -39,6 +41,7 @@ use crate::ui;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Section {
     Appearance,
+    Projects,
     Terminal,
     NewSessions,
     /// Compact long chats at: its own page (settings_context.rs).
@@ -47,7 +50,9 @@ pub enum Section {
     /// The devices paired with the home computer (settings_devices.rs). In the sidebar only when the server
     /// connects devices with keys.
     Devices,
+    Connections,
     Library,
+    SharedFiles,
     Notifications,
     Chrome,
     Budget,
@@ -60,13 +65,16 @@ impl Section {
     /// Its name in the sidebar, and its icon.
     fn nav(self) -> (&'static str, &'static str) {
         match self {
+            Section::Projects => ("Projects", "folder"),
             Section::Appearance => ("Appearance", "sun"),
             Section::Terminal => ("Terminal", "term"),
             Section::NewSessions => ("Chats", "send"),
             Section::Context => ("Context window", "mem"),
             Section::Machines => ("Computers", "mac"),
+            Section::Connections => ("Connections", "globe"),
             Section::Devices => ("Devices", "key"),
             Section::Library => ("Library", "cube"),
+            Section::SharedFiles => ("Shared files", "copy"),
             Section::Notifications => ("Notifications", "bolt"),
             Section::Chrome => ("Chrome", "globe"),
             Section::Budget => ("Budget", "gauge"),
@@ -81,10 +89,10 @@ impl Section {
 /// machine follows it: the list that grows is the one that scrolls, and no fixed page sits below it, where a
 /// short window would hide it under the pinned foot.
 const NAV: [(&str, &[Section]); 5] = [
-    ("General", &[Section::Appearance, Section::Notifications]),
+    ("General", &[Section::Appearance, Section::Notifications, Section::Projects]),
     ("Chats", &[Section::NewSessions, Section::Context, Section::Terminal, Section::Budget]),
-    ("Agents and tools", &[Section::Library, Section::Chrome, Section::Privacy]),
-    ("Home computer", &[Section::Devices, Section::Server]),
+    ("Agents and tools", &[Section::Library, Section::SharedFiles, Section::Chrome, Section::Privacy]),
+    ("Home computer", &[Section::Connections, Section::Devices, Section::Server]),
     ("Computers", &[Section::Machines]),
 ];
 
@@ -331,7 +339,11 @@ struct Picker {
     dirs: Option<Result<ApiRootDirs, String>>,
 }
 
+#[path = "settings_projects.rs"]
+mod project_page;
+
 pub struct SettingsView {
+    projects: project_page::Projects,
     app: Entity<AppState>,
     focus: FocusHandle,
     section: Section,
@@ -398,6 +410,7 @@ pub struct SettingsView {
     /// of the address in use (it asks twice).
     addr: Entity<InputState>,
     /// Devices: the field Change opens for the home computer's relay.
+    device_name: Entity<InputState>,
     dev_relay: Entity<InputState>,
     addr_err: Option<String>,
     addr_removing: Option<(String, f64)>,
@@ -408,8 +421,11 @@ pub struct SettingsView {
     /// Settings > Server (settings_server.rs).
     srv: server_ui::Pane,
     /// Settings > Devices (settings_devices.rs).
+    #[cfg(unix)]
+    removal: crate::removal::Removal,
     dev: devices_ui::Pane,
     phones: phones_ui::Pane,
+    shared: shared_ui::Pane,
     _subs: Vec<Subscription>,
 }
 
@@ -474,6 +490,7 @@ impl SettingsView {
             }),
         ];
         let mut v = SettingsView {
+            projects: project_page::Projects::new(window, cx),
             app,
             focus: cx.focus_handle(),
             section,
@@ -491,6 +508,7 @@ impl SettingsView {
             agy_off_ask: None,
             subs_ui: subs_ui::SubsUi::new(window),
             addr,
+            device_name: cx.new(|cx| InputState::new(window, cx)),
             dev_relay,
             addr_err: None,
             addr_removing: None,
@@ -524,19 +542,28 @@ impl SettingsView {
             lib_deleting: None,
             drop: Default::default(),
             srv: Default::default(),
+            #[cfg(unix)]
+            removal: Default::default(),
             dev: Default::default(),
             phones: Default::default(),
+            shared: Default::default(),
             _subs: subs,
         };
         v.load(cx);
         if section == Section::Server {
             v.server_open(cx);
         }
-        if section == Section::Devices {
+        if matches!(section, Section::Devices | Section::Connections) {
             v.devices_open(cx);
+        }
+        if section == Section::Projects {
+            v.load_projects(None, cx);
         }
         if section == Section::Notifications {
             v.phones_load(cx);
+        }
+        if section == Section::SharedFiles {
+            v.shared_load(cx);
         }
         // How each computer is connected, for the Machines list, and whether Devices belongs in the sidebar.
         v.app.update(cx, |s, cx| s.load_keys(cx));
@@ -553,13 +580,16 @@ impl SettingsView {
         if s == Section::Server && self.section != Section::Server {
             self.server_open(cx);
         }
-        if self.section == Section::Devices && s != Section::Devices {
+        if matches!(self.section, Section::Devices | Section::Connections) && s != self.section {
             self.devices_close();
         }
-        if s == Section::Devices && self.section != Section::Devices {
+        if matches!(s, Section::Devices | Section::Connections) && self.section != s {
             self.devices_open(cx);
         }
         self.section = s;
+        if s == Section::Projects {
+            self.load_projects(None, cx);
+        }
         if s == Section::Notifications {
             self.phones.forget();
             self.phones_load(cx);
@@ -575,6 +605,9 @@ impl SettingsView {
         self.scroll.scroll_to_item(0);
         if s == Section::Library {
             self.app.update(cx, |s, cx| s.load_library(cx));
+        }
+        if s == Section::SharedFiles {
+            self.shared_load(cx);
         }
         cx.notify();
     }
@@ -894,7 +927,12 @@ impl SettingsView {
     }
 
     fn appearance(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
-        let mode = Mode::parse(self.app.read(cx).settings.theme.as_deref());
+        use crate::theme::{Season, SeasonPref};
+        let st = &self.app.read(cx).settings;
+        let mode = Mode::parse(st.theme.as_deref());
+        let spref = SeasonPref::parse(st.season_theme.as_deref());
+        let south = st.south_hemisphere;
+        let active = crate::theme::active_season(st, AppState::now());
         let mut seg = ui::seg_box(t);
         for (i, (m, label, ic)) in
             [(Mode::Light, "Light", "sun"), (Mode::System, "System", "contrast"), (Mode::Dark, "Dark", "moon")]
@@ -906,6 +944,116 @@ impl SettingsView {
                     .child(ui::icon(ic, 13., if mode == m { t.ink } else { t.dim }))
                     .child(label)
                     .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| crate::theme::set_mode(m, window, cx))),
+            );
+        }
+        let mut s_seg = ui::seg_box(t).flex_wrap();
+        let choices = [
+            (SeasonPref::Off, "Off"),
+            (SeasonPref::Auto, "Automatic"),
+            (SeasonPref::Fixed(Season::Spring), "Spring"),
+            (SeasonPref::Fixed(Season::Summer), "Summer"),
+            (SeasonPref::Fixed(Season::Autumn), "Autumn"),
+            (SeasonPref::Fixed(Season::Winter), "Winter"),
+        ];
+        for (i, (p, label)) in choices.into_iter().enumerate() {
+            s_seg =
+                s_seg.child(ui::seg_btn(t, ("st-season", i), spref == p, false).child(label).on_click(
+                    cx.listener(move |_, _: &ClickEvent, window, cx| crate::theme::set_season(p, window, cx)),
+                ));
+        }
+        let mut hemi_seg = ui::seg_box(t);
+        for (i, (is_south, label)) in [(false, "Northern"), (true, "Southern")].into_iter().enumerate() {
+            hemi_seg = hemi_seg.child(ui::seg_btn(t, ("st-hemi", i), south == is_south, false).child(label).on_click(
+                cx.listener(move |_, _: &ClickEvent, window, cx| crate::theme::set_hemisphere(is_south, window, cx)),
+            ));
+        }
+        let text_scale = st.ui_text_scale.unwrap_or(1.0);
+        let mut scale_seg = ui::seg_box(t);
+        for (i, (sc, label)) in
+            [(1.0_f32, "100%"), (1.15, "115%"), (1.3, "130%"), (1.5, "150%")].into_iter().enumerate()
+        {
+            let on = (text_scale - sc).abs() < 0.02;
+            scale_seg = scale_seg.child(
+                ui::seg_btn(t, ("st-text-scale", i), on, false)
+                    .aria_label(format!("Text size {label}"))
+                    .child(label)
+                    .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
+                        crate::theme::save_look_here(cx, |s| s.ui_text_scale = (sc > 1.01).then_some(sc));
+                        window.set_rem_size(px(16. * sc));
+                    })),
+            );
+        }
+        // Four seasons side by side in both light and dark so the person can compare and pick one.
+        let mut preview = div().mt(px(10.)).flex().flex_wrap().gap(px(10.));
+        for (i, s) in Season::ALL.into_iter().enumerate() {
+            let lt = Theme::for_look(false, Some(s));
+            let dt = Theme::for_look(true, Some(s));
+            let picked = active == Some(s);
+            let swatch = |th: Theme, tag: &'static str| {
+                div()
+                    .flex_1()
+                    .p(px(7.))
+                    .rounded(px(5.))
+                    .bg(th.bg)
+                    .border_1()
+                    .border_color(th.line)
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div().text_size(px(10.5)).font_weight(FontWeight::MEDIUM).text_color(th.ink).child(tag),
+                            )
+                            .child(div().size(px(8.)).rounded_full().bg(th.accent)),
+                    )
+                    .child(
+                        div()
+                            .px(px(5.))
+                            .py(px(3.))
+                            .rounded(px(3.))
+                            .bg(th.panel)
+                            .border_1()
+                            .border_color(th.rule)
+                            .text_size(px(10.))
+                            .text_color(th.ink2)
+                            .child("Readable text"),
+                    )
+            };
+            preview = preview.child(
+                div()
+                    .id(("st-season-prev", i))
+                    .w(px(172.))
+                    .p(px(8.))
+                    .rounded(px(ui::R_CARD))
+                    .border_1()
+                    .border_color(if picked { t.accent } else { t.line })
+                    .bg(if picked { t.sel } else { t.bg })
+                    .cursor_pointer()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.ink)
+                                    .child(s.label()),
+                            )
+                            .when(picked, |d| d.child(ui::icon("check", 12., t.accent))),
+                    )
+                    .child(div().flex().gap(px(6.)).child(swatch(lt, "Light")).child(swatch(dt, "Dark")))
+                    .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
+                        crate::theme::set_season(SeasonPref::Fixed(s), window, cx)
+                    })),
             );
         }
         div()
@@ -924,6 +1072,39 @@ impl SettingsView {
                 }),
                 seg.into_any_element(),
             ))
+            .child(Self::row(t, "Chat icons", Some("On this computer"), ui::line_btn(t, "chat-icons", 30.)
+                .child(if self.app.read(cx).settings.hide_chat_icons { "Show icons" } else { "Hide icons" })
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.app.update(cx, |app, cx| {
+                    app.settings.hide_chat_icons = !app.settings.hide_chat_icons;
+                    app.save_settings();
+                    cx.notify();
+                }))).into_any_element()))
+            .child(Self::row(
+                t,
+                "Text size",
+                Some("Scales interface text on macOS, Windows and Linux."),
+                scale_seg.into_any_element(),
+            ))
+            .child(Self::row(
+                t,
+                "Seasonal themes",
+                Some("Off by default. Adds a calm seasonal tint to the app and updates the 3D harbor (snow in winter, blossoms in spring, warm autumn light). Stands still when Reduce motion is on."),
+                s_seg.into_any_element(),
+            ))
+            .when(spref == SeasonPref::Auto, |d| {
+                d.child(Self::row(
+                    t,
+                    "Hemisphere",
+                    Some("Used for Automatic seasons from your computer's date only. Switchboard never asks for your location."),
+                    hemi_seg.into_any_element(),
+                ))
+            })
+            .child(
+                div()
+                    .pt(px(8.))
+                    .child(ui::lbl("Season preview (light and dark)", t.label))
+                    .child(preview),
+            )
             .into_any_element()
     }
 
@@ -973,12 +1154,13 @@ impl SettingsView {
         }
         let size = look.size.unwrap_or(sb_core::term::scheme::SIZE_DEFAULT);
         let step = |id: &'static str, ic: &'static str, up: bool| {
-            ui::icon_btn(t, id, ic, 28.).shadow(vec![Theme::ring(t.line2)]).on_click(cx.listener(
-                move |_, _: &ClickEvent, _, cx| {
+            ui::icon_btn(t, id, ic, 28.)
+                .aria_label(if up { "Increase terminal text size" } else { "Decrease terminal text size" })
+                .shadow(vec![Theme::ring(t.line2)])
+                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                     let next = sb_core::term::scheme::step_size(colors::look(cx).size, up);
                     crate::theme::save_look_here(cx, |s| s.term_size = Some(next));
-                },
-            ))
+                }))
         };
         let mut cursors = ui::seg_box(t);
         for (i, (v, label)) in [("block", "Block"), ("bar", "Bar"), ("underline", "Underline")].into_iter().enumerate()
@@ -1094,6 +1276,7 @@ impl SettingsView {
                 "Blink cursor",
                 None,
                 ui::switch(t, "st-blink", blink, false)
+                    .aria_label("Blink cursor")
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                         crate::theme::save_look(cx, |s| s.term_blink = Some(!blink))
                     }))
@@ -1107,6 +1290,7 @@ impl SettingsView {
                      running and chats open elsewhere are excluded.",
                 ),
                 ui::switch(t, "st-close-stops", close_stops, false)
+                    .aria_label("Stop a chat when its last tab closes")
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.app.update(cx, |s, cx| {
                             s.settings.close_stops = Some(!close_stops);
@@ -1627,6 +1811,7 @@ impl SettingsView {
                             .gap(px(2.))
                             .child(
                                 ui::icon_btn(t, SharedString::from(format!("st-up-{}", m.name)), "up", 28.)
+                                    .aria_label(format!("Move {} up", m.label))
                                     .when(i == 0, |d| d.opacity(0.35))
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         cx.stop_propagation();
@@ -1635,6 +1820,7 @@ impl SettingsView {
                             )
                             .child(
                                 ui::icon_btn(t, SharedString::from(format!("st-down-{}", m.name)), "down", 28.)
+                                    .aria_label(format!("Move {} down", m.label))
                                     .when(i + 1 == n, |d| d.opacity(0.35))
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         cx.stop_propagation();
@@ -1968,7 +2154,47 @@ impl SettingsView {
         } else {
             "Available when this computer reconnects."
         };
-        let mut about = vec![
+        let mut kinds = div().flex().flex_wrap().gap(px(6.));
+        for (value, label) in
+            [("auto", "Detect"), ("laptop", "Laptop"), ("desktop", "Desktop"), ("mini", "Mini"), ("server", "Server")]
+        {
+            let id = name.clone();
+            kinds =
+                kinds.child(ui::line_btn(t, SharedString::from(format!("form-{value}")), 30.).child(label).on_click(
+                    cx.listener(move |v, _: &ClickEvent, _, cx| {
+                        v.send(serde_json::json!({"op":"form", "machine":id, "form":value}), cx);
+                    }),
+                ));
+        }
+        let kind = match m.form.as_deref() {
+            Some("laptop") => "Laptop",
+            Some("desktop") => "Desktop",
+            Some("mini") => "Mini",
+            Some("server") => "Server",
+            _ => "Computer",
+        };
+        let mut about = vec![];
+        if let Some(on) = m.keep_awake {
+            let id = name.clone();
+            let label = if on { "Turn off" } else { "Turn on" };
+            let control = ui::line_btn(t, "keep-awake", 32.).child(label).on_click(cx.listener(
+                move |v, _: &ClickEvent, _, cx| {
+                    v.send(serde_json::json!({"op":"keep_awake","machine":id,"keep_awake":!on}), cx);
+                },
+            ));
+            let note = if m.has("keep_awake") {
+                "While a chat works or this computer runs the server, ask the system to stay awake on power. Uses more energy. Stops on battery."
+            } else {
+                "Support unconfirmed. Update the helper and check the connection. Staying awake uses more energy and stops on battery."
+            };
+            about.push(Self::crow_under(
+                t,
+                if on { "Keep awake when plugged in: on" } else { "Keep awake when plugged in: off" },
+                note,
+                control.into_any_element(),
+            ));
+        }
+        about.extend([
             Self::crow(
                 t,
                 "System",
@@ -2002,7 +2228,7 @@ impl SettingsView {
                     .clone()
                     .map(|c| div().font_family(NUM).text_size(px(13.)).text_color(t.dim).child(c).into_any_element()),
             ),
-        ];
+        ]);
         if !self.app.read(cx).snap.machine(&name).is_some_and(agents_ui::says_claude) {
             let version = v
                 .claude
@@ -2010,6 +2236,7 @@ impl SettingsView {
                 .map(|c| div().font_family(NUM).text_size(px(13.)).text_color(t.dim).child(c).into_any_element());
             about.insert(3, Self::crow(t, "Claude Code", v.claude.is_none().then(|| unknown.into()), version));
         }
+        about.push(Self::crow(t, "Kind", Some(kind.into()), Some(kinds.into_any_element())));
         body = body.child(Self::group(t, "About this computer", None, about));
 
         // Install, Update, Sign in
@@ -2019,6 +2246,10 @@ impl SettingsView {
         body = body.child(self.folder_group(t, &m, focused, cx));
         // Beyond it: Anywhere in home
         body = body.child(self.roam_group(t, &m, cx));
+        // Remote commands from other computers (#225): off until turned on here
+        body = body.children(self.remote_run_group(t, &m, cx));
+        // Carry on elsewhere when this computer sleeps (#227): off until turned on here
+        body = body.children(self.failover_group(t, &m, cx));
         // Capabilities
         body = body.child(self.caps_group(t, &m, window, cx));
         // MCP servers
@@ -2084,6 +2315,7 @@ impl SettingsView {
                      blocked. Claude Code can still ask for permission in a new folder.",
                     "When off, chats and Files can use the start folder and any places you've added.",
                     ui::switch(t, "st-roam", on, false)
+                        .aria_label("Allow home folder access")
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.send(serde_json::json!({"op": "roam", "machine": name, "roam": !on}), cx)
                         }))
@@ -2105,6 +2337,72 @@ impl SettingsView {
             ),
         };
         Self::group(t, "Other folders", None, vec![row])
+    }
+
+    /// "Allow remote commands" (#225): off by default until a person turns it on for this computer.
+    fn remote_run_group(&self, t: &Theme, m: &ApiMachineRow, cx: &Context<Self>) -> Option<AnyElement> {
+        let on = m.remote_run?;
+        let knows = m.has("remote_run");
+        if !knows && !on {
+            return None;
+        }
+        let name = m.name.clone();
+        let row = ui::option_row(
+            t,
+            "Allow remote commands",
+            "Let chats on other computers run one command on a copy of a project here. Secrets stay on each computer.",
+            "When off, no chat or tool on another computer can run commands here.",
+            ui::switch(t, "st-remote-run", on, false)
+                .aria_label("Allow remote commands")
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.send(serde_json::json!({"op": "remote_run", "machine": name, "remote_run": !on}), cx)
+                }))
+                .into_any_element(),
+        )
+        .into_any_element();
+        Some(Self::group(t, "Remote commands", None, vec![row]))
+    }
+
+    /// "Carry on when this computer sleeps" (#227): off by default until a person turns it on here.
+    fn failover_group(&self, t: &Theme, m: &ApiMachineRow, cx: &Context<Self>) -> Option<AnyElement> {
+        let on = self.app.read(cx).snap.failover.is_enabled(&m.name);
+        if !m.has("workspace_snap") && !on {
+            return None;
+        }
+        let name = m.name.clone();
+        let row = ui::option_row(
+            t,
+            "Carry on when this computer sleeps",
+            "Save checkpoints between replies so you can carry on from another computer if this one sleeps. Automatic moves run only for chats you mark safe to repeat.",
+            "Off by default. Both copies stay intact if this computer wakes up, and pushing stays paused until you choose which copy to keep.",
+            ui::switch(t, "st-sleep-failover", on, false)
+                .aria_label("Carry on when this computer sleeps")
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let core = this.app.read(cx).core.clone();
+                    let machine = name.clone();
+                    let next = !on;
+                    this.error = None;
+                    cx.spawn(async move |this, cx| {
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move { core.failover_set_machine(&machine, next) })
+                            .await;
+                        let _ = this.update(cx, |v, cx| {
+                            match res {
+                                Ok(()) => {
+                                    v.app.update(cx, |s, cx| s.refresh_in(std::time::Duration::from_millis(200), cx));
+                                }
+                                Err(e) => v.error = Some(e.to_string()),
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }))
+                .into_any_element(),
+        )
+        .into_any_element();
+        Some(Self::group(t, "Sleep handover", None, vec![row]))
     }
 
     fn folder_group(&self, t: &Theme, m: &ApiMachineRow, focused: bool, cx: &Context<Self>) -> AnyElement {
@@ -2409,6 +2707,7 @@ impl SettingsView {
             }),
             Some(
                 ui::switch(t, "st-auto", on, false)
+                    .aria_label("Let Auto send work here")
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.set_caps(n1.clone(), serde_json::json!({"on": !on}), cx)
                     }))
@@ -2443,6 +2742,7 @@ impl SettingsView {
                         tool.detail.clone(),
                         Some(
                             ui::switch(t, SharedString::from(format!("st-cap-{}", tool.key)), ton, !on)
+                                .aria_label(format!("Use {} for Auto", tool.name))
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     let mut off = off.clone();
                                     if ton {
@@ -2490,11 +2790,13 @@ impl SettingsView {
                     .bg(t.panel)
                     .child(ui::icon("check", 13., t.accent))
                     .child(ui::wrap(line.clone()).flex_1().min_w_0().text_size(px(13.)).text_color(t.ink))
-                    .child(ui::icon_btn(t, SharedString::from(format!("st-extra-x-{i}")), "x", 24.).on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.set_caps(n3.clone(), serde_json::json!({"extra": rest.clone()}), cx)
-                        }),
-                    )),
+                    .child(
+                        ui::icon_btn(t, SharedString::from(format!("st-extra-x-{i}")), "x", 24.)
+                            .aria_label(format!("Remove capability {line}"))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.set_caps(n3.clone(), serde_json::json!({"extra": rest.clone()}), cx)
+                            })),
+                    ),
             );
         }
         let focused = self.extra.focus_handle(cx).is_focused(window);
@@ -2776,10 +3078,9 @@ impl SettingsView {
         let mut rows = Vec::new();
         if let Some(q) = &p.quiet_hours {
             let on = q.on;
-            let sw =
-                ui::switch(t, "st-n-quiet", on, false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    save(this, serde_json::json!({"quiet_hours": {"on": !on}}), cx)
-                }));
+            let sw = ui::switch(t, "st-n-quiet", on, false).aria_label("Quiet hours").on_click(cx.listener(
+                move |this, _: &ClickEvent, _, cx| save(this, serde_json::json!({"quiet_hours": {"on": !on}}), cx),
+            ));
             rows.push(Self::crow(t, "Quiet hours", Some(QUIET_NOTE.into()), Some(sw.into_any_element())));
             if on {
                 let time = |id: &'static str,
@@ -2815,9 +3116,9 @@ impl SettingsView {
         }
         if let Some(hide) = p.hide_alert_text {
             let sw =
-                ui::switch(t, "st-n-hide", hide, false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    save(this, serde_json::json!({"hide_alert_text": !hide}), cx)
-                }));
+                ui::switch(t, "st-n-hide", hide, false).aria_label("Hide notification text").on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| save(this, serde_json::json!({"hide_alert_text": !hide}), cx),
+                ));
             rows.push(Self::crow(t, "Hide text", Some(HIDE_NOTE.into()), Some(sw.into_any_element())));
         }
         rows
@@ -2836,6 +3137,7 @@ impl SettingsView {
             ),
             Some(
                 ui::switch(t, "st-notify", on, false)
+                    .aria_label("Show notifications on this computer")
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.app.update(cx, |s, cx| {
                             s.settings.notify = Some(!on);
@@ -2866,6 +3168,7 @@ impl SettingsView {
                         (!n.explain.is_empty()).then(|| n.explain.clone()),
                         Some(
                             ui::switch(t, SharedString::from(format!("st-n-{}", n.key)), on, false)
+                                .aria_label(n.label.clone())
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     let body = sb_core::api::notify_body(&key, !on);
                                     let key = key.clone();
@@ -2895,7 +3198,26 @@ impl SettingsView {
                 t,
                 if ui::MAC { "On this Mac" } else { "On this computer" },
                 Some("This computer only. Alerts appear while Switchboard is open in the background."),
-                vec![mac],
+                vec![
+                    mac,
+                    Self::crow(
+                        t,
+                        "Keep alerts on when I close the window",
+                        Some("Close minimizes Switchboard. Quit stops alerts.".into()),
+                        Some(
+                            ui::switch(t, "background-alerts", self.app.read(cx).settings.background_alerts, false)
+                                .aria_label("Keep alerts on when I close the window")
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.app.update(cx, |s, cx| {
+                                        s.settings.background_alerts = !s.settings.background_alerts;
+                                        s.save_settings();
+                                        cx.notify();
+                                    })
+                                }))
+                                .into_any_element(),
+                        ),
+                    ),
+                ],
             ))
             .children(self.sub_notify_row(t, cx))
             .child(Self::group(
@@ -2998,8 +3320,9 @@ impl SettingsView {
                 .filter(|o| o.key != "setup_compact_window")
                 .map(|o| {
                     let (key, on) = (o.key.clone(), o.on);
-                    let sw = ui::switch(t, SharedString::from(format!("st-opt-{key}")), on, false).on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let sw = ui::switch(t, SharedString::from(format!("st-opt-{key}")), on, false)
+                        .aria_label(o.label.clone())
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             let key = key.clone();
                             this.app.update(cx, |s, cx| {
                                 if let Some(p) = s.prefs.as_mut() {
@@ -3007,8 +3330,7 @@ impl SettingsView {
                                 }
                                 s.save_prefs(sb_core::api::option_body(&key, !on), Some("Saved".into()), cx)
                             })
-                        }),
-                    );
+                        }));
                     ui::option_row(t, o.label.clone(), o.explain.clone(), o.off.clone(), sw.into_any_element())
                         .into_any_element()
                 })
@@ -3086,9 +3408,13 @@ impl SettingsView {
             row = row.child(div().text_size(px(13.)).text_color(t.faint).child("Off"));
         }
         let on = v.is_some();
-        row.child(ui::switch(t, SharedString::from(format!("{id}-sw")), on, busy).on_click(
-            cx.listener(move |this, _: &ClickEvent, _, cx| send(this, if on { None } else { Some(def) }, cx)),
-        ))
+        row.child(
+            ui::switch(t, SharedString::from(format!("{id}-sw")), on, busy)
+                .aria_label(format!("Enable {id}"))
+                .on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| send(this, if on { None } else { Some(def) }, cx)),
+                ),
+        )
         .into_any_element()
     }
 
@@ -3291,6 +3617,7 @@ impl SettingsView {
             ),
             Some(
                 ui::switch(t, "bud-hard-sw", hard_on, busy)
+                    .aria_label("Hard limit")
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.app.update(cx, |s, cx| {
                             s.budget_op(serde_json::json!({"op": "set", "hard": {"on": !hard_on}}), cx)
@@ -3402,6 +3729,79 @@ impl SettingsView {
 impl SettingsView {
     /// Updates: whether this build gets them, when it last looked, and Check now. A build without an update key
     /// says updates are off and links to how a build gets them.
+    #[cfg(not(unix))]
+    fn removal_panel(&self, _: &Theme, _: &Context<Self>) -> AnyElement {
+        div().into_any_element()
+    }
+
+    #[cfg(unix)]
+    fn removal_panel(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
+        let r = &self.removal;
+        let mut box_ = div().mt(px(18.)).flex().flex_col().items_start().gap(px(10.)).text_color(t.ink);
+        if !r.note.is_empty() {
+            box_ = box_.child(ui::wrap(r.note.clone()));
+        }
+        if r.busy {
+            return box_.child("Removing Switchboard…").into_any_element();
+        }
+        let choose = |id: &'static str, title: &'static str| {
+            ui::line_btn(t, id, 32.).child(title).on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
+                let r = &mut v.removal;
+                if r.busy {
+                    return;
+                }
+                if id == "keep" {
+                    *r = Default::default();
+                    cx.notify();
+                    return;
+                }
+                r.note.clear();
+                r.plan = crate::removal::review().map_err(|e| r.note = e).ok();
+                cx.notify();
+            }))
+        };
+        let Some(plan) = &r.plan else {
+            return box_.child(choose("review", "Remove Switchboard from this computer")).into_any_element();
+        };
+        box_ = box_.child(ui::wrap(
+            "Only the app moves to the Trash. Chats, sign-ins, settings, shortcuts, the helper and the server stay.",
+        ));
+        for (verb, items) in [("Remove", &plan.remove), ("Keep", &plan.keep)] {
+            for item in items {
+                box_ = box_.child(ui::wrap(format!("{verb} {}", item.path.display())).text_size(px(13.)));
+            }
+        }
+        let plan = plan.clone();
+        box_.child(choose("keep", "Cancel"))
+            .child(ui::primary_btn(t, "remove-now", 34.).child("Move app to Trash and quit").on_click(cx.listener(
+                move |v, _: &ClickEvent, _, cx| {
+                    if v.removal.busy || v.removal.plan.as_ref() != Some(&plan) {
+                        return;
+                    }
+                    v.removal.busy = true;
+                    cx.notify();
+                    let plan = plan.clone();
+                    cx.spawn(async move |this, cx| {
+                        let result = cx.background_executor().spawn(async move { crate::removal::run(plan) }).await;
+                        let _ = this.update(cx, |v, cx| {
+                            v.removal.busy = false;
+                            v.removal.plan = None;
+                            match result {
+                                Ok(()) => {
+                                    v.removal.note = "App removed. Quit to finish.".into();
+                                    cx.defer(crate::view::request_quit);
+                                }
+                                Err(e) => v.removal.note = e,
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                },
+            )))
+            .into_any_element()
+    }
+
     fn updates(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
         let app = self.app.read(cx);
         let off = sb_core::update::off_reason().is_some();
@@ -3450,6 +3850,7 @@ impl SettingsView {
             ))
             .child(Self::row(t, "New versions", Some(&crate::update::status_line(app)), ctl))
             .children(self.model_notes_row(t, cx))
+            .child(self.removal_panel(t, cx))
             .into_any_element()
     }
 }
@@ -3472,6 +3873,9 @@ impl SettingsView {
     fn nav_item(t: &Theme, id: &str, label: &'static str, ic: &str, on: bool) -> gpui::Stateful<gpui::Div> {
         let hover = t.hover;
         ui::focusable(div().id(SharedString::from(id.to_string())), t)
+            .role(gpui::Role::Tab)
+            .aria_label(label)
+            .aria_selected(on)
             .flex_none()
             .h(px(32.))
             .px(px(10.))
@@ -3679,6 +4083,7 @@ impl SettingsView {
             )
             .child(foot);
         let body = match self.section {
+            Section::Projects => self.project_page(&t, cx),
             Section::Appearance => self.appearance(&t, cx),
             Section::Terminal => self.terminal(&t, cx),
             Section::NewSessions => self.new_sessions(&t, cx),
@@ -3688,8 +4093,10 @@ impl SettingsView {
                 page.into_any_element()
             }
             Section::Machines => self.machines(&t, window, cx),
+            Section::Connections => self.connections(&t, cx),
             Section::Devices => self.devices(&t, cx),
             Section::Library => self.library(&t, window, cx),
+            Section::SharedFiles => self.shared_files_page(&t, cx),
             Section::Notifications => self.notifications(&t, cx),
             Section::Chrome => self.chrome(&t, cx),
             Section::Budget => self.budget(&t, cx),
@@ -3792,12 +4199,15 @@ mod tests {
     #[test]
     fn every_section_is_in_the_sidebar_once() {
         let all = [
+            Section::Projects,
+            Section::SharedFiles,
             Section::Appearance,
             Section::Terminal,
             Section::NewSessions,
             Section::Context,
             Section::Machines,
             Section::Devices,
+            Section::Connections,
             Section::Library,
             Section::Notifications,
             Section::Chrome,
@@ -3852,7 +4262,7 @@ mod tests {
         // A server from before keys, and one with keys off: the sidebar as it always was.
         let before = shown(&Keys::default());
         assert!(!before.contains(&Section::Devices));
-        assert_eq!(before.len(), 12);
+        assert_eq!(before.len(), 15);
         let off = Keys { server: Some(Readiness { keys: Mode::Off, ..Default::default() }), node: None };
         assert_eq!(shown(&off), before);
         // Keys off on a server that can turn them on: only the app on the home computer itself gets the page.
@@ -3865,7 +4275,7 @@ mod tests {
         for mode in [Mode::Both, Mode::Only] {
             let on = Keys { server: Some(Readiness { keys: mode, ..Default::default() }), node: None };
             let with = shown(&on);
-            assert_eq!(with.len(), 13);
+            assert_eq!(with.len(), before.len() + 1);
             let at = with.iter().position(|s| *s == Section::Devices).unwrap();
             assert_eq!(with[at + 1], Section::Server, "with Server, under Home computer");
         }

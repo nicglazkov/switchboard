@@ -1,0 +1,178 @@
+"""Tests for server/activity.py (#171): one synced activity feed, read/unread state, and expiry."""
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / 'server'))
+
+import activity as activity_mod
+
+
+class HttpError(Exception):
+    def __init__(self, code, msg):
+        super().__init__(msg)
+        self.code, self.msg = code, msg
+
+
+class FakeApp:
+    def __init__(self, state_dir, now=1_790_000_000.0):
+        self.state_dir = Path(state_dir)
+        self.now = now
+        self.bumps = 0
+        self.pushes = []
+        self.labels = {'studio': 'Studio', 'laptop': 'Laptop'}
+
+    def clock(self):
+        return self.now
+
+    def bump(self):
+        self.bumps += 1
+
+    def _label(self, name):
+        return self.labels.get(name, name)
+
+    def _title(self, machine, sid):
+        return f'Chat {sid[:4]}'
+
+    def _push(self, *args, **kwargs):
+        self.pushes.append((args, kwargs))
+
+
+class ActivityTest(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.app = FakeApp(self.td.name)
+        self.act = activity_mod.Activity(self.app, HttpError)
+
+    def test_quiet_sub_chat_limit_is_not_unread_activity(self):
+        self.app.prefs = lambda: {'sub_notify': False}
+        self.act.observe([{'online': True, 'name': 'work', 'sessions': [
+            {'sid': 'child', 'started_by': 'chat', 'limit_hit': {'at': self.app.now}}]}])
+        self.assertEqual(self.act.view()['unread'], 0)
+
+    def test_records_all_categories_without_pushing(self):
+        sid = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
+        self.act.record_alert({
+            'id': 'ask-1', 'kind': 'ask', 'machine': 'studio', 'where': 'Studio',
+            'sid': sid, 'title': 'Fix build', 'text': 'Run tests?', 'at': self.app.now,
+        })
+        self.act.record_alert({
+            'id': 'fin-1', 'kind': 'finished', 'machine': 'studio', 'where': 'Studio',
+            'sid': sid, 'title': 'Fix build', 'text': 'Finished after 4m.', 'at': self.app.now + 10,
+        })
+        self.act.record_job({
+            'state': 'error', 'kind': 'start', 'machine': 'laptop', 'sid': sid,
+            'title': 'Deploy', 'error': 'Computer offline.', 'finished': self.app.now + 20,
+        }, jid='j-1')
+        self.act.record_sent('d-000000000001', {
+            'state': 'done', 'machine': 'studio', 'sid': sid,
+            'name': 'Audit API', 'task': 'Check routes', 'done_at': self.app.now + 30,
+        })
+        self.act.record_budget_stop('default', 'Stopped 2 chats.', [{'machine': 'studio', 'sid': sid, 'title': 'Fix build'}], [], at=self.app.now + 40)
+
+        v = self.act.view()
+        self.assertEqual(v['unread'], 5)
+        self.assertEqual(len(v['items']), 5)
+        self.assertEqual([it['kind'] for it in v['items']], ['limit', 'sent', 'failed', 'finished', 'ask'])
+        for it in v['items']:
+            self.assertEqual(it['sid'], sid)
+            self.assertEqual(it['url'], f"/s/{it['machine']}/{sid}")
+            self.assertFalse(it['read'])
+        # Quiet: recording activity never sends a push notification
+        self.assertEqual(self.app.pushes, [])
+
+    def test_read_unread_sync_and_persistence(self):
+        sid = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'
+        e1 = self.act.record('ask', 'One', 'Question?', machine='studio', sid=sid, at=self.app.now)
+        e2 = self.act.record('failed', 'Two', 'Failed.', machine='laptop', sid=sid, at=self.app.now + 5)
+        self.assertEqual(self.act.view()['unread'], 2)
+
+        before_bumps = self.app.bumps
+        v = self.act.post({'op': 'read', 'id': e1['id']})
+        self.assertEqual(v['unread'], 1)
+        self.assertGreater(self.app.bumps, before_bumps)
+
+        v = self.act.post({'op': 'unread', 'id': e1['id']})
+        self.assertEqual(v['unread'], 2)
+
+        v = self.act.post({'op': 'read_all'})
+        self.assertEqual(v['unread'], 0)
+        self.assertTrue(all(it['read'] for it in v['items']))
+
+        # Reload from disk (simulates restart or another device reading state)
+        act2 = activity_mod.Activity(self.app, HttpError)
+        v2 = act2.view()
+        self.assertEqual(len(v2['items']), 2)
+        self.assertEqual(v2['unread'], 0)
+        self.assertEqual({it['id'] for it in v2['items']}, {e1['id'], e2['id']})
+
+    def test_old_entries_expire_after_keep_days(self):
+        sid = 'cccccccc-cccc-cccc-cccc-cccccccccccc'
+        self.act.record('done', 'Old', 'Happened earlier', machine='studio', sid=sid, at=self.app.now)
+        self.app.now += 10 * 86400
+        self.act.record('done', 'Recent', 'Happened today', machine='studio', sid=sid, at=self.app.now)
+        self.assertEqual(len(self.act.view()['items']), 2)
+
+        # Default keep_days is 14 -> advance 5 more days (Old is 15 days old, Recent is 5 days old)
+        self.app.now += 5 * 86400
+        v = self.act.view()
+        self.assertEqual([it['title'] for it in v['items']], ['Recent'])
+
+        # Shortening keep_days prunes immediately
+        v = self.act.post({'op': 'keep', 'days': 3})
+        self.assertEqual(v['keep_days'], 3)
+        self.assertEqual(v['items'], [])
+
+    def test_observe_records_plan_limit_once(self):
+        sid = 'dddddddd-dddd-dddd-dddd-dddddddddddd'
+        machines = [{
+            'name': 'studio', 'label': 'Studio', 'online': True,
+            'sessions': [{'sid': sid, 'title': 'Big refactor', 'limit_hit': {'at': self.app.now - 30, 'window': 'five'}}],
+        }]
+        self.act.observe(machines)
+        self.act.observe(machines)
+        v = self.act.view()
+        self.assertEqual(len(v['items']), 1)
+        self.assertEqual(v['items'][0]['kind'], 'limit')
+        self.assertIn('5-hour', v['items'][0]['text'])
+        self.assertEqual(v['items'][0]['url'], f'/s/studio/{sid}')
+
+    def test_decorate_and_clear(self):
+        sid = 'eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee'
+        self.act.record('sent', 'Task A', 'Sent task finished.', machine='studio', sid=sid)
+        snap = {}
+        self.act.decorate(snap)
+        self.assertEqual(snap['activity']['unread'], 1)
+        self.assertEqual(len(snap['activity']['items']), 1)
+
+        v = self.act.post({'op': 'clear'})
+        self.assertEqual(v['items'], [])
+        self.assertEqual(v['unread'], 0)
+
+    def test_bad_requests_rejected(self):
+        with self.assertRaises(HttpError) as ctx:
+            self.act.post({'op': 'read', 'id': 'bad'})
+        self.assertEqual(ctx.exception.code, 400)
+        with self.assertRaises(HttpError) as ctx:
+            self.act.post({'op': 'read', 'id': 'act-000000000000'})
+        self.assertEqual(ctx.exception.code, 404)
+        with self.assertRaises(HttpError) as ctx:
+            self.act.post({'op': 'keep', 'days': 0})
+        self.assertEqual(ctx.exception.code, 400)
+
+    def test_unreadable_file_is_not_overwritten(self):
+        self.act.record('done', 'Keep me', 'Important', machine='studio', sid='11111111-1111-1111-1111-111111111111')
+        act2 = activity_mod.Activity(self.app, HttpError)
+        # Simulate temporary open failure (mem.open() returns False)
+        act2.mem.open = lambda: False
+        self.assertIsNone(act2.record('done', 'New', 'Should not clobber'))
+        # Real reload still has the original entry untouched
+        act3 = activity_mod.Activity(self.app, HttpError)
+        self.assertEqual([it['title'] for it in act3.view()['items']], ['Keep me'])
+
+
+if __name__ == '__main__':
+    unittest.main()

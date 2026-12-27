@@ -57,6 +57,7 @@
 # ~/.local/share/switchboard/logs/install.log, and ends with the addresses to use. Piped, with --plain, with
 # NO_COLOR set or on a dumb terminal, it prints the plain "== <step>" lines (the Mac app reads those).
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
@@ -224,6 +225,7 @@ SWAPPED=0 STOPPED=0 WAS_UP=0 PUT_BACK=0 SAID_BACK=0 PY_NEW=0 WENT_OFF="" BY_HAND
 PORTS_OLD="$SHARE/run/ports-was"
 ENV_PORT="${SWITCHBOARD_PORT:-}" ENV_DL_PORT="${SWITCHBOARD_DOWNLOADS_PORT:-}" ENV_HUB_PORT="${SWITCHBOARD_HUB_PORT:-}"
 BACK_NOTE="The server that was here before was put back."
+BACK_DOWN=""
 NOT_BACK_NOTE="The server that was here before could not be put back as a whole. Its files are kept in $(tilde "$SHARE"). Run this again to put it back."
 
 # Ctrl-C, a closed window or lost ssh (HUP) and TERM all end the install the same way, and reach the command that is
@@ -321,9 +323,28 @@ put_back_all() {
     if [ "$BY_HAND_WAS" = 1 ]; then : >"$BY_HAND"; else rm -f "$BY_HAND"; fi
     # Last, because app.old says that this isn't finished: a run killed before it is put right by selfupdate.py.
     folder_back "$APP"
-    # (--standby and --no-start start nothing new, but a server that was running runs again)
-    [ "$STOPPED" = 1 ] && { [ "$NO_START" = 0 ] || [ "$WAS_UP" = 1 ]; } && start_parts
   } >/dev/null 2>&1 || true
+  BACK_DOWN=""
+  # (--standby and --no-start start nothing new, but a server that was running runs again; check each part #565)
+  if [ "$STOPPED" = 1 ] && { [ "$NO_START" = 0 ] || [ "$WAS_UP" = 1 ]; }; then
+    local back_out="" back_rc=0 b_ok=0
+    back_out=$(start_parts 2>&1) || back_rc=$?
+    BACK_DOWN=$(printf '%s\n' "$back_out" | sed -n \
+      -e 's/^switchboard: could not start [^ .]*\.switchboard\.\([a-z]*\).*/\1/p' \
+      -e 's/^switchboard: could not start switchboard-\([a-z]*\).*/\1/p' \
+      -e 's/^switchboard: could not start switchboard\(:.*\)\{0,1\}$/server/p' | sort -u | tr '\n' ' ' | sed 's/ $//')
+    if [ -z "$BACK_DOWN" ] && [ "$back_rc" != 0 ]; then
+      BACK_DOWN=$("$BIN/switchboard" status 2>/dev/null | sed -n 's/^  \([a-z]*\) .* not answering$/\1/p' | tr '\n' ' ' | sed 's/ $//')
+      [ -n "$BACK_DOWN" ] || BACK_DOWN="some parts"
+    fi
+    if [ -z "$BACK_DOWN" ] && [ "$MODE" = plain ]; then
+      for _ in 1 2 3 4 5; do
+        if answers; then b_ok=1; break; fi
+        sleep 0.5
+      done
+      [ "$b_ok" = 1 ] || BACK_DOWN="server"
+    fi
+  fi
 }
 # The only place where app.old is deleted: the new server has answered, or none was to be started.
 keep_new() {
@@ -340,13 +361,28 @@ start_parts() {
   local said rc=0
   if [ "$OSN" != mac ]; then "$BIN/switchboard" start 9>&-; return; fi
   said=$("$BIN/switchboard" start 2>&1 9>&-) || rc=$?
-  case "$said" in *"could not start"*) "$BIN/switchboard" start --missing 9>&- ;; *) return "$rc" ;; esac
+  case "$said" in
+    *"could not start"*)
+      rc=0
+      said=$("$BIN/switchboard" start --missing 2>&1 9>&-) || rc=$?
+      [ -z "$said" ] || printf '%s\n' "$said" >&2
+      return "$rc" ;;
+    *)
+      [ -z "$said" ] || printf '%s\n' "$said" >&2
+      return "$rc" ;;
+  esac
 }
 start_again() { start_parts >/dev/null 2>&1 || true; }
 # What this computer has now, for an install that didn't get to its end ("" when nothing was swapped).
 now_here() {
   [ "$SAID_BACK" = 0 ] || return 0
-  if [ "$PUT_BACK" = 1 ]; then printf '%s' "$BACK_NOTE"
+  if [ "$PUT_BACK" = 1 ]; then
+    if [ -n "$BACK_DOWN" ]; then
+      local list; list=$(printf '%s' "$BACK_DOWN" | sed 's/ /, /g')
+      printf 'The server that was here before was put back, but did not start: %s. Run: switchboard start --missing' "$list"
+    else
+      printf '%s' "$BACK_NOTE"
+    fi
   elif [ "$PUT_BACK" = 2 ]; then printf '%s' "$NOT_BACK_NOTE"
   elif [ "$IN_PLACE" = 0 ]; then :
   elif [ "$NO_START" = 1 ]; then printf 'The new version is in place.'
@@ -607,6 +643,25 @@ uninstall() {
   rm -rf "$APP" "$SHARE/app.old" "$SHARE/downloads" "$SHARE/run" "$SHARE/update" "$SHARE/env" "$SHARE/env.new" "$SHARE/uninstall" "$SHARE/install.lock" "$BIN/switchboard-hub" "$BIN/switchboard-hub.old" ${ctl:+"$ctl"}
   # (what an update that was killed can leave)
   rm -rf "$SHARE/app.new" "$SHARE/app.gone" "$SHARE"/app.bad* "$SHARE"/python.bad* "$SHARE/python.new" "$BIN/switchboard-hub.new" "$BIN/switchboard-hub.old.new" "$BIN/switchboard.new"
+  clean_apple_pycache
+}
+clean_apple_pycache() {  # #680: remove only Switchboard's subfolders in Apple's Python cache
+  local base="$HOME/Library/Caches/com.apple.python" h real sub d
+  [ -d "$base" ] || return 0
+  real=$(cd "$HOME" 2>/dev/null && pwd -P || printf '%s' "$HOME")
+  for h in "$HOME" "$real"; do
+    for sub in ".local/share/switchboard" ".claude/switchboard"; do
+      d="$base$h/$sub"
+      [ -e "$d" ] || continue
+      rm -rf "$d"
+      d="${d%/*}"
+      while [ "$d" != "$base" ] && [ "${d#"$base"/}" != "$d" ]; do
+        rmdir "$d" 2>/dev/null || break
+        d="${d%/*}"
+      done
+    done
+  done
+  rmdir "$base" 2>/dev/null || true
 }
 # Takes away what starts the parts at login. Only the files in this home folder: with none here there's nothing to do.
 drop_services() {
@@ -1221,7 +1276,7 @@ s_services() {
       if ! echo "$PARTS" | grep -qw "$p"; then hub_unit_out; unit_off "$n"; continue; fi  # (in this order: put_back goes by the .old file)
       {
         printf '[Unit]\nDescription=%s\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\n' "$(desc_of "$p")"
-        printf 'WorkingDirectory=%s\nExecStart=%s\nEnvironment=SWITCHBOARD_TZ=%s\n' "$(unit_path "$APP")" "$(unit_cmd "$(exec_of "$p")")" "$TZNAME"
+        printf 'WorkingDirectory=%s\nExecStart=%s\nEnvironment=SWITCHBOARD_TZ=%s\nEnvironment=PYTHONDONTWRITEBYTECODE=1\n' "$(unit_path "$APP")" "$(unit_cmd "$(exec_of "$p")")" "$TZNAME"
         # (settings of one's own, kept outside this file, which every update writes again; the "-": it may not be there)
         [ "$p" = server ] && printf 'EnvironmentFile=-%s\n' "$(unit_path "$CFG/server.env")"
         [ "$p" = hub ] && printf 'Environment=SWITCHBOARD_HUB_LISTEN=%s\n' "$listen"
@@ -1250,6 +1305,7 @@ $args
   <key>WorkingDirectory</key><string>$(xml "$APP")</string>
   <key>EnvironmentVariables</key><dict>
     <key>SWITCHBOARD_TZ</key><string>$(xml "$TZNAME")</string>$([ "$p" != hub ] || printf '\n    <key>SWITCHBOARD_HUB_LISTEN</key><string>%s</string>' "$listen")
+    <key>PYTHONDONTWRITEBYTECODE</key><string>1</string>
     <key>PATH</key><string>$(xml "$BIN"):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
   </dict>
   <key>RunAtLoad</key><true/>
@@ -1288,6 +1344,10 @@ s_start() {
     put_back
     [ "$PUT_BACK" = 1 ] || die "the new server did not start. See: switchboard logs."
     SAID_BACK=1
+    if [ -n "$BACK_DOWN" ]; then
+      local list; list=$(printf '%s' "$BACK_DOWN" | sed 's/ /, /g')
+      die "the new server did not start, so the one that was here before was put back, but did not start: $list. Run: switchboard start --missing"
+    fi
     die "the new server did not start, so the one that was here before was put back and started again. See: switchboard logs"
   fi
   [ -n "$ok" ] || die "the server did not start. See: switchboard logs"
@@ -1326,6 +1386,7 @@ s_link() {
 # way, and what did not work is said with the line to run.
 keys_maybe() { [ "$KEYS" = 1 ] && [ "$NO_START" = 0 ]; }
 KEYS_CODE=""
+KEYS_READY=0
 s_keys() {
   local said="" rc=0
   if [ "$("$PY" "$APP/server/keys.py" mode 2>/dev/null || true)" = only ]; then
@@ -1346,9 +1407,13 @@ s_keys() {
     warn "To turn them on: switchboard keys on"
     return 0
   fi
-  [ -z "$said" ] || say "Keys are on: other computers can join this home computer with a code or a link."
-  [ -z "$said" ] || detail "Keys are on: computers join with a code or a link"
-  rc=0
+  [ -z "$said" ] || say "Keys are on: use a pairing link, or a short code if a relay is set."
+  [ -z "$said" ] || detail "Keys are on: computers can use a pairing link"
+  KEYS_READY=1
+}
+# Only mint the offer once setup has finished choosing a relay.
+make_offer() {
+  local rc=0
   KEYS_CODE=$("$BIN/switchboard" code 2>&1 9>&-) || rc=$?
   if [ "$rc" != 0 ]; then
     say "A code for the next computer could not be made:"
@@ -1450,6 +1515,7 @@ fi
 if [ "$NO_START" = 0 ] && [ "$SETUP_RAN" = 0 ] && [ -t 1 ]; then
   "$PY" "$APP/install/setup.py" --new-options 2>/dev/null || true
 fi
+if [ "$KEYS_READY" = 1 ]; then make_offer; fi
 if [ "$FANCY" = 0 ]; then say ""; login_words; exit 0; fi
 
 # ---------------------------------------------------------------- the summary (terminal only)

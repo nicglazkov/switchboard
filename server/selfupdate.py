@@ -205,7 +205,13 @@ def not_ours(d):
     """Why the updater in folder `d` may not touch the server installed here, or None. A second server run beside the
     installed one, or a test, has a state folder or a home folder of its own, and the services are not its."""
     if sys.platform == 'win32':
-        return 'On Windows, run the server installer again to update it.'
+        if (d.resolve() != (SHARE / 'update').resolve() or os.environ.get('SWITCHBOARD_BASE')
+                or not os.environ.get('LOCALAPPDATA') or not os.environ.get('SystemRoot')):
+            return 'On Windows, only the standard server installation can update itself.'
+        base = Path(os.environ['LOCALAPPDATA']) / 'Switchboard'
+        if not (base / 'switchboard.ps1').is_file() or not (base / 'app/server/server.py').is_file() or (base / 'by-hand.txt').exists():
+            return 'On Windows, check the server installation and its sign-in tasks.'
+        return None
     if d.resolve() not in [(s / 'update').resolve() for s in state_folders()]:
         return ("This update's state folder isn't the one of the server installed here, so nothing was changed. If it "
                 'is the right folder, set SWITCHBOARD_STATE_DIR in ~/.config/switchboard/server.env to it, then update again.')
@@ -248,7 +254,16 @@ def end_group(pid):
 def take_lock():
     """The lock of one install at a time, as an open file, or RuntimeError. install() hands it to install-server.sh, so
     it's held for as long as either of them runs, and the system frees it when both are gone. The file stays."""
-    import fcntl  # not on Windows, where the updater does nothing
+    if sys.platform == 'win32':
+        import msvcrt
+        fd = os.open(SHARE / 'update' / 'install.lock', os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            os.close(fd)
+            raise RuntimeError('Another server update is running.') from None
+        return fd
+    import fcntl
     try:
         fd = os.open(SHARE / 'install.lock', os.O_RDWR | os.O_CREAT, 0o600)
     except OSError as e:
@@ -261,6 +276,27 @@ def take_lock():
     except OSError:  # a disk that can't lock files: the installer says so and goes on, and so does this
         pass
     return fd
+
+
+def windows_install(top, no_hub, no_logon, st, log):
+    exe = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+    script = top / 'scripts/install/install-server.ps1'
+    if not no_hub and not (top / 'native/dist/switchboard-hub.exe').is_file():
+        raise RuntimeError('This kit has no Windows hub. The installed hub was left alone.')
+    argv = [str(exe), '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', str(script),
+            '-NoSetup', '-NoLink', '-KeepPython']
+    if no_hub:
+        argv.append('-NoHub')
+    if no_logon:
+        argv.append('-NoLogon')
+    st.put(step='server')
+    p = subprocess.Popen(argv, cwd=str(top), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True, errors='replace', creationflags=0x08000000)
+    for line in p.stdout:
+        log.write(line)
+        if line.startswith('== Running it'):
+            st.put(step='restarting')
+    return p.wait(), []
 
 
 def install(top, no_hub, st, log, lock):
@@ -357,6 +393,10 @@ def went_in(want, was):
 
 def own_folder(d):
     """A folder in `d` for this update's kit. The ones of updaters that are gone are removed."""
+    if sys.platform == 'win32':
+        # os.kill(pid, 0) on Windows can end a process. Never probe other workers here.
+        import tempfile
+        return Path(tempfile.mkdtemp(prefix='work-', dir=d))
     for p in [d / 'work', *d.glob('work-*')]:
         pid = p.name.partition('-')[2]
         try:
@@ -392,6 +432,7 @@ def main():
     ap.add_argument('--list', required=True)
     ap.add_argument('--key', action='append', required=True)
     ap.add_argument('--no-hub', action='store_true')
+    ap.add_argument('--no-logon', action='store_true')
     a = ap.parse_args()
     d = Path(a.dir)
     st = State(d)
@@ -419,9 +460,12 @@ def main():
         st.put(step='checking')
         if not st.ours():
             raise RuntimeError('another update took over')
-        clear_old(st.s.get('from'))
-        installing = True
-        code, tail = install(top, a.no_hub, st, log, lock)
+        if sys.platform == 'win32':
+            code, tail = windows_install(top, a.no_hub, a.no_logon, st, log)
+        else:
+            clear_old(st.s.get('from'))
+            installing = True
+            code, tail = install(top, a.no_hub, st, log, lock)
         if code != 0:
             last = next((t for t in reversed(tail) if t.strip()), '')
             raise RuntimeError(f'the installer stopped ({last or f"exit {code}"})')

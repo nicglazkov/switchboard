@@ -219,11 +219,16 @@ fn the_relays_warning_about_one_key_in_two_places() {
 #[test]
 fn an_address_needs_a_relay_or_somewhere_to_go() {
     let id = DeviceKey::generate().id();
-    assert!(addr_of(&Peer { id, relay: None, addrs: vec![] }).is_err());
-    assert!(addr_of(&Peer { id, relay: Some("not a url".into()), addrs: vec![] }).is_err());
-    let a = addr_of(&Peer { id, relay: Some("https://relay.example".into()), addrs: vec![] }).unwrap();
+    assert!(addr_of(&Peer { id, relay: None, addrs: vec![] }, None).is_err());
+    assert!(addr_of(&Peer { id, relay: Some("not a url".into()), addrs: vec![] }, Some("not a url")).is_err());
+    let mut peer = Peer { id, relay: Some("https://relay.example".into()), addrs: vec![] };
+    assert!(addr_of(&peer, None).is_err());
+    assert!(addr_of(&peer, Some("https://other.example")).is_err());
+    let a = addr_of(&peer, peer.relay.as_deref()).unwrap();
     assert_eq!(a.relay_urls().count(), 1);
-    let a = addr_of(&Peer { id, relay: None, addrs: vec!["127.0.0.1:9".parse().unwrap()] }).unwrap();
+    peer.addrs.push("127.0.0.1:9".parse().unwrap());
+    let a = addr_of(&peer, None).unwrap();
+    assert_eq!(a.relay_urls().count(), 0);
     assert_eq!(a.ip_addrs().count(), 1);
 }
 

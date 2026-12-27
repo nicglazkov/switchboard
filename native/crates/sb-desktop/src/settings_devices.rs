@@ -15,9 +15,7 @@ use gpui::{
     AnyElement, ClickEvent, Context, FontWeight, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
     Styled, div, prelude::*, px, relative,
 };
-use sb_core::keys::{
-    self, Device, DeviceRow, HeldDevice, HeldList, ModeRefusal, Moving, NodeStatus, OfferView, PairOffer, Tone,
-};
+use sb_core::keys::{self, Device, DeviceRow, HeldDevice, HeldList, ModeRefusal, Moving, OfferView, PairOffer};
 
 use super::SettingsView;
 use crate::state::AppState;
@@ -40,6 +38,7 @@ const RESTART_TICKS: u32 = 60;
 
 #[derive(Default)]
 pub(super) struct Pane {
+    editing: Option<String>,
     devices: Option<Result<Vec<Device>, String>>,
     /// What the home computer says about the list as a whole.
     notes: keys::ListNotes,
@@ -639,7 +638,7 @@ impl SettingsView {
         if self.dev.relay_busy || !self.dev.relay_open {
             return;
         }
-        let url = match keys::relay_input(&self.dev_relay.read(cx).value()) {
+        let url = match keys::custom_relay(&self.dev_relay.read(cx).value()) {
             Ok(u) => u,
             Err(e) => {
                 self.dev.relay_err = Some(e);
@@ -647,6 +646,13 @@ impl SettingsView {
                 return;
             }
         };
+        self.save_connection(url, cx);
+    }
+
+    fn save_connection(&mut self, url: String, cx: &mut Context<Self>) {
+        if self.dev.relay_busy {
+            return;
+        }
         self.dev.relay_busy = true;
         self.dev.relay_err = None;
         cx.notify();
@@ -762,7 +768,13 @@ impl SettingsView {
         page.children(self.dev.add.as_ref().map(|a| self.devices_add_card(t, a, now, cx)))
             .child(self.devices_head(t, rows.as_deref(), cx))
             .child(self.devices_list(t, rows.as_deref(), cx))
-            .children(k.node.as_ref().filter(|_| k.home_here()).and_then(|n| self.devices_relay(t, n, now, cx)))
+            .children(
+                k.node
+                    .as_ref()
+                    .filter(|n| k.home_here() && n.relay.is_none())
+                    .and_then(keys::home_address)
+                    .map(|addr| self.devices_address(t, &addr, "dev-addr-copy", now, cx)),
+            )
             .when(k.offer_join(), |d| d.child(self.devices_here(t, cx)))
             .children(held)
             .children(k.server.as_ref().and_then(|r| keys::moving(r, now)).map(|m| self.devices_moving(t, &m, now, cx)))
@@ -964,66 +976,94 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// The relay this home computer uses, where that was set, and Change. Without a relay, this computer's
-    /// address as well: a link then needs it typed on the computer that joins.
-    fn devices_relay(&self, t: &Theme, n: &NodeStatus, now: f64, cx: &Context<Self>) -> Option<AnyElement> {
-        let line = keys::relay_line(n)?;
-        let open = self.dev.relay_open && line.can_change;
+    pub(super) fn connections(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
+        let app = self.app.read(cx);
+        let mut card = div().flex().flex_col().gap(px(12.)).text_color(t.ink2).text_size(px(13.)).child(Self::head(
+            t,
+            "Connections",
+            "This computer only. Changing the relay can disconnect devices. Update each device or pair it again.",
+        ));
+        let unknown = keys::NodeStatus::default();
+        let n = app.keys.node.as_ref().unwrap_or(&unknown);
+        if app.keys.node.is_none() {
+            card = card.child(ui::wrap("Can't reach the local helper. Check that it is running on this computer."));
+        } else if !n.keys || n.role == keys::Role::Alone {
+            card = card.child(ui::wrap("Address connections stay unchanged. They need a trusted network or Tailscale. Turn on device keys in Devices to use a relay."));
+        }
+        if n.relay_source.is_some() || n.relay.is_some() {
+            card = card.child(
+                ui::wrap(format!("Connection method for device keys: {}", keys::connection_label(n))).text_color(t.ink),
+            );
+        }
+        if let Some(url) = &n.relay {
+            card = card.child(ui::wrap(keys::relay_shown(url)));
+            if n.relay_connected == Some(false) {
+                card = card.child(ui::wrap("The relay isn't connected. Check its address and your network."));
+            }
+        }
+        if let Some(home) = &n.home {
+            card = card.child(ui::wrap(format!(
+                "This connection: {}",
+                home.path.map_or("Checking connection…", |p| p.says())
+            )));
+        }
+        if n.role == keys::Role::Home
+            && let Some(Ok(devices)) = &self.dev.devices
+        {
+            for device in devices {
+                if let Some(path) = device.path {
+                    card = card.child(ui::wrap(format!("{}: {}", device.name, path.says())));
+                }
+            }
+        }
+        if n.problems.iter().any(|p| p.text.starts_with("Home changed its relay")) {
+            card = card.child(ui::wrap(
+                "Home changed its relay. Check the new setting on your home computer before changing it here.",
+            ));
+        }
         let busy = self.dev.relay_busy;
-        let mut card = div()
-            .mt(px(8.))
-            .px(px(14.))
-            .py(px(12.))
-            .rounded(px(ui::R_CARD))
-            .border_1()
-            .border_color(t.line)
-            .bg(t.bg)
-            .flex()
-            .flex_col()
-            .gap(px(12.));
-        card = card.child(
-            div()
+        let locked = n.relay_source.as_deref() == Some("environment");
+        if locked {
+            card = card.child(ui::wrap("Remove SWITCHBOARD_RELAY from the helper's startup settings to change this."));
+        }
+        for (id, label, detail) in keys::CONNECTIONS {
+            let unavailable = id == "switchboard" && keys::offered_relay().is_none();
+            let mut row = div()
                 .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_x(px(12.))
-                .gap_y(px(8.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(180.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.))
-                        // What a relay is for leads; which one, and where it was set, follow more quietly.
-                        .child(
-                            ui::wrap(line.label.clone())
-                                .text_size(px(13.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .line_height(relative(1.4))
-                                .text_color(t.ink),
-                        )
-                        .child(ui::wrap(line.value.clone()).mt(px(2.)).text_size(px(13.)).text_color(t.ink2))
-                        .child(
-                            ui::wrap(line.note.clone())
-                                .text_size(px(12.5))
-                                .line_height(relative(1.45))
-                                .text_color(if line.tone == Tone::Bad { t.bad } else { t.dim }),
-                        ),
-                )
-                .when(line.can_change, |d| {
-                    d.child(
-                        ui::ghost(t, "dev-relay-change", Some("Change relay"), None)
-                            .h(px(28.))
-                            .px(px(8.))
-                            .when(open, |d| d.invisible())
-                            .on_click(
-                                cx.listener(|this, _: &ClickEvent, window, cx| this.devices_relay_change(window, cx)),
-                            ),
-                    )
-                }),
-        );
-        if open {
+                .flex_col()
+                .gap(px(5.))
+                .child(ui::wrap(label).font_weight(FontWeight::SEMIBOLD).text_color(t.ink))
+                .child(ui::wrap(if unavailable { keys::NO_RELAY } else { detail }));
+            if !unavailable && !locked && !busy && app.keys.node.is_some() {
+                let action = match id {
+                    "custom" => "Enter relay address",
+                    "switchboard" => "Use Switchboard relay",
+                    "tailscale" => "Use Tailscale",
+                    _ => "Use the same network",
+                };
+                row = row.child(div().flex().child(ui::ghost(t, id, Some(action), None).on_click(cx.listener(
+                    move |this, _: &ClickEvent, window, cx| {
+                        if id == "custom" {
+                            this.devices_relay_change(window, cx);
+                        } else {
+                            this.save_connection(id.into(), cx);
+                        }
+                    },
+                ))));
+            }
+            if id == "tailscale" {
+                for (text, url) in keys::TAILSCALE_LINKS {
+                    row = row.child(div().flex().child(
+                        ui::ghost(t, text, Some(text), None).on_click(move |_: &ClickEvent, _, cx| cx.open_url(url)),
+                    ));
+                }
+            }
+            card = card.child(row);
+        }
+        if busy {
+            card = card.child(ui::wrap("Saving connection…"));
+        }
+        if self.dev.relay_open && !locked {
             let field = div()
                 .flex_1()
                 .min_w(px(220.))
@@ -1041,7 +1081,7 @@ impl SettingsView {
                 .child(div().flex_1().min_w_0().child(gpui_base::Input::new(&self.dev_relay)));
             let save = ui::line_btn(t, "dev-relay-save", 32.)
                 .when(busy, |d| d.opacity(0.6))
-                .child(if busy { "Saving" } else { "Save" })
+                .child(if busy { "Saving" } else { "Use this relay" })
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.devices_relay_save(cx)));
             let cancel = ui::ghost(t, "dev-relay-cancel", Some("Cancel"), None)
                 .h(px(32.))
@@ -1054,21 +1094,9 @@ impl SettingsView {
                 }));
             card = card
                 .child(div().flex().flex_wrap().items_center().gap(px(6.)).child(field).child(save).child(cancel))
-                .children(self.dev.relay_err.as_ref().map(|e| self.devices_trouble(t, e)))
-                .child(ui::wrap(keys::RELAY_HINT).text_size(px(12.5)).line_height(relative(1.5)).text_color(t.dim));
+                .child(ui::wrap("Enter the HTTPS address of your relay."));
         }
-        if n.relay.is_none()
-            && let Some(addr) = keys::home_address(n)
-        {
-            card = card.child(self.devices_address(t, &addr, "dev-addr-copy", now, cx));
-        }
-        Some(
-            div()
-                .mt(px(22.))
-                .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink2).child("Relay"))
-                .child(card)
-                .into_any_element(),
-        )
+        card.children(self.dev.relay_err.as_ref().map(|e| self.devices_trouble(t, e))).into_any_element()
     }
 
     /// This home computer's address, to type on a computer that joins with a link that has no relay in it.
@@ -1242,6 +1270,21 @@ impl SettingsView {
     }
 
     fn devices_row(&self, t: &Theme, r: &DeviceRow, i: usize, cx: &Context<Self>) -> AnyElement {
+        let computer = self
+            .dev
+            .devices
+            .as_ref()
+            .and_then(|v| v.as_ref().ok())
+            .and_then(|list| list.iter().find(|d| d.id == r.id))
+            .and_then(|d| d.machine.clone());
+        let form = computer.as_deref().and_then(|n| self.row_of(n)).and_then(|m| m.form);
+        let kind = match form.as_deref() {
+            Some("laptop") => "Laptop",
+            Some("desktop") => "Desktop",
+            Some("mini") => "Mini",
+            Some("server") => "Server",
+            _ => r.kind,
+        };
         let open = self.dev.confirm.as_deref() == Some(r.id.as_str());
         let id = r.id.clone();
         let status = div()
@@ -1305,12 +1348,69 @@ impl SettingsView {
                                     )
                                     .when(r.here, |d| d.child(ui::tag(t, "This computer"))),
                             )
-                            .child(ui::wrap(format!("{}. {}", r.kind, r.paired)).text_size(px(12.5)).text_color(t.dim)),
+                            .child(ui::wrap(format!("{}. {}", kind, r.paired)).text_size(px(12.5)).text_color(t.dim)),
                     )
                     .child(status)
+                    .children(computer.map(|machine| {
+                        ui::line_btn(t, SharedString::from(format!("device-kind-{i}")), 30.)
+                            .child("Change kind")
+                            .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.open_machine(machine.clone(), cx)))
+                    }))
+                    .when(r.phone, |row| {
+                        let (id, name) = (r.id.clone(), r.name.clone());
+                        row.child(
+                            ui::line_btn(t, SharedString::from(format!("rename-{i}")), 30.).child("Rename").on_click(
+                                cx.listener(move |v, _: &ClickEvent, window, cx| {
+                                    v.dev.editing = Some(id.clone());
+                                    v.device_name.update(cx, |f, cx| {
+                                        f.set_value(name.clone(), window, cx);
+                                        f.focus(window, cx);
+                                    });
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                    })
                     // The button keeps its place while the row is open, so nothing moves under the pointer.
                     .child(remove.when(open, |d| d.invisible())),
             )
+            .when(self.dev.editing.as_ref() == Some(&r.id), |row| {
+                let id = r.id.clone();
+                row.child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(div().flex_1().child(gpui_base::Input::new(&self.device_name)))
+                        .child(ui::primary_btn(t, "save-phone", 30.).child("Save name").on_click(cx.listener(
+                            move |v, _: &ClickEvent, _, cx| {
+                                let name = v.device_name.read(cx).value().to_string();
+                                let core = v.app.read(cx).core.clone();
+                                let id = id.clone();
+                                cx.spawn(async move |this, cx| {
+                                    let result = cx
+                                        .background_executor()
+                                        .spawn(async move { core.rename_phone(&id, &name) })
+                                        .await;
+                                    let _ = this.update(cx, |v, cx| {
+                                        v.dev.error = result.err().map(|e| format!("Could not save the name. {e}"));
+                                        if v.dev.error.is_none() {
+                                            v.dev.editing = None;
+                                            v.devices_load(cx);
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                            },
+                        )))
+                        .child(ui::line_btn(t, "cancel-phone", 30.).child("Cancel").on_click(cx.listener(
+                            |v, _: &ClickEvent, _, cx| {
+                                v.dev.editing = None;
+                                cx.notify();
+                            },
+                        ))),
+                )
+            })
             .when(open, |d| d.child(self.devices_confirm(t, r, i, cx)))
             .into_any_element()
     }

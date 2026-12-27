@@ -38,7 +38,6 @@ mod words;
 
 use gate::{Carrier, Port};
 use sb_link::code::{PairInput, valid_relay};
-use sb_link::control::resolve_relay;
 use sb_link::endpoint::{Clocks, LinkEndpoint, Nobody, Options, PathKind, Peer, Tunnel};
 use sb_link::identity::{DeviceId, DeviceKey, KEY_LEN};
 use sb_link::paired::Kind;
@@ -56,7 +55,7 @@ use tokio::task::JoinHandle;
 
 uniffi::setup_scaffolding!();
 
-/// The relay this build uses when nothing else names one. Empty: none. The same build setting as the node's.
+/// The relay offered for explicit selection. Empty: unavailable.
 pub const BUILT_IN_RELAY: &str = match option_env!("SB_RELAY_DEFAULT") {
     Some(r) => r,
     None => "",
@@ -200,6 +199,13 @@ pub fn new_device_key() -> Vec<u8> {
     DeviceKey::generate().secret_bytes().to_vec()
 }
 
+/// The pairing screen can ask before it has a connection to a home.
+#[uniffi::export]
+pub fn switchboard_relay_available() -> bool {
+    let url = BUILT_IN_RELAY.trim();
+    url.starts_with("https://") && sb_link::endpoint::can_use_relay(url)
+}
+
 /// The id that goes with a key (64 hex digits), or None when the bytes are not a key.
 #[uniffi::export]
 pub fn device_id_of(key: Vec<u8>) -> Option<String> {
@@ -289,7 +295,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl HomeLink {
     /// `key`: the phone's 32 key bytes, from the app's secure storage. `data_dir`: a folder of the app's own, for
     /// the one small file this crate keeps. `relay`: a relay address from the app's settings, when the person
-    /// set one; otherwise the one the home computer names is used, then the one built in.
+    /// set one. None uses the paired home. "tailscale" and "same_network" forbid relay contact.
     #[uniffi::constructor]
     pub fn new(key: Vec<u8>, data_dir: String, relay: Option<String>) -> Result<Arc<HomeLink>, LinkError> {
         HomeLink::with_timing(key, data_dir, relay, phone_clocks(), standin::AWAY_AFTER_PHONE)
@@ -305,6 +311,17 @@ impl HomeLink {
     /// The link is stopped while this runs and stays stopped: call `start` with what comes back.
     pub fn pair(&self, input: String, name: String) -> Result<HomeInfo, LinkError> {
         self.pair_at(&input, &name, vec![])
+    }
+
+    /// Pair with a numeric home or Tailscale socket address, without discovery.
+    pub fn pair_with_address(&self, input: String, name: String, address: String) -> Result<HomeInfo, LinkError> {
+        let addr = address
+            .trim()
+            .parse::<SocketAddr>()
+            .ok()
+            .filter(|a| a.port() != 0)
+            .ok_or_else(|| LinkError::Input { text: "Enter the home IP address and port.".into() })?;
+        self.pair_at(&input, &name, vec![addr])
     }
 
     /// Dials `home` and opens the two loopback ports. Returns as soon as the ports are open: the connection is
@@ -417,8 +434,18 @@ impl HomeLink {
         let bytes: [u8; KEY_LEN] =
             key.try_into().map_err(|_| LinkError::other("This phone's key couldn't be read (it isn't 32 bytes)."))?;
         let relay = relay.map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
+        let relay = match relay.as_deref() {
+            Some("switchboard") if switchboard_relay_available() => Some(BUILT_IN_RELAY.trim().into()),
+            Some("switchboard") => {
+                return Err(LinkError::other(
+                    "Switchboard relay isn't available yet. Use Tailscale or connect on the same network.",
+                ));
+            }
+            _ => relay,
+        };
         if let Some(r) = &relay
-            && !valid_relay(r)
+            && !matches!(r.as_str(), "tailscale" | "same_network")
+            && !sb_link::endpoint::can_use_relay(r)
         {
             return Err(LinkError::other(format!(
                 "{r} isn't a relay address. It should look like https://relay.example.com"
@@ -468,11 +495,18 @@ impl HomeLink {
         Ok(home)
     }
 
+    fn selected_relay(&self, home: Option<&str>) -> Option<String> {
+        match self.relay.as_deref() {
+            Some("tailscale" | "same_network") => None,
+            own => own.or(home).map(str::to_string),
+        }
+    }
+
     async fn join(&self, input: PairInput, name: &str, addrs: Vec<SocketAddr>) -> Result<HomeInfo, LinkError> {
-        let own = resolve_relay(None, self.relay.as_deref(), None, BUILT_IN_RELAY).0;
+        let own = self.selected_relay(None);
         let (peer, secret) = match input {
             PairInput::Link(link) => {
-                let relay = link.relay.clone().or(own);
+                let relay = self.selected_relay(link.relay.as_deref());
                 (Peer { id: link.home, relay, addrs }, Secret::from(&link))
             }
             PairInput::Code(code) => {
@@ -515,7 +549,7 @@ impl HomeLink {
         Ok(HomeInfo {
             id: welcome.home_id.to_string(),
             name: welcome.home_name.clone(),
-            relay: welcome.relay.clone().or(peer.relay),
+            relay: self.selected_relay(welcome.relay.as_deref().or(peer.relay.as_deref())),
         })
     }
 
@@ -559,7 +593,7 @@ impl HomeLink {
         carrier: &Arc<Carrier>,
         cache: &Arc<RosterCache>,
     ) -> Result<(Arc<LinkEndpoint>, Arc<Tunnel>, JoinHandle<()>), LinkError> {
-        let relay = resolve_relay(None, self.relay.as_deref(), home.relay.as_deref(), BUILT_IN_RELAY).0;
+        let relay = self.selected_relay(home.relay.as_deref());
         let ep = LinkEndpoint::bind(&self.key, self.options(&relay), Arc::new(Nobody))
             .await
             .map_err(|e| LinkError::other(format!("The connection couldn't start ({e}).")))?;

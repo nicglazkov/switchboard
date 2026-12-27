@@ -8,7 +8,8 @@ use gpui::{
 };
 use sb_core::fmt;
 
-use crate::state::{NoticeAct, Tone};
+use crate::state::{Asleep, NoticeAct, Tone};
+use crate::term::{Start, TermTab};
 use crate::theme::Theme;
 use crate::ui;
 use crate::view::{BoardView, Ctx};
@@ -38,13 +39,16 @@ enum RowIgnore {
 }
 
 impl BoardView {
-    /// "Notices 3" at the right of the status bar; only while the tray holds something.
+    /// "Notices 3" (or "Activity 3") at the right of the status bar; only while something is listed.
     pub fn notices_link(&self, c: &Ctx) -> Option<AnyElement> {
         let t = c.t;
         let (n, new) = c.app.tray_count();
         if n == 0 {
             return None;
         }
+        let has_local =
+            !c.app.settings.notices.is_empty() || !c.app.setup_parked().is_empty() || c.app.optional_waits();
+        let label = if has_local { "Notices" } else { "Activity" };
         Some(
             ui::ghost(&t, "sb-notices", None, None)
                 .h(px(24.))
@@ -54,7 +58,7 @@ impl BoardView {
                 .text_color(if new > 0 { t.ink } else { t.dim })
                 .when(self.notices_open, |d| d.bg(t.press))
                 .child(ui::icon("down", 13., if new > 0 { t.accent } else { t.faint }))
-                .child("Notices")
+                .child(label)
                 .child(
                     div()
                         .min_w(px(18.))
@@ -124,8 +128,11 @@ impl BoardView {
         let cx = c.cx;
         let optional = self.optional_row(c);
         let rows = self.tray_rows(c);
-        let n = rows.len() + usize::from(optional.is_some());
+        let activity = &c.app.snap.activity;
+        let n = rows.len() + usize::from(optional.is_some()) + activity.items.len();
         let clear_armed = self.ignore_armed.as_deref() == Some("all");
+        let heading =
+            if rows.is_empty() && optional.is_none() && !activity.items.is_empty() { "Activity" } else { "Notices" };
         let head = div()
             .pl(px(16.))
             .pr(px(8.))
@@ -135,9 +142,22 @@ impl BoardView {
             .gap(px(8.))
             .border_b_1()
             .border_color(t.rule)
-            .child(div().text_size(px(13.)).font_weight(FontWeight::BOLD).text_color(t.ink).child("Notices"))
+            .child(div().text_size(px(13.)).font_weight(FontWeight::BOLD).text_color(t.ink).child(heading))
             .child(div().text_size(px(12.)).text_color(t.faint).child(n.to_string()))
             .child(ui::spacer())
+            .when(activity.unread > 0, |d| {
+                d.child(
+                    ui::ghost(&t, "act-read-all", None, None)
+                        .h(px(26.))
+                        .px(px(10.))
+                        .text_size(px(12.5))
+                        .text_color(t.dim)
+                        .child("Mark all read")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.app.update(cx, |s, cx| s.activity_op(serde_json::json!({"op": "read_all"}), cx));
+                        })),
+                )
+            })
             .when(!rows.is_empty(), |d| {
                 d.child(if clear_armed {
                     ui::line_btn(&t, "tray-clear-yes", 26.)
@@ -196,6 +216,23 @@ impl BoardView {
         list = list.children(optional);
         for r in rows {
             list = list.child(self.tray_row(c, r));
+        }
+        if !activity.items.is_empty() {
+            if !c.app.settings.notices.is_empty() || !c.app.setup_parked().is_empty() {
+                list = list.child(
+                    div()
+                        .px(px(16.))
+                        .pt(px(10.))
+                        .pb(px(4.))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.faint)
+                        .child("Activity"),
+                );
+            }
+            for item in &activity.items {
+                list = list.child(self.activity_row(c, item));
+            }
         }
         Some(
             div()
@@ -348,5 +385,208 @@ impl BoardView {
                     ),
             )
             .into_any_element()
+    }
+
+    /// Opens the chat an activity item points to: live/stopped-on-board chats via open_terminal,
+    /// and sleeping chats no longer on the live board via Start::Asleep (their conversation + wake card).
+    pub(crate) fn open_activity_chat(&mut self, item: &sb_core::activity::ActivityItem, cx: &mut Context<Self>) {
+        let Some(key) = item.chat_key() else { return };
+        if self.tab_for(&key, cx).is_some() || self.app.read(cx).snap.session(&key).is_some() {
+            self.open_terminal(key, false, cx);
+            return;
+        }
+        let (Some(machine), Some(sid)) = (item.machine.clone(), item.sid.clone()) else { return };
+        let label = item
+            .label
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.app.read(cx).snap.machine(&machine).map(|m| m.label.clone()))
+            .unwrap_or_else(|| machine.clone());
+        let title = if item.title.trim().is_empty() { "Untitled".to_string() } else { item.title.clone() };
+        let tab = cx.new(|cx| TermTab::new(Start::Asleep(Asleep { machine, sid, title, label }), cx));
+        self.add_tab(tab, cx);
+    }
+
+    fn activity_row(&self, c: &Ctx, item: &sb_core::activity::ActivityItem) -> AnyElement {
+        let t = c.t;
+        let cx = c.cx;
+        let (icon, ic) = match item.tone.as_str() {
+            "bad" => ("warn", t.bad),
+            "ok" => ("check", t.warm),
+            _ => ("info", t.dim),
+        };
+        let mut meta = vec![item.kind_label().to_string()];
+        if let Some(lbl) = item.label.as_deref().filter(|s| !s.is_empty()) {
+            meta.push(lbl.to_string());
+        }
+        if let Some(at) = item.at {
+            meta.push(format!("{} ago", fmt::sago(at, c.now)));
+        }
+        let id = item.id.clone();
+        let id_open = item.id.clone();
+        let read = item.read;
+        let open_item = item.clone();
+        let has_chat = item.chat_key().is_some();
+        div()
+            .id(SharedString::from(format!("act-{}", item.id)))
+            .mx(px(6.))
+            .px(px(10.))
+            .py(px(9.))
+            .flex()
+            .items_start()
+            .gap(px(10.))
+            .rounded(px(ui::R_CTRL))
+            .when(!read, |d| d.bg(t.accent.alpha(if t.dark { 0.08 } else { 0.05 })))
+            .child(ui::icon(icon, 15., ic).mt(px(1.)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(
+                        ui::wrap(item.title.clone())
+                            .text_size(px(12.5))
+                            .font_weight(if read { FontWeight::MEDIUM } else { FontWeight::BOLD })
+                            .text_color(if item.tone == "bad" { t.bad } else { t.ink }),
+                    )
+                    .when(!item.text.is_empty(), |d| {
+                        d.child(
+                            ui::wrap(item.text.clone()).text_size(px(12.)).line_height(relative(1.4)).text_color(t.dim),
+                        )
+                    })
+                    .child(div().text_size(px(11.5)).text_color(t.faint).child(meta.join(" · ")))
+                    .child(
+                        div()
+                            .mt(px(4.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .when(has_chat, |d| {
+                                d.child(
+                                    ui::line_btn(&t, SharedString::from(format!("act-open-{}", item.id)), 26.)
+                                        .px(px(10.))
+                                        .text_size(px(12.5))
+                                        .child("Open chat")
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                            if !read {
+                                                this.app.update(cx, |s, cx| {
+                                                    s.activity_op(serde_json::json!({"op": "read", "id": id_open}), cx)
+                                                });
+                                            }
+                                            this.notices_open = false;
+                                            this.open_activity_chat(&open_item, cx);
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .child(
+                                ui::ghost(&t, SharedString::from(format!("act-tog-{}", item.id)), None, None)
+                                    .h(px(26.))
+                                    .px(px(10.))
+                                    .text_size(px(12.5))
+                                    .text_color(t.dim)
+                                    .child(if read { "Mark unread" } else { "Mark read" })
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        let op = if read { "unread" } else { "read" };
+                                        this.app.update(cx, |s, cx| {
+                                            s.activity_op(serde_json::json!({"op": op, "id": id}), cx)
+                                        });
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::TestAppContext;
+    use sb_core::activity::{ActivityFeed, ActivityItem};
+
+    #[gpui::test]
+    fn activity_feed_counts_and_syncs_read_state(cx: &mut TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        app.update(cx, |s, _| {
+            s.snap.activity = ActivityFeed {
+                unread: 1,
+                keep_days: 14,
+                items: vec![
+                    ActivityItem {
+                        id: "act-000000000001".into(),
+                        kind: "ask".into(),
+                        tone: "info".into(),
+                        title: "Fix build".into(),
+                        text: "Run tests?".into(),
+                        machine: Some("studio".into()),
+                        label: Some("Studio".into()),
+                        sid: Some("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".into()),
+                        url: Some("/s/studio/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".into()),
+                        at: Some(1790000000.0),
+                        read: false,
+                    },
+                    ActivityItem {
+                        id: "act-000000000002".into(),
+                        kind: "sent".into(),
+                        tone: "ok".into(),
+                        title: "Audit API".into(),
+                        text: "Sent task finished.".into(),
+                        machine: Some("laptop".into()),
+                        label: Some("Laptop".into()),
+                        sid: Some("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb".into()),
+                        url: Some("/s/laptop/bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb".into()),
+                        at: Some(1789999000.0),
+                        read: true,
+                    },
+                ],
+            };
+        });
+        assert_eq!(app.read_with(cx, |s, _| s.tray_count()), (2, 1));
+        app.update(cx, |s, cx| s.activity_op(serde_json::json!({"op": "read", "id": "act-000000000001"}), cx));
+        assert_eq!(app.read_with(cx, |s, _| s.tray_count()), (2, 0));
+        assert_eq!(
+            app.read_with(cx, |s, _| s.activity_sent.last().cloned()),
+            Some(serde_json::json!({"op": "read", "id": "act-000000000001"}))
+        );
+        app.update(cx, |s, cx| s.activity_op(serde_json::json!({"op": "unread", "id": "act-000000000001"}), cx));
+        assert_eq!(app.read_with(cx, |s, _| s.tray_count()), (2, 1));
+        app.update(cx, |s, cx| s.activity_op(serde_json::json!({"op": "read_all"}), cx));
+        assert_eq!(app.read_with(cx, |s, _| s.tray_count()), (2, 0));
+        // Quiet: never creates local toasts
+        assert!(app.read_with(cx, |s, _| s.toasts.is_empty()));
+    }
+
+    #[gpui::test]
+    fn opening_sleeping_activity_item_opens_asleep_tab(cx: &mut TestAppContext) {
+        let _app = cx.update(crate::state::init_for_test);
+        cx.update(crate::term::bind_keys);
+        let (v, cx) = cx.add_window_view(|window, cx| crate::view::BoardView::new(None, window, cx));
+        let item = ActivityItem {
+            id: "act-000000000009".into(),
+            kind: "finished".into(),
+            tone: "ok".into(),
+            title: "Nightly check".into(),
+            text: "Finished 2 days ago.".into(),
+            machine: Some("studio".into()),
+            label: Some("Studio".into()),
+            sid: Some("cccccccc-cccc-cccc-cccc-cccccccccccc".into()),
+            url: Some("/s/studio/cccccccc-cccc-cccc-cccc-cccccccccccc".into()),
+            at: Some(1789900000.0),
+            read: false,
+        };
+        // Chat is not in snap.sessions (it is asleep / aged off the live board).
+        v.update(cx, |v, cx| v.open_activity_chat(&item, cx));
+        cx.run_until_parked();
+        v.read_with(cx, |v, cx| {
+            assert_eq!(v.tabs.len(), 1);
+            let tab = v.tabs[0].read(cx);
+            assert_eq!(tab.key.as_deref(), Some("studio:cccccccc-cccc-cccc-cccc-cccccccccccc"));
+            assert_eq!(tab.machine, "studio");
+            assert_eq!(tab.sid.as_deref(), Some("cccccccc-cccc-cccc-cccc-cccccccccccc"));
+            assert_eq!(tab.title, "Nightly check");
+            assert!(tab.asleep.shown_page().is_some(), "sleeping activity item opens as an asleep page");
+        });
     }
 }

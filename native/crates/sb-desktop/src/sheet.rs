@@ -18,7 +18,7 @@ use gpui_base::input::{InputEvent, InputState, TextareaState};
 use sb_core::actions::ULTRA_MODEL;
 use sb_core::actions::{MODES, ULTRA_NOTE, ultra_warn, valid_folder_name};
 use sb_core::api::{ApiFolder, ApiFolderCheck, ApiPrefs, ApiSetup};
-use sb_core::flags::{self, DIRS_MAX, EFFORTS, Opts, PERMS};
+use sb_core::flags::{self, DIRS_MAX, Opts, PERMS};
 use sb_core::{CoreError, NewRequest, fmt, names, places};
 
 use crate::files::{FilesEvent, FilesView};
@@ -67,6 +67,14 @@ pub struct Draft {
 const DRAFT_KEEP_S: f64 = 7. * 86400.;
 
 impl Draft {
+    fn clear_if_current(&self, path: &std::path::Path) {
+        // (the time may come back from the file a hair different, and a draft that was sent must not stay)
+        let same = |d: Draft| (d.saved - self.saved).abs() < 1e-3 && Draft { saved: self.saved, ..d } == *self;
+        if Self::load(path, AppState::now()).is_some_and(same) {
+            Self::default().save(path);
+        }
+    }
+
     pub fn load(path: &std::path::Path, now: f64) -> Option<Draft> {
         let d: Draft = serde_json::from_slice(&crate::save::read(path)?).ok()?;
         (!d.msg.trim().is_empty() && now - d.saved < DRAFT_KEEP_S).then_some(d)
@@ -169,7 +177,8 @@ pub struct NewSheet {
     /// A Codex chat's model and effort ("" is Codex's own default), kept apart from Claude's.
     codex_model: String,
     codex_effort: String,
-    /// A Codex account's models as the server has them (GET /api/models?account=), for that account.
+    /// Models from the selected computer. Auto has no computer until it chooses one.
+    local_models: Option<sb_core::api::ApiModels>,
     codex_list: Option<(String, sb_core::api::ApiModels)>,
     /// The folder picked ("" is the machine's Claude folder).
     folder: String,
@@ -197,6 +206,8 @@ pub struct NewSheet {
     open: HashSet<String>,
     failed: HashSet<String>,
     sending: bool,
+    timing: &'static str,
+    at_time: Entity<InputState>,
     /// Open the new chat's terminal once it is running (on unless turned off here).
     open_term: bool,
     /// Why the last Start failed, until the message changes.
@@ -248,6 +259,7 @@ pub struct NewSheet {
     /// More options (name, computer use, worktree, agent, fast mode, style, instructions, tools) and Codex's own.
     more: More,
     /// Drawn as the harbor's box (sheetquick.rs), and whether its last start got no answer, so it may have happened.
+    uploading: bool,
     quick: bool,
     unsure: bool,
     _subs: Vec<Subscription>,
@@ -321,6 +333,7 @@ impl NewSheet {
             account: None,
             codex_model: String::new(),
             codex_effort: String::new(),
+            local_models: None,
             codex_list: None,
             folder: String::new(),
             msg,
@@ -341,6 +354,8 @@ impl NewSheet {
             open: HashSet::new(),
             failed: HashSet::new(),
             sending: false,
+            timing: "now",
+            at_time: cx.new(|cx| InputState::new(window, cx).placeholder("YYYY-MM-DD HH:MM")),
             open_term: true,
             error: None,
             prev: None,
@@ -372,6 +387,7 @@ impl NewSheet {
             codex_bare: false,
             agy_pick: Default::default(),
             more,
+            uploading: false,
             quick: false,
             unsure: false,
             _subs: subs.into_iter().chain(more_subs).collect(),
@@ -512,16 +528,20 @@ impl NewSheet {
 
     /// A screenshot state (SB_SHOT=model): the model menu open, with its older versions or not.
     pub fn shot_model_menu(&mut self, more: bool, cx: &mut Context<Self>) {
-        self.drop.toggle("nw-model");
+        self.drop.toggle("nw-acct");
         self.drop.more = more;
         cx.notify();
+    }
+
+    fn catalog<'a>(&'a self, cx: &'a App) -> Option<&'a sb_core::api::ApiModels> {
+        if self.is_auto() { self.app.read(cx).models.as_ref() } else { self.local_models.as_ref() }
     }
 
     /// The effort menu for the picked model: what the server says it takes, Default first, Max and UltraCode apart
     /// (they are modes here). The stand-in list before the server has said.
     pub(super) fn effort_menu(&self, cx: &App) -> Vec<(String, String)> {
         let model = if self.locked() { ULTRA_MODEL } else { self.model.as_str() };
-        sb_core::actions::effort_choices(self.app.read(cx).models.as_ref(), model, &EFFORTS, true)
+        sb_core::actions::effort_choices(self.catalog(cx), model, &[], true)
     }
 
     fn locked(&self) -> bool {
@@ -610,16 +630,49 @@ impl NewSheet {
         self.preview(cx);
     }
 
+    /// The agent currently selected in the sheet.
+    pub(super) fn selected_agent(&self, cx: &App) -> sb_core::accounts::Agent {
+        if let Some(a) = self.acp(cx) {
+            a
+        } else if self.on_codex(cx) {
+            sb_core::accounts::Agent::Codex
+        } else {
+            sb_core::accounts::Agent::Claude
+        }
+    }
+
+    /// Auto has at least one online computer ready for the selected agent.
+    pub(super) fn auto_ready(&self, cx: &App) -> bool {
+        let agent = self.selected_agent(cx);
+        let acct = match agent {
+            sb_core::accounts::Agent::Codex => self.codex_account(cx).map(|a| a.id),
+            sb_core::accounts::Agent::Claude => self.account_to_send(cx),
+            _ => None,
+        };
+        self.app.read(cx).snap.auto_ready_for(agent, acct.as_deref())
+    }
+
     /// The rules' pick for what is typed: the first one at once, later ones 600 ms after the last key.
-    fn preview(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn preview(&mut self, cx: &mut Context<Self>) {
         if !self.is_auto() {
             return;
         }
         let msg = self.msg.read(cx).value().to_string();
         let folder = self.target(cx).map(|t| t.0).unwrap_or_default();
-        let chrome = self.opt.chrome;
-        let cm = self.chrome_machine.clone();
-        let q = format!("{msg}\n{folder}\n{chrome}\n{}", cm.as_deref().unwrap_or(""));
+        let agent = self.selected_agent(cx);
+        let agent_key = agent.key().to_string();
+        let acct = match agent {
+            sb_core::accounts::Agent::Codex => self.codex_account(cx).map(|a| a.id),
+            sb_core::accounts::Agent::Claude => self.account_to_send(cx),
+            _ => None,
+        };
+        let chrome = agent == sb_core::accounts::Agent::Claude && self.opt.chrome;
+        let cm = if chrome { self.chrome_machine.clone() } else { None };
+        let q = format!(
+            "{msg}\n{folder}\n{chrome}\n{}\n{agent_key}\n{}",
+            cm.as_deref().unwrap_or(""),
+            acct.as_deref().unwrap_or("")
+        );
         if self.prev_q.as_deref() == Some(q.as_str()) || self.prev_want.as_deref() == Some(q.as_str()) {
             return;
         }
@@ -635,9 +688,11 @@ impl NewSheet {
             if this.update(cx, |s, _| s.prev_seq != seq).unwrap_or(true) {
                 return;
             }
-            let (m2, f2) = (msg.clone(), folder.clone());
-            let res =
-                cx.background_executor().spawn(async move { core.route(&m2, &f2, true, chrome, cm.as_deref()) }).await;
+            let (m2, f2, a2, ac2) = (msg.clone(), folder.clone(), agent_key.clone(), acct.clone());
+            let res = cx
+                .background_executor()
+                .spawn(async move { core.route_for(&m2, &f2, true, chrome, cm.as_deref(), Some(&a2), ac2.as_deref()) })
+                .await;
             let _ = this.update(cx, |s, cx| {
                 // kept also while another computer is picked, for when Auto is picked again
                 if s.prev_seq != seq {
@@ -933,7 +988,32 @@ impl NewSheet {
         if machine == self.machine {
             return;
         }
+        let changed = !self.machine.is_empty();
         self.machine = machine.clone();
+        if changed && self.is_auto() {
+            self.codex_model.clear();
+            self.codex_effort.clear();
+        }
+        self.codex_list = None;
+        self.local_models = None;
+        if !self.is_auto() {
+            let core = self.app.read(cx).core.clone();
+            let there = machine.clone();
+            cx.spawn(async move |this, cx| {
+                let name = there.clone();
+                let models = cx.background_executor().spawn(async move { core.models_for("claude", &name) }).await;
+                let _ = this.update(cx, |s, cx| {
+                    if s.machine == there {
+                        s.local_models = models.filter(|l| l.agent.is_none());
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            if let Some(a) = self.codex_account(cx) {
+                self.load_codex_list(&a, cx);
+            }
+        }
         self.folder.clear();
         self.opt.machine_changed();
         self.load_named(cx);
@@ -1097,19 +1177,20 @@ impl NewSheet {
     /// Nothing can start: the picked machine is off, or Auto has no machine it can use.
     fn offline(&self, cx: &App) -> bool {
         let snap = &self.app.read(cx).snap;
-        if self.is_auto() { !snap.auto_ready() } else { !snap.machine(&self.machine).is_some_and(|m| !m.is_offline()) }
+        if self.is_auto() {
+            !self.auto_ready(cx)
+        } else {
+            !snap.machine(&self.machine).is_some_and(|m| !m.is_offline())
+        }
     }
 
     fn where_text(&self, cx: &App) -> String {
         // Why Start is dimmed comes before where it would go.
-        if self.offline(cx) {
+        if self.timing == "now" && self.offline(cx) {
             return offline_words(self.is_auto(), &self.label(cx));
         }
         if let Some(sb_core::setup::CodexThere::No(why, _)) = self.codex_here(cx) {
             return why;
-        }
-        if self.is_auto() && self.on_codex(cx) {
-            return "Pick a computer for Codex".into();
         }
         let Some((folder, create)) = self.target(cx) else {
             return if self.is_auto() { "Check the folder name" } else { "Check the new folder name" }.into();
@@ -1145,15 +1226,17 @@ impl NewSheet {
     }
 
     fn can_start(&self, cx: &App) -> bool {
-        !self.sending
-            && !self.offline(cx)
+        !self.uploading
+            && !self.sending
+            && self.app.read(cx).settings.pending_queue.is_none()
+            && (self.timing != "now" || !self.offline(cx))
+            && (self.timing == "now" || self.app.read(cx).snap.machine(&self.machine).is_some())
             && self.target(cx).is_some()
             && if self.agy_on(cx) {
-                !self.is_auto() && self.agy_why_not(cx).is_none() && !self.agy_model_waits(cx)
+                self.is_auto() || (self.agy_why_not(cx).is_none() && !self.agy_model_waits(cx))
             } else {
                 !self.codex_bare
                     && !matches!(self.codex_here(cx), Some(sb_core::setup::CodexThere::No(..)))
-                    && !(self.on_codex(cx) && self.is_auto())
                     && self.other_error().is_none()
                     && self.more_error(cx).is_none()
             }
@@ -1203,6 +1286,13 @@ impl NewSheet {
         let effort = (!flags::effort_locked(self.mode) && !self.opt.effort.is_empty()).then(|| self.opt.effort.clone());
         let agy = self.agy_on(cx);
         let codex = self.codex_account(cx).filter(|_| !agy);
+        if let Some(a) = &codex
+            && !self.codex_selection_valid(a)
+        {
+            self.error = Some("Choose a model and effort available here, or use Default.".into());
+            cx.notify();
+            return;
+        }
         let req = match &codex {
             _ if agy => self.agy_request(
                 self.agy.unwrap_or(sb_core::accounts::Agent::Antigravity),
@@ -1247,11 +1337,79 @@ impl NewSheet {
                 parent: None,
             },
         };
-        let once = agy.then(|| self.agy_once(&req, cx));
-        let quiet_codex = codex.is_some() && req.prompt.is_empty();
-        if let Some(o) = &once {
-            self.app.update(cx, |s, _| s.agy_start_out(o.clone()));
+        let last_chat = (
+            self.machine.clone(),
+            self.folder.clone(),
+            self.acp(cx).map(|a| a.key()).unwrap_or(if codex.is_some() { "codex" } else { "claude" }).to_owned(),
+            self.shown_account(&self.all_accounts(cx), cx).map(|a| a.id),
+            if codex.is_some() { self.codex_model.clone() } else { self.model.clone() },
+            if codex.is_some() { self.codex_effort.clone() } else { self.opt.effort.clone() },
+        );
+        if self.timing != "now" {
+            if req.prompt.trim().is_empty() {
+                self.error = Some("Say what the chat should do. It starts without you.".into());
+                cx.notify();
+                return;
+            }
+            let Some(when) = queue_rule(self.timing, self.at_time.read(cx).value().trim()) else {
+                self.error = Some("Enter a local time within the next year as YYYY-MM-DD HH:MM.".into());
+                cx.notify();
+                return;
+            };
+            self.keep_draft(cx);
+            if let Some(p) = &self.draft_path {
+                self.draft_saved.save(p);
+            }
+            self.sending = true;
+            self.error = None;
+            let me = cx.entity().downgrade();
+            let id = sb_core::talk::new_id();
+            let sent = id.clone();
+            let submitted = self.draft(cx);
+            self.app.update(cx, |st, cx| {
+                st.settings.pending_queue = Some(id.clone());
+                st.save_settings();
+                st.call(
+                    cx,
+                    move |core| core.queue_start(&req, when, &sent),
+                    move |st, result, cx| {
+                        if st.settings.pending_queue.as_ref() == Some(&id)
+                            && (result.is_ok() || matches!(&result, Err(CoreError::Server { status: 400..=499, .. })))
+                        {
+                            st.settings.pending_queue = None;
+                            st.save_settings();
+                        }
+                        if result.is_ok() {
+                            st.toast("Chat scheduled", None, false, cx);
+                        }
+                        cx.notify();
+                        let _ = me.update(cx, |sheet, cx| {
+                            sheet.sending = false;
+                            match result {
+                                Ok(()) => {
+                                    if sheet.draft(cx) == submitted {
+                                        sheet.drop_draft();
+                                        cx.emit(SheetEvent::Close);
+                                    } else {
+                                        sheet.keep_draft(cx);
+                                        sheet.error =
+                                            Some("The earlier chat was scheduled. Your changes are still here.".into());
+                                    }
+                                }
+                                Err(e) => sheet.error = Some(e.to_string()),
+                            }
+                            cx.notify();
+                        });
+                    },
+                );
+                cx.notify();
+            });
+            cx.notify();
+            return;
         }
+        let once = self.agy_once(&req, cx);
+        let quiet_codex = codex.is_some() && req.prompt.is_empty();
+        self.app.update(cx, |s, _| s.agy_start_out(once.clone()));
         let label = self.label(cx);
         let name = self.name(cx);
         // What was typed is saved before it is sent (the last keys may still be waiting for their pause): if the
@@ -1260,9 +1418,10 @@ impl NewSheet {
         if let Some(p) = &self.draft_path {
             self.draft_saved.save(p);
         }
-        if self.quick {
-            self.quick_sent();
-        }
+        // The harbor already blocks opening another sheet while sending. Keep the
+        // draft until the server answers, including across a process exit.
+        let submitted = self.draft_saved.clone();
+        let submitted_form = self.draft(cx);
         self.sending = true;
         self.error = None;
         cx.notify();
@@ -1276,15 +1435,27 @@ impl NewSheet {
                 req,
                 label,
                 name,
-                once.as_ref().map(|o| o.0.clone()),
+                Some(once.0.clone()),
                 move |res: Result<Option<String>, CoreError>, cx: &mut App| {
-                    let agy_said = once.and_then(|(id, _)| app.update(cx, |s, _| s.agy_start_said(&id, &res)));
+                    let agy_said = app.update(cx, |s, _| s.agy_start_said(&once.0, &res));
                     let said = agy_said.clone();
                     let shown = me.update(cx, |s, cx| {
                         s.sending = false;
                         match &res {
                             Ok(job) => {
-                                s.drop_draft();
+                                s.app.update(cx, |app, _| {
+                                    app.settings.last_chat = Some(last_chat);
+                                    app.save_settings();
+                                });
+                                if s.draft(cx) != submitted_form {
+                                    s.keep_draft(cx);
+                                    s.error = Some("The earlier request arrived. Your changes are still here.".into());
+                                    cx.notify();
+                                    return;
+                                }
+                                if let Some(p) = &s.draft_path { submitted.clear_if_current(p); }
+                                s.draft_seq += 1;
+                                s.draft_saved = Draft::default();
                                 // Codex starts its chat at the first message: until then there is no row.
                                 if quiet_codex {
                                     s.app.update(cx, |st, cx| {
@@ -1314,7 +1485,7 @@ impl NewSheet {
                                 };
                                 if s.quick {
                                     let who = s.acp(cx).map_or("Claude", |a| a.name());
-                                    s.quick_failed(format!("{who} needs your OK to work in {shown}. Open the harbor to answer."), cx);
+                                    s.quick_failed(format!("{who} needs your OK to work in {shown}. Check the folder before starting."), cx);
                                 }
                                 s.trust_ask = Some((shown, *declined, own.clone()));
                             }
@@ -1346,7 +1517,7 @@ impl NewSheet {
                         }
                         (Err(_), Ok(_)) => {
                             if let Some(p) = &draft_path {
-                                Draft::default().save(p);
+                                submitted.clear_if_current(p);
                             }
                         }
                         _ => {}
@@ -2025,6 +2196,7 @@ impl NewSheet {
                     .child(fmt::last_seg(d))
                     .child(
                         ui::icon_btn(t, SharedString::from(format!("nw-dir-x-{d}")), "x", 20.)
+                            .aria_label(format!("Remove folder {}", fmt::last_seg(d)))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_dir(d2.clone(), cx))),
                     ),
             );
@@ -2627,7 +2799,8 @@ impl Render for NewSheet {
         // Silk Compute has no UltraCode: a folder tied to a Silk account drops it
         let metered = self.metered_account(cx).is_some();
         // UltraCode runs on one model: gone from what the machines offer (or on Silk Compute), it is not offered
-        let no_ultra = metered || sb_core::actions::ultra_model(self.app.read(cx).models.as_ref()).is_none();
+        let no_ultra =
+            metered || (self.catalog(cx).is_some() && sb_core::actions::ultra_model(self.catalog(cx)).is_none());
         if no_ultra && self.mode == "ultracode" {
             self.mode = "normal";
         }
@@ -2640,14 +2813,13 @@ impl Render for NewSheet {
         let well = if t.dark { t.bg2 } else { t.bg };
         let locked = self.locked();
 
-        // Machine: Auto first, while some machine online shares what it can do.
+        // Machine: Auto first for every agent, while some online computer shares what it can do and has the agent ready.
         // Many machines or long names wrap onto more rows instead of running under the folder column.
         let mut machines = ui::seg_box(&t).flex_shrink(1.).max_w_full().flex_wrap();
-        let auto_ready = snap.auto_ready();
-        // A Codex chat runs on a computer picked here (no Auto), one whose helper runs Codex and has the account.
+        let auto_ready = self.auto_ready(cx);
         let agy = self.agy_on(cx);
         let codex = self.on_codex(cx);
-        if (auto_ready || self.is_auto()) && !codex && !agy {
+        if (auto_ready || self.is_auto()) && !self.codex_bare {
             let on = self.is_auto();
             let b = ui::seg_btn(&t, "nm-auto", on, !auto_ready)
                 .child(ui::icon("auto", 13., if on { t.accent } else { t.dim }))
@@ -2660,7 +2832,8 @@ impl Render for NewSheet {
         }
         for m in &snap.machines {
             // (with Codex every computer can be picked, and the sheet says why one can't start a chat)
-            let off = (m.is_offline() && !codex) || self.acp(cx).is_some_and(|a| m.acp(a).is_none());
+            let off =
+                (m.is_offline() && !codex && self.timing == "now") || self.acp(cx).is_some_and(|a| m.acp(a).is_none());
             let name = m.name.clone();
             let lacks = codex.then(|| sb_core::setup::codex_there(m, None)).and_then(|c| match c {
                 sb_core::setup::CodexThere::No(why, _) => Some(why),
@@ -2697,7 +2870,17 @@ impl Render for NewSheet {
         }
         let mode_hint = MODES.iter().find(|m| m.0 == self.mode).map(|m| m.2).unwrap_or("");
         // Model: a menu, from what the machines' Claude Code offers today (GET /api/models)
-        let menu = self.app.read(cx).model_menu();
+        let mut menu = sb_core::actions::model_menu(self.catalog(cx));
+        if let Some(list) = self.catalog(cx) {
+            for m in &mut menu {
+                if let Some(row) = list.models.iter().chain(&list.more).find(|r| r.id == m.id) {
+                    m.efforts =
+                        row.efforts.iter().filter(|e| !matches!(e.as_str(), "max" | "ultracode")).cloned().collect();
+                }
+            }
+        } else {
+            menu.retain(|m| m.id.is_empty());
+        }
         let models = ui::model_pick(
             &t,
             cx,
@@ -2768,7 +2951,7 @@ impl Render for NewSheet {
         let name = self.name(cx);
         let (topic, tag) = names::split(&name);
         let where_text = self.where_text(cx);
-        let offline = self.offline(cx);
+        let offline = self.timing == "now" && self.offline(cx);
         let can = self.can_start(cx);
         let msg_focused = self.msg.focus_handle(cx).is_focused(window);
         let newf_focused = self.newf.focus_handle(cx).is_focused(window);
@@ -2780,7 +2963,7 @@ impl Render for NewSheet {
             .flex_col()
             .gap(px(14.))
             .children(self.agent_row(&t, cx).map(|row| Self::field(&t, "Agent", row)))
-            .child(Self::field(&t, "Computer", machines).when(auto, |d| d.child(self.preview_line(&t, cx))))
+            .child(Self::field(&t, "Computer", machines).when(auto && !codex, |d| d.child(self.preview_line(&t, cx))))
             .children(self.agy_box(&t, cx).filter(|_| agy))
             .children(self.agy_model_field(&t, cx).filter(|_| agy))
             .children(self.codex_box(&t, cx))
@@ -2792,7 +2975,7 @@ impl Render for NewSheet {
             })
             .when(!agy && !self.codex_bare, |d| {
                 d.child(match self.switcher(&t, &menu, cx) {
-                    Some(sw) => Self::field(&t, "Account and model", sw),
+                    Some(sw) => Self::field(&t, "Model and effort", sw),
                     None => Self::field(&t, "Model", models),
                 })
             })
@@ -2909,7 +3092,13 @@ impl Render for NewSheet {
         let start = ui::primary_btn(&t, "nw-go", 32.)
             .px(px(12.))
             .child(ui::icon("send", 15., t.on_accent))
-            .child(if self.sending { "Starting" } else { "Start" })
+            .child(if self.sending {
+                "Sending"
+            } else if self.timing != "now" {
+                "Schedule chat"
+            } else {
+                "Start"
+            })
             .child(ui::kbd_in(&ui::mod_cap("↵"), t.on_accent.alpha(0.75), t.on_accent.alpha(0.35)))
             .when(!can, |d| d.opacity(0.5).cursor_default())
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.start(window, cx)));
@@ -2979,6 +3168,7 @@ impl Render for NewSheet {
                     .when(!agy, |d| d.child(self.setups(&t, preset_focused, cx)))
                     .child(
                         ui::icon_btn(&t, "nw-close", "x", 26.)
+                            .aria_label("Close New chat")
                             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(SheetEvent::Close))),
                     ),
             )
@@ -3009,6 +3199,31 @@ impl Render for NewSheet {
                     )
                     .child(div().absolute().inset_0().child(gpui_base::Scrollbar::vertical(&self.body_scroll))),
             )
+            .when(!self.quick, |d| d.child(
+                div().flex().flex_wrap().items_center().gap(px(6.)).px(px(18.)).py(px(6.))
+                    .children([("now", "Now"), ("on", "When online"), ("at", "At a time"),
+                        ("five", "5-hour reset"), ("week", "Weekly reset")].into_iter().map(|(kind, title)| {
+                        ui::seg_btn(&t, kind, self.timing == kind, self.sending).child(title)
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                if !s.sending { s.timing = kind; s.error = None; cx.notify(); }
+                            }))
+                    }))
+                    .when(self.timing == "at", |d| d.child(div().w(px(180.)).child(gpui_base::Input::new(&self.at_time))))
+                    .when(self.timing != "now" && self.is_auto(), |d| d.child("Choose a computer."))
+            ))
+            .when(!self.sending && self.app.read(cx).settings.pending_queue.is_some(), |d| d.child(
+                div().flex().items_center().gap(px(8.)).px(px(18.))
+                    .child("Check Starts later. Sending again may start two chats.")
+                    .child(ui::seg_btn(&t, "queue-ack", false, false).child("Allow another start")
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.app.update(cx, |st, cx| {
+                                st.settings.pending_queue = None;
+                                st.save_settings();
+                                cx.notify();
+                            });
+                            cx.notify();
+                        })))
+            ))
             .child(
                 div()
                     .flex_none()
@@ -3123,6 +3338,34 @@ mod tests {
     }
 
     #[test]
+    fn a_sent_draft_goes_even_when_its_time_was_rounded() {
+        let path = crate::testdir::path("rounded-draft").join("draft.json");
+        let draft = Draft { msg: "Sent".into(), saved: 1798392259.0624497, ..Default::default() };
+        Draft { saved: draft.saved - 2e-7, ..draft.clone() }.save(&path);
+        assert!(Draft::load(&path, draft.saved).is_some());
+        let now = Draft { saved: AppState::now(), ..draft };
+        Draft { saved: now.saved - 2e-7, ..now.clone() }.save(&path);
+        now.clear_if_current(&path);
+        assert!(Draft::load(&path, AppState::now()).is_none());
+    }
+
+    #[test]
+    fn a_late_start_cannot_clear_a_newer_draft() {
+        let dir = crate::testdir::path("late-start");
+        let path = dir.join("draft.json");
+        let mut draft = Draft { msg: "First".into(), saved: AppState::now(), ..Default::default() };
+        draft.save(&path);
+        let old = draft.clone();
+        draft.msg = "Next".into();
+        draft.save(&path);
+        old.clear_if_current(&path);
+        // (the time may come back from the file a hair different)
+        assert_eq!(Draft::load(&path, AppState::now()).map(|d| d.msg), Some(draft.msg.clone()));
+        draft.clear_if_current(&path);
+        assert!(Draft::load(&path, AppState::now()).is_none());
+    }
+
+    #[test]
     fn a_draft_comes_back_until_it_starts_or_a_week_passes() {
         let dir = crate::testdir::path("sb-draft");
         let p = dir.join("new-draft.json");
@@ -3154,9 +3397,51 @@ mod tests {
     }
 }
 
+fn queue_rule(kind: &str, time: &str) -> Option<serde_json::Value> {
+    use serde_json::json;
+    match kind {
+        "on" => Some(json!({"kind":"on"})),
+        "five" | "week" => Some(json!({"kind":"reset","window":kind})),
+        "at" => {
+            let at = chrono::NaiveDateTime::parse_from_str(time, "%Y-%m-%d %H:%M")
+                .ok()?
+                .and_local_timezone(chrono::Local)
+                .single()?;
+            let now = chrono::Local::now();
+            (at > now && at.timestamp() - now.timestamp() <= 365 * 86400)
+                .then(|| json!({"kind":"at","at":at.timestamp()}))
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn queue_rules_never_default_to_now() {
+    assert!(queue_rule("at", "2001-01-01 12:00").is_none());
+    assert!(queue_rule("at", "12:00").is_none());
+    assert!(queue_rule("now", "").is_none());
+    assert_eq!(queue_rule("week", "").unwrap()["window"], "week");
+    assert_eq!(queue_rule("five", "").unwrap()["kind"], "reset");
+    assert_eq!(queue_rule("on", "").unwrap()["kind"], "on");
+}
+
 #[cfg(test)]
 mod preview_tests {
     use super::*;
+
+    #[gpui::test]
+    fn changing_computers_drops_both_model_lists(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        let w = cx.add_window(|window, cx| NewSheet::new(app, None, window, cx));
+        w.update(cx, |s, _, cx| {
+            s.set_machine("desk".into(), cx);
+            s.local_models = Some(Default::default());
+            s.codex_list = Some(("work".into(), Default::default()));
+            s.set_machine("laptop".into(), cx);
+            assert!(s.local_models.is_none() && s.codex_list.is_none());
+        })
+        .unwrap();
+    }
 
     #[gpui::test]
     fn autos_answer_counts_while_another_computer_is_picked(cx: &mut gpui::TestAppContext) {

@@ -9,9 +9,9 @@ use gpui::{
     IntoElement, ParentElement, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window,
     div, prelude::*, px, relative,
 };
-use gpui_base::input::TextareaState;
+use gpui_base::input::{InputState, TextareaState};
 use sb_core::accounts::Agent;
-use sb_core::later::{self, Item};
+use sb_core::later::{self, Item, Schedule};
 use sb_core::{Session, fmt};
 
 use crate::state::{AppEvent, AppState, later_busy};
@@ -39,10 +39,56 @@ pub struct Waiting {
     asks: Option<String>,
     /// The items whose text is being written anew. Each stays, also with the list closed, until it is saved or left.
     edits: Vec<Edit>,
+    /// Inline form for creating or editing a schedule (#165).
+    creating: Option<ScheduleForm>,
+    /// Schedule ids whose run history is expanded.
+    hist_open: std::collections::HashSet<String>,
     /// What the rows show: a row that slides under the pointer takes no press meant for the one before it.
     quiet: ui::Quiet<Vec<String>>,
     scroll: ScrollHandle,
     _sub: gpui::Subscription,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SchKind {
+    Once,
+    Daily,
+    Weekly,
+    Custom,
+}
+
+struct ScheduleForm {
+    editing_id: Option<String>,
+    prompt: Entity<TextareaState>,
+    folder: Entity<InputState>,
+    time: Entity<InputState>,
+    date: Entity<InputState>,
+    custom: Entity<InputState>,
+    model_input: Entity<InputState>,
+    machine: String,
+    agent: String,
+    account: Option<String>,
+    model: Option<String>,
+    kind: SchKind,
+    days: [bool; 7],
+    missed_run: bool,
+    sent: bool,
+}
+
+impl ScheduleForm {
+    fn key(&self) -> &str {
+        self.editing_id.as_deref().unwrap_or("new")
+    }
+}
+
+fn agent_label(agent: &str) -> &'static str {
+    match agent {
+        "codex" => "Codex",
+        "antigravity" => "Antigravity",
+        "opencode" => "OpenCode",
+        "copilot" => "GitHub Copilot",
+        _ => "Claude Code",
+    }
 }
 
 struct Edit {
@@ -82,6 +128,8 @@ impl Waiting {
             shut: None,
             asks: None,
             edits: Vec::new(),
+            creating: None,
+            hist_open: std::collections::HashSet::new(),
             quiet: Default::default(),
             scroll: ScrollHandle::new(),
             _sub: sub,
@@ -115,6 +163,853 @@ impl Waiting {
         self.asks = None;
         self.app.update(cx, |s, cx| s.later_op(body, cx));
         cx.notify();
+    }
+
+    fn sch_act(&mut self, body: serde_json::Value, cx: &mut Context<Self>) {
+        self.app.update(cx, |s, cx| s.schedules_op(body, cx));
+        cx.notify();
+    }
+
+    fn open_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.creating.is_some() {
+            self.creating = None;
+            cx.notify();
+            return;
+        }
+        let default_m =
+            self.app.read(cx).snap.machines.first().map(|m| m.name.clone()).unwrap_or_else(|| "auto".into());
+        self.open_schedule_form(
+            None,
+            default_m,
+            String::new(),
+            String::new(),
+            "claude".into(),
+            None,
+            None,
+            SchKind::Daily,
+            "09:00".into(),
+            String::new(),
+            [true, true, true, true, true, false, false],
+            "0 9 * * 1-5".into(),
+            false,
+            window,
+            cx,
+        );
+    }
+
+    fn open_edit_schedule(&mut self, sc: &Schedule, window: &mut Window, cx: &mut Context<Self>) {
+        if !sc.prompt_cut {
+            return self.open_edit_schedule_loaded(sc.clone(), window, cx);
+        }
+        let id = sc.id.clone();
+        let core = self.app.read(cx).core.clone();
+        let got = cx.background_executor().spawn({
+            let id = id.clone();
+            async move { core.schedule_item(&id) }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let got = got.await;
+            let _ = this.update_in(cx, |this, window, cx| match got {
+                Ok(full) => this.open_edit_schedule_loaded(full, window, cx),
+                Err(e) => {
+                    this.app.update(cx, |s, cx| s.toast("Couldn't open the schedule.", Some(e.to_string()), true, cx))
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn open_edit_schedule_loaded(&mut self, sc: Schedule, window: &mut Window, cx: &mut Context<Self>) {
+        let rule = &sc.rule;
+        let kind = match rule["kind"].as_str() {
+            Some("once") => SchKind::Once,
+            Some("weekly") => SchKind::Weekly,
+            Some("custom") => SchKind::Custom,
+            _ => SchKind::Daily,
+        };
+        let time_s = rule["time"].as_str().unwrap_or("09:00").to_string();
+        let date_s = rule["date"].as_str().unwrap_or("").to_string();
+        let custom_s = rule["cron"].as_str().unwrap_or("0 9 * * 1-5").to_string();
+        let mut days = [false; 7];
+        if let Some(arr) = rule["days"].as_array() {
+            for v in arr {
+                if let Some(i) = v.as_u64()
+                    && (i as usize) < 7
+                {
+                    days[i as usize] = true;
+                }
+            }
+        }
+        if !days.iter().any(|&d| d) {
+            days = [true, true, true, true, true, false, false];
+        }
+        let agent = if sc.agent.trim().is_empty() { "claude".to_string() } else { sc.agent.clone() };
+        self.open_schedule_form(
+            Some(sc.id.clone()),
+            sc.machine.clone(),
+            sc.folder.clone(),
+            sc.prompt.clone(),
+            agent,
+            sc.account.clone(),
+            sc.model.clone(),
+            kind,
+            time_s,
+            date_s,
+            days,
+            custom_s,
+            sc.missed == "run",
+            window,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_schedule_form(
+        &mut self,
+        editing_id: Option<String>,
+        machine: String,
+        folder_v: String,
+        prompt_v: String,
+        agent: String,
+        account: Option<String>,
+        model: Option<String>,
+        kind: SchKind,
+        time_v: String,
+        date_v: String,
+        days: [bool; 7],
+        custom_v: String,
+        missed_run: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prompt = cx.new(|cx| {
+            let mut p = TextareaState::new(window, cx).placeholder("What should the chat do?").auto_grow(2, 5);
+            if !prompt_v.is_empty() {
+                p.set_value(prompt_v, window, cx);
+            }
+            p
+        });
+        let folder = cx.new(|cx| {
+            let mut i = InputState::new(window, cx).placeholder("Folder (optional)");
+            if !folder_v.is_empty() {
+                i.set_value(folder_v, window, cx);
+            }
+            i
+        });
+        let time = cx.new(|cx| {
+            let mut i = InputState::new(window, cx).placeholder("09:00");
+            i.set_value(time_v, window, cx);
+            i
+        });
+        let date = cx.new(|cx| {
+            let mut i = InputState::new(window, cx).placeholder("YYYY-MM-DD");
+            if !date_v.is_empty() {
+                i.set_value(date_v, window, cx);
+            }
+            i
+        });
+        let custom = cx.new(|cx| {
+            let mut i = InputState::new(window, cx).placeholder("0 9 * * 1-5");
+            i.set_value(custom_v, window, cx);
+            i
+        });
+        let model_v = model.clone().unwrap_or_default();
+        let model_input = cx.new(|cx| {
+            let mut i = InputState::new(window, cx).placeholder("Model id (optional)");
+            if !model_v.is_empty() {
+                i.set_value(model_v, window, cx);
+            }
+            i
+        });
+        prompt.update(cx, |p, cx| p.focus(window, cx));
+        self.creating = Some(ScheduleForm {
+            editing_id,
+            prompt,
+            folder,
+            time,
+            date,
+            custom,
+            model_input,
+            machine,
+            agent,
+            account,
+            model,
+            kind,
+            days,
+            missed_run,
+            sent: false,
+        });
+        cx.notify();
+    }
+
+    fn save_schedule(&mut self, cx: &mut Context<Self>) {
+        let Some(f) = &mut self.creating else { return };
+        let prompt = f.prompt.read(cx).value().trim().to_string();
+        if prompt.is_empty() {
+            return;
+        }
+        let folder = f.folder.read(cx).value().trim().to_string();
+        let time_s = f.time.read(cx).value().trim().to_string();
+        let date_s = f.date.read(cx).value().trim().to_string();
+        let custom_s = f.custom.read(cx).value().trim().to_string();
+        let typed_model = f.model_input.read(cx).value().trim().to_string();
+        let model = f.model.clone().or_else(|| (!typed_model.is_empty()).then_some(typed_model));
+        let rule = match f.kind {
+            SchKind::Once => serde_json::json!({"kind": "once", "date": date_s, "time": time_s}),
+            SchKind::Daily => serde_json::json!({"kind": "daily", "time": time_s}),
+            SchKind::Weekly => {
+                let days: Vec<usize> = f.days.iter().enumerate().filter_map(|(i, &on)| on.then_some(i)).collect();
+                serde_json::json!({"kind": "weekly", "days": days, "time": time_s})
+            }
+            SchKind::Custom => serde_json::json!({"kind": "custom", "cron": custom_s}),
+        };
+        let mut body = match &f.editing_id {
+            Some(id) => serde_json::json!({
+                "op": "update",
+                "id": id,
+                "machine": f.machine,
+                "folder": folder,
+                "agent": f.agent,
+                "prompt": prompt,
+                "rule": rule,
+                "missed": if f.missed_run { "run" } else { "skip" },
+            }),
+            None => serde_json::json!({
+                "op": "create",
+                "machine": f.machine,
+                "folder": folder,
+                "agent": f.agent,
+                "prompt": prompt,
+                "rule": rule,
+                "missed": if f.missed_run { "run" } else { "skip" },
+            }),
+        };
+        if let Some(m) = model {
+            body["model"] = serde_json::Value::String(m);
+        } else if f.editing_id.is_some() {
+            body["model"] = serde_json::Value::Null;
+        }
+        if let Some(a) = &f.account {
+            body["account"] = serde_json::Value::String(a.clone());
+        } else if f.editing_id.is_some() {
+            body["account"] = serde_json::Value::Null;
+        }
+        f.sent = true;
+        self.sch_act(body, cx);
+    }
+
+    fn available_agents(&self, app: &AppState, machine: &str, current: &str) -> Vec<&'static str> {
+        let mut out = vec!["claude"];
+        let mach = app.snap.machines.iter().find(|m| m.name == machine);
+        let has_codex = mach.is_some_and(|m| {
+            m.features.iter().any(|x| x == "codex") || m.accounts.iter().any(|a| a.agent.as_deref() == Some("codex"))
+        }) || (machine == "auto"
+            && app.snap.machines.iter().any(|m| m.features.iter().any(|x| x == "codex")));
+        if has_codex || current == "codex" {
+            out.push("codex");
+        }
+        for (id, ag) in
+            [("antigravity", Agent::Antigravity), ("opencode", Agent::OpenCode), ("copilot", Agent::Copilot)]
+        {
+            let here = mach.is_some_and(|m| m.features.iter().any(|x| x == id) || m.acp(ag).is_some());
+            if here || current == id {
+                out.push(id);
+            }
+        }
+        out
+    }
+
+    fn available_accounts(&self, app: &AppState, machine: &str, agent: &str) -> Vec<(String, String)> {
+        if !matches!(agent, "claude" | "codex") {
+            return Vec::new();
+        }
+        let mut out: Vec<(String, String)> = Vec::new();
+        let iter: Box<dyn Iterator<Item = &sb_core::Machine>> = if machine == "auto" {
+            Box::new(app.snap.machines.iter())
+        } else {
+            Box::new(app.snap.machines.iter().filter(|m| m.name == machine))
+        };
+        for m in iter {
+            for a in &m.accounts {
+                let row_agent = a.agent.as_deref().unwrap_or("claude");
+                if row_agent != agent || a.id.is_empty() {
+                    continue;
+                }
+                if !out.iter().any(|(id, _)| id == &a.id) {
+                    let lbl = if a.name.trim().is_empty() { a.id.clone() } else { a.name.clone() };
+                    out.push((a.id.clone(), lbl));
+                }
+            }
+        }
+        out
+    }
+
+    fn available_models(
+        &self,
+        app: &AppState,
+        machine: &str,
+        agent: &str,
+        account: Option<&str>,
+    ) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        fn push_uniq(out: &mut Vec<(String, String)>, id: String, label: String) {
+            if !id.is_empty() && !out.iter().any(|(x, _)| x == &id) {
+                let l = if label.trim().is_empty() { id.clone() } else { label };
+                out.push((id, l));
+            }
+        }
+        let mach = app.snap.machines.iter().find(|m| m.name == machine);
+        if let Some(aid) = account {
+            let row = mach
+                .and_then(|m| m.accounts.iter().find(|a| a.id == aid))
+                .or_else(|| app.snap.machines.iter().flat_map(|m| &m.accounts).find(|a| a.id == aid));
+            if let Some(r) = row
+                && !r.models.is_empty()
+            {
+                for m in &r.models {
+                    push_uniq(&mut out, m.id.clone(), m.label.clone().unwrap_or_default());
+                }
+                return out;
+            }
+        }
+        match agent {
+            "claude" => {
+                if let Some(list) = &app.models {
+                    for m in list.models.iter().chain(list.more.iter()) {
+                        push_uniq(&mut out, m.id.clone(), m.label.clone());
+                    }
+                }
+                if out.is_empty() {
+                    for (id, lbl) in [("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")] {
+                        push_uniq(&mut out, id.into(), lbl.into());
+                    }
+                }
+            }
+            "codex" => {
+                let iter: Box<dyn Iterator<Item = &sb_core::Machine>> = match mach {
+                    Some(m) => Box::new(std::iter::once(m)),
+                    None => Box::new(app.snap.machines.iter()),
+                };
+                for m in iter {
+                    for a in &m.accounts {
+                        if a.agent.as_deref() == Some("codex") {
+                            for mod_row in &a.models {
+                                push_uniq(&mut out, mod_row.id.clone(), mod_row.label.clone().unwrap_or_default());
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    fn create_form(&self, t: &Theme, f: &ScheduleForm, cx: &Context<Self>) -> AnyElement {
+        let app = self.app.read(cx);
+        let machines: Vec<(String, String)> = app
+            .snap
+            .machines
+            .iter()
+            .map(|m| (m.name.clone(), m.label.clone()))
+            .chain((f.agent == "claude").then(|| ("auto".into(), "Auto".into())))
+            .collect();
+        let agents = self.available_agents(app, &f.machine, &f.agent);
+        let accounts = self.available_accounts(app, &f.machine, &f.agent);
+        let models = self.available_models(app, &f.machine, &f.agent, f.account.as_deref());
+        let busy = app.busy.contains(&format!("schedule:{}", f.key()));
+        let can_save = !busy && !f.prompt.read(cx).value().trim().is_empty();
+        let save_label = if f.editing_id.is_some() { "Save changes" } else { "Save schedule" };
+        let chip = |id: &'static str, label: &'static str, on: bool| {
+            ui::line_btn(t, id, 24.)
+                .px(px(8.))
+                .text_size(px(12.))
+                .when(on, |d| d.bg(t.accent).text_color(t.on_accent))
+                .role(Role::Button)
+                .child(label)
+        };
+        let day_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+        div()
+            .id("sch-form")
+            .mx(px(14.))
+            .my(px(8.))
+            .p(px(10.))
+            .rounded(px(ui::R_CARD))
+            .bg(t.panel)
+            .border_1()
+            .border_color(t.line2)
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(ui::R_CTRL))
+                    .border_1()
+                    .border_color(t.line2)
+                    .bg(t.bg)
+                    .text_size(px(12.5))
+                    .child(gpui_base::Textarea::new(&f.prompt)),
+            )
+            .child(div().flex().flex_wrap().gap(px(4.)).children(machines.into_iter().map(|(id_m, lbl)| {
+                let on = f.machine == id_m;
+                let pick = id_m.clone();
+                ui::line_btn(t, SharedString::from(format!("sch-m-{id_m}")), 24.)
+                    .px(px(8.))
+                    .text_size(px(12.))
+                    .when(on, |d| d.bg(t.accent).text_color(t.on_accent))
+                    .role(Role::Button)
+                    .child(lbl)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        if let Some(c) = &mut this.creating {
+                            c.machine = pick.clone();
+                            c.account = None;
+                            c.model = None;
+                            c.model_input.update(cx, |i, cx| i.set_value("", window, cx));
+                            cx.notify();
+                        }
+                    }))
+            })))
+            .when(agents.len() > 1, |d| {
+                d.child(div().flex().flex_wrap().gap(px(4.)).children(agents.into_iter().map(|ag| {
+                    let on = f.agent == ag;
+                    let pick = ag.to_string();
+                    let first_m = app.snap.machines.first().map(|m| m.name.clone());
+                    ui::line_btn(t, SharedString::from(format!("sch-ag-{ag}")), 24.)
+                        .debug_selector(move || format!("sch-ag-{ag}"))
+                        .px(px(8.))
+                        .text_size(px(12.))
+                        .when(on, |b| b.bg(t.accent).text_color(t.on_accent))
+                        .role(Role::Button)
+                        .child(agent_label(ag))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            if let Some(c) = &mut this.creating {
+                                c.agent = pick.clone();
+                                if c.agent != "claude"
+                                    && c.machine == "auto"
+                                    && let Some(m) = &first_m
+                                {
+                                    c.machine = m.clone();
+                                }
+                                c.account = None;
+                                c.model = None;
+                                c.model_input.update(cx, |i, cx| i.set_value("", window, cx));
+                                cx.notify();
+                            }
+                        }))
+                })))
+            })
+            .when(!accounts.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(4.))
+                        .child(
+                            ui::line_btn(t, "sch-acct-default", 24.)
+                                .px(px(8.))
+                                .text_size(px(12.))
+                                .when(f.account.is_none(), |b| b.bg(t.accent).text_color(t.on_accent))
+                                .role(Role::Button)
+                                .child("Default account")
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    if let Some(c) = &mut this.creating {
+                                        c.account = None;
+                                        c.model = None;
+                                        c.model_input.update(cx, |i, cx| i.set_value("", window, cx));
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .children(accounts.into_iter().map(|(aid, lbl)| {
+                            let on = f.account.as_deref() == Some(aid.as_str());
+                            let pick = aid.clone();
+                            ui::line_btn(t, SharedString::from(format!("sch-acct-{aid}")), 24.)
+                                .debug_selector(move || format!("sch-acct-{aid}"))
+                                .px(px(8.))
+                                .text_size(px(12.))
+                                .when(on, |b| b.bg(t.accent).text_color(t.on_accent))
+                                .role(Role::Button)
+                                .child(lbl)
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    if let Some(c) = &mut this.creating {
+                                        c.account = Some(pick.clone());
+                                        c.model = None;
+                                        c.model_input.update(cx, |i, cx| i.set_value("", window, cx));
+                                        cx.notify();
+                                    }
+                                }))
+                        })),
+                )
+            })
+            .when(!models.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(4.))
+                        .child(
+                            ui::line_btn(t, "sch-mod-default", 24.)
+                                .px(px(8.))
+                                .text_size(px(12.))
+                                .when(f.model.is_none(), |b| b.bg(t.accent).text_color(t.on_accent))
+                                .role(Role::Button)
+                                .child("Default model")
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    if let Some(c) = &mut this.creating {
+                                        c.model = None;
+                                        c.model_input.update(cx, |i, cx| i.set_value("", window, cx));
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .children(models.into_iter().take(8).map(|(mid, lbl)| {
+                            let on = f.model.as_deref() == Some(mid.as_str());
+                            let pick = mid.clone();
+                            ui::line_btn(t, SharedString::from(format!("sch-mod-{mid}")), 24.)
+                                .debug_selector(move || format!("sch-mod-{mid}"))
+                                .px(px(8.))
+                                .text_size(px(12.))
+                                .when(on, |b| b.bg(t.accent).text_color(t.on_accent))
+                                .role(Role::Button)
+                                .child(lbl)
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    if let Some(c) = &mut this.creating {
+                                        c.model = Some(pick.clone());
+                                        c.model_input.update(cx, |i, cx| i.set_value(pick.clone(), window, cx));
+                                        cx.notify();
+                                    }
+                                }))
+                        })),
+                )
+            })
+            .when(
+                !matches!(f.agent.as_str(), "claude")
+                    && self.available_models(app, &f.machine, &f.agent, f.account.as_deref()).is_empty(),
+                |d| {
+                    d.child(
+                        div()
+                            .px(px(8.))
+                            .py(px(4.))
+                            .rounded(px(ui::R_CTRL))
+                            .border_1()
+                            .border_color(t.line2)
+                            .bg(t.bg)
+                            .text_size(px(12.5))
+                            .child(gpui_base::Input::new(&f.model_input)),
+                    )
+                },
+            )
+            .child(
+                div()
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded(px(ui::R_CTRL))
+                    .border_1()
+                    .border_color(t.line2)
+                    .bg(t.bg)
+                    .text_size(px(12.5))
+                    .child(gpui_base::Input::new(&f.folder)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(4.))
+                    .child(chip("sch-k-once", "Once", f.kind == SchKind::Once).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            if let Some(c) = &mut this.creating {
+                                c.kind = SchKind::Once;
+                                cx.notify();
+                            }
+                        },
+                    )))
+                    .child(chip("sch-k-daily", "Daily", f.kind == SchKind::Daily).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            if let Some(c) = &mut this.creating {
+                                c.kind = SchKind::Daily;
+                                cx.notify();
+                            }
+                        },
+                    )))
+                    .child(chip("sch-k-weekly", "Weekly", f.kind == SchKind::Weekly).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            if let Some(c) = &mut this.creating {
+                                c.kind = SchKind::Weekly;
+                                cx.notify();
+                            }
+                        },
+                    )))
+                    .child(chip("sch-k-custom", "Custom", f.kind == SchKind::Custom).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            if let Some(c) = &mut this.creating {
+                                c.kind = SchKind::Custom;
+                                cx.notify();
+                            }
+                        },
+                    ))),
+            )
+            .when(f.kind == SchKind::Weekly, |d| {
+                d.child(div().flex().flex_wrap().gap(px(4.)).children((0..7).map(|idx| {
+                    let on = f.days[idx];
+                    ui::line_btn(t, SharedString::from(format!("sch-d-{idx}")), 24.)
+                        .px(px(7.))
+                        .text_size(px(11.5))
+                        .when(on, |b| b.bg(t.accent).text_color(t.on_accent))
+                        .role(Role::Button)
+                        .child(day_names[idx])
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            if let Some(c) = &mut this.creating {
+                                c.days[idx] = !c.days[idx];
+                                cx.notify();
+                            }
+                        }))
+                })))
+            })
+            .when(f.kind != SchKind::Custom, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .gap(px(6.))
+                        .when(f.kind == SchKind::Once, |r| {
+                            r.child(
+                                div()
+                                    .flex_1()
+                                    .px(px(8.))
+                                    .py(px(4.))
+                                    .rounded(px(ui::R_CTRL))
+                                    .border_1()
+                                    .border_color(t.line2)
+                                    .bg(t.bg)
+                                    .text_size(px(12.5))
+                                    .child(gpui_base::Input::new(&f.date)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .px(px(8.))
+                                .py(px(4.))
+                                .rounded(px(ui::R_CTRL))
+                                .border_1()
+                                .border_color(t.line2)
+                                .bg(t.bg)
+                                .text_size(px(12.5))
+                                .child(gpui_base::Input::new(&f.time)),
+                        ),
+                )
+            })
+            .when(f.kind == SchKind::Custom, |d| {
+                d.child(
+                    div()
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(px(ui::R_CTRL))
+                        .border_1()
+                        .border_color(t.line2)
+                        .bg(t.bg)
+                        .text_size(px(12.5))
+                        .child(gpui_base::Input::new(&f.custom)),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .gap(px(6.))
+                    .child(chip("sch-miss-skip", "Skip if missed", !f.missed_run).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            if let Some(c) = &mut this.creating {
+                                c.missed_run = false;
+                                cx.notify();
+                            }
+                        },
+                    )))
+                    .child(chip("sch-miss-run", "Run late if missed", f.missed_run).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            if let Some(c) = &mut this.creating {
+                                c.missed_run = true;
+                                cx.notify();
+                            }
+                        },
+                    ))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(
+                        ui::line_btn(t, "sch-save", 28.)
+                            .debug_selector(|| "sch-save".into())
+                            .role(Role::Button)
+                            .child(save_label)
+                            .when(!can_save, |d| d.opacity(ui::OFF).cursor_default())
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                if can_save {
+                                    this.save_schedule(cx)
+                                }
+                            })),
+                    )
+                    .child(ui::ghost(t, "sch-cancel", Some("Cancel"), None).h(px(28.)).role(Role::Button).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.creating = None;
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn schedule_row(&self, t: &Theme, sc: &Schedule, first: bool, cx: &Context<Self>) -> AnyElement {
+        let app = self.app.read(cx);
+        let busy = app.busy.contains(&format!("schedule:{}", sc.id));
+        let title = sc.title();
+        let next = sc.next_at.filter(|_| sc.enabled).map(|at| fmt::when_exact(app.snap.local(at), AppState::now()));
+        let mut status_parts = vec![sc.summary.clone(), sc.missed_label().to_string()];
+        if let Some(w) = next {
+            status_parts.push(format!("Next {w}"));
+        } else if !sc.enabled {
+            status_parts.push("Paused".into());
+        }
+        if sc.running {
+            status_parts.push("Running".into());
+        } else if sc.blocked {
+            status_parts.push("Blocked by budget".into());
+        }
+        let mut meta_parts: Vec<String> = vec![sc.on().to_string()];
+        let seg = fmt::last_seg(&sc.folder);
+        if !seg.is_empty() {
+            meta_parts.push(seg.to_string());
+        }
+        if !sc.agent.is_empty() && sc.agent != "claude" {
+            meta_parts.push(agent_label(&sc.agent).to_string());
+        }
+        if let Some(m) = sc.model.as_deref().filter(|s| !s.is_empty()) {
+            meta_parts.push(m.to_string());
+        }
+        if let Some(a) = sc.account.as_deref().filter(|s| !s.is_empty() && *s != "default") {
+            meta_parts.push(a.to_string());
+        }
+        let meta = meta_parts.join(", ");
+        let show_hist = self.hist_open.contains(&sc.id);
+        let op = |what: &'static str| {
+            let id = sc.id.clone();
+            press(cx, move |this, _: &ClickEvent, _, cx| this.sch_act(serde_json::json!({"op": what, "id": id}), cx))
+        };
+        let sc_edit = sc.clone();
+        let edit_click =
+            press(cx, move |this, _: &ClickEvent, window, cx| this.open_edit_schedule(&sc_edit, window, cx));
+        let toggle_word = if sc.enabled { "Pause" } else { "Resume" };
+        let toggle_op = if sc.enabled { "pause" } else { "resume" };
+        let id_h = sc.id.clone();
+        let hist_lbl = format!("History ({})", sc.history.len());
+        let mut hist_els: Vec<AnyElement> = Vec::new();
+        if show_hist {
+            for r in &sc.history {
+                let when = fmt::when_exact(app.snap.local(r.at), AppState::now());
+                let open_btn = r.key(&sc.machine).filter(|k| app.snap.session(k).is_some()).map(|k| {
+                    let go = press(cx, move |this, _: &ClickEvent, window, cx| this.go_to(k.clone(), window, cx));
+                    ui::ghost(t, SharedString::from(format!("sch-open-{}", r.id)), Some("Open chat"), None)
+                        .role(Role::Button)
+                        .on_click(go)
+                });
+                hist_els.push(
+                    div()
+                        .pt(px(4.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(small(t, format!("{when} - {}", r.says())))
+                        .children(open_btn)
+                        .into_any_element(),
+                );
+            }
+            if hist_els.is_empty() {
+                hist_els.push(small(t, "No runs yet.").into_any_element());
+            }
+        }
+        div()
+            .id(SharedString::from(format!("sch-row-{}", sc.id)))
+            .role(Role::ListItem)
+            .w_full()
+            .min_w_0()
+            .px(px(14.))
+            .py(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .when(!first, |d| d.border_t_1().border_color(t.line))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(ui::line(title.clone()).flex_1().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD))
+                    .child(ui::line(meta).flex_none().max_w(px(160.)).text_size(px(12.)).text_color(t.dim)),
+            )
+            .child(small(t, status_parts.join(" · ")))
+            .child(
+                div()
+                    .mt(px(3.))
+                    .ml(px(-6.))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        ui::ghost(t, SharedString::from(format!("sch-run-{}", sc.id)), Some("Run now"), None)
+                            .debug_selector(|| "sch-run".into())
+                            .role(Role::Button)
+                            .when(busy || sc.running, |d| d.opacity(ui::OFF).cursor_default())
+                            .on_click(op("run")),
+                    )
+                    .child(
+                        ui::ghost(t, SharedString::from(format!("sch-edit-{}", sc.id)), Some("Edit"), None)
+                            .debug_selector(|| "sch-edit".into())
+                            .role(Role::Button)
+                            .when(busy, |d| d.opacity(ui::OFF).cursor_default())
+                            .on_click(edit_click),
+                    )
+                    .child(
+                        ui::ghost(t, SharedString::from(format!("sch-tog-{}", sc.id)), Some(toggle_word), None)
+                            .debug_selector(|| "sch-tog".into())
+                            .role(Role::Button)
+                            .when(busy, |d| d.opacity(ui::OFF).cursor_default())
+                            .on_click(op(toggle_op)),
+                    )
+                    .child(
+                        ui::ghost(t, SharedString::from(format!("sch-hist-{}", sc.id)), Some(&hist_lbl), None)
+                            .role(Role::Button)
+                            .on_click(press(cx, move |this, _: &ClickEvent, _, cx| {
+                                if !this.hist_open.remove(&id_h) {
+                                    this.hist_open.insert(id_h.clone());
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        ui::ghost(t, SharedString::from(format!("sch-del-{}", sc.id)), Some("Delete"), None)
+                            .debug_selector(|| "sch-del".into())
+                            .role(Role::Button)
+                            .when(busy, |d| d.opacity(ui::OFF).cursor_default())
+                            .on_click(op("delete")),
+                    ),
+            )
+            .when(show_hist, |d| {
+                d.child(
+                    div()
+                        .mt(px(4.))
+                        .pl(px(10.))
+                        .border_l_2()
+                        .border_color(t.line2)
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .children(hist_els),
+                )
+            })
+            .into_any_element()
     }
 
     /// Opens the text of an item. A long one is only cut in the list: the whole of it is fetched first.
@@ -177,6 +1072,15 @@ impl Waiting {
             e.sent = false;
             !app.later_took.contains(&e.id)
         });
+        if let Some(f) = &mut self.creating
+            && f.sent
+            && !app.busy.contains(&format!("schedule:{}", f.key()))
+        {
+            f.sent = false;
+            if app.schedules_took.contains(f.key()) {
+                self.creating = None;
+            }
+        }
     }
 
     fn go_to(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -412,9 +1316,29 @@ impl Waiting {
 
     fn panel(&self, (win_w, win_h): (f32, f32), cx: &Context<Self>) -> AnyElement {
         let t = Theme::get(cx);
-        let items = &self.app.read(cx).snap.later;
+        let snap = &self.app.read(cx).snap;
+        let items = &snap.later;
+        let schedules = &snap.schedules;
         let (look, live, over) = later::parts(items);
         let mut rows: Vec<AnyElement> = Vec::new();
+        if let Some(form) = &self.creating {
+            rows.push(self.create_form(&t, form, cx));
+        }
+        if !schedules.is_empty() {
+            rows.push(
+                div()
+                    .px(px(14.))
+                    .pt(px(10.))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.dim)
+                    .child("Schedules")
+                    .into_any_element(),
+            );
+            for (n, sc) in schedules.iter().enumerate() {
+                rows.push(self.schedule_row(&t, sc, n == 0, cx));
+            }
+        }
         for (head, part) in [("Needs your attention", look), ("Waiting", live), ("Done", over)] {
             for (n, it) in part.into_iter().enumerate() {
                 if n == 0 {
@@ -451,7 +1375,10 @@ impl Waiting {
             .on_action(cx.listener(|_, _: &crate::view::FocusPrev, window, cx| window.focus_prev(cx)))
             .on_action(cx.listener(|this, _: &crate::view::Escape, window, cx| {
                 let at = this.edits.iter().position(|e| e.text.focus_handle(cx).is_focused(window));
-                if this.asks.take().is_some() || at.map(|n| this.edits.remove(n)).is_some() {
+                if this.asks.take().is_some()
+                    || this.creating.take().is_some()
+                    || at.map(|n| this.edits.remove(n)).is_some()
+                {
                     cx.notify()
                 } else {
                     this.close(window, cx)
@@ -483,6 +1410,15 @@ impl Waiting {
                     .border_b_1()
                     .border_color(t.line)
                     .child(ui::line(title).flex_1().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD))
+                    .child(
+                        ui::line_btn(&t, "sch-new", 24.)
+                            .debug_selector(|| "sch-new".into())
+                            .px(px(8.))
+                            .text_size(px(12.))
+                            .role(Role::Button)
+                            .child(if self.creating.is_some() { "Close form" } else { "New schedule" })
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_create(window, cx))),
+                    )
                     .child(
                         ui::icon_btn(&t, "wt-close", "close", 26.)
                             .role(Role::Button)
@@ -519,8 +1455,10 @@ impl Render for Waiting {
         });
         let rows: Vec<String> = rows.chain([self.open.to_string()]).collect();
         self.quiet.see(rows);
-        let items = &self.app.read(cx).snap.later;
-        let word = later::button(items).or_else(|| self.open.then(|| "Scheduled work".to_string()));
+        let snap = &self.app.read(cx).snap;
+        let items = &snap.later;
+        let word = later::button_with_schedules(items, &snap.schedules)
+            .or_else(|| (!snap.machines.is_empty() || self.open).then(|| "Scheduled work".to_string()));
         let look = items.iter().any(|i| i.wants_look());
         let open = self.open;
         let size = window.viewport_size();
@@ -592,6 +1530,26 @@ pub fn limit_card(t: &Theme, app: &Entity<AppState>, st: &AppState, s: &Session,
     let word = if it.is_some() { "Cancel" } else { CONTINUE };
     let act = if it.is_some() { "cancel" } else { "go" };
     let app = app.clone();
+    let app_sw = app.clone();
+    let key_sw = s.key.clone();
+    let switch_btn = sb_core::limit_switch::can_offer(&st.snap, s, AppState::now()).then(|| {
+        ui::line_btn(t, id("switch"), 30.)
+            .flex_none()
+            .font_weight(FontWeight::MEDIUM)
+            .role(Role::Button)
+            .aria_label("Switch account")
+            .child("Switch account...")
+            .when(st.away().is_some(), |d| d.opacity(ui::OFF).cursor_default())
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                let key = key_sw.clone();
+                app_sw.update(cx, |s, cx| {
+                    if s.away().is_none() {
+                        cx.emit(crate::state::AppEvent::OpenLimitSwitch { key });
+                    }
+                });
+            })
+    });
     let button = it.is_none_or(|i| i.can("cancel")).then(|| {
         ui::line_btn(t, id(act), 30.)
             .flex_none()
@@ -636,6 +1594,7 @@ pub fn limit_card(t: &Theme, app: &Entity<AppState>, st: &AppState, s: &Session,
                     .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink).child(title))
                     .child(small(t, says)),
             )
+            .children(switch_btn)
             .children(button)
             .into_any_element(),
     )
@@ -844,5 +1803,119 @@ mod tests {
             a.settle_limits();
             assert!(a.limit_quiet.dead(None), "Cancel stands where Continue was");
         });
+    }
+
+    #[gpui::test]
+    fn schedules_create_with_agent_model_account_and_keep_text_on_failure(cx: &mut TestAppContext) {
+        let raw = serde_json::json!({
+            "now": 1791782400,
+            "later": [],
+            "schedules": [],
+            "machines": [{
+                "name": "studio", "label": "Studio", "online": true,
+                "features": ["codex"],
+                "accounts": [
+                    {"id": "default", "name": "Personal", "agent": "claude"},
+                    {"id": "work", "name": "Work", "agent": "claude"},
+                    {"id": "codex-1", "name": "Codex Plus", "agent": "codex", "models": [{"id": "gpt-5.4", "label": "GPT-5.4"}]}
+                ],
+                "sessions": []
+            }]
+        });
+        let app = cx.update(crate::state::init_for_test);
+        cx.update(crate::view::bind_keys);
+        app.update(cx, |a, _| a.snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), 1791782400.));
+        let (w, cx) = cx.add_window_view(|_, cx| Waiting::new(app, cx));
+        w.update_in(cx, |w, window, cx| w.show(window, cx));
+        cx.run_until_parked();
+
+        press("sch-new", cx);
+        press("sch-ag-codex", cx);
+        press("sch-acct-codex-1", cx);
+        press("sch-mod-gpt-5.4", cx);
+        w.update_in(cx, |w, window, cx| {
+            let p = w.creating.as_ref().unwrap().prompt.clone();
+            p.update(cx, |i, cx| i.set_value("Check nightly builds", window, cx));
+        });
+        cx.run_until_parked();
+        press("sch-save", cx);
+        let got = sent(&w, cx);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0]["op"], "create");
+        assert_eq!(got[0]["agent"], "codex");
+        assert_eq!(got[0]["account"], "codex-1");
+        assert_eq!(got[0]["model"], "gpt-5.4");
+        assert_eq!(got[0]["prompt"], "Check nightly builds");
+        // Failed save (no server in test) keeps form open with typed text intact.
+        assert!(w.read_with(cx, |w, _| w.creating.is_some()));
+        // Once the server accepts it, the form closes cleanly.
+        w.update(cx, |w, cx| {
+            if let Some(f) = &mut w.creating {
+                f.sent = true;
+            }
+            w.app.update(cx, |a, cx| {
+                a.schedules_took.insert("new".into());
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        assert!(w.read_with(cx, |w, _| w.creating.is_none()));
+    }
+
+    #[gpui::test]
+    fn schedules_edit_prefills_and_sends_update(cx: &mut TestAppContext) {
+        let raw = serde_json::json!({
+            "now": 1791782400,
+            "later": [],
+            "schedules": [{
+                "id": "sch-1234567890ab",
+                "name": "Nightly",
+                "prompt": "Run smoke tests",
+                "machine": "studio",
+                "label": "Studio",
+                "folder": "app",
+                "agent": "claude",
+                "model": "sonnet",
+                "account": "work",
+                "rule": {"kind": "weekly", "days": [0, 2, 4], "time": "08:30"},
+                "summary": "Mon, Wed, Fri at 08:30",
+                "missed": "run",
+                "enabled": true
+            }],
+            "machines": [{
+                "name": "studio", "label": "Studio", "online": true,
+                "accounts": [{"id": "work", "name": "Work", "agent": "claude"}],
+                "sessions": []
+            }]
+        });
+        let app = cx.update(crate::state::init_for_test);
+        cx.update(crate::view::bind_keys);
+        app.update(cx, |a, _| a.snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), 1791782400.));
+        let (w, cx) = cx.add_window_view(|_, cx| Waiting::new(app, cx));
+        w.update_in(cx, |w, window, cx| w.show(window, cx));
+        cx.run_until_parked();
+
+        press("sch-edit", cx);
+        w.update_in(cx, |w, window, cx| {
+            let f = w.creating.as_ref().expect("edit form open");
+            assert_eq!(f.editing_id.as_deref(), Some("sch-1234567890ab"));
+            assert_eq!(f.prompt.read(cx).value(), "Run smoke tests");
+            assert_eq!(f.model.as_deref(), Some("sonnet"));
+            assert_eq!(f.account.as_deref(), Some("work"));
+            assert!(f.missed_run);
+            f.prompt.update(cx, |p, cx| p.set_value("Run full tests", window, cx));
+        });
+        cx.run_until_parked();
+        press("sch-mod-opus", cx);
+        press("sch-save", cx);
+        let got = sent(&w, cx);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0]["op"], "update");
+        assert_eq!(got[0]["id"], "sch-1234567890ab");
+        assert_eq!(got[0]["prompt"], "Run full tests");
+        assert_eq!(got[0]["model"], "opus");
+        assert_eq!(got[0]["account"], "work");
+        assert_eq!(got[0]["rule"]["kind"], "weekly");
+        assert_eq!(got[0]["missed"], "run");
     }
 }

@@ -1,0 +1,33 @@
+# Schedules, activity and plan limits
+
+## Start a chat on a schedule
+
+On Mac, Windows or Linux, open **Scheduled work** on the board. On iPhone, open **Chats > Schedules**.
+
+1. Choose **New schedule**. Pick a computer or **Automatic**, an agent and a folder. Write the instructions a new chat should get each time.
+2. Pick **Once**, **Daily**, **Weekly** or **Custom**. Custom accepts a five-field cron expression. For example, `0 9 * * 1-5` means 9 am on weekdays. Desktop uses the server's time zone for a new schedule. iPhone shows the zone it sends.
+3. Decide what to do if the start is missed. The default skips it. Choose to run it later if the work will still be useful.
+4. Save and check the next start. A scheduled chat can use the account's plan or credits while you are away.
+
+The home computer keeps the instructions, launch settings, times and recent results. It needs to be running to start work. A previous run still working or waiting for you can hold up the next one. Budget limits still apply.
+
+Use **Edit** to change future starts. **Pause** keeps the schedule. **Resume** turns it back on. Deleting a schedule removes future starts. To stop a running chat, open that chat. On desktop, **Run now** requests an extra run.
+
+## Catch up in Activity
+
+Open **Activity** in the desktop status bar. If it says **Notices**, open that instead and look for Activity. On iPhone, choose **Chats > Activity**.
+
+Questions, finished work, failures, limits and tasks sent between chats appear here. Recording an entry sends no alert. Mark one entry read or unread, or choose **Mark all read**. The home computer shares the change with other devices. Local notices stay on that computer.
+
+The server keeps up to 200 entries for 14 days by default. Entries can include chat titles, text, times and the computer involved. The board shows a recent selection.
+
+## Change accounts at a plan limit
+
+Waiting for a reset and switching accounts are separate choices. Cancel a scheduled continuation first if you plan to switch.
+
+1. On desktop choose **Switch account** at the limit. On iPhone open the chat and tap **Switch account or agent**.
+2. Review the other accounts on that computer. Check the agent, plan use and whether it charges API credits. Missing usage means the amount is unknown.
+3. Review what the new chat can read. A switch can give another provider access to conversation history. On iPhone the new chat gets a summary and can read the saved record.
+4. Choose **Confirm switch** only if you want the new chat to start. Opening the list or preview starts nothing.
+
+If the answer gets lost, check Chats before trying again. The new chat may already have started.

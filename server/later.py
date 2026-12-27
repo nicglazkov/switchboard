@@ -27,6 +27,7 @@ import uuid
 
 import carryon
 import durable
+import schedules as schedules_mod
 
 FILE = 'later.json'
 MAX_WAITING = 100                # of the person's own. What chats sent has limits of its own (subchats.line_full)
@@ -75,6 +76,7 @@ class Later:
         # No copy is kept beside it: a copy is a step behind, and would start again what has started since.
         self.mem = durable.Memory(self.path, self._take, bak=False)
         self.mem.open()
+        self.schedules = schedules_mod.Schedules(app, self, http_error)
 
     def _take(self, d, status):
         if not self.mem.loaded:
@@ -208,6 +210,15 @@ class Later:
         why = self._due(it, now)
         if not why and it.get('chat'):
             return self.carry.waits(it, now, self.items)
+        if not why and it.get('schedule'):
+            req = (it.get('plan') or {}).get('req') or {}
+            if not req.get('agent') or req.get('agent') == 'claude':
+                try:
+                    st = self.app.feat.budget_for(req.get('account') or 'default').status(now)
+                    if st and st.get('blocking'):
+                        return st.get('block') or 'Waiting for your usage hard limit to clear.'
+                except Exception:
+                    pass
         if why or not it.get('dispatch'):
             return why
         p = places()
@@ -233,7 +244,7 @@ class Later:
     def new_id():
         return 'q-' + uuid.uuid4().hex[:12]
 
-    def add(self, kind, machine, plan, title, when, lid=None, dispatch=None):
+    def add(self, kind, machine, plan, title, when, lid=None, dispatch=None, schedule=None):
         """Keep a launch for later. Answers only once it is on disk."""
         if not str((plan.get('req') or {}).get('prompt') or '').strip():
             raise self.HttpError(400, 'Say what the chat should do. It starts without you.')
@@ -241,6 +252,8 @@ class Later:
               'when': when, 'state': 'waiting', 'created': self.app.clock()}
         if dispatch:
             it['dispatch'] = dispatch
+        if schedule:
+            it['schedule'] = schedule
 
         def put():
             if not dispatch and self._full():
@@ -335,6 +348,10 @@ class Later:
             self._carry_all()
         except Exception:  # what is in the queue already starts all the same
             log('chats at a limit could not be queued: ' + traceback.format_exc(limit=2))
+        try:
+            self.schedules.tick()
+        except Exception:
+            log('schedules tick failed: ' + traceback.format_exc(limit=2))
         with self.lock:
             if not any(it['state'] == 'waiting' for it in self.items):
                 return
@@ -431,6 +448,8 @@ class Later:
                 log('could not save later.json: ' + traceback.format_exc(limit=1))
             it = dict(it)
         self._tell(it)
+        if it.get('schedule'):
+            self.schedules.on_later_done(it)
         self.app.bump()
         # nothing has failed, unless a message of the person's own went along: the queue sends only its own again
         return (went_on or it['state'] == 'waiting') and len((job.get('plan') or {}).get('said') or ()) < 2
@@ -506,6 +525,7 @@ class Later:
 
     def decorate(self, snap):
         snap['later'] = self.all()
+        snap['schedules'] = self.schedules.all()
         now = self.app.clock()
         with self.lock:
             for m in snap['machines']:
@@ -539,6 +559,8 @@ class Later:
         it = self._change(lambda: dict(fn(self._get(lid), body)))
         if op in ('cancel', 'retry'):
             self._tell(it)
+            if op == 'cancel' and it.get('schedule'):
+                self.schedules.on_later_done(it)
         self.tick()
         return {'ok': True, 'items': self.all()}
 

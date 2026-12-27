@@ -4,7 +4,7 @@ description: Every section and setting in Switchboard's Settings window, with wh
 
 # Settings
 
-<p class="sb-meta">Last validated: Dec 1, 2026</p>
+Desktop 0.9.38 and [iPhone 1.23](#iphone-settings).
 
 This page lists every section and setting in the Settings window of the Switchboard desktop app, with each
 default. Press ++cmd+comma++ (++ctrl+comma++ on Windows and Linux) to open Settings.
@@ -17,14 +17,17 @@ Most settings are kept on your home computer (the computer running the Switchboa
 |---|---|---|
 | **General** | [**Appearance**](#appearance) | Light or dark |
 | | [**Notifications**](#notifications) | What reaches you, on this computer and on an iPhone |
+| | [**Projects**](#projects) | Which folders belong together |
 | **Chats** | [**Chats**](#chats) | Summaries, saved setups, **Put idle chats to sleep** |
 | | [**Context window**](#context-window) | Where long chats are compacted |
 | | [**Terminal**](#terminal) | Colors, shell, text size, cursor |
 | | [**Budget**](#budget) | The daily budget and the hard limit |
 | **Agents and tools** | [**Library**](#library) | Your shared skills and MCP servers |
+| | [**Shared files**](#shared-files) | Instructions, rules and saved agents |
 | | [**Chrome**](#chrome-machine) | Which computers have the Claude in Chrome connector |
-| | [**AI and agent settings**](#ai-and-agent-settings) | Optional AI features and agent settings |
-| **Home computer** | [**Devices**](#devices) | Paired computers and phones |
+| | [**AI and agent settings**](#ai-and-your-claude-setup) | Optional AI features and agent settings |
+| **Home computer** | [**Connections**](#connections) | How paired devices reach home |
+| | [**Devices**](#devices) | Paired computers and phones |
 | | [**Server**](#server) | The home computer |
 | **Computers** | [**Computers**](#computers) | Your computers and their folders, with a line for each computer under it |
 | Bottom of the sidebar | [**Updates**](#updates) | New versions of the app |
@@ -35,6 +38,12 @@ Most settings are kept on your home computer (the computer running the Switchboa
 | Setting | Choices | Default | Applies to |
 |---|---|---|---|
 | **Theme** | **Light**, **System**, **Dark** | **System** | Shared across your devices; **System** follows each device's appearance |
+| **Chat icons** | Show or hide | Show | This computer only. Hiding sends nothing. Choosing a new icon on a chat sends the icon and chat ID to the server |
+| **Text size** | 100%, 115%, 130%, 150% | 100% | This computer only. Changes interface text without sending a preference to the server |
+| **Seasonal themes** | Off, Automatic, Spring, Summer, Autumn, Winter | Off | This computer only. Changes the app and harbor. The preview and date check run locally |
+| **Hemisphere** | Northern or Southern | Northern | Used with Automatic. Changes the season by six months. No location is requested or sent |
+
+The desktop follows supported system motion settings. Screen reader labels do not require a separate account or send text to a speech service. See [Desktop controls](features/desktop-chat.md).
 
 ++cmd+shift+l++ switches between light and dark from anywhere.
 
@@ -43,6 +52,7 @@ Most settings are kept on your home computer (the computer running the Switchboa
 | Setting | Group | Default | Applies to |
 |---|---|---|---|
 | **Desktop alerts** | **On this computer** | On | This computer only. Alerts appear for waiting chats and finished tasks while Switchboard is open in the background |
+| **Keep alerts on when I close the window** | **On this computer** | Off | Minimizes the app and keeps its connection open. The local menu bar or tray item gets a count of chats that need you. Quit stops alerts |
 | **Questions** | **On your iPhone** | Off on a new home computer | Every iPhone (and delays desktop question alerts during quiet hours when on) |
 | **Finished chats** | **On your iPhone** | Off on a new home computer | Every iPhone (for your own chats that worked for at least 5 minutes) |
 | **Held messages** | **On your iPhone** | Off on a new home computer | Every iPhone |
@@ -53,9 +63,7 @@ Most settings are kept on your home computer (the computer running the Switchboa
 | **Quiet hours** | **On your iPhone** | Off, 22:00 to 07:00 | Every iPhone, using your home computer's time zone. Alerts are skipped during quiet hours; pending questions wait until quiet hours end, including on your computers when **Questions** is on |
 | **Hide text** | **On your iPhone** | Off | Every iPhone. Replaces titles and text and removes computer names from links before sending iPhone alerts. Computer alerts still show them |
 
-Setup asks about phone notifications, with one answer for all of them. Home computers from before setup asked keep
-what they had, which was on unless you turned it off. The desktop switch starts off if you set up the home computer
-from the app and leave it off there.
+A fresh home starts with phone alerts off. Saying yes in setup turns on questions and held messages. Finished chats, finished tasks and hard limits need separate choices. The server saves those choices. Alerts can include titles and message text unless you hide them. [Activity](features/scheduled-work.md#catch-up-in-activity) keeps its own shared read state and never sends alerts.
 
 iPhone delivery needs either an Apple push key on your home computer or a configured push gateway. Notification
 preferences also control desktop alerts independently of iPhone delivery. Until iPhone alerts are set up, the page
@@ -66,7 +74,19 @@ address, or older versions). It shows only when there are any. Notifications and
 separate registrations; **Remove** stops only what that row names. If the app is still in use, it registers again
 the next time it opens. Removing a paired phone under [Devices](#devices) stops its notifications too.
 
+## Projects
+
+The board starts grouped by computer. **Projects** on the board groups chats locally using project IDs from the server. Switching views sends no files.
+
+In **Settings > Projects**, review matches between folders. **Join another project**, **Join here**, **Keep separate**, **Split off this folder** and **Undo last join** send the relevant project or folder choices to the server. These decisions affect all devices. No files move. **Prepare** on the board is a separate, manual [review of setup commands](features/working-together.md#prepare-a-copy).
+
 ## Chats
+
+**Quick chat** can reuse the last computer, folder, agent, account, model and effort saved locally. There is no previous choice on first use. Check the destination before sending.
+
+A supported terminal chat opens in Terminal first. Choosing **Chat** saves the view on this computer and requests the conversation. **Voice** starts only when opened. Its **Talk or pause** shortcut is F6 by default, with F7 and F8 available. The key choice stays here. Recognized words go to the server. Audio stays on the computer.
+
+No schedules exist until someone creates one. The home computer saves the instructions, folder, agent and times. Missed starts are skipped by default. [Scheduled work](features/scheduled-work.md) can start a new chat without another prompt. Switching accounts at a limit always requires confirmation.
 
 | Setting | Choices | Default | What it does |
 |---|---|---|---|
@@ -160,12 +180,18 @@ computer can use them.
 | **On for every new chat** | Off by default. New chats on every computer start with the tool. When off, you can still attach it or include it through Auto |
 | **Include in Auto** | On by default. Auto can include the tool unless required keys are missing. When off, Auto skips it unless **On for every new chat** is on |
 | **When to use** | One line that tells Claude when to reach for the tool |
-| **Keys it needs** | The names of the tool's keys and whether they are set. **Set key** saves a value in the local keychain without sending it to your home computer |
+| **Keys it needs** | The names of the tool's keys and whether they are set. **Set key** stores the value locally in Keychain, Windows Credential Manager or Linux Secret Service. The value stays on the computer running the tool |
 | **Computers** | Which computers have the tool, and which version |
 | **Versions** | Every version, with **Use this version as latest** to go back |
 | **Delete** | Removes the tool and all versions from the Library. Running chats keep their copy until they end; offline computers remove it when they reconnect |
 
 See [Library](features/library.md).
+
+## Shared files
+
+Each eligible file starts at **Only here**. Opening or refreshing this page sends eligible file contents from online helpers to the home computer, even for **Only here** files. The setting controls copying to other computers. Choosing **Shared** saves that choice on the home computer. It does not start a background sync.
+
+Preview shows the differences between copies. **Apply** writes the reviewed changes to the chosen computers and saves backups. **Undo** uses those backups. Check the text for private information. [Shared files](features/working-together.md#share-instruction-files) is separate from sharing instructions between Claude Code and Codex on one computer.
 
 ## Chrome {#chrome-machine}
 
@@ -209,6 +235,10 @@ page.
 
 | Group | Setting | Default | What it does |
 |---|---|---|---|
+| **About this computer** | **Kind** | Detect | Sends the override to home. Choose Laptop, Desktop, Mini or Server to change the displayed kind. This does not make it the home computer |
+| **About this computer** | **Keep awake when plugged in** | Off | Sends the choice to home. Home renews a request to the helper while chats work or the server runs here. Uses more energy and stops on battery |
+| **Remote commands** | **Allow remote commands** | Off | Allows other chats to send a command and possibly a project snapshot here. Output and requested files can go back to the chat. Enable only on computers where you trust those commands |
+| **Sleep handover** | **Carry on when this computer sleeps** | Off | Sends a project snapshot, title, progress and a summary when available to home between replies. Another computer can receive that copy. Automatic starts also require a separate per-chat permission, off by default |
 | **About this computer** | **Rename** | The name it was added with | Changes the name shown on the board. Its **ID** never changes |
 | **Agents** | **Install**, **Update**, **Sign in** | | Installs, updates or signs in to Claude Code, Codex, Antigravity, OpenCode and GitHub Copilot CLI where supported on that computer, in a terminal tab. Install and Update show the command first, and ask when chats are running there. On a Windows computer, Codex is for a terminal there: sign in with `codex login`. Switchboard can't start Codex chats on Windows yet. When its install fails, the last line in the tab says why |
 | **Agents** | **Install & sign in** | | Opens the window that installs an agent on the computers you pick and signs in to it on each, all from this one |
@@ -217,7 +247,7 @@ page.
 | **Agents** | **GitHub Copilot chats** | Off | The same for [GitHub Copilot CLI](https://github.com/github/copilot-cli), on macOS and Linux. It needs version 1.0.129 or newer, and a GitHub sign-in or [a model of your own](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/use-byok-models). Tested with a local model only; GitHub sign-in hasn't been tested yet. **Sign in** opens Copilot's own sign-in in a terminal tab. A folder with Copilot settings of its own is asked about, as with OpenCode. A chat doesn't start where you told Copilot earlier that it needn't ask, and it says which file to change. Copilot's own commands, such as `/allow-all`, aren't sent |
 | **Agents** | **Answer Claude Code questions** / **Answer Antigravity's questions** / **Answer OpenCode's questions** / **Answer GitHub Copilot's questions** | Off | Lets you answer that agent's questions, permission requests (and plans for Claude Code) from Switchboard on this or another computer, or iPhone app 1.17 or later. Anyone with access to your Switchboard can answer. Questions and answers pass through your home computer and can let the agent continue using its account's plan or API credit. For Claude Code, requires Claude Code 2.1.12 or later and runs a small helper process on that computer while each question waits. An `answer.on` file on that computer keeps it enabled |
 | **Sub-chats** | **Working sub-chats** | Same as in Chats | How many sub-chats may work on that computer at once |
-| **Sub-chats** | **Never ask me before using** Claude Code, Codex, Antigravity, OpenCode, GitHub Copilot, Silk Compute | On | One switch for each provider. When on, a chat can start sub-chats with it and they work without asking you. See [what it covers](features/chats-sent-by-claude.md#never-ask-me-before-using-this-provider) |
+| **Sub-chats** | **Never ask me before using** Claude Code, Codex, Antigravity, OpenCode, GitHub Copilot, Silk Compute | On | One switch for each provider. The server shares this provider choice with helpers. When on, sub-chats can run commands and change files without asking you. See [what it covers](features/chats-sent-by-claude.md#never-ask-me-before-using-this-provider) |
 | **Start folder** | **Choose**, **Type a path** | Not picked, so chats start in the home folder | Sets where new chats and Files start on that computer. Other allowed folders are still available when you choose them |
 | **Other folders** | **Allow home folder access** | On | Lets chats and Files use allowed folders in that computer's home folder; private folders remain blocked. Claude Code can still ask before working in a new folder |
 | **Capabilities** | **Let Auto send work here** | | Lets Auto count this computer in, using enabled tools, available memory, repositories, chat activity and capabilities you add |
@@ -226,6 +256,19 @@ page.
 | | **Remove this computer** | | Removes the computer from the board. Its chats and files stay on it, and you can add it again later. Separate from revoking a paired device's key under Devices |
 
 For the start folder and other allowed folders, see [Places and folders](concepts/places-and-folders.md).
+
+## Connections
+
+For device keys, the initial route comes from pairing or the existing setup. Without a relay address the connection is direct. Changing it here affects this computer only. Address connections stay as they were.
+
+| Choice | What travels where |
+|---|---|
+| **Use Tailscale** | Use the devices’ Tailscale addresses. Tailscale must already work. It can relay the traffic itself |
+| **Use the same network** | Connect to home directly over a reachable network without a Switchboard relay |
+| **Use Switchboard relay** | When available, use the configured relay for encrypted traffic. The relay sees connections and traffic sizes |
+| **Use this relay** | Save the HTTPS relay address you enter and use that server for encrypted traffic |
+
+Home can include its relay address in pairing information. Check each device after changing it. A phone can choose its own path without changing home. See [Connections](features/connections.md).
 
 ## Devices
 
@@ -238,6 +281,7 @@ your home computer. See [Device keys and pairing](concepts/device-keys-and-pairi
 | **Add a device** | Makes a pairing link, a QR code and (when a relay is configured) a short code for one device. They work once, for ten minutes |
 | **Copy code**, **Copy link** | Copies what you carry to the other device |
 | **Pair this computer** | On a computer that connects by address, requests a pairing invitation from the home computer and pairs using its link (or code as fallback), with nothing to type |
+| **Rename** | Sends the new phone name to home for the paired device list. Its key stays the same |
 | **Paired devices** | Every device the home computer accepts, with connection or recent activity status. **Remove** revokes the device's key (stopping a phone's notifications too); closing the network port also stops browser access from other devices |
 | **While the home computer is away** | On a paired computer: its saved copy of the list (valid for up to seven days), with **Block** and **Unblock** for this computer while that list is current |
 
@@ -253,6 +297,7 @@ logs.
 |---|---|
 | **Check now** | Looks for a newer version of the home computer's software |
 | **Update server** | Installs it, when one is ready |
+| **Start at sign-in** | On by default for the standard Windows install. Sends your choice to the home server, which changes the scheduled sign-in triggers. Turning it off leaves the server running now. An unknown state means the tasks could not be checked |
 | **Restart the server** | Restarts Switchboard on the home computer. Asks you to click again |
 | **Show logs** | Shows what the home computer has been doing |
 | **Copy server details** | Copies server details for a bug report (server address, computer name, system, versions, how the server runs, service status and available update info) |
@@ -261,6 +306,8 @@ logs.
 See [Updates](updates.md) and [Install Switchboard](install.md).
 
 ## Updates
+
+On supported Mac and Linux installations, **Remove Switchboard from this computer** shows what will move to the Trash. Nothing moves until you confirm. This is local. The helper, server and personal data stay. For a Debian package use [apt](features/computer-setup.md#install-the-desktop-app-on-debian-or-ubuntu) for updates and removal.
 
 | Control | What it does |
 |---|---|
@@ -286,3 +333,15 @@ the home computer has stay. The switch isn't there while the home computer runs 
 
 **About** opens a window of its own with the version and build, **Copy version info**, **What's new**, **Show
 log**, **Copy diagnostics and logs** (including up to 200 scrubbed log lines) and **Open source licenses**.
+
+
+## iPhone settings
+
+| Choice | Default and effect |
+|---|---|
+| Color themes | Forest by default. Seven Original themes and sixteen New themes. Adding choices leaves the selected colors alone. The color choice stays on the phone. Light, Dark and System sync with home |
+| Chat icons | Shown. Hiding them is local. Changing a chat’s icon sends the new icon to home |
+| Open new chats | On. Opens a chat after it starts. This preference stays on the phone |
+| Skip actions that need approval | Off for Claude Code and Codex. Sends the selected agent’s approval mode with new chats started here. The agent skips actions that would need approval |
+| Speak progress | On in the voice panel. Reads progress aloud on this phone. It does not turn on alerts |
+| Projects and Connections | Project grouping decisions go to home. The connection choice stays with this phone’s pairing |

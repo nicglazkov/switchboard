@@ -495,7 +495,7 @@ fn cant_add(app: &AppState, m: &sb_core::Machine, agent: Agent) -> Option<String
         .is_some_and(|l| l.machines.iter().any(|x| x.machine == m.name && x.can == Some(true)));
     if m.is_offline() {
         Some(format!("{} is away.", m.label))
-    } else if agent == Agent::Codex && m.os.as_deref() == Some("windows") {
+    } else if agent == Agent::Codex && m.needs_windows_codex_update() {
         Some(format!("{}: {}", m.label, crate::agents_win::CODEX_WINDOWS))
     } else if !knows || (agent == Agent::Codex && !m.features.iter().any(|f| f == "codex")) {
         Some(format!("{}: Update Switchboard there first.", m.label))

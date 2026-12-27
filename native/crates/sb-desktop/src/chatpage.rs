@@ -1,4 +1,4 @@
-//! The page of a chat that has no terminal (Antigravity #95, OpenCode #715): its messages and tools, the questions
+//! The conversation in a terminal tab or a chat without a terminal. Its messages and tools, the questions
 //! it asks with exactly the answers it offers, a box to write in, and Stop. It sits in a tab as a terminal does
 //! (term/mod.rs `page`), so tabs, windows and the floating sheet work the same. What it may say and do is sb_core::talk.
 
@@ -8,9 +8,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, Focusable, FontWeight, HighlightStyle,
-    InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
-    Styled, StyledText, Subscription, TextLayout, Window, WindowId, div, prelude::*, px, relative,
+    App, AppContext, ClickEvent, Context, Div, Entity, Focusable, FontWeight, HighlightStyle, InteractiveElement,
+    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, StyledText, Subscription,
+    TextLayout, Window, WindowId, div, prelude::*, px, relative,
 };
 use gpui_base::input::{InputEvent, TextareaState};
 use sb_core::CoreError;
@@ -20,6 +20,7 @@ use sb_core::model::Lamp;
 use sb_core::talk::{self, ApiRequest, Choice, Outcome, Page, Row, SendState, ToolState};
 
 use crate::find::{FindBar, Source};
+use crate::requests::{HasRequest, RequestForm, Stand};
 use crate::state::{AppEvent, AppState};
 use crate::theme::{NUM, Theme};
 use crate::ui;
@@ -115,7 +116,10 @@ pub struct ChatPage {
     /// Whose chat it is, for its words, while the board doesn't have it.
     pub agent: Agent,
     page: Page,
+    pub terminal: Option<gpui::WeakEntity<crate::term::TermTab>>,
+    pub terminal_wait: Option<&'static str>,
     asks: Vec<ApiRequest>,
+    request: Option<RequestForm>,
     /// Why its question can't be answered from here.
     asks_why: Option<String>,
     answers: HashMap<String, Answer>,
@@ -134,7 +138,8 @@ pub struct ChatPage {
     stopping: bool,
     /// Tools whose output is open.
     open: HashSet<String>,
-    scroll: ScrollHandle,
+    list: gpui::ListState,
+    auto_before: Option<u64>,
     /// Go to the end on the next frame, wherever the person was.
     to_end: bool,
     hidden: bool,
@@ -191,7 +196,10 @@ impl ChatPage {
             sid,
             agent: Agent::Antigravity,
             page: Page::default(),
+            terminal: None,
+            terminal_wait: None,
             asks: Vec::new(),
+            request: None,
             asks_why: None,
             answers: HashMap::new(),
             input: None,
@@ -204,7 +212,8 @@ impl ChatPage {
             reading_older: false,
             stopping: false,
             open: HashSet::new(),
-            scroll: ScrollHandle::new(),
+            list: gpui::ListState::new(0, gpui::ListAlignment::Bottom, px(250.)),
+            auto_before: None,
             to_end: true,
             hidden: false,
             mine: HashSet::new(),
@@ -236,7 +245,13 @@ impl ChatPage {
 
     /// What is in the box stays the chat's, whatever becomes of this page (typed.rs).
     fn keep(&self, cx: &mut Context<Self>) {
-        self.app.update(cx, |a, cx| a.typed_put(&self.chat(), &self.typed, cx));
+        self.app.update(cx, |a, cx| {
+            let key = self.chat();
+            a.typed_put(&key, &self.typed, cx);
+            if self.terminal.is_some() {
+                a.keep_in_chat(&key);
+            }
+        });
     }
 
     /// The chat has one text, in whichever tab it's written.
@@ -312,10 +327,25 @@ impl ChatPage {
         if app.snap.machine(&self.machine).is_some_and(|m| m.is_offline()) {
             return Some(talk::computer_away(&self.label(cx)));
         }
+        if let Some(files) = app.chat_uploads.get(&self.chat()) {
+            if files.pending > 0 {
+                return Some(format!("Attaching files ({})", files.pending));
+            }
+            return Some(files.failed.join(" "));
+        }
         if let Some(r) = &self.rest {
             return if r.going { Some(STARTING.into()) } else { r.no_message.map(str::to_string) };
         }
+        if let Some(wait) = self.terminal_wait {
+            return Some(wait.into());
+        }
+        if self.terminal.is_some() && self.session(cx).is_none() {
+            return Some("Can't check this chat. Open Terminal to see its status.".into());
+        }
         if !self.asks.is_empty() || self.asking(cx) {
+            if self.terminal.is_some() && self.asks.is_empty() {
+                return Some("Check Terminal for the question before sending a message.".into());
+            }
             return Some("Answer the chat's question before sending another message.".into());
         }
         None
@@ -342,8 +372,8 @@ impl ChatPage {
     }
 
     /// No message is on its way or in doubt, so another can go.
-    pub fn can_send(&self) -> bool {
-        self.page.can_send()
+    pub fn can_send(&self, cx: &App) -> bool {
+        self.page.can_send() && !self.app.read(cx).chat_uploads.contains_key(&self.chat())
     }
 
     /// A message is on its way (`only`: its computer hasn't taken it yet).
@@ -404,7 +434,7 @@ impl ChatPage {
         self.looks = 0;
         let core = self.app.read(cx).core.clone();
         let after = self.page.after();
-        let ask = self.asking(cx) || !self.asks.is_empty();
+        let ask = self.terminal.is_none() && (self.asking(cx) || !self.asks.is_empty());
         let (m, sid) = (self.machine.clone(), self.sid.clone());
         cx.spawn(async move |this, cx| {
             let (res, asks) = cx
@@ -452,7 +482,17 @@ impl ChatPage {
             let _ = this.update(cx, |p, cx| {
                 p.reading_older = false;
                 match res {
-                    Ok(t) => p.page.take_older(at, t),
+                    Ok(t) => {
+                        let had = p.page.row_count();
+                        p.page.take_older(at, t);
+                        let added = p.page.row_count().saturating_sub(had);
+                        if added > 0 && p.list.item_count() == had + 2 {
+                            let mut top = p.list.logical_scroll_top();
+                            p.list.splice(1..1, added);
+                            top.item_ix += added;
+                            p.list.scroll_to(top);
+                        }
+                    }
                     Err(e) => p.error = Some(e.to_string()),
                 }
                 cx.notify();
@@ -573,8 +613,8 @@ impl ChatPage {
         let part = self.finding.marks.iter().find(|(_, m)| m.iter().any(|m| m.2)).map(|(id, _)| *id);
         let Some(part) = part.filter(|p| p % PARTS != TEXT) else { return };
         let n = (part / PARTS) as usize;
-        if let Some(Row::Tool { id, .. }) = self.page.rows().get(n) {
-            let id = tool_id(*id, n);
+        if let Some(Row::Tool { id, .. }) = self.page.row(n) {
+            let id = tool_id(id, n);
             self.open.insert(id);
         }
     }
@@ -605,23 +645,15 @@ impl ChatPage {
         styled
     }
 
-    /// Scrolls to the current match, a third from the top, unless it shows already. Called when it has been drawn.
-    fn bring(&mut self, top: f32, cx: &mut Context<Self>) {
-        let Some(bar) = self.finds(cx) else { return };
+    // Once a long row is laid out, bring the line within it into view too.
+    fn bring(&mut self, n: usize, cx: &mut Context<Self>) {
         let Some((layout, at)) = self.finding.at.borrow_mut().take() else { return };
-        let y = f32::from(layout.position_for_index(at).unwrap_or(layout.bounds().origin).y);
-        let area = self.scroll.bounds();
-        let (from, height) = (f32::from(area.top()), f32::from(area.size.height));
-        let covered = top + bar.read(cx).height() + 16.;
-        if (from + covered..from + height - 40.).contains(&y) {
-            return;
+        let pos = layout.position_for_index(at).unwrap_or(layout.bounds().origin);
+        let offset = pos.y - layout.bounds().origin.y;
+        if offset > px(100.) {
+            self.list.scroll_to(gpui::ListOffset { item_ix: n, offset_in_item: offset - px(80.) });
+            cx.notify();
         }
-        let want = from + (height / 3.).max(covered);
-        let mut offset = self.scroll.offset();
-        let most = f32::from(self.scroll.max_offset().y);
-        offset.y = px((f32::from(offset.y) + want - y).clamp(-most, 0.));
-        self.scroll.set_offset(offset);
-        cx.notify();
     }
 
     // ---------- writing ----------
@@ -648,8 +680,23 @@ impl ChatPage {
 
     /// Sends what is in the box; a sleeping chat wakes up with it.
     pub fn send_now(&mut self, cx: &mut Context<Self>) {
+        if self.terminal.is_some() {
+            if matches!(self.typed.trim(), "/exit" | "exit" | "quit" | "/quit")
+                || sb_core::term::keys::is_command(self.typed.trim())
+            {
+                self.error = Some("Use Terminal for this command. Your text is still here.".into());
+                return cx.notify();
+            }
+            let app = self.app.read(cx);
+            if app.typed(&self.chat()).map(str::trim) != Some(self.typed.trim()) || !app.unsent(&self.chat()).is_empty()
+            {
+                self.error = Some("The draft changed or another message is waiting. Check the chat.".into());
+                return cx.notify();
+            }
+        }
         let text = self.typed.clone();
-        let Some(s) = self.page.send(&text) else { return };
+        let sending = if self.terminal.is_some() { self.page.terminal_send(&text) } else { self.page.send(&text) };
+        let Some(s) = sending else { return };
         self.typed.clear();
         self.put = Some(String::new());
         self.to_end = true;
@@ -661,6 +708,9 @@ impl ChatPage {
     /// Wakes the chat so that it hears what was ticked and answered: the server puts that with any message (todo.py,
     /// `attach`). What is in the box stays there.
     pub fn send_answers(&mut self, cx: &mut Context<Self>) {
+        if self.terminal.is_some() {
+            return;
+        }
         let Some(s) = self.page.send("I went through your checklist.") else { return };
         self.to_end = true;
         self.post(s, cx);
@@ -694,8 +744,36 @@ impl ChatPage {
         self.error = None;
         self.calm = 0;
         let (app, chat) = (self.app.clone(), self.chat());
-        app.update(cx, |a, _| a.unsent_put(chat, &s));
+        app.update(cx, |a, _| a.unsent_put(chat.clone(), &s));
         self.mine.insert(s.id.clone());
+        if let Some(tab) = self.terminal.clone() {
+            cx.spawn(async move |this, cx| {
+                let mut written = false;
+                if let Ok((epoch, check)) = tab.update(cx, |t, cx| t.chat_check(&chat, cx)) {
+                    let timeout = cx.background_executor().timer(Duration::from_secs(5));
+                    let says = smol::future::or(check, async move {
+                        timeout.await;
+                        None
+                    })
+                    .await;
+                    if says == Some(false) {
+                        written = tab.update(cx, |t, cx| t.chat_input(&chat, epoch, &s.text, cx)).unwrap_or(false);
+                    }
+                }
+                // A hub acknowledgment says only that bytes reached the hub. Wait for the transcript.
+                let how = if written {
+                    cx.background_executor().timer(Duration::from_secs(4)).await;
+                    Outcome::Unsure
+                } else {
+                    Outcome::Refused("Open Terminal to check the prompt.".into())
+                };
+                if this.update(cx, |p, cx| p.was_sent(&s.id, how.clone(), cx)).is_err() {
+                    app.update(cx, |a, cx| a.unsent_is(&s.id, &how, cx));
+                }
+            })
+            .detach();
+            return cx.notify();
+        }
         let core = app.read(cx).core.clone();
         let (m, sid, id) = (self.machine.clone(), self.sid.clone(), s.id.clone());
         cx.spawn(async move |this, cx| {
@@ -846,9 +924,12 @@ impl ChatPage {
         let hint = match &self.rest {
             Some(r) => r.no_message.unwrap_or("Write a message"),
             None => match self.whose(cx) {
-                Agent::OpenCode => "Write to OpenCode",
-                Agent::Copilot => "Write to GitHub Copilot",
-                _ => "Write to Antigravity",
+                Agent::Claude => "Message Claude Code",
+                Agent::Silk | Agent::Gemini => "Write a message",
+                Agent::Codex => "Message Codex",
+                Agent::OpenCode => "Message OpenCode",
+                Agent::Copilot => "Message GitHub Copilot",
+                _ => "Message Antigravity",
             },
         };
         if self.hint.replace(hint) != Some(hint) {
@@ -858,14 +939,18 @@ impl ChatPage {
     }
 
     fn whose(&self, cx: &App) -> Agent {
-        self.app.read(cx).snap.session(&self.chat()).and_then(|s| s.acp()).unwrap_or(self.agent)
+        self.session(cx).and_then(|s| Agent::known(s.agent.as_deref())).unwrap_or(self.agent)
     }
 
     /// The bar on top: what it is doing, and Stop while there is something to stop.
     fn head(&self, t: &Theme, tight: bool, cx: &Context<Self>) -> Div {
         let (work, ask) = (self.working(cx), self.asking(cx) || !self.asks.is_empty());
-        let (word, ink) = if ask || self.lamp(cx) == Some(Lamp::Wait) {
+        let (word, ink) = if self.away(cx) {
+            ("Offline", t.dim)
+        } else if ask || self.lamp(cx) == Some(Lamp::Wait) {
             ("Needs you", t.need)
+        } else if self.terminal_wait.is_some() {
+            ("Waiting", t.dim)
         } else if work {
             ("Working", t.run)
         } else {
@@ -890,8 +975,14 @@ impl ChatPage {
             .when(!tight || ink == t.need, |d| {
                 d.child(div().flex_none().text_size(px(12.5)).text_color(ink).child(word))
             })
-            .when(work || ask, |d| {
-                let word = if self.stopping { "Stopping" } else { "Stop" };
+            .when((work || ask) && !(self.terminal.is_some() && ask), |d| {
+                let word = if self.stopping {
+                    "Stopping"
+                } else if self.terminal.is_some() {
+                    "Stop chat"
+                } else {
+                    "Stop"
+                };
                 let b = ui::line_btn(t, "chat-stop", 28.)
                     .role(gpui::Role::Button)
                     .aria_label(word)
@@ -963,14 +1054,17 @@ impl ChatPage {
             )))
             .when(!word.is_empty(), |d| d.child(div().flex_none().text_color(ink).child(word)))
             .when(more, |d| {
-                d.cursor_pointer().hover(move |s| s.bg(hover)).on_click(cx.listener(
-                    move |this, _: &ClickEvent, _, cx| {
+                ui::focusable_flat(d, t)
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("{} {verb} {what}", if open { "Collapse" } else { "Expand" }))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if !this.open.remove(&id) {
                             this.open.insert(id.clone());
                         }
                         cx.notify();
-                    },
-                ))
+                    }))
             });
         Some(div().w_full().flex().flex_col().child(line).when(open, |d| {
             d.child(
@@ -1028,6 +1122,92 @@ impl ChatPage {
             })
     }
 
+    // The same request IDs, fields and submission guard as the board. Never type an approval into a PTY.
+    fn live_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let app = self.app.read(cx);
+        let mut why = None;
+        let request = match self.session(cx).map(|s| app.stand(s)) {
+            Some(Stand::Card(short, _)) => {
+                why = Some("Loading the question. You can also open Terminal.".to_string());
+                app.request_text(&short.id).cloned()
+            }
+            Some(Stand::Terminal { why: text, .. }) => {
+                why = Some(text);
+                None
+            }
+            Some(Stand::Sent) => {
+                why = Some("Waiting for the chat to continue.".into());
+                None
+            }
+            _ => None,
+        };
+        self.asks.clear();
+        self.asks_why = why;
+        if let Some(r) = request {
+            self.prepare_form(r.clone(), window, cx);
+            self.asks.push(r);
+        } else {
+            self.request = None;
+        }
+    }
+
+    fn live_answers(&self, t: &Theme, r: &ApiRequest, cx: &Context<Self>) -> Div {
+        use sb_core::startask::Sent;
+        let mut col = div().w_full().flex().flex_col().gap(px(8.));
+        let Some(f) = self.request.as_ref().filter(|f| f.id == r.id) else { return col };
+        for qi in 0..r.questions.len() {
+            col = col.child(self.question(*t, cx, r, f, qi));
+        }
+        let offers = r.offers();
+        let no = |c: &Choice| matches!(c, Choice::Deny | Choice::Keep);
+        let words = f.say.read(cx).value().trim().to_string();
+        if offers.iter().any(no) {
+            col = col.child(crate::askcard::field(t, &f.say));
+            if words.chars().count() > sb_core::request::SAY_MAX {
+                col = col.child(small(t, sb_core::request::TOO_LONG).text_color(t.bad));
+            } else if !words.is_empty() {
+                col = col.child(small(t, "Your note goes with a refusal. Clear it to approve."));
+            }
+        }
+        if let Some(why) = r.no_yes() {
+            col = col.child(small(t, why));
+        }
+        match self.app.read(cx).request_status(&r.id) {
+            Some(Sent::Going) => return col.child(small(t, "Sending your answer")),
+            Some(Sent::Done) => return col.child(small(t, "Waiting for the chat to continue.")),
+            Some(Sent::Unsure) => return col.child(small(t, "Not sure your answer arrived. Check Terminal.")),
+            Some(Sent::Refused(why)) => col = col.child(small(t, why.clone()).text_color(t.bad)),
+            None => {}
+        }
+        if offers.is_empty() {
+            return col.child(small(t, "Open Terminal to answer this question."));
+        }
+        let typed: Vec<_> = f.typed.iter().map(|e| e.read(cx).value().to_string()).collect();
+        let mut row = div().flex().flex_wrap().gap(px(8.));
+        for c in offers {
+            let reply = match c {
+                Choice::Answer => r.answered(&f.picks, &typed),
+                _ => r.with_note(c, &words),
+            };
+            let id = SharedString::from(format!("chat-{}-{}", c.key(), r.id));
+            let b = ui::line_btn(t, id, 32.).role(gpui::Role::Button).aria_label(c.label()).child(c.label());
+            let seen = r.clone();
+            row = row.child(if let Some(reply) = reply.filter(|a| r.fits(a) && !self.away(cx)) {
+                b.on_click(cx.listener(move |p, ev: &ClickEvent, _, cx| {
+                    let key = p.chat();
+                    p.app.update(cx, |app, cx| {
+                        if app.request_click(ev) && app.request_text(&seen.id) == Some(&seen) {
+                            app.answer_request(&key, &seen, reply.clone(), cx);
+                        }
+                    });
+                }))
+            } else {
+                b.opacity(ui::OFF)
+            });
+        }
+        col.child(row)
+    }
+
     /// One question, its whole text, and exactly the answers it offers.
     fn card(&self, t: &Theme, r: &ApiRequest, cx: &Context<Self>) -> Div {
         let how = self.answers.get(&r.id);
@@ -1044,7 +1224,9 @@ impl ChatPage {
                     let el = SharedString::from(format!("chat-{}-{}", c.key(), r.id));
                     let b = if c == Choice::Allow { ui::primary_btn(t, el, 32.) } else { ui::line_btn(t, el, 32.) };
                     row = row.child(
-                        b.text_size(px(13.))
+                        b.role(gpui::Role::Button)
+                            .aria_label(c.label())
+                            .text_size(px(13.))
                             .child(c.label())
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.answer(id.clone(), c, cx))),
                     );
@@ -1092,7 +1274,7 @@ impl ChatPage {
                     .child(code(t).child(ui::wrap(x.value.clone()).text_color(t.ink)))
             }))
             .children(r.note.clone().map(|n| small(t, n).text_color(t.ink2)))
-            .child(row)
+            .child(if self.terminal.is_some() { self.live_answers(t, r, cx) } else { row })
             .children(trouble.map(|w| small(t, w).text_color(t.bad)))
     }
 
@@ -1102,6 +1284,9 @@ impl ChatPage {
             SendState::Going => "Sending",
             SendState::Taken if self.working(cx) => "Waits until this answer is done",
             SendState::Taken => "Sent",
+            SendState::Unsure if s.id.starts_with("tty-") => {
+                "Not sure it arrived. Check Terminal before sending again."
+            }
             SendState::Unsure => "This message may not have arrived.",
         };
         let unsure = s.state == SendState::Unsure;
@@ -1114,16 +1299,32 @@ impl ChatPage {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .justify_end()
                     .items_center()
                     .gap(px(6.))
                     .child(small(t, word).when(unsure, |d| d.text_color(t.bad)))
-                    .when(unsure, |d| {
+                    .when(unsure && !s.id.starts_with("tty-") && self.terminal.is_none(), |d| {
                         d.child(
                             ui::ghost(t, "chat-again", Some("Try again"), None)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.send_again(cx))),
                         )
-                        .child(
+                    })
+                    .when(unsure && s.id.starts_with("tty-"), |d| {
+                        let id = s.id.clone();
+                        d.child(
+                            ui::ghost(t, "chat-confirm", Some("I found it"), None)
+                                .role(gpui::Role::Button)
+                                .aria_label("I found my message")
+                                .on_click(cx.listener(move |p, _: &ClickEvent, _, cx| {
+                                    p.page.settled_elsewhere(&id);
+                                    p.drop_settled(cx);
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when(unsure, |d| {
+                        d.child(
                             ui::ghost(t, "chat-back", Some("Restore message to draft"), None)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.back_to_box(cx))),
                         )
@@ -1131,10 +1332,11 @@ impl ChatPage {
             )
     }
 
-    fn messages(&self, t: &Theme, cx: &Context<Self>) -> Div {
-        let mut col = div().w_full().max_w(px(COLUMN)).px(px(20.)).py(px(18.)).flex().flex_col().gap(px(14.));
-        if self.page.before().is_some() {
-            let b = ui::ghost(t, "chat-older", Some(if self.reading_older { "Loading" } else { "Show earlier" }), None);
+    fn message_row(&self, ix: usize, t: &Theme, cx: &Context<Self>) -> Div {
+        let mut col = div().w_full().max_w(px(COLUMN)).px(px(20.)).py(px(7.)).flex().flex_col().gap(px(14.));
+        if ix == 0 && self.page.before().is_some() {
+            let label = if self.reading_older { "Loading" } else { "Show earlier" };
+            let b = ui::ghost(t, "chat-older", Some(label), None).role(gpui::Role::Button).aria_label(label);
             col = col.child(
                 div()
                     .flex()
@@ -1142,8 +1344,11 @@ impl ChatPage {
                     .child(b.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.read_older(cx)))),
             );
         }
-        let rows = self.page.rows();
-        for (n, row) in rows.iter().enumerate() {
+        if ix == 0 {
+            return col;
+        }
+        let n = ix - 1;
+        if let Some(row) = self.page.row(n).as_ref() {
             let part = n as i64 * PARTS + TEXT;
             col = match row {
                 Row::You(text) | Row::Pasted { text, .. } => col.child(self.you(t, self.marked(t, part, text))),
@@ -1169,6 +1374,7 @@ impl ChatPage {
                                 ui::icon_btn(t, SharedString::from(format!("chat-copy-{n}")), "copy", 24.)
                                     .opacity(0.)
                                     .group_hover("said", |s| s.opacity(1.))
+                                    .aria_label("Copy")
                                     .tooltip(ui::tip_text("Copy"))
                                     .on_click(move |_: &ClickEvent, _, cx| crate::state::copy_text(cx, copy.clone())),
                             ),
@@ -1185,22 +1391,23 @@ impl ChatPage {
                 ),
                 // (only the last thing in the chat offers to sign in: an older one is past)
                 Row::Note { text, sign_in, answers } => {
-                    let last = !rows[n + 1..].iter().any(|r| matches!(r, Row::Note { answers: true, .. }));
+                    let last = self.page.latest_answers(n);
                     col.child(self.note(
                         t,
                         self.marked(t, part, text),
-                        *sign_in && n + 1 == rows.len(),
+                        *sign_in && n + 1 == self.page.row_count(),
                         *answers && last,
                         cx,
                     ))
                 }
                 Row::Tool { .. } => col.children(self.tool(t, n, row, cx)),
             };
+            return col;
         }
         for r in &self.asks {
             col = col.child(self.card(t, r, cx));
         }
-        if self.asks.is_empty() && self.asking(cx) {
+        if self.asks.is_empty() && (self.asking(cx) || (self.terminal.is_some() && self.asks_why.is_some())) {
             col = col.child(small(t, self.asks_why.clone().unwrap_or_else(|| "Loading the chat's question".into())));
         }
         for s in self.page.out().iter().filter(|s| !s.seen) {
@@ -1208,7 +1415,10 @@ impl ChatPage {
         }
         if self.page.is_empty() {
             let word = match &self.read_error {
-                _ if self.page.loaded => "No messages yet. Send a message to get started.".to_string(),
+                _ if self.page.loaded && self.terminal.is_some() => {
+                    "No messages yet. Write the first one below.".into()
+                }
+                _ if self.page.loaded => "No messages yet.".into(),
                 Some(e) => e.clone(),
                 None => "Loading the chat".to_string(),
             };
@@ -1217,14 +1427,91 @@ impl ChatPage {
         col
     }
 
+    fn pick(&mut self, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = paths.await;
+            let _ = this.update(cx, |p, cx| match result {
+                Ok(Ok(Some(paths))) => p.attach(paths, cx),
+                Ok(Ok(None)) => {}
+                _ => {
+                    p.error = Some("Couldn't open the file picker. Drag files into the chat.".into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    // Keep one batch in order and only one file in memory. A view change never redirects a path to the terminal.
+    fn attach(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let (app, chat) = (self.app.clone(), self.chat());
+        let terminal = self.terminal.is_some();
+        app.update(cx, |a, cx| {
+            a.chat_uploads.entry(chat.clone()).or_default().pending += paths.len();
+            cx.notify();
+        });
+        self.wrote = true;
+        self.error = None;
+        cx.notify();
+        let (core, machine) = (self.app.read(cx).core.clone(), self.machine.clone());
+        cx.spawn(async move |_, cx| {
+            for path in paths {
+                let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
+                let (core, machine, file) = (core.clone(), machine.clone(), name.clone());
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let data = crate::term::upload::read_file(&path)?;
+                        if data.is_empty() {
+                            return Err("This file is empty.".to_string());
+                        }
+                        core.upload(&machine, &file, &data, &std::sync::atomic::AtomicU64::new(0))
+                            .map(|u| u.path)
+                            .map_err(|e| e.to_string())
+                    })
+                    .await;
+                app.update(cx, |a, cx| {
+                    let draft = a.typed(&chat).unwrap_or_default().to_string();
+                    let Some(files) = a.chat_uploads.get_mut(&chat) else { return };
+                    let text = files.finish(&draft, result.map_err(|why| format!("Couldn't attach {name}. {why}")));
+                    if files.ready() {
+                        a.chat_uploads.remove(&chat);
+                    }
+                    if let Some(text) = text {
+                        a.typed_put(&chat, &text, cx);
+                        if terminal {
+                            a.keep_in_chat(&chat);
+                        }
+                        a.typed_flush();
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     fn composer(&self, t: &Theme, input: &Entity<TextareaState>, focused: bool, cx: &Context<Self>) -> Div {
         let blocked = self.blocked(cx);
-        let can = blocked.is_none() && self.page.can_send() && !self.typed.trim().is_empty();
+        let files = self.app.read(cx).chat_uploads.get(&self.chat());
+        let can = blocked.is_none() && self.can_send(cx) && !self.typed.trim().is_empty();
         // What is wrong now comes before what went wrong; with neither, what a message would do.
         let line = match (&blocked, &self.error, &self.read_error) {
             (_, Some(e), _) => Some((e.clone(), t.bad)),
             (Some(b), _, _) => Some((b.clone(), t.dim)),
             (_, _, Some(e)) if self.page.loaded => Some((e.clone(), t.bad)),
+            _ if self.terminal.is_some() && self.working(cx) => {
+                Some(("Your message goes to the running chat.".into(), t.dim))
+            }
             _ if self.working(cx) => Some((
                 "Your message will wait until the current reply finishes. Choose Stop to end that reply now."
                     .to_string(),
@@ -1234,8 +1521,9 @@ impl ChatPage {
         };
         // A sleeping chat: what stands in a message's way is said once there is one, and with none the button starts it.
         let empty = self.typed.trim().is_empty();
-        let line = line.filter(|_| self.rest.is_none() || !empty || self.error.is_some() || self.away(cx));
-        let start = self.rest.as_ref().is_some_and(|r| r.start && (empty || r.no_message.is_some()));
+        let line =
+            line.filter(|_| self.rest.is_none() || !empty || self.error.is_some() || self.away(cx) || files.is_some());
+        let start = files.is_none() && self.rest.as_ref().is_some_and(|r| r.start && (empty || r.no_message.is_some()));
         let send = ui::primary_btn(t, "chat-send", 32.).role(gpui::Role::Button).aria_label("Send").child("Send");
         div().flex_none().w_full().flex().justify_center().border_t_1().border_color(t.line).child(
             div()
@@ -1249,6 +1537,22 @@ impl ChatPage {
                 .gap(px(8.))
                 .children((self.typed.len() > crate::typed::MAX).then(|| small(t, TOO_LONG).text_color(t.bad)))
                 .children(line.map(|(l, c)| small(t, l).text_color(c)))
+                .when(files.is_some_and(|f| f.pending == 0 && !f.failed.is_empty()), |d| {
+                    d.child(
+                        ui::ghost(t, "omit-files", Some("Continue without failed files"), None)
+                            .role(gpui::Role::Button)
+                            .aria_label("Continue without failed files")
+                            .on_click(cx.listener(|p, _: &ClickEvent, _, cx| {
+                                p.app.update(cx, |a, cx| {
+                                    let chat = p.chat();
+                                    if a.chat_uploads.get(&chat).is_some_and(|f| f.pending == 0) {
+                                        a.chat_uploads.remove(&chat);
+                                        cx.notify();
+                                    }
+                                });
+                            })),
+                    )
+                })
                 .children(crate::foryou::along(&self.foryou, cx).map(|l| small(t, l)))
                 .children(self.session(cx).and_then(|s| {
                     crate::waiting::limit_card(t, &self.app, self.app.read(cx), s, crate::waiting::At::Page)
@@ -1258,6 +1562,13 @@ impl ChatPage {
                         .flex()
                         .items_end()
                         .gap(px(8.))
+                        .child(
+                            ui::line_btn(t, "pick-files", 32.)
+                                .role(gpui::Role::Button)
+                                .aria_label("Attach files")
+                                .child("Attach")
+                                .on_click(cx.listener(|p, _: &ClickEvent, _, cx| p.pick(cx))),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -1320,12 +1631,21 @@ fn first_line(what: &str) -> &str {
     what.lines().next().unwrap_or("")
 }
 
+impl HasRequest for ChatPage {
+    fn form(&mut self) -> &mut Option<RequestForm> {
+        &mut self.request
+    }
+}
+
 impl Render for ChatPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if std::mem::take(&mut self.hidden) {
             self.read(cx);
         }
         let t = Theme::get(cx);
+        if self.terminal.is_some() {
+            self.live_question(window, cx);
+        }
         let input = self.text_box(window, cx);
         let focused = input.focus_handle(cx).is_focused(window);
         self.foryou.update(cx, |f, cx| f.home = Some(input.focus_handle(cx)));
@@ -1333,30 +1653,63 @@ impl Render for ChatPage {
         self.find_sync(cx);
         let bar = self.finds(cx);
         let top = self.find.as_ref().map_or(0., |f| f.2);
-        let mut held = false;
         if let Some(b) = &bar {
             let home = input.focus_handle(cx);
             b.update(cx, |b, _| b.home = Some(home));
-            held = b.read(cx).found.cur.is_some();
         }
-        // New messages are followed only while the person is at the end (as the last frame had it), and not away from a match.
-        let left = f32::from(self.scroll.max_offset().y) + f32::from(self.scroll.offset().y);
-        if std::mem::take(&mut self.to_end) || (left <= 24. && !held) {
-            self.scroll.scroll_to_bottom();
+        // Header, indexed messages, then live questions and the outbox. Bottom alignment follows
+        // new rows until the reader scrolls away. Keep the last row after every append.
+        let count = self.page.row_count() + 2;
+        let had = self.list.item_count();
+        if std::mem::take(&mut self.to_end) || had < 2 || count < had {
+            self.list.reset(count);
+        } else if count > had {
+            self.list.splice(had - 1..had - 1, count - had);
+        }
+        if self.finding.bring
+            && let Some((&part, _)) = self.finding.marks.iter().find(|(_, m)| m.iter().any(|m| m.2))
+        {
+            let ix = (part / PARTS) as usize + 1;
+            self.finding.bring = false;
+            self.list.scroll_to(gpui::ListOffset { item_ix: ix, offset_in_item: px(0.) });
+            let me = cx.weak_entity();
+            window.on_next_frame(move |_, cx| {
+                let _ = me.update(cx, |p, cx| p.bring(ix, cx));
+            });
         }
         let rest = self.rest.clone();
         // (no conversation to show: the last screen the tab had)
         let unread = self.unread();
         let screen = rest.as_ref().and_then(|r| r.screen.clone()).filter(|_| unread);
-        let body: AnyElement = self.messages(&t, cx).into_any_element();
-        if self.finding.bring && self.finding.at.borrow().is_some() {
-            self.finding.bring = false;
-            let me = cx.weak_entity();
-            window.on_next_frame(move |_, cx| {
-                let _ = me.update(cx, |p, cx| p.bring(top, cx));
-            });
-        }
+        let body = gpui::list(
+            self.list.clone(),
+            cx.processor(|this, ix: usize, _, cx| {
+                if ix == 0
+                    && let Some(before) = this.page.before()
+                    && this.auto_before != Some(before)
+                    && !this.reading_older
+                {
+                    this.auto_before = Some(before);
+                    let me = cx.weak_entity();
+                    cx.defer(move |cx| {
+                        let _ = me.update(cx, |p, cx| {
+                            if !p.hidden && p.page.before() == Some(before) {
+                                p.read_older(cx);
+                            }
+                        });
+                    });
+                }
+                let t = Theme::get(cx);
+                div().w_full().flex().justify_center().child(this.message_row(ix, &t, cx)).into_any_element()
+            }),
+        )
+        .size_full();
         div()
+            .id("chat-page")
+            .on_drop(cx.listener(|p, paths: &gpui::ExternalPaths, _, cx| {
+                cx.stop_propagation();
+                p.attach(paths.paths().to_vec(), cx);
+            }))
             .size_full()
             .flex()
             .flex_col()
@@ -1380,13 +1733,11 @@ impl Render for ChatPage {
                                 .id("chat-body")
                                 .flex_1()
                                 .min_h_0()
-                                .overflow_y_scroll()
-                                .track_scroll(&self.scroll)
-                                .flex()
-                                .flex_col()
-                                .items_center()
+                                .relative()
+                                .overflow_hidden()
                                 .when(bar.is_some(), |d| d.pt(px(UNDER_BAR)))
-                                .child(body),
+                                .child(body)
+                                .child(ui::scrollbar(&self.list)),
                         ),
                     })
                     .children(rest.map(|r| r.over))

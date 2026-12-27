@@ -512,6 +512,12 @@ class Budget:
             f'stopped {n}' + (f', {len(failed)} failed' if failed else ''))
         self._event({'kind': 'hard', 'day': st['day'], 'reason': st['hard_reason'], 'today': st['today'],
                      'five_hour': st['five_hour'], 'stopped': stopped, 'failed': failed, 'text': f'Hard limit hit: {text}'})
+        act = getattr(getattr(self.app, 'feat', None), 'activity', None)
+        if act is not None:
+            try:
+                act.record_budget_stop(self.account, text, stopped, failed, at=now)
+            except Exception:
+                pass
         title = 'Hard limit hit' if self.account == ACCOUNT_DEFAULT else f'Hard limit hit ({self.account})'
         self.app._push(title, text, EVENTS_URL, 'budget', 'budget')
         if hasattr(self.app, 'bump'):

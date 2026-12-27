@@ -301,6 +301,42 @@ def control_call(method, path, body=None, timeout=10, control=None):
     return v
 
 
+# Proposed decimal bytes per home per UTC month. No meter or enforcement until
+# relay-side monthly accounting is available. This policy is for files only.
+RELAY_SLOW_BYTES = 250_000_000
+RELAY_STOP_BYTES = 1_000_000_000
+
+
+def relay_file(method, used, size, *, available=False):
+    """Check whether the file fits and whether any of it crosses the slowdown threshold."""
+    if not available or method != 'switchboard':
+        return {'fits': True, 'slow': False}
+    if any(type(n) is not int or n < 0 for n in (used, size)):
+        raise ValueError('File size and monthly usage must be known in bytes.')
+    return {'fits': used + size <= RELAY_STOP_BYTES, 'slow': used + size > RELAY_SLOW_BYTES}
+
+
+def connection(control=None):
+    """Report the home helper's setting. Never forward unrelated helper data."""
+    v = control_call('GET', '/connection', timeout=5, control=control)
+    if v.get('method') not in ('tailscale', 'same_network', 'custom', 'switchboard'):
+        raise OSError('Update the helper on the home computer to check its connection.')
+    return dict(ok=True, method=v['method'], url=v.get('url'), source=v.get('source'),
+                active=v.get('active') is True, available=v.get('available') is True)
+
+
+def set_connection(method, url=None, control=None):
+    """Local setup only. Never let an API request change another device's relay."""
+    if method == 'custom':
+        if not isinstance(url, str) or not re.fullmatch(r'https://[a-zA-Z0-9.:\[\]-]+(?:/[a-zA-Z0-9._~%/-]*)?', url):
+            raise ValueError('Enter the HTTPS address of a relay you trust.')
+    elif method in ('tailscale', 'same_network', 'switchboard'):
+        url = method
+    else:
+        raise ValueError('Choose a connection method.')
+    return control_call('POST', '/relay', {'url': url}, control=control)
+
+
 def node_status(control=None):
     """The control API's GET /status, as it is."""
     return control_call('GET', '/status', timeout=5, control=control)

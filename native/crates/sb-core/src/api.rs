@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 /// GET /api/sessions
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ApiSessions {
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub master_jobs: Vec<crate::master::Summary>,
     /// A machine or a chat the app can't read (a field of a kind it doesn't expect, from a newer server) is left
     /// out; the rest of the board still shows.
     #[serde(default, deserialize_with = "lenient_vec")]
@@ -45,12 +47,45 @@ pub struct ApiSessions {
     /// What waits to start, and what became of it.
     #[serde(default, deserialize_with = "lenient_vec")]
     pub later: Vec<crate::later::Item>,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub schedules: Vec<crate::later::Schedule>,
+    /// Synced activity history across devices (#171).
+    #[serde(default)]
+    pub activity: crate::activity::ActivityFeed,
     /// What is news about the chats, newest first (#158). None from an older server, and while the home computer is away.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub alerts: Option<Vec<ApiAlert>>,
     /// Subset of prefs mirrored on /api/sessions (e.g. sub_ask, sub_notify). None from an older server.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub prefs: Option<ApiSessionPrefs>,
+    /// Canonical projects and which computers hold a copy (#228). Empty from an older server.
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub projects: Vec<ApiProjectSummary>,
+    /// Sleep failover settings, checkpoints and diverged copies (#227). Default empty from an older server.
+    #[serde(default)]
+    pub failover: crate::failover::FailoverSnapshot,
+}
+
+/// One computer's copy of a canonical project in GET /api/sessions `projects`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiProjectCopy {
+    #[serde(default)]
+    pub machine: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub folder: String,
+}
+
+/// One canonical project summary in GET /api/sessions `projects` (#228).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiProjectSummary {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub copies: Vec<ApiProjectCopy>,
 }
 
 /// Subset of server prefs mirrored on GET /api/sessions.
@@ -1386,6 +1421,9 @@ pub struct ApiSession {
     /// Relative to the machine's Claude folder; "" means the Claude folder itself; missing means use cwd.
     #[serde(default)]
     pub folder: Option<String>,
+    /// Canonical project id across computers (server/projects.py), when known.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub project: Option<String>,
     #[serde(default)]
     pub mtime: Option<f64>,
     #[serde(default)]
@@ -1453,6 +1491,8 @@ pub struct ApiSession {
     /// Starred (a favorite): its tab sits at the left and comes back on launch. Follows the chat's thread.
     #[serde(default)]
     pub star: Option<bool>,
+    #[serde(default)]
+    pub chat_icon: Option<String>,
     /// Launched with Claude in Chrome, but Claude Code started it without the connection.
     #[serde(default)]
     pub chrome_missing: Option<bool>,
@@ -1481,6 +1521,8 @@ pub struct ApiSession {
     /// "auto" (the server picked its tools) or "pick" (you did). Missing on older servers.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub tools_mode: Option<String>,
+    #[serde(default)]
+    pub codex_tools_missing: bool,
     /// What a blocked or waiting chat wants from you (the background job's `needs`, up to 300 characters). Missing on
     /// older servers.
     #[serde(default, deserialize_with = "lenient_opt")]
@@ -2509,6 +2551,8 @@ pub struct ApiMachineRow {
     pub os: Option<String>,
     #[serde(default)]
     pub form: Option<String>,
+    #[serde(default)]
+    pub keep_awake: Option<bool>,
     /// "link" (paired with switchboard-node) or "ssh".
     #[serde(default)]
     pub via: Option<String>,
@@ -2564,6 +2608,9 @@ pub struct ApiMachineRow {
     /// Antigravity sub-chats start and get messages there without asking (#925). None from an older server.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub agy_free: Option<bool>,
+    /// Other computers' chats may run one command on a snapshot copy here (#225). Off until turned on in Settings.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub remote_run: Option<bool>,
     /// Its own limit on chats that other chats started; 0 is no limit. None: the one for every computer.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub sub_max: Option<u32>,
@@ -3390,6 +3437,7 @@ pub struct ApiServer {
     pub disk: Option<ApiDisk>,
     /// It can restart and update itself; when not, `why_not` says why in words.
     pub can_manage: bool,
+    pub start_at_login: Option<bool>,
     pub why_not: Option<String>,
     pub update: Option<ApiServerUpdate>,
     /// The install line, which also updates it by hand.

@@ -41,6 +41,7 @@ const HEIGHT: f32 = 600.;
 pub enum Screen {
     Welcome,
     Tour(usize),
+    Connections,
     Options,
     Working,
     Done,
@@ -85,6 +86,7 @@ pub struct Installer {
     /// Bumped on every screen change: the entrance animations key on it, so each screen animates in once.
     pub nav: usize,
     pub choices: Choices,
+    connection: Option<&'static str>,
     pub remove_data: bool,
     pub uninstalling: bool,
     /// Opened with --uninstall: Cancel closes the window instead of going back to Welcome.
@@ -220,6 +222,7 @@ impl Installer {
             setup,
             installed,
             screen: Screen::Welcome,
+            connection: None,
             header_from: 168.,
             nav: 0,
             choices: args.opts.choices,
@@ -271,7 +274,11 @@ impl Installer {
     /// Options when the first-run choices have not been made on this account yet, else install.
     pub fn after_tour(&mut self, cx: &mut Context<Self>) {
         let chosen = self.setup.as_ref().is_ok_and(|s| s.chosen_before());
-        if chosen { self.start_install(cx) } else { self.go(Screen::Options, cx) }
+        if chosen {
+            self.start_install(cx)
+        } else {
+            self.go(before_options(self.setup.as_ref().is_ok_and(|s| s.installed.is_none())), cx)
+        }
     }
 
     pub fn start_install(&mut self, cx: &mut Context<Self>) {
@@ -445,6 +452,13 @@ impl Installer {
         match res {
             Ok(out) => {
                 self.notes = out.notes;
+                if let Some(method) = self.connection
+                    && !self.uninstalling
+                    && let Some(dir) = self.p.settings_dir()
+                    && std::fs::write(dir.join(sb_core::keys::CONNECTION_HINT), method).is_err()
+                {
+                    self.notes.push("Choose your connection again in home setup.".into());
+                }
                 for r in &mut self.rows {
                     r.state = RowState::Done;
                 }
@@ -546,6 +560,7 @@ impl Installer {
             setup: Ok(setup),
             installed,
             screen: Screen::Welcome,
+            connection: None,
             header_from: 168.,
             nav: 0,
             choices: Choices::default(),
@@ -711,6 +726,16 @@ impl Installer {
         let (_, app, _) = self.installed.as_ref()?;
         Some(uninstall::plan(&self.p.layout(app), self.remove_data, |_| true))
     }
+}
+
+fn before_options(fresh: bool) -> Screen {
+    if fresh { Screen::Connections } else { Screen::Options }
+}
+
+#[test]
+fn only_a_new_install_asks_how_to_connect() {
+    assert_eq!(before_options(true), Screen::Connections);
+    assert_eq!(before_options(false), Screen::Options);
 }
 
 #[cfg(test)]

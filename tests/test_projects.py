@@ -851,5 +851,123 @@ class Server(unittest.TestCase):
         self.assertEqual(len(self.asked), n + 3)
 
 
+@unittest.skipUnless(shutil.which('git'), 'git is not installed')
+class ProjectStatusTests(unittest.TestCase):
+    """On-demand branch, commit and uncommitted state per project copy (#220)."""
+
+    def setUp(self):
+        self.tmp = Path(mkdtemp()).resolve()
+        self.root = self.tmp / 'home' / 'Claude'
+        self.root.mkdir(parents=True)
+        self.env = {k: os.environ.get(k) for k in ('SB_USER_HOME', 'SB_ROOT', 'SWITCHBOARD_HUB_URL', 'SWITCHBOARD_NODE_CONTROL')}
+        os.environ.update(
+            SB_USER_HOME=str(self.tmp / 'home'),
+            SB_ROOT=str(self.root),
+            SWITCHBOARD_HUB_URL='http://127.0.0.1:1',
+            SWITCHBOARD_NODE_CONTROL='127.0.0.1:1',
+        )
+        self.sb = fresh_sb(self.tmp)
+
+    def tearDown(self):
+        for k, v in self.env.items():
+            os.environ.pop(k, None) if v is None else os.environ.update({k: v})
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def git(self, d, *a):
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1',
+                   GIT_AUTHOR_DATE='1700000000 +0000', GIT_COMMITTER_DATE='1700000000 +0000')
+        return subprocess.run(
+            ['git', '-c', 'user.name=Test', '-c', 'user.email=t@example.com', '-c', 'init.defaultBranch=main', '-C', str(d), *a],
+            check=True, capture_output=True, text=True, env=env,
+        ).stdout.strip()
+
+    def test_helper_project_status_reports_branch_commit_dirty_and_non_git(self):
+        repo = self.root / 'demo'
+        repo.mkdir()
+        self.git(repo, 'init')
+        (repo / 'a.txt').write_text('hello\n', encoding='utf-8')
+        self.git(repo, 'add', '.')
+        self.git(repo, 'commit', '-m', 'init')
+        head = self.git(repo, 'rev-parse', 'HEAD')
+
+        clean = self.sb.rpc({'verb': 'project_status', 'folder': 'demo'}, now=0)
+        self.assertTrue(clean['ok'] and clean['known'] and clean['git'], clean)
+        self.assertEqual(clean['branch'], 'main')
+        self.assertEqual(clean['commit'], head)
+        self.assertEqual(clean['short_commit'], head[:7])
+        self.assertFalse(clean['dirty'])
+
+        # Make staged, unstaged and untracked edits
+        (repo / 'a.txt').write_text('staged\n', encoding='utf-8')
+        self.git(repo, 'add', 'a.txt')
+        (repo / 'a.txt').write_text('unstaged\n', encoding='utf-8')
+        (repo / 'new.txt').write_text('untracked\n', encoding='utf-8')
+        dirty = self.sb.rpc({'verb': 'project_status', 'folder': 'demo'}, now=0)
+        self.assertTrue(dirty['ok'] and dirty['dirty'], dirty)
+        self.assertEqual((dirty['staged'], dirty['unstaged'], dirty['untracked']), (1, 1, 1))
+
+        # Plain non-git folder
+        plain = self.root / 'notes'
+        plain.mkdir()
+        non_git = self.sb.rpc({'verb': 'project_status', 'folder': 'notes'}, now=0)
+        self.assertTrue(non_git['ok'] and non_git['known'], non_git)
+        self.assertFalse(non_git['git'])
+
+    def test_server_on_demand_status_never_marks_offline_as_matching(self):
+        cfg_dir = self.tmp / 'srv'
+        cfg_dir.mkdir()
+        states = {
+            'studio': {'online': True, 'features': ['projects', 'workspace_snap']},
+            'laptop': {'online': True, 'features': ['projects', 'workspace_snap']},
+        }
+        status_replies = {
+            'studio': {'ok': True, 'folder': 'app', 'git': True, 'known': True, 'branch': 'main',
+                       'commit': 'a' * 40, 'short_commit': 'aaaaaaa', 'dirty': False, 'staged': 0, 'unstaged': 0, 'untracked': 0},
+            'laptop': {'ok': True, 'folder': 'app', 'git': True, 'known': True, 'branch': 'main',
+                       'commit': 'a' * 40, 'short_commit': 'aaaaaaa', 'dirty': False, 'staged': 0, 'unstaged': 0, 'untracked': 0},
+        }
+        app = mock.MagicMock()
+        app.state_dir = cfg_dir
+        app.fleet.machines = {'studio': {'label': 'Studio'}, 'laptop': {'label': 'Laptop'}}
+        app.fleet.state = states
+        app.fleet.snapshot.return_value = {
+            'machines': [{'name': 'studio', 'ok': True, 'features': ['projects', 'workspace_snap']},
+                         {'name': 'laptop', 'ok': True, 'features': ['projects', 'workspace_snap']}],
+        }
+        app._label.side_effect = lambda m: app.fleet.machines[m]['label']
+        app.clock.return_value = 1000.0
+        app._call.side_effect = lambda m, req, timeout=25: (
+            status_replies[m] if req.get('verb') == 'project_status'
+            else {'ok': True, 'folders': [{'folder': 'app', 'git': True, 'key': 'r:111111111111', 'label': 'github.com/studio/app'}]}
+        )
+
+        p = projects.Projects(app, cfg_dir, server.HttpError)
+        p.refresh([{'name': 'studio', 'ok': True, 'features': ['projects']},
+                   {'name': 'laptop', 'ok': True, 'features': ['projects']}], force=True, wait=5)
+        pid = p.view()['projects'][0]['id']
+
+        # Both copies clean at same commit -> same_commit is True
+        same = p.post('/api/projects', {'op': 'status', 'project': pid})
+        self.assertTrue(same['ok'] and same['same_commit'] is True, same)
+        self.assertEqual(len(same['copies']), 2)
+
+        # GET /api/projects/status works too
+        via_get = p.get('/api/projects/status', {'project': [pid]})
+        self.assertTrue(via_get['ok'] and via_get['same_commit'] is True)
+
+        # Laptop has uncommitted work -> same_commit is False
+        status_replies['laptop'] = dict(status_replies['laptop'], dirty=True, unstaged=2)
+        diff = p.post('/api/projects', {'op': 'status', 'project': pid})
+        self.assertIs(diff['same_commit'], False)
+
+        # Laptop goes offline -> known=False and same_commit is None (never guessed as clean/matching)
+        states['laptop'] = {'online': False, 'features': ['projects', 'workspace_snap']}
+        off = p.post('/api/projects', {'op': 'status', 'project': pid})
+        self.assertIsNone(off['same_commit'])
+        lap = next(c for c in off['copies'] if c['machine'] == 'laptop')
+        self.assertFalse(lap['known'])
+        self.assertIn('offline', lap['reason'].lower())
+
+
 if __name__ == '__main__':
     unittest.main()

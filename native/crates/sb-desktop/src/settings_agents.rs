@@ -74,13 +74,12 @@ pub(crate) fn agent_row(m: &sb_core::Machine, agent: Agent) -> Option<AgentRow> 
             && a.auth.as_deref() != Some("api_key")
             && a.endpoint.is_none()
     };
-    // Codex on Windows is for a terminal there: an account of Switchboard's is only for chats, which it can't start there yet.
-    let no_chats = agent == Agent::Codex && m.os.as_deref() == Some("windows");
+    let no_chats = agent == Agent::Codex && m.needs_windows_codex_update();
     let here = !no_chats && (s.slow() || !matches!(run, Some((Op::Install, _))));
     let sign_in = m.accounts.iter().filter(out).filter(|_| here).map(|a| (a.id.clone(), a.name.clone())).collect();
     let line = if no_chats && s.state.as_deref() != Some("unsupported") {
         format!(
-            "{} You can use Codex in a Windows terminal. Switchboard can't start Codex chats on Windows yet.",
+            "{} You can use Codex in a Windows terminal. Update Switchboard on that Windows computer to run Codex chats.",
             s.line()
         )
     } else {

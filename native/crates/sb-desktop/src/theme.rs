@@ -32,9 +32,99 @@ impl Mode {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Season {
+    Spring,
+    Summer,
+    Autumn,
+    Winter,
+}
+
+impl Season {
+    pub const ALL: [Season; 4] = [Season::Spring, Season::Summer, Season::Autumn, Season::Winter];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Season::Spring => "spring",
+            Season::Summer => "summer",
+            Season::Autumn => "autumn",
+            Season::Winter => "winter",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Season::Spring => "Spring",
+            Season::Summer => "Summer",
+            Season::Autumn => "Autumn",
+            Season::Winter => "Winter",
+        }
+    }
+
+    /// Meteorological season from 0-indexed month (0 = Jan .. 11 = Dec). Flipped by 6 months in the southern hemisphere.
+    pub fn from_month(month: u32, south: bool) -> Season {
+        let m = if south { (month + 6) % 12 } else { month % 12 };
+        match m {
+            11 | 0 | 1 => Season::Winter,
+            2..=4 => Season::Spring,
+            5..=7 => Season::Summer,
+            _ => Season::Autumn,
+        }
+    }
+
+    pub fn to_scene(self) -> sb_scene::harbor::Season {
+        match self {
+            Season::Spring => sb_scene::harbor::Season::Spring,
+            Season::Summer => sb_scene::harbor::Season::Summer,
+            Season::Autumn => sb_scene::harbor::Season::Autumn,
+            Season::Winter => sb_scene::harbor::Season::Winter,
+        }
+    }
+}
+
+/// Seasonal theme preference (#506): Off by default, Automatic by calendar date, or one fixed season.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SeasonPref {
+    #[default]
+    Off,
+    Auto,
+    Fixed(Season),
+}
+
+impl SeasonPref {
+    pub fn parse(s: Option<&str>) -> SeasonPref {
+        match s {
+            Some("auto") => SeasonPref::Auto,
+            Some("spring") => SeasonPref::Fixed(Season::Spring),
+            Some("summer") => SeasonPref::Fixed(Season::Summer),
+            Some("autumn") => SeasonPref::Fixed(Season::Autumn),
+            Some("winter") => SeasonPref::Fixed(Season::Winter),
+            _ => SeasonPref::Off,
+        }
+    }
+
+    pub fn key(self) -> Option<&'static str> {
+        match self {
+            SeasonPref::Off => None,
+            SeasonPref::Auto => Some("auto"),
+            SeasonPref::Fixed(s) => Some(s.key()),
+        }
+    }
+
+    /// Active season for the given 0-indexed month and hemisphere. None when Off.
+    pub fn resolve(self, month: u32, south: bool) -> Option<Season> {
+        match self {
+            SeasonPref::Off => None,
+            SeasonPref::Auto => Some(Season::from_month(month, south)),
+            SeasonPref::Fixed(s) => Some(s),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
     pub dark: bool,
+    pub season: Option<Season>,
     pub bg: Hsla,
     pub bg2: Hsla,
     pub panel: Hsla,
@@ -83,6 +173,7 @@ impl Theme {
     pub fn dark() -> Theme {
         Theme {
             dark: true,
+            season: None,
             bg: c(0x121416),
             bg2: c(0x121416),
             panel: c(0x1D2125),
@@ -123,6 +214,7 @@ impl Theme {
     pub fn light() -> Theme {
         Theme {
             dark: false,
+            season: None,
             bg: c(0xF4F5F5),
             bg2: c(0xF4F5F5),
             panel: c(0xFFFFFF),
@@ -158,6 +250,48 @@ impl Theme {
             shadow_y: 18.,
             shadow_blur: 50.,
         }
+    }
+
+    /// Calm, readable seasonal tint layered onto Light or Dark (#506). Returns the base theme untouched when `season`
+    /// is None (off by default, zero extra memory or allocations). Every text/surface pair keeps >= 4.5:1 contrast.
+    pub fn for_look(dark: bool, season: Option<Season>) -> Theme {
+        let mut t = if dark { Theme::dark() } else { Theme::light() };
+        let Some(s) = season else { return t };
+        t.season = Some(s);
+        // Subtle tint toward a calm seasonal hue while keeping surfaces neutral and readable.
+        let (tint, accent_dark, accent_light, on_dark) = match s {
+            Season::Spring => (c(0x63B387), c(0x47CFA0), c(0x137A5A), c(0x06241B)),
+            Season::Summer => (c(0x52A8D8), c(0x3CC7C2), c(0x0C7480), c(0x072624)),
+            Season::Autumn => (c(0xC88A4B), c(0xE0A352), c(0x9A5812), c(0x241505)),
+            Season::Winter => (c(0x7EA8D8), c(0x68B9E8), c(0x1C659A), c(0x071C2B)),
+        };
+        let (bg_k, panel_k, line_k) = if dark { (0.045, 0.03, 0.05) } else { (0.045, 0.015, 0.06) };
+        t.bg = mix(t.bg, tint, bg_k);
+        t.bg2 = mix(t.bg2, tint, bg_k);
+        t.panel = mix(t.panel, tint, panel_k);
+        t.panel2 = mix(t.panel2, tint, panel_k);
+        t.panel3 = mix(t.panel3, tint, bg_k);
+        t.line = mix(t.line, tint, line_k);
+        t.line2 = mix(t.line2, tint, line_k);
+        t.rule = mix(t.rule, tint, line_k);
+        t.chip_bg = mix(t.chip_bg, tint, bg_k);
+        // Keep quiet text (dim, faint) strictly >= 4.5:1 on tinted surfaces in both light and dark.
+        if dark {
+            t.faint = mix(t.faint, t.ink, 0.06);
+        } else {
+            t.dim = mix(t.dim, t.ink, 0.08);
+            t.faint = mix(t.faint, t.ink, 0.14);
+        }
+        if dark {
+            t.accent = accent_dark;
+            t.on_accent = on_dark;
+            t.sel = accent_dark.alpha(0.14);
+        } else {
+            t.accent = accent_light;
+            t.on_accent = c(0xFFFFFF);
+            t.sel = accent_light.alpha(0.11);
+        }
+        t
     }
 
     pub fn get(cx: &App) -> Theme {
@@ -267,6 +401,11 @@ pub fn sync_native(mode: Mode, cx: &App) {
     }
 }
 
+/// Active season from the saved settings and current local calendar month. None when off (default).
+pub fn active_season(settings: &crate::state::Settings, now: f64) -> Option<Season> {
+    SeasonPref::parse(settings.season_theme.as_deref()).resolve(sb_core::fmt::month(now), settings.south_hemisphere)
+}
+
 /// Saves the app's look (System follows the window's appearance) and repaints every window.
 pub fn set_mode(mode: Mode, window: &gpui::Window, cx: &mut App) {
     save_look(cx, |s| s.theme = mode.name().map(str::to_string));
@@ -278,7 +417,35 @@ pub fn set_mode(mode: Mode, window: &gpui::Window, cx: &mut App) {
             matches!(window.appearance(), gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark)
         }
     };
-    (if dark { Theme::dark() } else { Theme::light() }).install(cx);
+    let season = active_season(&crate::state::app(cx).read(cx).settings, crate::state::AppState::now());
+    Theme::for_look(dark, season).install(cx);
+    cx.refresh_windows();
+}
+
+/// Saves the seasonal theme choice (Off, Auto, or a fixed season) and repaints every window.
+pub fn set_season(pref: SeasonPref, window: &gpui::Window, cx: &mut App) {
+    save_look_here(cx, |s| s.season_theme = pref.key().map(str::to_string));
+    reinstall_current(window, cx);
+}
+
+/// Saves Northern vs Southern hemisphere for Automatic seasonal themes and repaints every window.
+pub fn set_hemisphere(south: bool, window: &gpui::Window, cx: &mut App) {
+    save_look_here(cx, |s| s.south_hemisphere = south);
+    reinstall_current(window, cx);
+}
+
+fn reinstall_current(window: &gpui::Window, cx: &mut App) {
+    let app = crate::state::app(cx).read(cx);
+    let mode = Mode::parse(app.settings.theme.as_deref());
+    let dark = match mode {
+        Mode::Dark => true,
+        Mode::Light => false,
+        Mode::System => {
+            matches!(window.appearance(), gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark)
+        }
+    };
+    let season = active_season(&app.settings, crate::state::AppState::now());
+    Theme::for_look(dark, season).install(cx);
     cx.refresh_windows();
 }
 
@@ -319,10 +486,56 @@ pub fn mix(a: Hsla, b: Hsla, t: f32) -> Hsla {
 mod tests {
     use super::*;
 
+    fn rel_lum(h: Hsla) -> f32 {
+        let rgb = h.to_rgb();
+        let lin = |v: f32| if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        0.2126 * lin(rgb.r) + 0.7152 * lin(rgb.g) + 0.0722 * lin(rgb.b)
+    }
+
+    fn contrast(a: Hsla, b: Hsla) -> f32 {
+        let (l1, l2) = (rel_lum(a), rel_lum(b));
+        (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+    }
+
     #[test]
     fn the_mac_frame_follows_the_app_when_it_is_set_and_the_system_when_it_is_not() {
         assert_eq!(native_look(Mode::Dark), Some(gpui::WindowAppearance::Dark));
         assert_eq!(native_look(Mode::Light), Some(gpui::WindowAppearance::Light));
         assert_eq!(native_look(Mode::System), None, "System: the Mac keeps following its own setting");
+    }
+
+    #[test]
+    fn seasonal_themes_default_off_and_flip_for_southern_hemisphere() {
+        assert_eq!(SeasonPref::parse(None), SeasonPref::Off);
+        assert_eq!(SeasonPref::Off.resolve(0, false), None);
+        // Northern hemisphere: Dec/Jan/Feb = Winter, Mar/Apr/May = Spring, Jun/Jul/Aug = Summer, Sep/Oct/Nov = Autumn
+        let north: Vec<Season> = (0..12).map(|m| Season::from_month(m, false)).collect();
+        let south: Vec<Season> = (0..12).map(|m| Season::from_month(m, true)).collect();
+        assert_eq!(north[0], Season::Winter);
+        assert_eq!(north[3], Season::Spring);
+        assert_eq!(north[6], Season::Summer);
+        assert_eq!(north[9], Season::Autumn);
+        for m in 0..12 {
+            assert_eq!(south[m], north[(m + 6) % 12], "month {m} flips by 6 months in the southern hemisphere");
+        }
+        // Off returns exact base theme with zero seasonal tint
+        let base_d = Theme::dark();
+        let off_d = Theme::for_look(true, None);
+        assert_eq!((base_d.bg, base_d.accent, off_d.season), (off_d.bg, off_d.accent, None));
+    }
+
+    #[test]
+    fn every_seasonal_theme_keeps_text_contrast_readable() {
+        for dark in [false, true] {
+            for s in Season::ALL {
+                let t = Theme::for_look(dark, Some(s));
+                for (sname, surf) in [("bg", t.bg), ("panel", t.panel), ("panel3", t.panel3)] {
+                    for (tname, ink) in [("ink", t.ink), ("ink2", t.ink2), ("dim", t.dim), ("faint", t.faint)] {
+                        let ratio = contrast(ink, surf);
+                        assert!(ratio >= 4.5, "low contrast {ratio:.2} for {tname} on {sname} in {s:?} (dark={dark})");
+                    }
+                }
+            }
+        }
     }
 }

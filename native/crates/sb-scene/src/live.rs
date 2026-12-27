@@ -275,6 +275,8 @@ pub struct Live {
     pitch: Spring,
     beam_on: Spring,
     hour: Spring,
+    spring: Spring,
+    autumn: Spring,
     winter: Spring,
     /// The chat the beam points at.
     first: Option<u32>,
@@ -307,6 +309,8 @@ impl Default for Live {
             pitch: Spring::new(-0.1, 9., 1.),
             beam_on: one(14.),
             hour: one(2.6),
+            spring: one(5.),
+            autumn: one(5.),
             winter: one(5.),
             first: None,
             focus: None,
@@ -407,6 +411,8 @@ impl Live {
             g.new |= g2.new;
         }
         g.to(&mut self.hour, h.hour.clamp(0., 1.), 0.);
+        g.to(&mut self.spring, yes(h.season == Season::Spring), 0.);
+        g.to(&mut self.autumn, yes(h.season == Season::Autumn), 0.);
         g.to(&mut self.winter, yes(h.season == Season::Winter), 0.);
         g.to(&mut self.beam_on, yes(self.isles.get(self.from).is_some_and(|l| l.online)), 0.);
 
@@ -528,7 +534,15 @@ impl Live {
     }
 
     fn springs(&mut self) -> impl Iterator<Item = &mut Spring> {
-        let sky = [&mut self.yaw, &mut self.pitch, &mut self.beam_on, &mut self.hour, &mut self.winter];
+        let sky = [
+            &mut self.yaw,
+            &mut self.pitch,
+            &mut self.beam_on,
+            &mut self.hour,
+            &mut self.spring,
+            &mut self.autumn,
+            &mut self.winter,
+        ];
         let isles = self.isles.iter_mut().flat_map(|l| {
             let panes = l.light.panes.iter_mut().map(|p| &mut p.on);
             [&mut l.light.lamp, &mut l.light.bulb.on, &mut l.hot].into_iter().chain(panes)
@@ -552,7 +566,7 @@ impl Live {
     }
 
     fn look(&self) -> Look {
-        Look::at(self.hour.v, self.winter.v)
+        Look::at_seasons(self.hour.v, self.spring.v, self.autumn.v, self.winter.v)
     }
 
     /// How strong the big beam is: faint by day, so it doesn't bleach the water and the ships, and full when it's dark.

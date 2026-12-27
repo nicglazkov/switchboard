@@ -1,8 +1,9 @@
 [Desktop Entry]
 Type=Application
 Name=Switchboard
-Comment=The Claude Code chats from all your computers on one board
-Exec=switchboard-app
+Comment=Manage agent chats across your computers
+Exec=switchboard-app %u
+MimeType=x-scheme-handler/switchboard;
 Icon=switchboard
 Terminal=false
 Categories=Development;Utility;

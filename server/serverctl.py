@@ -14,6 +14,7 @@ SHA-256 is the one in the signed list.
 import hashlib, json, os, platform, re, shutil, socket, subprocess, sys, threading, time, urllib.request
 from pathlib import Path
 
+import winhome
 import durable
 import logfile
 import ports
@@ -135,6 +136,8 @@ def stuck(m=None):
     """What keeps this server from restarting itself, as one word: "windows", "checkout", or "command" (the
     switchboard command is not where the installer puts it). None when it can."""
     m = m or mode()
+    if m == 'windows' and sys.platform == 'win32' and winhome.installed(HERE, os.environ):
+        return None
     if m in ('windows', 'checkout'):
         return m
     return None if (BIN / 'switchboard').is_file() else 'command'
@@ -143,7 +146,7 @@ def stuck(m=None):
 def why_not(m=None):
     """Why this server can't restart or update itself from the app, or None when it can. Said in Settings > Server,
     so the words are about updating; keys.by_hand has the ones for a change of mode."""
-    return {'windows': 'On Windows, run the server installer again to update it.',
+    return {'windows': 'On Windows, only the standard installation with sign-in tasks supports these controls.',
             'checkout': 'This server runs from a copy of the code, so update it there (git pull) and start it again.',
             'command': "The switchboard command isn't in ~/.local/bin, so run the install line on the server once.",
             }.get(stuck(m))
@@ -237,6 +240,10 @@ def info(state, latest=None, now=None, keys=None):
         'install_line': f'curl -fsSL https://github.com/{releases_mod.repo() or releases_mod.REPO}'
                         f'/releases/latest/download/get-server.sh | bash',
     }
+    if m == 'windows' and not why:
+        out['start_at_login'] = winhome.login()
+        if out['start_at_login'] is None:
+            out.update(can_manage=False, why_not='Could not verify the Windows sign-in tasks. Check Task Scheduler.')
     if latest:
         out['latest'] = latest
     return out
@@ -290,6 +297,12 @@ def logs(part, lines=200):
 
 def detach(argv, name, log_to=None):
     """Runs argv apart from this server, so stopping the server's service does not stop it too."""
+    if sys.platform == 'win32':
+        # Do not inherit the task's process group, pipes, or working directory.
+        with open(log_to or os.devnull, 'ab') as out:
+            subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                             cwd=str(HOME), close_fds=True, creationflags=0x01000208)
+        return
     env = dict(os.environ, PATH=f"{BIN}:{os.environ.get('PATH') or '/usr/bin:/bin'}")
     if mode() == 'systemd' and shutil.which('systemd-run'):
         unit = f'{name}-{int(time.time())}'
@@ -312,6 +325,13 @@ def restart():
     if why:
         raise PermissionError(why)
     # A beat first, so this answer reaches the app before the server goes.
+    if sys.platform == 'win32':
+        base = winhome.installed(HERE, os.environ)
+        if not base or winhome.login() is None:
+            raise PermissionError('Check the Windows sign-in tasks before restarting.')
+        detach(winhome.shell() + ['-Command', 'Start-Sleep 1; & (Join-Path $env:LOCALAPPDATA "Switchboard\\switchboard.ps1") restart'],
+               'switchboard-restart')
+        return {'ok': True}
     detach(['/bin/sh', '-c', f'sleep 1; exec "{BIN / "switchboard"}" restart'], 'switchboard-restart')
     return {'ok': True}
 
@@ -380,7 +400,15 @@ def start_update(state, want, sha, busy_ok=False, now=None):
                     '--dir', str(d), '--url', releases_mod.asset(r, want, KIT), '--list', releases_mod.asset(r, want, 'latest.json')]
             for k in keys:
                 argv += ['--key', k]
-            if not (BIN / 'switchboard-hub').is_file():
+            if sys.platform == 'win32':
+                login = winhome.login()
+                if login is None:
+                    raise RuntimeError('Could not verify the Windows sign-in tasks.')
+                if not login:
+                    argv.append('--no-logon')
+                if not hub_installed():
+                    argv.append('--no-hub')
+            elif not (BIN / 'switchboard-hub').is_file():
                 argv.append('--no-hub')
             detach(argv, 'switchboard-update', log_to=d / 'update.log')
         except BaseException as e:  # it never started: nothing is left that says an update is running

@@ -37,6 +37,7 @@ actions!(
         Fresh,
         Resume,
         Continue,
+        QuickChat,
         NewSession,
         TogglePalette,
         Escape,
@@ -69,6 +70,7 @@ actions!(
         ToggleHarbor,
         SwitchModel,
         WhatForMe,
+        ToggleVoice,
         ToFirst,
         ToLast,
         TurnLeft,
@@ -94,6 +96,7 @@ pub fn bind_keys(cx: &mut App) {
     let (fy, fl) = (Some("ForYou"), Some("ForYouLine"));
     cx.bind_keys([
         // Before the plain "n": the Mac's File menu shows an action's first binding beside it.
+        KeyBinding::new("secondary-shift-j", QuickChat, b),
         KeyBinding::new("secondary-n", NewSession, b),
         KeyBinding::new("j", Next, l),
         KeyBinding::new("down", Next, k),
@@ -173,6 +176,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("tab", FocusNext, Some("ModelSwitch > Input")),
         KeyBinding::new("shift-tab", FocusPrev, Some("ModelSwitch > Input")),
         KeyBinding::new("secondary-enter", StartNew, Some("ModelSwitch > Input")),
+        KeyBinding::new("f6", ToggleVoice, Some("voice6")),
+        KeyBinding::new("f7", ToggleVoice, Some("voice7")),
+        KeyBinding::new("f8", ToggleVoice, Some("voice8")),
         // What the agents need from you: a chat's list, or every chat's on the board.
         KeyBinding::new("secondary-shift-y", WhatForMe, b),
         KeyBinding::new("secondary-shift-y", WhatForMe, Some("TermWindow")),
@@ -250,7 +256,7 @@ pub fn request_quit(cx: &mut App) {
 /// while a local terminal runs a program. Call it once the click is done with its window (deferred).
 pub fn request_close(w: gpui::AnyWindowHandle, cx: &mut App) {
     if let Some(board) = w.downcast::<BoardView>()
-        && board.update(cx, |v, window, cx| v.solo.is_none() && v.ask_before_quit(window, cx)).unwrap_or(false)
+        && board.update(cx, |v, window, cx| v.solo.is_none() && v.close_board(window, cx)).unwrap_or(false)
     {
         return;
     }
@@ -360,6 +366,9 @@ pub enum Overlay {
     },
     /// "This continues...": pick the older chat the selected one carries on from.
     Link(Entity<LinkSheet>),
+    Master(Entity<crate::master::Page>),
+    /// Prepare a computer for a project (#226).
+    Prep(Entity<crate::prep::PrepModal>),
 }
 
 impl Overlay {
@@ -534,6 +543,7 @@ pub struct BoardView {
     /// The inspector's Attach tool picker: which chat, what is checked, and where it stands.
     pub tools_pick: Option<crate::inspector::ToolsPick>,
     /// The right-click menu: which chat, and where the pointer was.
+    pub icon_for: Option<String>,
     pub menu: Option<(String, gpui::Point<gpui::Pixels>)>,
     pub confirm: Option<(String, Confirm)>,
     /// The confirm is the fix "Restart with Chrome" (not Start fresh).
@@ -553,9 +563,11 @@ pub struct BoardView {
     pub ask: Option<crate::askcard::AskForm>,
     /// The same for a request answered without the terminal (requests.rs).
     pub request: Option<crate::requests::RequestForm>,
+    pub voice: Entity<crate::voice::Voice>,
     /// What every chat needs from the person (#652).
     pub foryou: Entity<crate::foryou::ForYou>,
     pub waiting: Entity<crate::waiting::Waiting>,
+    pub limit_switch: Entity<crate::limit_switch::LimitSwitch>,
     pub ask_focus: bool,
     /// Chats whose reply from the card is on its way into their terminal: Send waits for it.
     pub ask_sending: std::collections::HashSet<String>,
@@ -571,6 +583,10 @@ pub struct BoardView {
     pub lanes_x: ScrollHandle,
     /// The details panel, the flags drawer and the notices tray: each wears the shared scrollbar.
     pub ins_scroll: ScrollHandle,
+    /// Project notes from other computers for the selected chat (#223, read-only): (chat key, result).
+    pub proj_notes: Option<(String, Option<Result<sb_core::project_notes::ApiProjectNotes, String>>)>,
+    /// Expanded note keys ("machine:agent:name") in the project notes card.
+    pub proj_notes_open: HashSet<String>,
     pub flags_scroll: ScrollHandle,
     pub tray_scroll: ScrollHandle,
     pub usage_scroll: ScrollHandle,
@@ -621,6 +637,9 @@ pub struct BoardView {
 
 impl BoardView {
     pub fn new(solo: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> BoardView {
+        if !cfg!(test) {
+            crate::acct_ui::ask_desktop(cx);
+        }
         let app = crate::state::app(cx);
         let focus = cx.focus_handle();
         let pal = cx.new(|cx| InputState::new(window, cx).placeholder(crate::palette::HINT));
@@ -631,6 +650,26 @@ impl BoardView {
         let join_field = cx.new(|cx| InputState::new(window, cx).placeholder("ABCD-EFGH, or the link"));
         let join_addr = cx.new(|cx| InputState::new(window, cx).placeholder("192.0.2.20:41641"));
         let mut subs = vec![
+            cx.observe_in(&app, window, |this, app, window, cx| {
+                if this.solo.is_some() {
+                    return;
+                }
+                let a = app.read(cx);
+                let now = AppState::now();
+                let sub_notify = a.sub_notify_on();
+                let count = a
+                    .snap
+                    .sessions()
+                    .into_iter()
+                    .filter(|s| {
+                        !s.stale && !a.is_hidden(&s.key) && s.needs_you(now) && (sub_notify || s.parent.is_none())
+                    })
+                    .count();
+                let title =
+                    if count > 0 { format!("({count}) Needs you · Switchboard") } else { "Switchboard".into() };
+                crate::status_item::show(a.settings.background_alerts.then_some(count));
+                window.set_window_title(&title);
+            }),
             cx.observe(&app, |this, app, cx| {
                 this.watch_frames();
                 if this.restore_due && app.read(cx).live {
@@ -707,6 +746,11 @@ impl BoardView {
                     this.open_terminal(key.clone(), *resume, cx);
                     window.activate_window();
                 }
+                AppEvent::OpenLimitSwitch { key } if this.solo.is_none() => {
+                    let k = key.clone();
+                    this.limit_switch.update(cx, |ls, cx| ls.show(k, window, cx));
+                    window.activate_window();
+                }
                 AppEvent::OpenJobTerm { job, machine, label, title } if this.solo.is_none() => {
                     this.open_job_terminal(job.clone(), machine.clone(), label.clone(), title.clone(), cx);
                     window.activate_window();
@@ -759,6 +803,7 @@ impl BoardView {
                     window.activate_window();
                 }
                 AppEvent::OpenTerm { .. }
+                | AppEvent::OpenLimitSwitch { .. }
                 | AppEvent::OpenAsleep(_)
                 | AppEvent::SendAsleep(_)
                 | AppEvent::OpenTalk { .. }
@@ -822,6 +867,7 @@ impl BoardView {
                         }
                     }
                 }
+                AppEvent::ModelRefused { .. } => {} // handled by the model panel
                 AppEvent::RelaunchCmd { key, command, error } => {
                     this.ask_relaunch_news(key, Some((command.clone(), error.clone())), cx);
                     this.flags_need_terminal(key, command.clone(), error.clone(), cx);
@@ -887,7 +933,10 @@ impl BoardView {
             crate::wake::watch(window),
             // In front again: frames flowing. The terminals need no nudge: the hub keeps their screens (Redraw, Cmd+Shift+R,
             // sends one again by hand).
-            cx.observe_window_activation(window, |_, window, cx| {
+            cx.observe_window_activation(window, |this: &mut BoardView, window, cx| {
+                if !window.is_window_active() {
+                    this.voice.update(cx, |voice, cx| voice.close(cx));
+                }
                 if window.is_window_active() {
                     crate::wake::soon(window, cx);
                     crate::provider_icons::look(cx);
@@ -935,7 +984,7 @@ impl BoardView {
             // The window's own close button: it asks first while a local terminal runs a program.
             let me = cx.weak_entity();
             window.on_window_should_close(cx, move |window, cx| {
-                me.update(cx, |this, cx| !this.ask_before_quit(window, cx)).unwrap_or(true)
+                me.update(cx, |this, cx| !this.close_board(window, cx)).unwrap_or(true)
             });
             // Quit or closed within that half second: the new frame is still written.
             subs.push(cx.on_app_quit(|this, cx| {
@@ -960,12 +1009,16 @@ impl BoardView {
         window.focus(&focus, cx);
         let shot = std::env::var("SB_SHOT").ok().filter(|s| !s.is_empty() && solo.is_none());
         let hist = crate::history::Hist::new(window, cx);
+        let voice = cx.new(|_| crate::voice::Voice::new(app.clone()));
+        subs.push(cx.observe(&voice, |_, _, cx| cx.notify()));
         let foryou = cx.new(|cx| crate::foryou::ForYou::new(app.clone(), cx));
         foryou.update(cx, |f, _| f.set(Some(crate::foryou::Scope::All), None));
         // (while its list is open, the board's letters are off)
         subs.push(cx.observe(&foryou, |_, _, cx| cx.notify()));
         let waiting = cx.new(|cx| crate::waiting::Waiting::new(app.clone(), cx));
         subs.push(cx.observe(&waiting, |_, _, cx| cx.notify()));
+        let limit_switch = cx.new(|cx| crate::limit_switch::LimitSwitch::new(app.clone(), cx));
+        subs.push(cx.observe(&limit_switch, |_, _, cx| cx.notify()));
         subs.push(cx.subscribe(&foryou, |v: &mut BoardView, _, ev: &crate::foryou::SendAsleep, cx| {
             v.send_asleep(ev.0.clone(), cx)
         }));
@@ -1048,6 +1101,7 @@ impl BoardView {
             how_open: false,
             cont_open: None,
             tools_pick: None,
+            icon_for: None,
             menu: None,
             confirm: None,
             confirm_chrome: false,
@@ -1059,8 +1113,10 @@ impl BoardView {
             ask: None,
             request: None,
             ask_focus: false,
+            voice,
             foryou,
             waiting,
+            limit_switch,
             ask_sending: Default::default(),
             chrome_pending: None,
             hint: None,
@@ -1070,6 +1126,8 @@ impl BoardView {
             board_scroll: ScrollHandle::new(),
             lanes_x: ScrollHandle::new(),
             ins_scroll: ScrollHandle::new(),
+            proj_notes: None,
+            proj_notes_open: HashSet::new(),
             flags_scroll: ScrollHandle::new(),
             tray_scroll: ScrollHandle::new(),
             usage_scroll: ScrollHandle::new(),
@@ -1115,7 +1173,10 @@ impl BoardView {
                 capture_when_ready(out.into(), window, cx);
             }
             if v.shot.is_none() && std::env::var("SB_SIZE").is_err() {
-                v.restore_due = true;
+                if !cfg!(test) && v.app.read(cx).settings.setup_progress.is_some() {
+                    v.resume_setup(cx);
+                }
+                v.restore_due = v.setup.is_none();
                 cx.spawn(async move |this, cx| {
                     // Right away when the saved snapshot knows the tabs' chats: the server may take a while to answer
                     // (or be away), and the tabs must not wait for it.
@@ -1152,8 +1213,11 @@ impl BoardView {
             Mode::Light => false,
             Mode::System => matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark),
         };
-        let t = if dark { Theme::dark() } else { Theme::light() };
-        if cx.try_global::<Theme>().map(|x| x.dark) != Some(dark) {
+        let scale = self.app.read(cx).settings.ui_text_scale.unwrap_or(1.0).clamp(1.0, 1.5);
+        window.set_rem_size(px(16. * scale));
+        let season = crate::theme::active_season(&self.app.read(cx).settings, AppState::now());
+        let t = Theme::for_look(dark, season);
+        if cx.try_global::<Theme>().map(|x| (x.dark, x.season)) != Some((dark, season)) {
             t.install(cx);
             cx.refresh_windows();
         }
@@ -1238,6 +1302,16 @@ impl BoardView {
         }
         self.harbor_pick(key.as_ref());
         self.sub_list_follow(key.as_deref(), cx);
+        if let Some(k) = &key {
+            let need = self.proj_notes.as_ref().is_none_or(|(pk, _)| pk != k);
+            if need
+                && let Some(s) = self.app.read(cx).snap.session(k).cloned()
+                && (!s.project.is_empty() || !s.folder.is_empty())
+                && self.app.read(cx).snap.machines.len() > 1
+            {
+                self.load_project_notes(k.clone(), s.machine, s.sid, cx);
+            }
+        }
         self.sel = key;
         cx.notify();
     }
@@ -1354,7 +1428,7 @@ impl BoardView {
         }
         match &self.overlay {
             Overlay::Palette => return self.pal_run(self.pal_idx, window, cx),
-            Overlay::New(_) | Overlay::Link(_) => return,
+            Overlay::New(_) | Overlay::Link(_) | Overlay::Master(_) | Overlay::Prep(_) => return,
             _ => {}
         }
         // Setup shows: Enter is for its page, never for the board behind it.
@@ -1532,8 +1606,19 @@ impl BoardView {
         cx.notify();
     }
 
-    fn on_close_window(&mut self, _: &CloseWindow, window: &mut Window, _: &mut Context<Self>) {
-        window.remove_window();
+    // Keep the board and all its subscriptions alive. Explicit Quit still asks about running shells.
+    fn close_board(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.solo.is_none() && self.app.read(cx).settings.background_alerts {
+            window.minimize_window();
+            return true;
+        }
+        self.ask_before_quit(window, cx)
+    }
+
+    fn on_close_window(&mut self, _: &CloseWindow, window: &mut Window, cx: &mut Context<Self>) {
+        if self.solo.is_some() || !self.close_board(window, cx) {
+            window.remove_window();
+        }
     }
 
     /// Cmd+W closes what is on top: an open sheet or the palette, then the floating sheet, then the terminal tab
@@ -1557,7 +1642,7 @@ impl BoardView {
             self.hint_close(cx);
         } else {
             self.close_hint = None;
-            if !self.ask_before_quit(window, cx) {
+            if !self.close_board(window, cx) {
                 window.remove_window();
             }
         }
@@ -1754,7 +1839,7 @@ impl BoardView {
         self.add_tab(tab, cx);
     }
 
-    fn add_tab(&mut self, tab: Entity<TermTab>, cx: &mut Context<Self>) {
+    pub(crate) fn add_tab(&mut self, tab: Entity<TermTab>, cx: &mut Context<Self>) {
         self.watch_tab(&tab, cx);
         self.tabs.push(tab);
         self.set_tab(self.tabs.len(), cx);
@@ -2293,6 +2378,52 @@ impl BoardView {
         }
     }
 
+    pub fn open_master(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.plan_open = false;
+        self.cont_open = None;
+        window.focus(&self.focus, cx);
+        let app = self.app.clone();
+        let page = cx.new(|cx| crate::master::Page::new(app, id, window, cx));
+        self.sheet_sub = Some(cx.subscribe_in(&page, window, |this, _, event: &crate::master::Event, window, cx| {
+            this.close_overlay(window, cx);
+            if let crate::master::Event::Chat(key, title) = event {
+                if this.app.read(cx).snap.session(key).is_some() || this.tab_for(key, cx).is_some() {
+                    this.open_terminal(key.clone(), false, cx);
+                } else if let Some((m, sid)) = key.split_once(':') {
+                    let label = this.app.read(cx).snap.machine(m).map_or_else(|| m.to_string(), |m| m.label.clone());
+                    let start = Start::Worker { machine: m.into(), sid: sid.into(), label, title: title.clone() };
+                    let tab = cx.new(|cx| TermTab::new(start, cx));
+                    this.add_tab(tab, cx);
+                }
+            }
+        }));
+        self.overlay = Overlay::Master(page);
+        cx.notify();
+    }
+
+    /// Prepare a computer for a project (#226): read-only inspection first, explicit approval before running.
+    pub fn open_prep(
+        &mut self,
+        machine: String,
+        folder: String,
+        project: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.plan_open = false;
+        self.menu = None;
+        self.cont_open = None;
+        let app = self.app.clone();
+        let modal = cx.new(|cx| crate::prep::PrepModal::new(app, machine, folder, project, cx));
+        let sub = cx.subscribe_in(&modal, window, |this, _, ev: &crate::prep::PrepEvent, window, cx| match ev {
+            crate::prep::PrepEvent::Close => this.close_overlay(window, cx),
+        });
+        self.sheet_sub = Some(sub);
+        self.overlay = Overlay::Prep(modal);
+        cx.notify();
+    }
+
     /// "This continues..." for the chat at `key`.
     pub fn open_link(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.app.read(cx).snap.session(&key).is_none() {
@@ -2395,7 +2526,8 @@ impl BoardView {
             drawer: self.flags.is_some()
                 || self.type_open
                 || self.foryou.read(cx).is_open()
-                || self.waiting.read(cx).is_open(),
+                || self.waiting.read(cx).is_open()
+                || self.limit_switch.read(cx).is_open(),
             asking: self.setup.is_some() || app.trust_ask.is_some() || app.busy_ask.is_some() || app.move_ask.is_some(),
             float: self.float.is_some(),
             machines: !app.snap.machines.is_empty(),
@@ -2407,6 +2539,7 @@ impl BoardView {
     fn key_context(&self, cx: &App) -> gpui::KeyContext {
         let mut kc = gpui::KeyContext::new_with_defaults();
         kc.add("Board");
+        kc.add(self.voice.read(cx).key(cx));
         let s = self.key_state(cx);
         if nav_keys_ok(&s) {
             kc.add("keys");
@@ -2692,6 +2825,7 @@ impl BoardView {
                                 to: "studio".into(),
                                 when: None,
                                 mode: None,
+                                carry_work: false,
                                 request_id: "req1".into(),
                             },
                         });
@@ -3485,6 +3619,9 @@ impl Render for BoardView {
                 sw.update(cx, |s, cx| s.toggle(window, cx));
             }))
             .on_action(cx.listener(|this, _: &crate::find::FindInChat, window, cx| this.find_in_front(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleVoice, _, cx| {
+                this.voice.update(cx, |voice, cx| voice.toggle(cx));
+            }))
             .on_action(cx.listener(|this, _: &WhatForMe, window, cx| {
                 let list = match this.tab.checked_sub(1).and_then(|i| this.tabs.get(i)) {
                     Some(tb) => tb.read(cx).for_you(cx),
@@ -3505,6 +3642,13 @@ impl Render for BoardView {
             .on_action(cx.listener(Self::on_fresh))
             .on_action(cx.listener(Self::on_resume))
             .on_action(cx.listener(Self::on_continue))
+            .on_action(cx.listener(|v, _: &QuickChat, window, cx| {
+                if v.setup.is_none() && v.overlay.is_none() {
+                    v.set_tab(0, cx);
+                    v.main = Main::Board;
+                    v.open_quick(window, cx);
+                }
+            }))
             .on_action(cx.listener(Self::on_new))
             .on_action(cx.listener(Self::on_palette))
             .on_action(cx.listener(Self::on_start_new))
@@ -3632,6 +3776,14 @@ impl Render for BoardView {
             None if self.pier.view.is_some() => {
                 root.child(self.harbor_screen(&c, self.sub_bar(&c, g))).child(self.statusbar(&c, w))
             }
+            None if self.pier.quick.is_some()
+                || (c.app.snap.sessions().is_empty()
+                    && self.solo.is_none()
+                    && !c.app.snap.machines.is_empty()
+                    && panel.is_none()) =>
+            {
+                root.child(self.quick_page(&c))
+            }
             None => root
                 .child(div().flex_1().min_h_0().flex().flex_col().child(self.board_area(&c, g, w, tail, panel)))
                 .child(self.statusbar(&c, w)),
@@ -3666,6 +3818,8 @@ impl Render for BoardView {
             Overlay::None => {}
             Overlay::Palette => root = root.child(self.palette(&c, w, h)),
             Overlay::New(sheet) => root = root.child(self.scrim(&c, sheet.clone().into_any_element(), 860.)),
+            Overlay::Master(page) => root = root.child(self.scrim(&c, page.clone().into_any_element(), 880.)),
+            Overlay::Prep(modal) => root = root.child(self.scrim(&c, modal.clone().into_any_element(), 620.)),
             Overlay::Link(sheet) => root = root.child(self.scrim(&c, sheet.clone().into_any_element(), 580.)),
             Overlay::Archive { tab, key } => {
                 let body = self.archive(&c, *tab, key.clone(), h);
@@ -3703,11 +3857,12 @@ impl Render for BoardView {
         let corner_right = beside.min(w - CORNER_W - 12.).max(12.);
         root = root.child(self.corner(&c, corner_right));
         root = root.children(self.notices_popover(&c));
+        root = root.child(self.limit_switch.clone());
         // Linux, when the window draws its own frame: the edges it is resized by, over everything.
         if let Decorations::Client { tiling } = decorations {
             root = root.children(crate::frame::edges(tiling));
         }
-        root
+        root.child(self.voice.clone())
     }
 }
 
@@ -3987,7 +4142,69 @@ impl BoardView {
                             card
                         }
                     }))
-                    .children(p.lost.first().map(|note| {
+                    .children(p.work.as_ref().filter(|w| w.supported).map(|w| {
+                        let on = ask.carry_work;
+                        if w.can_carry {
+                            let mut sub = format!(
+                                "Copies your branch, uncommitted edits and new files into a new worktree on {}. Neither folder is overwritten. {}",
+                                ask.dst_label,
+                                w.counts_line()
+                            );
+                            if !w.excluded_secrets.is_empty() {
+                                sub.push_str(&format!(
+                                    " Kept on {} (secrets): {}.",
+                                    ask.src_label,
+                                    w.excluded_secrets.join(", ")
+                                ));
+                            }
+                            div()
+                                .id("mv-carry-work")
+                                .mt(px(2.))
+                                .p(px(11.))
+                                .rounded(px(ui::R_CTRL))
+                                .border_1()
+                                .border_color(if on { t.accent } else { t.line2 })
+                                .bg(if on { t.accent.alpha(if t.dark { 0.14 } else { 0.08 }) } else { t.panel })
+                                .cursor_pointer()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.app.update(cx, |s, cx| s.toggle_move_work(cx));
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(t.ink)
+                                                .child("Bring uncommitted files along"),
+                                        )
+                                        .child(div().flex_1())
+                                        .when(on, |d| d.child(ui::icon("check", 13., t.accent))),
+                                )
+                                .child(
+                                    ui::wrap(sub)
+                                        .text_size(px(12.))
+                                        .line_height(relative(1.35))
+                                        .text_color(t.dim),
+                                )
+                                .into_any_element()
+                        } else {
+                            let why = w.reason.as_deref().unwrap_or("Uncommitted files stay on the first computer.");
+                            ui::wrap(format!("Uncommitted files stay on {}: {why}", ask.src_label))
+                                .pt(px(2.))
+                                .text_size(px(12.))
+                                .line_height(relative(1.35))
+                                .text_color(t.dim)
+                                .into_any_element()
+                        }
+                    }))
+                    .children((!ask.carry_work).then(|| p.lost.first()).flatten().map(|note| {
                         ui::wrap(note.clone())
                             .pt(px(2.))
                             .text_size(px(12.))
@@ -4140,7 +4357,7 @@ impl BoardView {
                 Leave::Group(gid) => self.close_group_now(&gid, cx),
                 Leave::Install { .. } => {} // it keeps going
                 Leave::Setup(to) => {
-                    self.drop_setup();
+                    self.discard_setup_choices(cx);
                     match to {
                         Go::Board => {}
                         Go::Tab(id) => {

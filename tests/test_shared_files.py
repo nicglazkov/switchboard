@@ -1,0 +1,346 @@
+"""Tests for #222: Instructions and settings shared across computers (helper + server)."""
+import json, os, sys, tempfile, unittest
+from pathlib import Path
+from tempfile import mkdtemp
+
+from tests.helpers import fresh_sb
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
+import fleet, server, syncfiles  # noqa: E402
+
+
+MACH = [
+    {'name': 'studio', 'label': 'Studio', 'target': 'me@studio'},
+    {'name': 'laptop', 'label': 'Laptop', 'target': 'me@laptop'},
+]
+
+
+class SecretScannerTest(unittest.TestCase):
+    def test_detects_real_looking_keys_and_allows_placeholders(self):
+        # Build synthetic test tokens dynamically so leak scanners don't mistake test fixtures for real secrets.
+        samples = [
+            ('sk-' + 'ant-' + 'api03-ABCDEFGH1234567890abcdef', 'Anthropic'),
+            ('sk-' + 'proj-ABCDEFGH1234567890abcdefghij', 'API key'),
+            ('gh' + 'p_' + 'A1b2C3d4E5f6G7h8I9j0K1l2', 'GitHub'),
+            ('AK' + 'IA' + 'IOSFODNN7EXAMPLE', 'AWS'),
+            ('-----BEGIN ' + 'OPENSSH PRIVATE KEY-----\nabc', 'private key'),
+            ('Authorization: Bearer ' + 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc', 'Bearer'),
+            ('api_key = "AbCdEfGh1234567890XyZ"', 'hardcoded'),
+        ]
+        for text, word in samples:
+            why = syncfiles.scan_secret(text)
+            self.assertIsNotNone(why, f'expected refusal for {word}')
+            self.assertIn(word.lower(), why.lower())
+
+        benign = [
+            '# My instructions\nAlways run tests before committing.\n',
+            'Set API_KEY=YOUR_API_KEY_HERE in your local shell.\n',
+            'Never commit secret_key = example_value_1234567890 to git.\n',
+            'Use token = xxxxxxxxxxxxxxxxxxxx as a placeholder.\n',
+        ]
+        for text in benign:
+            self.assertIsNone(syncfiles.scan_secret(text), f'unexpected refusal for {text!r}')
+
+
+class HelperSyncFilesTest(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(mkdtemp())
+        self.state = self.home / '.switchboard'
+        self.sb = fresh_sb(self.home)
+        self.sb.user_home = lambda: self.home
+        self.sb.claude_dir = lambda account='default': self.home / '.claude'
+        self.sb._codex_user_home = lambda: self.home / '.codex'
+        self.sb.paths = lambda: {'state': self.state}
+
+    def test_lists_only_allowlisted_files_and_refuses_secrets(self):
+        (self.home / '.claude' / 'rules' / 'sub').mkdir(parents=True)
+        (self.home / '.claude' / 'agents').mkdir(parents=True)
+        (self.home / '.claude' / 'hooks').mkdir(parents=True)
+        (self.home / '.codex').mkdir(parents=True)
+        (self.home / '.gemini').mkdir(parents=True)
+
+        (self.home / '.claude' / 'CLAUDE.md').write_text('# Global\nBe concise.\n', encoding='utf-8')
+        (self.home / '.claude' / 'rules' / 'style.md').write_text('Use plain words.\n', encoding='utf-8')
+        (self.home / '.claude' / 'rules' / 'sub' / 'git.md').write_text('No force push.\n', encoding='utf-8')
+        (self.home / '.claude' / 'agents' / 'Reviewer.md').write_text('Review carefully.\n', encoding='utf-8')
+        (self.home / '.codex' / 'AGENTS.md').write_text('# Codex rules\n', encoding='utf-8')
+        (self.home / '.gemini' / 'GEMINI.md').write_text('# Gemini rules\n', encoding='utf-8')
+        # Forbidden files that must NEVER appear in the listing
+        (self.home / '.claude' / 'settings.json').write_text('{"permissions": {}}', encoding='utf-8')
+        (self.home / '.claude' / '.credentials.json').write_text('{"token": "abc"}', encoding='utf-8')
+        (self.home / '.claude' / 'hooks' / 'pre.sh').write_text('#!/bin/sh\necho hi\n', encoding='utf-8')
+        (self.home / '.claude' / 'rules' / 'hooks-note.md').write_text('hook note\n', encoding='utf-8')
+        # Secret-bearing rule file: listed as refused, secret text never sent over wire
+        (self.home / '.claude' / 'rules' / 'bad.md').write_text('key: sk-' + 'ant-SecretValue1234567890\n', encoding='utf-8')
+
+        r = self.sb.rpc_sync_files_list({}, 1000.0)
+        self.assertTrue(r['ok'])
+        by_id = {f['id']: f for f in r['files']}
+        for want in ('claude:CLAUDE.md', 'claude:rules/style.md', 'claude:rules/sub/git.md',
+                     'claude:agents/Reviewer.md', 'codex:AGENTS.md', 'gemini:GEMINI.md'):
+            self.assertIn(want, by_id)
+            self.assertTrue(by_id[want]['exists'])
+            self.assertIsNone(by_id[want]['refused'])
+        # Forbidden paths are absent
+        self.assertNotIn('claude:settings.json', by_id)
+        self.assertNotIn('claude:rules/hooks-note.md', by_id)
+        # Secret file is flagged as refused and its text is omitted
+        self.assertIn('claude:rules/bad.md', by_id)
+        self.assertIsNotNone(by_id['claude:rules/bad.md']['refused'])
+        self.assertIsNone(by_id['claude:rules/bad.md']['text'])
+
+    def test_refuses_forbidden_paths_and_escaping_symlinks(self):
+        (self.home / '.claude').mkdir(parents=True)
+        outside = self.home / 'outside.md'
+        outside.write_text('secret outside\n', encoding='utf-8')
+        os.symlink(outside, self.home / '.claude' / 'CLAUDE.md')
+
+        for bad_id in (
+            'claude:settings.json',
+            'claude:hooks/pre.sh',
+            'claude:rules/../settings.json',
+            'claude:rules/my-token.md',
+            'claude:agents/auth.md',
+            'claude:rules/script.sh',
+            'other:file.md',
+        ):
+            with self.assertRaises(self.sb.RpcError):
+                self.sb.rpc_sync_file_write({'id': bad_id, 'text': 'hi'}, 1000.0)
+        # Symlink escaping ~/.claude is refused
+        with self.assertRaises(self.sb.RpcError) as ctx:
+            self.sb.rpc_sync_file_write({'id': 'claude:CLAUDE.md', 'text': 'overwrite'}, 1000.0)
+        self.assertIn('symbolic link', str(ctx.exception))
+
+        # Symlink on parent directory (e.g. ~/.claude/rules/sub -> outside dir) is also refused
+        outside_dir = Path(mkdtemp())
+        (self.home / '.claude' / 'rules').mkdir(parents=True)
+        os.symlink(outside_dir, self.home / '.claude' / 'rules' / 'sub')
+        with self.assertRaises(self.sb.RpcError) as ctx2:
+            self.sb.rpc_sync_file_write({'id': 'claude:rules/sub/note.md', 'text': 'hi'}, 1000.0)
+        self.assertIn('symbolic link', str(ctx2.exception))
+        self.assertFalse((outside_dir / 'note.md').exists())
+
+    def test_write_saves_backup_and_undo_restores_exact_bytes(self):
+        (self.home / '.claude').mkdir(parents=True)
+        p = self.home / '.claude' / 'CLAUDE.md'
+        p.write_text('Original line\n', encoding='utf-8')
+
+        # Secret content is refused before touching disk
+        with self.assertRaises(self.sb.RpcError):
+            self.sb.rpc_sync_file_write({'id': 'claude:CLAUDE.md', 'text': 'gh' + 'p_A1b2C3d4E5f6G7h8I9j0K1l2'}, 1000.0)
+        self.assertEqual(p.read_text(encoding='utf-8'), 'Original line\n')
+
+        # Stale expected_sha256 is refused
+        with self.assertRaises(self.sb.RpcError):
+            self.sb.rpc_sync_file_write({'id': 'claude:CLAUDE.md', 'text': 'New\n', 'expected_sha256': 'wrong'}, 1000.0)
+        self.assertEqual(p.read_text(encoding='utf-8'), 'Original line\n')
+
+        # Valid write saves backup beside state folder
+        w = self.sb.rpc_sync_file_write({'id': 'claude:CLAUDE.md', 'text': 'Updated line\n',
+                                        'expected_sha256': self.sb.hashlib.sha256(p.read_bytes()).hexdigest()}, 1000.0)
+        self.assertTrue(w['ok'])
+        self.assertEqual(p.read_text(encoding='utf-8'), 'Updated line\n')
+        bdir = self.state / 'shared-backups'
+        self.assertTrue((bdir / f"{w['backup_id']}.json").is_file())
+        self.assertTrue((bdir / f"{w['backup_id']}.bak").is_file())
+
+        # Undo restores exact original bytes
+        u = self.sb.rpc_sync_file_undo({'id': 'claude:CLAUDE.md', 'backup_id': w['backup_id']}, 1001.0)
+        self.assertTrue(u['ok'])
+        self.assertEqual(p.read_text(encoding='utf-8'), 'Original line\n')
+
+    def test_create_and_undo_preserve_intervening_edits(self):
+        req = {'id': 'gemini:GEMINI.md', 'text': 'Shared', 'expected_sha256': ''}
+        w = self.sb.rpc_sync_file_write(req, 1000.0)
+        p = self.home / '.gemini' / 'GEMINI.md'
+        p.write_text('Edited', encoding='utf-8')
+        with self.assertRaises(self.sb.RpcError):
+            self.sb.rpc_sync_file_write(req, 1001.0)
+        with self.assertRaises(self.sb.RpcError):
+            self.sb.rpc_sync_file_undo({'id': req['id'], 'backup_id': w['backup_id']}, 1002.0)
+        self.assertEqual(p.read_text(encoding='utf-8'), 'Edited')
+
+    def test_undo_removes_newly_created_file(self):
+        w = self.sb.rpc_sync_file_write({'id': 'gemini:GEMINI.md', 'text': '# Gemini\n', 'expected_sha256': ''}, 1000.0)
+        p = self.home / '.gemini' / 'GEMINI.md'
+        self.assertTrue(p.is_file())
+        self.sb.rpc_sync_file_undo({'id': 'gemini:GEMINI.md', 'backup_id': w['backup_id']}, 1001.0)
+        self.assertFalse(p.exists())
+
+
+class ServerSharedFilesTest(unittest.TestCase):
+    def setUp(self):
+        import threading
+        self.homes = {'studio': Path(mkdtemp()), 'laptop': Path(mkdtemp())}
+        self.sb = fresh_sb(self.homes['studio'])
+        self.rpc_lock = threading.Lock()
+        self.down = set()
+
+        def rpc(target, req, timeout):
+            name = 'studio' if 'studio' in target else 'laptop'
+            if name in self.down:
+                raise OSError('offline')
+            v = req['verb']
+            if v == 'list':
+                return {'ok': True, 'sessions': [], 'features': ['shared_files']}
+            home = self.homes[name]
+            with self.rpc_lock:
+                self.sb.user_home = lambda h=home: h
+                self.sb.claude_dir = lambda account='default', h=home: h / '.claude'
+                self.sb._codex_user_home = lambda h=home: h / '.codex'
+                self.sb.paths = lambda h=home: {'state': h / '.switchboard'}
+                if v == 'sync_files_list':
+                    return self.sb.rpc_sync_files_list(req, 1000.0)
+                if v == 'sync_file_write':
+                    return self.sb.rpc_sync_file_write(req, 1000.0)
+                if v == 'sync_file_undo':
+                    return self.sb.rpc_sync_file_undo(req, 1000.0)
+            return {'ok': True}
+
+        self.state = Path(mkdtemp())
+        self.app = server.App(fleet.Fleet(MACH, rpc), state_dir=self.state, web_dir=self.state,
+                              sleep=lambda s: None, poll_every=0, retry_waits=(0, 0), cfg_dir=self.state)
+        self.app.fleet.poll()
+
+    def _apply_preview(self, diff=None):
+        body = {'id': 'claude:CLAUDE.md', 'source': 'studio'}
+        if diff is None:
+            diff = self.app.post('/api/shared_files/diff', body, ua='SwitchboardDesktop/1.0')
+        body.update(source_sha256=diff['source_sha256'],
+                    expected={r['machine']: r['target_sha256'] for r in diff['diffs']})
+        return self.app.post('/api/shared_files/apply', body, ua='SwitchboardDesktop/1.0')
+
+    def test_end_to_end_diff_apply_and_undo_and_person_only_guard(self):
+        (self.homes['studio'] / '.claude').mkdir(parents=True)
+        (self.homes['laptop'] / '.claude').mkdir(parents=True)
+        studio_f = self.homes['studio'] / '.claude' / 'CLAUDE.md'
+        laptop_f = self.homes['laptop'] / '.claude' / 'CLAUDE.md'
+        studio_f.write_text('# Studio instructions\nLine A\nLine B\n', encoding='utf-8')
+        laptop_f.write_text('# Laptop instructions\nLine A\nOld line\n', encoding='utf-8')
+
+        # 1. GET /api/shared_files reports different status and default only_here mode
+        res = self.app.get('/api/shared_files')
+        self.assertTrue(res['ok'])
+        row = next(f for f in res['files'] if f['id'] == 'claude:CLAUDE.md')
+        self.assertEqual(row['mode'], 'only_here')
+        self.assertEqual(row['status'], 'different')
+        self.assertFalse(row['can_undo'])
+
+        # 2. Non-app callers (tool / chat / script) cannot change mode, apply, or undo!
+        for path, body in (
+            ('/api/shared_files/mode', {'id': 'claude:CLAUDE.md', 'mode': 'shared'}),
+            ('/api/shared_files/apply', {'id': 'claude:CLAUDE.md', 'source': 'studio'}),
+            ('/api/shared_files/undo', {'id': 'claude:CLAUDE.md'}),
+        ):
+            with self.assertRaises(server.HttpError) as ctx:
+                self.app.post(path, body, ua='curl/8.0')
+            self.assertEqual(ctx.exception.code, 403)
+        # Laptop file is completely untouched
+        self.assertEqual(laptop_f.read_text(encoding='utf-8'), '# Laptop instructions\nLine A\nOld line\n')
+
+        # 3. Preview diff before writing: shows unified diff and touches nothing on disk
+        diff = self.app.post('/api/shared_files/diff', {'id': 'claude:CLAUDE.md', 'source': 'studio'}, ua='SwitchboardDesktop/1.0')
+        self.assertTrue(diff['ok'])
+        self.assertEqual(len(diff['diffs']), 1)
+        self.assertTrue(diff['diffs'][0]['changed'])
+        self.assertIn('-Old line', diff['diffs'][0]['diff'])
+        self.assertIn('+Line B', diff['diffs'][0]['diff'])
+        self.assertEqual(laptop_f.read_text(encoding='utf-8'), '# Laptop instructions\nLine A\nOld line\n')
+
+        # 4. Person clicks Apply in desktop app -> writes Laptop and saves server + helper backups
+        before = studio_f.read_bytes()
+        studio_f.write_text('Changed', encoding='utf-8')
+        with self.assertRaises(server.HttpError) as ctx:
+            self._apply_preview(diff)
+        self.assertEqual(ctx.exception.code, 409)
+        self.assertIn('Old line', laptop_f.read_text(encoding='utf-8'))
+        studio_f.write_bytes(before)
+        applied = self._apply_preview(diff)
+        self.assertEqual(applied['written'], ['laptop'])
+        self.assertEqual(laptop_f.read_text(encoding='utf-8'), '# Studio instructions\nLine A\nLine B\n')
+        self.assertTrue(any((self.state / 'shared-backups').iterdir()))
+
+        # Now status is 'same', mode is 'shared', and can_undo is True
+        res2 = self.app.get('/api/shared_files')
+        row2 = next(f for f in res2['files'] if f['id'] == 'claude:CLAUDE.md')
+        self.assertEqual((row2['mode'], row2['status'], row2['can_undo']), ('shared', 'same', True))
+
+        # 5. Person clicks Undo -> restores Laptop's exact previous file
+        undone = self.app.post('/api/shared_files/undo', {'id': 'claude:CLAUDE.md'}, ua='SwitchboardDesktop/1.0')
+        self.assertEqual(undone['restored'], ['laptop'])
+        self.assertEqual(laptop_f.read_text(encoding='utf-8'), '# Laptop instructions\nLine A\nOld line\n')
+
+    def test_refuses_file_with_key_on_diff_and_apply(self):
+        (self.homes['studio'] / '.codex').mkdir(parents=True)
+        (self.homes['studio'] / '.codex' / 'AGENTS.md').write_text('Use token sk-' + 'ant-RealLookingSecret999999\n', encoding='utf-8')
+        for path in ('/api/shared_files/diff', '/api/shared_files/apply'):
+            with self.assertRaises(server.HttpError) as ctx:
+                self.app.post(path, {'id': 'codex:AGENTS.md', 'source': 'studio'}, ua='SwitchboardDesktop/1.0')
+            self.assertEqual(ctx.exception.code, 400)
+            self.assertIn('Anthropic API key', str(ctx.exception))
+        self.assertFalse((self.homes['laptop'] / '.codex' / 'AGENTS.md').exists())
+
+    def test_offline_computer_is_not_treated_as_missing(self):
+        (self.homes['studio'] / '.claude').mkdir(parents=True)
+        (self.homes['studio'] / '.claude' / 'CLAUDE.md').write_text('Hello\n', encoding='utf-8')
+        self.down.add('laptop')
+        self.app.fleet.poll()
+        res = self.app.get('/api/shared_files')
+        row = next(f for f in res['files'] if f['id'] == 'claude:CLAUDE.md')
+        lap = next(c for c in row['copies'] if c['machine'] == 'laptop')
+        self.assertFalse(lap['online'])
+        self.assertIsNone(lap['exists'])
+        self.assertEqual(lap['error'], 'Offline')
+
+    def test_never_overwrites_file_changed_on_target_since_last_share(self):
+        (self.homes['studio'] / '.claude').mkdir(parents=True)
+        (self.homes['laptop'] / '.claude').mkdir(parents=True)
+        studio_f = self.homes['studio'] / '.claude' / 'CLAUDE.md'
+        laptop_f = self.homes['laptop'] / '.claude' / 'CLAUDE.md'
+        studio_f.write_text('Version 1\n', encoding='utf-8')
+        laptop_f.write_text('Old laptop\n', encoding='utf-8')
+
+        # First share succeeds and records synced sha for both computers
+        r1 = self._apply_preview()
+        self.assertEqual(r1['written'], ['laptop'])
+        self.assertEqual(laptop_f.read_text(encoding='utf-8'), 'Version 1\n')
+
+        # Both computers diverge: Studio gets Version 2, Laptop gets a local edit
+        studio_f.write_text('Version 2 from Studio\n', encoding='utf-8')
+        laptop_f.write_text('Local edit on Laptop\n', encoding='utf-8')
+
+        # Diff flags changed_since_share=True
+        d = self.app.post('/api/shared_files/diff', {'id': 'claude:CLAUDE.md', 'source': 'studio'}, ua='SwitchboardDesktop/1.0')
+        self.assertTrue(d['diffs'][0]['changed_since_share'])
+
+        # Apply REFUSES to overwrite Laptop because it changed there since the last share
+        r2 = self._apply_preview(d)
+        self.assertEqual(r2['written'], [])
+        self.assertEqual(len(r2['refused']), 1)
+        self.assertIn('changed on Laptop since the last share', r2['refused'][0]['reason'])
+        self.assertEqual(laptop_f.read_text(encoding='utf-8'), 'Local edit on Laptop\n')
+
+    def test_every_write_uses_temp_file_and_replace(self):
+        from unittest import mock
+        (self.homes['studio'] / '.claude').mkdir(parents=True)
+        (self.homes['studio'] / '.claude' / 'CLAUDE.md').write_text('Atomic check\n', encoding='utf-8')
+        (self.homes['laptop'] / '.claude').mkdir(parents=True)
+        (self.homes['laptop'] / '.claude' / 'CLAUDE.md').write_text('Old', encoding='utf-8')
+        replaces = []
+        real_replace = os.replace
+
+        def spy_replace(src, dst):
+            replaces.append((str(src), str(dst)))
+            return real_replace(src, dst)
+
+        with mock.patch('os.replace', side_effect=spy_replace):
+            r = self._apply_preview()
+            self.assertEqual(r['written'], ['laptop'])
+        # Both server backup (.json) and helper write (CLAUDE.md + backup) went through os.replace from temp files
+        dsts = [dst for _, dst in replaces]
+        self.assertTrue(any(dst.endswith('CLAUDE.md') for dst in dsts), f'expected CLAUDE.md via os.replace, got {dsts}')
+        self.assertTrue(any('shared-backups' in dst for dst in dsts), f'expected backup via os.replace, got {dsts}')
+
+
+if __name__ == '__main__':
+    unittest.main()

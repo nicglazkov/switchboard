@@ -43,6 +43,9 @@ impl NewSheet {
 
     /// Why that agent can't start on the computer picked, when it can't.
     pub(super) fn agy_why_not(&self, cx: &App) -> Option<String> {
+        if self.is_auto() {
+            return None;
+        }
         let (label, agent) = (self.label(cx), self.agy?);
         match self.agy_here(cx) {
             Some(a) => a.why_not(agent, &label),
@@ -80,10 +83,17 @@ impl NewSheet {
                     }
                 }
             }
+            if self.is_auto() {
+                self.preview(cx);
+            }
             return;
         }
         self.adding = false;
-        // (it has no Auto: a computer where it is ready, else the first that knows of it)
+        // Keep Auto when Auto has a ready computer for this agent; otherwise pick a computer that knows of it.
+        if self.is_auto() && self.app.read(cx).snap.auto_ready_for(agent, None) {
+            self.preview(cx);
+            return;
+        }
         let next = {
             let snap = &self.app.read(cx).snap;
             let known = |m: &&sb_core::Machine| m.acp(agent).is_some() && !m.is_offline();
@@ -327,7 +337,7 @@ mod tests {
             for (m, why, button) in [
                 ("studio", "Codex isn't installed on Studio.", Some("Install")),
                 ("laptop", "Codex isn't signed in on Laptop.", Some("Sign in")),
-                ("tower", "Codex chats don't run on Windows yet.", None),
+                ("tower", "Update Switchboard on that Windows computer to run Codex chats.", None),
             ] {
                 s.set_machine(m.into(), cx);
                 assert_eq!(s.codex_here(cx), Some(sb_core::setup::CodexThere::No(why.into(), button)));
@@ -450,5 +460,60 @@ mod tests {
         .unwrap();
         assert_eq!(app.update(cx, |a, _| a.agy_start_said(&first.0, &Ok(None))), None);
         assert_ne!(once(&w, cx).0, first.0);
+    }
+
+    #[gpui::test]
+    fn auto_is_available_for_every_agent_and_one_click_changes_it(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        app.update(cx, |a, _| {
+            let feats = serde_json::json!(["codex", "antigravity", "opencode", "copilot"]);
+            let raw = serde_json::json!({"machines": [
+                {"name": "studio", "label": "Studio", "online": true, "os": "mac", "sessions": [],
+                 "caps": {"os": "mac", "ram_free_gb": 16.0}, "features": feats,
+                 "accounts": [
+                     {"id": "default", "name": "Default", "agent": "claude", "signed_in": true},
+                     {"id": "codex-default", "name": "Default", "agent": "codex", "signed_in": true}
+                 ],
+                 "antigravity": {"state": "ok", "signed_in": true},
+                 "opencode": {"state": "ok", "signed_in": true},
+                 "copilot": {"state": "ok", "signed_in": true}},
+                {"name": "laptop", "label": "Laptop", "online": false, "os": "mac", "sessions": [],
+                 "caps": {"os": "mac", "ram_free_gb": 32.0}, "features": feats,
+                 "antigravity": {"state": "ok", "signed_in": true}}
+            ]});
+            a.snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), 1791782400.);
+        });
+        let w = cx.add_window(|window, cx| NewSheet::new(app.clone(), None, window, cx));
+        cx.run_until_parked();
+        w.update(cx, |s, _, cx| {
+            // Opens on Auto for Claude
+            assert!(s.is_auto());
+            for agent in [Agent::Claude, Agent::Codex, Agent::Antigravity, Agent::OpenCode, Agent::Copilot] {
+                s.pick_agent(agent, cx);
+                assert!(s.is_auto(), "stays on Auto for {agent:?}");
+                assert!(s.auto_ready(cx), "Auto is ready for {agent:?}");
+                assert!(s.can_start(cx), "can start on Auto for {agent:?}");
+            }
+            // One click changes from Auto to a specific computer
+            s.set_machine("studio".into(), cx);
+            assert!(!s.is_auto());
+            assert_eq!(s.machine, "studio");
+            // And clicking Auto returns to Auto
+            s.pick_auto(cx);
+            assert!(s.is_auto());
+        })
+        .unwrap();
+        // If Studio goes offline, Auto is no longer ready for any agent (Laptop is also offline)
+        app.update(cx, |a, cx| {
+            a.snap.machines[0].online = Some(false);
+            cx.notify();
+        });
+        w.update(cx, |s, _, cx| {
+            for agent in [Agent::Claude, Agent::Codex, Agent::Antigravity, Agent::OpenCode, Agent::Copilot] {
+                assert!(!s.app.read(cx).snap.auto_ready_for(agent, None), "offline computer never ready for {agent:?}");
+            }
+            assert!(!s.can_start(cx));
+        })
+        .unwrap();
     }
 }

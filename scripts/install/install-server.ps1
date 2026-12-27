@@ -50,7 +50,7 @@
 #   -Uninstall        stop and remove everything this put in place (settings and history are kept)
 param([switch]$NoStart, [switch]$NoSetup, [switch]$Uninstall, [string]$HubBinary = '', [string]$NodeDir = '',
       [switch]$NoHub, [switch]$NoLink, [switch]$Keys, [switch]$NoTasks, [switch]$Standby, [string[]]$Set = @(),
-      [switch]$OtherPorts, [string[]]$Ports = @())
+      [switch]$OtherPorts, [switch]$KeepPython, [switch]$NoLogon, [string[]]$Ports = @())
 if ($Standby) { $NoStart = $true; $NoTasks = $true; $NoLink = $true; $NoSetup = $true }
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -331,7 +331,7 @@ function PinOf([string]$sums, [string]$name) {
 }
 $Py = $null
 $KitPy = Join-Path $Repo 'python\python-windows-x86_64.tar.gz'
-if ((Test-Path $KitPy) -and [Environment]::Is64BitOperatingSystem) {
+if (-not $KeepPython -and (Test-Path $KitPy) -and [Environment]::Is64BitOperatingSystem) {
     $pin = PinOf (Get-Content -Raw (Join-Path $Repo 'python\SHA256SUMS') -ErrorAction SilentlyContinue) 'python-windows-x86_64.tar.gz'
     if ($pin) {
         $Py = OwnPython $KitPy $pin
@@ -488,8 +488,8 @@ elseif ($NewPorts) {  # the same address, on the new port
 }
 $ByHandNote = Join-Path $Base 'by-hand.txt'
 # What starts when you sign in, and how to turn it off. Said before it's set up, and again at the end.
-$LoginWords = if ($NoTasks) { @("The server doesn't start by itself. After a restart, run: powershell -File `"$Ctl`" start") } else {
-    @('The server starts when you sign in, because your other computers and phones need it.', 'To turn that off, install again with -NoTasks. Use it for updates too.') }
+$LoginWords = if ($NoLogon) { @('Sign-in startup stays off.') } elseif ($NoTasks) { @("The server doesn't start by itself. After a restart, run: powershell -File `"$Ctl`" start") } else {
+    @('The server starts when you sign in, because your other computers and phones need it.', 'To turn that off, open Settings > Server in Switchboard.') }
 # A small script that runs one part with no window. As UTF-16, which Windows Script Host reads whatever the PC's own
 # code page is: the paths in it have the user's name in them. (What Python prints goes to the log as UTF-8.)
 function Launcher([string]$name, [string]$run) {
@@ -515,7 +515,7 @@ function LogonTask([string]$name) {
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo><Description>Switchboard: starts the server on this PC</Description></RegistrationInfo>
-  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>$me</UserId></LogonTrigger></Triggers>
+  <Triggers><LogonTrigger><Enabled>$((-not $NoLogon).ToString().ToLowerInvariant())</Enabled><UserId>$me</UserId></LogonTrigger></Triggers>
   <Principals><Principal id="Author"><UserId>$me</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
   <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Enabled>true</Enabled>
@@ -705,6 +705,7 @@ if ($HasHub -and -not $NoLink) {
 # Turns keys on (switchboard.ps1 keys on: the mode in server.json, a restart, and a wait for the node here), then
 # takes a code and a link for the next computer from the node. It never fails the install: the server runs either
 # way, and what did not work is said with the line to run.
+$OfferAfterSetup = $false
 if ($Keys) {
     Step 'Keys'
     $script:Rc = 0
@@ -719,17 +720,8 @@ if ($Keys) {
         if ($only) {
             Say 'Keys only is on here and stays on. -Keys would have opened the ports to the network again.'
             Say "To open them, run: powershell -File `"$Ctl`" keys on"
-        } else { Say 'Keys are on: other computers can join this home computer with a code or a link.' }
-        $code = @(Ctl-Out @('code'))
-        if ($script:Rc -ne 0) {
-            Say 'A code for the next computer could not be made:'
-            $code | ForEach-Object { Say "  $_" }
-            Say "To get one, run: powershell -File `"$Ctl`" code"
-        } else {
-            Say "For the next computer (this works once, for a few minutes; 'switchboard.ps1 code' gives another):"
-            $code | ForEach-Object { Say "  $_" }
-            Say 'On that computer, run install-agent.sh (or install-agent.ps1 on Windows) with: --pair <the code or the link>'
-        }
+        } else { Say 'Keys are on: use a pairing link, or a short code if a relay is set.' }
+        $OfferAfterSetup = $true
     }
 }
 # ---------------------------------------------------------------- optional settings (-Set)
@@ -753,6 +745,18 @@ if (-not $NoSetup -and [Environment]::UserInteractive -and -not [Console]::IsInp
     Say "Next: run  powershell -File `"$Ctl`" setup  to pick the server's address, add your computers and choose the optional settings."
     # say once which optional settings this version brought (all off), when someone is there to read it
     if ([Environment]::UserInteractive -and -not [Console]::IsOutputRedirected) { & $Py (Join-Path $App 'install\setup.py') --server "http://127.0.0.1:$Port" --new-options }
+}
+if ($OfferAfterSetup) {
+    $code = @(Ctl-Out @('code'))
+    if ($script:Rc -ne 0) {
+        Say 'A code for the next computer could not be made:'
+        $code | ForEach-Object { Say "  $_" }
+        Say "To get one, run: powershell -File `"$Ctl`" code"
+    } else {
+        Say "For the next computer (this works once, for a few minutes; 'switchboard.ps1 code' gives another):"
+        $code | ForEach-Object { Say "  $_" }
+        Say 'On that computer, run install-agent.sh (or install-agent.ps1 on Windows) with: --pair <the code or the link>'
+    }
 }
 Say ''
 $LoginWords | ForEach-Object { Say $_ }

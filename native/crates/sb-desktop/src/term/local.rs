@@ -38,9 +38,10 @@ impl Pty {
         }
         #[cfg(not(unix))]
         {
-            // ConPTY does not say which program is in front, so Windows never asks.
+            // ConPTY cannot identify the foreground child. An open local shell is
+            // enough to ask. The tab checks Phase::Open before calling this.
             let _ = (&self.master, self.pid);
-            None
+            Some("A local shell".into())
         }
     }
 }

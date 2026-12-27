@@ -159,8 +159,8 @@ pub fn codex_there(m: &crate::Machine, want: Option<&str>) -> CodexThere {
     if m.is_offline() {
         return no(format!("{at} is offline."), None);
     }
-    if m.os.as_deref() == Some("windows") {
-        return no("Codex chats don't run on Windows yet.".into(), None);
+    if m.needs_windows_codex_update() {
+        return no("Update Switchboard on that Windows computer to run Codex chats.".into(), None);
     }
     if m.features.is_empty() {
         return no(format!("Can't tell yet whether Codex chats run on {at}. It hasn't said."), None);
@@ -311,9 +311,12 @@ mod tests {
         let too_old = on(serde_json::json!({"features": ["files"]}), None);
         assert!(matches!(too_old, CodexThere::No(why, None) if why.contains("too old")));
 
-        // Windows and off come first, whatever its accounts say
+        let current = serde_json::json!({"os":"windows", "features":["codex","codex_windows"],
+            "accounts":[row("work", Some(true))]});
+        assert_eq!(on(current, None), CodexThere::Ready("work".into()));
+        // Earlier Windows helpers advertised codex even though they could only install it.
         let win = serde_json::json!({"os": "windows", "accounts": [row("work", Some(true))]});
-        assert_eq!(on(win, None), no("Codex chats don't run on Windows yet.", None));
+        assert_eq!(on(win, None), no("Update Switchboard on that Windows computer to run Codex chats.", None));
         let off = serde_json::json!({"online": false, "accounts": [row("work", Some(true))]});
         assert_eq!(on(off, None), no("Laptop is offline.", None));
     }

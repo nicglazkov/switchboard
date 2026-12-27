@@ -1,0 +1,147 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / 'server'), str(ROOT / 'agent')]
+import fleet
+import sb
+
+
+class Homes(unittest.TestCase):
+    def test_stay_awake_opt_in(self):
+        f = fleet.Fleet([dict(name='desk', label='Desk', target='node:desk')])
+        f.own_machine = lambda: 'desk'
+        def poll():
+            return f._list_req(f.config()[0]).get('keep_awake')
+        self.assertFalse(poll())
+        f.set_awake('desk', True)
+        self.assertTrue(poll())
+        f.own_machine = lambda: 'other'
+        self.assertFalse(poll())
+        with self.assertRaises(fleet.FleetError):
+            f.set_awake('desk', 'false')
+        f.state['desk']['sessions'] = [{'sid': 'a', 'status': 'busy'}]
+        self.assertTrue(poll())
+        f.set_awake('desk', False)
+        self.assertFalse(poll())
+
+    def test_power_unknown_does_not_inhibit(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp, PATH=tmp), \
+                patch.object(sb, 'IS_WIN', False), patch.object(sb.sys, 'platform', 'darwin'), \
+                patch.object(sb.subprocess, 'check_output', side_effect=OSError):
+            self.assertFalse(sb.external_power())
+
+    def test_unplugging_releases_linux_inhibitor(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp, PATH=tmp), \
+                patch.object(sb, 'IS_WIN', False), patch.object(sb.sys, 'platform', 'linux'), \
+                patch.object(sb, 'paths', return_value={'state': Path(tmp)}), \
+                patch.object(sb, '_jdict', side_effect=[{'until': 80}, {'until': 80}, {}]), \
+                patch.object(sb.time, 'time', return_value=10), patch.object(sb.time, 'sleep'), \
+                patch.object(sb, 'external_power', side_effect=[True, False]), \
+                patch.object(sb.subprocess, 'Popen') as launch:
+            sb.awake_worker()
+            launch.assert_called_once()
+            self.assertEqual(launch.call_args.args[0][0], 'systemd-inhibit')
+            launch.return_value.stdin.close.assert_called_once()
+            launch.return_value.terminate.assert_called_once()
+
+    def test_scope_attaches_only_self_and_failure_is_quiet(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp, PATH=tmp), \
+                patch.object(sb.sys, 'platform', 'linux'), patch.object(os, 'getuid', return_value=501, create=True):
+            calls = []
+            def fake(argv, **options):
+                calls.append(argv)
+                raise OSError()
+            for kind in ('tmux', 'codex', 'keeper', 'claude'):
+                self.assertFalse(sb.chat_scope(kind, fake))
+                self.assertIn('StartTransientUnit', calls[-1])
+                self.assertEqual(calls[-1][-5:], ['PIDs', 'au', '1', str(os.getpid()), '0'])
+            self.assertEqual(len(calls), 4)
+
+    @unittest.skipIf(os.name == 'nt', 'exec keeps the process only where it can')
+    def test_the_step_before_a_start_runs_the_whole_command(self):
+        def go(*argv):
+            r = subprocess.run([sys.executable, str(ROOT / 'agent/sb.py'), 'scope-exec', *argv], capture_output=True, encoding='utf-8',
+                               timeout=30, env=dict(os.environ, SWITCHBOARD_NO_SCOPE='1', PYTHONDONTWRITEBYTECODE='1'))
+            return r.returncode, r.stdout.strip()
+        show = 'import sys; print(sys.argv[1:]); sys.exit(3)'
+        self.assertEqual(go('claude', sys.executable, '-c', show, 'agents', '--json'), (3, "['agents', '--json']"))
+        self.assertEqual(go('tmux', '/bin/echo'), (0, ''))
+        self.assertEqual(go('claude', '/nowhere/claude', 'agents'), (127, ''), 'a program that is not there is no success')
+
+    def test_a_list_gets_a_scope_only_while_no_service_runs(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sb, 'claude_dir', return_value=Path(tmp)):
+            self.assertFalse(sb.service_runs('default'))
+            (Path(tmp) / 'daemon').mkdir()
+            f = Path(tmp) / 'daemon/roster.json'
+            for pid, runs in ((os.getpid(), True), (None, False), (0, False), (True, False), (2 ** 40, False)):
+                f.write_text(json.dumps({'supervisorPid': pid}), encoding='utf-8')
+                self.assertIs(sb.service_runs('default'), runs, pid)
+
+    def test_scope_success_does_not_run_a_second_command(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp, PATH=tmp), \
+                patch.object(sb.sys, 'platform', 'linux'), patch.object(os, 'getuid', return_value=501, create=True):
+            launcher = Mock()
+            launcher.return_value.returncode = 0
+            self.assertTrue(sb.chat_scope('keeper', launcher))
+            launcher.assert_called_once()
+
+    def test_deb_owns_menu_and_program(self):
+        script = (ROOT / 'native/scripts/linux-deb.sh').read_text()
+        entry = (ROOT / 'native/packaging/linux/switchboard.desktop').read_text()
+        for path in ('bin/switchboard-app', 'share/applications/switchboard.desktop',
+                     'share/icons/hicolor/512x512/apps/switchboard.png', 'lib/switchboard/Switchboard'):
+            self.assertIn('$root/usr/' + path, script)
+        self.assertIn('Exec=switchboard-app', entry)
+        self.assertIn('Icon=switchboard', entry)
+        self.assertIn('arm64) arch=arm64', script)
+        self.assertNotIn('$HOME', script)
+
+    def test_windows_controls_require_standard_install(self):
+        import winhome
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / 'Switchboard'
+            here = base / 'app/server'
+            here.mkdir(parents=True)
+            env = {'LOCALAPPDATA': tmp}
+            self.assertIsNone(winhome.installed(here, env))
+            (base / 'switchboard.ps1').touch()
+            self.assertEqual(winhome.installed(here, env), base)
+            self.assertIsNone(winhome.installed(here, dict(env, SWITCHBOARD_BASE=tmp)))
+            (base / 'by-hand.txt').touch()
+            self.assertIsNone(winhome.installed(here, env))
+
+    def test_login_read_failure_is_unknown(self):
+        import winhome
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp, PATH=tmp, SystemRoot=tmp), \
+                patch.object(winhome.subprocess, 'run') as launch:
+            launch.return_value.returncode = 1
+            self.assertIsNone(winhome.login())
+            launch.return_value.returncode = 0
+            launch.return_value.stdout = 'off\n'
+            self.assertIs(winhome.login(False), False)
+            self.assertEqual(launch.call_args.kwargs['env']['SB_LOGIN_CHANGE'], 'off')
+
+    def test_windows_update_preserves_sign_in_and_link(self):
+        import selfupdate
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp, PATH=tmp, SystemRoot=tmp), \
+                patch.object(selfupdate.subprocess, 'Popen') as launch:
+            with self.assertRaises(RuntimeError):
+                selfupdate.windows_install(Path(tmp), False, True, Mock(), Mock())
+            launch.assert_not_called()
+            launch.return_value.stdout = ['== Running it\n']
+            launch.return_value.wait.return_value = 0
+            state = Mock()
+            self.assertEqual(selfupdate.windows_install(Path(tmp), True, True, state, Mock())[0], 0)
+            argv = launch.call_args.args[0]
+            for flag in ('-NoLogon', '-KeepPython', '-NoSetup', '-NoLink', '-NoHub'):
+                self.assertIn(flag, argv)
+            self.assertNotIn('-NoTasks', argv)
