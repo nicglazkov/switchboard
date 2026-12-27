@@ -64,7 +64,7 @@ class Set(LineBase):
                          'Waiting for a place: the chat that sent it has 7 chats working or waiting for an answer, the most at a time.')
         self.limit(chat=0)
         self.until(r[2], 'working')
-        self.assertEqual(self.f.ran(), ['a0', 'a1', 'a2', 'a3', 'a4', 'l0', 'l1', 'l2'])
+        self.assertEqual(sorted(self.f.ran()), ['a0', 'a1', 'a2', 'a3', 'a4', 'l0', 'l1', 'l2'])  # (they start side by side)
 
     def test_a_lower_one_stops_nothing(self):
         a = self.work(4, 'a')

@@ -72,7 +72,7 @@ class Upload(LabCase):
         code, r = self.lab.upload('studio', 'a.txt', b'')
         self.assertEqual((code, r['error']), (400, 'That file is empty.'))
         code, r = self.lab.upload('nope', 'a.txt', b'x')
-        self.assertEqual((code, r['error']), (400, 'unknown machine'))
+        self.assertEqual((code, r['error']), (400, 'unknown computer'))
 
     def test_too_big_is_refused_with_its_size(self):
         """The server answers 413 from Content-Length alone. The app should get that answer, not a reset connection."""

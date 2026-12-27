@@ -25,6 +25,10 @@ exclude_docs: |
   /model-notes.md
   /rebuild.md
   /release-by-hand.md
+  /release-readiness.md
+  /release-rehearsal.md
+  /chat-states.md
+  /first-launch.md
   /requirements.txt
   /overrides/
   /diagrams/README.md
@@ -145,6 +149,7 @@ nav:
       - Move or replace the home computer: features/move-or-replace-home.md
       - Run your own relay: features/run-your-own-relay.md
       - The apps: apps.md
+      - Platform support: platforms.md
   - Chats:
       - The board: board.md
       - Chats and what they cost: chats.md
@@ -152,6 +157,7 @@ nav:
       - Desktop chat and voice: features/desktop-chat.md
       - Schedules and activity: features/scheduled-work.md
       - Projects across computers: features/working-together.md
+      - Hands-off computers: features/hands-off-computers.md
       - Master agent jobs: features/master-agent.md
       - Answer from the board: features/answer-from-the-board.md
       - Resume or start fresh: features/resume-or-start-fresh.md
@@ -211,6 +217,9 @@ nav:
       - Changelog: changelog.md
   - Develop:
       - How the pieces fit: architecture.md
+      - HTTP API: api/README.md
+      - Voice requests: features/voice-routes.md
+      - Codex and Claude tools compared: features/codex-parity.md
       - Building and releasing: building.md
       - Contributing: contributing.md
       - Decisions: decisions.md

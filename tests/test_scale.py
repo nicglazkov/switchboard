@@ -12,6 +12,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
 import fleet, server  # noqa: E402
 
 TARGET_S = 1.0
+# Per request CPU seconds and compressed KiB, then peak traced MiB for the whole tier.
+BUDGETS = {30: (0.25, 128, 16), 300: (0.4, 512, 40),
+           1000: (0.75, 2048, 96), 10000: (1.5, 12288, 512)}
 TIERS = (
     (3, 30),
     (30, 300),
@@ -170,6 +173,14 @@ class ScaleTest(unittest.TestCase):
                 self.assertGreater(search_json['total'], 0)
                 self.assertGreater(len(chats_json['chats']), 0)
 
+                cpu, kib, mib = BUDGETS[n_chats]
+                for endpoint, wall, used, wire in (
+                        ('board', w_board, c_board, wire_b), ('list', w_list, c_list, wire_l),
+                        ('search', w_search, c_search, wire_s), ('chats_q', w_chats, c_chats, wire_c)):
+                    for metric, value, limit in (('wall seconds', wall, TARGET_S), ('CPU seconds', used, cpu),
+                                                 ('wire bytes', wire, kib * 1024)):
+                        self.assertLess(value, limit, f'{n_chats} chats, {endpoint}, {metric}: {value} >= {limit}')
+                self.assertLess(peak_mem, mib * 1024**2, f'{n_chats} chats, peak memory exceeds {mib} MiB')
                 row = {
                     'machines': n_mach,
                     'chats': n_chats,
@@ -182,6 +193,8 @@ class ScaleTest(unittest.TestCase):
                     'search_s': round(w_search, 4),
                     'search_cpu_s': round(c_search, 4),
                     'search_kb': round(wire_s / 1024.0, 1),
+                    'chats_q_cpu_s': round(c_chats, 4),
+                    'chats_q_kb': round(wire_c / 1024.0, 1),
                     'chats_q_s': round(w_chats, 4),
                     'mem_mb': round(cur_mem / (1024.0 * 1024.0), 1),
                     'peak_mb': round(peak_mem / (1024.0 * 1024.0), 1),

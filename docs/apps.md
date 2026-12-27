@@ -15,6 +15,8 @@ computers that runs Switchboard itself.
 
 ## What each app can do today
 
+[Compare features across all five platforms](platforms.md).
+
 | App | Where it stands | How you get it |
 |---|---|---|
 | macOS | Available | `Switchboard-<version>.dmg` |
@@ -23,8 +25,7 @@ computers that runs Switchboard itself.
 | iPhone | Exists, but you can't get it | Not on the App Store or TestFlight |
 | Android | Being written | Nothing to install |
 
-The board, terminals, History, Files, Library and Settings work the same on macOS, Windows and Linux. The one
-difference comes from the home computer: a chat's terminal needs a home computer on a Mac or Linux. See
+The desktop apps share the board, History, Files, Library and Settings. Chat terminals require the hub on the home computer. See
 [Terminals](terminals.md).
 
 ## Get the desktop app
@@ -109,14 +110,9 @@ While setup is open you can:
   it can't be stopped halfway, so the app quits when it's done.
 
 If you stop an update of the server, the one that was here before is put back, or the new one stays if it already runs. If
-you stop a first install, parts of the server may stay, and may run or start when you log in. Run setup again to finish
-it. To remove it all instead, run this in a terminal:
-
-```sh
-~/.local/bin/switchboard uninstall
-```
-
-If that command isn't there yet, nothing runs: delete the folder `~/.local/share/switchboard`.
+you stop a first install, setup stops and removes what it put in place, leaving any settings, data, keys or other files
+that were already there untouched. If something could not be removed, it names what stayed and how to remove it. Run setup
+again any time to start over.
 
 To go through these questions later, open **Settings**, then **Server**, and choose **Run setup again**. What you
 already set up stays as it is.
@@ -217,7 +213,7 @@ or opening a link. See [Pair a phone](features/pair-a-phone.md).
 
 ## Limitations
 
-- Linux is x86_64 only. There is no build for ARM.
+- The standalone Linux download is for x86_64. Debian packages also support ARM64.
 - The app shows nothing until it's connected to a home computer.
 - By address, the app reaches the home computer only on your own network or over a VPN. A paired computer or
   phone has no such limit. See [Pair a computer](features/pair-a-computer.md).

@@ -221,6 +221,7 @@ class Library:
             d = {}
         d['tools'] = d.get('tools') if isinstance(d.get('tools'), dict) else {}
         d['defaults'] = [t for t in d.get('defaults') or [] if t in d['tools']] if isinstance(d.get('defaults'), list) else []
+        d['deleted'] = [t for t in d.get('deleted') or [] if valid_tool(t) and t not in d['tools']][-500:] if isinstance(d.get('deleted'), list) else []
         # modes: {machine/sid: 'auto'} for chats whose tools are picked at launch. drops: {machine: tools to take off it}
         for k in ('machines', 'chats', 'modes', 'drops'):
             d[k] = d.get(k) if isinstance(d.get(k), dict) else {}
@@ -332,6 +333,8 @@ class Library:
                 t['versions'].append({'v': v, 'at': self.app.clock(), 'by': str(by or '')[:64], 'sha256': sha, 'size': len(blob),
                                       'note': str(note or '')[:500]})
                 self.d['tools'][tool] = t
+                if tool in self.d.get('deleted', ()):
+                    self.d['deleted'].remove(tool)
         log(f'library: {tool} v{v} from {by}')
         self._push_all(tool)
         self.app.bump()
@@ -420,7 +423,7 @@ class Library:
         with self.lock:
             want = [t for t in self.d['machines'].get(name) or [] if t in self.d['tools']]
             latest = {t: self.d['tools'][t].get('latest') for t in want}
-            drops = list(self.d['drops'].get(name) or [])
+            drops = list(dict.fromkeys(list(self.d['drops'].get(name) or []) + list(self.d.get('deleted') or [])))
         for tool in drops:
             if self.broken:  # the list of tools was lost (_load): what a machine has stays where it is
                 break
@@ -808,6 +811,10 @@ class Library:
             had = self._connected(tool)
             with self._change():
                 del self.d['tools'][tool]
+                deleted = self.d.setdefault('deleted', [])
+                if tool not in deleted:
+                    deleted.append(tool)
+                    del deleted[:-500]
                 for m in had:
                     self._to_drop(m, tool)
                 if tool in self.d['defaults']:

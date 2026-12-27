@@ -1,0 +1,36 @@
+name: Platform support
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+jobs:
+  support:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the platform note for a feature
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess
+          with open(os.environ["GITHUB_EVENT_PATH"]) as event:
+              pr = json.load(event)["pull_request"]
+          changed = subprocess.check_output(
+              ["git", "diff", "--name-only", os.environ["BASE"] + "..." + os.environ["HEAD_SHA"]],
+              text=True).splitlines()
+          feature = any(label["name"].lower() in {"feature", "enhancement"} for label in pr["labels"])
+          if feature or "docs/platforms.md" in changed:
+              body = re.sub(r"<!--.*?-->", "", (pr["body"] or "").replace("\r", ""), flags=re.S)
+              note = re.search(r"(?im)^## Platform support[ \t]*$([\s\S]*?)(?=^## |\Z)", body)
+              if not note or not note.group(1).strip():
+                  raise SystemExit("Describe the effect on each app under ## Platform support.")
+          PY

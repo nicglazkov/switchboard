@@ -163,6 +163,21 @@ class Lists(Base):
         self.assertEqual(len(got), todo.ENDED_MAX + 1)
         self.assertIn('Keep', [i['text'] for i in got], 'the chat has not been told of it')
 
+    def test_pushed_and_turns_stay_bounded(self):
+        td = self.app.feat.todo
+        for i in range(todo.CHATS_KEEP + 50):
+            td.pushed[f'desk/old-{i}'] = ([], self.now - todo.SEEN_KEEP - 10)
+        with td.lock:
+            td._held()
+        self.assertLessEqual(len(td.pushed), todo.CHATS_KEEP)
+        for i in range(2005):
+            td.turns[f'desk/t-{i}'] = self.now
+        td.attach('j1', 'desk', {'said': [{'text': 'hi'}]}, {'verb': 'say', 'sid': FROM, 'text': 'hi'})
+        self.assertEqual(len(td.turns), 2000)
+        self.assertIn('desk/t-2004', td.turns)
+        self.assertNotIn('desk/t-0', td.turns)
+        self.assertIn('desk/' + FROM, td.turns)
+
     def test_an_answer_that_got_lost_can_be_asked_for_again(self):
         self.me('answer', self.add('Which?', answer='text'), answer='Blue')
         for _ in range(2):

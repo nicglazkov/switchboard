@@ -541,7 +541,10 @@ impl BoardView {
                 )))
                 .children(Self::said_err(&t, s, c.app))
                 .into_any_element(),
-            None => ui::loading(&t, "setup-home-load", "Waiting for this computer to appear on the board")
+            None => div()
+                .id("setup-home-load")
+                .text_color(t.ink2)
+                .child(ui::wrap("You can name this computer once it appears on the board."))
                 .into_any_element(),
         };
         let next = main_btn(&t, "setup-home-next", "Choose how to connect")

@@ -192,19 +192,61 @@ CLIENT_CONTRACTS = {
 }
 
 
-def check_client_types():
-    """Verify every client wire layer (Rust, Swift, Kotlin) declares the shared contract fields."""
+CLIENT_FIELD_TYPES = {
+    'machines': 'list',
+    'sessions': 'list',
+    'sid': 'str',
+    'folder': 'str',
+    'status': 'str',
+    'online': 'bool',
+    'label': 'str',
+    'path_shown': 'str',
+    'can_undo': 'bool',
+    'project': 'str',
+    'agent_label': 'str',
+}
+
+
+def _typed_field_re(lang, field, kind):
+    f = re.escape(field)
+    if lang == 'rust':
+        ty = {'list': r'(?:Option<\s*)?Vec<', 'str': r'(?:Option<\s*)?String\b', 'bool': r'(?:Option<\s*)?bool\b'}[kind]
+        return re.compile(r'\bpub\s+' + f + r'\s*:\s*' + ty)
+    if lang == 'swift':
+        ty = {'list': r'\[[^\]]+\]\??', 'str': r'String\??', 'bool': r'Bool\??'}[kind]
+        return re.compile(r'\b(?:var|let)\s+' + f + r'\s*:\s*' + ty)
+    if lang == 'kotlin':
+        ty = {'list': r'List<', 'str': r'String\??', 'bool': r'Boolean\??'}[kind]
+        return re.compile(r'\b(?:val|var)\s+' + f + r'\s*:\s*' + ty)
+    return re.compile(r'\b' + f + r'\b')
+
+
+def check_client_types(contracts=None, root=None, skipped=None):
+    """Verify every present client wire layer (Rust, Swift, Kotlin) declares the shared contract fields with matching
+    types. In a public checkout where optional client trees (such as ios/ or android-native/) are absent, those
+    clients are recorded in `skipped` with a reason while all present clients are still checked."""
+    base = Path(root) if root is not None else ROOT
+    specs = CLIENT_CONTRACTS if contracts is None else contracts
     errors = []
-    for lang, spec in CLIENT_CONTRACTS.items():
+    for lang, spec in specs.items():
+        tops = sorted({rel.split('/', 1)[0] for rel in spec['files'] if '/' in rel})
+        if tops and all(not (base / t).exists() for t in tops):
+            if skipped is not None:
+                skipped[lang] = f'{", ".join(t + "/" for t in tops)} not present in this checkout'
+            continue
         combined = ''
         for rel in spec['files']:
-            p = ROOT / rel
+            p = base / rel
             if not p.is_file():
                 errors.append(f'{lang}: missing file {rel}')
                 continue
             combined += '\n' + p.read_text(encoding='utf-8')
         for field in spec['fields']:
-            if not re.search(r'\b' + re.escape(field) + r'\b', combined):
+            kind = CLIENT_FIELD_TYPES.get(field)
+            if kind:
+                if not _typed_field_re(lang, field, kind).search(combined):
+                    errors.append(f'{lang}: expected typed field {field!r} ({kind}) in {spec["files"]}')
+            elif not re.search(r'\b' + re.escape(field) + r'\b', combined):
                 errors.append(f'{lang}: expected field {field!r} in {spec["files"]}')
     return errors
 

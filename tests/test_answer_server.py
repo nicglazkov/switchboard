@@ -126,11 +126,25 @@ class AnswerServerTest(unittest.TestCase):
         self.assertTrue(r['ok'] and r['answered'])
         self.assertEqual(self.m.got('answer')[0]['choice'], 'deny')
         self.assertEqual(self.m.got('answer')[0]['message'], 'Hello')
-        # Second answer after already answered returns friendly already and forwards text as a message
+        # A stale decision cannot become a reply to a second, identical question.
         self.m.said['answer'] = {'ok': False, 'error': 'That was already answered from Phone. Nothing was changed.'}
-        r2 = wapp.post('/api/answer', {'machine': 'desk', 'sid': SID, 'id': QID, 'choice': 'deny', 'message': 'Also check tests'}, APP)
-        self.assertTrue(r2['ok'] and r2['already'])
-        self.assertIn('Already answered', r2['note'])
+        count = len(self.m.got('asks'))
+        with self.assertRaisesRegex(server.HttpError, 'Already answered'):
+            wapp.post('/api/answer', {'machine': 'desk', 'sid': SID, 'id': QID, 'choice': 'deny', 'message': 'Also check tests'}, APP)
+        self.assertEqual(len(self.m.got('asks')), count)
+        self.assertEqual(len(self.m.got('answer')), 2)
+
+        # cancel_card is person-only (app origin) and checks sid before forwarding.
+        cancel_body = {'machine': 'desk', 'verb': 'cancel_card', 'sid': SID, 'ticket': 'a' * 24}
+        with self.assertRaises(server.HttpError) as ctx:
+            wapp.post('/api/action', cancel_body)
+        self.assertEqual(ctx.exception.code, 403)
+        with self.assertRaises(server.HttpError):
+            wapp.post('/api/action', dict(cancel_body, by='chat'), APP)
+        self.assertEqual(self.m.got('cancel_card'), [])
+        self.m.said['cancel_card'] = {'ok': True}
+        self.assertTrue(wapp.post('/api/action', cancel_body, APP)['ok'])
+        self.assertEqual(len(self.m.got('cancel_card')), 1)
         self.assertEqual(self.chat(kind='interactive').post('/api/message', body)['need'], 'terminal')
 
     def test_interrupt(self):

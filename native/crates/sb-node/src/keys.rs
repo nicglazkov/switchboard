@@ -549,7 +549,13 @@ struct HomeSide {
     tokens: Arc<tokio::sync::Mutex<()>>,
     /// The computers on the list, as this home computer reaches them to ask which list they hold (home.rs).
     witness: Arc<Others>,
+    /// Wakes the periodic publish loop early when a connected peer's address is not yet on the list.
+    publish_wake: tokio::sync::Notify,
 }
+
+/// How long a home computer keeps its key lock, links and codes when its endpoint restart fails momentarily
+/// (for example, while a fixed UDP port is still freeing).
+const KEPT_HOLD: Duration = Duration::from_secs(30);
 
 /// What a home computer goes on with when only its endpoint is made again.
 #[derive(Clone)]
@@ -560,13 +566,14 @@ struct Kept {
     paired: Arc<Paired>,
     offers: Arc<Offers>,
     tokens: Arc<tokio::sync::Mutex<()>>,
+    since: std::time::Instant,
 }
 
 impl Kept {
     fn of(rt: &Runtime) -> Option<Kept> {
         let h = rt.home.as_ref()?;
         let (paired, offers, tokens) = (h.paired.clone(), h.offers.clone(), h.tokens.clone());
-        Some(Kept { id: rt.id, print: rt.print.clone(), paired, offers, tokens })
+        Some(Kept { id: rt.id, print: rt.print.clone(), paired, offers, tokens, since: std::time::Instant::now() })
     }
 }
 
@@ -637,6 +644,10 @@ struct Reach {
 }
 
 impl standin::Backend for Reach {
+    fn removed(&self) -> bool {
+        self.home.status().refused
+    }
+
     fn home_up(&self) -> bool {
         self.home.status().connected
     }
@@ -822,6 +833,10 @@ fn inside<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 const PORT_AGAIN: Duration = Duration::from_secs(5);
 
 /// How often a computer that is not home asks the home computer for its list of devices.
+fn pull_due(generation: u64, attempted: u64, elapsed: Option<Duration>, every: Duration) -> bool {
+    generation != attempted || elapsed.is_none_or(|age| age >= every)
+}
+
 const PULL_EVERY: Duration = Duration::from_secs(60);
 
 /// Opens a port to the home computer that another program had, once that one lets go of it, and serves it.
@@ -1236,6 +1251,7 @@ impl Shared {
             return;
         }
         if !self.take_lock() {
+            self.forget_kept();
             *inside(&self.rests) = None;
             if inside(&self.lets_go_again).is_some() {
                 // (the new one has it after all: this one doesn't get in line behind it)
@@ -1267,9 +1283,12 @@ impl Shared {
             }
             Err(e) if inside(&self.next).is_some() => self.give_back(e).await,
             Err(e) => {
-                // (one that took over a moment ago keeps it too: the old home computer looks for this helper, and the
-                // port it answered on can take a moment to come free)
-                if !self.kit.unfinished() && !self.kit.takes_over_now() {
+                // (one that took over a moment ago, or whose endpoint just ended, keeps the key briefly:
+                // the port it answered on can take a moment to come free)
+                let keep = self.kit.unfinished()
+                    || self.kit.takes_over_now()
+                    || inside(&self.kept).as_ref().is_some_and(|k| k.since.elapsed() < KEPT_HOLD);
+                if !keep {
                     self.drop_lock();
                 }
                 self.set_trouble(Some(e));
@@ -1410,7 +1429,14 @@ impl Shared {
                         log(format!("keys: {t}"));
                     }
                     let (paired, offers) = (Arc::new(paired), Arc::new(Offers::new()));
-                    Kept { id, print: print.clone(), paired, offers, tokens: Arc::default() }
+                    Kept {
+                        id,
+                        print: print.clone(),
+                        paired,
+                        offers,
+                        tokens: Arc::default(),
+                        since: std::time::Instant::now(),
+                    }
                 });
                 let (ep, port_in_use) =
                     self.listen(&key, self.options(&relay.0, true, true), paired.clone()).await.map_err(bound)?;
@@ -1447,6 +1473,7 @@ impl Shared {
                         });
                         Arc::new(Others::new(ep.clone(), held.clone(), take, Arc::new(|_| {})))
                     },
+                    publish_wake: tokio::sync::Notify::new(),
                 };
                 let machine = self.config().map(|c| c.machine).unwrap_or_default();
                 let lists = Arc::new(HomeLists(held.clone(), Arc::downgrade(self)));
@@ -1511,7 +1538,10 @@ impl Shared {
                         // (signs again only when something changed, or the last one is six hours old)
                         me.publish(&r).await;
                         let wait = if !heard && round <= 12 { 5 } else { 60 };
-                        tokio::time::sleep(Duration::from_secs(wait)).await;
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
+                            _ = r.home.as_ref().unwrap().publish_wake.notified() => {}
+                        }
                     }
                 });
                 // A removal the hub has not heard of yet is finished as soon as the hub answers.
@@ -1651,7 +1681,7 @@ impl Shared {
                 // The list is asked for each time the home computer is reached, and once a minute after that.
                 let (me, r) = (self.clone(), rt.clone());
                 rt.spawn(async move {
-                    let (mut was_up, mut last) = (false, None::<std::time::Instant>);
+                    let (mut last_gen, mut pull_ok, mut last) = (0u64, true, None::<std::time::Instant>);
                     let mut shown = None::<std::time::Instant>;
                     let mut shown_wait = PULL_EVERY;
                     loop {
@@ -1670,15 +1700,21 @@ impl Shared {
                                 Err(_) => Duration::from_secs(5),
                             };
                         }
-                        // (a list the home computer has not confirmed is shown again soon)
+                        // (a list the home computer has not confirmed, or a failed initial pull, is retried soon)
                         let owed = r.member.as_ref().is_some_and(|m| m.reach.others.unshown());
-                        let every = if owed { Duration::from_secs(5) } else { PULL_EVERY };
-                        if up && (!was_up || last.is_none_or(|t| t.elapsed() >= every)) {
-                            let _ = me.pull(&r).await;
+                        let every = if !pull_ok {
+                            Duration::from_secs(2)
+                        } else if owed {
+                            Duration::from_secs(5)
+                        } else {
+                            PULL_EVERY
+                        };
+                        if up && pull_due(status.conn_id, last_gen, last.map(|t| t.elapsed()), every) {
+                            last_gen = status.conn_id;
+                            pull_ok = me.pull(&r).await.is_ok();
                             me.drop_kept(&tunnel, &r.member.as_ref().map_or(r.id, |m| m.home.id)).await;
                             last = Some(std::time::Instant::now());
                         }
-                        was_up = up;
                         tokio::time::sleep(Duration::from_millis(250)).await;
                     }
                 });
@@ -1688,26 +1724,42 @@ impl Shared {
     }
 
     /// Now and then, while running: remembers where home was last reached, so the next start can go straight
-    /// there.
+    /// there, and wakes the home's publish loop when a connected computer's address isn't on the list yet.
     fn upkeep(&self, rt: &Runtime, cfg: Option<&NodeConfig>) {
+        if let Some(h) = &rt.home {
+            let held = h.held.get();
+            let missing = rt.ep.peers().into_iter().any(|p| {
+                p.remote.is_some_and(|at| {
+                    held.as_ref().and_then(|r| r.device(&p.id)).is_some_and(|d| d.addrs.first() != Some(&at))
+                })
+            });
+            if missing {
+                h.publish_wake.notify_one();
+            }
+            return;
+        }
         let (Some(m), Some(cfg)) = (&rt.member, cfg) else { return };
         let Some(home) = &cfg.home else { return };
         let Some(at) = m.tunnel.status().remote else {
             // Not reached where it was: the home computer may have moved to one of the other computers, so the
             // places those were last reached are tried as well (its id is the same wherever it is).
-            if !m.tunnel.status().connected
-                && let Some(r) = m.cache.get()
-            {
+            if !m.tunnel.status().connected {
                 let mut addrs = home.addrs.clone();
                 // (a home whose port is in use calls its computers from another one: `ask_witnesses`)
                 if let Some(a) = rt.ep.called_from(&home.id).filter(|a| !addrs.contains(a)) {
                     addrs.insert(0, a);
                 }
-                for a in
-                    r.body.devices.iter().filter(|d| d.kind == Kind::Computer && d.id != rt.id).flat_map(|d| &d.addrs)
-                {
-                    if !addrs.contains(a) && addrs.len() < 16 {
-                        addrs.push(*a);
+                if let Some(r) = m.cache.get() {
+                    for a in r
+                        .body
+                        .devices
+                        .iter()
+                        .filter(|d| d.kind == Kind::Computer && d.id != rt.id)
+                        .flat_map(|d| &d.addrs)
+                    {
+                        if !addrs.contains(a) && addrs.len() < 16 {
+                            addrs.push(*a);
+                        }
                     }
                 }
                 m.tunnel.set_addrs(addrs);
@@ -1772,51 +1824,98 @@ impl Shared {
         let c = code.clone();
         let secret = tokio::task::spawn_blocking(move || c.rendezvous_key()).await.map_err(|e| e.to_string())?;
         let key = DeviceKey::from_bytes(secret);
-        let ep = LinkEndpoint::bind(&key, self.options(&rt.relay.0, false, true), Arc::new(Nobody))
-            .await
-            .map_err(|e| e.to_string())?;
+        let opts = self.options(&rt.relay.0, false, true);
+        let ep = LinkEndpoint::bind(&key, opts.clone(), Arc::new(Nobody)).await.map_err(|e| e.to_string())?;
         if !ep.relay_ready(Duration::from_secs(8)).await {
             ep.close().await;
             return Err("the relay didn't answer".into());
         }
         if let Some(home) = &rt.home {
-            let mut codes = inside(&self.code_endpoints);
-            codes.retain(|c| c.strong_count() > 0);
-            codes.push(Arc::downgrade(&ep));
-            drop(codes);
-            self.answer_code(ep, home.offers.clone(), code, until);
+            self.record_code_endpoint(&ep);
+            self.answer_code(ep, key, opts, home.offers.clone(), code, until);
         }
         Ok(())
     }
 
+    fn record_code_endpoint(&self, ep: &Arc<LinkEndpoint>) {
+        let mut codes = inside(&self.code_endpoints);
+        codes.retain(|c| c.strong_count() > 0);
+        codes.push(Arc::downgrade(ep));
+    }
+
     /// Pairs whoever comes to `ep` with the code, for as long as the code is good. It doesn't belong to one `Runtime`:
-    /// the code goes on when the home computer's own endpoint is made again, and ends with `end_codes`.
-    fn answer_code(self: Arc<Shared>, ep: Arc<LinkEndpoint>, offers: Arc<Offers>, code: ShortCode, until: u64) {
-        let (tx, mut rx) = mpsc::channel::<PairIncoming>(4);
-        let serving = ep.clone();
-        let serve = tokio::spawn(async move { serving.serve(Targets { api: None, hub: None }, tx).await });
+    /// the code goes on when the home computer's own endpoint is made again, rebuilds its own endpoint if a network
+    /// change ends it, and ends with `end_codes`.
+    fn answer_code(
+        self: Arc<Shared>,
+        ep: Arc<LinkEndpoint>,
+        key: DeviceKey,
+        mut opts: Options,
+        offers: Arc<Offers>,
+        code: ShortCode,
+        until: u64,
+    ) {
+        opts.on = None;
         tokio::spawn(async move {
             let live = || unix_now() < until && offers.codes(unix_now()).contains(&code);
-            while live() {
-                let inc = tokio::select! {
-                    inc = rx.recv() => inc,
-                    _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
-                };
-                let Some(inc) = inc else { break };
-                // (none while the endpoint is made again)
-                let ours = |rt: &Arc<Runtime>| rt.home.as_ref().is_some_and(|h| Arc::ptr_eq(&h.offers, &offers));
-                let rt = loop {
-                    match self.runtime().filter(ours) {
-                        None if live() => tokio::time::sleep(Duration::from_millis(50)).await,
-                        rt => break rt,
+            let mut last_end: Option<std::time::Instant> = None;
+            let mut current = Some(ep);
+            while let Some(ep) = current.take() {
+                let (tx, mut rx) = mpsc::channel::<PairIncoming>(4);
+                let serving = ep.clone();
+                let serve = tokio::spawn(async move { serving.serve(Targets { api: None, hub: None }, tx).await });
+                let mut ending = ep.ending();
+                let mut ended = false;
+                while live() {
+                    let inc = tokio::select! {
+                        inc = rx.recv() => match inc {
+                            Some(inc) => inc,
+                            None => {
+                                ended = ep.ended();
+                                break;
+                            }
+                        },
+                        ok = ending.wait_for(|e| *e) => {
+                            ended = ok.is_ok();
+                            break;
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                    };
+                    // (none while the endpoint is made again)
+                    let ours = |rt: &Arc<Runtime>| rt.home.as_ref().is_some_and(|h| Arc::ptr_eq(&h.offers, &offers));
+                    let rt = loop {
+                        match self.runtime().filter(ours) {
+                            None if live() => tokio::time::sleep(Duration::from_millis(50)).await,
+                            rt => break rt,
+                        }
+                    };
+                    let Some(rt) = rt else { break };
+                    self.clone().host_one(rt, inc, Some(code.clone())).await;
+                }
+                serve.abort();
+                let _ = serve.await;
+                ep.close().await;
+                drop(ep);
+                if !ended || !live() {
+                    break;
+                }
+                if last_end.replace(std::time::Instant::now()).is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                log("keys: a short code's endpoint stopped by itself, starting it again");
+                while live() {
+                    if let Ok(next) = LinkEndpoint::bind(&key, opts.clone(), Arc::new(Nobody)).await {
+                        if opts.relay.is_some() && !next.relay_ready(Duration::from_secs(8)).await {
+                            next.close().await;
+                        } else {
+                            self.record_code_endpoint(&next);
+                            current = Some(next);
+                            break;
+                        }
                     }
-                };
-                let Some(rt) = rt else { break };
-                self.clone().host_one(rt, inc, Some(code.clone())).await;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
             }
-            serve.abort();
-            let _ = serve.await;
-            ep.close().await;
         });
     }
 
@@ -2193,7 +2292,8 @@ impl Shared {
             let news = |l: &Roster| {
                 draft.body.devices.iter().any(|d| {
                     let had = l.device(&d.id).map(|k| k.addrs.as_slice()).unwrap_or(&[]);
-                    d.addrs.iter().any(|a| !had.contains(a))
+                    // A peer can move back to a known address. Upkeep waits for it to be first.
+                    address_news(had, &d.addrs, d.id != rt.id)
                 })
             };
             if let Some(l) = &last
@@ -2928,6 +3028,10 @@ pub mod home;
 
 #[path = "port.rs"]
 mod port;
+
+fn address_news(had: &[SocketAddr], now: &[SocketAddr], peer: bool) -> bool {
+    (peer && now.first() != had.first()) || now.iter().any(|a| !had.contains(a))
+}
 
 #[cfg(test)]
 #[path = "keys_tests.rs"]

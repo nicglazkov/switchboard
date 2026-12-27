@@ -49,6 +49,7 @@ fi
 
 start=$(date +%s)
 . scripts/clean-paths.sh; clean_paths  # no local folders in the library
+clean_c_paths aarch64-linux-android x86_64-linux-android armv7-linux-androideabi i686-linux-android
 T=()
 for abi in $ABIS; do T+=(-t "$abi"); done
 rm -rf "$JNI" "$GEN"

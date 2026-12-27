@@ -230,6 +230,18 @@ class AgentConfTest(RpcBase):
         self.poll()
         self.assertEqual(read(self.p), {'machine': 'desk', 'servers': ['http://192.0.2.9:8130']})
 
+    def test_unconfigured_server_does_not_overwrite_saved_server_addresses(self):
+        # First setup: a computer with no saved server addresses yet accepts them even when servers_unset is true.
+        self.p.unlink()
+        self.poll(servers=['http://192.0.2.9:8130'], servers_unset=True)
+        self.assertEqual(read(self.p)['servers'], ['http://192.0.2.9:8130'])
+        # Once saved, an unconfigured server (new/lost data folder) does not overwrite them.
+        self.poll(servers=['http://192.0.2.55:8130'], servers_unset=True)
+        self.assertEqual(read(self.p)['servers'], ['http://192.0.2.9:8130'])
+        # Once configured (servers_unset absent/False), the computer takes the new server's addresses.
+        self.poll(servers=['http://192.0.2.55:8130'])
+        self.assertEqual(read(self.p)['servers'], ['http://192.0.2.55:8130'])
+
     def test_a_place_that_could_not_be_saved_says_so(self):
         with mock.patch.object(self.sb, '_jput', side_effect=OSError(28, 'No space left on device')):
             code, err = self.cli('remove', 'Data')

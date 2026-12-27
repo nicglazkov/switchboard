@@ -416,8 +416,9 @@ class AgyServerTest(unittest.TestCase):
 
     def test_claude_code_that_was_slow_is_unknown_and_asked_again_on_a_press(self):
         app = self.app(on=False)
-        none = {'here': True, 'version': None, 'update': None}
-        self.m.setup = {'claude': dict(none, slow=True), 'codex': none}
+        slow = {'here': True, 'version': None, 'update': None, 'slow': True}
+        gone = {'here': False, 'version': None, 'update': None}
+        self.m.setup = {'claude': slow, 'codex': gone}
         a = self.desk(app)['agent_setup']
         self.assertEqual((a['claude']['state'], a['claude']['action'], 'state' in a['codex']), ('unknown', 'install', False))
         self.m.said['accounts'] = {'agent_setup': {'claude': {'here': True, 'version': '2.1.300', 'update': 'claude update'}}}
@@ -482,6 +483,11 @@ class AgyServerTest(unittest.TestCase):
         old = said(here=True, version='0.130.0', update='codex update', old_copy=True)
         self.assertEqual((old['version'], old['action'], old['command']), ('0.130.0', None, None))
         self.assertIn('irm https://chatgpt.com/codex/install.ps1 | iex and answer y', old['why'])
+        unseen = said(here=True)
+        self.assertEqual(unseen['state'], 'unknown')
+        self.assertIn("Can't tell whether Codex", unseen['why'])
+        slow = said(here=True, slow=True)
+        self.assertEqual((slow['state'], 'why' in slow), ('unknown', False))
 
     def test_an_older_helper_on_windows_is_asked_to_update_first(self):
         app = self.app(on=False)

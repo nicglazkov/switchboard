@@ -132,18 +132,24 @@ impl Grab {
                 self.send(FOLLOW, b, now);
             }
             Hand::Turn(by) => {
+                if !by[0].is_finite() || !by[1].is_finite() {
+                    return;
+                }
                 let was = self.raw;
                 self.raw[0] -= by[0] * TURN[0];
                 self.raw[1] += by[1] * TURN[1];
                 self.moved(was, when, b, FOLLOW / 5., now);
             }
             Hand::Pan(by) => {
+                if !by[0].is_finite() || !by[1].is_finite() {
+                    return;
+                }
                 let was = self.raw;
                 self.push(by, b);
                 self.moved(was, when, b, FOLLOW / 3., now);
             }
             Hand::Zoom { by, at } => {
-                if !by.is_finite() || by <= 0. {
+                if !by.is_finite() || by <= 0. || !at[0].is_finite() || !at[1].is_finite() {
                     return;
                 }
                 let was = b.within(ZOOMS, self.raw[ZOOMS]);
@@ -171,10 +177,13 @@ impl Grab {
         }
     }
 
-    /// The camera itself goes somewhere else, where the limits are others.
-    pub fn again(&mut self, b: &Base, now: bool) {
+    /// The camera itself goes somewhere else, where the limits are others. True when it moved the camera back in range.
+    pub fn again(&mut self, b: &Base, now: bool) -> bool {
         if !self.held && (0..TURNS).any(|i| b.within(i, self.raw[i]) != self.raw[i]) {
             self.send(GLIDE, b, now);
+            true
+        } else {
+            false
         }
     }
 
@@ -340,6 +349,11 @@ mod tests {
         let mut g = new();
         for by in [0., -1., f32::NAN, f32::INFINITY] {
             g.act(Hand::Zoom { by, at: [0., 0.] }, Instant::now(), &BASE, false);
+        }
+        for bad in [[f32::NAN, 0.], [0., f32::INFINITY], [f32::NEG_INFINITY, 1.]] {
+            g.act(Hand::Turn(bad), Instant::now(), &BASE, false);
+            g.act(Hand::Pan(bad), Instant::now(), &BASE, false);
+            g.act(Hand::Zoom { by: 2., at: bad }, Instant::now(), &BASE, false);
         }
         assert_eq!(run(&mut g), [0.; TURNS]);
         g.act(Hand::Zoom { by: 1e9, at: [500., 300.] }, Instant::now(), &BASE, false);

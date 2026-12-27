@@ -21,7 +21,9 @@ Server replies and behavior for grouping the board by project, preparing a compu
   ```
 - When `machines.length <= 1`, apps hide computer grouping controls and computer badges.
 - When `machines.length > 1` and a project has only one entry in `copies`, apps display plainly that the project is only on that computer (for example, `Only on Studio`).
-- Users can toggle between grouping by **Projects** and **Computers** on the board.
+- Choose **Projects** or **Computers** on the desktop board. Switchboard remembers the choice.
+- Sub-chats stay with the parent project. **No project** holds chats without a project ID. Two folders with the same name can belong to different projects.
+- **New chat** in a project starts with a known copy and prefers an online computer. Check the folder before you start.
 
 ## Prepare a computer for a project (#226)
 

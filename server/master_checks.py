@@ -1,4 +1,5 @@
 """Independent checks and issue assignments. Only the person route accepts policy."""
+import base64
 import json
 import os
 import re
@@ -34,6 +35,32 @@ def allowed(w, head, base):
     c = w.get('check') or {}
     return bool(head and base and c.get('head') == head and c.get('base_head') == base
                 and (c.get('status') == 'passed' or c.get('override') is True))
+
+
+def pictures(values):
+    # Accept inline evidence only. Never open a path supplied in a chat.
+    if not isinstance(values, list) or len(values) > 8:
+        raise ValueError
+    for value in values:
+        if not isinstance(value, str) or len(value) > 256000:
+            raise ValueError
+        data = base64.b64decode(value, validate=True)
+        if (data[:8] != bytes.fromhex('89504e470d0a1a0a') or data[12:16] != b'IHDR'
+                or not data.endswith(bytes.fromhex('0000000049454e44ae426082'))
+                or any(not 0 < int.from_bytes(data[i:i+4], 'big') <= 4096 for i in (16, 20))):
+            raise ValueError
+    return list(values)
+
+
+def final_report(j):
+    final = j.get('final')
+    if not final:
+        return None
+    pending = [w['id'] for w in j['workers'].values()
+               if (w.get('check') or {}).get('status') != 'passed']
+    if final.get('status') != 'passed':
+        pending.append('final')
+    return dict(final, needs_person=pending, pictures=final.get('pictures', []))
 
 
 def summary(j):
@@ -193,6 +220,15 @@ class Checks:
                 except Exception:
                     self.commands = old
                     raise
+        elif action == 'pictures':
+            final = j.get('final') or {}
+            if not final.get('head') or final['head'] != body.get('head'):
+                raise self.HttpError(409, 'Open the latest final review before attaching pictures.')
+            try:
+                images = pictures(body.get('pictures'))
+            except ValueError:
+                raise self.HttpError(400, 'Choose up to eight PNG pictures under 187 KB each and 4096 pixels per side.')
+            self._record(final, pictures=images)
         elif action == 'final':
             self._begin(j, None)
         else:
@@ -220,6 +256,11 @@ class Checks:
                 else:
                     if not w.get('claim') or c.get('status') != 'passed' or w.get('pr') or j['state'] != 'running':
                         raise self.HttpError(409, 'Check the issue, its review and any existing pull request.')
+                    fo = getattr(self.app.feat, 'failover', None)
+                    if fo is not None:
+                        blocked = fo.push_blocked_reason(j['machine'], folder=j['folder'])
+                        if blocked:
+                            raise self.HttpError(409, blocked, {'need': 'resolve_failover'})
                     req = dict(verb='wt_pr', github=j['github'], repo_id=j['repo_id'],
                         number=j['issues'][w['task_id']]['number'], head=head, base_head=base, branch=w['branch'],
                         base_branch=j['base_branch'], comment=j['comments'])

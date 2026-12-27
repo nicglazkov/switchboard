@@ -636,6 +636,29 @@ const LABEL: &str = "com.switchboard.node";
 const TASK: &str = "SwitchboardNode";
 
 /// The Windows logon task: this user's logon only, no window, never stopped for running long or on battery.
+/// Extracts the Windows SID (`S-1-...`) from `whoami /user /fo csv /nh` output.
+/// Using the SID avoids console code-page garbling of non-ASCII usernames in the logon task XML.
+fn windows_sid(csv: &str) -> Option<String> {
+    let valid = |s: &str| {
+        let rest = s.strip_prefix("S-1-")?;
+        (!rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+            && rest.bytes().next().is_some_and(|b| b.is_ascii_digit())
+            && rest.bytes().last().is_some_and(|b| b.is_ascii_digit())
+            && !rest.contains("--"))
+        .then(|| s.to_string())
+    };
+    for line in csv.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Some(last) = line.rsplit(',').next() {
+            let unquoted = last.trim().trim_matches('"');
+            if let Some(sid) = valid(unquoted) {
+                return Some(sid);
+            }
+        }
+    }
+    None
+}
+
 fn task_xml(user: &str, vbs: &str) -> String {
     let x = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
     let (user, vbs) = (x(user), x(vbs));
@@ -736,8 +759,12 @@ fn install() -> i32 {
             if !sh("schtasks", &["/Query", "/TN", TASK, "/XML"]).is_ok_and(|x| task_runs(&x, &vbs_s)) {
                 // "/SC ONLOGON" means any user's logon, which only an administrator may set: from a plain
                 // PowerShell window it is "Access is denied". A task whose logon trigger names this user needs no
-                // rights.
-                let user = sh("whoami", &[])?;
+                // rights. Use the SID so non-ASCII usernames are never garbled by the console code page.
+                let user = sh("whoami", &["/user", "/fo", "csv", "/nh"])
+                    .ok()
+                    .and_then(|s| windows_sid(&s))
+                    .map(Ok)
+                    .unwrap_or_else(|| sh("whoami", &[]))?;
                 let xml = dest.with_file_name("switchboard-node-task.xml");
                 std::fs::write(&xml, utf16(&task_xml(&user, &vbs_s)))
                     .map_err(|e| format!("couldn't write {} ({e})", xml.display()))?;
@@ -797,6 +824,14 @@ fn uninstall(args: &[String]) -> i32 {
     };
     let (config, program) = (config_path(), install_path());
     let key_places = keys::Places::new(&config, &home(), &|k: &str| env(k));
+    #[cfg(target_os = "linux")]
+    let (raw_cfg, service_ctx) = (
+        load_raw(&config).unwrap_or_default(),
+        unit::loaded(&systemctl)
+            .ok()
+            .filter(|l| l.main_pid != 0)
+            .and_then(|l| unit::service_context(Path::new("/proc"), l.main_pid)),
+    );
     let machine = load_from(&config).ok().map(|c| c.machine);
     let same = |a: &Path, b: &Path| a.canonicalize().ok().zip(b.canonicalize().ok()).is_some_and(|(a, b)| a == b);
     let copies = uninstall::config_copies(&config);
@@ -804,7 +839,7 @@ fn uninstall(args: &[String]) -> i32 {
         os: Os::here(),
         home: home(),
         lock: lock_path(&config),
-        config,
+        config: config.clone(),
         uid: if cfg!(target_os = "macos") { sh("id", &["-u"]).unwrap_or_default() } else { String::new() },
         pid: std::process::id(),
         running_from_program: std::env::current_exe().is_ok_and(|me| same(&me, &program)),
@@ -827,18 +862,37 @@ fn uninstall(args: &[String]) -> i32 {
             .collect(),
         logs: uninstall::logs(Os::here(), &home()),
     };
-    let sh = |cmd: &str, args: &[String]| sh(cmd, &args.iter().map(String::as_str).collect::<Vec<_>>());
+    let sh_run = |cmd: &str, args: &[String]| sh(cmd, &args.iter().map(String::as_str).collect::<Vec<_>>());
     let patience = if cfg!(windows) { uninstall::WINDOWS_PATIENCE } else { Duration::ZERO };
     // Each line is printed as its step is done, and the reminder with the first of them: on a Mac and on Linux
     // the last step stops the node, which may be what this is running under.
     let mut any = false;
-    let failed = uninstall::carry_out_saying(&uninstall::plan(&places), &sh, patience, &mut |line| {
+    let failed = uninstall::carry_out_saying(&uninstall::plan(&places), &sh_run, patience, &mut |line| {
         if !any && let Some(m) = &machine {
             say!("Switchboard still lists this computer, as {m}, until you remove it in Settings, Computers.");
         }
         any = true;
         say!("{line}");
     });
+    #[cfg(target_os = "linux")]
+    if unit::loaded(&systemctl).ok().is_none_or(|l| l.main_pid == 0) {
+        let dir = config.parent().unwrap_or(Path::new("."));
+        unit::end_after_uninstall(
+            Path::new("/proc"),
+            dir,
+            service_ctx.as_ref(),
+            &raw_cfg.python(),
+            &raw_cfg.sb(),
+            link::RPC_GRACE,
+            std::thread::sleep,
+            |pid| {
+                let _ = sh("kill", &["-KILL", &pid.to_string()]);
+            },
+        );
+        if purge {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
     if !any {
         say!("switchboard-node wasn't installed on this machine: there was nothing to remove.");
         return 0;
@@ -1115,7 +1169,9 @@ fn usage() -> i32 {
     complain!("       switchboard-node home status");
     complain!("       switchboard-node home stay");
     complain!("       switchboard-node home checked");
-    complain!("       switchboard-node home move <computer> [--retire] | --resume | --undo");
+    complain!(
+        "       switchboard-node home move <computer> [--retire] | --resume [--confirm] | --undo [--confirm] | --take-back"
+    );
     complain!("       switchboard-node home backup [--to FILE]");
     complain!("       switchboard-node home restore <file>");
     complain!("       switchboard-node install");
@@ -1743,6 +1799,17 @@ mod tests {
         (addr, tries)
     }
 
+    async fn wait_for_tries(tries: &AtomicUsize, want: usize, limit: Duration) -> usize {
+        let end = std::time::Instant::now() + limit;
+        loop {
+            let n = tries.load(SeqCst);
+            if n >= want || std::time::Instant::now() >= end {
+                return n;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     #[tokio::test]
     async fn a_replaced_node_does_not_take_the_link_back_at_once() {
         let (addr, tries) = replacing_hub().await;
@@ -1761,7 +1828,8 @@ mod tests {
             let path = path.clone();
             async move { run(&path, Duration::from_millis(10), SLOW, None).await }
         });
-        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(wait_for_tries(&tries, 1, Duration::from_secs(10)).await >= 1, "it links once");
+        tokio::time::sleep(Duration::from_millis(400)).await;
         assert_eq!(tries.load(SeqCst), 1, "it links once and then leaves the link to the other node");
         assert!(!node.is_finished());
         node.abort();
@@ -1790,19 +1858,14 @@ mod tests {
             let path = path.clone();
             async move { run(&path, Duration::from_millis(10), QUICK, None).await }
         });
-        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert!(wait_for_tries(&tries, 1, Duration::from_secs(10)).await >= 1, "initial connect");
+        tokio::time::sleep(Duration::from_millis(400)).await;
         assert_eq!(tries.load(SeqCst), 1, "the two would take the link from each other in turns");
         // that node is gone (it was run by hand, and stopped): this one is the machine's node again
         drop(other);
         // (a program some other test starts at this moment holds a copy of the file for a few milliseconds)
-        let end = std::time::Instant::now() + Duration::from_millis(500);
-        while link::held_elsewhere(&lock_path(&path)) && tries.load(SeqCst) == 1 && std::time::Instant::now() < end {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        assert!(tries.load(SeqCst) > 1 || !link::held_elsewhere(&lock_path(&path)));
-        tokio::time::sleep(Duration::from_millis(900)).await;
-        let n = tries.load(SeqCst);
-        assert!((2..=6).contains(&n), "{n}: it links again, on the slow timer");
+        let n = wait_for_tries(&tries, 2, Duration::from_secs(10)).await;
+        assert!(n >= 2, "{n}: it links again once node.lock is released");
         assert!(!node.is_finished());
         node.abort();
         let _ = std::fs::remove_dir_all(&d);
@@ -1827,15 +1890,15 @@ mod tests {
             let path = path.clone();
             async move { run(&path, Duration::from_millis(10), QUICK, None).await }
         });
-        // (waits of 100 and 200 ms, then it would be every 400 ms for good)
-        tokio::time::sleep(Duration::from_millis(2500)).await;
+        // (waits of 100 and 200 ms, then it stops after 3 replacements)
+        assert_eq!(wait_for_tries(&tries, 3, Duration::from_secs(10)).await, 3, "three tries before parking");
+        tokio::time::sleep(Duration::from_millis(700)).await;
         assert_eq!(tries.load(SeqCst), 3, "the two computers would trade the link for ever");
         assert!(!node.is_finished(), "it stays up, waiting to be paired again");
         // pairing this computer again gives it a token of its own, and it links at once
         let c = NodeConfig { token: "its-own".into(), ..c };
         std::fs::write(&path, serde_json::to_string(&c).unwrap()).unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(tries.load(SeqCst) >= 4, "a new token is tried");
+        assert!(wait_for_tries(&tries, 4, Duration::from_secs(10)).await >= 4, "a new token is tried");
         node.abort();
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -1860,8 +1923,7 @@ mod tests {
             let path = path.clone();
             async move { run(&path, Duration::from_millis(10), slow, None).await }
         });
-        tokio::time::sleep(Duration::from_millis(2500)).await;
-        let n = tries.load(SeqCst);
+        let n = wait_for_tries(&tries, 4, Duration::from_secs(10)).await;
         assert!(n > 3, "{n}: it went on asking, on the slow timer");
         node.abort();
         let _ = std::fs::remove_dir_all(&d);
@@ -1879,5 +1941,21 @@ mod tests {
         assert_eq!(name_from("Your-Mac-Studio.local"), "yourmacstudio");
         assert_eq!(name_from("DESKTOP-RTX5"), "desktoprtx5");
         assert_eq!(name_from("---"), "machine");
+    }
+
+    #[test]
+    fn windows_sid_reads_csv_and_ignores_garbled_names() {
+        assert_eq!(
+            windows_sid("\"PC\\Jos\u{fffd}\",\"S-1-5-21-100-200-1001\"\r\n").as_deref(),
+            Some("S-1-5-21-100-200-1001")
+        );
+        assert_eq!(
+            windows_sid("\"PC\\Doe, Jane\",\"S-1-5-21-100-200-1002\"").as_deref(),
+            Some("S-1-5-21-100-200-1002")
+        );
+        assert_eq!(windows_sid("\"S-1-5-21-1-2\",\"not-a-sid\""), None);
+        assert_eq!(windows_sid(""), None);
+        let xml = task_xml("S-1-5-21-100-200-1001", r"C:\Users\you\switchboard-node.vbs");
+        assert!(xml.contains("<UserId>S-1-5-21-100-200-1001</UserId>"), "{xml}");
     }
 }

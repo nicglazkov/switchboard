@@ -82,6 +82,7 @@ pub struct HarborView {
     lost: Option<Lost>,
     /// The card in the last picture drawn.
     carded: Option<What>,
+    focus_card: bool,
     card: FocusHandle,
     press: Option<Press>,
     keys: HashMap<What, FocusHandle>,
@@ -174,6 +175,7 @@ impl HarborView {
             on_name: false,
             pick: None,
             carded: None,
+            focus_card: false,
             card: cx.focus_handle(),
             press: None,
             keys: HashMap::new(),
@@ -541,7 +543,10 @@ impl HarborView {
     fn press_on(&mut self, what: &What, cx: &mut Context<Self>) {
         match what {
             What::Chat(k) if self.model.rest(k).is_none() => cx.emit(HarborEvent::Open(k.clone())),
-            _ => self.show(Some(what.clone()), cx),
+            _ => {
+                self.focus_card = true;
+                self.show(Some(what.clone()), cx);
+            }
         }
     }
 
@@ -554,7 +559,8 @@ impl HarborView {
             }
             What::Computer(m) => {
                 let tower = self.model.towers.iter().find(|x| x.machine == *m)?;
-                let mut sub = count(tower, &self.model);
+                let mut sub =
+                    format!("{} · {}", sb_core::model::computer_kind(tower.form.as_deref()), count(tower, &self.model));
                 match self.told.as_ref().map_or(0, |h| h.away(m)) {
                     0 => {}
                     n => sub += &format!(". There's no room for {n} of the ships, but here they all are."),
@@ -831,7 +837,9 @@ impl Render for HarborView {
         // What had the keys can go away (a ship whose chat ended, a card): without this no shortcut would work.
         let carded = self.carded != self.pick && self.card.contains_focused(window, cx);
         self.carded = self.pick.clone();
-        if carded || window.focused(cx).is_none() {
+        if std::mem::take(&mut self.focus_card) && self.pick.is_some() {
+            window.focus(&self.card, cx);
+        } else if carded || window.focused(cx).is_none() {
             window.focus(&self.root, cx);
         }
         self.next(window);
@@ -899,7 +907,7 @@ fn count(tower: &Tower, h: &Harbor) -> String {
 }
 
 fn say_tower(tower: &Tower, h: &Harbor) -> String {
-    format!("{}, a computer. {}", tower.label, count(tower, h))
+    format!("{}, {}. {}", tower.label, sb_core::model::computer_kind(tower.form.as_deref()), count(tower, h))
 }
 
 /// What the picture has of the chats, with the words for a screen reader. A boat for many comes after the ship's others.
@@ -914,16 +922,10 @@ fn in_picture(h: &Harbor) -> Vec<(What, String)> {
 
 /// The scene's words for what the board says.
 fn for_scene(h: &Harbor, hot: Option<What>, dark: bool, month: u32) -> scene::Harbor {
-    let kind = |t: &Tower| {
-        let name = t.label.to_lowercase();
-        // The only thing known about a computer is its system, so a laptop is one that's called so.
-        if name.contains("laptop") || name.contains("book") {
-            Kind::Laptop
-        } else if t.os.as_deref() == Some("linux") {
-            Kind::Server
-        } else {
-            Kind::Desktop
-        }
+    let kind = |t: &Tower| match t.form.as_deref() {
+        Some("laptop") => Kind::Laptop,
+        Some("server") => Kind::Server,
+        _ => Kind::default(),
     };
     let computers = h.towers.iter().map(|t| scene::Computer {
         id: t.machine.clone(),
@@ -1036,7 +1038,13 @@ impl BoardView {
             let (app, root) = (self.app.clone(), self.focus.clone());
             let view = cx.new(|cx| HarborView::new(app, root, window, cx));
             let sub = cx.subscribe(&view, |this, _, e: &HarborEvent, cx| match e {
-                HarborEvent::Open(k) => this.enter(k.clone(), cx),
+                HarborEvent::Open(k) => {
+                    if this.app.read(cx).snap.session(k).is_none() {
+                        this.app.update(cx, |a, cx| a.toast("That chat has ended.", None, false, cx));
+                    } else {
+                        this.enter(k.clone(), cx);
+                    }
+                }
                 HarborEvent::Gone => cx.notify(),
             });
             self.pier.view = Some((view, sub));
@@ -1669,5 +1677,24 @@ mod tests {
             let hidden = h.model.ships.iter().find(|s| !s.drawn).unwrap().key.clone();
             assert_eq!(for_scene(&h.model, Some(What::Chat(hidden)), false, 6).hot, boss);
         });
+    }
+
+    #[gpui::test]
+    fn keyboard_opened_lighthouse_card_gets_focus_and_ended_ship_says_so(cx: &mut TestAppContext) {
+        let w = board(cx);
+        w.update(cx, |v, window, cx| v.show_harbor(true, window, cx)).unwrap();
+        cx.run_until_parked();
+        let harbor = w.update(cx, |v, _, _| v.pier.view.as_ref().unwrap().0.clone()).unwrap();
+        let tower = harbor.read_with(cx, |h, _| What::Computer(h.model.towers[0].machine.clone()));
+        harbor.update(cx, |h, cx| h.press_on(&tower, cx));
+        cx.run_until_parked();
+        let card_focused = w.update(cx, |_, window, cx| harbor.read(cx).card.is_focused(window)).unwrap();
+        assert!(card_focused, "lighthouse card opened with keyboard must get focus");
+
+        // Opening a ship whose chat just ended shows a message instead of doing nothing.
+        harbor.update(cx, |_, cx| cx.emit(HarborEvent::Open("studio:gone-sid".into())));
+        cx.run_until_parked();
+        let toast = w.update(cx, |v, _, cx| v.app.read(cx).toasts.last().map(|t| t.title.clone())).unwrap();
+        assert_eq!(toast.as_deref(), Some("That chat has ended."));
     }
 }

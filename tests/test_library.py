@@ -977,6 +977,33 @@ class ServerLibraryTest(unittest.TestCase):
         self.assertEqual(self.lib.d['chats'][f'desk/{SID_A}'], [])
         self.assertFalse((self.state / 'library' / 'alpha').exists())
 
+    def test_tool_deleted_while_machine_was_off_list_is_removed_when_added_again(self):
+        self.publish(make_plugin(self.tmp / 'a', 'alpha'), 'alpha')
+        self.app.post('/api/library/connect', {'tool': 'alpha', 'machine': 'lap', 'on': True})
+        self.assertEqual(self.install_of('lap', 'alpha'), 1)
+        # Take lap off the server's machine list, delete alpha, then add lap back.
+        saved_lap = self.app.fleet.machines.pop('lap')
+        saved_state = self.app.fleet.state.pop('lap', None)
+        self.app.post('/api/library/delete', {'tool': 'alpha'})
+        self.assertEqual(self.install_of('lap', 'alpha'), 1, 'still on lap while off the list')
+        self.app.fleet.machines['lap'] = saved_lap
+        if saved_state is not None:
+            self.app.fleet.state['lap'] = saved_state
+        self.app.fleet.poll()
+        self.lib.states.pop('lap', None)
+        self.lib.after_poll()
+        self.assertIsNone(self.install_of('lap', 'alpha'), 'deleted tool is dropped once lap returns')
+
+        # Also check server poll marks servers_unset when a server has no saved prefs yet (#598).
+        self.app.fleet.servers = ['http://192.0.2.55:8130']
+        self.app.fleet.keys = 'off'
+        self.app._tell_helpers(self.app._prefs_raw())
+        req = self.app.fleet._list_req(saved_lap)
+        self.assertTrue(req.get('servers_unset'))
+        self.app.post('/api/prefs', {'auto_stop_h': 0}, ua='SwitchboardDesktop/1.0')
+        req2 = self.app.fleet._list_req(saved_lap)
+        self.assertNotIn('servers_unset', req2)
+
     def test_a_machine_that_was_away_catches_up(self):
         p = make_plugin(self.tmp / 'a', 'alpha')
         self.publish(p, 'alpha')

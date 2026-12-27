@@ -57,6 +57,37 @@ def what(data):
 
 
 class ArtifactPathsTest(unittest.TestCase):
+    def test_review_requires_all_evidence_and_matches_exact_bytes(self):
+        import json
+        import public_review
+        root = Path(mkdtemp())
+        self.addCleanup(rmtree, root)
+        out, review, commit = root / 'out', root / 'review', 'a' * 40
+        out.mkdir()
+        (out / 'app').write_bytes(b'package')
+        for group in ('pictures', 'installer', 'issues', 'jobs'):
+            (review / group).mkdir(parents=True)
+            (review / group / 'sample').write_bytes(b'clean')
+        args = (out, review, commit)
+        receipt = json.loads(public_review.verify(*args, prepare=True))
+        def save():
+            (review / 'review.json').write_text(json.dumps(receipt))
+        save()
+        with self.assertRaises(ValueError):
+            public_review.verify(*args)
+        receipt['passed'] = True
+        save()
+        public_review.verify(*args)
+        (out / 'app').write_bytes(b'rebuilt')
+        with self.assertRaises(ValueError):
+            public_review.verify(*args)
+        (review / 'jobs' / 'sample').write_bytes(BAD)
+        with self.assertRaises(ValueError):
+            public_review.verify(*args, prepare=True)
+        (review / 'jobs' / 'sample').unlink()
+        with self.assertRaises(ValueError):
+            public_review.verify(*args, prepare=True)
+
     def test_every_system_and_both_text_forms(self):
         for home in ('/Users/casey/', '/home/casey/', 'C:\\Users\\Casey Doe\\', 'c:/users/casey/'):  # leakscan: allow
             for code in ('utf-8', 'utf-16le'):

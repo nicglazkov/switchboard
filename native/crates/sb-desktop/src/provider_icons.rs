@@ -96,62 +96,6 @@ pub fn look(cx: &mut App) {
     .detach();
 }
 
-thread_local! {
-    static ART: RefCell<HashMap<String, Option<Arc<RenderImage>>>> = RefCell::new(HashMap::new());
-}
-
-pub fn projects(snap: &sb_core::Snapshot, cx: &mut App) {
-    let mut todo = Vec::new();
-    ART.with_borrow_mut(|cache| {
-        for s in snap.sessions() {
-            let Some(hex) = s.chat_icon.as_ref().filter(|x| x.starts_with("89504e47") && x.len() <= 16384) else {
-                continue;
-            };
-            if cache.len() >= 256 || cache.contains_key(hex) {
-                continue;
-            }
-            cache.insert(hex.clone(), None);
-            todo.push(hex.clone());
-        }
-    });
-    if todo.is_empty() {
-        return;
-    }
-    cx.spawn(async move |cx| {
-        let done = cx
-            .background_executor()
-            .spawn(async move {
-                todo.into_iter()
-                    .filter_map(|hex| {
-                        let data = hex
-                            .as_bytes()
-                            .as_chunks::<2>()
-                            .0
-                            .iter()
-                            .map(|b| u8::from_str_radix(std::str::from_utf8(b).ok()?, 16).ok())
-                            .collect::<Option<Vec<_>>>()?;
-                        Some((hex, Some(fit(&decode(&data)?, 52))))
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .await;
-        cx.update(|cx| {
-            ART.with_borrow_mut(|cache| cache.extend(done));
-            cx.refresh_windows();
-        });
-    })
-    .detach();
-}
-
-pub fn project(value: &str, size: f32) -> Div {
-    let picture = ART.with_borrow(|cache| cache.get(value).cloned().flatten());
-    let tile = div().size(px(size)).text_size(px(size * 0.76));
-    match picture {
-        Some(image) => tile.child(img(image).size_full()),
-        None => tile.child(if value.len() > 16 { "◇" } else { value }.to_string()),
-    }
-}
-
 fn names() -> impl Iterator<Item = &'static str> {
     Agent::ALL.into_iter().map(Agent::key).chain(MAKERS.into_iter().map(|(_, icon)| icon))
 }

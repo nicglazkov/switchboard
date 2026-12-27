@@ -256,7 +256,7 @@ impl BoardView {
             .justify_center()
             .text_size(px(14.))
             .when(busy || done, |d| d.opacity(0.75))
-            .when(busy, |d| d.child(ui::spinner("join-spin", 14., t.on_accent)))
+            .when(busy, |d| d.child(crate::setupscene::busy(c.cx, "join-spin", 14., t.on_accent)))
             .when(done, |d| d.child(ui::icon("check", 14., t.on_accent)))
             .child(if busy {
                 "Connecting"
@@ -693,7 +693,7 @@ impl BoardView {
                     .gap(px(8.))
                     .text_size(px(12.5))
                     .text_color(t.dim)
-                    .child(ui::spinner(gpui::ElementId::from(format!("find-spin-{i}")), 14., t.dim))
+                    .child(crate::setupscene::busy(c.cx, gpui::ElementId::from(format!("find-spin-{i}")), 14., t.dim))
                     .child("Connecting")
                     .into_any_element()
             } else {

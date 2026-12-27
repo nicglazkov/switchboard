@@ -264,18 +264,30 @@ def take_lock():
             raise RuntimeError('Another server update is running.') from None
         return fd
     import fcntl
-    try:
-        fd = os.open(SHARE / 'install.lock', os.O_RDWR | os.O_CREAT, 0o600)
-    except OSError as e:
-        raise RuntimeError(f'could not write in ~/.local/share/switchboard ({e.strerror}), so nothing was changed') from None
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+    lock_path = SHARE / 'install.lock'
+    for _ in range(5):
+        try:
+            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError as e:
+            raise RuntimeError(f'could not write in ~/.local/share/switchboard ({e.strerror}), so nothing was changed') from None
+        locked = True
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            raise RuntimeError('An update is already running on this computer. If it never ends, restart the home computer.') from None
+        except OSError:  # a disk that can't lock files: the installer says so and goes on, and so does this
+            locked = False
+        if not locked:
+            return fd
+        try:
+            a, b = os.fstat(fd), os.stat(lock_path)
+            if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino):
+                return fd
+        except OSError:
+            pass
         os.close(fd)
-        raise RuntimeError('An update is already running on this computer. If it never ends, restart the home computer.') from None
-    except OSError:  # a disk that can't lock files: the installer says so and goes on, and so does this
-        pass
-    return fd
+    raise RuntimeError('An update is already running on this computer. If it never ends, restart the home computer.')
 
 
 def windows_install(top, no_hub, no_logon, st, log):
@@ -299,6 +311,16 @@ def windows_install(top, no_hub, no_logon, st, log):
     return p.wait(), []
 
 
+def installer_error(text):
+    # Put the recovery instructions first, even after a very long path or log prefix.
+    marker = 'put back, but did not start: '
+    command = 'Run: switchboard start --missing'
+    if marker in text and command in text.split(marker, 1)[1]:
+        parts = text.split(marker, 1)[1].split(command, 1)[0].strip()
+        return f'The previous server was {marker}{parts} {command}'
+    return text[:400]
+
+
 def install(top, no_hub, st, log, lock):
     argv = ['bash', str(top / 'scripts' / 'install' / 'install-server.sh'), '--yes', '--no-setup', '--plain']
     if no_hub:
@@ -307,9 +329,11 @@ def install(top, no_hub, st, log, lock):
     p = subprocess.Popen(argv, cwd=str(top), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, env=env, text=True, errors='replace', start_new_session=True,
                          pass_fds=(lock,))
-    tail = []
+    tail, rollback = [], None
     for line in p.stdout:
         log.write(line)
+        if 'put back, but did not start: ' in line and 'switchboard start --missing' in line:
+            rollback = line.rstrip()
         tail = (tail + [line.rstrip()])[-12:]
         if line.startswith('== '):
             name = line[3:].strip()
@@ -324,7 +348,7 @@ def install(top, no_hub, st, log, lock):
     code = p.wait()
     if code < 0:  # killed: what it was running goes on without it
         end_group(p.pid)
-    return code, tail
+    return code, [rollback] if rollback else tail
 
 
 def replaced():
@@ -472,7 +496,7 @@ def main():
         result = {'step': 'done', 'ok': True, 'error': None}
     except Exception as e:
         log.write(f'failed: {e}\n')
-        result = {'ok': False, 'error': str(e)[:400]}
+        result = {'ok': False, 'error': installer_error(str(e))}
         if installing:  # before the installer ran, nothing was touched
             repair(log)
             if went_in(a.version, st.s.get('from')):

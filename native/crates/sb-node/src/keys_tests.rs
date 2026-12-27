@@ -9,6 +9,23 @@ use tokio::net::{TcpListener, TcpStream};
 // Long enough for a loaded build host: a stand-down that waits on a second dial took over 20 s once in 15 runs.
 const LONG: Duration = Duration::from_secs(45);
 
+#[test]
+fn failed_pull_waits_unless_reconnected() {
+    let retry = Duration::from_secs(2);
+    assert!(!pull_due(1, 1, Some(Duration::from_millis(250)), retry));
+    assert!(pull_due(1, 1, Some(retry), retry));
+    assert!(pull_due(2, 1, Some(Duration::ZERO), retry));
+}
+
+#[test]
+fn returning_peer_moves_back_to_the_front_of_the_roster() {
+    let a = "192.0.2.1:8137".parse().unwrap();
+    let b = "192.0.2.2:8137".parse().unwrap();
+    assert!(address_news(&[a, b], &[b, a], true));
+    assert!(!address_news(&[b, a], &[b, a], true));
+    assert!(!address_news(&[a, b], &[b, a], false));
+}
+
 fn scratch(tag: &str) -> PathBuf {
     let d = crate::testdir::path(&format!("sb-node-keys-{tag}"));
     std::fs::create_dir_all(&d).unwrap();
@@ -598,8 +615,7 @@ async fn a_computer_pairs_with_a_link_reaches_home_and_is_cut_off_when_removed()
     assert_eq!((status, v["ok"].as_bool()), (200, Some(true)), "{v}");
     assert_eq!(*hub.unpaired.lock().unwrap(), vec!["laptop".to_string()]);
     until("the member hears it", || member.status().is_ok_and(|s| s.home.is_some_and(|h| h.refused))).await;
-    // It goes on dialing. Nothing from home comes through, and it never counts as connected: a request here gets no
-    // answer, or this computer's own one that home is away (standin.rs), which begins after `away_after`.
+    // Once refused, even the local offline service closes new connections.
     let end = tokio::time::Instant::now() + Duration::from_secs(4);
     let looks = async {
         while tokio::time::Instant::now() < end {
@@ -611,10 +627,7 @@ async fn a_computer_pairs_with_a_link_reaches_home_and_is_cut_off_when_removed()
     };
     let asks = async {
         while tokio::time::Instant::now() < end {
-            if let Some(a) = get_through(member.ports.api_forward.unwrap()).await {
-                assert!(a.starts_with("HTTP/1.1 503") && a.contains("home_away"), "{a}");
-                assert!(!a.contains("hello from home"), "{a}");
-            }
+            assert!(get_through(member.ports.api_forward.unwrap()).await.is_none());
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
@@ -903,9 +916,10 @@ async fn a_short_code_still_pairs_after_the_endpoint_was_made_again() {
     let (id, offers) = (v_id(&home), home.runtime().unwrap().home.as_ref().unwrap().offers.clone());
     let (code, expires) = offers.mint_code(unix_now());
     let at = Options { bind: Some(free_port().await), pair: true, ..Options::default() };
-    let place = LinkEndpoint::bind(&DeviceKey::from_bytes(code.rendezvous_key()), at, Arc::new(Nobody)).await.unwrap();
+    let key = DeviceKey::from_bytes(code.rendezvous_key());
+    let place = LinkEndpoint::bind(&key, at.clone(), Arc::new(Nobody)).await.unwrap();
     let there = Peer { id: code.rendezvous_id(), relay: None, addrs: place.addrs() };
-    home.clone().answer_code(place.clone(), offers, code.clone(), expires);
+    home.clone().answer_code(place.clone(), key, at, offers, code.clone(), expires);
 
     homes.shutdown_background();
     until("home has a new endpoint", || home.runtime().is_some_and(|r| !std::ptr::eq(Arc::as_ptr(&r), was.as_ptr())))
@@ -995,6 +1009,159 @@ async fn what_is_kept_for_a_new_endpoint_goes_with_the_key_and_is_used_for_no_ot
     home.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_short_code_still_pairs_after_both_endpoints_ended() {
+    let (_fake, hub) = fake_hub().await;
+    let hd = scratch("home");
+    linked(&hd, "homebox");
+    keys_on(&hd);
+    let home = computer_at(&hd, hub, fake_server("").await, free_port().await).await;
+    let homes = doomed(&home);
+    home.tick().await;
+    let was = Arc::downgrade(&home.runtime().unwrap());
+    let (id, offers) = (v_id(&home), home.runtime().unwrap().home.as_ref().unwrap().offers.clone());
+    let (code, expires) = offers.mint_code(unix_now());
+    let code_rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let port = free_port().await;
+    let at = Options { bind: Some(port), pair: true, on: Some(code_rt.handle().clone()), ..Options::default() };
+    let key = DeviceKey::from_bytes(code.rendezvous_key());
+    let place = LinkEndpoint::bind(&key, at.clone(), Arc::new(Nobody)).await.unwrap();
+    let there = Peer { id: code.rendezvous_id(), relay: None, addrs: place.addrs() };
+    let was_place = Arc::downgrade(&place);
+    home.record_code_endpoint(&place);
+    home.clone().answer_code(place, key, at, offers, code.clone(), expires);
+
+    homes.shutdown_background();
+    code_rt.shutdown_background();
+    until("home has a new endpoint", || home.runtime().is_some_and(|r| !std::ptr::eq(Arc::as_ptr(&r), was.as_ptr())))
+        .await;
+    until("short code has a rebuilt endpoint", || {
+        inside(&home.code_endpoints)
+            .iter()
+            .any(|w| w.upgrade().is_some_and(|e| !std::ptr::eq(Arc::as_ptr(&e), was_place.as_ptr()) && !e.ended()))
+    })
+    .await;
+
+    let ep = LinkEndpoint::bind(
+        &DeviceKey::generate(),
+        Options { bind: Some(free_port().await), ..Options::default() },
+        Arc::new(Nobody),
+    )
+    .await
+    .unwrap();
+    let mut out = ep.pair_dial(&there).await.unwrap();
+    let channel = out.channel;
+    let binding = Binding { host: out.host.0, joiner: out.joiner.0, channel: &channel };
+    let about = About { name: "Phone".into(), kind: Kind::Phone, os: "ios".into(), stays_with: None };
+    let welcome = pairing::join(&mut out.stream, &Secret::from(code), &binding, &about).await.unwrap();
+    assert_eq!(welcome.home_id.to_string(), id);
+    assert_eq!(home.devices().unwrap().len(), 1);
+    drop(out);
+    ep.close().await;
+    home.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_restart_keeps_links_and_codes_until_another_program_owns_the_key() {
+    let (_fake, hub) = fake_hub().await;
+    let (hd, ld) = (scratch("home"), scratch("laptop"));
+    linked(&hd, "homebox");
+    keys_on(&hd);
+    let port = free_port().await;
+    let home = computer_at(&hd, hub, fake_server("").await, port).await;
+    let homes = doomed(&home);
+    home.tick().await;
+    let link = home.pair_new().await.unwrap().link;
+    let offers = home.runtime().unwrap().home.as_ref().unwrap().offers.clone();
+    let (code, _) = offers.mint_code(unix_now());
+
+    // Stop the old endpoint cleanly as tick() does on an endpoint death, then occupy its port so restart fails briefly.
+    let kept = Kept::of(&home.runtime().unwrap()).unwrap();
+    home.stop_runtime().await;
+    homes.shutdown_background();
+    *inside(&home.kept) = Some(kept);
+    let mut blocker = None;
+    let deadline = std::time::Instant::now() + LONG;
+    while blocker.is_none() && std::time::Instant::now() < deadline {
+        blocker = std::net::UdpSocket::bind(port).ok();
+        if blocker.is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let blocker = blocker.expect("port became free after stop_runtime");
+    home.tick().await;
+    assert!(home.runtime().is_none(), "restart failed while port is held");
+    assert!(home.has_key(), "key lock stays held across a brief restart failure");
+    assert!(inside(&home.kept).is_some(), "kept links and codes stay alive");
+    assert!(offers.codes(unix_now()).contains(&code), "short code was not revoked");
+
+    // Once the port frees, the next tick recovers with the same links and codes.
+    drop(blocker);
+    home.tick().await;
+    assert!(home.runtime().is_some());
+    let laptop = computer(&ld, hub, fake_server("").await).await;
+    laptop.join(&link, Some("Laptop".into()), home.addrs(), false).await.unwrap();
+    assert_eq!(home.devices().unwrap().len(), 1);
+
+    // If the failure lasts past KEPT_HOLD, the key and kept links/codes are dropped so another program can take over.
+    let link2 = home.pair_new().await.unwrap().link;
+    let offers2 = home.runtime().unwrap().home.as_ref().unwrap().offers.clone();
+    let (_code2, _) = offers2.mint_code(unix_now());
+    let homes2 = doomed(&home);
+    home.stop_runtime().await;
+    *inside(&home.kept) = Some(Kept {
+        id: DeviceKey::load(&home.places.key).unwrap().unwrap().0.id(),
+        print: String::new(),
+        paired: Arc::new(Paired::load(&home.places.paired)),
+        offers: offers2.clone(),
+        tokens: Arc::default(),
+        since: std::time::Instant::now() - KEPT_HOLD - Duration::from_secs(1),
+    });
+    let mut blocker2 = None;
+    let deadline = std::time::Instant::now() + LONG;
+    while blocker2.is_none() && std::time::Instant::now() < deadline {
+        blocker2 = std::net::UdpSocket::bind(port).ok();
+        if blocker2.is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let blocker2 = blocker2.expect("port became free for second hold");
+    home.tick().await;
+    assert!(!home.has_key(), "expired hold lets go of the key");
+    assert!(inside(&home.kept).is_none() && offers2.codes(unix_now()).is_empty(), "links and codes are dropped");
+    homes2.shutdown_background();
+
+    // Another process owns the key meanwhile and adds a device, then releases it.
+    let other_lock =
+        std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(&home.places.lock).unwrap();
+    other_lock.try_lock().unwrap();
+    let phone = Device {
+        id: DeviceKey::generate().id(),
+        name: "Phone".into(),
+        kind: Kind::Phone,
+        machine: None,
+        paired: 1,
+        via: sb_link::paired::Via::Link,
+    };
+    Paired::load(&home.places.paired).add(phone).unwrap();
+    home.tick().await;
+    assert!(!home.has_key());
+    drop(other_lock);
+    drop(blocker2);
+    home.tick().await;
+    assert_eq!(
+        home.devices().unwrap().len(),
+        2,
+        "reloaded list includes the device added while another program owned the key"
+    );
+    let td = scratch("tower");
+    let tower = computer(&td, hub, fake_server("").await).await;
+    assert!(tower.join(&link2, Some("Tower".into()), home.addrs(), false).await.is_err(), "old link was dropped");
+    for k in [&home, &laptop, &tower] {
+        k.shutdown().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_computer_that_pairs_again_keeps_its_name_and_a_taken_name_gets_a_number() {
     let (hub, hub_addr) = fake_hub().await;
@@ -1042,17 +1209,12 @@ async fn computers_the_hub_already_lists_are_asked_once_to_switch() {
     newer.tick().await;
     assert!(newer.status().is_err(), "off until home asks");
 
-    *hub.nodes.lock().unwrap() = json!([
-        {"name": "old", "label": "Old PC", "online": true, "version": "0.8.1"},
-        {"name": "new", "label": "New PC", "online": true, "version": crate::VERSION},
-        {"name": "away", "label": "Away", "online": false, "version": "0.8.1"},
-        {"name": "busy", "label": "Busy", "online": true, "version": "0.8.1"},
-    ]);
     let (answering, asked) = (newer.clone(), Arc::new(Mutex::new(Vec::new())));
     let note = asked.clone();
+    // Install the fake RPC handler BEFORE exposing hub.nodes so home's own background loop cannot race ahead of it.
     *hub.rpc.lock().unwrap() = Some(Box::new(move |machine, req| {
-        // once "new" is paired, home's own look sends it the list of devices too, before or after what is checked here
-        if (machine, req["verb"].as_str()) == ("new", Some("node.roster")) {
+        // Home's own background loop may publish `node.roster` at any point; answer it without counting as `node.keys`.
+        if req["verb"].as_str() == Some("node.roster") {
             return (503, json!({"ok": false, "error": "not linked"}));
         }
         assert_eq!(req["verb"], "node.keys");
@@ -1064,9 +1226,18 @@ async fn computers_the_hub_already_lists_are_asked_once_to_switch() {
             _ => (200, json!({"ok": false, "error": "unknown verb: node.keys"})),
         }
     }));
+    *hub.nodes.lock().unwrap() = json!([
+        {"name": "old", "label": "Old PC", "online": true, "version": "0.8.1"},
+        {"name": "new", "label": "New PC", "online": true, "version": crate::VERSION},
+        {"name": "away", "label": "Away", "online": false, "version": "0.8.1"},
+        {"name": "busy", "label": "Busy", "online": true, "version": "0.8.1"},
+    ]);
     home.walk_now().await;
     home.publish_now().await; // (so that the list was sent by now, in every run)
-    assert_eq!(*asked.lock().unwrap(), vec!["old".to_string(), "new".to_string(), "busy".to_string()]);
+    // (home's own look may also have walked once; deduplicate repeated "busy" retries while checking order)
+    let mut names = asked.lock().unwrap().clone();
+    names.dedup_by(|b, a| a == b && a == "busy");
+    assert_eq!(names, vec!["old".to_string(), "new".to_string(), "busy".to_string()]);
 
     let devices = home.devices().unwrap();
     assert_eq!(devices.len(), 1);
@@ -1082,8 +1253,10 @@ async fn computers_the_hub_already_lists_are_asked_once_to_switch() {
     assert!(s.problems.iter().any(|p| p.contains("old needs an update")), "{:?}", s.problems);
 
     // asked once: only the one that could not answer is asked again
+    let before = asked.lock().unwrap().len();
     home.walk_now().await;
-    assert_eq!(asked.lock().unwrap()[3..], ["busy".to_string()]);
+    let later = asked.lock().unwrap()[before..].to_vec();
+    assert!(!later.is_empty() && later.iter().all(|m| m == "busy"), "{later:?}");
 
     // the new one kept its hub link settings, noted home, and now reaches it by key
     let cfg = crate::load_from(&nd.join("node.json")).unwrap();
@@ -1377,7 +1550,7 @@ async fn a_home_that_starts_at_another_address_is_found_there_by_the_computer_it
         let held = rt.home.as_ref().unwrap().held.get();
         held.is_some_and(|h| h.body.devices.iter().any(|d| d.id == id && !d.addrs.is_empty()))
     };
-    looking_at(&[&home, &member], || connected(&member) && knows_it()).await;
+    looking_at(&[&home, &member], || connected(&member) && knows_it() && member.roster().is_some()).await;
     home.shutdown().await;
     // (it may be held for a moment longer: the endpoint may close its socket on another thread, and a program that
     // another test starts gets a copy of it. In the app a start waits this long, and then takes another port)
@@ -1395,6 +1568,34 @@ async fn a_home_that_starts_at_another_address_is_found_there_by_the_computer_it
     looking_at(&[&home, &member], || member.runtime().unwrap().ep.called_from(&home_id) == Some(now)).await;
     looking_at(&[&home, &member], || connected(&member)).await;
     drop(taken);
+    for k in [&home, &member] {
+        k.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_computer_that_connects_after_homes_first_publish_gets_its_address_listed_promptly() {
+    let (_hub, hub_addr) = fake_hub().await;
+    let (hd, md) = (scratch("home"), scratch("member"));
+    let home = computer_at(&hd, hub_addr, hub_addr, free_port().await).await;
+    keys_on(&hd);
+    home.tick().await;
+    // Past the 3-second start sleep, so home's background loop is in its 60-second wait
+    // (as on Windows, where pairing and starting a member take longer than 3 seconds).
+    tokio::time::sleep(Duration::from_millis(3300)).await;
+    let (_, v) = control(&home, "POST", "/pair/new", Some(json!({}))).await;
+    let member = computer(&md, hub_addr, hub_addr).await;
+    member.join(v["link"].as_str().unwrap(), Some("Laptop".into()), home.addrs(), false).await.unwrap();
+    member.tick().await;
+    let id = member.runtime().unwrap().id;
+    let knows_it = || {
+        let rt = home.runtime().unwrap();
+        let held = rt.home.as_ref().unwrap().held.get();
+        held.is_some_and(|h| h.body.devices.iter().any(|d| d.id == id && !d.addrs.is_empty()))
+    };
+    tokio::time::timeout(Duration::from_secs(5), looking_at(&[&home, &member], || connected(&member) && knows_it()))
+        .await
+        .expect("home lists a newly connected computer's address without waiting 60 seconds");
     for k in [&home, &member] {
         k.shutdown().await;
     }

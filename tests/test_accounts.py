@@ -122,6 +122,40 @@ class RegistryTest(AccountsBase):
         self.assertEqual(self.sb.resolve_account(None, str(self.home / 'work' / 'api')), 'personal')
         self.assertEqual(self.sb.resolve_account(None, str(self.home / 'work')), 'work')
 
+    def test_home_folder_start_uses_account_tied_to_launch_dir(self):
+        self.add_work()
+        self.sb.account_add({'name': 'Personal'}, NOW, install=lambda p: p.mkdir(parents=True, exist_ok=True))
+        standin = self.home / 'Desktop' / 'Claude'
+        # 1. One tied folder (~/Claude, which is machine_root)
+        self.sb.account_set({'account': 'work', 'folders': [str(self.root)]}, NOW)
+        with mock.patch.object(self.sb, 'signed_in_now', lambda *a: True), \
+                mock.patch.object(self.sb, 'trigger_launcher', lambda: None):
+            r = self.sb.rpc_jobs('start', {'folder': '~', 'prompt': 'hi'}, NOW, lambda: [])
+            job = json.loads((self.sb.paths_q()['queue'] / f"{r['job']}.json").read_text(encoding='utf-8'))
+            self.assertEqual(job['account'], 'work')
+            # Explicit account picked by the person always wins
+            r2 = self.sb.rpc_jobs('start', {'folder': '~', 'prompt': 'hi', 'account': 'personal'}, NOW, lambda: [])
+            job2 = json.loads((self.sb.paths_q()['queue'] / f"{r2['job']}.json").read_text(encoding='utf-8'))
+            self.assertEqual(job2['account'], 'personal')
+        # 2. Two tied folders (~/Claude -> work, ~/Desktop/Claude -> personal) when root == home
+        standin.mkdir(parents=True, exist_ok=True)
+        self.sb.account_set({'account': 'personal', 'folders': [str(standin)]}, NOW)
+        with mock.patch.object(self.sb, 'machine_root', lambda wait=True: self.home), \
+                mock.patch.object(self.sb, 'signed_in_now', lambda *a: True), \
+                mock.patch.object(self.sb, 'trigger_launcher', lambda: None):
+            r3 = self.sb.rpc_jobs('start', {'folder': '', 'prompt': 'hi'}, NOW, lambda: [])
+            job3 = json.loads((self.sb.paths_q()['queue'] / f"{r3['job']}.json").read_text(encoding='utf-8'))
+            self.assertEqual(job3['account'], 'personal')
+        # 3. Home folder itself tied (stand-in untied) -> still resolves to home's tied account
+        self.sb.account_set({'account': 'personal', 'folders': []}, NOW)
+        self.sb.account_set({'account': 'work', 'folders': [str(self.home)]}, NOW)
+        with mock.patch.object(self.sb, 'machine_root', lambda wait=True: self.home), \
+                mock.patch.object(self.sb, 'signed_in_now', lambda *a: True), \
+                mock.patch.object(self.sb, 'trigger_launcher', lambda: None):
+            r4 = self.sb.rpc_jobs('start', {'folder': '', 'prompt': 'hi'}, NOW, lambda: [])
+            job4 = json.loads((self.sb.paths_q()['queue'] / f"{r4['job']}.json").read_text(encoding='utf-8'))
+            self.assertEqual(job4['account'], 'work')
+
     def test_tied_folders_are_trusted_in_that_accounts_own_file(self):
         self.add_work()
         cj = json.loads((self.work_home() / '.claude.json').read_text())
@@ -652,6 +686,40 @@ class ServerAccountsTest(unittest.TestCase):
                               pusher=lambda *a: None)
         self.app._refresh_soon = lambda *a, **k: None
         self.f.poll()
+
+    def test_menu_without_chat_reads_and_stale_destinations(self):
+        path = '/api/accounts/destinations'
+        self.f.snapshot = lambda: self.fail('menu read the chat list')
+        self.f._record_week()
+        self.assertEqual(self.f.usage('work')['week']['pct'], 70.0)
+        self.assertEqual(len(self.app.get('/api/accounts')['machines']), 2)
+        self.assertEqual(len(self.app.get('/api/machines')['machines']), 2)
+        page = self.app.get(path, {'limit': ['1']})
+        self.assertEqual(len(page['rows']), 1)
+        rest = self.app.get(path, {'after': [page['after']]})
+        self.assertEqual([(r['machine'], r['account']) for r in rest['rows']], [('desk', 'work'), ('tower', 'default')])
+        self.assertFalse(self.app.get(path, {'machine': ['tower'], 'account': ['work']})['rows'])
+        row = self.app.get(path, {'account': ['work'], 'q': ['Work']})['rows'][0]
+        with self.assertRaises(server.HttpError) as mismatch:
+            self.app.post('/api/new', dict(row, account='default'))
+        self.assertEqual(mismatch.exception.code, 409)
+        self.f.store('desk', {'online': False})
+        self.f.store('desk', {'online': True})
+        with self.assertRaises(server.HttpError) as caught:
+            self.app.post('/api/new', row)
+        self.assertEqual(caught.exception.code, 409)
+        self.f.state['desk']['accounts'].append({'id': 'work'})
+        self.assertFalse(self.app.get(path, {'account': ['work']})['rows'])
+        self.f.unlinked.add('desk')
+        self.assertFalse(self.app.get(path, {'machine': ['desk']})['rows'])
+        for _ in range(120):
+            self.app.get(path, peer='one')
+        with self.assertRaises(server.HttpError) as caught:
+            self.app.get(path, peer='one')
+        self.assertEqual(caught.exception.code, 429)
+        self.assertTrue(self.app.get(path, peer='two')['ok'])
+        self.clock[0] += 60
+        self.assertTrue(self.app.get(path, peer='one')['ok'])
 
     def test_each_account_has_its_own_limits_and_week(self):
         self.assertEqual(self.f.account_ids(), ['default', 'work'])

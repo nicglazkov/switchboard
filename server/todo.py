@@ -84,6 +84,12 @@ class Todo:
         if len(out) > CHATS_KEEP:
             out = dict(sorted(out.items(), key=lambda kv: -kv[1]['seen'])[:CHATS_KEEP])
         self.lists = out
+        if len(self.pushed) > CHATS_KEEP:
+            live = set(out)
+            kept = {k: v for k, v in self.pushed.items() if k in live or now - (v[1] or 0) < SEEN_KEEP}
+            if len(kept) > CHATS_KEEP:
+                kept = dict(sorted(kept.items(), key=lambda kv: -(kv[1][1] or 0))[:CHATS_KEEP])
+            self.pushed = kept
         return out
 
     # ---- which chat an item is on
@@ -385,15 +391,20 @@ class Todo:
     def _for_agent(i):
         return {k: v for k, v in (('id', i['id']), ('state', i['state']), ('text', i['text']), ('user_said', i.get('said')), ('blocks', i.get('blocks'))) if v}
 
+    def _remember_turn(self, own, now):
+        with self.lock:
+            self.turns.pop(own, None)
+            self.turns[own] = now
+            while len(self.turns) > 2000:
+                del self.turns[next(iter(self.turns))]
+
     def heard(self, name, body):
         """A ping of a chat's helper (App.ping): `todo_told`, what its user did that the agent now knows; `todo_done`, a message
         that only said it's done; `todo_found`, what a finished reply asks the user to do."""
         why, now = body.get('why'), self.app.clock()
         own = ck(name, body['session_id'])
         if why == 'prompt':
-            if len(self.turns) > 2000:
-                self.turns.clear()
-            self.turns[own] = now
+            self._remember_turn(own, now)
         told, said, found = body.get('todo_told'), body.get('todo_done') is True, body.get('todo_found')
         if isinstance(told, list):
             self.told([t for t in told if isinstance(t, str)])
@@ -519,7 +530,7 @@ class Todo:
         field = 'text' if req.get('verb') == 'say' else 'prompt'
         sid = req.get('sid')
         if plan.get('said') and isinstance(sid, str) and req.get('verb') == 'say':
-            self.turns[ck(name, sid)] = self.app.clock()  # (Antigravity and OpenCode have no hook that says it)
+            self._remember_turn(ck(name, sid), self.app.clock())  # (Antigravity and OpenCode have no hook that says it)
         if not self.lists or not plan.get('said') or not isinstance(sid, str) or not isinstance(req.get(field), str):
             return req
         if req[field].lstrip().startswith('/'):

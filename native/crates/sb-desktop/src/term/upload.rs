@@ -243,7 +243,7 @@ impl TermTab {
     /// go in first (a chat that was just brought back is not ready at once), `GiveUp` when the terminal is not attached or
     /// its chat never got ready.
     pub(crate) fn path_step(&self) -> ReplyStep {
-        if self.link_away() || self.settling() || self.replies > 0 {
+        if self.link_away() || self.phase.connecting() || self.settling() || self.replies > 0 {
             ReplyStep::Wait
         } else if self.phase == Phase::Open && self.conn.as_ref().is_none_or(|c| c.is_closed()) {
             // the link just went, and the tab is about to hear of it

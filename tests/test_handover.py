@@ -488,6 +488,30 @@ class ClaudeTest(Old, Chats):
         self.sb.handover_tidy(NOW + 90 * 86400)
         self.assertEqual(self.files(), [])
 
+    def test_first_reply_not_logged_in_offers_original_chat(self):
+        p = self.claude_chat()
+        self.write(self.items_chat())
+        self.ask('start', job=JOB, agent='claude', handover={'sid': SID_X})
+        self.sb._jput(self.sb.paths_q()['queue'] / f'{JOB}.result.json', {'state': 'done', 'sid': SID})
+        # Claude answers "Not logged in" as its only reply
+        Path(p).write_text(json.dumps({'type': 'user', 'message': {'role': 'user', 'content': 'go on'}}) + '\n' +
+                           json.dumps({'type': 'assistant', 'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': 'Invalid API key · Please run /login'}]}}),
+                           encoding='utf-8')
+        rows = [{'sid': SID}, {'sid': SID_X}]
+        self.sb.handover_rows(rows)
+        self.assertEqual(rows[0].get('handover_login_failed'), SID_X)
+        # Normal second reply clears it (chat recovered and kept working)
+        Path(p).write_text(Path(p).read_text(encoding='utf-8') + '\n' +
+                           json.dumps({'type': 'assistant', 'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': 'All set, continuing.'}]}}),
+                           encoding='utf-8')
+        rows2 = [{'sid': SID}, {'sid': SID_X}]
+        self.sb.handover_rows(rows2)
+        self.assertNotIn('handover_login_failed', rows2[0])
+        # Codex error with 401 Unauthorized also flags handover_login_failed
+        rows3 = [{'sid': SID, 'agent': 'codex', 'error': '401 Unauthorized'}]
+        self.sb.handover_rows(rows3)
+        self.assertEqual(rows3[0].get('handover_login_failed'), SID_X)
+
 
 class LineTest(Old, Chats):
     """A chat that was switched before is switched again (#791): the next one gets the whole line. Every chat here is a file."""
@@ -1582,11 +1606,11 @@ class SignInTest(WholeTest):
     def kept(self, yes, aid=''):
         self.sb._jput(self.sb.paths()['state'] / f'auth_status{aid}.json', {'at': time.time() - 60, 'status': {'signed_in': yes, 'method': 'x'}})
 
-    def switch(self, new, answers, kept=None):
+    def switch(self, new, answers, kept=None, working=True):
         self.at, self.asked = time.time(), 0
         self.sb.shutil.rmtree(self.sb.SB_HOME / 'handovers', ignore_errors=True)
         self.answers = [True]
-        sid, _ = self.old_antigravity(True, True)
+        sid, _ = self.old_antigravity(working, working)
         self.sb.signed_in_now, self.answers = self.real, answers
         for aid in ('', '.personal'):
             self.kept(kept, aid) if kept is not None else (self.sb.paths()['state'] / f'auth_status{aid}.json').unlink(missing_ok=True)
@@ -1599,11 +1623,74 @@ class SignInTest(WholeTest):
         res = r if not r['ok'] else self.result(jid)
         return sid, res, self.began(new, jid) if new != 'codex' else 'codex' in self.did
 
+    def test_unknown_sign_in_can_start_beside_an_idle_original(self):
+        for agent in ('claude',) if self.sb.IS_WIN else ('claude', 'codex'):
+            sid, result, began = self.switch(agent, [None], working=False)
+            self.assertTrue(began, result)
+            self.assertNotIn('stopped', result)
+
+    def test_unknown_login_keeps_busy_source_until_confirmed_reply(self):
+        with mock.patch.object(self.sb, '_switch_after_reply') as wait:
+            sid, result, began = self.switch('claude', [None])
+            self.assertTrue(began, result)
+            self.assertTrue(self.sb.acp_running(sid))
+            wait.assert_called_once()
+
+    def test_switch_checks_the_target_agents_own_reply(self):
+        sb = self.sb
+        with mock.patch.object(sb, 'codex_find', return_value={'sid': 'other'}):
+            self.assertTrue(sb._switch_reply_failed('new', {'agent': 'codex'}))
+        lines = [b'{"k":"text","text":"Answer"}']
+        with mock.patch.object(sb, 'acp_get', return_value={'agent': 'opencode', 'status': 'idle'}), \
+                mock.patch.object(sb, '_acp_file'), mock.patch.object(sb, '_read_tail_lines', return_value=lines):
+            self.assertFalse(sb._switch_reply_failed('new', {'agent': 'opencode'}))
+            lines.append(b'{"k":"note","what":"error","text":"Interrupted"}')
+            self.assertTrue(sb._switch_reply_failed('new', {'agent': 'opencode'}))
+
+    def test_switch_requires_completed_new_reply_and_unchanged_original(self):
+        sb = self.sb
+        with mock.patch.object(sb, '_switch_source', return_value=1), \
+                mock.patch.object(sb, '_handover_info', return_value={'from': 'old'}), \
+                mock.patch.object(sb, '_handover_to', return_value=('new', 'started')), \
+                mock.patch.object(sb, 'rpc_report') as report, mock.patch.object(sb, 'rpc', return_value={'ok': True}) as rpc, \
+                mock.patch.object(sb, '_handover_works', return_value=True), mock.patch.object(sb, '_handover_terminal', return_value=False):
+            report.return_value = {'text': 'Not logged in', 'at': 10, 'open': False}
+            sb._switch_after_reply('job', 'old', 1, 9)
+            rpc.assert_not_called()
+            report.return_value['text'] = 'Finished'
+            sb._switch_after_reply('job', 'old', 2, 9)
+            rpc.assert_not_called()
+            with mock.patch.object(sb, '_switch_reply_failed', return_value=False):
+                sb._switch_after_reply('job', 'old', 1, 9)
+            rpc.assert_called_once()
+            self.assertEqual(rpc.call_args.args[0], {'verb': 'stop', 'sid': 'old'})
+
+        with mock.patch.object(sb, 'find_session', side_effect=ValueError):
+            self.assertTrue(sb._switch_reply_failed('new', {'agent': 'claude'}))
+        # An API error reply (rate limit / credit balance / 529) must not stop the original chat either.
+        err_tp = sb.SB_HOME / 'err-new.jsonl'
+        err_tp.parent.mkdir(parents=True, exist_ok=True)
+        err_tp.write_text(json.dumps({
+            'type': 'assistant',
+            'isApiErrorMessage': True,
+            'timestamp': '2026-12-27T10:00:00.000Z',
+            'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': 'Credit balance is too low'}]},
+        }) + '\n', encoding='utf-8')
+        with err_tp.open('a') as f:
+            f.write(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'tool_use'}]}}) + '\n')
+        with mock.patch.object(sb, '_switch_source', return_value=1), \
+                mock.patch.object(sb, '_handover_info', return_value={'from': 'old', 'agent': 'claude'}), \
+                mock.patch.object(sb, '_handover_to', return_value=('new', 'started')), \
+                mock.patch.object(sb, 'find_session', return_value=(str(err_tp), {})), \
+                mock.patch.object(sb, 'rpc_report', return_value={'text': 'Credit balance is too low', 'at': 10, 'open': False}), \
+                mock.patch.object(sb, 'rpc', return_value={'ok': True}) as rpc, \
+                mock.patch.object(sb, '_handover_works', return_value=True), mock.patch.object(sb, '_handover_terminal', return_value=False):
+            sb._switch_after_reply('job', 'old', 1, 9)
+            rpc.assert_not_called()
+
     def test_the_old_chat_is_stopped_only_for_one_that_is_signed_in(self):
         for new in ('claude',) if self.sb.IS_WIN else ('claude', 'codex'):
             for name, kept, answers, says in (('it says signed out', None, [False], 'Accounts'), ('a kept yes', True, [False], 'Accounts'),
-                                              ('a kept no, no answer', False, [None], "Couldn't check"), ('nothing kept, no answer', None, [None], "Couldn't check"),
-                                              ('a kept yes, no answer', True, [None], "Couldn't check"),
                                               ('signed out while the chat was read', None, [True, True, False], 'Accounts'),
                                               ('a kept no, and signed in since', False, [True], None)):
                 with self.subTest(new=new, name=name):

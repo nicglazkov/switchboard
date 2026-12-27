@@ -35,7 +35,10 @@ CALL_S = 45  # the helper stops looking after 25 s
 FEATURE = 'projects'
 SHOWN = ('folder', 'git', 'branch', 'chat_at', 'worktree_of', 'unread')
 JOINS = 50  # how many joins can be undone, and folders that left are kept
-CFG = dict(alias=dict, pins=list, added=list, apart=list, joins=list, moves=list, left=list)
+GONE_MAX = 200  # max missing folders remembered per computer for _moved comparison (#517)
+GONE_DAYS = 90 * 86400  # how long a missing folder's last row is kept
+GONE_KEEP = ('folder', 'key', 'label', 'unread', 'worktree_of', 'gone_at')
+CFG = dict(alias=dict, pins=list, added=list, removed=list, apart=list, joins=list, moves=list, left=list)
 
 
 def natural(key):
@@ -132,10 +135,11 @@ class Projects:
                 c, out = self.cfg(), {}
                 of = self._placer(c)
                 added = {(m, self._fold(m, f)) for m, f in c['added']}
+                removed = {(m, self._fold(m, f)) for m, f in c['removed']}
                 for m, r in self._rows():
                     f = self._fold(m, r['folder'])
-                    if not r.get('git') and any((m, a) in added for a in _above(f)):
-                        continue  # a chat's subfolder of a folder the user made a project
+                    if not r.get('git') and ((m, f) in removed or any((m, a) in added for a in _above(f))):
+                        continue  # removed by the user, or a chat's subfolder of a folder the user made a project
                     out[(m, f)] = (of(m, r), r)
                 self._map, self._for = out, tuple(self.app.fleet.machines)
             return self._map
@@ -243,8 +247,11 @@ class Projects:
 
     def fetch(self, name, also=()):
         now = self.app.clock()
-        mine = {f for m, f in self.cfg()['added'] if m == name} | set(also)
-        want = (sorted(mine) + sorted(_chat_folders(self.app.fleet.state.get(name) or {}) - mine))[:200]
+        c = self.cfg()
+        mine = {f for m, f in c['added'] if m == name} | set(also)
+        drop = {self._fold(name, f) for m, f in c['removed'] if m == name} - {self._fold(name, f) for f in also}
+        chats = {f for f in _chat_folders(self.app.fleet.state.get(name) or {}) if self._fold(name, f) not in drop}
+        want = (sorted(mine) + sorted(chats - mine))[:200]
         try:
             r = self.app._call(name, {'verb': 'projects', 'folders': want}, timeout=CALL_S)
             rows = [x for x in r.get('folders') or [] if isinstance(x, dict) and isinstance(x.get('folder'), str)]
@@ -259,15 +266,31 @@ class Projects:
             if rows is None:
                 rec = dict(old, asked=now - EVERY + RETRY, error=err)
             else:
-                was = {self._fold(name, x['folder']): x for x in old.get('folders') or []}
+                was_live = {self._fold(name, x['folder']): x for x in old.get('folders') or []
+                            if isinstance(x, dict) and isinstance(x.get('folder'), str)}
+                was_gone = {self._fold(name, x['folder']): x for x in old.get('gone') or []
+                            if isinstance(x, dict) and isinstance(x.get('folder'), str)}
+                was = {**was_gone, **was_live}
                 got = {}
                 for x in rows:
                     f = self._fold(name, x['folder'])
-                    got[f] = was[f] if x.get('unread') and (was.get(f) or {}).get('key') else x  # git did not answer this time
+                    got[f] = was_live[f] if x.get('unread') and (was_live.get(f) or {}).get('key') else x  # git did not answer this time
                 if r.get('partial'):  # it ran out of time: what it did not get to is as it was
-                    got = {**was, **got}
+                    got = {**was_live, **got}
                 self._moved(name, was, got)
-                rec = {'at': now, 'asked': now, 'folders': list(got.values()), 'error': None, 'cut': bool(r.get('cut'))}
+                # Keep the last row of missing folders (bounded and pruned) so one that returns with another project's
+                # origin still compares against what the user took it apart from (#517).
+                gone_rows = []
+                for f, x in was_live.items():
+                    if f not in got:
+                        gone_rows.append({k: v for k, v in dict(x, gone_at=now).items() if k in GONE_KEEP})
+                for f, x in was_gone.items():
+                    if f not in got and f not in was_live and now - (x.get('gone_at') or 0) <= GONE_DAYS:
+                        gone_rows.append({k: v for k, v in x.items() if k in GONE_KEEP})
+                gone_rows.sort(key=lambda x: -(x.get('gone_at') or 0))
+                gone_rows = gone_rows[:GONE_MAX]
+                rec = {'at': now, 'asked': now, 'folders': list(got.values()), 'error': None, 'cut': bool(r.get('cut')),
+                       **({'gone': gone_rows} if gone_rows else {})}
             self.seen[name] = rec
             self._map = None
             try:
@@ -287,6 +310,12 @@ class Projects:
         there = [(m, x) for m, x in self._rows() if m != name]
         for f, x in got.items():
             o = was.get(f)
+            if not o and x.get('key') and not x.get('worktree_of'):
+                # projects_seen.json may have been lost: check against what the folder would be without an origin (#517).
+                bare = {'folder': x['folder']}
+                p_bare, q_now = self._placer(c)(name, bare), self._placer(c)(name, x)
+                if q_now != p_bare and _told(c, p_bare, q_now):
+                    o = bare
             if not o or x.get('worktree_of') or self._key(name, o) == self._key(name, x):
                 continue
             old, new, has = self._key(name, o), self._key(name, x), bool(x.get('key'))
@@ -295,7 +324,8 @@ class Projects:
             others = self._origins(c, p, rest) - {new}
             first = has and not old.startswith('r:')
             pinned = [y for y in c['pins'] if y[0] == name and self._fold(name, y[1]) == f]
-            if first and not o.get('unread') and not others and new not in known and new not in c['alias']:
+            if first and not o.get('unread') and not others and new not in known and new not in c['alias'] \
+                    and not _told(c, p, natural(new)):
                 c['alias'][new] = p
                 for j in c['joins']:  # undoing a join takes the folder along
                     if old in j['alias']:
@@ -540,12 +570,14 @@ class Projects:
             err = self.fetch(name, [f])
             if err:
                 self._bad(err, 502)
-            if self.project_of(name, f) is None:
+            seen_rows = (self.seen.get(name) or {}).get('folders') or []
+            if not any(self._fold(name, r.get('folder') or '') == self._fold(name, f) for r in seen_rows if isinstance(r, dict)):
                 self._bad("Switchboard can't find that folder there.", 404)
         with self.lock:
             self._writable()
             c = self.cfg()
             c['added'] = [x for x in c['added'] if not same(x)] + ([[name, f]] if op == 'add' else [])
+            c['removed'] = [x for x in c['removed'] if not same(x)] + ([[name, f]] if op == 'remove' else [])
             self._keep(c)
         if op == 'remove':
             if self._able(name):

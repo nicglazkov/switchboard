@@ -66,6 +66,25 @@ pub struct ApiSessions {
     pub failover: crate::failover::FailoverSnapshot,
 }
 
+/// Durable model/effort switch state on a session row (#176).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiModelSwitch {
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub from_model: String,
+    #[serde(default)]
+    pub from_effort: String,
+    #[serde(default)]
+    pub to_model: String,
+    #[serde(default)]
+    pub to_effort: String,
+    #[serde(default)]
+    pub once: bool,
+    #[serde(default)]
+    pub note: String,
+}
+
 /// One computer's copy of a canonical project in GET /api/sessions `projects`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiProjectCopy {
@@ -169,6 +188,15 @@ impl ApiAway {
     pub fn line(&self) -> &str {
         self.line.as_deref().map(str::trim).filter(|l| !l.is_empty()).unwrap_or("Home is away.")
     }
+    pub fn home_status(&self, now: f64) -> String {
+        let why = "Home may be asleep, off or out of reach.";
+        match self.home.as_ref().and_then(|h| h.last_seen).filter(|s| *s > 0. && *s <= now) {
+            Some(s) if now - s < 60. => format!("{why} Last seen less than a minute ago."),
+            Some(s) => format!("{why} Last seen {} ago.", crate::fmt::mins((now - s) as u64)),
+            None => why.to_owned(),
+        }
+    }
+
     /// A computer whose chats are not showing, by its machine name.
     pub fn missing_of(&self, machine: &str) -> Option<&ApiAwayComputer> {
         self.missing.iter().find(|c| c.machine == machine)
@@ -392,6 +420,8 @@ where
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ApiMachine {
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub form: Option<String>,
     pub name: String,
     #[serde(default)]
     pub label: Option<String>,
@@ -399,6 +429,9 @@ pub struct ApiMachine {
     pub os: Option<String>,
     #[serde(default)]
     pub online: Option<bool>,
+    /// Its link is up and its last answers came too late: what it said before stands.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub slow: Option<bool>,
     #[serde(default)]
     pub error: Option<String>,
     #[serde(default)]
@@ -413,6 +446,9 @@ pub struct ApiMachine {
     pub boot: Option<f64>,
     #[serde(default)]
     pub root: Option<String>,
+    /// Where Claude chats started in the home folder actually land (e.g. `~/Claude` or `~/Desktop/Claude`, #936).
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub home_work: Option<String>,
     #[serde(default, deserialize_with = "lenient_vec")]
     pub sessions: Vec<ApiSession>,
     #[serde(default, deserialize_with = "lenient_vec")]
@@ -429,6 +465,9 @@ pub struct ApiMachine {
     /// v2: what the machine's agent can do ("flags", "browse", "rename", "summary", ...); empty for an older agent.
     #[serde(default, deserialize_with = "lenient_vec")]
     pub features: Vec<String>,
+    /// Per-agent feature capabilities reported by the helper's adapters (#173). Empty on older helpers.
+    #[serde(default)]
+    pub agent_features: std::collections::BTreeMap<String, Vec<String>>,
     /// v2: Claude in Chrome there (never read from a browser profile, only whether the extension is installed).
     #[serde(default, deserialize_with = "lenient_opt")]
     pub chrome: Option<ApiChrome>,
@@ -1081,6 +1120,8 @@ pub struct ApiBrowse {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ApiBrowseRow {
+    #[serde(default, deserialize_with = "lenient_opt", skip_serializing_if = "Option::is_none")]
+    pub parent: Option<ApiChatRef>,
     pub machine: String,
     /// The agent it runs, as on a chat of the board. Only Antigravity's rows are marked by it.
     #[serde(default, deserialize_with = "lenient_opt", skip_serializing_if = "Option::is_none")]
@@ -1424,6 +1465,9 @@ pub struct ApiSession {
     /// Canonical project id across computers (server/projects.py), when known.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub project: Option<String>,
+    /// Durable model/effort switch status (#176): pending one-message return or interrupted by restart.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub model_switch: Option<ApiModelSwitch>,
     #[serde(default)]
     pub mtime: Option<f64>,
     #[serde(default)]
@@ -1491,8 +1535,6 @@ pub struct ApiSession {
     /// Starred (a favorite): its tab sits at the left and comes back on launch. Follows the chat's thread.
     #[serde(default)]
     pub star: Option<bool>,
-    #[serde(default)]
-    pub chat_icon: Option<String>,
     /// Launched with Claude in Chrome, but Claude Code started it without the connection.
     #[serde(default)]
     pub chrome_missing: Option<bool>,
@@ -1539,6 +1581,9 @@ pub struct ApiSession {
     /// What it asks, in short: its own questions, and the server's about its sub-chats (see `startask`).
     #[serde(default, deserialize_with = "lenient_vec")]
     pub asks: Vec<crate::startask::ApiQuestion>,
+    /// Active "Don't start" sub-chat decisions for this chat (#655). Empty when none or on older servers.
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub sub_declines: Vec<ApiSubDecline>,
     /// It waits for something that can't be answered from an app: "terminal", "off", "prompt" or "unshown".
     #[serde(default, deserialize_with = "lenient_opt")]
     pub asks_why: Option<String>,
@@ -1558,6 +1603,9 @@ pub struct ApiSession {
     /// A running chat with a scheduled task: its daily check says the person is needed, in a sentence or two.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub check: Option<ApiChatNote>,
+    /// Why Switchboard can't follow this chat's live status (#487, #513). Missing when followed normally.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub status_note: Option<String>,
     /// What the agent still needs from the person (#652): how many. Missing: nothing, or an older server.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub todo: Option<crate::todo::Count>,
@@ -1567,6 +1615,22 @@ pub struct ApiSession {
     /// Its branch, who else works in the folder, and its pull request (#168), where known.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub git: Option<crate::changes::Git>,
+    /// This chat took over in a switch and failed to sign in on its first reply (#664): the original chat's sid.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub handover_login_failed: Option<String>,
+}
+
+/// One active "Don't start" decision on a chat, so the details sheet can show it and take it back (#655).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ApiSubDecline {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub agent: String,
+    #[serde(default)]
+    pub line: String,
+    #[serde(default)]
+    pub at: f64,
 }
 
 /// One chat, as another chat's row names it.
@@ -1751,6 +1815,9 @@ pub struct ApiTopRow {
 /// and the week by product. Times are on the server's clock.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ApiAccount {
+    /// Opaque fingerprint for joining usage reports within one provider.
+    #[serde(default, deserialize_with = "lenient_opt", skip_serializing_if = "Option::is_none")]
+    pub usage_id: Option<String>,
     /// When the report was made. None when the only try so far failed (`error` says how).
     #[serde(default, deserialize_with = "lenient_f64")]
     pub at: Option<f64>,
@@ -2544,6 +2611,8 @@ pub struct ApiMachines {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ApiMachineRow {
+    #[serde(default)]
+    pub manual_form: Option<bool>,
     pub name: String,
     #[serde(default)]
     pub label: String,

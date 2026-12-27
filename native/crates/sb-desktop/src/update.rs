@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use gpui::{
     AnyElement, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
@@ -21,6 +21,8 @@ use crate::view::{BoardView, Ctx};
 
 /// A new build that has run this long without crashing counts as healthy, and the old copy goes.
 const HEALTHY_AFTER: Duration = Duration::from_secs(20);
+/// Cancelled or abandoned update downloads older than this are swept at launch (#268).
+const STALE_DOWNLOAD_AGE: Duration = Duration::from_secs(7 * 86400);
 
 /// When the download is done: install now and reopen, or wait for quit.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -51,6 +53,7 @@ pub struct Staged {
     offer: Offer,
     /// Folders to delete once it is in place.
     scratch: Vec<PathBuf>,
+    _guard: Arc<std::fs::File>,
 }
 
 /// Before any window: handles the first start after an install (sb_core::update::at_launch). When the new build
@@ -66,6 +69,12 @@ pub fn at_launch() {
             log::error!("could not open the previous version again: {e}");
         }
         std::process::exit(0);
+    }
+    if up::load_state(&state).pending.is_none()
+        && let Ok(app) = this_app()
+        && let Some(folder) = app.parent()
+    {
+        sweep_stale_staging_in(folder, Some(&app), download_dir().as_deref(), SystemTime::now());
     }
     // The Linux app had the name of the server's command (sb_core::linuxname). Not while an update is on trial: its
     // record names the old place, for going back.
@@ -221,8 +230,10 @@ impl AppState {
                 .spawn(async move {
                     let dir = download_dir()
                         .ok_or("No download folder is available. Check your permissions and try again.")?;
+                    let guard = update_lock(&dir)
+                        .map_err(|_| "Cannot reserve the update folder. Check for another update and try again.")?;
                     let file = up::download(&o, &dir, &got, &total, &ua).map_err(|e| e.to_string())?;
-                    stage(&file, &dir, &o)
+                    stage(&file, &dir, &o, guard)
                 })
                 .await;
             let _ = this.update(cx, |s, cx| s.finish(res, then, cx));
@@ -356,7 +367,7 @@ fn can_replace(app: &Path) -> Result<(), String> {
 
 /// Unpacks the checked download next to the app it replaces (the same folder, so the swap is a rename), and runs
 /// the new build once with --version to be sure it starts on this computer.
-fn stage(file: &Path, dir: &Path, o: &Offer) -> Result<Staged, String> {
+fn stage(file: &Path, dir: &Path, o: &Offer, guard: Arc<std::fs::File>) -> Result<Staged, String> {
     let target = this_app()?;
     let folder = target.parent().ok_or("No folder above the app")?.to_path_buf();
     let unpack = folder.join(".Switchboard-update");
@@ -402,7 +413,7 @@ fn stage(file: &Path, dir: &Path, o: &Offer) -> Result<Staged, String> {
         return Err(fail("The downloaded file doesn't contain Switchboard. Download the release again.".into()));
     }
     starts(&bin, &o.version).map_err(fail)?;
-    Ok(Staged { new, target, offer: o.clone(), scratch: vec![unpack, dir.to_path_buf()] })
+    Ok(Staged { _guard: guard, new, target, offer: o.clone(), scratch: vec![unpack, dir.to_path_buf()] })
 }
 
 /// Runs `bin --version` and expects "Switchboard <version>" back within a few seconds.
@@ -437,6 +448,56 @@ fn starts(bin: &Path, version: &str) -> Result<(), String> {
     Err(bad("it didn't answer"))
 }
 
+/// Remove unpacked staging left behind by a crash, force quit, or failed swap, and sweep old downloads (#268).
+fn clean_staged_unpack(st: &Staged) {
+    for d in &st.scratch {
+        if d.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".Switchboard-update")) {
+            up::remove_any(d);
+        }
+    }
+    if st.new.extension().is_some_and(|x| x == "new") {
+        up::remove_any(&st.new);
+    }
+}
+
+fn update_lock(dir: &Path) -> std::io::Result<Arc<std::fs::File>> {
+    std::fs::create_dir_all(dir)?;
+    // (write, not append: Windows only locks a file opened with full write access)
+    let file = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(dir.with_extension("lock"))?;
+    file.try_lock().map_err(std::io::Error::from)?;
+    Ok(Arc::new(file))
+}
+
+fn sweep_stale_staging_in(app_folder: &Path, target: Option<&Path>, downloads: Option<&Path>, now: SystemTime) {
+    let Some(dir) = downloads else { return };
+    let Ok(_guard) = update_lock(dir) else { return };
+    let unpack = app_folder.join(".Switchboard-update");
+    if unpack.exists() {
+        up::remove_any(&unpack);
+    }
+    if up::kind() == up::Kind::Bin
+        && let Some(t) = target
+    {
+        let new = t.with_extension("new");
+        if new.exists() {
+            up::remove_any(&new);
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let stale = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age > STALE_DOWNLOAD_AGE);
+        if stale {
+            up::remove_any(&p);
+        }
+    }
+}
+
 /// The swap: the new build in place, the old one kept, update.json noting it (sb_core::update::swap_in). Answers where
 /// the app is, which may not be where it was when this was staged.
 fn swap(st: &Staged) -> Result<PathBuf, String> {
@@ -444,7 +505,10 @@ fn swap(st: &Staged) -> Result<PathBuf, String> {
     let from = up::this_build().unwrap_or_default();
     let target =
         if cfg!(target_os = "linux") { sb_core::linuxname::update_target(&st.target)? } else { st.target.clone() };
-    up::swap_in(up::kind(), &st.new, &target, &state, &st.offer, from)?;
+    if let Err(e) = up::swap_in(up::kind(), &st.new, &target, &state, &st.offer, from) {
+        clean_staged_unpack(st);
+        return Err(e);
+    }
     for d in &st.scratch {
         up::remove_any(d);
     }
@@ -604,6 +668,7 @@ impl BoardView {
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .justify_end()
                         .gap(px(8.))
                         .when(o.page.starts_with("https://"), |d| {
@@ -662,6 +727,8 @@ impl BoardView {
                         .top(px(ui::header() + 4.))
                         .right(px(200. + crate::chrome::app_menu_room()))
                         .w(px(400.))
+                        .max_h(relative(0.85))
+                        .overflow_y_scroll()
                         .p(px(16.))
                         .rounded(px(ui::R_POP))
                         .border_1()
@@ -772,5 +839,35 @@ mod tests {
     fn a_rolled_back_version_is_named_when_known() {
         assert!(rolled_back_words("0.9.0").starts_with("Version 0.9.0 couldn't start"));
         assert!(rolled_back_words("").starts_with("The new version couldn't start"));
+    }
+
+    #[test]
+    fn stale_update_staging_and_old_downloads_are_swept_on_launch() {
+        let dir = crate::testdir::path("sb-upd-sweep");
+        let _ = std::fs::remove_dir_all(&dir);
+        let app_dir = dir.join("apps");
+        let dl_dir = dir.join("updates");
+        let unpack = app_dir.join(".Switchboard-update");
+        std::fs::create_dir_all(&unpack).unwrap();
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        std::fs::write(unpack.join("payload"), b"big").unwrap();
+        let fresh = dl_dir.join("fresh.zip");
+        let old = dl_dir.join("old.zip");
+        std::fs::write(&fresh, b"new").unwrap();
+        std::fs::write(&old, b"old").unwrap();
+
+        let now = SystemTime::now();
+        let guard = update_lock(&dl_dir).unwrap();
+        sweep_stale_staging_in(&app_dir, None, Some(&dl_dir), now + Duration::from_secs(8 * 86400));
+        assert!(unpack.exists() && old.exists());
+        drop(guard);
+        sweep_stale_staging_in(&app_dir, None, Some(&dl_dir), now);
+        assert!(!unpack.exists(), "abandoned .Switchboard-update must be removed at launch");
+        assert!(fresh.exists() && old.exists(), "recent downloads stay for retry");
+
+        // Eight days later, stale downloads go too.
+        sweep_stale_staging_in(&app_dir, None, Some(&dl_dir), now + Duration::from_secs(8 * 86400));
+        assert!(!fresh.exists() && !old.exists(), "old update downloads must be swept");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

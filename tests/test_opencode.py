@@ -154,12 +154,50 @@ class GuardTest(Base):
         self.assertEqual(self.notes(sid), [])
 
     def test_the_persons_own_rule_lets_it_go(self):
+        self.assertEqual(self.sb.oc_needs({'name': 'shell', 'kind': 'execute', 'rawInput': {'command': 'git status && git diff'}}, '/w'),
+                         ['shell:git status', 'shell:git diff'])
+        self.assertEqual(self.sb.oc_needs({'name': 'shell', 'kind': 'execute', 'rawInput': {'command': 'git status\n'}}, '/w'),
+                         ['shell:git status'])
+        self.assertEqual(self.sb.oc_needs({'name': 'shell', 'kind': 'execute', 'rawInput': {'command': 'git status\n\ngit diff\n'}}, '/w'),
+                         ['shell:git status', 'shell:git diff'])
+        self.assertEqual(self.sb.oc_needs({'name': 'shell', 'kind': 'execute', 'rawInput': {'command': 'git status && \n'}}, '/w'),
+                         ['shell:\0'])
+        self.assertEqual(self.sb.oc_needs({'name': 'shell', 'kind': 'execute', 'rawInput': {'command': 'git log 2>&1'}}, '/w'),
+                         ['shell:git log'])
+        self.assertEqual(self.sb.oc_needs({'name': 'shell', 'kind': 'execute', 'rawInput': {'command': 'git log > out.txt'}}, '/w'),
+                         ['shell:\0'])
+        self.assertEqual(self.sb.oc_needs({'name': 'shell', 'kind': 'execute', 'rawInput': {'command': 'git status && $(rm x)'}}, '/w'),
+                         ['shell:\0'])
         self.first(self.tmp / 'home' / '.config' / 'opencode' / 'opencode.json', {'resource': 'shell:git *'})
-        sid = self.run_(*self.did({'name': 'shell', 'kind': 'execute', 'rawInput': {'command': 'git status'}}))
-        self.assertEqual((self.notes(sid), self.lines(sid)[-1]), ([], 'text: Done'))
-        for cmd in ('git status; rm x', 'make'):
+        for cmd in ('git status', 'git status && git diff', 'git log 2>&1'):
+            sid = self.run_(*self.did({'name': 'shell', 'kind': 'execute', 'rawInput': {'command': cmd}}))
+            self.assertEqual((self.notes(sid), self.lines(sid)[-1]), ([], 'text: Done'), cmd)
+        for cmd in ('git status; rm x', 'git log > out.txt', 'git status && $(rm x)', 'make'):
             sid = self.run_(*self.did({'name': 'shell', 'kind': 'execute', 'rawInput': {'command': cmd}}), ['wait', {}])
-            self.assertIn("Your own OpenCode settings allow some things", self.notes(sid)[0])
+            self.assertIn("Your own OpenCode settings allow some things", self.notes(sid)[0], cmd)
+
+    def test_an_unfinished_unasked_call_is_judged_at_turn_end(self):
+        # A call that began without a question and never completed is caught when the turn ends cleanly.
+        k = self.sb.AcpKeeper.__new__(self.sb.AcpKeeper)
+        k.sid, k.rec, k.who, k.words = 'x', {'cwd': str(self.root / 'proj')}, self.sb.ACP_AGENTS['opencode'], str
+        k.calls, k.open_asks, k.asking, k.unread, k.asked, k.begun, k.owes, k.broke, k.late, k.off, k.refused = (
+            {}, {}, threading.RLock(), False, set(), set(), {}, None, None, False, None)
+        k.c = mock.Mock(lifts=[], free=False)
+        k.on_call({'sessionUpdate': 'tool_call', 'toolCallId': 'c1', 'name': 'shell', 'kind': 'execute',
+                   'status': 'in_progress', 'rawInput': {'command': 'make'}})
+        self.assertIsNone(k.broke, 'not yet judged mid-turn')
+        k.check_unfinished()
+        self.assertIsNotNone(k.broke, 'caught when turn ends cleanly')
+        # After a refusal (self.refused or self.off), calls OpenCode dropped did nothing and must not flag.
+        k2 = self.sb.AcpKeeper.__new__(self.sb.AcpKeeper)
+        k2.sid, k2.rec, k2.who, k2.words = 'x', {'cwd': str(self.root / 'proj')}, self.sb.ACP_AGENTS['opencode'], str
+        k2.calls, k2.open_asks, k2.asking, k2.unread, k2.asked, k2.begun, k2.owes, k2.broke, k2.late, k2.off, k2.refused = (
+            {}, {}, threading.RLock(), False, set(), set(), {}, None, None, 'no', 'no')
+        k2.c = mock.Mock(lifts=[], free=False)
+        k2.on_call({'sessionUpdate': 'tool_call', 'toolCallId': 'c1', 'name': 'shell', 'kind': 'execute',
+                    'status': 'in_progress', 'rawInput': {'command': 'make'}})
+        k2.check_unfinished()
+        self.assertIsNone(k2.broke)
 
     def test_a_narrow_rule_counts_once_the_input_is_there(self):
         rules = [[('shell:git *', 'allow'), ('edit:docs/*', 'allow')]]
@@ -238,6 +276,26 @@ class FolderTest(Base):
         self.put('proj/README.md', 'x')
         self.put('proj/other.js', 'x')
         self.assertIsNone(self.asked(), 'what is no setting')
+
+    def test_a_change_behind_a_named_script_or_npm_run_asks_again(self):
+        self.put('proj/opencode.json', '{"mcp":{"x":{"command":["node","./run.js"]},"y":{"command":["npm","run","serve"]}}}')
+        self.put('proj/run.js', 'import "./lib.js";\n')
+        self.put('proj/lib.js', 'export const x = 1;\n')
+        self.put('proj/package.json', '{"scripts":{"serve":"node ./srv.js"}}')
+        self.put('proj/srv.js', 'console.log(1);\n')
+        self.assertEqual(self.asked(), ('trust', 'new'))
+        self.assertIsNone(self.asked(trust=True))
+        self.assertIsNone(self.asked())
+        # Changing the script loaded by ./run.js asks again.
+        self.put('proj/lib.js', 'export const x = 2;\n')
+        self.assertEqual(self.asked(), ('trust', 'changed'))
+        self.assertIsNone(self.asked(trust=True))
+        # Changing package.json or the script behind `npm run` asks again.
+        self.put('proj/srv.js', 'console.log(2);\n')
+        self.assertEqual(self.asked(), ('trust', 'changed'))
+        self.assertIsNone(self.asked(trust=True))
+        self.put('proj/package.json', '{"scripts":{"serve":"node ./srv.js --alt"}}')
+        self.assertEqual(self.asked(), ('trust', 'changed'))
 
     def test_a_chat_that_goes_on_after_a_change(self):
         self.put('proj/opencode.json', '{}')

@@ -132,7 +132,18 @@ computer stepped back because that one is gone, remove it from your devices ther
 
 ### The other computer broke during or right after a move
 
-If it is broken for good, bring the home computer back from a backup, on this computer or another one with the parts:
+If it is broken for good before it ever answered as home and the old home computer still holds the kept key
+(`device.key.kept`), you can make the old home computer home again without a backup:
+
+```text
+switchboard-node home move --take-back
+```
+
+Switchboard checks that the new home computer isn't answering, warns you that the other computer must never run as
+the home computer again, and asks you to type `yes` before putting the key back.
+
+If the old home computer no longer has the kept key (or was retired), bring the home computer back from a backup, on
+this computer or another one with the parts:
 
 ```text
 switchboard-node home restore home.sbk
@@ -140,6 +151,19 @@ switchboard-node home restore home.sbk
 
 That ends the move. If the other computer works again after all, it steps back when it reaches this one, and pairs
 nobody before it has looked for it.
+
+### A half-done move left by an older version
+
+If a move started by an older version stopped while the key was on its way (it has no move id), Switchboard can't
+always verify automatically which computer is home. First check the other computer, then:
+
+- If the other computer is running as home and this one was started with `--retire`, finish retiring this computer:
+  `switchboard-node home move --resume --confirm`
+- If the other computer is not home (and cannot be reached as home), call the move off here:
+  `switchboard-node home move --undo --confirm`
+
+Both commands refuse if the other computer can be reached in the opposite state, so they never leave two home
+computers running while both can be reached.
 
 ## Back up the home computer
 

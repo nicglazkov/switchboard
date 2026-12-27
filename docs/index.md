@@ -1,17 +1,17 @@
 ---
 title: Switchboard docs
-description: Switchboard shows the Claude Code chats from all your computers on one board. These pages cover installing it, using the board, and what each chat costs.
+description: Switchboard shows coding-agent chats (Claude Code, Codex, Antigravity, OpenCode, and Copilot) from all your computers on one board. These pages cover installing it, using the board, and what each chat costs.
 hide:
   - toc
 ---
 
 # Switchboard docs
 
-<p class="sb-meta">Last validated: Nov 23, 2026</p>
+<p class="sb-meta">Last validated: Dec 27, 2026</p>
 
-<p class="sb-home-lede">Switchboard puts the Claude Code chats from all your computers on one board. You can see
-which chats need you, answer them, open their terminals and start new ones, on whichever computer you pick. It
-runs on your own computers, with no account.</p>
+<p class="sb-home-lede">Switchboard puts coding-agent chats (Claude Code, Codex, Antigravity, OpenCode, and GitHub
+Copilot) from all your computers on one board. You can see which chats need you, answer them, open their terminals
+and start new ones, on whichever computer you pick. It runs on your own computers, with no account.</p>
 
 [Quickstart](quickstart.md){ .md-button .md-button--primary }
 [What is Switchboard?](concepts/what-is-switchboard.md){ .md-button }
@@ -35,7 +35,7 @@ runs on your own computers, with no account.</p>
 
 -   [Add your computers](machines.md)
 
-    Link each computer that runs Claude Code, so its chats show on the board.
+    Link each computer that runs Claude Code, Codex, or another supported agent, so its chats show on the board.
 
 -   [The apps](apps.md)
 

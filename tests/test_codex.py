@@ -851,6 +851,21 @@ def rollout(path, sid, cwd, prompt='Fix the tests', rl=None, done=True, model='g
 
 
 class ChatsTest(CodexBase):
+    def test_stopped_transcript_uses_list_index_and_rejects_uncertain_runs(self):
+        sb, run = self.sb, 'a' * 20
+        tp = sb.codex_state() / 'sample.jsonl'
+        tp.write_text('hello')
+        end = tp.stat().st_mtime + 1
+        sb._jput(sb._codex_run_path(run), dict(run=run, sid=SID_X, status='stopped', ended=end - 20, stopped_at=end))
+        sb.codex_rows(end, alive={})
+        with mock.patch.object(sb, 'codex_runs', side_effect=AssertionError):
+            self.assertTrue(sb._codex_gone(SID_X, tp))
+            os.utime(tp, (end + 5, end + 5))
+            self.assertFalse(sb._codex_gone(SID_X, tp))
+            os.utime(tp, (end - 1, end - 1))
+            sb._codex_run_path(run).write_text('{')
+            self.assertFalse(sb._codex_gone(SID_X, tp))
+
     def test_windows_start_open_stop_resume(self):
         self.add()
         sb, live, launched = self.sb, set(), []
@@ -1099,11 +1114,11 @@ class ChatsTest(CodexBase):
 
     @unittest.skipIf(os.name == 'nt', 'uses tmux; Windows has a terminal of its own (test_codex_windows)')
     def test_a_late_refusal_is_told_and_a_good_start_waits_no_longer(self):  # (#733)
-        got, took = self.launched([(1.2, {'status': 'stopped', 'ended': 1, 'rc': 1, 'refused': "Codex didn't start: no"})])
+        got, slow = self.launched([(1.2, {'status': 'stopped', 'ended': 1, 'rc': 1, 'refused': "Codex didn't start: no"})])
         self.assertEqual(got, "Codex didn't start: no")
         got, took = self.launched([(0.1, {'up': True})])
         self.assertTrue(got['ok'])
-        self.assertLess(took, 1.2)
+        self.assertLess(took, slow)  # (against the slow one, not a clock: a busy computer makes both longer)
 
     @unittest.skipIf(os.name == 'nt', 'uses tmux; Windows has a terminal of its own (test_codex_windows)')
     def test_a_run_that_ended_before_codex_came_up_did_not_start(self):  # (#733)
@@ -1651,7 +1666,7 @@ class ChatsTest(CodexBase):
         return app, shown, renames
 
     def test_the_server_and_the_note_in_a_title(self):
-        """Apps read the note after the title, and nothing kept has it."""
+        """Apps read status_note directly (#513) so titles stay plain, while legacy rename suffixes are still stripped."""
         self.add()
         r = self.start(name='Tests')
         run = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())['bg_id']
@@ -1659,7 +1674,8 @@ class ChatsTest(CodexBase):
         self.under(5000, 4000)
         self.inside(run)
         s = shown()
-        self.assertEqual(s['title'], 'Tests (status not followed)')
+        self.assertEqual(s['title'], 'Tests')
+        self.assertTrue(s.get('status_note'))
         with self.subTest('inside the server'):
             self.assertEqual([x['title'] for x in app.sessions()['machines'][0]['sessions']], ['Tests'])
         long = 'Garden ' + 'x' * 43
@@ -1667,7 +1683,7 @@ class ChatsTest(CodexBase):
             with self.subTest(name=name):
                 app.post('/api/action', {'machine': 'desk', 'sid': s['sid'], 'verb': 'rename', 'name': name})
                 n = len(renames)
-                self.assertEqual([shown()['title'] for _ in range(3)], [want + ' (status not followed)'] * 3)
+                self.assertEqual([shown()['title'] for _ in range(3)], [want] * 3)
                 self.assertEqual((renames[-1], len(renames) - n, app.names()), (want, 0, {}), 'sent once, and let go')
         self.under(4000)
         self.hook('UserPromptSubmit', run, prompt='x')
@@ -1685,7 +1701,9 @@ class ChatsTest(CodexBase):
         app, shown, _ = self.served(run)
         self.under(5000, 4000)
         self.hook('UserPromptSubmit', run, prompt='x')
-        self.assertEqual(shown()['title'], 'Tests (status not followed)')
+        s = shown()
+        self.assertEqual(s['title'], 'Tests')
+        self.assertTrue(s.get('status_note'))
         self.assertEqual([c['title'] for c in app.feat.threads.search()], ['Tests'])
         app.post('/api/action', {'machine': 'desk', 'sid': SID_X, 'verb': 'rename', 'name': 'Garden (status not followed)'})
         self.under(4000)
@@ -2156,7 +2174,7 @@ class ChatsTest(CodexBase):
         with self.assertRaises(self.sb.RpcError):
             self.sb.rpc_codex('stop', {'sid': SID_X, 'if_idle': True}, NOW, rec, runner=self.run)
         with self.assertRaises(ValueError):
-            self.sb.rpc_codex('fresh', {'sid': SID_X}, NOW, rec, runner=self.run)
+            self.sb.rpc_codex('keep', {'sid': SID_X}, NOW, rec, runner=self.run)
         self.assertEqual(self.sb.rpc_codex('rename', {'sid': SID_X, 'name': 'Tests'}, NOW, rec, runner=self.run)['name'], 'Tests')
         self.assertTrue(self.sb.rpc_codex('stop', {'sid': SID_X}, NOW, rec, runner=self.run)['ok'])
         self.assertIn(['kill-session', '-t', f'sb-{run}'], [c[0][-3:] for c in self.run.calls])
@@ -2355,6 +2373,32 @@ class ChatsTest(CodexBase):
             self.assertEqual(self.shown(), [SID_X])
             ext.unlink()
 
+    def test_previous_boot_never_matches_even_at_the_same_uptime(self):
+        sb = self.sb
+        left = [[4000, 0, 'codex', sb.time.monotonic() - 30, 123, 'old']]
+        procs = {4000: {'name': 'codex', 'age': 30}}
+        with mock.patch.object(sb, '_boot_id', return_value='new'), mock.patch.object(sb, '_pid_alive', return_value=True), \
+                mock.patch.object(sb, '_codex_ps', return_value=procs), mock.patch.object(sb.os, 'kill') as kill:
+            sb._codex_signal(left, 15)
+            kill.assert_not_called()
+            self.assertEqual(sb.codex_left({'left': left}, procs), [])
+
+    def test_stop_record_round_trips_through_an_older_helper(self):
+        run = self.running()
+        row = [4000, time.time() - 30, 'codex', time.monotonic() - 30, 123, 'boot']
+        self.sb.codex_run_update(run, {'left': [row]})
+        rec = self.sb.codex_run_get(run)
+        (pid, at, name), = rec['left']  # 0.9.38
+        self.assertEqual([pid, at, name], row[:3])
+        with mock.patch.object(self.sb, '_pid_alive', return_value=True), \
+                mock.patch.object(self.sb, '_boot_id', return_value='boot'), \
+                mock.patch.object(self.sb, '_proc_start', return_value=123):
+            self.assertEqual(self.sb.codex_left(rec, {4000: {'name': 'codex', 'age': 30}}), [row])
+            rec['left'] = []
+            self.assertEqual(self.sb.codex_left(rec), [])
+            rec['left'] = [[5000, at, name]]
+            self.assertEqual(self.sb.codex_left(rec, {5000: {'name': 'codex', 'age': 30}}), rec['left'])
+
     def test_a_codex_left_over_from_a_failed_stop_is_checked_again(self):
         """tmux's session is gone and Codex is not: the next try must not take tmux's word for it."""
         run = self.running()
@@ -2441,6 +2485,70 @@ class ChatsTest(CodexBase):
         self.sb.codex_stop_run(run, self.run)
         self.assertEqual(set(told), {4000})  # the wrapper it is: its codex is told to end
 
+    def test_a_wall_clock_jump_still_stops_a_codex_chat_without_loosening_the_check(self):
+        told, kill = [], self.sb.os.kill
+        self.sb.os.kill = lambda p, sig: told.append(p) if p in (500, 4000) else kill(p, sig)
+        self.addCleanup(setattr, self.sb.os, 'kill', kill)
+        run = self.running()
+        self.sb.CODEX_STOP_STEPS = (0.1, 0.1, 0.1)
+        now_wall, now_mono = self.sb.time.time(), self.sb.time.monotonic()
+        here = {500: {'ppid': 1, 'name': '/bin/zsh', 'age': 40}, 4000: {'ppid': 500, 'name': 'codex', 'age': 30},
+                os.getpid(): {'ppid': 1, 'name': 'python3', 'age': 9}}
+        self.sb.claude_procs = lambda: here
+        # Written down before the clock jumped forward by an hour
+        self.sb.codex_run_update(run, {'pid': 500, 'pid_at': now_wall - 40, 'pid_mono': now_mono - 40,
+                                       'pid_cmd': '/bin/zsh', 'ended': None, 'left': None})
+        # Jump wall clock +3600s; monotonic clock stays steady
+        real_time = self.sb.time.time
+        self.sb.time.time = lambda: real_time() + 3600
+        self.addCleanup(setattr, self.sb.time, 'time', real_time)
+        self.run.alive = {run}
+        self.sb.codex_stop_run(run, self.run)
+        self.assertEqual(set(told), {4000}, 'still stops the real codex child after a 1-hour wall clock jump')
+        # A reused pid with a different monotonic age is still refused
+        told.clear()
+        self.run.alive = {run}
+        self.sb.codex_run_update(run, {'pid': 500, 'pid_at': now_wall - 40, 'pid_mono': now_mono - 400,
+                                       'pid_cmd': '/bin/zsh', 'ended': None, 'left': None})
+        self.assertFalse(self.sb.codex_stop_run(run, self.run))
+        self.assertEqual(told, [])
+
+    def test_codex_identity_rejects_after_reboot_and_survives_sleep(self):
+        now_wall, now_mono = self.sb.time.time(), self.sb.time.monotonic()
+        # 1. After a Linux reboot (boot_id changed), neither _codex_same nor codex_left may fall through to mono/wall.
+        with mock.patch.object(self.sb, '_boot_id', return_value='boot-2'), \
+             mock.patch.object(self.sb, '_pid_alive', return_value=True):
+            p = {'ppid': 1, 'name': 'codex', 'age': 20}
+            self.assertFalse(
+                self.sb._codex_same(p, now_wall - 20, 'codex', mono=now_mono - 20, start=1234, boot='boot-1', pid=4000),
+                'different boot_id must reject even when mono/wall happen to align after reboot',
+            )
+            r = {'left': [[4000, now_wall - 20, 'codex', now_mono - 20, 1234, 'boot-1']]}
+            self.assertEqual(self.sb.codex_left(r, {4000: p}), [], 'codex_left must drop entries from an earlier boot')
+
+        # 2. After macOS sleep, ps etime (age) and wall clock advance while time.monotonic() pauses.
+        real_time, real_mono = self.sb.time.time, self.sb.time.monotonic
+        start_wall, start_mono = now_wall - 40, now_mono - 40
+        slept = 3600
+        with mock.patch.object(self.sb.time, 'time', return_value=now_wall + slept), \
+             mock.patch.object(self.sb.time, 'monotonic', return_value=now_mono + 2), \
+             mock.patch.object(self.sb, '_pid_alive', return_value=True):
+            same_proc = {'ppid': 1, 'name': 'codex', 'age': 40 + slept}
+            self.assertTrue(
+                self.sb._codex_same(same_proc, start_wall, 'codex', mono=start_mono),
+                'real codex process still matches after macOS sleep via wall start time',
+            )
+            reused_proc = {'ppid': 1, 'name': 'codex', 'age': 1}
+            self.assertFalse(
+                self.sb._codex_same(reused_proc, start_wall, 'codex', mono=start_mono),
+                'reused pid started after wake must not match',
+            )
+            left_rec = {'left': [[4000, start_wall, 'codex', start_mono, None, None]]}
+            self.assertEqual(len(self.sb.codex_left(left_rec, {4000: same_proc})), 1)
+            self.assertEqual(self.sb.codex_left(left_rec, {4000: reused_proc}), [])
+        self.assertIs(self.sb.time.time, real_time)
+        self.assertIs(self.sb.time.monotonic, real_mono)
+
     def test_a_run_writes_down_which_program_its_wrapper_is(self):
         run = self.running()
         self.sb.claude_procs = lambda: {os.getpid(): {'ppid': 1, 'name': '/x/python3', 'age': 7}}
@@ -2497,7 +2605,7 @@ class ChatsTest(CodexBase):
         self.hook('SessionStart', run)
         self.sb.codex_alive = lambda runner=None: set()
         self.assertEqual(self.sb.rpc({'verb': 'stop', 'sid': SID_X}, NOW, agents=[]), {'ok': True, 'note': 'not running'})
-        self.assertFalse(self.sb.rpc({'verb': 'compact', 'sid': SID_X}, NOW, agents=[])['ok'])
+        self.assertFalse(self.sb.rpc({'verb': 'keep', 'sid': SID_X}, NOW, agents=[])['ok'])
 
     def test_the_hard_limit_stops_only_that_accounts_busy_chats(self):
         self.add()

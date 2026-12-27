@@ -22,6 +22,7 @@ pub struct Page {
     home: Option<String>,
     id: String,
     job: Value,
+    pictures: Vec<std::sync::Arc<gpui::RenderImage>>,
     seq: u64,
     pending: Option<&'static str>,
     error: Option<String>,
@@ -57,6 +58,7 @@ impl Page {
             home,
             id,
             job: Value::Null,
+            pictures: Vec::new(),
             seq: 0,
             pending: None,
             error: None,
@@ -101,14 +103,31 @@ impl Page {
         self.error = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async move { core.master_job(&home, &id, op, &body) }).await;
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    core.master_job(&home, &id, op, &body).map(|job| {
+                        let images = rows(&job["final_report"], "pictures")
+                            .iter()
+                            .take(8)
+                            .filter_map(|item| thumbnail(item.as_str()?))
+                            .collect::<Vec<_>>();
+                        (job, images)
+                    })
+                })
+                .await;
             let _ = this.update(cx, |page, cx| {
                 if page.seq != seq {
                     return;
                 }
                 page.pending = None;
                 match result {
-                    Ok(job) => page.job = job,
+                    Ok((job, images)) => {
+                        page.job = job;
+                        for old in std::mem::replace(&mut page.pictures, images) {
+                            cx.drop_image(old, None);
+                        }
+                    }
                     Err(e) => {
                         let what = if op.is_empty() {
                             "Could not refresh the job."
@@ -135,7 +154,10 @@ impl Page {
         let id: SharedString = id.into();
         let label: SharedString = label.into();
         ui::line_btn(t, id, 28.)
-            .child(label)
+            .max_w_full()
+            .aria_label(label.clone())
+            .tooltip(ui::tip_text(label.to_string()))
+            .child(ui::line(label))
             .on_click(cx.listener(move |page, _: &ClickEvent, window, cx| {
                 if page.home.is_some() && page.app.read(cx).core.server() == page.home {
                     click(page, window, cx);
@@ -253,6 +275,47 @@ impl Page {
             .child(Input::new(input))
     }
 
+    fn pick_pictures(&mut self, head: String, cx: &mut Context<Self>) {
+        let picker = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach PNG pictures".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picker.await else { return };
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    if paths.is_empty() || paths.len() > 8 {
+                        return None;
+                    }
+                    paths
+                        .into_iter()
+                        .map(|path| {
+                            let meta = path.symlink_metadata().ok()?;
+                            if !meta.is_file() || meta.len() > 192_000 {
+                                return None;
+                            }
+                            let encoded = master::picture_text(&std::fs::read(path).ok()?)?;
+                            thumbnail(&encoded)?;
+                            Some(encoded)
+                        })
+                        .collect::<Option<Vec<_>>>()
+                })
+                .await;
+            let _ = this.update(cx, |p, cx| {
+                if let Some(images) = result {
+                    p.request("checks", json!({"action":"pictures","head":head,"pictures":images}), cx);
+                } else {
+                    p.invalid = Some("Choose up to eight PNG pictures under 187 KB each and 4096 pixels per side.");
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn checks(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
         let j = &self.job;
         let counts = ["checked", "failed", "not checked", "needs a person"]
@@ -262,6 +325,22 @@ impl Page {
             return d.child("Update the home computer to check jobs.").into_any_element();
         }
         let last = &j["final"];
+        let pending = rows(&j["final_report"], "needs_person").iter().filter_map(Value::as_str).collect::<Vec<_>>();
+        if !pending.is_empty() {
+            d = d.child(ui::wrap(format!("Needs a person · {}", pending.join(", "))));
+        }
+        for image in &self.pictures {
+            d = d.child(gpui::img(image.clone()).w_full().h(px(220.)).object_fit(gpui::ObjectFit::Contain));
+        }
+        if !j["final_report"].is_null()
+            && matches!(text(j, "state"), "running" | "paused")
+            && let Some(head) = last["head"].as_str().map(str::to_owned)
+        {
+            let label = if self.pictures.is_empty() { "Attach pictures to report" } else { "Replace report pictures" };
+            d = d.child(self.button(t, "report-pictures", label, cx, move |p, _, cx| {
+                p.pick_pictures(head.clone(), cx);
+            }));
+        }
         if !last.is_null() {
             d = d.child(ui::wrap(format!("Whole job · {} · {}", text(last, "status"), text(last, "reason"))));
         }
@@ -487,6 +566,16 @@ impl Page {
     }
 }
 
+fn thumbnail(encoded: &str) -> Option<std::sync::Arc<gpui::RenderImage>> {
+    let bytes = master::picture_bytes(encoded)?;
+    let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).ok()?;
+    let mut small = image.thumbnail(800, 440).to_rgba8();
+    for pixel in small.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Some(std::sync::Arc::new(gpui::RenderImage::new(vec![image::Frame::new(small)])))
+}
+
 fn key(row: &Value) -> Option<String> {
     master::Chat { machine: Some(text(row, "machine").into()), sid: Some(text(row, "sid").into()) }.key()
 }
@@ -519,6 +608,7 @@ impl Render for Page {
             .when(self.pending.is_some_and(|op| !op.is_empty()), |d| d.child("Waiting for the server…"))
             .child(
                 ui::icon_btn(&t, "close-job", "x", 26.)
+                    .aria_label("Close job")
                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(Event::Close))),
             );
         let mut body = div()
@@ -534,6 +624,9 @@ impl Render for Page {
         if !same {
             body = body.child("Reconnect and reopen the job from the board.");
         } else if self.id.is_empty() {
+            if self.app.read(cx).snap.master_jobs.is_empty() {
+                body = body.child(ui::wrap("No jobs to show.").text_color(t.dim));
+            }
             for j in &self.app.read(cx).snap.master_jobs {
                 let id = j.id.clone();
                 body = body.child(self.button(
@@ -570,13 +663,14 @@ impl Render for Page {
                 body = body
                     .child(ui::wrap(text(job, "goal").to_string()))
                     .child(ui::wrap(format!(
-                        "{} · {} of {} tasks done · {} of {} workers done · {} merges pending",
+                        "{} · Plan steps complete: {} of {}",
                         text(job, "state"),
                         job["tasks_done"],
-                        tasks.len(),
-                        job["workers_done"],
-                        job["workers_total"],
-                        job["merge_queue_len"]
+                        tasks.len()
+                    )))
+                    .child(ui::wrap(format!(
+                        "Workers finished: {} of {} · Waiting to merge: {}",
+                        job["workers_done"], job["workers_total"], job["merge_queue_len"]
                     )))
                     .child(
                         ui::wrap(format!(

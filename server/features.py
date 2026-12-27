@@ -21,6 +21,7 @@ import later as later_mod
 import limit_switch as limit_switch_mod
 import library as library_mod
 import master as master_mod
+import modelswitch as modelswitch_mod
 import nodes as nodes_mod
 import prep as prep_mod
 import projects as projects_mod
@@ -432,6 +433,23 @@ class Reaper:
                 d.pop(key, None)
             jsave(self.keep_path, d)
         return on
+
+    def migrate_codex(self, machines):
+        """Move Keep running entries saved under a Codex stand-in id to the real chat id once it arrives."""
+        pairs = _codex_id_moves(machines)
+        if not pairs:
+            return
+        with self.lock:
+            d = self.keep()
+            changed = False
+            for old_key, new_key in pairs:
+                if old_key in d:
+                    if new_key not in d:
+                        d[new_key] = d[old_key]
+                    del d[old_key]
+                    changed = True
+            if changed:
+                jsave(self.keep_path, d)
 
     # ---- the rules
     def decide(self, machines, now, cfg, keep, opened, asked=False, claude=False):
@@ -1041,7 +1059,7 @@ class Reaper:
 
     # ---- what a person asked for
     def stop(self, items):
-        """Stop what a person picked in the card, if the rules still say it is not in use (the machines are asked
+        """Stop what a person picked in the card, if the rules still say it is not in use (the computers are asked
         again first). {'stopped', 'skipped', 'failed'}."""
         want = []
         for it in items:
@@ -1274,43 +1292,6 @@ def ck(machine, sid):
     return f'{machine}/{sid}'
 
 
-CHAT_EMOJI = ('📚', '🧩', '🪴', '🛠️', '🎨', '🚲', '📌', '🔎')
-
-
-class ChatIcons:
-    def __init__(self, path):
-        self.path, self.lock = path, threading.Lock()
-        self.art = {}
-
-    def choose(self, root, others, emoji):
-        with self.lock:
-            data = jload(self.path, {})
-            if durable.broken(self.path):
-                raise OSError('Chat icons could not be read. Restore the saved icons and try again.')
-            for sid in others:
-                data.pop(sid, None)
-            if emoji:
-                data[root] = emoji
-            else:
-                data.pop(root, None)
-            jsave(self.path, data)
-
-    def decorate(self, snap):
-        data = jload(self.path, {})
-        for m in snap['machines']:
-            for s in m.get('sessions') or []:
-                root = s.get('thread') or s.get('sid') or ''
-                png = s.pop('project_png', None)
-                fallback = '◇○□△⬡✧◐▤'[sum(str(root).encode()) % 8]
-                with self.lock:
-                    if root and root not in self.art and isinstance(png, str) and len(png) <= 16384 and png.startswith('89504e470d0a1a0a'):
-                        if len(self.art) >= 512:
-                            self.art.pop(next(iter(self.art)))
-                        self.art[root] = png
-                    art = self.art.get(root, fallback)
-                s['chat_icon'] = data.get(root) or data.get(s.get('sid')) or art
-
-
 class Stars:
     """Starred chats: {sid: when}, a chat's own sid and its thread's first. Rows get star: true when either matches, so
     a star survives Start fresh, Continue and Resume (the new chat joins the same thread)."""
@@ -1521,7 +1502,7 @@ class Threads:
         self.app = app
         self.path, self.chats_path = app.state_dir / 'threads.json', app.state_dir / 'chats.json'
         self.lock = threading.Lock()
-        self._sig, self._graph, self._version, self._dirty, self._fresh = None, None, 0, False, False
+        self._cached_graph, self._version, self._dirty, self._fresh = None, 0, False, False
         self.subs = None  # subchats.SubChats (Features)
         self.chats, self.mem = {}, durable.Memory(self.chats_path, self._take)
         self.mem.open()
@@ -1604,9 +1585,7 @@ class Threads:
                         old = self.chats.get(k) or {}
                         self.chats[k] = row
                         changed = True
-                        if any(old.get(f) != row.get(f) for f in ('title', 'cwd', 'started', 'handoff_of', 'handover_of', 'by', 'rhow', 'warm')) or \
-                                (old.get('ended') or 0) // 600 != (row.get('ended') or 0) // 600:
-                            self._version += 1  # something a link depends on: work the threads out again
+                        self._version += 1  # The graph also caches exact times and chat rows.
             if changed:
                 keep = sorted(self.chats.items(), key=lambda kv: -(kv[1].get('ended') or 0))
                 self.chats = {k: v for k, v in keep[:CHATS_KEEP] if now - (v.get('ended') or now) < CHATS_DAYS * 86400}
@@ -1747,16 +1726,29 @@ class Threads:
     # ---- the snapshot clients see
     def graph(self):
         """(chats, parents, roots, members), worked out again only when a chat or a link changed."""
-        sig = (self._version, os.path.getmtime(self.path) if self.path.exists() else 0)
-        if self._sig != sig:
+        return self._graph_snapshot()[1]
+
+    def _graph_snapshot(self):
+        try:
+            modified = self.path.stat().st_mtime_ns
+        except FileNotFoundError:
+            modified = 0
+        sig = (self._version, modified)
+        cached = self._cached_graph
+        if cached is None or cached[0] != sig:
             chats = dict(self.chats)
             parents = self.parents(chats)
             roots, members = {}, {}
             for k in chats:
                 roots[k] = r = self.root_of(k, parents)
                 members.setdefault(r, []).append(k)
-            self._graph, self._sig = (chats, parents, roots, members), sig
-        return self._graph
+            follow = {}
+            for c, (p, how) in sorted(parents.items(), key=lambda kv: chats.get(kv[0], {}).get('started') or 0):
+                follow.setdefault(p, how)
+            used = self.used(chats, parents)
+            links = self.handovers(chats, parents)
+            cached = self._cached_graph = (sig, (chats, parents, roots, members), (follow, used, links))
+        return cached
 
     @staticmethod
     def used(chats, parents):
@@ -1770,9 +1762,8 @@ class Threads:
 
     def decorate(self, snap):
         self.observe(snap['machines'], save=False)
-        chats, parents, roots, members = self.graph()
+        _, (chats, parents, roots, members), (follow, used, links) = self._graph_snapshot()
         order = lambda x: (chats[x].get('started') or 0, chats[x].get('ended') or 0)
-        used = self.used(chats, parents)
         last = lambda x: (used[x], chats[x].get('started') or 0)  # the chat of a thread used last is shown
         newest = {}  # per thread, the newest chat a machine lists now (one that is gone from disk cannot hide the others)
         for m in snap['machines']:
@@ -1793,7 +1784,7 @@ class Threads:
                 top = newest.get(r, k)
                 live = s.get('status') in ('busy', 'waiting') or s.get('held') or s.get('state') == 'running'
                 if top != k and not live:  # an older chat of a thread: folded under Replaced, the newest one is shown
-                    moved.append(dict(s, how=follow_how(parents, k, chats) or 'same-topic',
+                    moved.append(dict(s, how=follow.get(k) or 'same-topic',
                                       by={'machine': chats[top]['machine'], 'sid': chats[top]['sid']}))
                 else:
                     keep.append(s)
@@ -1804,11 +1795,12 @@ class Threads:
                 k = ck(m['name'], s.get('sid'))
                 r = roots.get(k, k)
                 s.setdefault('thread', chats[r]['sid'] if r in chats else s.get('sid'))
-        links = self.handovers(chats, parents)
-        for m in snap['machines']:
-            for s in (m.get('sessions') or []) + (m.get('replaced') or []):
-                if ck(m['name'], s.get('sid')) in links:
-                    s['link'] = dict(links[ck(m['name'], s['sid'])], kind='handover')
+        if links:
+            for m in snap['machines']:
+                for s in (m.get('sessions') or []) + (m.get('replaced') or []):
+                    k = ck(m['name'], s.get('sid'))
+                    if k in links:
+                        s['link'] = dict(links[k], kind='handover')
         return snap
 
     @staticmethod
@@ -2067,7 +2059,7 @@ def parse_pick(text):
         raise ValueError('no JSON in the answer')
     d = json.loads(m.group(0))
     if not isinstance(d, dict) or not isinstance(d.get('machine'), str):
-        raise ValueError('the answer has no machine')
+        raise ValueError('The answer does not name a computer.')
     return d
 
 
@@ -2145,6 +2137,9 @@ class Auto:
         self.data, self.mem = {}, durable.Memory(self.file, self._take)  # name -> {'at', 'caps', 'error'}
         self.mem.open()
         self.busy, self._cfg = set(), (None, {})
+        self._picks = {}  # start_id -> {'at': t, 'sig': (...), 'pick': dict}
+
+    PICK_KEEP = 600  # seconds a queued start keeps its first Auto pick across retries (#512)
 
     def _take(self, d, status):
         self.data = {k: v for k, v in (d or {}).items() if isinstance(v, dict)}
@@ -2340,11 +2335,13 @@ class Auto:
             return f'No online computer Auto can use has {word} ready right now.'
         return 'No computer Auto can use is online right now.'
 
-    def route(self, prompt, folder='', rules_only=False, chrome=False, chrome_machine=None, account=None, agent=None, codex=False):
+    def route(self, prompt, folder='', rules_only=False, chrome=False, chrome_machine=None, account=None, agent=None, codex=False, only=None):
         """{'machine', 'label', 'folder', 'create', 'why', 'by'}: Claude's pick when the user turned that on
         (ai_auto_machine), else the rules'; the rules' also when Claude cannot. "ai": False says Claude picks are off. A
-        session with Chrome goes to its own Chrome machine (chrome_machine), or the only one that has it."""
+        session with Chrome goes to its own Chrome machine (chrome_machine), or the only one that has it.
+        `only`: optional collection of machine names allowed (e.g. those with a free place for a waiting task, #872)."""
         prompt, folder = str(prompt or '')[:8000], str(folder or '').strip().strip('/\\')
+        allowed = set(only) if only is not None else None
         ag = 'codex' if codex else (agent or 'claude').strip().lower()
         if ag == 'codex':
             # Codex work stays within the selected provider; never send its prompt to Claude.
@@ -2353,6 +2350,8 @@ class Auto:
             raise self.HttpError(400, fleet_mod.AGENTS_ARE)
         if chrome and ag == 'claude':
             names = None if account in (None, '', ACCOUNT_DEFAULT) else [n for n, _, _ in self._cands(account, ag)[0]]
+            if allowed is not None:
+                names = [n for n in (names if names is not None else list(allowed)) if n in allowed]
             got = self.chrome_pick(names, want=chrome_machine)
             if got:
                 name, why = got
@@ -2361,21 +2360,25 @@ class Auto:
                 return {'ok': True, 'machine': name, 'label': self.app._label(name), 'why': why, 'by': 'chrome',
                         'folder': given or folder, 'create': bool(folder and caps.get('repos') is not None and not given)}
         cands, snap = self._cands(account, ag)
+        if allowed is not None:
+            cands = [x for x in cands if x[0] in allowed]
         fresh = False
-        if not cands and not rules_only and any(m.get('online') and self.enabled().get(m['name']) for m in snap['machines']):
+        if not cands and not rules_only and any(m.get('online') and self.enabled().get(m['name']) and (allowed is None or m['name'] in allowed) for m in snap['machines']):
             # a first start: machines are online but none has said what it can do yet, so ask before saying none can
-            self.refresh([m for m in snap['machines'] if self.enabled().get(m['name'])], force=True, wait=CAPS_FRESH_S)
+            self.refresh([m for m in snap['machines'] if self.enabled().get(m['name']) and (allowed is None or m['name'] in allowed)], force=True, wait=CAPS_FRESH_S)
             cands, snap, fresh = *self._cands(account, ag), True
+            if allowed is not None:
+                cands = [x for x in cands if x[0] in allowed]
         if chrome and ag == 'claude':  # several machines with Chrome and the chosen one is away: Auto picks among them
             with_chrome = [x for x in cands if (self.chrome(x[0]) or {}).get('connector')]
             cands = with_chrome or cands
         if not cands:
             raise self.HttpError(400, self.none_reason(ag))
         if not rules_only and not fresh:
-            self.refresh([m for m in snap['machines'] if self.enabled().get(m['name'])], force=True, wait=CAPS_FRESH_S)
+            self.refresh([m for m in snap['machines'] if self.enabled().get(m['name']) and (allowed is None or m['name'] in allowed)], force=True, wait=CAPS_FRESH_S)
             keep = {n for n, _, _ in cands}
             cands, snap = self._cands(account, ag)
-            cands = [x for x in cands if x[0] in keep] or cands
+            cands = [x for x in cands if x[0] in keep] or ([x for x in cands if x[0] in allowed] if allowed is not None else cands)
             if not cands:
                 raise self.HttpError(400, self.none_reason(ag))
         by = {m['name']: m for m in snap['machines']}
@@ -2457,9 +2460,79 @@ class Auto:
         plan = j['plan']
         req, auto = dict(plan['req']), plan.get('auto') or {}
         agent = (auto.get('agent') or req.get('agent') or 'claude').strip().lower()
-        pick = self.route(req.get('prompt') or auto.get('task') or '', auto.get('folder') or '', chrome=req.get('chrome') is True,
-                          chrome_machine=plan.get('chrome_machine'), agent=agent,
-                          **({'account': req['account']} if req.get('account') else {}))
+        did = auto.get('dispatch')
+        acct = req.get('account') if req.get('account') not in (None, '', ACCOUNT_DEFAULT) else None
+        if did:
+            # A waiting auto dispatch task (#872): pick only among computers with a free place right now,
+            # and verify the chosen computer still has a free place under dispatch.placing before committing it.
+            dispatch, later = app.feat.dispatch, app.feat.later
+            with dispatch.placing:
+                places = later.places()
+                from_chat = (places.recs.get(did) or {}).get('from') if places else None
+                cands_raw = [x[0] if isinstance(x, (tuple, list)) else x for x in self._cands(acct, agent)[0]]
+                free, _ = places.free_machines(from_chat, cands_raw, but=did) if places else ([], 'waiting')
+            if not free:
+                raise self.HttpError(502, 'No computer Auto can use has a free place right now.', maybe_delivered=False)
+            pick = self.route(auto.get('task') or req.get('prompt') or '', auto.get('folder') or '',
+                              chrome=req.get('chrome') is True, chrome_machine=plan.get('chrome_machine'), agent=agent,
+                              only=free, **({'account': acct} if acct else {}))
+            with dispatch.placing:
+                places = later.places()
+                from_chat = (places.recs.get(did) or {}).get('from') if places else None
+                if places is None or places.over(from_chat, pick['machine'], but=did) is not None:
+                    cands_raw = [x[0] if isinstance(x, (tuple, list)) else x for x in self._cands(acct, agent)[0]]
+                    free2, _ = places.free_machines(from_chat, cands_raw, but=did) if places else ([], 'waiting')
+                    if not free2:
+                        raise self.HttpError(502, 'No computer Auto can use has a free place right now.', maybe_delivered=False)
+                    pick = self.route(auto.get('task') or req.get('prompt') or '', auto.get('folder') or '',
+                                      rules_only=True, chrome=req.get('chrome') is True,
+                                      chrome_machine=plan.get('chrome_machine'), agent=agent,
+                                      only=free2, **({'account': acct} if acct else {}))
+                # Record the concrete computer on both the dispatch record and the queue item before launching,
+                # so the per-computer limit counts it immediately and a restart never starts it twice.
+                there = app.fleet.state.get(pick['machine']) or {}
+                fm = auto.get('fm')
+                if fm:
+                    a = re.sub(r'[^A-Za-z0-9 ]', '', app._label(fm))[:20].strip() or 'another computer'
+                    tail = f' (for {a})'
+                    can = 'any_name' in (there.get('features') or [])
+                    req['name'] = quick_topic(auto.get('task') or req.get('prompt') or '', 64 - len(tail), can) + tail
+                if auto.get('named_default') and not acct and (fleet_mod.ACCOUNTS_FEATURE in (there.get('features') or []) or not there.get('updated')):
+                    req['account'] = ACCOUNT_DEFAULT
+                with dispatch.lock:
+                    rec = dispatch.d.get(did)
+                    if rec is not None:
+                        rec.update(machine=pick['machine'], folder=pick['folder'], name=req.get('name') or rec.get('name'),
+                                   why=pick['why'], by=pick['by'])
+                        dispatch._save()
+                later.assign_machine(jid, pick['machine'])
+        else:
+            prompt = req.get('prompt') or auto.get('task') or ''
+            folder = auto.get('folder') or ''
+            chrome = req.get('chrome') is True
+            chrome_machine = plan.get('chrome_machine')
+            account = req.get('account') or None
+            key = j.get('start_id')
+            sig = (prompt, folder, agent, account, chrome, chrome_machine)
+            now = app.clock()
+            pick = None
+            if key:
+                with self.lock:
+                    self._picks = {k: v for k, v in self._picks.items() if now - v['at'] < self.PICK_KEEP}
+                    hit = self._picks.get(key)
+                    if hit and hit['sig'] == sig:
+                        pick = dict(hit['pick'])
+                if pick:
+                    cands, _ = self._cands(account, agent=agent)
+                    names = {c[0] if isinstance(c, tuple) else c for c in cands}
+                    if pick['machine'] not in names and not (chrome and app.fleet.state.get(pick['machine'], {}).get('online')):
+                        pick = None
+            if pick is None:
+                pick = self.route(prompt, folder, chrome=chrome, chrome_machine=chrome_machine, agent=agent,
+                                  **({'account': account} if account else {}))
+                if key:
+                    with self.lock:
+                        self._picks[key] = {'at': now, 'sig': sig, 'pick': dict(pick)}
         if agent == 'codex':
             if 'codex' not in (app.fleet.state.get(pick['machine'], {}).get('features') or []):
                 raise self.HttpError(409, f'Update Switchboard on {pick["label"]} to start Codex chats there.')
@@ -2643,7 +2716,7 @@ class Dispatch:
         src = body.get('from') if isinstance(body.get('from'), dict) else {}
         fm, fsid = src.get('machine'), src.get('sid')
         if not isinstance(fm, str) or fm not in app.fleet.machines:
-            raise self.HttpError(400, 'from.machine must be one of the machines')
+            raise self.HttpError(400, 'Choose a listed computer for from.machine.')
         if fsid is not None and not (isinstance(fsid, str) and SID_RE.fullmatch(fsid)):
             raise self.HttpError(400, 'bad from.sid')
         if self.subs:
@@ -2665,18 +2738,32 @@ class Dispatch:
             if isinstance(acct, str) and isinstance(body.get('machine'), str) and body['machine'] in app.fleet.machines:
                 app.sure_of(body['machine'], 'that account')
             raise self.HttpError(400, 'No computer has that account.')
-        target, pick = body.get('machine'), None
+        target, pick, defer_auto = body.get('machine'), None, False
+        when = None
         if target == 'auto':
-            pick = self.auto.route(task, folder, **({'account': acct} if acct else {}))
-            target, folder = pick['machine'], pick['folder']
+            when = self.later.parse(body.get('when'), 'auto', acct)
+            cands_raw = [x[0] if isinstance(x, (tuple, list)) else x for x in self.auto._cands(acct)[0]]
+            if not when and not cands_raw:
+                # Let auto.route raise the usual error (e.g. Auto is off or no computer is online).
+                self.auto.route(task, folder, **({'account': acct} if acct else {}))
+            if when:
+                defer_auto = True
+            else:
+                with self.placing:
+                    free = self.later.free_for_auto({'machine': fm, 'sid': fsid}, cands_raw)
+                if not free:
+                    defer_auto = True
+                else:
+                    pick = self.auto.route(task, folder, only=free, **({'account': acct} if acct else {}))
+                    target, folder = pick['machine'], pick['folder']
         elif not isinstance(target, str) or target not in app.fleet.machines:
-            raise self.HttpError(400, 'unknown machine')
+            raise self.HttpError(400, 'unknown computer')
         elif acct and acct not in app.fleet.accounts_of(target):
             app.sure_of(target, 'that account')
             raise self.HttpError(400, f'{app._label(target)} does not have that account.')
         a = re.sub(r'[^A-Za-z0-9 ]', '', app._label(fm))[:20].strip() or 'another computer'
         tail = f' (for {a})'
-        there = app.fleet.state.get(target) or {}
+        there = {} if target == 'auto' else (app.fleet.state.get(target) or {})
         can = 'any_name' in (there.get('features') or [])
         name = quick_topic(task, 64 - len(tail), can) + tail
         req = {'verb': 'start', 'folder': folder, 'prompt': f'{task.strip()}\n\n{DISPATCH_NOTE.format(a=app._label(fm))}',
@@ -2685,21 +2772,33 @@ class Dispatch:
             req['model'] = 'opus'
         if acct:
             req['account'] = acct
-        elif named_default and (fleet_mod.ACCOUNTS_FEATURE in (there.get('features') or []) or not there.get('updated')):
+        elif named_default and target != 'auto' and (fleet_mod.ACCOUNTS_FEATURE in (there.get('features') or []) or not there.get('updated')):
             # (also when nothing is known of it yet: left out, the task could run on another account without a word)
             req['account'] = ACCOUNT_DEFAULT
         mkdir = folder if pick and pick.get('create') else None
-        plan = {'req': req, 'mkdir': mkdir, 'sent': True}  # sent: no push for its launch
-        when = self.later.parse(body.get('when'), target, acct)
-        rec = {'job': None if when else app.new_job(), 'from': {'machine': fm, 'sid': fsid}, 'machine': target, 'task': task[:300],
+        auto_meta = {'folder': body.get('folder') or '', 'task': task, 'dispatch': did, 'fm': fm, 'named_default': named_default}
+        plan = {'req': req, 'mkdir': mkdir, 'sent': True, **({'auto': auto_meta} if defer_auto else {})}  # sent: no push for its launch
+        if when is None and target != 'auto':
+            when = self.later.parse(body.get('when'), target, acct)
+        rec = {'job': None if (when or defer_auto) else app.new_job(), 'from': {'machine': fm, 'sid': fsid}, 'machine': target, 'task': task[:300],
                'folder': folder, 'name': name, 'created': app.clock(), 'state': 'starting', 'account': acct or ACCOUNT_DEFAULT}
-        if when:
+        if when or defer_auto:
+            when = when or {'kind': 'on'}
             rec.update(state='queued', later=self.later.new_id())
         if pick:
             rec.update(why=pick['why'], by=pick['by'])
         with self.placing:
             if not when and self.later.must_wait(rec):  # it waits in line, for its computer too if that goes off
                 when = {'kind': 'on'}
+                if pick:
+                    # Picked computer filled up while route() ran: keep it as auto so it picks among free computers when its turn comes (#872).
+                    target = 'auto'
+                    rec['machine'] = 'auto'
+                    rec.pop('why', None)
+                    rec.pop('by', None)
+                    plan['auto'] = auto_meta
+                    plan['mkdir'] = None
+                    pick = None
                 rec.update(job=None, state='queued', later=self.later.new_id())
             why = self.subs.line_full(rec['from']) if when and self.subs else None
             if why:
@@ -2723,7 +2822,8 @@ class Dispatch:
         return self._answer(did, rec)
 
     def _answer(self, did, rec):
-        out = {'ok': True, 'id': did, 'machine': rec['machine'], 'label': self.app._label(rec['machine']), 'job': rec['job'],
+        label = 'Auto' if rec['machine'] == 'auto' else self.app._label(rec['machine'])
+        out = {'ok': True, 'id': did, 'machine': rec['machine'], 'label': label, 'job': rec['job'],
                'account': rec.get('account') or ACCOUNT_DEFAULT}
         if rec.get('why'):
             out['why'] = rec['why']
@@ -2812,9 +2912,9 @@ class Dispatch:
             for k in ('error', 'done_at', 'unsure'):
                 rec.pop(k, None)
             if it['state'] == 'waiting':
-                rec.update(state='queued', job=None)
+                rec.update(state='queued', job=None, machine=it['machine'])
             elif it['state'] == 'starting':
-                rec.update(state='starting', job=it['job'], created=now)
+                rec.update(state='starting', job=it['job'], machine=it['machine'], created=now)
             elif it['state'] == 'started':
                 rec['state'] = 'starting'  # it may still say queued
                 self._took(rec, dict({k: it.get(k) for k in ('machine', 'sid', 'url', 'bg_id')}, state='done'), now)
@@ -3276,7 +3376,7 @@ class Dispatch:
                 self._took(rec, j, now)
             if rec.get('bg_id') and not rec.get('sid') and rec['state'] == 'starting':
                 self._find(rec, now)
-                if not rec.get('sid'):
+                if not rec.get('sid') and rec['machine'] != 'auto':
                     self._poll_soon(rec['machine'])
             if rec.get('sid') and rec['state'] not in ('done', 'failed') and not rec.get('stop'):  # (Sent.step says when that one is over)
                 self._follow(rec, now)
@@ -3315,7 +3415,7 @@ class Dispatch:
                     self._save()
         if rec.get('sub') and self.subs and (src or {}).get('sid') and rec['state'] in ('done', 'stopped', 'failed', 'asked'):
             self.subs.mark_read(did, rec)
-        label = app._label(rec['machine'])
+        label = 'Auto' if rec['machine'] == 'auto' else app._label(rec['machine'])
         out = {'ok': True, 'id': did, 'state': rec['state'], 'machine': rec['machine'], 'label': label, 'sid': rec.get('sid'),
                'url': rec.get('url'), 'report': rec.get('report') if rec['state'] in ('done', 'asked', 'stopped') else None,
                'elapsed': int((rec.get('done_at') or now) - rec['created']), 'name': rec.get('name')}
@@ -3755,13 +3855,13 @@ class Browse:
         return res
 
     def query(self, q):
-        """GET /api/browse: q, machine, folder, from, to, state, by (claude: tasks a chat sent; you: the rest),
+        """GET /api/browse: q, machine, folder, agent, from, to, state, by (claude: tasks a chat sent; you: the rest),
         thread=1 (group), offset, limit."""
         one = lambda k, d='': (q.get(k) or [d])[0]
         hide = self.app.feat.started.hider()  # chats Claude started are in History only with "Show all chats"
         rows = [r for r in self.rows() if not hide(r['key'], r)]
         text = query_words(one('q'))
-        machine, folder, state, by = one('machine'), one('folder').strip('/').lower(), one('state'), one('by')
+        machine, folder, agent, state, by = one('machine'), one('folder').strip('/').lower(), one('agent').strip().lower(), one('state'), one('by')
         try:
             t_from, t_to = float(one('from', '0') or 0), float(one('to', '0') or 0)
             offset, limit = max(0, int(one('offset', '0'))), max(1, min(BROWSE_PAGE_MAX, int(one('limit', '50'))))
@@ -3771,11 +3871,15 @@ class Browse:
             raise ValueError('unknown state')
         if by not in ('', 'claude', 'you'):
             raise ValueError('by is claude or you')
+        if agent and agent not in ('claude', 'codex', *fleet_mod.ACP):
+            raise ValueError('unknown agent')
 
         def keep(r):
             if machine and r['machine'] != machine:
                 return False
             if folder and not (r.get('folder') or '').lower().startswith(folder):
+                return False
+            if agent and (r.get('agent') or 'claude').lower() != agent:
                 return False
             if state and r['state'] != state:
                 return False
@@ -3785,7 +3889,7 @@ class Browse:
             if (t_from and last < t_from) or (t_to and last > t_to):
                 return False
             if text:
-                hay = nfc(' '.join(str(r.get(f) or '') for f in ('title', 'folder', 'first_prompt', 'last_prompt', 'label', 'model'))).lower()
+                hay = nfc(' '.join(str(r.get(f) or '') for f in ('title', 'folder', 'first_prompt', 'last_prompt', 'label', 'model', 'agent'))).lower()
                 return all(w in hay for w in text)
             return True
         found = [r for r in rows if keep(r)]
@@ -3817,9 +3921,16 @@ class Browse:
             status = {n: {'at': v.get('at'), 'error': v.get('error'), 'partial': v.get('partial'), 'count': len(v.get('rows') or {})}
                       for n, v in self.idx.items()}
         page = found[offset:offset + limit]
+        subs = getattr(getattr(self.app, 'feat', None), 'subs', None)
+        if subs and subs.links:
+            parents = self.app.feat.dispatch._parents()
+            for row in page:
+                link = subs.of(row['key'], parents)
+                if link:
+                    row['parent'] = {'machine': link['machine'], 'sid': link['sid']}
         slim = ('machine', 'label', 'sid', 'title', 'folder', 'cwd', 'model', 'ctx', 'size', 'last', 'mtime', 'started', 'state', 'status',
                 'kind', 'bg_id', 'url', 'archived', 'first_prompt', 'last_prompt', 'history', 'history_count', 'replaced', 'handoff',
-                'sent', 'agent', 'account')
+                'sent', 'agent', 'account', 'parent')
         return {'ok': True, 'total': len(found), 'offset': offset, 'rows': [{k: r.get(k) for k in slim if k in r} for r in page],
                 'facets': {'machines': [{'name': n, 'label': l} for n, l in facets['machines']], 'folders': facets['folders'],
                            'states': facets['states'], 'sent': facets['sent']}, 'index': status}
@@ -3895,6 +4006,29 @@ class Search:
             if hide(k, r):
                 skip.setdefault(r['machine'], []).append(r['sid'])
         got = self._ask(names, lambda n: dict(req, skip=skip.get(n) or [], **({'after': last[0], 'same': n > last[1]} if last else {})))
+        for attempt in range(7):
+            retry = []
+            for name, (why, r) in got.items():
+                if why or not r.get('more'):
+                    continue
+                extra = []
+                for c in r.get('chats') or []:
+                    if not isinstance(c, dict) or not isinstance(c.get('sid'), str):
+                        continue
+                    k = ck(name, c['sid'])
+                    if rows.get(k) is None and hide(k, None):
+                        extra.append(c['sid'])
+                if extra:
+                    known = set(skip.get(name, ()))
+                    unseen = [s for s in extra if s not in known]
+                    if not unseen or attempt == 6:
+                        # A cursor from a slower computer could jump past this one's visible matches.
+                        raise ValueError('Too many hidden matches. Add another word or search one computer.')
+                    skip.setdefault(name, []).extend(unseen)
+                    retry.append(name)
+            if not retry:
+                break
+            got.update(self._ask(retry, lambda n: dict(req, limit=100, skip=skip.get(n) or [], **({'after': last[0], 'same': n > last[1]} if last else {}))))
         chats, missing, reading, total, more = [], [], [], 0, False
         for name, (why, r) in got.items():
             if why:
@@ -3913,6 +4047,7 @@ class Search:
                     total -= 1
                     continue
                 chats.append(dict(c, **self._who(name), key=k, **({f: row[f] for f in ('title', 'state', 'model') if row.get(f)} if row else {})))
+        total = max(0, total)
         chats.sort(key=lambda c: (-c['last'], c['sid'], c['machine']))
         page = chats[:limit]
         more = more or len(chats) > limit
@@ -3935,6 +4070,30 @@ class Search:
             out.append(dict(self._who(name), **({'why': why, 'text': SEARCH_WHY[why].format(self.app._label(name))} if why else
                                                 {k: r.get(k) for k in ('on', 'made', 'size', 'max', 'chats', 'messages')})))
         return {'ok': True, 'machines': out}
+
+
+CODEX_STAND_IN = '000000000000'
+CODEX_RUN_RE = re.compile(r'^[0-9a-f]{20}$')
+
+
+def _codex_id_moves(machines):
+    """[(old_stand_in_key, real_key)] for Codex chats whose real id has arrived alongside their run id (bg_id)."""
+    out = []
+    for m in machines or ():
+        name = m.get('name')
+        if not isinstance(name, str):
+            continue
+        for part in ('sessions', 'replaced'):
+            for s in m.get(part) or ():
+                if s.get('agent') != 'codex':
+                    continue
+                sid, run = s.get('sid'), s.get('bg_id')
+                if (isinstance(sid, str) and isinstance(run, str) and CODEX_RUN_RE.fullmatch(run)
+                        and not sid.endswith('-' + CODEX_STAND_IN)):
+                    old_sid = f'{run[:8]}-{run[8:12]}-{run[12:16]}-{run[16:20]}-{CODEX_STAND_IN}'
+                    if old_sid != sid:
+                        out.append((ck(name, old_sid), ck(name, sid)))
+    return out
 
 
 # ---- who started a chat
@@ -4169,10 +4328,32 @@ class Started:
                                   or (self.resolve(k, s, ctx, keep=False) == 'claude'
                                       and not (s is not None and (needs_person(s) or held(k)))))
 
+    def migrate_codex(self, machines):
+        """Move who-started-this entries saved under a Codex stand-in id to the real chat id once it arrives."""
+        pairs = _codex_id_moves(machines)
+        if not pairs:
+            return
+        with self.lock:
+            if not self.mem.open():
+                return
+            changed = False
+            for old_key, new_key in pairs:
+                rec = self.d.get(old_key)
+                if not isinstance(rec, dict) or rec.get('by') not in STARTED_BY:
+                    continue
+                if self._put(new_key, rec['by'], rec.get('src') or 'seen', rec.get('why')):
+                    changed = True
+                del self.d[old_key]
+                changed = True
+            if changed:
+                self._dirty = True
+                self._save()
+
     def apply(self, snap, show=None):
         """Every row says who started it (started_by). Unless all chats are shown, Claude's leave the list here,
         before anything is counted or decorated from it; one that needs the person stays. Master job workers always
         stay off the board until the job is opened."""
+        self.migrate_codex(snap.get('machines') or ())
         show = self.show_all() if show is None else show
         master = getattr(self, 'master', None)
         try:
@@ -4240,7 +4421,6 @@ class Features:
         self.library = library_mod.Library(app, http_error)
         self.syncfiles = syncfiles_mod.SharedFiles(app, http_error)
         self.projects = projects_mod.Projects(app, self.cfg_dir, http_error)
-        self.icons = ChatIcons(self.cfg_dir / 'chat-icons.json')
         self.stars = self.dispatch.stars = Stars(self.cfg_dir / 'stars.json', self.threads)
         self.groups = Groups(self.cfg_dir / 'groups.json', http_error)
         self.budget = budget_mod.Budget(app, self.cfg_dir, http_error)
@@ -4250,6 +4430,7 @@ class Features:
         self.workspace = workspace_mod.Workspace(app, self.cfg_dir, http_error)
         self.prep = prep_mod.Prep(app, self.cfg_dir, http_error)
         self.failover = failover_mod.Failover(app, self.cfg_dir, http_error)
+        self.switches = modelswitch_mod.ModelSwitches(app, self.cfg_dir, http_error)
         if not app.options().get(OWN_CODEX):  # turned off just before the server stopped
             self.forget_own_codex()
         self.budgets, self._http_error = {}, http_error  # each other Claude Code account's own budget (budget_for)
@@ -4280,7 +4461,9 @@ class Features:
         except Exception:
             log('sub-chats failed: ' + traceback.format_exc())
         try:  # who started each chat is decided when it is first listed, whether or not an app is looking
-            self.started.apply(self.app.fleet.snapshot(), show=True)
+            snap = self.app.fleet.snapshot()
+            self.reaper.migrate_codex(snap['machines'])
+            self.started.apply(snap, show=True)
         except Exception:
             log('started failed: ' + traceback.format_exc())
         self.reaper.run()
@@ -4336,13 +4519,20 @@ class Features:
             self.failover.after_poll()
         except Exception:
             log('failover failed: ' + traceback.format_exc())
+        try:
+            self.switches.after_poll()
+        except Exception:
+            log('model switches failed: ' + traceback.format_exc())
 
     def decorate(self, snap):
         for m in snap['machines']:  # the fleet's stored rows stay as the machines sent them
             m['replaced'] = [dict(r) for r in m.get('replaced') or []]
+            for s in m.get('sessions') or []:
+                s.pop('project_png', None)
+                s.pop('chat_icon', None)
         # stars, groups and who sent a chat after threads: they follow a thread. Stars before the cleanup card: it
         # never offers a starred chat
-        for part in (self.threads, self.icons, self.stars, self.reaper, self.auto, self.projects, self.library, self.groups, self.budget, self.dispatch, self.later, self.changes, self.master, self.activity, self.failover):
+        for part in (self.threads, self.stars, self.reaper, self.auto, self.projects, self.library, self.groups, self.budget, self.dispatch, self.later, self.changes, self.master, self.activity, self.failover, self.switches):
             try:
                 part.decorate(snap)
             except Exception:
@@ -4476,6 +4666,8 @@ class Features:
             return self.subs.start(body)
         if path == '/api/subchats/tell_parent':  # tell_parent, from a sub-chat
             return self.subs.tell_parent(body)
+        if path == '/api/subchats/decline/clear':  # take back a 'Don't start' decision (#655)
+            return self.subs.clear_decline(body, origin=origin)
         m = re.fullmatch(r'/api/subchats/(d-[0-9a-f]{12})/tell', path)
         if m:
             return self.subs.tell(m.group(1), body)
@@ -4507,6 +4699,8 @@ class Features:
             return self.prep.post(body, origin=origin)
         if path == '/api/failover':
             return self.failover.post(body, origin=origin)
+        if path == '/api/model_switch':
+            return self.switches.post(body, origin=origin)
         if path == '/api/continue/preview':
             return self.workspace.preview_continue(body)
         if path == '/api/remote_run':
@@ -4640,15 +4834,6 @@ class Features:
         if verb == 'adopt':  # a task a chat sent becomes the person's own chat (on), or goes back (off)
             return {'ok': True, 'mine': self.dispatch.adopt(k, body.get('on') is not False)}
         if verb == 'chat_icon':
-            emoji = body.get('emoji')
-            if emoji not in ('',) + CHAT_EMOJI:
-                raise self.HttpError(400, 'Choose an icon from the list.')
-            t = self.threads.thread(name, sid) or {}
-            try:
-                self.icons.choose(t.get('thread') or sid, [c.get('sid') for c in t.get('chats') or []], emoji)
-            except OSError:
-                raise self.HttpError(503, "Could not save chat icons. Check the home computer's storage and try again.")
-            self.app.bump()
             return {'ok': True}
         if verb == 'star':  # a favorite: the chat and every later part of its thread
             on = body.get('on')
@@ -4672,12 +4857,21 @@ class Features:
                 raise self.HttpError(400, chatnames.NAME_ERRORS[why])
             name_ = nfc(name_)  # one way to write an accent, so a search finds it
             self.app.set_name(k, name_)
+            note = None
             try:  # the machine keeps it too (and writes it into a stopped chat's transcript)
                 self.app._call(name, {'verb': 'rename', 'sid': sid, 'name': name_}, timeout=20)
+            except self.HttpError as e:
+                has_any = 'any_name' in ((self.app.fleet.state.get(name) or {}).get('features') or [])
+                if e.code == 400 and name_ and not has_any and not chatnames.old_name_ok(name_):
+                    self.app.mark_name_refused(k, name_)
+                    note = f'{self.app._label(name)} needs an update to take this chat name.'
+                    log(f'rename refused on {name} (helper needs an update): {e}')
+                else:
+                    log(f'rename on {name}: {e}')
             except Exception as e:
                 log(f'rename on {name}: {e}')
             self.app._refresh_soon(name, 0.5)
-            return {'ok': True, 'name': name_}
+            return {'ok': True, 'name': name_, **({'note': note} if note else {})}
         if verb == 'unlink':
             if body.get('older') is True:
                 self.threads.unlink_newer(k)
@@ -4717,6 +4911,10 @@ class Features:
             self.started.job_done(job)
         except Exception:
             log('job_done failed: ' + traceback.format_exc())
+        try:
+            self.switches.job_done(job, jid=jid)
+        except Exception:
+            log('model switch job_done failed: ' + traceback.format_exc())
         try:
             self.activity.record_job(job, jid=jid)
         except Exception:

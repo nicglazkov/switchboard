@@ -207,6 +207,51 @@ pub fn codex_there(m: &crate::Machine, want: Option<&str>) -> CodexThere {
     }
 }
 
+/// A short reason for each computer in New chat. Missing reports are not proof of a missing agent.
+pub fn start_advice(m: &crate::Machine, agent: Agent) -> Option<(String, Option<&'static str>)> {
+    if m.is_offline() {
+        return Some(("Offline".into(), None));
+    }
+    if agent == Agent::Codex {
+        return match codex_there(m, None) {
+            CodexThere::Ready(_) => None,
+            CodexThere::No(why, action) => {
+                let old = m.needs_windows_codex_update()
+                    || (!m.features.is_empty() && !m.features.iter().any(|f| f == "codex"));
+                Some((why, if old { Some("Update help") } else { action }))
+            }
+        };
+    }
+    if agent.is_acp() {
+        if crate::talk::held_back(agent, m.os.as_deref()) {
+            return Some((format!("{} chats need macOS or Linux.", agent.name()), None));
+        }
+        return match m.acp(agent) {
+            Some(a) => a.why_not(agent, &m.label).map(|reason| {
+                let action = a.fix().map(|(_, label, _)| label).unwrap_or("Settings");
+                (reason, Some(action))
+            }),
+            None => Some((format!("{} hasn't reported its status.", agent.name()), Some("Settings"))),
+        };
+    }
+    let setup = m.agent_setup.as_ref()?.get(agent.key())?;
+    if setup.slow() {
+        return Some((setup.line(), Some("Settings")));
+    }
+    if setup.version.is_none() && setup.action.as_deref() == Some("install") {
+        return Some((format!("{} isn't installed.", agent.name()), Some("Install")));
+    }
+    if setup.signed_in == Some(false)
+        && !m
+            .accounts
+            .iter()
+            .any(|a| Agent::known(a.agent.as_deref()) == Some(agent) && crate::accounts::state_of(a).ok())
+    {
+        return Some((format!("{} isn't signed in.", agent.name()), Some("Sign in")));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,6 +317,19 @@ mod tests {
     }
 
     #[test]
+    fn start_advice_distinguishes_old_offline_and_missing() {
+        let raw = serde_json::json!({"machines": [
+            {"name":"a","online":true,"features":["files"],"sessions":[]},
+            {"name":"b","online":false,"sessions":[]},
+            {"name":"c","online":true,"sessions":[],"agent_setup":{"claude":{"action":"install"}}}
+        ]});
+        let snap = crate::model::normalize(&serde_json::from_value(raw).unwrap(), 1791782400.);
+        assert_eq!(start_advice(snap.machine("a").unwrap(), Agent::Codex).unwrap().1, Some("Update help"));
+        assert_eq!(start_advice(snap.machine("b").unwrap(), Agent::Codex), Some(("Offline".into(), None)));
+        assert_eq!(start_advice(snap.machine("c").unwrap(), Agent::Claude).unwrap().1, Some("Install"));
+    }
+
+    #[test]
     fn why_a_codex_chat_cant_start_somewhere() {
         let on = |v: serde_json::Value, want: Option<&str>| {
             let mut m = serde_json::json!({"name": "laptop", "label": "Laptop", "online": true, "os": "mac",
@@ -294,6 +352,12 @@ mod tests {
 
         let absent = serde_json::json!({"version": null, "action": "install", "command": "get it"});
         assert_eq!(on(has(absent), None), no("Codex isn't installed on Laptop.", Some("Install")));
+        let unseen = serde_json::json!({"state": "unknown", "why": "Can't tell whether Codex is on this computer. Check again.",
+            "version": null, "action": "install", "command": "get it"});
+        assert_eq!(
+            on(has(unseen), None),
+            no("Codex on Laptop: Can't tell whether Codex is on this computer. Check again.", None)
+        );
         let v = |signed_in: serde_json::Value| has(serde_json::json!({"version": "0.179.0", "signed_in": signed_in}));
         assert_eq!(on(v(false.into()), None), no("Codex isn't signed in on Laptop.", Some("Sign in")));
         let unsure = |x: CodexThere| matches!(x, CodexThere::No(why, _) if why.starts_with("Can't tell"));

@@ -463,6 +463,13 @@ class LiveTest(ServerBase):
 
 
 class BrowseServerTest(ServerBase):
+    def test_history_carries_missing_parent(self):
+        self.f.rows['desk'] = [{'sid': sid(1), 'title': 'Child', 'mtime': NOW}]
+        self.app.fleet.poll()
+        self.app.feat.subs.links['desk/' + sid(1)] = {'machine': 'desk', 'sid': sid(2), 'by': 'you'}
+        row = self.app.get('/api/browse', {})['rows'][0]
+        self.assertEqual(row['parent'], {'machine': 'desk', 'sid': sid(2)})
+
     def test_index_search_page_and_rename(self):
         self.f.rows['desk'] = [{'sid': sid(i), 'title': f'Chat {i}', 'folder': 'proj' if i % 2 else 'other', 'cwd': '/r/p',
                                 'first_prompt': 'fix the widget' if i == 7 else 'hello', 'last_prompt': 'bye', 'model': 'claude-opus-5-5',

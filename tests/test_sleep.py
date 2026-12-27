@@ -450,6 +450,7 @@ class WakeTest(unittest.TestCase):
             app.fleet.state['desk']['agents_ok'] = False
             r = self.ask(app)
             self.assertEqual((r['asleep'], r['offers'], r['message_wakes']), (True, [], False), agent)
+            self.assertNotIn('asleep', r['question'].lower(), agent)
             self.assertIn("couldn't check whether this chat is running", r['why'])
             with self.assertRaises(server.HttpError) as cm:
                 self.ask(app, how='whole')

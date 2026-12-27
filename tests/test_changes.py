@@ -390,6 +390,14 @@ class ChangeDiffTest(ChangesBase):
             r = self.ask('change_diff', path=p)
             self.assertEqual((r['secret'], r['patch']), (True, []), p)
 
+    def test_windows_refuses_colon_in_change_diff_path(self):
+        self.put('server.key', 'SECRET=1\n')
+        with mock.patch.object(self.sb, 'IS_WIN', True):
+            r = self.ask('change_diff', ok=False, path='server.key::$DATA')
+            self.assertIn('bad file name', r['error'])
+            r2 = self.ask('change_diff', ok=False, path='a.txt', old='server.key::$DATA')
+            self.assertIn('bad file name', r2['error'])
+
     @unittest.skipIf(os.name == 'nt', 'symlinks')
     def test_a_link_shows_where_it_points_and_nothing_behind_it(self):
         out = Path(self.tmp) / 'outside.txt'
@@ -410,6 +418,27 @@ class ChangeDiffTest(ChangesBase):
         r = self.ask('change_diff', path='big.txt')
         self.assertTrue(r['more'])
         self.assertLess(len(json.dumps(r)), 3_000_000)
+
+    def test_nested_git_project_is_listed_once_and_answers_project(self):
+        # An untracked nested git repo at "sub" that collides with a deleted tracked file "sub"
+        self.put('sub', 'old file\n')
+        self.git('add', 'sub')
+        self.git('commit', '-q', '-m', 'add sub')
+        (self.top / 'sub').unlink()
+        (self.top / 'sub').mkdir()
+        self.git('init', '-q', str(self.top / 'sub'))
+        (self.top / 'sub' / 'x.txt').write_text('inside\n')
+        listed = [f for f in self.ask()['files'] if f['path'] == 'sub']
+        self.assertEqual(len(listed), 1)
+        # An untracked nested git repo at its own path answers project=True instead of "no changes"
+        (self.top / 'nested').mkdir()
+        self.git('init', '-q', str(self.top / 'nested'))
+        (self.top / 'nested' / 'f.txt').write_text('hi\n')
+        r = self.ask('change_diff', path='nested')
+        self.assertEqual((r['state'], r.get('project')), ('new', True))
+        # A non-UTF-8 filename gives a clear reason instead of "no changes"
+        err = self.ask('change_diff', path='bad\ufffdname.txt', ok=False)['error']
+        self.assertIn('UTF-8', err)
 
 
 class RowTest(ChangesBase):
@@ -857,6 +886,23 @@ sys.exit(9)
         self.assertEqual(self.open(partial=True)['need'], 'look')
         self.assertEqual(self.posted(), [])
         self.assertTrue(self.open(partial=True, sent='e' * 40)['opened'])
+
+    def test_personal_includeif_gitdir_marks_pr_unsure(self):
+        self.ready()
+        gcfg = Path(self.sb.user_home()) / '.gitconfig'
+        had = gcfg.read_text(encoding='utf-8') if gcfg.exists() else None
+        gcfg.write_text('[includeIf "gitdir:~/work/"]\n\tpath = ~/.gitconfig-work\n', encoding='utf-8')
+        try:
+            r = self.ask('pr')
+            self.assertEqual(r['gh'], 'unsure')
+            self.assertIn('includeIf', r['error'])
+            self.assertEqual(self.open()['need'], 'look')
+            self.assertEqual(self.posted(), [])
+        finally:
+            if had is None:
+                gcfg.unlink(missing_ok=True)
+            else:
+                gcfg.write_text(had, encoding='utf-8')
 
     def test_looking_again_needs_no_folder(self):
         self.says(('pr view', 0, dict(PR, state='MERGED', statusCheckRollup=[])))

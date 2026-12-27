@@ -582,7 +582,7 @@ class MasterAgentServerTest(unittest.TestCase):
         self.assertIn('Refactor billing module', rep_start['prompt'])
         self.assertIn(wid, rep_start['prompt'])
 
-    def test_waiting_workers_surface_for_direct_answers(self):
+    def test_waiting_workers_reach_the_master_before_escalation(self):
         app = self.make()
         app.post('/api/prefs', {'show_all_chats': True})
         job = app.post('/api/master', {'goal': 'Ship v2', 'folder': 'app', 'machine': 'studio'})['job']
@@ -609,25 +609,25 @@ class MasterAgentServerTest(unittest.TestCase):
         studio_rows = next(m['sessions'] for m in snap['machines'] if m['name'] == 'studio')
         sids = [s['sid'] for s in studio_rows]
         self.assertIn(msid, sids)
-        self.assertIn(wsid, sids)
+        self.assertNotIn(wsid, sids)
         master_row = next(s for s in studio_rows if s['sid'] == msid)
         self.assertEqual(master_row['master_job']['id'], jid)
         # Worker's un-escalated question did NOT make the master row waiting
         self.assertNotEqual(master_row['status'], 'waiting')
 
-        self.assertEqual(snap['summary']['sessions'], 2)
+        self.assertEqual(snap['summary']['sessions'], 1)
 
         app.post('/api/tabs', {'device': 'mac-1', 'tabs': [f'studio:{msid}', f'studio:{wsid}']})
-        self.assertEqual(app.feat.reaper.tab_keys(), {f'studio/{msid}', f'studio/{wsid}'})
+        self.assertEqual(app.feat.reaper.tab_keys(), {f'studio/{msid}'})
 
         sr = app.get('/api/search', {'q': ['api']})
-        self.assertIn(wsid, [c['sid'] for c in sr['chats']])
+        self.assertNotIn(wsid, [c['sid'] for c in sr['chats']])
 
         # 5. Opening the job shows the worker and its question routed to the master
         opened = app.get(f'/api/master/{jid}')['job']
         self.assertEqual(opened['workers'][0]['state'], 'asked')
         self.assertIn('204 or 200', opened['workers'][0]['question']['text'])
-        self.assertFalse(self.stub.calls_of('resume'))
+        self.assertTrue(any(e['kind'] == 'worker_asked' for e in opened['events']))
 
         # 6. Master escalates the worker's question -> now it shows on the job's row in Needs you
         esc = app.post('/api/master/tool', {
@@ -787,6 +787,40 @@ class MasterAgentServerTest(unittest.TestCase):
             master.after_poll()
             self.assertTrue(entered.wait(3))
 
+    def test_master_event_is_coalesced_and_delivered_once(self):
+        app = self.make()
+        m = app.feat.master
+        job = app.post('/api/master', {'goal': 'Review', 'folder': 'app', 'machine': 'studio'})['job']
+        j = m.jobs[job['id']]
+        j['master']['status'] = 'idle'
+        m._event(j, 'worker_done', 'private report')
+        m._event(j, 'worker_asked', 'private question')
+        with mock.patch.object(app, 'message', side_effect=server.HttpError(409, 'Busy')):
+            m._deliver_event(j)
+            self.assertIn('pending_event', j)
+        with mock.patch.object(app, 'message', return_value={'ok': True}) as send:
+            m._deliver_event(j)
+            m._deliver_event(j)
+            send.assert_called_once()
+            self.assertNotIn('private', send.call_args.args[0]['text'])
+        argv = sb_mod.codex_argv(dict(master_job=True, cwd='.', opts={'bypass': True}), 'codex')
+        self.assertIn('read-only', argv)
+        self.assertNotIn('--dangerously-bypass-approvals-and-sandbox', argv)
+
+        # A Codex master job can only invoke the workers tool, never start_chat/run_on/continue_on/etc.
+        rec = {'run': 'a' * 20, 'sid': '11111111-1111-4111-8111-111111111111', 'account': 'work', 'cwd': '.', 'master_job': True}
+        with mock.patch.object(sb_mod, 'codex_run_get', return_value=rec), \
+                mock.patch.object(sb_mod, 'mcp_tool', return_value=({'ok': True}, False)) as call:
+            tool = sb_mod.codex_tool('a' * 20)
+            for blocked in ('start_chat', 'run_on', 'tell_chat', 'continue_on', 'machines', 'user_todo'):
+                out, bad = tool(blocked, {'machine': 'studio', 'task': 'x'})
+                self.assertTrue(bad, blocked)
+                self.assertIn('not available', out['error'])
+            call.assert_not_called()
+            out, bad = tool('workers', {'do': 'list'})
+            self.assertFalse(bad, out)
+            call.assert_called_once()
+
     def test_review_shape_and_provider(self):
         for raw in ('passed', '{}', '{"result":"passed","reason":""}', '{"result":"passed","reason":"ok"} extra',
                     '{"result":"failed","result":"passed","reason":"ok"}'):
@@ -810,6 +844,7 @@ class MasterAgentServerTest(unittest.TestCase):
         master._advance_checks(j['id'], snap)
         self.assertEqual(len(self.stub.calls_of('start')), 3)
         detail = app.get('/api/master/' + j['id'])['job']
+        self.assertIsNone(detail['final_report'])
         self.assertEqual(detail['check_summary']['checked'], [w['id']])
         with self.assertRaises(server.HttpError):
             app.post('/api/master/tool', {'do':'merge', 'from':src, 'worker':w['id'], 'head':'c'*40})
@@ -819,6 +854,15 @@ class MasterAgentServerTest(unittest.TestCase):
         final = master.jobs[j['id']]['final']
         self.assertNotEqual(final['sid'], c['sid'])
         self.assertEqual(final['head'], 'b'*40)
+        picture = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+        with self.assertRaises(server.HttpError):
+            app.post(path, dict(action='pictures', head='a'*40, pictures=[picture]))
+        with self.assertRaises(server.HttpError):
+            app.post(path, dict(action='pictures', head=final['head'], pictures=['file:///private']))
+        app.post(path, dict(action='pictures', head=final['head'], pictures=[picture]))
+        report = app.get('/api/master/' + j['id'])['job']['final_report']
+        self.assertEqual(report['pictures'], [picture])
+        self.assertIn('final', report['needs_person'])
 
     def test_approved_command_only_and_retry_limit(self):
         app, j, w, src = self.finished('both')
@@ -911,6 +955,10 @@ class MasterAgentServerTest(unittest.TestCase):
         self.passed(app, j['id'], w['id'])
         path = '/api/master/' + j['id'] + '/checks'
         pr = dict(action='pr', worker=w['id'], head='a'*40, base_head='b'*40)
+        with mock.patch.object(app.feat.failover, 'push_blocked_reason', return_value='Choose a copy.'):
+            with self.assertRaisesRegex(server.HttpError, 'Choose a copy'):
+                app.post(path, pr)
+            self.assertFalse(self.stub.calls_of('wt_pr'))
         app.post(path, pr)
         with self.assertRaises(server.HttpError):
             app.post(path, pr)

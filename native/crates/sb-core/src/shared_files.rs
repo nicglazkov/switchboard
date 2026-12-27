@@ -78,6 +78,7 @@ pub struct ApiSharedTargetDiff {
     pub label: String,
     pub changed: bool,
     pub target_exists: bool,
+    pub changed_since_share: bool,
     pub target_sha256: Option<String>,
     pub refused: Option<String>,
     pub diff: String,

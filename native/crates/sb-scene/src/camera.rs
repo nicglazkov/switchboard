@@ -139,8 +139,8 @@ impl Camera {
         for (s, t) in self.s.iter_mut().zip(to) {
             if now { s.jump(t) } else { s.go(t, 0.) }
         }
-        self.hand.again(&self.base(), now);
-        new || [ow, oh] != self.size
+        let clamped = self.hand.again(&self.base(), now);
+        new || clamped || [ow, oh] != self.size
     }
 
     pub fn step(&mut self, dt: f32) -> bool {
@@ -241,5 +241,26 @@ mod tests {
         let is = at(&c, &big);
         // The camera steps back a little, so what's nearer moves by less than half a point.
         assert!((was[0] - is[0]).abs() < 0.5 && (was[1] - is[1]).abs() < 0.5, "{was:?} {is:?}");
+    }
+
+    #[test]
+    fn shrinking_fit_clamps_hand_pan_back_into_range_and_reports_change() {
+        let mut c = Camera::default();
+        c.hand.solids = Some(vec![[0., 0., 2., 3.]]);
+        let view = View::full(1000., 600., 1.);
+        let wide = Aim { look: [0., 0.75, 0.5], az: 0., el: 0.27, fit: [30., 12.4], stiff: 9. };
+        c.point(&wide, &view, true);
+        let now = Instant::now();
+        c.grab(Hand::Pan([-1e5, 0.]), now, true);
+        assert!(c.hand.adds()[3] > 10., "slid far aside on wide list");
+        // Computer list shrinks: fit shrinks to 8., even if target far is kept equal by height constraint.
+        let narrow = Aim { fit: [8., 12.4], ..wide };
+        assert!(c.point(&narrow, &view, false), "clamping hand must report change so stage wakes up");
+        for _ in 0..2000 {
+            if !c.step(1. / 60.) {
+                break;
+            }
+        }
+        assert!(c.hand.adds()[3] <= 8. * 0.6 + 1e-2, "clamped back into range: {:?}", c.hand.adds());
     }
 }

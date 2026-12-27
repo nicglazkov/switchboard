@@ -200,10 +200,11 @@ pub fn loading(t: &Theme, id: impl Into<gpui::ElementId>, text: impl Into<Shared
         .child(text.into())
 }
 
-static MACHINE_OS: std::sync::RwLock<Vec<(String, String)>> = std::sync::RwLock::new(Vec::new());
+type MachineAppearance = (String, String, &'static str);
+static MACHINE_OS: std::sync::RwLock<Vec<MachineAppearance>> = std::sync::RwLock::new(Vec::new());
 
 /// Remembers each machine's OS from the latest snapshot, so a machine's icon never depends on its name.
-pub fn set_machine_os(list: Vec<(String, String)>) {
+pub fn set_machine_os(list: Vec<MachineAppearance>) {
     if let Ok(mut w) = MACHINE_OS.write() {
         *w = list;
     }
@@ -211,16 +212,23 @@ pub fn set_machine_os(list: Vec<(String, String)>) {
 
 /// A machine's OS from the latest snapshot ("mac", "windows", "linux"), or "" when unknown.
 pub fn machine_os(name: &str) -> String {
-    MACHINE_OS.read().ok().and_then(|l| l.iter().find(|(n, _)| n == name).map(|(_, o)| o.clone())).unwrap_or_default()
+    MACHINE_OS
+        .read()
+        .ok()
+        .and_then(|l| l.iter().find(|(n, _, _)| n == name).map(|(_, o, _)| o.clone()))
+        .unwrap_or_default()
 }
 
-/// A machine's icon, by its OS: a Mac, or a PC tower for Windows and Linux. "auto" is the Auto pick.
-pub fn machine_icon(name: &str, size: f32, color: Hsla) -> Svg {
+/// A machine's icon, from its reported or chosen kind. "auto" is the Auto pick.
+pub fn machine_glyph(name: &str) -> &'static str {
     if name == "auto" {
-        return icon("auto", size, color);
+        return "auto";
     }
-    let os = machine_os(name);
-    icon(if os == "windows" || os == "linux" { "tower" } else { "mac" }, size, color)
+    MACHINE_OS.read().ok().and_then(|list| list.iter().find(|row| row.0 == name).map(|row| row.2)).unwrap_or("desktop")
+}
+
+pub fn machine_icon(name: &str, size: f32, color: Hsla) -> Svg {
+    icon(machine_glyph(name), size, color)
 }
 
 /// The Converge mark: three nodes converging on one dot.
@@ -820,14 +828,14 @@ pub fn install_guide() -> String {
 
 /// A text link in the accent color ("Install guide", "Open Settings").
 pub fn link(t: &Theme, id: impl Into<gpui::ElementId>, text: impl Into<SharedString>) -> gpui::Stateful<Div> {
-    let accent = t.accent;
+    let (hover, press) = (t.hover, t.press);
     focusable(div().id(id.into()), t)
         .flex_none()
         .rounded(px(R_MIN))
         .cursor_pointer()
-        .text_color(accent)
-        .hover(move |s| s.text_color(accent.alpha(0.75)))
-        .active(move |s| s.text_color(accent.alpha(0.6)))
+        .text_color(t.accent)
+        .hover(move |s| s.bg(hover))
+        .active(move |s| s.bg(press))
         .child(text.into())
 }
 

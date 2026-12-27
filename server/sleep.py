@@ -17,6 +17,7 @@ BACK_S = 86400        # a chat that was woken this soon after it was put to slee
 SMALL, FULL = 80_000, 0.9  # tokens a chat may hold for starting it whole to stay cheap; and the share of its limit that is nearly full
 QUESTION_ONE = 'This chat is asleep. Resume this chat?'
 QUESTION_TWO = 'This chat is asleep. How would you like to continue?'
+QUESTION_UNKNOWN = "Can't check this chat right now."
 QUESTION = QUESTION_TWO
 JOBS = ('resume', 'fresh', 'relaunch', 'message', 'continue', 'compact', 'handoff')  # a chat with one of these on its way isn't started again
 JUST = 60             # seconds after a start is done in which a second click is still the same click
@@ -119,7 +120,8 @@ class Wakes:
         else:
             live = fleet_mod.derive(s, self.app.clock(), m.get('skew') or 0.0, updated=m.get('updated'))
             ways, why = offers(agent, s.get('ctx'), s.get('limit'), live['cache'] == 'warm', s.get('cost'))
-        question = QUESTION_TWO if len(ways) > 1 else QUESTION_ONE
+        question = QUESTION_UNKNOWN if m.get('online') and m.get('agents_ok') is False else (
+            QUESTION_TWO if len(ways) > 1 else QUESTION_ONE)
         return {'ok': True, 'asleep': True, 'question': question, 'offers': ways, 'why': why,
                 'recommend': next((o['how'] for o in ways if o['recommended']), None),
                 # (while nobody can say what runs there, a message is held too: it could start a second copy)

@@ -14,6 +14,19 @@ SHA = 'a' * 64
 
 
 class UpdateGuardTest(unittest.TestCase):
+    def test_long_error_keeps_every_restart_detail(self):
+        detail = 'put back, but did not start: helper, hub, server. Run: switchboard start --missing'
+        self.assertTrue(selfupdate.installer_error('x' * 600 + detail + ')').endswith(detail))
+        self.assertEqual(len(selfupdate.installer_error('x' * 600)), 400)
+
+    def test_rollback_survives_later_output(self):
+        detail = 'put back, but did not start: helper, hub. Run: switchboard start --missing'
+        process = mock.Mock(stdout=[detail] + ['later'] * 20)
+        process.wait.return_value = 1
+        with mock.patch.object(selfupdate.subprocess, 'Popen', return_value=process):
+            code, tail = selfupdate.install(self.d, False, mock.Mock(), mock.Mock(), 4)
+        self.assertEqual((code, tail), (1, [detail]))
+
     def setUp(self):
         self.tmp = TemporaryDirectory()
         self.d = Path(self.tmp.name)

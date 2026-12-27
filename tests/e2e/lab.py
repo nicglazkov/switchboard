@@ -10,6 +10,7 @@ few seconds, like real launches), so they run only with SB_E2E=1:
 """
 import http.client, json, os, shutil, signal, socket, subprocess, sys, tempfile, threading, time, unittest
 from pathlib import Path
+from tests.helpers import free_port
 
 ROOT = Path(__file__).resolve().parents[2]
 FAKEFLEET = ROOT / 'scripts' / 'lab' / 'fakefleet.py'
@@ -21,12 +22,6 @@ LIVE_MAX = 3.0  # a change reaches every open client in under this many seconds
 
 def lab_test(cls):
     return unittest.skipUnless(E2E, 'end-to-end lab tests: run scripts/lab/e2e.sh (or set SB_E2E=1)')(cls)
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(('127.0.0.1', 0))
-        return s.getsockname()[1]
 
 
 class Lab:

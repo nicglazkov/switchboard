@@ -312,6 +312,12 @@ class OnceTest(Base):
         self.make()
         r = self.start(id='d-0123456789ab')
         self.assertEqual(self.start(id='d-0123456789ab')['id'], r['id'])
+        import hashlib
+        rec = self.app.feat.subs.dispatch.d[r['id']]
+        def old_key(n):
+            return hashlib.sha256(json.dumps(['Review the diff.'] + [None] * n).encode()).hexdigest()[:24]
+        self.assertEqual(rec['key'], old_key(6))
+        rec['key'] = old_key(7)
         again = self.start()  # a restarted helper has no id to repeat
         self.assertEqual((again['id'], again['again']), (r['id'], True))
         self.until(r['id'], 'working')
@@ -1613,6 +1619,35 @@ class TellTest(Base):
         self.assertIn('said no', self.check(did)['error'])
         self.assertEqual(len(self.sent()), 2)
 
+    def test_tell_to_stopped_subchat_refuses_when_macos_may_ask_about_program(self):
+        self.make()
+        did, sid = self.done(agent='claude')
+        # Sub-chat has stopped, and macOS setup state for Claude is held (may trigger macOS prompt).
+        self.f.chat(sid)['status'] = 'stopped'
+        self.f.setup['desk'] = {'claude': {'here': True, 'version': None, 'held': True}}
+        self.app.fleet.poll()
+        with self.assertRaises(server.HttpError) as cm:
+            self.tell(did, 'Continue.')
+        self.assertEqual(cm.exception.code, 409)
+        self.assertIn('Nothing was sent', str(cm.exception))
+        self.assertIn('Terminal', str(cm.exception))
+        self.assertEqual(self.sent(), [])
+
+    def test_surface_keeps_old_own_question_line_on_parked_chat(self):
+        self.make()
+        self.app.post('/api/prefs', {'sub_ask': True}, APP)
+        did, sid = self.done(agent='claude')
+        self.switch(sid, 'antigravity')
+        self.app.fleet.poll()
+        self.assertEqual(self.tell(did)['state'], 'waiting')
+        # Simulate the parent chat having its own question over a day old (activity='parked' with its own 'needs' line).
+        own_line = 'Permission needed: Bash'
+        machines = [{'name': 'desk', 'sessions': [{'sid': FROM, 'activity': 'parked', 'needs': own_line, 'asks': []}]}]
+        self.app.feat.subs.surface(machines)
+        row = machines[0]['sessions'][0]
+        self.assertEqual(row['activity'], 'needs')
+        self.assertEqual(row['needs'], own_line, 'chat own old question must keep its own line')
+
     def test_a_switch_to_a_wider_one_is_compared(self):
         full = {'approval': 'never', 'sandbox': 'danger-full-access'}
         for to, kw in (('codex', {'now': full, 'flags': full}), ('claude', {'launch': {'flags': [['--permission-mode', 'bypassPermissions']]}, 'now': {'perm': 'bypassPermissions'}})):
@@ -2458,6 +2493,159 @@ class HelperTest(unittest.TestCase):
             self.assertEqual(base.app.feat.subs.asks('desk', FROM), [], 'nobody was asked')
         finally:
             base.tearDown()
+
+    def test_start_chat_effort_for_each_agent(self):
+        """start_chat accepts effort for Claude, Codex, and Antigravity, and refuses unsupported ones before starting (#687)."""
+        # MCP schema exposes effort and mcp_start_chat forwards it.
+        schema = next(t for t in self.sb.MCP_TOOLS if t['name'] == 'start_chat')['inputSchema']['properties']
+        self.assertIn('effort', schema)
+        seen = []
+        out, bad = self.sb.mcp_tool(
+            'start_chat',
+            {'task': 'Check logs', 'agent': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'low'},
+            call=lambda m, p, b=None: (seen.append((m, p, b)), {'id': 'd-1', 'state': 'starting'})[1],
+            me='studio', sid=FROM,
+        )
+        self.assertFalse(bad, out)
+        self.assertEqual(seen[-1][2].get('effort'), 'low')
+
+        base = Base()
+        base.setUp()
+        try:
+            class EffortBox(Three):
+                def __call__(self, target, req, timeout):
+                    r = super().__call__(target, req, timeout)
+                    if req['verb'] == 'list':
+                        r['models'] = {
+                            'perms': PERMS, 'aliases': ['opus', 'sonnet'],
+                            'catalog': {
+                                'fetched': 1,
+                                'models': [{'id': 'claude-opus-4-7', 'efforts': ['low', 'medium', 'high']}],
+                                'targets': {'opus': 'claude-opus-4-7'},
+                            },
+                        }
+                        r['opencode'] = {'state': 'ok', 'signed_in': True, 'models': [{'id': 'oc-1', 'label': 'OC 1'}]}
+                    return r
+
+            box = EffortBox()
+            box.features += ['agy_pick', 'opencode']
+            box.agy['desk'] = {
+                'models': [
+                    {'id': 'gemini-4-neon-low', 'label': 'Gemini Neon (Low)'},
+                    {'id': 'gemini-4-neon-high', 'label': 'Gemini Neon (High)'},
+                ],
+            }
+            box.accounts = [
+                {'id': 'default', 'name': 'Default', 'agent': 'claude', 'state': 'ok'},
+                {'id': 'cx', 'name': 'Codex', 'agent': 'codex', 'signed_in': True,
+                 'models': [{'id': 'gpt-5-codex', 'label': 'GPT-5 Codex', 'efforts': ['low', 'high'], 'default': True}]},
+            ]
+            base.make(f=box)
+            base.app.post('/api/prefs', {'antigravity': True, 'opencode': True}, APP)
+            base.app.fleet.poll()
+
+            with self.assertRaises(server.HttpError):
+                base.app.feat.subs._check_codex_effort('desk', 'missing', None, 'impossible')
+            # 1) Claude with valid effort sets --effort; invalid effort fails 400 before creating a chat.
+            before = len(base.starts())
+            base.start(agent='claude', model='opus', effort='low', task='T1')
+            until(lambda: len(base.starts()) > before)
+            self.assertIn(['--effort', 'low'], base.starts()[-1].get('flags') or [])
+            with self.assertRaises(server.HttpError) as ctx:
+                base.start(agent='claude', model='opus', effort='xhigh', task='T1-bad')
+            self.assertEqual(ctx.exception.code, 400)
+            self.assertIn('low or medium or high', str(ctx.exception))
+
+            # 2) Codex with valid effort passes codex.effort; unsupported effort fails 400.
+            before = len(base.starts())
+            base.start(agent='codex', model='gpt-5-codex', effort='high', task='T2')
+            until(lambda: len(base.starts()) > before)
+            self.assertEqual((base.starts()[-1].get('codex') or {}).get('effort'), 'high')
+            with self.assertRaises(server.HttpError) as ctx:
+                base.start(agent='codex', model='gpt-5-codex', effort='medium', task='T2-bad')
+            self.assertEqual(ctx.exception.code, 400)
+            self.assertIn('low or high', str(ctx.exception))
+
+            # 3) Antigravity with model + valid effort passes effort; invalid effort or OpenCode (no efforts) fails 400.
+            before = len(base.starts())
+            base.start(agent='antigravity', model='gemini-4-neon', effort='low', task='T3')
+            until(lambda: len(base.starts()) > before)
+            self.assertEqual(base.starts()[-1].get('effort'), 'low')
+            with self.assertRaises(server.HttpError) as ctx:
+                base.start(agent='antigravity', model='gemini-4-neon', effort='max', task='T3-bad')
+            self.assertEqual(ctx.exception.code, 400)
+            self.assertIn('low or high', str(ctx.exception))
+            with self.assertRaises(server.HttpError) as ctx:
+                base.start(agent='opencode', model='oc-1', effort='low', task='T4-bad')
+            self.assertEqual(ctx.exception.code, 400)
+            self.assertIn('no effort to pick', str(ctx.exception))
+
+            # 4) Without effort, nothing changes.
+            before = len(base.starts())
+            base.start(agent='claude', task='T5')
+            until(lambda: len(base.starts()) > before)
+            self.assertFalse(any(f and f[0] == '--effort' for f in (base.starts()[-1].get('flags') or [])))
+        finally:
+            base.tearDown()
+
+    def test_take_back_dont_start_and_codex_managed_policy(self):
+        """A declined sub-chat rule surfaces on the chat and can be taken back; macOS Codex MDM marks rules unread (#655)."""
+        # 1) Server: decline, surface, refuse non-app clear, clear from app, allow re-asking.
+        base = Base()
+        base.setUp()
+        try:
+            base.make()
+            base.f.rules = ['Bash(rm:*)']
+            base.app.post('/api/prefs', {'sub_ask': True}, APP)
+            r = base.start(agent='codex', task='Run build')
+            self.assertEqual(r['state'], 'waiting')
+            qid = base.asks()[0]['id']
+            base.app.post('/api/answer', {'machine': 'desk', 'sid': FROM, 'id': qid, 'choice': 'answer', 'answers': [{'pick': [1]}]}, APP)
+            with self.assertRaises(server.HttpError) as ctx:
+                base.start(agent='codex', task='Run build again')
+            self.assertEqual(ctx.exception.code, 409)
+            self.assertIn('said no', str(ctx.exception))
+
+            # Surfaced on the parent session row.
+            row = base.listed(FROM)
+            self.assertEqual(len(row.get('sub_declines') or []), 1)
+            self.assertEqual(row['sub_declines'][0]['id'], qid)
+            self.assertEqual(row['sub_declines'][0]['agent'], 'codex')
+
+            # A chat/script cannot clear the decline (403).
+            with self.assertRaises(server.HttpError) as ctx:
+                base.app.post('/api/subchats/decline/clear', {'machine': 'desk', 'sid': FROM, 'id': qid}, 'chat')
+            self.assertEqual(ctx.exception.code, 403)
+
+            with self.assertRaises(server.HttpError) as ctx:
+                base.app.post('/api/subchats/decline/clear', {'machine': 'desk', 'sid': FROM, 'id': qid, 'by': 'chat'}, APP)
+            self.assertEqual(ctx.exception.code, 403)
+            # An app can take it back, removing it from sub_declines and allowing a fresh question.
+            res = base.app.post('/api/subchats/decline/clear', {'machine': 'desk', 'sid': FROM, 'id': qid}, APP)
+            self.assertTrue(res['ok'])
+            self.assertFalse(base.listed(FROM).get('sub_declines'))
+            r2 = base.start(agent='codex', task='Run build third time')
+            self.assertEqual(r2['state'], 'waiting')
+        finally:
+            base.tearDown()
+
+        # 2) Helper: macOS Managed Preferences for Codex sets unread=True without prompting.
+        with tempfile.TemporaryDirectory() as d:
+            top = Path(d).resolve()
+            mdm = top / 'mdm'
+            mdm.mkdir()
+            self.assertFalse(self.sb.codex_managed_policy(roots=[mdm]))
+            (mdm / 'com.openai.codex.plist').write_text('<plist/>')
+            self.assertTrue(self.sb.codex_managed_policy(roots=[mdm]))
+            codex_home = top / 'codex-home'
+            codex_home.mkdir()
+            work = top / 'work'
+            work.mkdir()
+            with mock.patch.object(self.sb, 'codex_managed_policy', lambda roots=None: True), \
+                    mock.patch.object(self.sb, 'any_account', lambda a=None: {'id': 'cx', 'agent': 'codex', 'home': str(codex_home)}), \
+                    mock.patch.dict(os.environ, {'SB_ROOT': str(top), 'SB_USER_HOME': str(top)}):
+                got = self.sb.chat_rules({'agent': 'codex', 'account': 'cx', 'cwd': str(work)})
+                self.assertTrue(got['unread'])
 
 
 if __name__ == '__main__':

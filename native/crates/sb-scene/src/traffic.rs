@@ -578,6 +578,11 @@ impl Traffic {
             new |= gone != q.gone;
             q.gone = gone;
         }
+        // A ship whose chat ended while its computer is offline can't sail out on a stopped round; drop it right away
+        // so no dark unclickable ship sits frozen in the harbor.
+        let before = self.ships.len();
+        self.ships.retain(|q| !(q.gone && q.trip.is_none() && self.off.get(q.computer).copied().unwrap_or(false)));
+        new |= self.ships.len() != before;
         new || self.serial != serial
     }
 
@@ -921,5 +926,9 @@ mod tests {
         assert!(t.busy());
         (0..3000).for_each(|_| t.step(0.1));
         assert!(is(&t, 2..=4, Sort::Anchor) && is(&t, 1..=1, Sort::Round) && sort(&t, 6).is_none() && !t.busy());
+        // A chat that ends while its computer is offline disappears immediately instead of staying stuck.
+        all.retain(|a| a.0 != 11);
+        t.set(&all, &[false, true]);
+        assert!(sort(&t, 11).is_none(), "ended ship on offline computer must not linger");
     }
 }

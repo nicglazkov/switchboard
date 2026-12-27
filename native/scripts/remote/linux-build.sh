@@ -12,6 +12,7 @@ case "$(uname -m)" in x86_64) arch=x86_64 ;; aarch64|arm64) arch=arm64 ;; *) exi
 start=$(date +%s)
 . scripts/clean-paths.sh  # no local folders in the programs
 clean_paths
+clean_c_paths "$(rustc -vV | sed -n 's/^host: //p')"
 # Keep the line tables in the binary for objcopy to split off below (Cargo.toml's release profile says why).
 CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=off CARGO_PROFILE_RELEASE_STRIP=none \
   cargo build --config target/clean-paths.toml --release --locked -q -p sb-desktop -p sb-node -p sb-hub

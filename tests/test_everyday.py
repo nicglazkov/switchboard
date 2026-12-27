@@ -41,6 +41,31 @@ class Everyday(unittest.TestCase):
             with self.assertRaises(ValueError):
                 names.rename(dict(rename='ijklmnop', name='Study'))
 
+    def test_phone_rename_updates_push_devices_and_survives_offline_node(self):
+        from threading import Lock
+        from unittest.mock import patch
+        store = {
+            'phone-names.json': {},
+            'devices.json': {'tok1': {'device': 'abcdefgh', 'name': 'Tablet', 'added': 100.0}},
+            'widget_tokens.json': {'wtok1': {'device': 'abcdefgh', 'name': 'Tablet', 'added': 90.0}},
+        }
+        app = SimpleNamespace(
+            _load_json=lambda fn: {k: dict(v) if isinstance(v, dict) else v for k, v in store.get(fn, {}).items()},
+            _save_json=lambda fn, d: store.__setitem__(fn, d),
+            prefs_lock=Lock(),
+            devices_lock=Lock(),
+        )
+        p = phones.Phones(app, ValueError)
+        device = dict(id='abcdefgh', kind='phone', name='Tablet')
+        with patch.object(phones.nodes_mod, 'devices', return_value=dict(devices=[device])):
+            p.rename(dict(rename='abcdefgh', name='Pocket'))
+        self.assertEqual(store['devices.json']['tok1']['name'], 'Pocket')
+        self.assertEqual(store['widget_tokens.json']['wtok1']['name'], 'Pocket')
+        # Even when the node is offline, push device view still shows the new name
+        with patch.object(phones.nodes_mod, 'devices', side_effect=OSError('offline')):
+            view = p.view()
+        self.assertEqual([d['name'] for d in view['devices']], ['Pocket', 'Pocket'])
+
     def test_undo_wont_overwrite_a_later_rename(self):
         import fleet
         f = fleet.Fleet([dict(name='desk', label='Desk', target='node:desk')])

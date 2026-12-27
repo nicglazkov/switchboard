@@ -109,16 +109,23 @@ def sync(fleet, hub=None):
         return None
     want = {n['name']: n for n in nodes if isinstance(n, dict) and isinstance(n.get('name'), str)}
     changed = False
-    seen = fleet.__dict__.setdefault('node_links', {})  # name -> when the hub says its current link came up
+    seen = fleet.node_links
+    fleet.links_at = time.monotonic()
     # Machines the hub does not list are not asked (fleet._poll_one): the hub would only say "No linked machine is
     # named X.", which would replace the line below that says what to do about it.
     gone = fleet.unlinked
+    returned = gone & set(want)
     gone.difference_update(want)
     for name, n in want.items():
         try:  # one machine that cannot be taken (an odd name, a full list) never stops the others
             text = lambda k: n[k] if isinstance(n.get(k), str) else ''
             m = {'name': name, 'label': text('label') or name, 'target': PREFIX + name, 'os': text('os')}
-            changed |= fleet.add_machine(m, by_user=False)
+            if n.get('paired') is not None:
+                m['paired'] = n['paired']
+            added = fleet.add_machine(m, by_user=False)
+            changed |= added
+            if not added:
+                changed |= fleet.note_paired(name, n.get('paired'), reset=name in returned)
             if text('version'):  # what its switchboard-node said when it linked, kept while it is away (updates.py)
                 fleet.__dict__.setdefault('node_versions', {})[name] = text('version')
             if n.get('online') and seen.get(name) != n.get('since') and (fleet.machines.get(name) or {}).get('target') == m['target']:
@@ -126,7 +133,7 @@ def sync(fleet, hub=None):
                 fleet.poll_one(name)  # just linked (or linked again): it shows now, not at the next poll
             elif n.get('online') is False and (fleet.state.get(name) or {}).get('online') and name in seen:
                 seen.pop(name)
-                fleet.store(name, {'online': False, 'error': 'its link to the hub dropped'})  # offline now, not at the next poll
+                fleet.store(name, {'online': False, 'slow': False, 'error': 'its link to the hub dropped'})  # offline now, not at the next poll
         except Exception:
             continue
     for name in list(fleet.order):
@@ -134,12 +141,14 @@ def sync(fleet, hub=None):
         if str(m.get('target') or '').startswith(PREFIX) and name not in want:
             seen.pop(name, None)  # so it is asked at once when the hub lists it again
             st = fleet.state.get(name) or {}
+            if m.get('roam') is True:
+                fleet.set_roam(name, False, by_user=False)
             for k in fleet_mod.GRANTS:  # what is linked under this name next may be another computer
                 if fleet.set_answers(name, k, False, by_user=False) and k == fleet_mod.AGY_FREE:
                     fleet_mod.log(f'{name}: Antigravity sub-chats ask first again, because it is no longer linked')
             if name not in gone or st.get('online') is not False or st.get('error') != NOT_LINKED:
                 gone.add(name)
-                fleet.store(name, {'online': False, 'error': NOT_LINKED})
+                fleet.store(name, {'online': False, 'slow': False, 'error': NOT_LINKED})
     return changed
 
 
@@ -372,6 +381,11 @@ def devices(control=None):
     # nobody has looked at the list since this home computer was brought back from a backup
     if v.get('check') is True:
         answer['check'] = True
+    # another computer (e.g. a trial restore) claims to be home and can't be reached (#572)
+    cl = v.get('claimed')
+    if isinstance(cl, dict) and isinstance(cl.get('line'), str) and cl['line'].strip():
+        answer['claimed'] = {'line': cl['line'].strip()[:400],
+                             **({'restored': cl['restored']} if number(cl.get('restored')) else {})}
     return answer
 
 
@@ -439,3 +453,9 @@ def device_remove(dev, control=None):
     has to forget the computer: the node keeps asking it."""
     v = control_call('POST', '/devices/remove', {'id': dev}, control=control)
     return {'ok': True, 'waiting': True} if v.get('waiting') is True else {'ok': True}
+
+
+def home_stay(control=None):
+    """POST /api/keys/devices {"stay": true}: this home computer stays home and settles an unreachable rival restore (#572)."""
+    v = control_call('POST', '/home/stay', {}, timeout=30, control=control)
+    return {'ok': True, **({'epoch': v['epoch']} if isinstance(v.get('epoch'), int) else {})}

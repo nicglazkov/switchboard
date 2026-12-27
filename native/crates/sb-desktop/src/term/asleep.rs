@@ -42,6 +42,8 @@ const SHELL: &str = "Your text begins with an exclamation mark. The terminal wou
 /// How long the chat's computer has to say whether the chat asks something, and when it is asked again.
 const SAYS_LIMIT: Duration = Duration::from_secs(5);
 const SAYS_AGAIN: Duration = Duration::from_secs(10);
+/// How long until a chat whose computer couldn't check whether it runs is asked about again.
+const WAKE_AGAIN: Duration = Duration::from_secs(20);
 const NOT_UP: &str = "The chat started and then stopped. Check its terminal before trying again.";
 
 /// Enter stays with the focused button.
@@ -64,12 +66,18 @@ impl Asleep {
 
 #[derive(Default)]
 pub struct Asleep {
+    /// Agent of an archived/asleep chat (e.g. Codex from History) when it is no longer on the live board.
+    pub(super) agent: Option<sb_core::accounts::Agent>,
     /// Kept from the first frame until the chat's terminal is open.
     page: Option<(Entity<ChatPage>, Subscription)>,
     over: Option<Entity<Over>>,
     /// What the server offers, once it has said.
     card: Option<Card>,
     asking: bool,
+    /// The current empty-offers card stays shown while the server is asked again.
+    stale: bool,
+    /// Timer to ask `/api/wake` again when the computer couldn't check whether the chat runs.
+    retry: Option<gpui::Task<()>>,
     /// The server couldn't be reached: asked again when the list next changes, not on the next frame.
     no_answer: bool,
     /// The question shows (as soon as there is one to show).
@@ -165,7 +173,13 @@ impl TermTab {
     /// What was known of it is old: the server is asked again.
     pub(super) fn asleep_again(&mut self) {
         self.asleep.card = None;
+        self.asleep.stale = false;
+        self.asleep.retry = None;
         self.asleep.down = false;
+    }
+
+    fn is_acp(&self, cx: &App) -> bool {
+        self.chat(cx).is_some_and(|s| s.is_acp())
     }
 
     /// The person asked for this chat (the board, History, a notice), and it is asleep: the question again.
@@ -196,7 +210,12 @@ impl TermTab {
             let (from, to) = (old.read(cx).chat(), format!("{machine}:{sid}"));
             app.update(cx, |a, cx| a.typed_carry(&from, &to, cx));
         }
-        let page = cx.new(|cx| ChatPage::new(app, machine, sid, cx));
+        let agent = self
+            .chat(cx)
+            .and_then(|s| sb_core::accounts::Agent::known(s.agent.as_deref()))
+            .or(self.asleep.agent)
+            .or(Some(sb_core::accounts::Agent::Claude));
+        let page = cx.new(|cx| ChatPage::new_for(app, machine, sid, agent, cx));
         let sub = cx.subscribe(&page, |t, _, ev: &PageEvent, cx| match ev {
             PageEvent::Start => t.start_clicked(cx),
             PageEvent::Ask => {
@@ -219,13 +238,30 @@ impl TermTab {
         let Some(sid) = self.sid.clone() else { return };
         if self.asleep.asking
             || self.asleep.no_answer
-            || self.asleep.card.is_some()
+            || (self.asleep.card.is_some() && !self.asleep.stale)
             || self.unchecked
             || !self.app.read(cx).live
         {
             return;
         }
         self.asleep.asking = true;
+        self.asleep.stale = false;
+        self.asleep.retry = None;
+        #[cfg(test)]
+        if let Some(res) = tests::NEXT_WAKE.with(|w| w.borrow_mut().take()) {
+            let of = sid;
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |t, cx| {
+                    t.asleep.asking = false;
+                    if t.sid.as_deref() == Some(of.as_str()) {
+                        t.took_offer(res, cx);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
         let core = self.app.read(cx).core.clone();
         let m = self.machine.clone();
         let of = sid.clone();
@@ -242,6 +278,24 @@ impl TermTab {
         .detach();
     }
 
+    fn schedule_wake_retry(&mut self, cx: &mut Context<Self>) {
+        let sid = self.sid.clone();
+        self.asleep.retry = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(WAKE_AGAIN).await;
+            let _ = this.update(cx, |t, cx| {
+                t.asleep.retry = None;
+                if t.stopped()
+                    && t.sid == sid
+                    && t.asleep.card.as_ref().is_some_and(|c| c.offers.is_empty() && !c.message_starts(t.is_acp(cx)))
+                {
+                    t.asleep.stale = true;
+                    t.ask_wake(cx);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     fn took_offer(&mut self, res: Result<ApiWake, CoreError>, cx: &mut Context<Self>) {
         if !self.stopped() {
             return; // started, or up by itself, meanwhile
@@ -251,6 +305,7 @@ impl TermTab {
             // (asked again when the server is back)
             Err(CoreError::Unreachable | CoreError::Timeout) => {
                 self.asleep.no_answer = true;
+                self.asleep.stale = self.asleep.card.is_some();
                 return;
             }
             Err(e) => {
@@ -261,13 +316,18 @@ impl TermTab {
             }
         };
         match answer {
-            Answer::Awake(_) if self.asleep.not_up => self.asleep.card = Some(self.older_card(cx)),
+            Answer::Awake(_) if self.asleep.not_up => {
+                self.asleep.retry = None;
+                self.asleep.card = Some(self.older_card(cx));
+            }
             Answer::Awake(job) => {
+                self.asleep.retry = None;
                 self.asleep.not_up = true;
                 let Some(job) = job else { return self.connect(cx) };
                 self.follow_start(job, cx);
             }
             Answer::Asleep(c) => {
+                let retry = c.offers.is_empty() && !c.message_starts(self.is_acp(cx));
                 // written to while the server was thinking: the question waits until the message is sent
                 let writing = self.asleep.page.as_ref().is_some_and(|(p, _)| p.read(cx).writing());
                 if writing && !self.asleep.send && !self.asleep.answers {
@@ -275,6 +335,11 @@ impl TermTab {
                 }
                 self.asleep.grab = self.asleep.open;
                 self.asleep.card = Some(c);
+                if retry {
+                    self.schedule_wake_retry(cx);
+                } else {
+                    self.asleep.retry = None;
+                }
             }
         }
     }
@@ -302,6 +367,8 @@ impl TermTab {
         self.asleep.tried = Some(way);
         self.asleep.made = false;
         self.asleep.open = false;
+        self.asleep.stale = false;
+        self.asleep.retry = None;
         // (if it fails at once, the keyboard is still on the button that was pressed)
         self.asleep.asked = true;
         self.asleep.card.as_ref().is_some_and(|c| c.told)
@@ -319,6 +386,7 @@ impl TermTab {
                 sid: old,
                 title: self.title.clone(),
                 label: self.label.clone(),
+                agent: self.asleep.agent.map(|a| a.key().to_string()),
             });
             // (the summary is made: if its chat doesn't open, Try again starts that chat, not a summary of it)
             self.asleep.made = true;
@@ -561,6 +629,7 @@ impl TermTab {
     }
 
     pub(super) fn asleep_hidden(&mut self, cx: &mut Context<Self>) {
+        self.asleep.retry = None;
         if let Some((p, _)) = &self.asleep.page {
             p.update(cx, |p, _| p.hide());
         }
@@ -621,7 +690,10 @@ impl TermTab {
 
     /// An answer that offered nothing holds only for the moment it was given: the server is asked anew.
     fn forget_empty(&mut self) {
-        self.asleep.card.take_if(|c| c.offers.is_empty());
+        if self.asleep.card.take_if(|c| c.offers.is_empty()).is_some() {
+            self.asleep.stale = false;
+            self.asleep.retry = None;
+        }
     }
 
     /// "Send now" on this chat's list. The agent only hears it when it runs, so a sleeping chat asks first.
@@ -732,7 +804,7 @@ impl TermTab {
             _ if self.asleep.tried.is_some() => Face::Failed(NOT_UP.into()),
             _ if sent => Face::Going(Way::Whole.starting()),
             _ => match &self.asleep.card {
-                Some(c) if self.asleep.open && c.shows() => Face::Ask(c.clone()),
+                Some(c) if self.asleep.open && c.shows_for(self.is_acp(cx)) => Face::Ask(c.clone()),
                 _ => Face::Quiet,
             },
         }
@@ -770,12 +842,11 @@ impl TermTab {
         let main = self.asleep.main.get_or_insert_with(|| cx.focus_handle()).clone();
         let face = self.face(cx);
         let card = self.asleep.card.as_ref();
+        let acp = self.is_acp(cx);
         let rest = Rest {
             going: matches!(face, Face::Going(_)),
             // (after a start that went wrong too: a message never starts the chat another way than was chosen)
-            ask: !self.stopped()
-                || self.asleep.tried.is_some()
-                || card.is_none_or(|c| !c.offers.is_empty() || c.message_wakes != Some(true)),
+            ask: !self.stopped() || self.asleep.tried.is_some() || card.is_none_or(|c| !c.message_starts(acp)),
             start: face == Face::Quiet && card.is_some_and(|c| !c.offers.is_empty()),
             no_message: (self.is_codex(cx) && card.is_some_and(|c| c.message_wakes != Some(true)))
                 .then_some(NO_MESSAGE),
@@ -921,13 +992,16 @@ impl TermTab {
     }
 
     fn over(&mut self, w: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
-        // The open list takes the right side: the card moves over if they'd overlap and there is room.
-        let aside = self.foryou.read(cx).is_open() && (CARD_W + LIST_W + 12. ..CARD_W + 2. * LIST_W).contains(&w);
+        let open = self.foryou.read(cx).is_open();
+        // The open list takes the right side: the card moves over if they'd overlap and there is room, and yields
+        // in narrower windows so the list never covers the card. Closing the list brings the card back.
+        let aside = open && (CARD_W + LIST_W + 12. ..CARD_W + 2. * LIST_W).contains(&w);
         let t = Theme::get(cx);
         let face = self.face(cx);
         let card = match &face {
             Face::Quiet => return None,
             Face::Going(line) => return Some(going(&t, line)),
+            Face::Ask(_) | Face::Failed(_) if open && w > 0. && w < CARD_W + LIST_W + 12. => return None,
             Face::Ask(c) => self.ask_card(&t, c, cx),
             Face::Failed(why) => self.failed_card(&t, why, cx),
         };
@@ -1768,6 +1842,8 @@ mod tests {
     thread_local! {
         /// What the chat's computer says when it is asked whether the chat asks something. The outer None: it is asked.
         pub(super) static SAYS: std::cell::Cell<Option<Option<bool>>> = const { std::cell::Cell::new(Some(Some(false))) };
+        /// The next `/api/wake` reply when a test exercises an automatic retry.
+        pub(super) static NEXT_WAKE: std::cell::RefCell<Option<Result<ApiWake, CoreError>>> = const { std::cell::RefCell::new(None) };
     }
 
     fn draws(tab: &Entity<TermTab>, screen: &str, cx: &mut VisualTestContext) {
@@ -2180,6 +2256,67 @@ mod tests {
             t.hide(cx);
             t.start_clicked(cx);
             assert!(t.asleep.card.is_none() && t.asleep.open);
+        });
+    }
+
+    #[gpui::test]
+    fn cant_tell_shows_reason_holds_message_and_asks_again(cx: &mut TestAppContext) {
+        let why = "Studio can't tell right now if this chat is running. Try again in a minute.";
+        // Test both the new server (`message_wakes: false`) and an older server (`message_wakes: true`).
+        for wakes in [false, true] {
+            let (tab, _, cx) = asleep_tab("claude", cx);
+            tab.update(cx, |t, _| t.asleep.asking = false);
+            says(
+                &tab,
+                Ok(json!({
+                    "asleep": true,
+                    "question": "Can't check this chat right now.",
+                    "why": why,
+                    "offers": [],
+                    "message_wakes": wakes,
+                })),
+                cx,
+            );
+            match face(&tab, cx) {
+                Face::Ask(c) => {
+                    assert_eq!(c.title, "Can't check this chat right now.");
+                    assert_eq!(c.why.as_deref(), Some(why));
+                    assert!(c.offers.is_empty());
+                }
+                other => panic!("expected Ask card with reason for wakes={wakes}, got {other:?}"),
+            }
+            tab.read_with(cx, |t, cx| {
+                let r = t.asleep.page.as_ref().unwrap().0.read(cx).rest.clone().unwrap();
+                assert!(r.ask, "message must be held while chat state is unknown (wakes={wakes})");
+            });
+            // After WAKE_AGAIN the tab asks the server again on its own and updates to the new offers.
+            let next = serde_json::from_value(offers("whole", &["whole", "summary"]).unwrap()).unwrap();
+            NEXT_WAKE.with(|w| *w.borrow_mut() = Some(Ok(next)));
+            cx.background_executor.advance_clock(WAKE_AGAIN);
+            cx.run_until_parked();
+            assert_eq!(ways(&tab, cx), [Way::Whole, Way::Summary]);
+        }
+    }
+
+    #[gpui::test]
+    fn open_list_hides_asleep_card_in_narrow_window_and_restores_it(cx: &mut TestAppContext) {
+        let (tab, _, cx) = asleep_tab("claude", cx);
+        says(&tab, offers("whole", &["whole", "summary"]), cx);
+        tab.update(cx, |t, cx| {
+            assert!(t.over(600., cx).is_some(), "visible when the list is closed");
+        });
+        let foryou = tab.read_with(cx, |t, _| t.foryou.clone());
+        foryou.update_in(cx, |f, window, cx| f.show(window, cx));
+        cx.run_until_parked();
+        tab.update(cx, |t, cx| {
+            assert!(t.over(600., cx).is_none(), "narrow window yields so the open list never covers the card");
+            assert!(t.over(900., cx).is_some(), "wider window shifts the card aside instead");
+            assert!(matches!(t.face(cx), Face::Ask(_)), "the ask itself is not dismissed");
+        });
+        foryou.update_in(cx, |f, window, cx| f.close(window, cx));
+        cx.run_until_parked();
+        tab.update(cx, |t, cx| {
+            assert!(t.over(600., cx).is_some(), "closing the list restores the card immediately");
         });
     }
 }

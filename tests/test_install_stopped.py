@@ -191,27 +191,30 @@ class StoppedInstallTest(scripts.Installs):
                 except OSError:
                     pass
 
-    def first(self, mode, at, after):
+    def first(self, mode, at, after, more=0):
         """A first install of 2.0.0, stopped at step `at` as the app stops it: only the installer hears it, and there is no
-        terminal. Then `after`: 'uninstall' or 'again'. Returns (steps, what is wrong afterwards)."""
+        terminal. A stopped first install removes what it put there itself (#623). `after`: 'clean' checks nothing is left,
+        'again' runs setup again after the stop. Returns (steps, what is wrong afterwards)."""
         _, system, units, ext, names = self.MODES[mode]
-        home = self.tmp / f'first-{mode}-{at}-{after}'
+        home = self.tmp / f'first-{mode}-{at}-{after}-{more}'
         share, run, units, bin = home / '.local/share/switchboard', home / 'run', home / units, home / '.local/bin'
-        for d in (run, units, home / '.config/switchboard'):
+        cfg = home / '.config/switchboard'
+        for d in (run, units, cfg):
             d.mkdir(parents=True)
-        (home / '.config/switchboard/node.json').write_text('{}')  # linked already
+        (cfg / 'node.json').write_text('{"hub": "https://other.example:8132"}')  # pre-existing link stays
+        (cfg / 'server.json').write_text('{"kept": true}')  # pre-existing settings stay
         for n in names:
             (run / n).write_text('down\n')
         # (of its own: two installs that look at one port at the same moment take each other for a program that has it, on a Mac)
         ports = {f'SWITCHBOARD_{p}': str(free_port()) for p in ('PORT', 'HUB_PORT', 'DOWNLOADS_PORT')}
         env = dict(self.env, HOME=str(home), FAKE_OS=system, FAKE_MODE=mode, FAKE_RUN=str(run), FAKE_UNITS=str(units),
-                   STOP_BY='ONE', STOP_MORE='100000', SWITCHBOARD_INSTALL_CHECK_URL=(self.tmp / 'answer').as_uri(),
+                   STOP_BY='ONE', STOP_MORE=str(more or 100000), SWITCHBOARD_INSTALL_CHECK_URL=(self.tmp / 'answer').as_uri(),
                    SWITCHBOARD_INSTALL_WAIT='2', SWITCHBOARD_SETTLE='12', SWITCHBOARD_RETRY_SLEEP='0', **ports)
 
-        def runs(*cmd, **more):
+        def runs(*cmd, **more_env):
             # (to a file: a part that's left running must not hold a pipe open)
             with open(run / 'out', 'w+') as f:
-                p = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=f, stderr=f, env=dict(env, **more), cwd=str(self.tmp),
+                p = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=f, stderr=f, env=dict(env, **more_env), cwd=str(self.tmp),
                                    timeout=120, start_new_session=True)
                 f.seek(0)
                 return p.returncode, f.read()
@@ -229,19 +232,20 @@ class StoppedInstallTest(scripts.Installs):
             if not at:
                 return steps, [] if code == 0 else [out]
             wrong = [] if code == 143 else [f'exit code {code}: {out[-300:]}']
-            self.command.append((bin / 'switchboard').exists())
+            left = [str(p) for p in (
+                share, *units.glob('*switchboard*'),
+                *([p for p in bin.iterdir()] if bin.exists() else []),
+                cfg / 'ports.json',
+            ) if p.exists() or p.is_symlink()]
+            running = up()
+            if left or running:
+                wrong.append(f'after stop: {left} left, {running} run, {out[-500:]}')
+            if (cfg / 'node.json').read_text() != '{"hub": "https://other.example:8132"}' or (cfg / 'server.json').read_text() != '{"kept": true}':
+                wrong.append('pre-existing config was changed or removed')
             if after == 'again':
                 code, out = runs(*install, STOP_AT='')
                 if code or (share / 'app/VERSION').read_text().split()[0] != NEW or len(up()) < 3:
                     wrong.append(f'again: {code}, {up()}, {out[-300:]}')
-            elif not (bin / 'switchboard').exists():  # what the docs say of that
-                if up() or list(units.iterdir()) or bin.exists() and list(bin.glob('switchboard-hub*')):
-                    wrong.append(f'no command, and there is more than a folder: {up()}')
-            else:
-                code, out = runs(str(bin / 'switchboard'), 'uninstall', '--yes', STOP_AT='')
-                left = [str(p) for p in (share / 'app', share / 'app.new', share / 'run', *units.glob('*switchboard*'), *bin.iterdir()) if p.exists()]
-                if code or left or up() or 'Switchboard is removed' not in out or 'could be checked' in out:
-                    wrong.append(f'uninstall: {code}, {left} left, {up()} run, {out[-600:]}')
             return steps, wrong
         finally:
             for pid in self.parts(home):
@@ -251,19 +255,81 @@ class StoppedInstallTest(scripts.Installs):
                     pass
 
     def test_a_first_install_stopped_by_the_app(self):
-        """Parts of it stay. `switchboard uninstall` takes them all away, and another install finishes the job."""
+        """A stopped first install removes what it put there itself, even if stopped again during removal (#623)."""
         shutil.copy(scripts.ROOT / 'server/leftovers.py', self.kits[NEW] / 'server/leftovers.py')
         for mode in self.MODES:
             with self.subTest(mode):
-                self.command = []
                 steps, wrong = self.first(mode, 0, '')
                 self.assertEqual(wrong, [])
-                cases = [(n, 'uninstall') for n in range(1, steps + 1)] + [(n, 'again') for n in range(1, steps + 1, 4)]
+                cases = [(n, 'clean', 2 if n % 5 == 0 else 0) for n in range(1, steps + 1)] + [
+                    (n, 'again', 0) for n in range(1, steps + 1, 4)
+                ]
                 with concurrent.futures.ThreadPoolExecutor(6) as pool:
                     done = list(zip(cases, pool.map(lambda c: self.first(mode, *c)[1], cases)))
                 self.assertEqual([d for d in done if d[1]], [])
-                # stops before and after the command was there
-                self.assertGreater(min(self.command.count(True), self.command.count(False)), 1, (mode, steps, self.command))
+
+    def test_stopped_first_install_keeps_non_ours_switchboard_and_reports_unremovable(self):
+        """A pre-existing non-Switchboard file at ~/.local/bin/switchboard stays; unremovable files are named (#623)."""
+        _, system, units_rel, _, names = self.MODES['plain']
+        # 1. Non-Switchboard ~/.local/bin/switchboard stays untouched after a stop past s_server.
+        home = self.tmp / 'first-foreign-sb'
+        share, run, units, bin = home / '.local/share/switchboard', home / 'run', home / units_rel, home / '.local/bin'
+        cfg = home / '.config/switchboard'
+        for d in (run, units, bin, cfg):
+            d.mkdir(parents=True)
+        (cfg / 'node.json').write_text('{}')
+        foreign = bin / 'switchboard'
+        foreign.write_text('#!/bin/sh\necho my-own-tool\n')
+        foreign.chmod(0o755)
+        for n in names:
+            (run / n).write_text('down\n')
+        ports = {f'SWITCHBOARD_{p}': str(free_port()) for p in ('PORT', 'HUB_PORT', 'DOWNLOADS_PORT')}
+        env = dict(self.env, HOME=str(home), FAKE_OS=system, FAKE_MODE='plain', FAKE_RUN=str(run), FAKE_UNITS=str(units),
+                   STOP_BY='ONE', STOP_MORE='100000', SWITCHBOARD_INSTALL_CHECK_URL=(self.tmp / 'answer').as_uri(),
+                   SWITCHBOARD_INSTALL_WAIT='2', SWITCHBOARD_SETTLE='12', SWITCHBOARD_RETRY_SLEEP='0', **ports)
+        cmd = ('bash', '-c', 'echo $$ > "$FAKE_RUN/pid"; exec bash "$@"', 'x',
+               str(self.kits[NEW] / 'scripts/install/install-server.sh'),
+               '--yes', '--no-setup', '--plain', '--hub-binary', str(self.fake / f'hub-{NEW}'))
+        p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           env=dict(env, STOP_AT='10'), cwd=str(self.tmp), timeout=120, start_new_session=True)
+        self.assertEqual(p.returncode, 143, p.stdout + p.stderr)
+        self.assertEqual(foreign.read_text(), '#!/bin/sh\necho my-own-tool\n')
+        self.assertFalse((bin / 'switchboard.before').exists())
+        self.assertFalse(share.exists())
+
+        # 2. If something cannot be removed, it names what is left and how to remove it.
+        home2 = self.tmp / 'first-unremovable'
+        share2, run2, units2, bin2 = home2 / '.local/share/switchboard', home2 / 'run', home2 / units_rel, home2 / '.local/bin'
+        cfg2 = home2 / '.config/switchboard'
+        for d in (run2, units2, cfg2):
+            d.mkdir(parents=True)
+        (cfg2 / 'node.json').write_text('{}')
+        for n in names:
+            (run2 / n).write_text('down\n')
+        # A shim for rm that refuses to delete switchboard-hub, simulating an unremovable file.
+        deny_bin = self.tmp / 'deny-rm'
+        deny_bin.mkdir()
+        deny_rm = deny_bin / 'rm'
+        deny_rm.write_text('#!/bin/sh\nfor a in "$@"; do case "$a" in *switchboard-hub) exit 1 ;; esac; done\nPATH=/usr/bin:/bin; exec rm "$@"\n')
+        deny_rm.chmod(0o755)
+        env2 = dict(env, HOME=str(home2), FAKE_RUN=str(run2), FAKE_UNITS=str(units2),
+                    PATH=f'{deny_bin}:{self.env["PATH"]}')
+        try:
+            # Stop right after s_hub installs switchboard-hub (step ~14) so undo_first_install tries to remove it.
+            p2 = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                env=dict(env2, STOP_AT='16'), cwd=str(self.tmp), timeout=120, start_new_session=True)
+            out2 = p2.stdout + p2.stderr
+            self.assertEqual(p2.returncode, 143, out2)
+            self.assertTrue((bin2 / 'switchboard-hub').exists(), out2)
+            self.assertIn('Some files could not be removed:', out2)
+            self.assertIn('switchboard-hub', out2)
+            self.assertIn('Remove them yourself', out2)
+        finally:
+            for pid in self.parts(home2):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
 
     def cases(self, steps):
         """Each step with one of the signals in turn, or with all of them (it takes ten minutes)."""

@@ -1,7 +1,8 @@
 //! The Lanes tokens, for dark and light.
-//! State colors keep their meaning everywhere: need (pink), working (cyan), warm (green), cold (amber), offline (red).
+//! State colors keep their meaning everywhere: need (pink), working (blue), warm (green), cold (amber), offline (red).
 
 use gpui::{App, BoxShadow, Global, Hsla, Rgba, point, px, rgb, rgba};
+use sb_core::chat_states;
 use sb_core::{Lamp, MachineLamp};
 
 pub const UI: &str = "Instrument Sans";
@@ -192,13 +193,13 @@ impl Theme {
             faint: c(0x8B9198),
             accent: c(0x3CC7C2),
             on_accent: c(0x072624),
-            run: c(0x6EA4FF),
-            warm: c(0x5FD08B),
-            cold: c(0xE9B04F),
-            need: c(0xFF6B9A),
-            bad: c(0xF2675F),
-            idle: c(0x5A6067),
-            stall: c(0x858B92),
+            run: c(chat_states::RUN_DARK),
+            warm: c(chat_states::WARM_DARK),
+            cold: c(chat_states::COLD_DARK),
+            need: c(chat_states::NEED_DARK),
+            bad: c(chat_states::BAD_DARK),
+            idle: c(chat_states::IDLE_DARK),
+            stall: c(chat_states::STALL_DARK),
             sel: ca(0x3CC7C221),
             press: ca(0xEDEFF112),
             hover: ca(0xEDEFF10F),
@@ -233,13 +234,13 @@ impl Theme {
             faint: c(0x686E76),
             accent: c(0x0C7480),
             on_accent: c(0xFFFFFF),
-            run: c(0x2F6FDB),
-            warm: c(0x2B8F52),
-            cold: c(0xA86A12),
-            need: c(0xCF2F66),
-            bad: c(0xC8322B),
-            idle: c(0xA3A8AE),
-            stall: c(0x7B8189),
+            run: c(chat_states::RUN_LIGHT),
+            warm: c(chat_states::WARM_LIGHT),
+            cold: c(chat_states::COLD_LIGHT),
+            need: c(chat_states::NEED_LIGHT),
+            bad: c(chat_states::BAD_LIGHT),
+            idle: c(chat_states::IDLE_LIGHT),
+            stall: c(chat_states::STALL_LIGHT),
             sel: ca(0x0C74801A),
             press: ca(0x15191C0F),
             hover: ca(0x15191C0D),
@@ -530,7 +531,19 @@ mod tests {
             for s in Season::ALL {
                 let t = Theme::for_look(dark, Some(s));
                 for (sname, surf) in [("bg", t.bg), ("panel", t.panel), ("panel3", t.panel3)] {
-                    for (tname, ink) in [("ink", t.ink), ("ink2", t.ink2), ("dim", t.dim), ("faint", t.faint)] {
+                    for (tname, ink) in [
+                        ("ink", t.ink),
+                        ("ink2", t.ink2),
+                        ("dim", t.dim),
+                        ("faint", t.faint),
+                        ("need", t.need),
+                        ("run", t.run),
+                        ("warm", t.warm),
+                        ("cold", t.cold),
+                        ("idle", t.idle),
+                        ("stall", t.stall),
+                        ("offline", t.bad),
+                    ] {
                         let ratio = contrast(ink, surf);
                         assert!(ratio >= 4.5, "low contrast {ratio:.2} for {tname} on {sname} in {s:?} (dark={dark})");
                     }

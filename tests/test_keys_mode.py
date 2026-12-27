@@ -209,6 +209,25 @@ Check it with: switchboard-node status
             code = keys.main(['wait', '--config', str(self.cfg), '--control', self.srv.url, '--within', '5'])
         self.assertEqual((code, out.getvalue()), (1, 'Keys are on in server.json, but the node is old.\n'))
 
+    def test_taken_tunnel_port_8136_is_reported_by_wait_old_and_status(self):
+        keys.set_mode(self.cfg / 'server.json', 'both')
+        with mock.patch.object(keys.ports, 'tunnel_taken', return_value='nginx already uses port 8136.'):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), mock.patch.object(nodes, 'too_old', return_value=None):
+                code = keys.main(['wait', '--config', str(self.cfg), '--control', self.srv.url, '--within', '5'])
+            self.assertEqual(code, 1)
+            self.assertIn('nginx already uses port 8136.', out.getvalue())
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), mock.patch.object(nodes, 'too_old', return_value=None):
+                code = keys.main(['old', '--config', str(self.cfg), '--control', self.srv.url])
+            self.assertEqual(code, 0)
+            self.assertIn('nginx already uses port 8136.', out.getvalue())
+
+            code, status_out = self.run_cmd('status')
+            self.assertEqual(code, 0)
+            self.assertIn('nginx already uses port 8136.', status_out)
+
     def test_wait_after_off_and_only(self):
         for mode, words in (('off', 'Keys are off. Computers reach this home computer by address, as before.\n'),
                             ('only', 'This home computer now uses keys only: its ports are closed to the network.\n'

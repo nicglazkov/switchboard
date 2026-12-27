@@ -5,7 +5,7 @@
 
 use gpui::{
     AnyElement, App, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, prelude::*, px, relative,
+    StatefulInteractiveElement, Styled, canvas, div, prelude::*, px, relative,
 };
 use sb_core::accounts::{self as ac, Account, Agent};
 use sb_core::flags;
@@ -19,6 +19,29 @@ use crate::theme::Theme;
 use crate::ui;
 
 const ID: &str = "nw-acct";
+const MENU_GAP: f32 = 6.;
+const MENU_MARGIN: f32 = 12.;
+const MENU_MAX_H: f32 = 460.;
+const BANNER_H: f32 = 52.;
+const RIGHT_CHROME_H: f32 = 104.;
+const RIGHT_NOTE_H: f32 = 34.;
+
+/// Vertical room for the account menu below its trigger button: `(panel_max, left_max, models_max)`.
+/// Keeps `MENU_GAP` under the button and `MENU_MARGIN` above the window's bottom edge so the menu
+/// scrolls inside instead of jumping up over the button.
+fn menu_room(win_h: f32, bottom: f32, has_banner: bool, has_note: bool) -> (f32, f32, f32) {
+    let panel = if win_h > 0. && bottom > 0. {
+        (win_h - bottom - MENU_GAP - MENU_MARGIN).clamp(72., MENU_MAX_H)
+    } else {
+        MENU_MAX_H
+    };
+    let banner = if has_banner { BANNER_H } else { 0. };
+    let body = (panel - banner).max(64.);
+    let left = body.min(404.);
+    let right_chrome = RIGHT_CHROME_H + if has_note { RIGHT_NOTE_H } else { 0. };
+    let models = (body - right_chrome).clamp(40., 344.);
+    (panel, left, models)
+}
 
 impl NewSheet {
     pub(super) fn all_accounts(&self, cx: &App) -> Vec<Account> {
@@ -54,13 +77,22 @@ impl NewSheet {
         }
         let (f, _) = self.target(cx)?;
         let root = self.root.clone()?;
-        Some(if f.is_empty() {
-            root
+        let path = if f.is_empty() {
+            root.clone()
         } else if sb_core::places::is_outside(&f) {
             f
         } else {
             format!("{}/{f}", root.trim_end_matches('/'))
-        })
+        };
+        let home_work = self
+            .app
+            .read(cx)
+            .snap
+            .machines
+            .iter()
+            .find(|m| m.name == self.machine)
+            .and_then(|m| m.home_work.as_deref());
+        Some(ac::effective_folder(&path, home_work, Some(&root)))
     }
 
     /// The account the folder is tied to, if any.
@@ -232,6 +264,7 @@ impl NewSheet {
         } else if self.is_auto() {
             self.preview(cx);
         }
+        self.scroll_model.set(true);
         cx.notify();
     }
 
@@ -325,6 +358,10 @@ impl NewSheet {
             self.folder = folder.to_string();
         }
         self.drop.toggle(ID);
+        if self.drop.is_open(ID) {
+            self.scroll_acct.set(true);
+            self.scroll_model.set(true);
+        }
         cx.notify();
     }
 
@@ -376,7 +413,9 @@ impl NewSheet {
         let suffix =
             if level.is_empty() { String::new() } else { format!(" · {}", sb_core::actions::effort_word(level)) };
         let accent = t.accent;
+        let (bot, win_h) = (self.switch_bottom.clone(), self.switch_win_h.clone());
         let trigger = ui::focusable(div().id(ID), t)
+            .relative()
             .h(px(32.))
             .pl(px(7.))
             .pr(px(10.))
@@ -405,8 +444,23 @@ impl NewSheet {
             )
             .when(lock, |d| d.child(ui::icon("lock", 12., t.dim)))
             .child(ui::icon("down", 11., t.faint))
+            .child(
+                canvas(
+                    move |b, window, _| {
+                        bot.set(f32::from(b.bottom()));
+                        win_h.set(f32::from(window.viewport_size().height));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.drop.toggle(ID);
+                if this.drop.is_open(ID) {
+                    this.scroll_acct.set(true);
+                    this.scroll_model.set(true);
+                }
                 cx.notify();
             }));
         let pop = open.then(|| self.switch_menu(t, &accts, &shown, tied.as_deref(), menu, cx));
@@ -439,16 +493,21 @@ impl NewSheet {
         cx: &Context<Self>,
     ) -> AnyElement {
         let now = crate::state::AppState::now();
+        let has_banner = tied.and_then(|id| accts.iter().find(|a| a.id == id)).is_some();
+        let (panel_max, left_max, models_max) =
+            menu_room(self.switch_win_h.get(), self.switch_bottom.get(), has_banner, shown.models_note.is_some());
         // Left: the accounts, grouped by agent.
         let mut left = div()
             .id("start-accounts")
-            .max_h(px(404.))
+            .max_h(px(left_max))
             .overflow_y_scroll()
+            .track_scroll(&self.acct_scroll)
             .flex_1()
             .min_w_0()
             .p(px(6.))
             .flex()
             .flex_col();
+        let (mut left_idx, mut picked_acct) = (0usize, None);
         for agent in Agent::SHOWN {
             let group: Vec<&Account> = accts.iter().filter(|a| a.agent == agent).collect();
             if group.is_empty() {
@@ -470,8 +529,13 @@ impl NewSheet {
                             .child(agent.name()),
                     ),
             );
+            left_idx += 1;
             for a in group {
+                if a.id == shown.id {
+                    picked_acct = Some(left_idx);
+                }
                 left = left.child(self.switch_row(t, a, a.id == shown.id, tied == Some(a.id.as_str()), now, cx));
+                left_idx += 1;
             }
         }
         // An agent with no account here yet: one quiet row that adds one (never a greyed list of what is missing).
@@ -491,6 +555,7 @@ impl NewSheet {
                     .rounded(px(ui::R_ITEM))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
+                    .active(|d| d.opacity(0.8))
                     .text_size(px(12.5))
                     .text_color(t.ink2)
                     .child(div().flex_none().w(px(24.)).flex().justify_center().child(ui::icon("plus", 13., t.dim)))
@@ -507,7 +572,15 @@ impl NewSheet {
         // Right: model and effort for the picked account.
         let codex = shown.agent == Agent::Codex;
         let locked = self.locked() && !codex;
-        let mut models = div().id("start-models").max_h(px(344.)).overflow_y_scroll().flex().flex_col();
+        let mut models = div()
+            .id("start-models")
+            .flex_shrink(1.)
+            .min_h_0()
+            .max_h(px(models_max))
+            .overflow_y_scroll()
+            .track_scroll(&self.model_scroll)
+            .flex()
+            .flex_col();
         let metered = shown.metered && !codex;
         let choices: Vec<_> = if codex {
             let rows = self.codex_rows(shown);
@@ -526,6 +599,7 @@ impl NewSheet {
         } else {
             menu.to_vec()
         };
+        let (mut model_idx, mut picked_model) = (0usize, None);
         for (i, c) in choices.iter().enumerate() {
             let on = if codex {
                 self.codex_model == c.id
@@ -534,6 +608,9 @@ impl NewSheet {
             } else {
                 c.id == self.model
             };
+            if on {
+                picked_model = Some(model_idx);
+            }
             let id = SharedString::from(format!("start-model-{i}"));
             let model = c.id.clone();
             let row = model_button(t, id.clone(), &c.name, on, false)
@@ -551,6 +628,7 @@ impl NewSheet {
                 shown.agent,
                 c.about.as_ref(),
             ));
+            model_idx += 1;
             if !c.efforts.is_empty() {
                 let model = c.id.clone();
                 let cur = if codex { &self.codex_effort } else { &self.opt.effort };
@@ -566,11 +644,24 @@ impl NewSheet {
                     move |this, level, cx| this.choose_model(codex, model.clone(), level, cx),
                 );
                 models = models.child(buttons.flex_none());
+                model_idx += 1;
             }
+        }
+        if self.scroll_acct.replace(false)
+            && let Some(i) = picked_acct
+        {
+            self.acct_scroll.scroll_to_item(i);
+        }
+        if self.scroll_model.replace(false)
+            && let Some(i) = picked_model
+        {
+            self.model_scroll.scroll_to_item(i);
         }
         let right = div()
             .flex_none()
             .w(px(276.))
+            .max_h(px(left_max))
+            .overflow_hidden()
             .p(px(6.))
             .border_l_1()
             .border_color(t.line)
@@ -611,6 +702,8 @@ impl NewSheet {
         let panel = div()
             .id("nw-acct-menu")
             .w(px(580.))
+            .max_h(px(panel_max))
+            .overflow_hidden()
             .rounded(px(ui::R_POP))
             .bg(t.panel2)
             .shadow({
@@ -726,6 +819,7 @@ impl NewSheet {
         ui::focusable(row, t)
             .cursor_pointer()
             .when(!on, |d| d.hover(move |s| s.bg(hover)))
+            .active(|d| d.opacity(0.8))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_account(&acct, cx)))
             .into_any_element()
     }
@@ -740,4 +834,33 @@ fn pane_head(t: &Theme, text: String) -> impl IntoElement {
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(t.dim)
         .child(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_room_fits_below_trigger_with_bottom_margin() {
+        // 1440x900 window with trigger button ending around y = 500: leaves 12px margin at bottom.
+        let (panel, left, models) = menu_room(900., 500., false, false);
+        assert_eq!(panel, 382.);
+        assert!(500. + MENU_GAP + panel + MENU_MARGIN <= 900. + 0.01);
+        assert!(left <= panel && models < left);
+
+        // With a tied-folder banner, the scrollable panes shrink so the whole menu still fits below.
+        let (panel_b, left_b, models_b) = menu_room(900., 500., true, true);
+        assert_eq!(panel_b, panel);
+        assert!(left_b < left && models_b < models);
+
+        // Small window (height 640, trigger ending at 400): shrinks cleanly instead of snapping over the button.
+        let (panel_s, left_s, models_s) = menu_room(640., 400., false, false);
+        assert_eq!(panel_s, 222.);
+        assert!(400. + MENU_GAP + panel_s + MENU_MARGIN <= 640. + 0.01);
+        assert!(left_s <= panel_s && models_s >= 40.);
+
+        // Before the first paint (0, 0), uses the full default cap.
+        let (panel_0, left_0, models_0) = menu_room(0., 0., false, false);
+        assert_eq!((panel_0, left_0, models_0), (MENU_MAX_H, 404., 344.));
+    }
 }

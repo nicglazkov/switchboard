@@ -36,8 +36,7 @@ clean_paths() {
 }
 
 # The same for the C and assembly code in a few crates, for these targets: the C compiler writes the paths into its own
-# debug details. Only the iPhone library needs it. It is handed over as it is, with those details in it, where a
-# program is linked first and leaves them behind. The cc crate reads CFLAGS_<target>.
+# debug details. The cc crate reads CFLAGS_<target> and CXXFLAGS_<target>.
 clean_c_paths() {
   local dir name map= t var
   for dir in "$HOME=/build" "${CARGO_HOME:-$HOME/.cargo}=/cargo" "$PWD=/switchboard"; do
@@ -48,6 +47,8 @@ clean_c_paths() {
   done
   for t in "$@"; do
     var=CFLAGS_${t//-/_}
+    export "$var=${!var:-}$map"
+    var=CXXFLAGS_${t//-/_}
     export "$var=${!var:-}$map"
   done
 }

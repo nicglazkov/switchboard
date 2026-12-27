@@ -161,6 +161,18 @@ class Later(unittest.TestCase):
         self.assertEqual((it['state'], it['error']), ('failed', 'Its computer was removed from Switchboard.'))
 
     # ---- exactly once
+    def test_edited_waiting_order_survives_reconnect(self):
+        a, b, c = (self.new(prompt=p)['later'] for p in ('one', 'two', 'three'))
+        self.op('change', a, prompt='edited')
+        self.op('move', a, before=c)
+        self.app = self.boot()
+        self.assertEqual([i['id'] for i in self.items()], [b, a, c])
+        self.back()
+        for lid in (b, a, c):
+            self.app.feat.later.tick()
+            self.until(lid, 'started')
+        self.assertEqual(self.starts(), ['two', 'edited', 'three'])
+
     def test_it_waits_through_a_restart(self):
         r = self.new()
         self.app = self.boot()
@@ -260,10 +272,15 @@ class Later(unittest.TestCase):
 
     ODD = mock.Mock(stdout='', stderr='words of ssh nobody knows', returncode=255)
 
-    def over_ssh(self, ends):
-        """answers(), where a start ends the way ssh said it did."""
+    def over_ssh(self, ends, ssh_log=None):
+        """answers(), where a start ends the way ssh said it did (writing ssh's own -E log)."""
+        def run(argv, *a, **k):
+            if '-E' in argv:
+                Path(argv[argv.index('-E') + 1]).write_text(ends.stderr if ssh_log is None else ssh_log, encoding='utf-8')
+            return ends
+
         def start(n):
-            with mock.patch.object(fleet.subprocess, 'run', lambda *a, **k: ends):
+            with mock.patch.object(fleet.subprocess, 'run', run):
                 try:
                     return fleet.ssh_transport('me@x', {'verb': 'start'}, 5)
                 except OSError as e:
@@ -294,6 +311,22 @@ class Later(unittest.TestCase):
         starts = self.answers(lambda n: self.over_ssh(no)(n) if n <= 20 else None, features=())
         self.assertEqual(self.passes(lid)['state'], 'started')
         self.assertEqual(len(starts), 21)
+
+    def test_queued_auto_start_keeps_first_pick_across_retries(self):
+        self.f.down.clear()
+        asks = []
+
+        def route(*a, **k):
+            asks.append(self.now[0])
+            return {'machine': 'desk', 'folder': '', 'why': 'Claude picked it.', 'by': 'claude', 'label': 'Desk', 'create': False}
+
+        self.app.feat.auto.route = route
+        self.app.feat.auto.candidates = lambda *a, **k: (['desk', 'tower'], None)
+        no = mock.Mock(stdout='', stderr='ssh: connect to host x port 22: No route to host', returncode=255)
+        self.answers(lambda n: self.over_ssh(no)(n) if n <= 5 else None, features=())
+        lid = self.new(machine='auto', when={'kind': 'at', 'at': self.now[0] + 1})['later']
+        self.assertEqual(self.passes(lid)['state'], 'started')
+        self.assertEqual(len(asks), 1, f'Auto should reuse first pick across retries, asked {len(asks)} times')
 
     def test_auto_stays_with_the_computer_that_may_have_it(self):
         self.f.down.clear()
@@ -501,6 +534,20 @@ class Later(unittest.TestCase):
         return self.app.post('/api/dispatch', dict({'from': {'machine': 'tower', 'sid': FROM}, 'machine': 'desk',
                                                     'task': 'Build the widget.', 'folder': 'switchboard', 'when': ON}, **kw))
 
+    def test_sender_and_reason_survive_until_stop(self):
+        task = self.send()
+        lid = task['later']
+        row = self.item(lid)
+        self.assertEqual(row['dispatch'], task['id'])
+        self.assertTrue(row['sender'].endswith(' on ' + self.app._label('tower')))
+        self.assertIn('Desk', row['waiting'])
+        self.op('change', lid, when={'kind': 'at', 'at': self.now[0] + 3600})
+        moved = self.item(lid)
+        self.assertEqual((moved['sender'], moved['prompt']), (row['sender'], row['prompt']))
+        self.assertEqual(moved['when']['kind'], 'at')
+        self.op('cancel', lid)
+        self.assertEqual(self.item(lid)['state'], 'cancelled')
+
     def test_a_sent_task_waits_and_then_runs(self):
         r = self.send()
         self.assertEqual((r['state'], r['job'], r['note']), ('queued', None, 'Waiting for Desk to come online.'))
@@ -615,6 +662,46 @@ class Later(unittest.TestCase):
         self.app = self.boot()
         self.app.feat.dispatch._settle(self.now[0])
         self.assertEqual(self.task(r)['state'], 'failed')
+
+    def test_waiting_auto_dispatch_picks_computer_with_free_place_and_holds_limit(self):
+        self.f.down.clear()
+        self.app.fleet.poll()
+        self.app.post('/api/prefs', {'sub_limits': {'chat': 5, 'computer': 1, 'all': 5}}, ua='SwitchboardDesktop/1.0')
+        # Both desk and tower are Auto candidates; without filtering, rules prefer desk.
+        def route(prompt, folder='', only=None, **kw):
+            allowed = list(only) if only is not None else ['desk', 'tower']
+            pick = 'desk' if 'desk' in allowed else allowed[0]
+            return {'machine': pick, 'folder': folder or 'switchboard', 'why': 'test', 'by': 'rules',
+                    'label': self.app._label(pick), 'create': False}
+        self.app.feat.auto.route = route
+        self.app.feat.auto.candidates = lambda *a, **k: ([('desk', 'Desk', {'os': 'mac'}), ('tower', 'Tower', {'os': 'linux'})], self.app.fleet.snapshot())
+        # Fill both desk and tower with 1 working task each (hitting the per-computer limit of 1).
+        d1 = self.app.post('/api/dispatch', {'from': {'machine': 'tower', 'sid': FROM}, 'machine': 'desk', 'task': 'Work on desk.'})
+        self.until_job(d1['job'])
+        t1 = self.app.post('/api/dispatch', {'from': {'machine': 'tower', 'sid': FROM}, 'machine': 'tower', 'task': 'Work on tower.'})
+        self.until_job(t1['job'])
+        # Send two tasks to auto while both computers are full: both must wait as auto (not pinned to desk).
+        a1 = self.app.post('/api/dispatch', {'from': {'machine': 'tower', 'sid': FROM}, 'machine': 'auto', 'task': 'Auto one.'})
+        a2 = self.app.post('/api/dispatch', {'from': {'machine': 'tower', 'sid': FROM}, 'machine': 'auto', 'task': 'Auto two.'})
+        self.assertEqual((a1['state'], a1['machine']), ('queued', 'auto'))
+        self.assertEqual((a2['state'], a2['machine']), ('queued', 'auto'))
+        # Free ONLY tower (desk is still busy/full): a1 must pick tower and start; a2 must stay queued (limit=1 holds).
+        self.app.feat.dispatch.d[t1['id']].update(state='done', done_at=self.now[0])
+        self.app.feat.dispatch._save()
+        self.app.feat.later.tick()
+        self.until(a1['later'], 'started')
+        self.assertEqual(self.task(a1)['machine'], 'tower')
+        self.assertEqual(self.item(a2['later'])['state'], 'waiting')
+        self.assertEqual(self.task(a2)['machine'], 'auto')
+        # Restart while an auto item is in starting: settles to unclear and never starts a second time.
+        it = self.app.feat.later._get(a2['later'])
+        it.update(state='starting', job='s-dead00000001', want='w1')
+        self.app.feat.later._save()
+        self.app = self.boot()
+        self.assertEqual(self.item(a2['later'])['state'], 'unclear')
+
+    def until_job(self, jid):
+        until(lambda: self.app.jobs.get(jid, {}).get('state') in ('done', 'error'), f'job {jid}')
 
     def restarted(self, knows):
         """The server ends while the start is on its way to Desk, and a new one asks Desk about it."""

@@ -114,6 +114,19 @@ def ws_host(host_header):
     return h or '127.0.0.1'
 
 
+def loopback_host(host_header):
+    """Whether an HTTP Host header names this computer (127.0.0.1, localhost, [::1])."""
+    h = ws_host(host_header).strip('[]').lower()
+    return h in ('127.0.0.1', 'localhost', '::1')
+
+
+def old_desktop_for_ports(ua):
+    """Whether User-Agent is a Switchboard desktop app from before #878 (0.9.38), which does not ask
+    switchboard-node for a paired computer's local hub port when the home hub is not on 8132."""
+    m = re.search(r'SwitchboardDesktop/(\d+)\.(\d+)\.(\d+)', ua or '')
+    return bool(m) and tuple(int(x) for x in m.groups()) < (0, 9, 38)
+
+
 class Terms:
     def __init__(self, fleet, state_dir, key_path=None, clock=time.time, hub_port=None, env=None, origins=()):
         self.fleet, self.state_dir, self.clock = fleet, Path(state_dir), clock
@@ -136,7 +149,7 @@ class Terms:
         """POST /api/term: {"machine", "sid"} or {"machine", "bg"} -> a WebSocket URL, or why it can't open."""
         name = body.get('machine')
         if not isinstance(name, str) or name not in self.fleet.machines:
-            raise BadRequest('unknown machine')
+            raise BadRequest('unknown computer')
         bg, sid = body.get('bg'), body.get('sid')
 
         def look():

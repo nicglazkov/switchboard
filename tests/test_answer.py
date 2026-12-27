@@ -119,6 +119,22 @@ class AnswerTest(AnswerBase):
         past = self.rpc('asks')['past']
         self.assertEqual([(p['id'], p['choice'], p['by'], p['detail'][0]['value']) for p in past], [(qid, 'allow', BY, 'rm -r build')])
 
+    def test_an_old_decision_cannot_answer_an_identical_new_prompt(self):
+        box, first = self.ask()
+        self.assertTrue(self.answer(first, 'allow')['ok'])
+        self.decision(box)
+        self.status = 'waiting'
+        box, second = self.ask()
+        self.assertNotEqual(first, second)
+        self.assertFalse(self.answer(first, 'deny')['ok'])
+        self.assertEqual([q['id'] for q in self.rpc('asks')['asks']], [second])
+        self.assertTrue(self.answer(second, 'deny')['ok'])
+        self.assertEqual(self.decision(box)['behavior'], 'deny')
+
+    def test_codex_decisions_stay_in_the_terminal(self):
+        with self.assertRaisesRegex(self.sb.RpcError, 'Codex terminal'):
+            self.sb.gate_answer({'agent': 'codex'}, {}, time.time(), self.agents)
+
     def test_two_devices_at_once_have_one_winner(self):
         for _ in range(15):
             box, qid = self.ask()

@@ -725,7 +725,7 @@ class Asked(SentBase):
         self.assertEqual(self.check()['state'], 'done')
 
     def test_a_machine_that_answers_with_errors_fails_the_task_and_its_chat_is_left_alone(self):
-        for error, tries in (('disk error', features.UNREAD_ERRORS), ('session not found on this machine', 1)):
+        for error, tries in (('disk error', features.UNREAD_ERRORS), ('session not found on this computer', 1)):
             with self.subTest(error):
                 self.setUp()
                 self.f.no_report = error

@@ -45,7 +45,7 @@ pub use sheetquick::ASK as QUICK_ASK;
 const MSG_LINE: f32 = 20.25;
 const MSG_PAD: f32 = 22.;
 const MSG_MIN_ROWS: usize = 3;
-const EMPTY_ASK: &str = "What should the agent work on? Leave this blank to start a chat without a message.";
+const EMPTY_ASK: &str = "First message (optional)";
 const MSG_COUNT_FROM: usize = 1000;
 
 /// What is typed in the New session sheet, kept on disk as it changes so a crash or a close never loses it. It comes
@@ -191,6 +191,13 @@ pub struct NewSheet {
     /// Dragging the box's handle: where the drag started and the rows then. The box's drawn height, for that start.
     msg_drag: Option<(f32, usize)>,
     msg_h: Rc<Cell<f32>>,
+    /// The account switcher trigger's bottom edge and window height, so its menu stays under it and scrolls inside.
+    switch_bottom: Rc<Cell<f32>>,
+    switch_win_h: Rc<Cell<f32>>,
+    acct_scroll: ScrollHandle,
+    model_scroll: ScrollHandle,
+    scroll_acct: Cell<bool>,
+    scroll_model: Cell<bool>,
     /// The middle of the sheet (everything between the title and the buttons) scrolls when it does not fit.
     body_scroll: ScrollHandle,
     /// The draft as last written, and a counter that lets only the last of a burst of changes write it.
@@ -342,6 +349,12 @@ impl NewSheet {
             msg_fixed: None,
             msg_drag: None,
             msg_h: Rc::new(Cell::new(0.)),
+            switch_bottom: Rc::new(Cell::new(0.)),
+            switch_win_h: Rc::new(Cell::new(0.)),
+            acct_scroll: ScrollHandle::new(),
+            model_scroll: ScrollHandle::new(),
+            scroll_acct: Cell::new(false),
+            scroll_model: Cell::new(false),
             body_scroll: ScrollHandle::new(),
             draft_path: None,
             draft_saved: Draft::default(),
@@ -1534,8 +1547,10 @@ impl NewSheet {
     fn term_toggle(&self, t: &Theme, cx: &Context<Self>) -> impl IntoElement {
         let on = self.open_term;
         let (hover, accent, line2, on_accent) = (t.hover, t.accent, t.line2, t.on_accent);
-        div()
-            .id("nw-term")
+        ui::focusable_flat(div().id("nw-term"), t)
+            .role(gpui::Role::CheckBox)
+            .aria_label(if self.agy_on(cx) { "Open the chat" } else { "Open its terminal" })
+            .aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False })
             .flex_none()
             .h(px(32.))
             .px(px(8.))
@@ -1546,6 +1561,7 @@ impl NewSheet {
             .rounded(px(ui::R_CTRL))
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
+            .active(|d| d.opacity(0.8))
             .text_size(px(12.5))
             .text_color(if on { t.ink } else { t.dim })
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1691,14 +1707,7 @@ impl NewSheet {
 
     /// A word that acts, in the accent color.
     fn link(t: &Theme, id: impl Into<gpui::ElementId>, text: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
-        let accent = t.accent;
-        div()
-            .id(id)
-            .flex_none()
-            .cursor_pointer()
-            .text_color(accent)
-            .hover(move |s| s.text_color(accent.alpha(0.75)))
-            .child(text.into())
+        ui::link(t, id, text)
     }
 
     /// An option that is on or off: a check box, an icon and its name.
@@ -2822,6 +2831,7 @@ impl Render for NewSheet {
         if (auto_ready || self.is_auto()) && !self.codex_bare {
             let on = self.is_auto();
             let b = ui::seg_btn(&t, "nm-auto", on, !auto_ready)
+                .aria_label("Choose automatically")
                 .child(ui::icon("auto", 13., if on { t.accent } else { t.dim }))
                 .child("Auto");
             machines = machines.child(if auto_ready {
@@ -2830,22 +2840,53 @@ impl Render for NewSheet {
                 b.into_any_element()
             });
         }
+        let agent = self.selected_agent(cx);
+        let mut help = Vec::new();
         for m in &snap.machines {
-            // (with Codex every computer can be picked, and the sheet says why one can't start a chat)
-            let off =
-                (m.is_offline() && !codex && self.timing == "now") || self.acp(cx).is_some_and(|a| m.acp(a).is_none());
+            let off = m.is_offline() && !codex && self.timing == "now";
             let name = m.name.clone();
-            let lacks = codex.then(|| sb_core::setup::codex_there(m, None)).and_then(|c| match c {
-                sb_core::setup::CodexThere::No(why, _) => Some(why),
-                _ => None,
-            });
+            let advice = sb_core::setup::start_advice(m, agent);
+            let lacks = advice.as_ref().map(|(why, _)| why.clone());
+            if let Some((why, fix)) = advice {
+                // The selected agent already has a detailed card with its own controls.
+                let detailed = m.name == self.machine
+                    && !m.is_offline()
+                    && (codex && fix != Some("Update help") || agy && m.acp(agent).is_some());
+                if !detailed {
+                    let machine = name.clone();
+                    let text = format!("{} · {why}", m.label);
+                    help.push(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(ui::wrap(text).flex_1().min_w_0().text_size(px(12.5)).text_color(t.dim))
+                            .children(fix.map(|word| {
+                                ui::line_btn(&t, SharedString::from(format!("nm-help-{name}")), 28.)
+                                    .aria_label(format!("{word} for {} on {}", agent.name(), m.label))
+                                    .child(word)
+                                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                        let id = machine.clone();
+                                        cx.defer(move |cx| {
+                                            if matches!(word, "Settings" | "Update help") {
+                                                crate::settings::open_machine(id, cx);
+                                            } else {
+                                                crate::agents_win::open(Some(agent), Some(id), cx);
+                                            }
+                                        });
+                                    }))
+                            })),
+                    );
+                }
+            }
             let b = ui::seg_btn(&t, SharedString::from(format!("nm-{}", m.name)), m.name == self.machine, off)
+                .aria_label(format!("{} · {}", m.label, lacks.as_deref().unwrap_or(agent.name())))
                 .when_some(lacks, |b, why| b.opacity(0.6).tooltip(ui::tip_text(why)))
                 .min_w_0()
                 .h_auto()
                 .min_h(px(26.))
                 .py(px(3.))
-                .child(div().flex_none().size(px(6.)).rounded_full().bg(t.machine(m.lamp())))
+                .child(ui::machine_icon(&m.name, 15., t.machine(m.lamp())))
                 .child(ui::wrap(m.label.clone()).max_w(px(200.)).line_height(relative(1.25)));
             machines = machines.child(if off {
                 b.into_any_element()
@@ -2964,6 +3005,7 @@ impl Render for NewSheet {
             .gap(px(14.))
             .children(self.agent_row(&t, cx).map(|row| Self::field(&t, "Agent", row)))
             .child(Self::field(&t, "Computer", machines).when(auto && !codex, |d| d.child(self.preview_line(&t, cx))))
+            .children(help)
             .children(self.agy_box(&t, cx).filter(|_| agy))
             .children(self.agy_model_field(&t, cx).filter(|_| agy))
             .children(self.codex_box(&t, cx))
@@ -3203,7 +3245,7 @@ impl Render for NewSheet {
                 div().flex().flex_wrap().items_center().gap(px(6.)).px(px(18.)).py(px(6.))
                     .children([("now", "Now"), ("on", "When online"), ("at", "At a time"),
                         ("five", "5-hour reset"), ("week", "Weekly reset")].into_iter().map(|(kind, title)| {
-                        ui::seg_btn(&t, kind, self.timing == kind, self.sending).child(title)
+                        ui::seg_btn(&t, kind, self.timing == kind, self.sending).aria_label(title).child(title)
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 if !s.sending { s.timing = kind; s.error = None; cx.notify(); }
                             }))
@@ -3212,7 +3254,7 @@ impl Render for NewSheet {
                     .when(self.timing != "now" && self.is_auto(), |d| d.child("Choose a computer."))
             ))
             .when(!self.sending && self.app.read(cx).settings.pending_queue.is_some(), |d| d.child(
-                div().flex().items_center().gap(px(8.)).px(px(18.))
+                div().flex().flex_wrap().items_center().gap(px(8.)).px(px(18.))
                     .child("Check Starts later. Sending again may start two chats.")
                     .child(ui::seg_btn(&t, "queue-ack", false, false).child("Allow another start")
                         .on_click(cx.listener(|s, _, _, cx| {
@@ -3231,6 +3273,7 @@ impl Render for NewSheet {
                     .pr(px(14.))
                     .pl(px(22.))
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(10.))
                     .border_t_1()
@@ -3238,7 +3281,7 @@ impl Render for NewSheet {
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(220.))
                             .flex()
                             .flex_col()
                             .gap(px(4.))
@@ -3249,7 +3292,7 @@ impl Render for NewSheet {
                                     .gap(px(6.))
                                     .min_w_0()
                                     .child(
-                                        ui::wrap(topic)
+                                        ui::line(topic)
                                             .text_size(px(13.))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(t.ink),
@@ -3397,7 +3440,7 @@ mod tests {
     }
 }
 
-fn queue_rule(kind: &str, time: &str) -> Option<serde_json::Value> {
+pub(crate) fn queue_rule(kind: &str, time: &str) -> Option<serde_json::Value> {
     use serde_json::json;
     match kind {
         "on" => Some(json!({"kind":"on"})),

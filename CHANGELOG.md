@@ -3,6 +3,47 @@
 Every user-visible change in each version of Switchboard, newest first. The app shows the same notes in
 About > What's new. Downloads are on the [releases page](https://github.com/nicglazkov/switchboard/releases).
 
+## 0.9.39 (2026-12-27)
+
+### Added
+
+- Send one message with another model or effort. The chat goes back to its usual choice after the reply.
+- Prepare can copy a project to another computer and run its setup commands with one approval.
+- Open a waiting task to see which chat sent it and what it needs to start.
+- Separate several project copies at once and see why Switchboard grouped them.
+- The board can list your work by project. Rows show each computer's kind, offline sub-chats and questions from any computer.
+- Sent by chats lists every task your chats sent, with who sent it and a Stop button. Change start moves waiting work to another time.
+- New chat says why a computer can't be picked and links to the setting or setup that fixes it.
+- iPhone: pick many photos and files at once. Each one shows its progress, and you can cancel it or try again.
+- iPhone: set how many sub-chats may work at once in Settings, Sub-chats. No limit is one of the choices.
+
+### Changed
+
+- Codex chats show their messages, tool activity and changed files in the Chat view, and History can filter them.
+- Sleeping chats are marked in the list of chats that need you.
+- Every chat shows the icon of its agent. The separate icon for each chat is gone.
+- The usage panel has a new layout. An account you use on several computers has one row when Switchboard can confirm it's the same one.
+- Cards on the board are as tall as what they say. Files, Accounts, New chat and Settings fit a narrow window.
+- iPhone: Graphite and Harbor are at the top of Settings, with the other colors below them.
+- iPhone: clearer wording, larger touch areas and one style across all pages.
+- iPhone: starting the app, opening a chat and changing pages take less time.
+- iPhone: more pages follow your text size.
+- iPhone: tables, code and long rows no longer cut off without a hint, and buttons on schedules and activity take less space.
+
+### Fixed
+
+- A busy computer that answers late now says it's slow to answer. It used to show as offline.
+- An update on Windows no longer stops with "Access is denied".
+- Restarting the server while a message was on its way could deliver it twice.
+- Stopping a first install removes what it added and leaves other programs and files alone.
+- One chat that couldn't be read no longer hides the other chats on that computer.
+- Search finds matches behind hidden chats and keeps working when the disk is full.
+- A changed clock or a restart no longer makes Switchboard lose track of a running Codex chat.
+- Pairing a different computer under an old name no longer keeps the old computer's permissions.
+- macOS: the app in the zip download is signed and checked by Apple, like the other download.
+- iPhone: a new chat starts without a file attached, and a typed answer goes only to the question you see.
+- iPhone: messages send from the chat page again, voice no longer pauses itself, and an open terminal keeps its size.
+
 ## 0.9.38 (2026-12-27)
 
 ### Added
@@ -21,7 +62,7 @@ About > What's new. Downloads are on the [releases page](https://github.com/nicg
 - Codex chats started through Switchboard can use its tools to check usage, start sub-chats and send work to other computers.
 - Windows: run Codex in a terminal you can reopen after closing the app. Signing out of Windows ends the running chat.
 - Windows: manage a home computer from Server settings, including updates and whether the server starts at sign-in.
-- Linux: install the desktop app and its menu entry from a Debian package on Intel, AMD or ARM64 computers.
+- Linux: install the desktop app and its menu entry from a Debian package on Intel and AMD computers.
 - Ask a computer to stay awake while plugged in when chats are working or it runs the server. This uses more energy and is off by default.
 - Pick an icon for each chat. Keep alerts on after closing the window to see how many chats need you in the menu bar or system tray.
 - Choose a season for the app and harbor, or follow the date. Automatic uses your choice of hemisphere without asking for your location.

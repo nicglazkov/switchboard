@@ -349,6 +349,20 @@ class SelfUpdateTest(unittest.TestCase):
             s, _ = self.update(Path(d), body, hashlib.sha256(body).hexdigest(), key=other, args=('--key', KEY))
             self.assertTrue(s['ok'], s)
 
+    @unittest.skipIf(os.name == 'nt', NOT_THERE)
+    def test_old_signed_bridge_then_new_signature(self):
+        body = kit_bytes()
+        sha = hashlib.sha256(body).hexdigest()
+        manifest = json.dumps({'version': '0.8.11', 'files': {'server': {'sha256': sha}}}).encode()
+        new = base64.b64encode(keypair(b'x' * 32)[2]).decode()
+        sig = base64.b64encode(sign(b'x' * 32, manifest))
+        with TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            self.assertFalse(self.update(d, body, sha, manifest, sig)[0]['ok'])
+            self.assertTrue(self.update(d, body, sha, manifest)[0]['ok'])
+            self.assertTrue(self.update(d, body, sha, manifest, sig, args=('--key', new))[0]['ok'])
+            self.assertFalse(self.update(d, body, sha, manifest, key=new)[0]['ok'])
+
     def test_the_copy_finds_its_signature_check_with_nothing_on_the_path(self):
         # as the server runs it: python3 -I, from a copy in the state folder
         with TemporaryDirectory() as d:

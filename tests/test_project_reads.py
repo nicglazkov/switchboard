@@ -273,6 +273,24 @@ class LinksOutTest(Base):
             with mock.patch.object(os, 'readlink', lambda p, *a, **k: to if str(p).endswith('odd') else real(p, *a, **k)):
                 self.assertIsNone(self.sb._follow(self.repo, 'odd/x'), to)
 
+    def test_windows_drive_root_symlink_is_followed_only_when_marked_relative(self):
+        # Reparse buffer binary layout: tag (0..4) + 12 bytes + flags (16..20)
+        rel_symlink = (0xA000000C).to_bytes(4, 'little') + bytes(12) + (1).to_bytes(4, 'little')
+        abs_symlink = (0xA000000C).to_bytes(4, 'little') + bytes(12) + (0).to_bytes(4, 'little')
+        junction = (0xA0000003).to_bytes(4, 'little') + bytes(12) + (1).to_bytes(4, 'little')
+        self.assertTrue(self.sb._win_reparse_relative(rel_symlink))
+        self.assertFalse(self.sb._win_reparse_relative(abs_symlink))
+        self.assertFalse(self.sb._win_reparse_relative(junction))
+        self.assertFalse(self.sb._win_reparse_relative(rel_symlink[:16]))
+
+        real = os.readlink
+        link_p = self.repo / 'CLAUDE.md'
+        with mock.patch.object(os, 'readlink', lambda p, *a, **k: r'\Users\you\shared\CLAUDE.md' if Path(p) == link_p else real(p, *a, **k)):
+            with mock.patch.object(self.sb, '_win_symlink_relative', lambda p: True):
+                self.assertIsNotNone(self.sb._follow(self.repo, 'CLAUDE.md'))
+            with mock.patch.object(self.sb, '_win_symlink_relative', lambda p: False):
+                self.assertIsNone(self.sb._follow(self.repo, 'CLAUDE.md'))
+
     def test_importing_an_mcp_server_looks_at_no_other_computer(self):
         self.link('app/far')
         (self.away / 'run.py').write_text('print(1)')
@@ -327,6 +345,33 @@ class LinksOutTest(Base):
         self.assertIn('mine', [x['folder'] for x in self.sb.list_folders(0)])
         self.assertIn('mine', self.sb._repos(self.root, 30))
         self.assertEqual(self.sb._git_branch(str(self.root / 'wt')), 'main')
+
+    def test_mac_git_branch_never_reads_documents_unless_already_allowed(self):
+        docs = self.home / 'Documents'
+        repo_git = docs / 'work' / '.git' / 'worktrees' / 'wt'
+        repo_git.mkdir(parents=True)
+        (repo_git / 'HEAD').write_text('ref: refs/heads/feat\n')
+        (self.repo / '.git').write_text(f'gitdir: {repo_git}\n')
+        opened, real_open = [], os.open
+
+        def spy_open(p, *a, **k):
+            opened.append(os.path.abspath(p))
+            return real_open(p, *a, **k)
+
+        with mock.patch.object(self.sb, 'IS_MAC', True):
+            with mock.patch.object(os, 'open', spy_open):
+                self.assertIsNone(self.sb._git_branch(str(self.repo)))
+            self.assertEqual([p for p in opened if str(docs) in p], [], 'must not open anything inside Documents')
+
+            # A worktree already inside Documents shows its branch (same area).
+            wt_in_docs = docs / 'wt'
+            wt_in_docs.mkdir()
+            (wt_in_docs / '.git').write_text(f'gitdir: {repo_git}\n')
+            self.assertEqual(self.sb._git_branch(str(wt_in_docs)), 'feat')
+
+            # When Switchboard's root itself is in Documents, worktrees pointing there also work.
+            with mock.patch.dict(os.environ, {'SB_ROOT': str(docs)}):
+                self.assertEqual(self.sb._git_branch(str(self.repo)), 'feat')
 
 
 if __name__ == '__main__':

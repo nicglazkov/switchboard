@@ -158,17 +158,17 @@ pub fn live(s: &Session, now: f64, link: bool, last_out: Option<f64>) -> Live {
         _ => String::new(),
     };
     let word = if hint {
-        "Working"
+        crate::chat_states::RUN
     } else {
         match kind {
-            LiveKind::Held => "Held",
-            LiveKind::Wait => "Needs you",
-            LiveKind::Parked => "Parked",
-            LiveKind::Run => "Working",
-            LiveKind::Stall => "Stalled",
-            LiveKind::Warm => "Warm",
-            LiveKind::Cold => "Cold",
-            LiveKind::Idle => "Quiet",
+            LiveKind::Held => crate::chat_states::HELD,
+            LiveKind::Wait => crate::chat_states::NEED,
+            LiveKind::Parked => crate::chat_states::PARKED,
+            LiveKind::Run => crate::chat_states::RUN,
+            LiveKind::Stall => crate::chat_states::STALL,
+            LiveKind::Warm => crate::chat_states::WARM,
+            LiveKind::Cold => crate::chat_states::COLD,
+            LiveKind::Idle => crate::chat_states::IDLE,
         }
     };
     let detail = match (&stale, kind) {
@@ -207,16 +207,22 @@ pub fn live(s: &Session, now: f64, link: bool, last_out: Option<f64>) -> Live {
         Cache::Unknown if !s.is_claude() => None,
         Cache::Warm => Some(CacheTag {
             kind: LiveKind::Warm,
-            word: "Warm",
+            word: crate::chat_states::WARM,
             detail: if stale.is_some() { String::new() } else { clock(left) },
             urgent: left > 0 && left <= 60,
         }),
-        Cache::Cold if busy => {
-            Some(CacheTag { kind: LiveKind::Warm, word: "Warm", detail: String::new(), urgent: false })
-        }
-        Cache::Cold => {
-            Some(CacheTag { kind: LiveKind::Cold, word: "Cold", detail: format!("re-reads {k}"), urgent: false })
-        }
+        Cache::Cold if busy => Some(CacheTag {
+            kind: LiveKind::Warm,
+            word: crate::chat_states::WARM,
+            detail: String::new(),
+            urgent: false,
+        }),
+        Cache::Cold => Some(CacheTag {
+            kind: LiveKind::Cold,
+            word: crate::chat_states::COLD,
+            detail: format!("re-reads {k}"),
+            urgent: false,
+        }),
         Cache::Unknown => {
             Some(CacheTag { kind: LiveKind::Idle, word: "Cache ?", detail: String::new(), urgent: false })
         }

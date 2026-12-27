@@ -126,6 +126,7 @@ pub struct Asleep {
     pub sid: String,
     pub title: String,
     pub label: String,
+    pub agent: Option<String>,
 }
 
 /// The open tabs, and the chats with something typed and not sent. The second goes along also when it's empty: it
@@ -410,8 +411,6 @@ pub fn find_shells(cx: &mut App) {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Settings {
-    #[serde(default)]
-    pub hide_chat_icons: bool,
     #[serde(default)]
     pub background_alerts: bool,
     #[serde(default)]
@@ -977,6 +976,7 @@ pub struct AppState {
     pub move_ask: Option<MoveAsk>,
     /// v2: the New sheet's memory (last used, presets) and the flags the server passes; fetched when the sheet opens.
     pub prefs: Option<ApiPrefs>,
+    pub prefs_failed: bool,
     /// The models the machines' Claude Code takes (GET /api/models), read with the prefs; None from an older server.
     pub models: Option<sb_core::api::ApiModels>,
     /// v2: the session browser's window, while it is open.
@@ -1157,7 +1157,16 @@ pub fn open_flags_in_board(key: String, cx: &mut App) {
 
 fn remember_os(snap: &Snapshot) {
     crate::ui::set_machine_os(
-        snap.machines.iter().map(|m| (m.name.clone(), m.os.clone().unwrap_or_default())).collect(),
+        snap.machines
+            .iter()
+            .map(|m| {
+                (
+                    m.name.clone(),
+                    m.os.clone().unwrap_or_default(),
+                    sb_core::model::computer_icon(m.form.as_deref(), m.os.as_deref()),
+                )
+            })
+            .collect(),
     );
 }
 
@@ -1281,6 +1290,7 @@ impl AppState {
                 trust_ask: None,
                 move_ask: None,
                 prefs: None,
+                prefs_failed: false,
                 models: None,
                 browser_win: None,
                 files_win: None,
@@ -1569,9 +1579,6 @@ impl AppState {
                 let settled = before != self.before;
                 self.before = before;
                 self.snap = snap;
-                if !self.settings.hide_chat_icons {
-                    crate::provider_icons::projects(&self.snap, cx);
-                }
                 self.settle_sign_ins();
                 self.settle_starts();
                 self.settle_limits();
@@ -3312,13 +3319,17 @@ impl AppState {
 
     /// Every account for the top-right usage chip and its panel: Claude, Codex, Silk Compute, plus any enabled
     /// Antigravity, OpenCode and GitHub Copilot rows installed on the computers.
-    pub fn accounts_all(&self) -> Vec<sb_core::accounts::Account> {
-        let mut all = self.accounts();
+    pub fn usage_groups(&self) -> Vec<sb_core::accounts::UsageGroup> {
         let enabled = |agent: sb_core::accounts::Agent| {
             self.acp_chats(agent).unwrap_or_else(|| self.snap.machines.iter().any(|m| m.acp(agent).is_some()))
         };
-        all.extend(sb_core::accounts::acp_rows(&self.snap.machines, enabled, Self::now()));
-        all
+        let src = sb_core::accounts::Sources {
+            machines: &self.snap.machines,
+            listed: self.accounts_list.as_ref(),
+            plan: &self.snap.plan,
+            default_usage: self.usage.as_ref().and_then(|u| u.account.as_ref()),
+        };
+        sb_core::accounts::usage_groups(&src, enabled, Self::now())
     }
 
     /// What a chat of the board runs on: whose icon it shows.
@@ -3942,8 +3953,12 @@ impl AppState {
                             LookStep::Keep => {}
                         }
                         st.prefs = Some(p);
+                        st.prefs_failed = false;
                     }
-                    Err(e) => log::info!("prefs: {e}"),
+                    Err(e) => {
+                        st.prefs_failed = st.prefs.is_none();
+                        log::info!("prefs: {e}");
+                    }
                 }
                 done(st, cx);
                 cx.notify();
@@ -5033,7 +5048,7 @@ impl AppState {
         done: impl FnOnce(Result<Option<String>, String>, &mut App) + 'static,
         cx: &mut Context<Self>,
     ) {
-        let Asleep { machine, sid, title, label } = chat;
+        let Asleep { machine, sid, title, label, .. } = chat;
         let key = format!("{machine}:{sid}");
         let (topic, tag) = names::split(&title);
         let (verb, kind, name) = match way {

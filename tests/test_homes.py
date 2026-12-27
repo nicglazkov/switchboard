@@ -37,6 +37,16 @@ class Homes(unittest.TestCase):
                 patch.object(sb.subprocess, 'check_output', side_effect=OSError):
             self.assertFalse(sb.external_power())
 
+    def test_inhibitor_that_exits_does_not_report_held(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sb, 'IS_WIN', False), \
+                patch.object(sb, 'paths', return_value={'state': Path(tmp)}), \
+                patch.object(sb, '_jdict', side_effect=[{'until': 80}, {}]), \
+                patch.object(sb.time, 'time', return_value=10), patch.object(sb.time, 'sleep'), \
+                patch.object(sb, 'external_power', return_value=True), patch.object(sb.subprocess, 'Popen') as launch:
+            launch.return_value.poll.return_value = 1
+            sb.awake_worker()
+            self.assertEqual(json.loads((Path(tmp) / 'awake_status.json').read_text())['state'], 'unavailable')
+
     def test_unplugging_releases_linux_inhibitor(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp, PATH=tmp), \
                 patch.object(sb, 'IS_WIN', False), patch.object(sb.sys, 'platform', 'linux'), \
@@ -45,11 +55,30 @@ class Homes(unittest.TestCase):
                 patch.object(sb.time, 'time', return_value=10), patch.object(sb.time, 'sleep'), \
                 patch.object(sb, 'external_power', side_effect=[True, False]), \
                 patch.object(sb.subprocess, 'Popen') as launch:
+            launch.return_value.poll.return_value = None
             sb.awake_worker()
             launch.assert_called_once()
             self.assertEqual(launch.call_args.args[0][0], 'systemd-inhibit')
             launch.return_value.stdin.close.assert_called_once()
             launch.return_value.terminate.assert_called_once()
+
+    def test_awake_worker_reports_unavailable_when_inhibitor_missing_and_held_when_started(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp, PATH=tmp), \
+                patch.object(sb, 'IS_WIN', False), patch.object(sb.sys, 'platform', 'linux'), \
+                patch.object(sb, 'paths', return_value={'state': Path(tmp)}), \
+                patch.object(sb, '_jdict', side_effect=[{'until': 80}, {}]), \
+                patch.object(sb.time, 'time', return_value=10), patch.object(sb.time, 'sleep'), \
+                patch.object(sb, 'external_power', return_value=True), \
+                patch.object(sb.subprocess, 'Popen', side_effect=FileNotFoundError('no systemd-inhibit')):
+            sb.awake_worker()
+            status = json.loads((Path(tmp) / 'awake_status.json').read_text(encoding='utf-8'))
+            self.assertEqual(status['state'], 'unavailable')
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp, PATH=tmp), \
+                patch.object(sb, 'paths', return_value={'state': Path(tmp)}):
+            (Path(tmp) / 'awake_status.json').write_text(json.dumps({'state': 'held', 'at': 100.0}), encoding='utf-8')
+            self.assertEqual(sb.awake_status(now=150.0), {'state': 'held', 'at': 100.0})
+            self.assertIsNone(sb.awake_status(now=300.0))
 
     def test_scope_attaches_only_self_and_failure_is_quiet(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp, PATH=tmp), \

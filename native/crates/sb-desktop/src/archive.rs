@@ -104,8 +104,12 @@ impl BoardView {
                         .map(|(k, lamp, runs, topic, meta)| {
                             let on = sel.as_deref() == Some(k.as_str());
                             let kk = k.clone();
-                            div()
-                                .id(SharedString::from(format!("arc-{k}")))
+                            ui::focusable_flat(div().id(SharedString::from(format!("arc-{k}"))), &t)
+                                .role(gpui::Role::Button)
+                                .aria_selected(on)
+                                .aria_label(topic.clone())
+                                .tooltip(ui::tip_text(topic.clone()))
+                                .active(|d| d.opacity(0.8))
                                 .h(px(40.))
                                 .px(px(10.))
                                 .flex()
@@ -196,6 +200,7 @@ impl BoardView {
                     )
                     .child(
                         ui::icon_btn(&t, "arc-close", "x", 26.)
+                            .aria_label("Close archive")
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.close_overlay(window, cx))),
                     ),
             )

@@ -358,11 +358,20 @@ pub struct ListNotes {
     pub removing: Vec<String>,
     /// Nobody has looked at the list since the home computer was brought back from a backup.
     pub check: bool,
+    /// Another computer (e.g. a trial restore) claims to be home and can't be reached (#572).
+    pub claimed: Option<String>,
 }
 
 impl ListNotes {
     pub fn read(v: &Value) -> ListNotes {
-        ListNotes { removing: read_removing(v), check: v.get("check").and_then(Value::as_bool) == Some(true) }
+        let claimed = v
+            .get("claimed")
+            .and_then(|c| c.get("line"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        ListNotes { removing: read_removing(v), check: v.get("check").and_then(Value::as_bool) == Some(true), claimed }
     }
 
     /// The lines under Devices.
@@ -2139,6 +2148,11 @@ mod tests {
         assert!(ListNotes::read(&json!({"devices": [], "check": "yes"})).lines().is_empty());
         let both = ListNotes::read(&json!({"devices": [], "check": true, "removing": ["Laptop"]})).lines();
         assert!(both.len() == 2 && both[0] == CHECK_LINE && both[1].starts_with("Access revoked."));
+        let claimed = ListNotes::read(
+            &json!({"devices": [], "claimed": {"restored": 1700000000, "line": "Another computer claims home."}}),
+        );
+        assert_eq!(claimed.claimed.as_deref(), Some("Another computer claims home."));
+        assert_eq!(ListNotes::read(&json!({"devices": [], "claimed": {"line": " "}})).claimed, None);
     }
 
     #[test]

@@ -255,6 +255,9 @@ pub struct ApiItem {
     pub patch: Vec<(String, i64, i64, String)>,
     #[serde(default, alias = "patchLeft", deserialize_with = "lenient_opt")]
     pub patch_left: Option<usize>,
+    /// Set during normalization when this result holds a code change diff (`patch`, `add`, or `cut`).
+    #[serde(skip)]
+    pub has_diff: bool,
     #[serde(default, deserialize_with = "lenient_opt")]
     pub add: Option<usize>,
     #[serde(default, deserialize_with = "lenient_opt")]
@@ -300,6 +303,7 @@ impl ApiItem {
             self.details.push_str(&format!("{}\n{}\n", q.q, q.options.join(" / ")));
         }
         if !self.patch.is_empty() || self.patch_left.is_some() || self.add.is_some() || self.cut.is_some() {
+            self.has_diff = true;
             let out = self.out.get_or_insert_with(String::new);
             if !out.is_empty() {
                 out.push('\n');
@@ -584,6 +588,9 @@ pub enum Row<'a> {
         what: &'a str,
         cmd: Option<&'a str>,
         out: Option<&'a str>,
+        add: Option<usize>,
+        cut: Option<usize>,
+        has_diff: bool,
         state: ToolState,
     },
     Note {
@@ -591,6 +598,8 @@ pub enum Row<'a> {
         sign_in: bool,
         /// Answering that agent's questions is off for that computer: its page in Settings has the switch.
         answers: bool,
+        /// True when the note marks where the chat's model or effort changed (#176).
+        model_change: bool,
     },
 }
 
@@ -833,11 +842,15 @@ impl Page {
                     text,
                     sign_in: code("sign_in"),
                     answers: Agent::ACP.iter().any(|a| code(a.answers())),
+                    model_change: i.what.as_deref() == Some("model"),
                 })
             }
-            // (this one comes with no words of its own)
+            // (these come with no words of their own)
             ("note", None) if i.what.as_deref() == Some("stopped") => {
-                Some(Row::Note { text: "Stopped.", sign_in: false, answers: false })
+                Some(Row::Note { text: "Stopped.", sign_in: false, answers: false, model_change: false })
+            }
+            ("note", None) if i.what.as_deref() == Some("compacted") => {
+                Some(Row::Note { text: "Conversation compacted.", sign_in: false, answers: false, model_change: false })
             }
             ("tool", _) => {
                 let res = i.id.as_deref().and_then(|id| self.results.get(id).map(|n| &self.items[*n]));
@@ -855,6 +868,9 @@ impl Page {
                     what: what.map_or("a tool", |s| s.as_str()),
                     cmd: i.cmd.as_deref().or(Some(i.details.as_str())).filter(|c| !c.trim().is_empty()),
                     out: res.and_then(|r| r.out.as_deref()).filter(|o| !o.trim().is_empty()),
+                    add: res.and_then(|r| r.add),
+                    cut: res.and_then(|r| r.cut),
+                    has_diff: res.is_some_and(|r| r.has_diff),
                     state,
                 })
             }
@@ -1139,11 +1155,24 @@ mod tests {
         p.take(None, slice(all));
         let rows = p.rows();
         assert_eq!(rows.len(), 4);
-        assert_eq!(rows[3], Row::Note { text: "Stopped.", sign_in: false, answers: false });
+        assert_eq!(rows[3], Row::Note { text: "Stopped.", sign_in: false, answers: false, model_change: false });
         let (verb, what, state) = ("Ran", "List files", ToolState::Done);
         let Row::Tool { id: rows_id, .. } = rows[0] else { panic!() };
         assert!(rows_id.is_some());
-        assert_eq!(rows[0], Row::Tool { id: rows_id, verb, what, cmd: Some("ls"), out: Some("notes.txt"), state });
+        assert_eq!(
+            rows[0],
+            Row::Tool {
+                id: rows_id,
+                verb,
+                what,
+                cmd: Some("ls"),
+                out: Some("notes.txt"),
+                add: None,
+                cut: None,
+                has_diff: false,
+                state,
+            }
+        );
         assert!(matches!(rows[1], Row::Tool { state: ToolState::Failed, .. }));
         assert!(matches!(rows[2], Row::Tool { state: ToolState::Going, what: "notes.txt", .. }));
         p.working = false;
@@ -1214,5 +1243,56 @@ mod tests {
         );
         assert_eq!(a(serde_json::json!({"state": "unknown", "why": "Run agy once."})).unwrap(), "Run agy once.");
         assert!(a(serde_json::json!({"state": "later"})).is_some() && a(serde_json::json!({})).is_some());
+    }
+
+    #[test]
+    fn codex_tools_and_code_changes_surface_diff_counts_and_compacted_note() {
+        let mut p = Page::default();
+        p.take(
+            None,
+            slice(serde_json::json!({
+                "items": [
+                    {"k": "tool", "id": "p1", "o": 10, "verb": "Edited", "path": "src/app.py"},
+                    {"k": "result", "id": "p1", "o": 20, "add": 3, "cut": 1, "patch": [["d", 5, 0, "old()"], ["a", 0, 5, "new()"]]},
+                    {"k": "note", "id": "30.0", "o": 30, "what": "compacted"}
+                ],
+                "start": 0,
+                "end": 100
+            })),
+        );
+        let rows = p.rows();
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(
+            rows[0],
+            Row::Tool {
+                verb: "Edited",
+                what: "src/app.py",
+                add: Some(3),
+                cut: Some(1),
+                has_diff: true,
+                state: ToolState::Done,
+                ..
+            }
+        ));
+        assert!(matches!(rows[1], Row::Note { text: "Conversation compacted.", model_change: false, .. }));
+    }
+
+    #[test]
+    fn model_change_note_is_marked_for_chat_page_divider() {
+        let mut p = Page::default();
+        p.take(
+            None,
+            slice(serde_json::json!({
+                "items": [
+                    {"k": "user", "id": "1.0", "o": 1, "text": "Hi"},
+                    {"k": "note", "id": "2.0", "o": 2, "what": "model", "text": "Model changed to opus (high)."}
+                ],
+                "start": 0,
+                "end": 50
+            })),
+        );
+        let rows = p.rows();
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(rows[1], Row::Note { text: "Model changed to opus (high).", model_change: true, .. }));
     }
 }

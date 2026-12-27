@@ -520,7 +520,11 @@ fn codex(m: &Machine, accts: &[Account]) -> Option<Usable> {
     if all.iter().any(|(_, s)| s.ok()) {
         return Some((None, None));
     }
-    let missing = m.agent_setup.as_ref().and_then(|s| s.get(Agent::Codex.key())).and_then(|c| c.action());
+    let setup = m.agent_setup.as_ref().and_then(|s| s.get(Agent::Codex.key()));
+    if let Some(s) = setup.filter(|s| s.slow()) {
+        return Some((Some(format!("Codex on {}: {}", m.label, s.line())), None));
+    }
+    let missing = setup.and_then(|c| c.action());
     let installs = matches!(missing, Some((setup::Op::Install, _)));
     if installs || all.iter().any(|(_, s)| **s == State::NotInstalled) {
         let fix = installs.then_some(Fix::Install);
@@ -639,6 +643,16 @@ mod tests {
             let g = on(&s, "a1").into_iter().find(|g| g.agent == Agent::Codex).unwrap();
             assert!(g.fix.is_none() && g.models.is_empty() && g.why.is_some_and(|w| w.contains("Windows")));
         }
+    }
+
+    #[test]
+    fn unseen_codex_is_not_called_missing_in_handover() {
+        let s = studio(serde_json::json!({"agent_setup": {"codex": {
+            "state": "unknown", "why": "Can't tell whether Codex is on this computer. Check again.",
+            "version": null, "action": "install", "command": "get codex"}}}));
+        let g = on(&s, "a1").into_iter().find(|g| g.agent == Agent::Codex).unwrap();
+        assert!(g.fix.is_none(), "{g:?}");
+        assert!(g.why.as_deref().is_some_and(|w| w.contains("Can't tell") && !w.contains("Install")), "{g:?}");
     }
 
     #[test]

@@ -47,7 +47,7 @@ class Box(Fake):
                 raise self.no_report
             if self.no_report:
                 return {'ok': False, 'error': self.no_report}
-            return {'ok': True, 'text': self.report, **self.said} if req['sid'] == CHILD else {'ok': False, 'error': 'session not found on this machine'}
+            return {'ok': True, 'text': self.report, **self.said} if req['sid'] == CHILD else {'ok': False, 'error': 'session not found on this computer'}
         if req['verb'] == 'job':
             with self.lock:
                 self.calls.append((name, req))
@@ -447,8 +447,8 @@ class DispatchServer(unittest.TestCase):
 
     def test_bad_requests(self):
         app = self.make()
-        for kw, msg in [({'task': ''}, 'The task is empty.'), ({'machine': 'mars'}, 'unknown machine'),
-                        ({'from': {'machine': 'x'}}, 'from.machine must be one of the machines'), ({'mode': 'turbo'}, 'unknown mode'),
+        for kw, msg in [({'task': ''}, 'The task is empty.'), ({'machine': 'mars'}, 'unknown computer'),
+                        ({'from': {'machine': 'x'}}, 'Choose a listed computer for from.machine.'), ({'mode': 'turbo'}, 'unknown mode'),
                         ({'from': {'machine': 'desk', 'sid': 'nope'}}, 'bad from.sid'), ({'task': 'x' * 20000}, 'too long')]:
             with self.assertRaises(server.HttpError) as e:
                 self.send(**kw)
@@ -830,7 +830,7 @@ class SlowServer(unittest.TestCase):
     def test_once_an_address_took_it_no_later_answer_says_it_was_not_delivered(self):
         sb = fresh_sb(tempfile.mkdtemp())
         silent, down = self.raw(None), 'http://127.0.0.1:1'
-        no = self.raw(self.http(400, b'{"ok": false, "error": "unknown machine"}'))
+        no = self.raw(self.http(400, b'{"ok": false, "error": "unknown computer"}'))
         for why, servers, maybe in (
                 ('silent, then a proxy with nothing behind it', (silent, self.raw(self.http(502))), True),
                 ('silent, then a refusal', (silent, no), True),

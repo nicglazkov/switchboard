@@ -618,14 +618,15 @@ impl ForYou {
         self.open && self.focus.contains_focused(window, cx) || self.line_focus.contains_focused(window, cx)
     }
 
+    /// Whether a chat's process is asleep and would need to be started before sending.
+    fn is_asleep(&self, key: &str, cx: &App) -> bool {
+        self.app.read(cx).snap.session(key).is_some_and(|s| !s.alive && !s.is_acp())
+    }
+
     /// Sends what was ticked and answered. A message starts a sleeping chat, so that one asks first; of several the
     /// first, and the others stay ready to send.
     pub(crate) fn send(&mut self, keys: &[String], window: &mut Window, cx: &mut Context<Self>) {
-        let sleeps = |k: &&String| {
-            let s = self.app.read(cx).snap.session(k);
-            s.is_some_and(|s| !s.alive && !s.is_acp())
-        };
-        let (asleep, up): (Vec<&String>, Vec<&String>) = keys.iter().partition(sleeps);
+        let (asleep, up): (Vec<&String>, Vec<&String>) = keys.iter().partition(|k| self.is_asleep(k, cx));
         self.todos.update(cx, |t, cx| up.into_iter().for_each(|k| t.send(k, cx)));
         if let Some(k) = asleep.first() {
             self.leave_line(window, cx);
@@ -716,7 +717,7 @@ impl ForYou {
         cx.notify();
     }
 
-    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !std::mem::take(&mut self.open) {
             return;
         }
@@ -1443,10 +1444,12 @@ impl ForYou {
 
     fn group_head(&self, t: &Theme, key: &str, at: usize, cx: &Context<Self>) -> AnyElement {
         let name = self.title(key, cx);
+        let asleep = self.is_asleep(key, cx);
+        let aria = if asleep { format!("Go to {name}, asleep") } else { format!("Go to {name}") };
         let id = format!("go:{key}");
         let (hover, k) = (t.hover, key.to_string());
         self.stop(ui::focusable_flat(div().id(SharedString::from(id.clone())), t), &id, Some(at), cx)
-            .aria_label(format!("Go to {name}"))
+            .aria_label(aria)
             .h(px(32.))
             .mt(px(4.))
             .mx(px(6.))
@@ -1457,7 +1460,21 @@ impl ForYou {
             .gap(px(6.))
             .cursor_pointer()
             .hover(move |d| d.bg(hover))
+            .active(|d| d.opacity(0.8))
             .child(ui::line(name).flex_1().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink2))
+            .when(asleep, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded(px(ui::R_CHIP))
+                        .bg(t.press)
+                        .text_size(px(11.))
+                        .text_color(t.dim)
+                        .child("Asleep"),
+                )
+            })
             .child(ui::icon("chev", 12., t.dim))
             .on_click(self.press(false, cx, move |this, window, cx| this.go_to(k.clone(), window, cx)))
             .into_any_element()
@@ -1766,6 +1783,7 @@ impl ForYou {
             .whitespace_nowrap()
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
+            .active(|d| d.opacity(0.8))
             .role(Role::Button)
             .aria_label(name.clone())
             .aria_expanded(open)
@@ -1935,6 +1953,7 @@ pub fn chip(t: &Theme, id: String, n: &Count, small: bool) -> Stateful<Div> {
         .whitespace_nowrap()
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
+        .active(|d| d.opacity(0.8))
         .child(badge(t, n, 12.))
         .child(todo::button(n, small))
 }
@@ -2425,5 +2444,27 @@ mod tests {
         assert_eq!((go(Some(4), -1, true), go(None, 1, true)), ("b".into(), "a".into()));
         assert_eq!(go(Some(3), isize::MIN / 2, true), "a");
         assert_eq!(next_stop(&[], None, 1, false), None);
+    }
+
+    #[gpui::test]
+    fn asleep_chat_is_marked_for_the_board_list(cx: &mut TestAppContext) {
+        let (f, _, cx) = page(three(), cx);
+        let app = f.read_with(cx, |f, _| f.app.clone());
+        app.update(cx, |a, cx| {
+            let raw = serde_json::json!({"machines": [{"name": "studio", "label": "Studio", "online": true,
+            "sessions": [
+                {"sid": "a1", "title": "Sleeping", "kind": "background", "status": "stopped"},
+                {"sid": "a2", "title": "Running", "kind": "background", "status": "idle"},
+                {"sid": "a3", "title": "Agy", "agent": "antigravity", "status": "stopped"}
+            ]}]});
+            a.snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), 1791782400.);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        f.read_with(cx, |f, cx| {
+            assert!(f.is_asleep("studio:a1", cx));
+            assert!(!f.is_asleep("studio:a2", cx));
+            assert!(!f.is_asleep("studio:a3", cx));
+        });
     }
 }

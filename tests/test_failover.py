@@ -317,6 +317,13 @@ class FailoverTests(unittest.TestCase):
         self.assertTrue(f['push_blocked_orig'])
         self.assertTrue(f['push_blocked_dst'])
 
+        # Reconnect without either computer's cached sessions.
+        self.fo = failover_mod.Failover(self.app, self.cfg_dir, FakeHttpError)
+        self.app.feat.failover = self.fo
+        self.assertTrue(self.fo.push_blocked_reason('laptop', sid=SID1))
+        self.assertTrue(self.fo.push_blocked_reason('studio', folder=dst_folder + '/./src'))
+        self.assertTrue(self.fo.push_blocked_reason('studio', sid=DST_SID))
+
         # Changes.open_pr is blocked on BOTH Laptop and Studio while unresolved!
         chg = changes_mod.Changes(self.app, self.cfg_dir, FakeHttpError, lambda: (lambda _: False))
         for m, s in (('laptop', SID1), ('studio', DST_SID)):

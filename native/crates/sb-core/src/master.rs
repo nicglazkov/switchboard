@@ -107,9 +107,40 @@ pub fn issue_pick(repo: &str, selection: &str, label: bool, comments: bool) -> R
     Ok(body)
 }
 
+pub fn picture_text(bytes: &[u8]) -> Option<String> {
+    use base64::Engine;
+    if bytes.len() > 192_000 || bytes.len() < 33 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    for n in [16, 20] {
+        if !(1..=4096).contains(&u32::from_be_bytes(bytes[n..n + 4].try_into().ok()?)) {
+            return None;
+        }
+    }
+    Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+pub fn picture_bytes(encoded: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    if encoded.len() > 256_000 {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
+    picture_text(&bytes)?;
+    Some(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_pictures_are_inline_and_bounded() {
+        let picture = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        assert_eq!(picture_text(&picture_bytes(picture).unwrap()).unwrap(), picture);
+        assert!(picture_bytes("file:///picture").is_none());
+        assert!(picture_text(&[0; 33]).is_none());
+    }
 
     #[test]
     fn no_limit_keeps_placement_and_total() {

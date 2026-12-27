@@ -1,5 +1,9 @@
 ## What this changes
 
+## Platform support
+
+<!-- For a feature change, update docs/platforms.md. Describe changes and gaps on Mac, Windows, Linux, iPhone and Android. List devices tried. Otherwise say why support stays the same. -->
+
 ## How you tested it
 
 - [ ] `python3 -m unittest discover -s tests -t .`

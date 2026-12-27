@@ -29,6 +29,11 @@ const TWICE_CHAT: &str =
     "The message may already have arrived. Check the chat first. Sending again could duplicate it.";
 
 pub struct Waiting {
+    sent_work: Vec<later::Dispatch>,
+    sent_epoch: u64,
+    sent_loading: bool,
+    sent_notice: Option<String>,
+    stopping: std::collections::HashSet<String>,
     app: Entity<AppState>,
     open: bool,
     focus: FocusHandle,
@@ -92,6 +97,7 @@ fn agent_label(agent: &str) -> &'static str {
 }
 
 struct Edit {
+    timing: Option<&'static str>,
     id: String,
     text: Entity<TextareaState>,
     /// It is on its way. The box goes once the server took it.
@@ -121,6 +127,11 @@ impl Waiting {
             cx.notify()
         });
         Waiting {
+            sent_work: Vec::new(),
+            sent_epoch: 0,
+            sent_loading: false,
+            sent_notice: None,
+            stopping: Default::default(),
             app,
             open: false,
             focus: cx.focus_handle(),
@@ -145,6 +156,9 @@ impl Waiting {
             self.before = window.focused(cx);
         }
         self.open = true;
+        self.sent_work.clear();
+        self.sent_notice = None;
+        self.read_sent(cx);
         self.focus.focus(window, cx);
         cx.notify();
     }
@@ -157,6 +171,63 @@ impl Waiting {
             }
             cx.notify();
         }
+    }
+
+    fn read_sent(&mut self, cx: &mut Context<Self>) {
+        self.sent_epoch += 1;
+        self.sent_loading = true;
+        let epoch = self.sent_epoch;
+        let core = self.app.read(cx).core.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { core.sent_work() }).await;
+            let _ = this.update(cx, |v, cx| {
+                if !v.open || epoch != v.sent_epoch {
+                    return;
+                }
+                v.sent_loading = false;
+                match result {
+                    Ok(list) => v.sent_work = list.tasks,
+                    Err(e) => v.sent_notice = Some(format!("Couldn't check sent tasks. {e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn stop_sent(&mut self, id: String, cx: &mut Context<Self>) {
+        if !self.sent_work.iter().any(|r| r.id == id && !r.stopping && r.can.iter().any(|c| c == "stop"))
+            || !self.stopping.insert(id.clone())
+        {
+            return;
+        }
+        self.sent_epoch += 1;
+        let core = self.app.read(cx).core.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let key = id.clone();
+            let result = cx.background_executor().spawn(async move { core.stop_sent_work(&key) }).await;
+            let _ = this.update(cx, |v, cx| {
+                v.stopping.remove(&id);
+                v.sent_notice = Some(match result {
+                    Ok(reply) => {
+                        if let Some(row) = v.sent_work.iter_mut().find(|r| r.id == id) {
+                            row.state = reply.state.clone();
+                            row.stopping = reply.stopping;
+                            row.can.clear();
+                        }
+                        format!("{}. {}", reply.status(), reply.note.as_deref().unwrap_or(""))
+                    }
+                    Err(e) => format!("Couldn't confirm the stop. {e}"),
+                });
+                if v.open {
+                    v.read_sent(cx);
+                }
+                v.app.update(cx, |app, cx| app.refresh(cx));
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn act(&mut self, body: serde_json::Value, cx: &mut Context<Self>) {
@@ -560,6 +631,8 @@ impl Waiting {
                     .text_size(px(12.))
                     .when(on, |d| d.bg(t.accent).text_color(t.on_accent))
                     .role(Role::Button)
+                    .aria_label(lbl.clone())
+                    .child(ui::machine_icon(&id_m, 14., if on { t.on_accent } else { t.dim }))
                     .child(lbl)
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         if let Some(c) = &mut this.creating {
@@ -946,6 +1019,7 @@ impl Waiting {
                     .items_center()
                     .gap(px(8.))
                     .child(ui::line(title.clone()).flex_1().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD))
+                    .child(ui::machine_icon(&sc.machine, 13., t.dim))
                     .child(ui::line(meta).flex_none().max_w(px(160.)).text_size(px(12.)).text_color(t.dim)),
             )
             .child(small(t, status_parts.join(" · ")))
@@ -1047,18 +1121,23 @@ impl Waiting {
             i.set_value(text, window, cx);
             i.focus(window, cx);
         });
-        self.edits.push(Edit { id, text: input, sent: false });
+        self.edits.push(Edit { id, text: input, timing: None, sent: false });
         cx.notify();
     }
 
     fn save(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(e) = self.edits.iter_mut().find(|e| e.id == id) else { return };
         let text = e.text.read(cx).value().trim().to_string();
-        if text.is_empty() {
-            return;
-        }
+        let body = if let Some(kind) = e.timing {
+            let Some(when) = crate::sheet::queue_rule(kind, &text) else { return };
+            serde_json::json!({"op":"change", "id":e.id, "when":when})
+        } else {
+            if text.is_empty() {
+                return;
+            }
+            serde_json::json!({"op":"change", "id":e.id, "prompt":text})
+        };
         e.sent = true;
-        let body = serde_json::json!({"op": "change", "id": e.id, "prompt": text});
         self.act(body, cx);
     }
 
@@ -1141,24 +1220,48 @@ impl Waiting {
             });
             acts.push(quiet("up", "Move up").on_click(go).into_any_element());
         }
-        let edit = self.edits.iter().find(|e| e.id == it.id && it.can_edit());
+        if it.can("move")
+            && let Some(body) = later::move_down(&app.snap.later, &it.id)
+        {
+            let go = press(cx, move |this, _: &ClickEvent, _, cx| this.act(body.clone(), cx));
+            acts.push(quiet("down", "Move down").on_click(go).into_any_element());
+        }
+        let edit = self
+            .edits
+            .iter()
+            .find(|e| e.id == it.id && if e.timing.is_some() { it.can_reschedule() } else { it.can_edit() });
+        if it.can_reschedule() && edit.is_none() {
+            let key = it.id.clone();
+            acts.push(
+                quiet("timing", "Change start")
+                    .on_click(press(cx, move |v, _, window, cx| {
+                        if v.edits.iter().any(|e| e.id == key) {
+                            return;
+                        }
+                        let text =
+                            cx.new(|cx| TextareaState::new(window, cx).placeholder("YYYY-MM-DD HH:MM").auto_grow(1, 1));
+                        cx.observe(&text, |_, _, cx| cx.notify()).detach();
+                        text.update(cx, |i, cx| i.focus(window, cx));
+                        v.edits.push(Edit { id: key.clone(), text, timing: Some("at"), sent: false });
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+        }
         if it.can_edit() && edit.is_none() {
             let i = it.clone();
             let go = press(cx, move |this, _: &ClickEvent, window, cx| this.write(&i, window, cx));
             acts.push(quiet("change", "Edit task").on_click(go).into_any_element());
         }
         if it.can("cancel") {
-            acts.push(quiet("cancel", "Cancel").on_click(op("cancel")).into_any_element());
+            acts.push(quiet("cancel", it.cancel_label()).on_click(op("cancel")).into_any_element());
         }
         if it.can("clear") {
             acts.push(quiet("clear", "Clear").on_click(op("clear")).into_any_element());
         }
         let place = it.folder.as_deref().map(fmt::last_seg).filter(|f| !f.is_empty());
         let meta = std::iter::once(it.on().to_string()).chain(place).collect::<Vec<_>>().join(", ");
-        let says = match it.by.as_deref() {
-            Some("claude") => format!("{} Another chat requested this task.", it.says()),
-            _ => it.says(),
-        };
+        let says = it.says_line();
         let ink = match it.state.as_str() {
             _ if it.wants_trust() => t.need,
             "unclear" => t.need,
@@ -1208,7 +1311,13 @@ impl Waiting {
 
     fn edit_box(&self, t: &Theme, e: &Edit, busy: bool, cx: &Context<Self>) -> AnyElement {
         let id = |what: &str| SharedString::from(format!("wt-{what}-{}", e.id));
-        let off = busy || e.text.read(cx).value().trim().is_empty();
+        let value = e.text.read(cx).value().to_string();
+        let off = busy
+            || match e.timing {
+                Some(kind) => crate::sheet::queue_rule(kind, value.trim()).is_none(),
+                None => value.trim().is_empty(),
+            };
+        let auto = self.app.read(cx).snap.later.iter().any(|i| i.id == e.id && i.machine == "auto");
         let (i, mine) = (e.id.clone(), e.id.clone());
         let no = press(cx, move |this, _: &ClickEvent, _, cx| {
             this.edits.retain(|e| e.id != i);
@@ -1219,19 +1328,45 @@ impl Waiting {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(
-                div()
-                    .px(px(9.))
-                    .py(px(7.))
-                    .rounded(px(ui::R_CTRL))
-                    .border_1()
-                    .border_color(t.line2)
-                    .bg(t.bg)
-                    .text_size(px(13.))
-                    .line_height(relative(1.45))
-                    .text_color(t.ink)
-                    .child(gpui_base::Textarea::new(&e.text)),
-            )
+            .when_some(e.timing, |d, timing| {
+                let mut choices = div().flex().flex_wrap().gap(px(4.));
+                for (kind, label) in
+                    [("at", "At a time"), ("on", "When online"), ("five", "5-hour reset"), ("week", "Weekly reset")]
+                {
+                    if auto && kind == "on" {
+                        continue;
+                    }
+                    let key = e.id.clone();
+                    choices = choices.child(
+                        ui::seg_btn(t, id(kind), timing == kind, busy).aria_label(label).child(label).on_click(press(
+                            cx,
+                            move |v, _, _, cx| {
+                                if let Some(edit) = v.edits.iter_mut().find(|item| item.id == key && !item.sent) {
+                                    edit.timing = Some(kind);
+                                    cx.notify();
+                                }
+                            },
+                        )),
+                    );
+                }
+                d.child(choices)
+                    .when(timing == "at", |d| d.child(small(t, "Choose a future local time within one year.")))
+            })
+            .when(e.timing.is_none() || e.timing == Some("at"), |d| {
+                d.child(
+                    div()
+                        .px(px(9.))
+                        .py(px(7.))
+                        .rounded(px(ui::R_CTRL))
+                        .border_1()
+                        .border_color(t.line2)
+                        .bg(t.bg)
+                        .text_size(px(13.))
+                        .line_height(relative(1.45))
+                        .text_color(t.ink)
+                        .child(gpui_base::Textarea::new(&e.text)),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -1270,7 +1405,8 @@ impl Waiting {
             } else {
                 crate::trust::words(&shown, false, it.on(), "start the chat")
             };
-            (w.title, w.body, w.yes)
+            let body = if it.unsure() { format!("{TWICE} {}", w.body) } else { w.body };
+            (w.title, body, w.yes)
         } else if it.chat.is_some() {
             ("Send this message again?".to_string(), TWICE_CHAT.to_string(), "Send again".to_string())
         } else {
@@ -1359,8 +1495,77 @@ impl Waiting {
                 rows.push(self.row(&t, it, up, n == 0, cx));
             }
         }
-        if rows.is_empty() {
-            rows.push(div().px(px(14.)).py(px(16.)).child(small(&t, "No scheduled tasks.")).into_any_element());
+        rows.push(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(14.))
+                .py(px(8.))
+                .child("Sent by chats")
+                .child(
+                    ui::line_btn(&t, "sent-refresh", 26.).aria_label("Refresh sent tasks").child("Refresh").on_click(
+                        press(cx, |v, _, _, cx| {
+                            v.sent_notice = None;
+                            v.read_sent(cx);
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .into_any_element(),
+        );
+        if let Some(message) = &self.sent_notice {
+            rows.push(small(&t, message.clone()).px(px(14.)).pb(px(14.)).into_any_element());
+        }
+        let mut any = false;
+        for task in self.sent_work.iter().filter(|r| r.visible(items)) {
+            any = true;
+            let id = task.id.clone();
+            let title = task.name.as_deref().filter(|n| !n.is_empty()).or(task.task.as_deref()).unwrap_or("Task");
+            let busy = self.stopping.contains(&id);
+            let status = if busy { "Stopping" } else { task.status() };
+            let place = task.label.as_deref().unwrap_or("Auto");
+            rows.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .border_t_1()
+                    .border_color(t.line)
+                    .child(
+                        ui::wrap(title.to_string())
+                            .text_size(px(13.5))
+                            .line_clamp(3)
+                            .text_ellipsis()
+                            .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(small(&t, format!("From {}", task.sender())))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(ui::machine_icon(task.machine.as_deref().unwrap_or("auto"), 14., t.dim))
+                            .child(small(&t, format!("{status} · {place}")).flex_1())
+                            .when(!busy && !task.stopping && task.can.iter().any(|op| op == "stop"), |d| {
+                                d.child(
+                                    ui::line_btn(&t, SharedString::from(format!("stop-{id}")), 28.)
+                                        .aria_label(format!("Stop {title}"))
+                                        .child("Stop")
+                                        .on_click(press(cx, move |v, _, _, cx| v.stop_sent(id.clone(), cx))),
+                                )
+                            }),
+                    )
+                    .children(task.note.clone().or_else(|| task.error.clone()).map(|line| small(&t, line)))
+                    .into_any_element(),
+            );
+        }
+        if self.sent_loading {
+            rows.push(small(&t, "Checking sent tasks…").px(px(14.)).pb(px(14.)).into_any_element());
+        } else if !any && self.sent_notice.is_none() {
+            rows.push(div().px(px(14.)).py(px(16.)).child(small(&t, "No other sent tasks.")).into_any_element());
         }
         let title = "Scheduled work";
         let mut shadow = t.drop();
@@ -1453,7 +1658,8 @@ impl Render for Waiting {
             let (asks, edit) = (self.asks.as_deref() == Some(i.id.as_str()), self.edits.iter().any(|e| e.id == i.id));
             format!("{} {} {asks} {edit} {} {}", i.id, i.state, i.can.join(" "), i.says())
         });
-        let rows: Vec<String> = rows.chain([self.open.to_string()]).collect();
+        let sent = self.sent_work.iter().map(|r| format!("{} {} {}", r.id, r.state, r.stopping));
+        let rows: Vec<String> = rows.chain(sent).chain([self.open.to_string()]).collect();
         self.quiet.see(rows);
         let snap = &self.app.read(cx).snap;
         let items = &snap.later;

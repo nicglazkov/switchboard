@@ -165,12 +165,14 @@ impl BoardView {
             .child(
                 ui::wrap(title).flex_1().min_w_0().text_size(px(13.)).font_weight(FontWeight::BOLD).text_color(t.ink),
             )
-            .child(ui::icon_btn(&t, "optional-x", "x", 24.).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.app.update(cx, |s, cx| match s.optional.got.as_ref().is_some_and(|g| g.ask.is_some()) {
-                    true => s.close_optional(cx),
-                    false => s.save_optional(|core| core.seen_options(), true, cx),
-                });
-            })));
+            .child(ui::icon_btn(&t, "optional-x", "x", 24.).aria_label("Dismiss").on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    this.app.update(cx, |s, cx| match s.optional.got.as_ref().is_some_and(|g| g.ask.is_some()) {
+                        true => s.close_optional(cx),
+                        false => s.save_optional(|core| core.seen_options(), true, cx),
+                    });
+                },
+            )));
         let mut card = div()
             .id("optional-card")
             .relative()

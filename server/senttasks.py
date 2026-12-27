@@ -98,7 +98,8 @@ class Sent:
 
     def _row(self, did, rec, chats):
         state, now = rec.get('state'), self.app.clock()
-        out = {'id': did, 'state': state, 'machine': rec['machine'], 'label': self.app._label(rec['machine']), 'name': rec.get('name'),
+        label = 'Auto' if rec['machine'] == 'auto' else self.app._label(rec['machine'])
+        out = {'id': did, 'state': state, 'machine': rec['machine'], 'label': label, 'name': rec.get('name'),
                'task': rec.get('task'), 'agent': rec.get('agent') or 'claude', 'sub': bool(rec.get('sub')), 'created': rec.get('created'),
                'elapsed': int((rec.get('done_at') or now) - (rec.get('created') or now)), 'from': self._from(rec.get('from') or {}, chats)}
         for k in ('sid', 'url', 'folder', 'account', 'later', 'done_at', 'read_at', 'error', 'question'):

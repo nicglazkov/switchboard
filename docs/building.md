@@ -212,9 +212,21 @@ the app also has a copy built in for About > Open source licenses.
 Signing identities and notarization keys come from environment variables when a script runs. They are never
 written into the repository, and the scripts never copy a certificate or key off the computer that holds it.
 
-Without them every build is signed ad hoc. `build-dmg.sh` signs both apps and the image with a Developer ID when
-`SB_SIGN_IDENTITY` is set (the name of a certificate in the build Mac's keychain), and notarizes and staples the
-image when it also has a way to reach Apple: `SB_NOTARY_PROFILE`, the name of a profile saved on that Mac with
+Without them every build is signed ad hoc. `build-dmg.sh` signs the Mac release files with a Developer ID when
+`SB_SIGN_IDENTITY` is set (the name of a certificate in the build Mac's keychain):
+
+- `Switchboard.app` (hardened runtime, secure timestamp, `Voice.entitlements` on the main app, plus its bundled
+  `server-kit` binaries and Python runtime signed via `sign-python.sh`).
+- `Install Switchboard.app` (hardened runtime, secure timestamp).
+- `switchboard-node-mac` and `switchboard-hub-mac` (hardened runtime, secure timestamp, identifiers
+  `com.switchboard.node` and `com.switchboard.hub`).
+- `Switchboard-<version>.dmg` (signed with the Developer ID, then notarized and stapled when Apple notary credentials
+  are set).
+- `Switchboard-mac.zip` (re-packed from the Developer ID-signed and stapled `Switchboard.app` after notarization, so
+  in-app updates keep the Developer ID signature and macOS permissions instead of swapping back to an ad hoc app).
+
+It notarizes and staples the image (and staples the ticket to `Switchboard.app` before zipping `Switchboard-mac.zip`)
+when it also has a way to reach Apple: `SB_NOTARY_PROFILE`, the name of a profile saved on that Mac with
 `xcrun notarytool store-credentials` (nothing else to keep track of; it is looked up in the login keychain, or in
 `SB_NOTARY_KEYCHAIN` when the profile was saved somewhere else), or `SB_NOTARY_KEY_ID`, `SB_NOTARY_ISSUER` and
 `SB_NOTARY_KEY_PATH` (an App Store Connect API key file on that Mac). An ssh session can't use the build Mac's login
@@ -239,10 +251,10 @@ where the PE header says the signature starts.
   clean copy of the commit and checks every file. Without `--real` it is a practice and signs and publishes nothing.
   Run it with `--help` for the rest. The points below are what it takes care of.
 - Build the disk image after `build-mac.sh` and before packing the server kit and publishing. With
-  `SB_SIGN_IDENTITY` set, `build-dmg.sh` replaces the ad hoc `switchboard-node-mac` and `switchboard-hub-mac` in
-  `dist/` with copies signed by the Developer ID as `com.switchboard.node` and `com.switchboard.hub`. A Mac keeps
-  the node's Local Network permission across updates only that way; an ad hoc node can't reach the hub after an
-  update ("No route to host") until it is allowed again.
+  `SB_SIGN_IDENTITY` set, `build-dmg.sh` replaces the ad hoc `Switchboard-mac.zip`, `switchboard-node-mac` and
+  `switchboard-hub-mac` in `dist/` with copies signed by the Developer ID (the app stapled when notarizing, and node
+  and hub as `com.switchboard.node` and `com.switchboard.hub`). A Mac keeps permissions across updates only that way;
+  an ad hoc node can't reach the hub after an update ("No route to host") until it is allowed again.
 - Updates never go backwards: the app ignores a build that is not newer than the one running, in version and in
   build id.
 
@@ -281,3 +293,15 @@ For each release:
 
 `branding.toml` holds the app's name, bundle ids, colors and DMG layout. A fork that renames the app changes that
 file; the build scripts and installers read it.
+
+## Changing the server update key
+
+1. Keep signing with the old key. Build both server kits with its public key in
+   `SB_UPDATE_PUBKEY` and the new public key in `SB_UPDATE_PUBKEY_NEXT`. Check that
+   `server/update.pub` contains both, one per line. Ship this release first.
+2. Check that servers have installed it before signing with the new key. Ship the
+   new public key first and the old one second during the transition. Desktop apps
+   check a single key, so arrange their trusted update separately before switching.
+3. Once all installations trust the new key, unset `SB_UPDATE_PUBKEY_NEXT` and
+   keep only the new public key. A server that missed step 1 needs a trusted manual
+   install. Never skip signature verification.

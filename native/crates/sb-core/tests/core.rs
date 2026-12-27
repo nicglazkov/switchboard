@@ -1288,6 +1288,8 @@ fn a_board_says_when_the_home_computer_is_away_and_one_without_the_word_does_not
     }));
     let s = model::normalize(&raw, NOW);
     let a = s.away.as_ref().expect("away is read");
+    assert!(a.home_status(1795362330.).contains("Last seen less than a minute ago"));
+    assert!(!a.home_status(1795362300.).contains("Last seen"));
     assert_eq!(a.line(), "Home is away. Showing chats from Laptop and Tower.");
     assert_eq!(a.reason(), "Not available while the home computer is away: new chats, moving a chat, history.");
     assert_eq!(a.showing.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["Laptop", "Tower"]);

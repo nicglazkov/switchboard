@@ -43,7 +43,17 @@ fi
 chmod 755 "$KIT/scripts/install/install-server.sh" "$KIT/scripts/install/switchboard"
 sha() { if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d ' ' -f 1; else shasum -a 256 "$1" | cut -d ' ' -f 1; fi; }
 # The key this kit's server checks updates with (see pack-server-kit.sh); a build without one makes a kit without it.
-if [ -n "${SB_UPDATE_PUBKEY:-}" ]; then printf '%s\n' "$SB_UPDATE_PUBKEY" > "$KIT/server/update.pub"; fi
+if [ -n "${SB_UPDATE_PUBKEY_NEXT:-}" ] && [ -z "${SB_UPDATE_PUBKEY:-}" ]; then
+  echo "Set SB_UPDATE_PUBKEY before adding another key" >&2; exit 1
+fi
+if [ -n "${SB_UPDATE_PUBKEY:-}" ]; then
+  for key in "$SB_UPDATE_PUBKEY" "${SB_UPDATE_PUBKEY_NEXT:-}"; do
+    [ -n "$key" ] || continue
+    [[ "$key" =~ ^[A-Za-z0-9+/]{43}=$ ]] || { echo "Invalid update public key" >&2; exit 1; }
+  done
+  printf '%s\n' "$SB_UPDATE_PUBKEY" > "$KIT/server/update.pub"
+  if [ -n "${SB_UPDATE_PUBKEY_NEXT:-}" ]; then printf '%s\n' "$SB_UPDATE_PUBKEY_NEXT" >> "$KIT/server/update.pub"; fi
+fi
 PYS=""
 if [ -f "$SRC/python/SHA256SUMS" ]; then
   for a in "$SRC"/python/python-"$OSN"-*.tar.gz; do

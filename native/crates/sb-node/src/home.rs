@@ -1208,7 +1208,10 @@ fn now_ms() -> u64 {
 pub enum MoveAsk {
     To { id: DeviceId, retire: bool },
     Resume,
+    ResumeConfirmed,
     Undo,
+    UndoConfirmed,
+    TakeBack,
 }
 
 // ---- the computer that is asked to take over --------------------------------------------------------------------
@@ -2391,7 +2394,10 @@ impl Shared {
         let same = match &ask {
             MoveAsk::To { id, retire } => format!("to {id} {retire}"),
             MoveAsk::Resume => String::new(),
+            MoveAsk::ResumeConfirmed => "resume-confirmed".into(),
             MoveAsk::Undo => "undo".into(),
+            MoveAsk::UndoConfirmed => "undo-confirmed".into(),
+            MoveAsk::TakeBack => "take-back".into(),
         };
         let me = self.clone();
         self.watched("move", same, async move { me.home_move_now(ask).await }).await
@@ -2409,10 +2415,10 @@ impl Shared {
         }
         let path = self.kit.file(MOVE_JOURNAL);
         let journal = load::<MoveJournal>(&path);
-        let undo = matches!(ask, MoveAsk::Undo);
+        let undo = matches!(ask, MoveAsk::Undo | MoveAsk::UndoConfirmed | MoveAsk::TakeBack);
         let had = journal.is_some();
         let r = match (ask, journal) {
-            (MoveAsk::To { .. }, Some(j)) => Err(Refusal::new(
+            (MoveAsk::To { .. } | MoveAsk::TakeBack, Some(j)) => Err(Refusal::new(
                 "unfinished",
                 format!(
                     "A move to {} was started and didn't finish. Finish it: switchboard-node home move --resume. Or \
@@ -2421,11 +2427,14 @@ impl Shared {
                 ),
             )),
             (MoveAsk::To { id, retire }, None) => self.move_to(id, retire).await,
-            (MoveAsk::Resume | MoveAsk::Undo, None) => {
+            (MoveAsk::TakeBack, None) => self.move_take_back().await,
+            (MoveAsk::Resume | MoveAsk::ResumeConfirmed | MoveAsk::Undo | MoveAsk::UndoConfirmed, None) => {
                 Err(Refusal::new("nothing", "No move is under way on this computer."))
             }
-            (MoveAsk::Resume, Some(j)) => self.move_resume(j).await,
-            (MoveAsk::Undo, Some(j)) => self.move_undo(j).await,
+            (MoveAsk::Resume, Some(j)) => self.move_resume(j, false).await,
+            (MoveAsk::ResumeConfirmed, Some(j)) => self.move_resume(j, true).await,
+            (MoveAsk::Undo, Some(j)) => self.move_undo(j, false).await,
+            (MoveAsk::UndoConfirmed, Some(j)) => self.move_undo(j, true).await,
         };
         let r = match r {
             // ("stopped" is a test's power cut, "unfinished" is about the move before this one)
@@ -2733,7 +2742,15 @@ impl Shared {
     }
 
     /// Step 5: this computer stops holding the home key and goes on as an ordinary computer, or as none.
-    async fn move_finish(self: &Arc<Shared>, mut j: MoveJournal) -> Result<Value, Refusal> {
+    async fn move_finish(self: &Arc<Shared>, j: MoveJournal) -> Result<Value, Refusal> {
+        self.move_finish_inner(j, false).await
+    }
+
+    async fn move_finish_inner(
+        self: &Arc<Shared>,
+        mut j: MoveJournal,
+        confirmed_legacy_retire: bool,
+    ) -> Result<Value, Refusal> {
         let path = self.kit.file(MOVE_JOURNAL);
         let config = self.kit.folders.config.clone();
         if j.state != "leaving" {
@@ -2741,11 +2758,11 @@ impl Shared {
             self.kit.note(&j).await?;
         }
         // Only the other computer can say that it is home, with the files on its disk: its answer to the key alone is
-        // not enough.
-        if j.state != "leaving" && !self.proven(&j, Duration::from_secs(60)).await {
+        // not enough (except an older version's --retire move with no id and no next key, confirmed by the person).
+        if !confirmed_legacy_retire && j.state != "leaving" && !self.proven(&j, Duration::from_secs(60)).await {
             return Err(self.unproven(&j));
         }
-        if j.retire {
+        if j.retire && !confirmed_legacy_retire {
             self.leave_list(&mut j).await?;
         }
         let gap_ms = if j.stopped_ms > 0 { now_ms().saturating_sub(j.stopped_ms) } else { 0 };
@@ -2829,7 +2846,68 @@ impl Shared {
                   "retired": j.retire, "gap_ms": gap_ms, "epoch": j.epoch + 1}))
     }
 
-    async fn move_resume(self: &Arc<Shared>, j: MoveJournal) -> Result<Value, Refusal> {
+    /// Whether a peer holding `home` answers at `relay`/`addrs` (either accepts or refuses `probe`: either proves it is up).
+    async fn home_answers(
+        &self,
+        home: DeviceId,
+        relay: Option<String>,
+        addrs: Vec<SocketAddr>,
+        probe: &DeviceKey,
+    ) -> bool {
+        let most = if relay.is_some() { Duration::from_secs(6) } else { Duration::from_secs(3) };
+        let peer = Peer { id: home, relay, addrs };
+        let Ok(line) = Line::open(self, probe, peer).await else { return false };
+        let ans = !matches!(wait_up(&line.tunnel, most).await, Err(false));
+        line.close().await;
+        ans
+    }
+
+    /// Makes the old home computer home again from `device.key.kept` when the new home is gone for good.
+    /// Refuses while the new home computer answers.
+    async fn move_take_back(self: &Arc<Shared>) -> Result<Value, Refusal> {
+        let Some(kept) = read_key(&self.kit.file(KEPT_KEY)) else {
+            return Err(Refusal::new("nothing", "This computer doesn't hold a kept home key."));
+        };
+        if self.runtime().is_some_and(|r| r.home.is_some()) {
+            return Err(Refusal::new("home", "This computer is already the home computer."));
+        }
+        if self.status().is_ok_and(|s| s.home.is_some_and(|h| h.connected)) {
+            return Err(Refusal::new(
+                "reachable",
+                "The new home computer is answering, so this computer won't become home again. Never run two home computers.",
+            ));
+        }
+        if let Some(h) = self.config().and_then(|c| c.home) {
+            let probe = read_key(&self.places.key).unwrap_or_else(DeviceKey::generate);
+            if self.home_answers(h.id, h.relay.clone(), h.addrs.clone(), &probe).await {
+                return Err(Refusal::new(
+                    "reachable",
+                    format!(
+                        "{} is answering as the home computer, so this computer won't become home again. Never run two home computers.",
+                        h.name
+                    ),
+                ));
+            }
+        }
+        {
+            let _busy = self.busy.lock().await;
+            self.stop().await;
+            DeviceKey::install(&self.places.key, &kept)
+                .map_err(|e| Refusal::new("save", format!("The home key couldn't be put back ({e}).")))?;
+            scrub(&self.kit.folders.config, KEPT_KEY);
+            clear_marker(&self.kit.folders.config);
+            let mut cfg = self.config().unwrap_or_default();
+            cfg.home = None;
+            crate::save_to(&self.places.config, &cfg)
+                .map_err(|e| Refusal::new("save", format!("The settings couldn't be saved ({e}).")))?;
+        }
+        self.start_parts().await;
+        self.tick().await;
+        log("keys: this computer took back the home key from device.key.kept and is the home computer again.");
+        Ok(json!({"ok": true, "state": "taken_back"}))
+    }
+
+    async fn move_resume(self: &Arc<Shared>, j: MoveJournal, confirm: bool) -> Result<Value, Refusal> {
         self.kit.frozen.store(true, Ordering::SeqCst);
         match j.state.as_str() {
             "packing" | "packed" | "sent" => {
@@ -2893,6 +2971,9 @@ impl Shared {
                     }
                 }
                 if j.state == "committing" && self.next_key(&j).is_none() {
+                    if confirm && j.move_id.is_empty() && j.retire {
+                        return self.move_finish_inner(j, true).await;
+                    }
                     return Err(self.unproven(&j));
                 }
                 Err(Refusal::new("unreachable", NOBODY_HOME))
@@ -2909,6 +2990,18 @@ impl Shared {
     fn unproven(&self, j: &MoveJournal) -> Refusal {
         if self.next_key(j).is_some() {
             return unheard(j);
+        }
+        if j.move_id.is_empty() && j.retire {
+            return Refusal::new(
+                "unsure",
+                format!(
+                    "An older version of Switchboard started this --retire move, so this computer can't ask {0} \
+                     whether it took over. If {0} is running as the home computer, finish retiring here: \
+                     switchboard-node home move --resume --confirm. If {0} isn't home, call the move off here: \
+                     switchboard-node home move --undo --confirm",
+                    j.target.name
+                ),
+            );
         }
         Refusal::new(
             "unsure",
@@ -2992,7 +3085,7 @@ impl Shared {
         Ok(json!({"ok": true, "state": "undone", "told": told}))
     }
 
-    async fn move_undo(self: &Arc<Shared>, j: MoveJournal) -> Result<Value, Refusal> {
+    async fn move_undo(self: &Arc<Shared>, j: MoveJournal, confirm: bool) -> Result<Value, Refusal> {
         let name = j.target.name.clone();
         let stepped = !matches!(j.state.as_str(), "packing" | "packed" | "sent");
         if matches!(j.state.as_str(), "committed" | "leaving") {
@@ -3040,15 +3133,30 @@ impl Shared {
                 line.close().await;
             }
         }
-        if j.state == "committing" && !discarded && self.proven(&j, Duration::ZERO).await {
-            return Err(Refusal::new(
-                "committed",
-                format!(
-                    "{name} is the home computer now, so there's nothing to call off. Finish here: switchboard-node home move --resume"
-                ),
-            ));
-        }
         if j.state == "committing" && !discarded {
+            let probe = self.next_key(&j).unwrap_or_else(DeviceKey::generate);
+            if self.proven(&j, Duration::ZERO).await
+                || self.home_answers(j.home, j.target.relay.clone(), j.target.addrs.clone(), &probe).await
+            {
+                return Err(Refusal::new(
+                    "committed",
+                    format!(
+                        "{name} is the home computer now, so there's nothing to call off. Finish here: switchboard-node home move --resume"
+                    ),
+                ));
+            }
+        }
+        if j.state == "committing" && !discarded && !(confirm && j.move_id.is_empty()) {
+            if j.move_id.is_empty() {
+                return Err(Refusal::new(
+                    "unsure",
+                    format!(
+                        "An older version of Switchboard started this move, and {name} couldn't be reached to confirm \
+                         it hasn't taken over. If {name} is NOT the home computer, call the move off here: \
+                         switchboard-node home move --undo --confirm"
+                    ),
+                ));
+            }
             return Err(Refusal::new(
                 "unsure",
                 format!(
@@ -3349,6 +3457,13 @@ impl Shared {
             "ok": true, "home": home.to_string(), "epoch": epoch, "made": header.made, "version": header.version,
             "devices": devices.iter().map(|d| json!({"name": d.name, "kind": d.kind, "machine": d.machine})).collect::<Vec<_>>(),
         }))
+    }
+
+    /// Another computer (e.g. a trial restore) claims to be home and can't be reached (#572).
+    pub fn claimed_home(&self) -> Option<Value> {
+        self.runtime()
+            .and_then(|r| self.other_claim(&r))
+            .map(|c| json!({"restored": c.restore.map(|r| r.at), "line": CLAIMED}))
     }
 
     /// Where this computer stands: home or not, a move under way, a note that it stood down.

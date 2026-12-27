@@ -110,7 +110,7 @@ impl SettingsView {
         let source_sha256 = diff.source_sha256.clone();
         let mut expected = HashMap::new();
         for d in &diff.diffs {
-            if d.changed && d.refused.is_none() {
+            if d.changed && !d.changed_since_share && d.refused.is_none() {
                 expected.insert(d.machine.clone(), d.target_sha256.clone());
             }
         }
@@ -296,7 +296,7 @@ impl SettingsView {
                 .child(ui::wrap(e.clone()))
                 .into_any_element(),
             Ok(d) => {
-                let any_change = d.diffs.iter().any(|x| x.changed && x.refused.is_none());
+                let any_change = d.diffs.iter().any(|x| x.changed && !x.changed_since_share && x.refused.is_none());
                 let mut rows = div().flex().flex_col().gap(px(8.));
                 for td in &d.diffs {
                     if let Some(why) = &td.refused {
@@ -326,7 +326,13 @@ impl SettingsView {
                                         format!(
                                             "{} ({})",
                                             td.label,
-                                            if td.target_exists { "will update" } else { "will create" }
+                                            if td.changed_since_share {
+                                                "local change, kept here"
+                                            } else if td.target_exists {
+                                                "will update"
+                                            } else {
+                                                "will create"
+                                            }
                                         ),
                                     ),
                                 )
@@ -353,7 +359,7 @@ impl SettingsView {
                     );
                 }
                 let d_apply = d.clone();
-                let mut bar = div().flex().items_center().gap(px(8.)).mt(px(4.));
+                let mut bar = div().flex().flex_wrap().items_center().gap(px(8.)).mt(px(4.));
                 if any_change {
                     bar = bar.child(
                         ui::primary_btn(t, SharedString::from(format!("sf-apply-{}", f.id)), 28.)
@@ -446,12 +452,10 @@ impl SettingsView {
                     .flex_col()
                     .gap(px(4.))
                     .child(
-                        div()
-                            .text_size(px(16.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.ink)
-                            .child("Shared files"),
+                        div().text_size(px(20.)).font_weight(FontWeight::BOLD).text_color(t.ink).child("Shared files"),
                     )
+                    .flex_1()
+                    .min_w_0()
                     .child(ui::wrap(INTRO).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.dim)),
             )
             .child(

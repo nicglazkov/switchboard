@@ -105,24 +105,42 @@ function Up([string]$url) {
     try { Invoke-WebRequest -UseBasicParsing -Uri $url -TimeoutSec 3 | Out-Null; 'running' } catch { 'not answering' }
 }
 
+function Part-Running([string]$task, $procs) {
+    switch ($task) {
+        'SwitchboardServer'    { return @($procs | Where-Object { $_.CommandLine -like "*$App\server\server.py*" }).Count -gt 0 }
+        'SwitchboardDownloads' { return @($procs | Where-Object { $_.CommandLine -like "*$App\server\downloads.py*" -or ($IsRealBase -and $_.CommandLine -like '*http.server 8131*') }).Count -gt 0 }
+        'SwitchboardHub'       { return @($procs | Where-Object { $_.ExecutablePath -eq $HubExe }).Count -gt 0 }
+        'SwitchboardNode'      { return @($procs | Where-Object { $_.ExecutablePath -eq $NodeExe }).Count -gt 0 }
+        default { return $false }
+    }
+}
+
 # Each part has a small script that runs it with no window (install-server.ps1 writes them). The logon tasks run
-# those; without tasks (-NoTasks) this command runs them itself.
+# those; without tasks (-NoTasks) this command runs them itself. Never starts a part that already runs.
 function Start-Parts {
+    $running = @(Procs)
     if (-not $ByHand) {
-        foreach ($t in $Tasks) { if (Test-Path (Join-Path $Base "$t.vbs")) { schtasks /Run /TN $t | Out-Null } }
+        foreach ($t in $Tasks) {
+            if ((Test-Path (Join-Path $Base "$t.vbs")) -and -not (Part-Running $t $running)) { schtasks /Run /TN $t | Out-Null }
+        }
         return
     }
     foreach ($t in ($Tasks + 'SwitchboardNode')) {
         $vbs = Join-Path $Base "$t.vbs"
-        if (Test-Path $vbs) { Start-Process -FilePath 'wscript.exe' -ArgumentList "`"$vbs`"" | Out-Null }
+        if ((Test-Path $vbs) -and -not (Part-Running $t $running)) { Start-Process -FilePath 'wscript.exe' -ArgumentList "`"$vbs`"" | Out-Null }
     }
 }
 # Apple's dns-sd, when this PC has it, announces the server on the network (server\bonjour.py starts it). It outlives a
 # server that is ended, and keeps app in use. Only the one for this server's port, by its exact command, and
 # none when nothing says which port a server in its own folder has.
 function Announcer {
+    $announcePort = $Port
+    if ($ByHand -and (Test-Path -LiteralPath $EnvFile)) {
+        $noted = Get-Content -LiteralPath $EnvFile | ForEach-Object { if ($_ -match '^\s*SWITCHBOARD_PORT=(\d+)\s*$') { $Matches[1] } } | Select-Object -First 1
+        if ($noted) { $announcePort = $noted }
+    }
     if (-not $env:SWITCHBOARD_PORT -and (-not $IsRealBase -or ($ByHand -and -not (Test-Path $EnvFile)))) { return }
-    Get-CimInstance Win32_Process -Filter "Name = 'dns-sd.exe'" | Where-Object { $_.CommandLine -like "* _switchboard._tcp local $Port url=*" }
+    Get-CimInstance Win32_Process -Filter "Name = 'dns-sd.exe'" | Where-Object { $_.CommandLine -like "* _switchboard._tcp local $announcePort url=*" }
 }
 function Stop-Parts { @(Procs) + @(Announcer) | Where-Object { $_ } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } }
 

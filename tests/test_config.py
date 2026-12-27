@@ -652,7 +652,7 @@ class AgentIdentityTest(unittest.TestCase):
         r = self.sb.rpc({'verb': 'list', 'as': 'studio'}, NOW, agents=[])
         self.assertEqual(r['machine'], 'studio')
         self.assertIn(r['os'], ('mac', 'linux', 'windows'))
-        self.assertIn(r['device']['form'], ('laptop', 'desktop', None))
+        self.assertIn(r['device']['form'], ('laptop', 'desktop', 'mini', 'server', None))
         self.assertIs(r['root_set'], False)
 
 

@@ -12,6 +12,8 @@ pub struct ApiProjectNote {
     pub name: String,
     pub title: String,
     pub text: Option<String>,
+    pub local_text: Option<String>,
+    pub local_truncated: bool,
     pub truncated: bool,
     pub mtime: Option<f64>,
     pub refused: Option<String>,

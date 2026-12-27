@@ -100,6 +100,23 @@ class Encodings(unittest.TestCase):
                     self.assertIn('-Encoding unicode', line, name)
                 self.assertNotIn('print(sys.executable)', line, 'a path read through a pipe')
 
+    def test_windows_start_skips_running_parts_and_setup_uses_port(self):
+        ctl = (INSTALL / 'switchboard.ps1').read_text(encoding='utf-8')
+        self.assertIn('Part-Running', ctl)
+        self.assertIn('-not (Part-Running $t $running)', ctl)
+        inst = (INSTALL / 'install-server.ps1').read_text(encoding='utf-8')
+        self.assertNotIn("& $Py (Join-Path $App 'install\\setup.py')\n", inst)
+        self.assertIn("& $Py (Join-Path $App 'install\\setup.py') --server \"http://127.0.0.1:$Port\"", inst)
+        sys.path.insert(0, str(ROOT / 'server'))
+        import downloads
+        self.assertEqual(downloads.Server.allow_reuse_address, os.name != 'nt')
+
+    def test_noted_port_wins_and_stop_server_matches_dns_sd_by_parent(self):
+        inst = (INSTALL / 'install-server.ps1').read_text(encoding='utf-8')
+        self.assertIn('$OurPorts = if ($NotedPort) { @($NotedPort) } elseif ($env:SWITCHBOARD_PORT) { @($env:SWITCHBOARD_PORT) } else { @() }', inst)
+        self.assertIn('$d.ParentProcessId -eq $_.ProcessId', inst)
+        self.assertIn('$d.CreationDate -ge $_.CreationDate', inst)
+
 
 @unittest.skipUnless(PWSH and os.name != 'nt', 'needs pwsh, on Linux or a Mac')
 class Windows(unittest.TestCase):
@@ -413,6 +430,52 @@ class Announcer(Windows):
                     if ended:
                         ps[1].wait(5)
                     self.assertEqual([p.poll() is None for p in ps], [True, not ended])
+
+    def test_noted_port_overrides_env_port_on_uninstall(self):
+        """With 9130 noted in env.txt and 8140 in the shell, only 9130's dns-sd is stopped."""
+        kit, second = self.kit('1.0.0'), self.home / 'second-noted'
+        second.mkdir()
+        shutil.copy(INSTALL / 'switchboard.ps1', second)
+        (second / 'by-hand.txt').write_text('', encoding='utf-16')
+        (second / 'env.txt').write_text('SWITCHBOARD_PORT=9130\n', encoding='utf-16')
+        ps = [subprocess.Popen(['sleep', '600']) for _ in range(2)]
+        for p in ps:
+            self.addCleanup(lambda p=p: (p.kill(), p.wait()))
+        rows = [
+            {'Name': 'dns-sd.exe', 'ProcessId': ps[0].pid, 'CommandLine': 'dns-sd.exe -R x _switchboard._tcp local 9130 url=http://192.0.2.5'},
+            {'Name': 'dns-sd.exe', 'ProcessId': ps[1].pid, 'CommandLine': 'dns-sd.exe -R x _switchboard._tcp local 8140 url=http://192.0.2.5'},
+        ]
+        Path(f'{self.log}.procs').write_text(json.dumps(rows))
+        check = 'printf %s "$SWITCHBOARD_PORT" > "$FAKE_LOG.port"'
+        code, out = self.install(kit, '-Uninstall', SWITCHBOARD_BASE=str(second), SWITCHBOARD_PORT='8140',
+                                 FAKE_LOG=str(self.log), FAKE_AT_STOP=check)
+        self.assertEqual(Path(f'{self.log}.port').read_text(), '9130')
+        self.assertEqual(code, 0, out)
+        ps[0].wait(5)
+        self.assertEqual([p.poll() is None for p in ps], [False, True])
+
+    def test_base_only_server_ends_only_its_own_child_dns_sd(self):
+        """With only SWITCHBOARD_BASE set (no port noted), dns-sd is matched by its server parent PID and start time."""
+        kit, second = self.kit('1.0.0'), self.home / 'second-base-only'
+        second.mkdir()
+        ps = [subprocess.Popen(['sleep', '600']) for _ in range(3)]
+        for p in ps:
+            self.addCleanup(lambda p=p: (p.kill(), p.wait()))
+        srv_cmd = f'python.exe "{second}\\app\\server\\server.py"'
+        rows = [
+            {'Name': 'python.exe', 'ProcessId': 4242, 'CreationDate': '2026-12-27T10:00:00', 'CommandLine': srv_cmd},
+            {'Name': 'dns-sd.exe', 'ProcessId': ps[0].pid, 'ParentProcessId': 4242, 'CreationDate': '2026-12-27T10:00:05',
+             'CommandLine': 'dns-sd.exe -R x _switchboard._tcp local 9130 url=http://192.0.2.5'},
+            {'Name': 'dns-sd.exe', 'ProcessId': ps[1].pid, 'ParentProcessId': 4242, 'CreationDate': '2026-12-27T09:59:00',
+             'CommandLine': 'dns-sd.exe -R x _switchboard._tcp local 9130 url=http://192.0.2.5'},  # older than parent
+            {'Name': 'dns-sd.exe', 'ProcessId': ps[2].pid, 'ParentProcessId': 9999, 'CreationDate': '2026-12-27T10:00:05',
+             'CommandLine': 'dns-sd.exe -R x _switchboard._tcp local 8130 url=http://192.0.2.5'},  # other server
+        ]
+        Path(f'{self.log}.procs').write_text(json.dumps(rows))
+        code, out = self.install(kit, '-Uninstall', SWITCHBOARD_BASE=str(second), SWITCHBOARD_PORT=None, FAKE_LOG=str(self.log))
+        self.assertEqual(code, 0, out)
+        ps[0].wait(5)
+        self.assertEqual([p.poll() is None for p in ps], [False, True, True])
 
 
 class Again(Windows):

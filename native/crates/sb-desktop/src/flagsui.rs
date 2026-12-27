@@ -562,10 +562,12 @@ impl BoardView {
                             .map(|v| ui::wrap(v.summary.clone()).text_size(px(12.)).text_color(t.faint)),
                     ),
             )
-            .child(ui::icon_btn(&t, "flags-x", "x", 28.).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.flags = None;
-                cx.notify();
-            })));
+            .child(ui::icon_btn(&t, "flags-x", "x", 28.).aria_label("Close flags").on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    this.flags = None;
+                    cx.notify();
+                },
+            )));
         let Some(v) = d.view.as_ref() else {
             let body = match &d.stage {
                 Stage::Error(e) => div()

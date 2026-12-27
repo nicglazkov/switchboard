@@ -69,6 +69,7 @@ fn strip_stamp(t: &str) -> &str {
 pub fn plain(title: &str) -> String {
     let first = title.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("Untitled chat");
     let t = strip_stamp(first);
+    let t = t.strip_suffix(" (status not followed)").map(str::trim_end).filter(|s| !s.is_empty()).unwrap_or(t);
     if t.chars().count() > 90 {
         let cut: String = t.chars().take(90).collect();
         let at = cut.rfind(' ').map(|i| cut[..i].chars().count()).unwrap_or(0).max(40);
@@ -212,7 +213,7 @@ fn letters(s: &str) -> Vec<&str> {
 /// The same set as server/chatnames.py. The two joiners stay (Persian and many emoji need them).
 fn hidden(c: char) -> bool {
     matches!(c,
-        '\0'..='\u{1f}' | '\u{7f}'..='\u{9f}' | '\u{ad}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+        '\0'..='\u{1f}' | '\u{7f}'..='\u{9f}' | '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
         | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
         | '\u{3164}' | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}' | '\u{fffe}' | '\u{ffff}'
         | '\u{e0000}'..='\u{e007f}')
@@ -240,7 +241,10 @@ fn marked(s: &str) -> Vec<(char, bool)> {
 
 /// Why a chat can't have this name, in words, or None. The server checks it again with the same rule.
 pub fn name_wrong(name: &str) -> Option<&'static str> {
-    let shows = |c: char| !c.is_whitespace() && !matches!(c, '\u{200c}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}');
+    let shows = |c: char| {
+        !c.is_whitespace()
+            && !matches!(c, '\u{34f}' | '\u{200c}' | '\u{200d}' | '\u{2800}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
+    };
     if !name.chars().any(shows) {
         return Some("Type a name with at least one letter, number or symbol.");
     }
@@ -363,6 +367,11 @@ mod tests {
             ("Build the Android app".to_string(), Some("for Studio".to_string()))
         );
         assert_eq!(tag_kind(None), None);
+        assert_eq!(plain("Tests (status not followed)"), "Tests");
+        assert_eq!(split("Tests (status not followed)"), ("Tests".into(), None));
+        assert_eq!(split("Tests (part 2) (status not followed)"), ("Tests".into(), Some("part 2".into())));
+        assert_eq!(given("Garden", "Tests (status not followed)"), "Garden");
+        assert_eq!(given("Garden", "Tests (part 2) (status not followed)"), "Garden (part 2)");
     }
 
     #[test]

@@ -283,8 +283,10 @@ def readiness(mode, machines, devices, direct, now, days=READY_DAYS, home=None, 
         if mine or devices is None or removed:
             continue
         if d is None:
-            block('machine', f'Pair {label} with a link or code before closing the port, or it will lose access.',
-                  machine=name, label=label, paired=False)
+            why = (f'Pair {label} with a link or code before closing the port, or its live chat updates will stop (it connects over SSH).'
+                   if m.get('ssh') else
+                   f'Pair {label} with a link or code before closing the port, or it will lose access.')
+            block('machine', why, machine=name, label=label, paired=False)
         elif seen is None:
             block('machine', f'{label} is paired but has not connected with its key yet.',
                   machine=name, label=label, paired=True)
@@ -436,6 +438,9 @@ def _status(path, server):
     if mode == OFF:
         print(f'To turn keys on: {cmd("keys on")}')
         return 0
+    taken = ports.tunnel_taken()
+    if taken:
+        print(f'Port {ports.tunnel_port()} (for paired computers): {taken}')
     r, why = _report(server)
     if r is None:
         print(f'{why}, so which computers are paired is not known. Start it with: {cmd("start")}')
@@ -506,6 +511,11 @@ def _wait(path, control, within):
     if why:
         print(('Keys are on' if mode == BOTH else 'Keys only is set') + f' in server.json, but {why}')
         return 1
+    taken = ports.tunnel_taken()
+    if taken:
+        print(('Keys are on' if mode == BOTH else 'Keys only is set') +
+              f' in server.json, but paired computers cannot connect: {taken}')
+        return 1
     if mode == BOTH:
         print('Keys are on. This home computer still answers by address as well.\n'
               f'Next: run "{cmd("code")}" here, and on each other computer run the line it prints.\n'
@@ -529,14 +539,18 @@ def main(argv=None):
     if a.what == 'mode':  # one word, for the switchboard command's status
         print(read_mode(path))
         return 0
-    if a.what == 'old':  # what is wrong with an older node here, for the same status; nothing when all is well
+    if a.what == 'old':  # what is wrong with an older node or a taken tunnel port here, for status; nothing when all is well
         import nodes
+        mode = read_mode(path)
         try:
-            why = nodes.too_old(nodes.control_call('GET', '/status', timeout=3, control=a.control)) if read_mode(path) != OFF else None
+            why = nodes.too_old(nodes.control_call('GET', '/status', timeout=3, control=a.control)) if mode != OFF else None
         except OSError:
             why = None
         if why:
             print(why)
+        taken = ports.tunnel_taken() if mode != OFF else None
+        if taken:
+            print(f'Port {ports.tunnel_port()} (for paired computers): {taken}')
         return 0
     if a.what == 'status':
         return _status(path, a.server)

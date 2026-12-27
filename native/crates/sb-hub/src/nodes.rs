@@ -350,7 +350,7 @@ fn read(path: &Path) -> Result<Vec<Node>, String> {
     match std::fs::read(&bak).map_err(|e| e.to_string()).and_then(|b| parse(&b).map_err(|e| e.to_string())) {
         Ok(list) => {
             crate::server::log(format!(
-                "{}: {e}; moved to .bad, using the last good copy ({}, {} linked machines). A machine paired or \
+                "{}: {e}; moved to .bad, using the last good copy ({}, {} linked computers). A computer paired or \
                  removed since that copy has to be done again.",
                 path.display(),
                 bak.display(),
@@ -364,7 +364,7 @@ fn read(path: &Path) -> Result<Vec<Node>, String> {
         Err(why) => {
             crate::server::log(format!(
                 "{}: {e}; moved to .bad, and there is no good copy to fall back on ({}: {why}): starting with no \
-                 linked machines",
+                 linked computers",
                 path.display(),
                 bak.display()
             ));

@@ -724,3 +724,66 @@ fn only_so_many_offers_live_at_once() {
     assert_eq!(offers.live(NOW + 1 + OFFER_TTL), 0);
     assert_eq!(format!("{:?}", Secret::Link(link)), "Secret::Link(..)");
 }
+
+#[tokio::test(start_paused = true)]
+async fn refusing_a_pairing_has_a_time_limit() {
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll};
+
+    struct StallWrites<S> {
+        inner: S,
+        stall: Arc<AtomicBool>,
+    }
+
+    impl<S: AsyncRead + Unpin> AsyncRead for StallWrites<S> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl<S: AsyncWrite + Unpin> AsyncWrite for StallWrites<S> {
+        fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            if self.stall.load(Ordering::SeqCst) {
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.stall.load(Ordering::SeqCst) {
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    let w = world();
+    let (code, _) = w.offers.mint_code(NOW);
+    let b = w.binding(code.rendezvous_id());
+    let secret = Secret::Code(code.clone());
+    let (mut client, server) = duplex(4096);
+    let stall = Arc::new(AtomicBool::new(false));
+    let mut server = StallWrites { inner: server, stall: stall.clone() };
+    let joiner = tokio::spawn(async move { join(&mut client, &secret, &b, &about()).await });
+    let start = tokio::time::Instant::now();
+    let res = host(&mut server, &w.offers, Select::Code(&code), &b, &w.home, NOW, |_| {
+        let stall = stall.clone();
+        async move {
+            stall.store(true, Ordering::SeqCst);
+            Err("not now".into())
+        }
+    })
+    .await;
+    assert!(matches!(res, Err(PairError::Refused(ref why)) if why == "not now"), "{res:?}");
+    let took = start.elapsed();
+    assert!(took >= ABORT_TIMEOUT && took < ABORT_TIMEOUT + Duration::from_secs(2), "took {took:?}");
+    joiner.abort();
+}

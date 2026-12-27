@@ -390,7 +390,7 @@ impl Render for LinkSheet {
                                     .when_some(self.tag.clone(), |d, tg| d.child(ui::name_tag(&t, &tg, self.kind))),
                             ),
                     )
-                    .child(ui::icon_btn(&t, "lk-close", "x", 26.).on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(LinkEvent::Close)))),
+                    .child(ui::icon_btn(&t, "lk-close", "x", 26.).aria_label("Close chat picker").on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(LinkEvent::Close)))),
             )
             .child(
                 div()

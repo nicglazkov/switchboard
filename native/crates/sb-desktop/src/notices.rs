@@ -403,7 +403,7 @@ impl BoardView {
             .or_else(|| self.app.read(cx).snap.machine(&machine).map(|m| m.label.clone()))
             .unwrap_or_else(|| machine.clone());
         let title = if item.title.trim().is_empty() { "Untitled".to_string() } else { item.title.clone() };
-        let tab = cx.new(|cx| TermTab::new(Start::Asleep(Asleep { machine, sid, title, label }), cx));
+        let tab = cx.new(|cx| TermTab::new(Start::Asleep(Asleep { machine, sid, title, label, agent: None }), cx));
         self.add_tab(tab, cx);
     }
 
@@ -463,6 +463,7 @@ impl BoardView {
                             .flex()
                             .items_center()
                             .gap(px(6.))
+                            .flex_wrap()
                             .when(has_chat, |d| {
                                 d.child(
                                     ui::line_btn(&t, SharedString::from(format!("act-open-{}", item.id)), 26.)

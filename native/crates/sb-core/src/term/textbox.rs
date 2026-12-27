@@ -13,8 +13,15 @@ fn mark(row: &str, m: char) -> bool {
 }
 
 /// The rows of Claude Code's box that starts in row `top`: `❯` between two lines, and in older versions `>` in a frame.
-fn claude_box(rows: &[String], top: usize) -> Option<(usize, usize)> {
+/// The upper line ends with the chat's name. In a narrow window a long name leaves only the dash behind it: then the
+/// lower line has to be a whole one, and the last value is true.
+fn claude_box(rows: &[String], top: usize) -> Option<(usize, usize, bool)> {
+    let whole = |r: &str| r.starts_with("────") && r.chars().all(|c| c == '─');
     let (first, next) = (rows[top].trim(), rows.get(top + 1)?.trim());
+    if !first.starts_with("────") && first.ends_with(" ─") && mark(next, '❯') {
+        let end = (top + 2..rows.len()).find(|i| rows[*i].trim().starts_with("────"))?;
+        return whole(rows[end].trim()).then_some((top + 1, end, true));
+    }
     let end = if first.starts_with("────") && mark(next, '❯') {
         "────"
     } else if first.starts_with("╭─") && mark(next.strip_prefix('│')?, '>') {
@@ -22,15 +29,15 @@ fn claude_box(rows: &[String], top: usize) -> Option<(usize, usize)> {
     } else {
         return None;
     };
-    (top + 2..rows.len()).find(|i| rows[*i].trim().starts_with(end)).map(|end| (top + 1, end))
+    (top + 2..rows.len()).find(|i| rows[*i].trim().starts_with(end)).map(|end| (top + 1, end, false))
 }
 
 /// The rows of Codex's box: `›` between the last two lines on the screen.
-fn codex_box(rows: &[String]) -> Option<(usize, usize)> {
+fn codex_box(rows: &[String]) -> Option<(usize, usize, bool)> {
     let line = |r: &String| r.trim().starts_with("────");
     let end = rows.iter().rposition(line)?;
     let top = rows[..end].iter().rposition(line)? + 1;
-    mark(&rows[top], '›').then_some((top, end))
+    mark(&rows[top], '›').then_some((top, end, false))
 }
 
 /// Whether the screen of a Codex or a Claude Code chat shows its text box. `rows`: from top to bottom.
@@ -40,7 +47,7 @@ pub fn has_box(rows: &[String], codex: bool) -> bool {
     let bare = |r: &String| r.trim().trim_start_matches('│').trim().to_string();
     let option = |r: &String| MARKS.iter().any(|m| bare(r).starts_with(*m) && !mark(&bare(r), *m));
     let found = if codex { codex_box(rows) } else { (0..rows.len()).rev().find_map(|top| claude_box(rows, top)) };
-    let Some((top, end)) = found else { return false };
+    let Some((top, end, named)) = found else { return false };
     // Under the box there may be hints and a short status line of the person's own, with lines in it, but no choice,
     // and no `!`: then this is a sent message, and the box under it takes a command for the shell.
     let below = &rows[end + 1..];
@@ -67,7 +74,8 @@ pub fn has_box(rows: &[String], codex: bool) -> bool {
         && !rows[top..=end].iter().any(option)
         && rows[top + 1..=end].iter().all(|r| indented(r) || r.starts_with(['│', '╰']))
         && below.iter().all(indented)
-        && (few || mode)
+        // (under a line that is all name only Claude Code's own last row tells a box for sure)
+        && (mode || few && !named)
         && !below.iter().any(|r| other(r) || keys(r))
 }
 
@@ -101,6 +109,20 @@ mod tests {
         assert!(!codex("› hi\n\n Allow?\n› 1. Yes\n  2. No\n\n  enter to confirm"));
         assert!(!codex("› hi\n\n Which?\n  a\n  b\n  c\n"));
         assert!(!has(""));
+    }
+
+    #[test]
+    fn a_long_name_in_a_narrow_window_leaves_one_dash() {
+        // (a real screen of 2.1.358, 45 columns wide)
+        let top = " Oct 24 7:14p holiday photos and more (part 5) ─\n❯ \n";
+        let under = "   warm 60m  Opus med │ ████▏ 244k │ ●●● │…\n   fresh → /clear\n";
+        let on = format!("{top}─────────────────────────────────────────────\n{under}");
+        assert!(has(&format!("{on}  ⏵⏵ auto mode on · ← 20 agents · PR #272 ·")));
+        assert!(!has(&on), "without the row with the mode nobody knows");
+        assert!(!has(&format!("{on} Allow?\n ❯ 1. Yes\n   2. No\n  ⏵⏵ auto mode on")));
+        assert!(!has(&format!("{on}  Enter to confirm\n  ⏵⏵ auto mode on")));
+        assert!(!has(&format!("{top}──── Done ─\n{under}  ⏵⏵ auto mode on")), "the lower line is a whole one");
+        assert!(!has(&format!("a list ─\n❯ 1. Yes\n────────\n{under}  ⏵⏵ auto mode on")));
     }
 
     #[test]

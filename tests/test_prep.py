@@ -342,6 +342,173 @@ class ProjectPrepTests(unittest.TestCase):
         self.assertTrue(again['ready'])
         self.assertFalse(again['needs_approval'])
 
+    def test_copy_and_prepare_in_one_go_requires_approval_and_rolls_back_on_replan(self):
+        machines = {'studio': {'name': 'studio', 'label': 'Studio'}, 'laptop': {'name': 'laptop', 'label': 'Laptop'}}
+        state = {
+            'studio': {'online': True, 'features': ['project_prep', 'workspace_snap', 'prep_copy']},
+            'laptop': {'online': True, 'features': ['project_prep', 'workspace_snap', 'prep_copy']},
+        }
+        seen_calls = []
+        rolled_back = []
+        mode = {'replan': False}
+
+        def call_fn(machine, req):
+            seen_calls.append((machine, dict(req)))
+            if mode['replan']:
+                return {'ok': False, 'need': 'replan', 'error': 'Setup files changed.'}
+            return {'ok': True, 'ready': True, 'ready_at': 1_700_000_010.0, 'results': [{'id': 'npm-ci', 'ok': True}]}
+
+        app = FakeApp(machines, state, call_fn, project_copies={'proj-1': [{'machine': 'studio', 'folder': 'web'}]})
+        app.feat.workspace = SimpleNamespace(
+            transfer=lambda _jid, src, dst, src_req, dst_folder, allow_ignored=None: {
+                'snap_id': 's-0123456789ab', 'folder': 'snap:s-0123456789ab', 'excluded_secrets': ['.env'],
+            },
+            rollback=lambda dst, snap_id: rolled_back.append((dst, snap_id)),
+        )
+        srv = prep_mod.Prep(app, self.cfg_dir, FakeHttpError)
+
+        # Without approved=True, nothing is copied or run
+        with self.assertRaises(FakeHttpError) as ctx:
+            srv.post({
+                'op': 'run', 'machine': 'laptop', 'folder': 'web', 'approved': False,
+                'plan_hash': 'a' * 64, 'approved_commands': [['npm', 'ci']],
+                'copy_from': {'machine': 'studio', 'folder': 'web'},
+            }, origin='desktop')
+        self.assertEqual(ctx.exception.code, 400)
+        self.assertEqual(seen_calls, [])
+
+        state['laptop']['features'].remove('prep_copy')
+        with self.assertRaises(FakeHttpError) as old:
+            srv.post({'op': 'run', 'machine': 'laptop', 'folder': 'web', 'approved': True,
+                      'plan_hash': 'a' * 64, 'approved_commands': [['npm', 'ci']],
+                      'copy_from': {'machine': 'studio', 'folder': 'web'}}, origin='desktop')
+        self.assertEqual(old.exception.code, 409)
+        self.assertFalse(seen_calls)
+        state['laptop']['features'].append('prep_copy')
+
+        # With explicit approval, copies snapshot and prepares inside snap folder
+        out = srv.post({
+            'op': 'run', 'machine': 'laptop', 'folder': 'web', 'approved': True,
+            'plan_hash': 'a' * 64, 'approved_commands': [['npm', 'ci']],
+            'copy_from': {'machine': 'studio', 'folder': 'web'},
+        }, origin='desktop')
+        self.assertTrue(out['ok'])
+        self.assertEqual(out['folder'], 'snap:s-0123456789ab')
+        self.assertEqual(out['copied_from']['machine'], 'studio')
+        self.assertEqual(out['excluded_secrets'], ['.env'])
+        self.assertEqual(seen_calls[-1][0], 'laptop')
+        self.assertEqual(seen_calls[-1][1]['folder'], 'snap:s-0123456789ab')
+        self.assertTrue(seen_calls[-1][1]['copy_plan'])
+
+        # If setup files changed (replan), the temporary snapshot is rolled back
+        mode['replan'] = True
+        with self.assertRaises(FakeHttpError) as ctx2:
+            srv.post({
+                'op': 'run', 'machine': 'laptop', 'folder': 'web', 'approved': True,
+                'plan_hash': 'a' * 64, 'approved_commands': [['npm', 'ci']],
+                'copy_from': {'machine': 'studio', 'folder': 'web'},
+            }, origin='desktop')
+        self.assertEqual(ctx2.exception.code, 409)
+        self.assertEqual(rolled_back, [('laptop', 's-0123456789ab')])
+
+    def test_copy_and_prepare_keeps_worktree_when_run_times_out_or_drops(self):
+        machines = {'studio': {'name': 'studio', 'label': 'Studio'}, 'laptop': {'name': 'laptop', 'label': 'Laptop'}}
+        state = {
+            'studio': {'online': True, 'features': ['project_prep', 'workspace_snap', 'prep_copy']},
+            'laptop': {'online': True, 'features': ['project_prep', 'workspace_snap', 'prep_copy']},
+        }
+        rolled_back = []
+        mode = {'kind': 'timeout'}
+
+        class FakeFleetError(Exception):
+            def __init__(self, msg, maybe_delivered=True):
+                super().__init__(msg)
+                self.maybe_delivered = maybe_delivered
+
+        def fleet_call(machine, req, timeout=360):
+            if mode['kind'] == 'timeout':
+                raise FakeFleetError('Laptop timed out after 360s.', maybe_delivered=True)
+            if mode['kind'] == 'bad_reply':
+                return 'not-a-dict'
+            if mode['kind'] == 'step_timeout':
+                return {
+                    'ok': False,
+                    'ready': False,
+                    'plan_hash': 'a' * 64,
+                    'error': 'Step "npm ci" timed out.',
+                    'results': [{'id': 'npm-ci', 'display': 'npm ci', 'exit_code': None, 'ok': False, 'output': 'Timed out.'}],
+                }
+            if mode['kind'] == 'replan':
+                return {'ok': False, 'need': 'replan', 'error': 'Setup files changed.', 'plan': {'plan_hash': 'b' * 64}}
+            if mode['kind'] == 'clean_fail':
+                return {
+                    'ok': False,
+                    'ready': False,
+                    'plan_hash': 'a' * 64,
+                    'error': 'Step "npm ci" exited with code 1.',
+                    'results': [{'id': 'npm-ci', 'display': 'npm ci', 'exit_code': 1, 'ok': False, 'output': 'ERR!'}],
+                }
+            return {'ok': True}
+
+        app = FakeApp(machines, state, lambda m, r: (_ for _ in ()).throw(AssertionError('should use fleet.call')))
+        app.fleet.call = fleet_call
+        app.feat.workspace = SimpleNamespace(
+            transfer=lambda _jid, src, dst, src_req, dst_folder, allow_ignored=None: {
+                'snap_id': 's-0123456789ab', 'folder': 'snap:s-0123456789ab', 'excluded_secrets': [],
+            },
+            rollback=lambda dst, snap_id: rolled_back.append((dst, snap_id)),
+        )
+        srv = prep_mod.Prep(app, self.cfg_dir, FakeHttpError)
+        req_body = {
+            'op': 'run', 'machine': 'laptop', 'folder': 'web', 'approved': True,
+            'plan_hash': 'a' * 64, 'approved_commands': [['npm', 'ci']],
+            'copy_from': {'machine': 'studio', 'folder': 'web'},
+        }
+
+        # 1. Timeout / lost link while running: NEVER roll back, say plainly that the folder was kept
+        mode['kind'] = 'timeout'
+        with self.assertRaises(FakeHttpError) as ctx:
+            srv.post(req_body, origin='desktop')
+        self.assertEqual(ctx.exception.code, 502)
+        self.assertTrue(getattr(ctx.exception, 'maybe_delivered', False))
+        self.assertIn('snap:s-0123456789ab', str(ctx.exception))
+        self.assertIn('kept', str(ctx.exception).lower())
+        self.assertEqual(rolled_back, [])
+
+        # 2. Unreadable non-dict reply: NEVER roll back
+        mode['kind'] = 'bad_reply'
+        with self.assertRaises(FakeHttpError) as ctx:
+            srv.post(req_body, origin='desktop')
+        self.assertEqual(ctx.exception.code, 502)
+        self.assertIn('kept', str(ctx.exception).lower())
+        self.assertEqual(rolled_back, [])
+
+        # 3. Step timed out on helper (child processes may still run): NEVER roll back
+        mode['kind'] = 'step_timeout'
+        with self.assertRaises(FakeHttpError) as ctx:
+            srv.post(req_body, origin='desktop')
+        self.assertEqual(ctx.exception.code, 400)
+        self.assertIn('kept', str(ctx.exception).lower())
+        self.assertEqual(rolled_back, [])
+
+        # 4. Real fleet.call replan (refused before running): keeps need=replan + plan and rolls back
+        mode['kind'] = 'replan'
+        with self.assertRaises(FakeHttpError) as ctx:
+            srv.post(req_body, origin='desktop')
+        self.assertEqual(ctx.exception.code, 409)
+        self.assertEqual(ctx.exception.extra.get('need'), 'replan')
+        self.assertEqual(ctx.exception.extra.get('plan'), {'plan_hash': 'b' * 64})
+        self.assertEqual(rolled_back, [('laptop', 's-0123456789ab')])
+
+        # 5. Clean non-zero exit (command already finished): rolls back and surfaces results
+        rolled_back.clear()
+        mode['kind'] = 'clean_fail'
+        with self.assertRaises(FakeHttpError) as ctx:
+            srv.post(req_body, origin='desktop')
+        self.assertEqual(ctx.exception.code, 400)
+        self.assertEqual(ctx.exception.extra['results'][0]['exit_code'], 1)
+        self.assertEqual(rolled_back, [('laptop', 's-0123456789ab')])
+
 
 if __name__ == '__main__':
     unittest.main()

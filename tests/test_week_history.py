@@ -238,6 +238,10 @@ class SummaryFieldsTest(unittest.TestCase):
             {'name': 'tower', 'label': 'Tower', 'online': False, 'os': 'windows', 'icon': 'tower', 'running': 0, 'cold': 0}])
         self.assertEqual((s['running'], s['cold'], s['online']), (2, 1, 2))   # the totals agree with the list
 
+    def test_machine_list_keeps_known_kinds(self):
+        self.f.set_form('desk', 'server')
+        self.assertEqual(self.f.summary()['machine_list'][0]['form'], 'server')
+
     def test_machine_list_before_the_first_poll(self):
         self.assertEqual([m['online'] for m in self.f.summary()['machine_list']], [False, False, False])
 

@@ -43,8 +43,46 @@ class ApiContractTest(unittest.TestCase):
             )
 
     def test_rust_swift_and_kotlin_clients_match_contract(self):
-        errs = api_spec.check_client_types()
+        skipped = {}
+        errs = api_spec.check_client_types(skipped=skipped)
+        checked = set(api_spec.CLIENT_CONTRACTS) - set(skipped)
+        self.assertIn('rust', checked, f'Rust client must always be checked (skipped={skipped})')
         self.assertEqual(errs, [], 'Client wire types drifted:\n' + '\n'.join(errs))
+
+    def test_missing_client_tree_is_skipped_with_reason_while_others_are_checked(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'native').mkdir()
+            (root / 'native' / 'a.rs').write_text('pub struct M { pub online: String }\n', encoding='utf-8')
+            specs = {
+                'rust': {'files': ['native/a.rs'], 'fields': ['online']},
+                'swift': {'files': ['ios/Fleet.swift'], 'fields': ['online']},
+                'kotlin': {'files': ['android-native/Fleet.kt'], 'fields': ['online']},
+            }
+            skipped = {}
+            errs = api_spec.check_client_types(contracts=specs, root=root, skipped=skipped)
+            self.assertIn('swift', skipped)
+            self.assertIn('ios/', skipped['swift'])
+            self.assertIn('kotlin', skipped)
+            self.assertIn('android-native/', skipped['kotlin'])
+            self.assertEqual(len(errs), 1, errs)
+            self.assertIn('rust:', errs[0])
+
+    def test_client_type_checker_catches_wrong_field_types(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'a.rs').write_text('pub struct M { pub online: String, pub machines: String }\n', encoding='utf-8')
+            (root / 'a.swift').write_text('struct M { var online: String; var machines: Int }\n', encoding='utf-8')
+            (root / 'a.kt').write_text('data class M(val online: Int, val machines: String)\n', encoding='utf-8')
+            bad = {
+                'rust': {'files': ['a.rs'], 'fields': ['online', 'machines']},
+                'swift': {'files': ['a.swift'], 'fields': ['online', 'machines']},
+                'kotlin': {'files': ['a.kt'], 'fields': ['online', 'machines']},
+            }
+            errs = api_spec.check_client_types(contracts=bad, root=root)
+            self.assertEqual(len(errs), 6, errs)
 
     def test_compatibility_rule_and_design_fixtures_cover_all_states(self):
         self.assertIn('Additive', self.saved.get('compatibility_rule', ''))

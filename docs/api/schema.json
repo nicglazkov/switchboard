@@ -5,6 +5,9 @@
     "/api/accounts": [
       "server.py"
     ],
+    "/api/accounts/destinations": [
+      "server.py"
+    ],
     "/api/action": [
       "server.py"
     ],
@@ -179,6 +182,9 @@
     "/api/message": [
       "server.py"
     ],
+    "/api/model_switch": [
+      "features.py"
+    ],
     "/api/models": [
       "server.py"
     ],
@@ -319,6 +325,9 @@
       "features.py"
     ],
     "/api/subchats/<did>/tell": [
+      "features.py"
+    ],
+    "/api/subchats/decline/clear": [
       "features.py"
     ],
     "/api/subchats/tell_parent": [

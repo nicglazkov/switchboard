@@ -214,6 +214,46 @@ class MarksTest(RpcBase):
         self.assertEqual((asked, read(p), kept(p)), ([], {'a': 1}, []))
         self.assertEqual(self.sb.locked_update(p, lambda d: dict(d, c=3)), {'a': 1, 'c': 3})
 
+    def test_must_update_raises_and_user_changes_never_pass_for_done(self):
+        p = self.sb.paths()['state'] / 'dismissed.json'
+        self.sb.locked_update(p, lambda d: dict(d, a=1))
+        with shut(p):
+            with self.assertRaises(OSError):
+                self.sb.locked_update(p, lambda d: dict(d, b=2), must=True, retry=0.05)
+        # accounts_update gives plain RpcError instead of KeyError when accounts.json can't be opened
+        af = self.sb.accounts_file()
+        self.sb._jput(af, {'v': 1, 'accounts': []})
+        with shut(af):
+            with self.assertRaisesRegex(self.sb.RpcError, 'could not be saved'):
+                self.sb.accounts_update(lambda rows: rows)
+        # _handover_info raises OSError when info.json can't be opened
+        hid = 'a1b2c3d4e5f6'
+        hp = self.sb.SB_HOME / 'handovers' / hid / 'info.json'
+        hp.parent.mkdir(parents=True, exist_ok=True)
+        self.sb._jput(hp, {'from': SID_A, 'agent': 'claude'})
+        with shut(hp):
+            with self.assertRaises(OSError):
+                self.sb._handover_info(hid, began=100.0)
+        # dismiss fails with an error instead of ok when dismissed.json can't be opened
+        self.transcript(SID_A, str(self.root), 100.0)
+        with shut(p):
+            r = self.sb.rpc({'verb': 'dismiss', 'sid': SID_A}, 100.0, [])
+        self.assertFalse(r.get('ok'))
+        self.assertIn('could not be dismissed', r.get('error', ''))
+        # codex rename fails with RpcError instead of ok when run file can't be opened
+        run = '1' * 20
+        rp = self.sb._codex_run_path(run)
+        rp.parent.mkdir(parents=True, exist_ok=True)
+        self.sb._jput(rp, {'run': run, 'sid': SID_A, 'account': 'codex-default', 'cwd': str(self.root)})
+        with shut(rp), mock.patch.object(self.sb, 'codex_runs', return_value=[{'run': run, 'sid': SID_A}]):
+            with self.assertRaisesRegex(self.sb.RpcError, 'could not be saved'):
+                self.sb.rpc_codex('rename', {'sid': SID_A, 'name': 'New'}, 100.0, {'run': run, 'sid': SID_A}, alive=set())
+        # codex_stop_run refuses to kill tmux if process list ('left') couldn't be saved
+        with shut(rp), mock.patch.object(self.sb, 'IS_WIN', False), \
+                mock.patch.object(self.sb, '_codex_ps', return_value=[]), \
+                mock.patch.object(self.sb, '_codex_under', return_value=[(99999, 1.0)]):
+            self.assertFalse(self.sb.codex_stop_run(run))
+
 
 class LibraryIndexTest(RpcBase):
     def test_a_damaged_index_does_not_forget_the_installed_tools(self):

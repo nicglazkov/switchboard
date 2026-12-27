@@ -9,6 +9,7 @@ Automatic failover runs ONLY when BOTH the computer's sleep setting AND the chat
 flag were explicitly turned on by a person."""
 import json
 import os
+import posixpath
 import re
 import threading
 from pathlib import Path
@@ -634,6 +635,14 @@ class Failover:
     def push_blocked_reason(self, machine, sid=None, folder=None):
         """Return a plain reason if pushing/deploying from this copy is blocked, else None.
         Two copies NEVER both push or deploy."""
+        def inside(root):
+            if not folder or not root:
+                return False
+            def canonical(p):
+                return posixpath.normpath(str(p).replace(chr(92), '/')).casefold()
+            base, target = canonical(root), canonical(folder)
+            return target == base or target.startswith(base.rstrip('/') + '/')
+
         if sid and not folder:
             folder = (self._session_row(machine, sid) or {}).get('folder')
         with self.lock:
@@ -645,24 +654,24 @@ class Failover:
                     f.get('orig_machine') == machine
                     and (
                         (sid and f.get('orig_sid') == sid)
-                        or (folder and f.get('orig_folder') and folder == f.get('orig_folder'))
+                        or inside(f.get('orig_folder'))
                     )
                 )
                 is_dst = (
                     f.get('dst_machine') == machine
                     and (
                         (sid and f.get('dst_sid') == sid)
-                        or (folder and f.get('dst_folder') and folder == f.get('dst_folder'))
+                        or inside(f.get('dst_folder'))
                     )
                 )
-                if is_orig and f.get('push_blocked_orig'):
+                if is_orig and (f.get('state') != 'resolved' or f.get('push_blocked_orig') is not False):
                     if f.get('state') != 'resolved':
                         return (
                             f'This chat also ran on {f.get("dst_label")} while {f.get("orig_label")} was asleep. '
                             'Choose which copy to keep before pushing or deploying.'
                         )
                     return f'Pushing from this copy on {f.get("orig_label")} is paused because you chose the copy on {f.get("dst_label")}.'
-                if is_dst and f.get('push_blocked_dst'):
+                if is_dst and (f.get('state') != 'resolved' or f.get('push_blocked_dst') is not False):
                     if f.get('state') != 'resolved':
                         return (
                             f'This copy carried on while {f.get("orig_label")} was asleep. '

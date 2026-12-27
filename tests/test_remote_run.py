@@ -114,6 +114,15 @@ class RemoteCommandTests(unittest.TestCase):
         ):
             return sb.rpc(req, 0)
 
+    def _ended(self, app, rid):
+        """The answer once the command has ended: a poll comes back as soon as there is output, which can be a moment before."""
+        until = time.monotonic() + 20
+        while True:
+            r = app.workspace.poll_remote_run(rid, {'offset': ['0'], 'wait_s': ['5']})
+            if r['done'] or time.monotonic() > until:
+                return r
+            time.sleep(0.05)
+
     def _make_app(self, studio_ok=True, studio_allowed=True):
         states = {
             'laptop': {'ok': True, 'platform': 'darwin', 'features': ['workspace_snap', 'remote_run']},
@@ -205,7 +214,7 @@ class RemoteCommandTests(unittest.TestCase):
         self.assertTrue(first['ok'] and not first['again'], first)
 
         # Wait for first run to complete
-        p = app.workspace.poll_remote_run(run_id, {'offset': ['0'], 'wait_s': ['10']})
+        p = self._ended(app, run_id)
         self.assertTrue(p['done'] and p['exit_code'] == 0, p)
 
         # Retry at server layer with same run_id -> returns existing run, does not run twice
@@ -365,7 +374,7 @@ class RemoteCommandTests(unittest.TestCase):
         })
         self.assertTrue(started['ok'], started)
         rid = started['run_id']
-        poll = app.workspace.poll_remote_run(rid, {'offset': ['0'], 'wait_s': ['10']})
+        poll = self._ended(app, rid)
         self.assertTrue(poll['done'], poll)
         # Printed secret is masked before leaving the computer
         self.assertNotIn(secret_tok, poll['output'])
@@ -382,6 +391,100 @@ class RemoteCommandTests(unittest.TestCase):
             self.assertEqual(run_dir.stat().st_mode & 0o077, 0)
             self.assertEqual((run_dir / 'meta.json').stat().st_mode & 0o077, 0)
             self.assertEqual((run_dir / 'output.log').stat().st_mode & 0o077, 0)
+
+    def test_late_open_keeps_new_run_lookup(self):
+        ws = self._make_app().workspace
+        rid = 'r-0123456789ab'
+        ws._runs[rid] = {'dst': 'work'}
+        ws._take_runs({rid: {'dst': 'old'}, 'r-aaaaaaaaaaaa': {'dst': 'personal'}}, None)
+        self.assertEqual(ws._runs[rid]['dst'], 'work')
+        self.assertIn('r-aaaaaaaaaaaa', ws._runs)
+
+    def test_remote_run_lookup_survives_server_restart(self):
+        app1 = self._make_app(studio_allowed=True)
+        started = app1.workspace.start_remote_run({
+            'machine': 'laptop', 'src_folder': 'app', 'to': 'studio', 'folder': 'app',
+            'command': [sys.executable, '-c', 'print("after-restart", flush=True)'],
+        })
+        rid = started['run_id']
+        # New Workspace instance reading state_dir/remote_runs.json (simulating server restart)
+        app2 = self._make_app(studio_allowed=True)
+        poll = self._ended(app2, rid)
+        self.assertTrue(poll['done'], poll)
+        self.assertIn('after-restart', poll['output'])
+
+    def test_stop_with_drop_defers_worktree_cleanup_until_worker_exits(self):
+        app = self._make_app(studio_allowed=True)
+        calls = []
+        state = {'done': False}
+
+        def fake_call(machine, req, timeout=30):
+            calls.append(req['verb'])
+            if req['verb'] == 'cmd_run':
+                return {'ok': True, 'state': 'running', 'done': False}
+            if req['verb'] == 'cmd_stop':
+                return {'ok': True, 'state': 'stopping', 'done': False}
+            if req['verb'] == 'cmd_poll':
+                return {'ok': True, 'state': 'stopped' if state['done'] else 'stopping', 'done': state['done'], 'output': ''}
+            if req['verb'] == 'ws_drop':
+                return {'ok': True}
+            return {'ok': True}
+
+        app._call = fake_call
+        work = {'snap_id': 's-0123456789ab', 'folder': 'snap:s-0123456789ab',
+                'excluded_secrets': [], 'included_ignored': [], 'ignored_files': []}
+        with mock.patch.object(app.workspace, 'transfer', return_value=work):
+            started = app.workspace.start_remote_run({
+                'machine': 'laptop', 'src_folder': 'app', 'to': 'studio', 'folder': 'app', 'command': 'sleep 30',
+            })
+        rid = started['run_id']
+        # Stop requested while worker is still shutting down -> does NOT drop prematurely, marks drop_pending
+        stopped = app.workspace.stop_remote_run(rid, {'drop': True})
+        self.assertTrue(stopped.get('drop_pending'))
+        self.assertNotIn('ws_drop', calls)
+
+        with mock.patch.object(app, '_call', return_value={'ok': True, 'done': True, 'keep_work': True}) as ask:
+            app.workspace.poll_remote_run(rid)
+            self.assertEqual(ask.call_count, 1)
+        # Once worker finishes, the next poll automatically drops the snapshot worktree
+        state['done'] = True
+        polled = app.workspace.poll_remote_run(rid, {'offset': ['0'], 'wait_s': ['0']})
+        self.assertTrue(polled.get('done'))
+        self.assertTrue(polled.get('dropped'))
+        self.assertEqual(calls.count('ws_drop'), 1)
+
+    def test_crashed_command_worker_marks_run_done_on_poll_and_stop(self):
+        rid = 'r-deadbeef0001'
+        run_dir = self.machines['studio']['sb_home'] / 'runs' / rid
+        run_dir.mkdir(parents=True)
+        (run_dir / 'output.log').write_text('partial output\n', encoding='utf-8')
+        # Record a worker pid that is no longer running and no done flag
+        (run_dir / 'meta.json').write_text(json.dumps({
+            'run_id': rid, 'cwd': str(self.dst), 'folder': 'app',
+            'snap_id': None, 'state': 'running', 'done': False, 'exit_code': None,
+            'worker_pid': 99999999, 'pid': 99999998, 'started_at': time.time() - 5,
+        }), encoding='utf-8')
+        with mock.patch.object(sb, '_pid_alive', return_value=False):
+            polled = self._run_on_machine('studio', {'verb': 'cmd_poll', 'run_id': rid, 'offset': 0})
+            self.assertTrue(polled['ok'], polled)
+            self.assertTrue(polled['done'])
+            self.assertEqual(polled['state'], 'failed')
+            self.assertIn('partial output', polled['output'])
+
+        # Same check for cmd_stop on a crashed worker
+        rid2 = 'r-deadbeef0002'
+        run_dir2 = self.machines['studio']['sb_home'] / 'runs' / rid2
+        run_dir2.mkdir(parents=True)
+        (run_dir2 / 'meta.json').write_text(json.dumps({
+            'run_id': rid2, 'cwd': str(self.dst), 'folder': 'app',
+            'snap_id': None, 'state': 'running', 'done': False, 'exit_code': None,
+            'worker_pid': 99999999, 'started_at': time.time() - 5,
+        }), encoding='utf-8')
+        with mock.patch.object(sb, '_pid_alive', return_value=False):
+            stopped = self._run_on_machine('studio', {'verb': 'cmd_stop', 'run_id': rid2})
+            self.assertTrue(stopped['ok'], stopped)
+            self.assertTrue(stopped['done'])
+            self.assertTrue(stopped['keep_work'])
 
 
 if __name__ == '__main__':

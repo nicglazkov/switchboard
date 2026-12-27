@@ -121,6 +121,23 @@ class WorkspaceSnapshotTests(unittest.TestCase):
         self.assertFalse(self._rpc('ws_drop', snap_id='s-123456789abc')['ok'])
         self.assertTrue(target.is_dir())
 
+    def test_prepare_first_copy_preserves_head_and_checks_portable_plan(self):
+        src, _, _ = self._make_pair('prepare')
+        (src / 'package-lock.json').write_bytes(b'{}')
+        plan = sb.project_prep_plan({'folder': src.name, 'copy_plan': True})
+        snap = self._rpc('ws_snapshot', folder=src.name)
+        self.assertTrue(snap['ok'], snap)
+        copy = self._rpc('ws_apply', standalone=True, **snap)
+        self.assertTrue(copy['ok'], copy)
+        target = Path(copy['path'])
+        self.assertEqual(_git(target, 'rev-parse', 'HEAD'), _git(src, 'rev-parse', 'HEAD'))
+        req = {'folder': copy['folder'], 'copy_plan': True}
+        self.assertEqual(sb.project_prep_plan(req)['plan_hash'], plan['plan_hash'])
+        (target / 'package-lock.json').write_bytes(b'changed')
+        res = sb.project_prep_run(dict(req, plan_hash=plan['plan_hash'],
+                                       approved_commands=[s['command'] for s in plan['steps']]))
+        self.assertEqual(res['need'], 'replan')
+
     def test_full_roundtrip_preserves_source_and_dest_and_incremental_bundle(self):
         src, dst, _ = self._make_pair('roundtrip')
 
@@ -607,6 +624,35 @@ class WorkspaceSnapshotTests(unittest.TestCase):
         )
         self.assertFalse(bad['ok'])
         self.assertIn('secret', bad['error'].lower())
+
+    def test_failed_run_save_drops_only_the_unstarted_copy(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
+        import workspace as ws_mod
+        ws = ws_mod.Workspace(mock.Mock(feat=None), self.tmp / 'ws-state', RuntimeError)
+        ws._require_ready = ws._require_remote_run_allowed = mock.Mock()
+        ws.transfer = mock.Mock(return_value=dict(folder='copy', snap_id='snapshot', excluded_secrets=[],
+                                                 ignored_files=[], included_ignored=[]))
+        with mock.patch.object(ws._runs_mem, 'save', side_effect=OSError), self.assertRaisesRegex(RuntimeError, 'Nothing started'):
+            ws._start_once({'src_folder': 'src'}, 'r-000000000001', 'work', 'echo', '')
+        ws.app._call.assert_called_once_with('work', {'verb': 'ws_drop', 'snap_id': 'snapshot'}, timeout=20)
+        self.assertFalse(ws._runs)
+
+    def test_workspace_runs_cache_is_bounded_in_memory(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
+        import workspace as ws_mod
+        ws = ws_mod.Workspace(mock.Mock(), self.tmp / 'ws-state', RuntimeError)
+        ws.state_dir.mkdir(exist_ok=True)
+        for i in range(260):
+            ws._runs[f'r-{i:012x}'] = {'dst': 'studio', 'started_at': float(i), 'done': i > 0}
+        ws._runs['r-000000000001']['done'] = False
+        ws._completed('r-000000000001', {'done': True})
+        reopened = ws_mod.Workspace(mock.Mock(), ws.state_dir, RuntimeError)
+        with self.assertRaisesRegex(RuntimeError, 'already finished'):
+            reopened._start_once({}, 'r-000000000001', 'work', 'echo', '')
+        reopened.app._call.assert_not_called()
+        self.assertLessEqual(len(ws._runs), 201)
+        self.assertIn('r-000000000000', ws._runs, 'active run stays in memory')
+        self.assertNotIn('r-000000000001', ws._runs, 'oldest completed runs are trimmed')
 
 
 if __name__ == '__main__':

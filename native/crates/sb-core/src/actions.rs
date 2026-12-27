@@ -320,14 +320,29 @@ pub fn for_session(s: &Session, snap: &Snapshot, now: f64) -> Vec<Action> {
             "unlink",
         ));
     }
-    if s.is_codex() {
-        // Codex chats do not do these yet (agent/sb.py answers "Codex chats do not do that yet"), and a claude.ai link
-        // is not theirs. Fork is `codex fork` (helper feature "codex_fork"). Move works when both computers support move_whole.
+    // Per-agent capabilities from the helper (#173). When the computer sends `agent_features`, use that list
+    // instead of hard-coded Codex rules; fall back to the legacy Codex check only for older helpers.
+    {
         use ActionId::*;
         let move_ok = can_move_any(s, snap);
-        items.retain(|x| !matches!(x.id, Fresh | Handoff | Attach | Keep | Open) && (move_ok || x.id != Continue));
-        if !snap.can_fork_chat(s) {
-            items.retain(|x| x.id != Fork); // an older helper: `codex fork` is not there to ask for
+        if let Some(has_fresh) = snap.agent_has(s, "fresh") {
+            let cap = |f: &str| snap.agent_has(s, f).unwrap_or(false);
+            items.retain(|x| match x.id {
+                Fresh => has_fresh,
+                Handoff => cap("handoff"),
+                Attach => cap("attach"),
+                Keep => cap("keep"),
+                Open => cap("remote_link"),
+                Fork => cap("fork"),
+                Continue => cap("continue") && move_ok,
+                _ => true,
+            });
+        } else if s.is_codex() {
+            // Legacy fallback for helpers older than #173 that do not send `agent_features`.
+            items.retain(|x| !matches!(x.id, Fresh | Handoff | Attach | Keep | Open) && (move_ok || x.id != Continue));
+            if !snap.can_fork_chat(s) {
+                items.retain(|x| x.id != Fork);
+            }
         }
     }
     if snap.away.is_some() {
@@ -751,5 +766,41 @@ mod live_models {
         assert_eq!(ultra_model(Some(&l)), None);
         let l = ApiModels { models: vec![row("opus", &[])], ..Default::default() };
         assert_eq!(ultra_model(Some(&l)), Some("opus"));
+    }
+
+    #[test]
+    fn actions_follow_per_agent_features_instead_of_hardcoded_codex_rules() {
+        let raw: crate::api::ApiSessions = serde_json::from_value(serde_json::json!({
+            "now": 1000.0,
+            "machines": [{
+                "name": "studio",
+                "label": "Studio",
+                "online": true,
+                "features": ["codex", "codex_fork", "codex_fresh"],
+                "agent_features": {
+                    "codex": ["start", "resume", "fork", "fresh", "handoff", "stop", "dismiss", "rename", "terminal"]
+                },
+                "sessions": [{
+                    "sid": "11111111-2222-3333-4444-555555555555",
+                    "agent": "codex",
+                    "kind": "background",
+                    "status": "idle",
+                    "title": "Build",
+                    "folder": "app",
+                    "active": 990.0
+                }]
+            }]
+        }))
+        .unwrap();
+        let snap = crate::model::normalize(&raw, 1000.0);
+        let s = snap.sessions()[0];
+        let ids: Vec<ActionId> = for_session(s, &snap, 1000.0).into_iter().map(|a| a.id).collect();
+        // Adapter advertises fresh, handoff, fork -> shown on Codex without hard-coded exceptions!
+        assert!(ids.contains(&ActionId::Fresh));
+        assert!(ids.contains(&ActionId::Handoff));
+        assert!(ids.contains(&ActionId::Fork));
+        // Adapter does NOT advertise remote_link or keep -> hidden cleanly
+        assert!(!ids.contains(&ActionId::Open));
+        assert!(!ids.contains(&ActionId::Keep));
     }
 }

@@ -39,7 +39,6 @@ LIVE = ('waiting', 'starting')
 STATES = LIVE + ('started', 'failed', 'unclear', 'cancelled')
 WINDOWS = {'five': '5-hour', 'week': 'weekly'}
 TEXT_MAX = 300                   # characters of the first message in a list; the whole of it is in one item's answer
-MAYBE = 'Check the list before you start it again.'
 
 
 def log(msg):
@@ -205,6 +204,25 @@ class Later:
         with self.lock:
             return any(it['state'] == 'waiting' and it.get('dispatch') and self._due(it, now) is None for it in self.items)
 
+    def free_for_auto(self, from_chat, candidates):
+        """Computers from `candidates` that have a free place for an immediate auto dispatch, or [] if it must wait (#872)."""
+        now, places = self.app.clock(), self.places()
+        if places is None:
+            return []
+        with self.lock:
+            if any(it['state'] == 'waiting' and it.get('dispatch') and self._due(it, now) is None for it in self.items):
+                return []
+        free, _ = places.free_machines(from_chat, candidates)
+        return free
+
+    def assign_machine(self, jid, machine):
+        """Record the concrete computer chosen for a starting auto item before launching (#872)."""
+        with self.lock:
+            it = next((x for x in self.items if x.get('job') == jid and x['state'] == 'starting'), None)
+            if it is not None and it['machine'] != machine:
+                it['machine'] = machine
+                self._save()
+
     def _waits(self, it, now, places):
         """What an item waits for, in plain words; None when it can start. places: a function that says them."""
         why = self._due(it, now)
@@ -224,6 +242,11 @@ class Later:
         p = places()
         if p is None:
             return "Waiting until Switchboard can read which chats are working."
+        if it['machine'] == 'auto':
+            acct = (it.get('plan') or {}).get('req', {}).get('account')
+            cands = [x[0] if isinstance(x, (tuple, list)) else x for x in self.app.feat.auto._cands(acct)[0]]
+            _, reason = p.free_machines((p.recs.get(it['dispatch']) or {}).get('from'), cands)
+            return reason
         return p.full((p.recs.get(it['dispatch']) or {}).get('from'), it['machine'])
 
     def _due(self, it, now):
@@ -434,6 +457,8 @@ class Later:
                 it.update(state='started', over=now, machine=job.get('machine') or it['machine'],
                           **{k: job[k] for k in ('sid', 'url', 'name', 'bg_id') if job.get(k)})
             elif job.get('unsent'):
+                if it.get('dispatch') and ((it.get('plan') or {}).get('auto') or {}).get('dispatch'):
+                    it['machine'] = 'auto'  # never reached a computer: pick again among free ones next turn (#872)
                 it.update(state='waiting', after=now + AGAIN)
                 it.pop('job', None)
                 if not job.get('start_id'):
@@ -503,8 +528,20 @@ class Later:
         for k in ('error', 'need', 'sid', 'url', 'begun', 'over'):
             if it.get(k):
                 out[k] = it[k]
+        if it.get('dispatch'):
+            out['dispatch'] = it['dispatch']
+            places = places or self._once()
+            taken = places()
+            rec = (taken.recs.get(it['dispatch']) or {}) if taken else {}
+            src = rec.get('from') or {}
+            if src.get('machine') and src.get('sid'):
+                threads = self.dispatch.threads
+                who = self.dispatch.sent._from(src, threads.chats if threads else {})
+                title = str(who.get('title') or '').strip() or 'Chat ' + str(src['sid'])[:8]
+                out['sender'] = f"{title[:100]} on {who['label']}"
         if it['state'] == 'waiting':
-            out['waiting'] = self._waits(it, now, places or self.places) or f'Next to start on {out["label"]}.'
+            places = places or self._once()
+            out['waiting'] = self._waits(it, now, places) or f'Next to start on {out["label"]}.'
         elif it['state'] == 'starting':
             out['waiting'] = f'Starting on {out["label"]}.'
         sent = bool(it.get('dispatch'))

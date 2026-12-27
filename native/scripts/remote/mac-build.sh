@@ -29,6 +29,7 @@ export SB_BUILD="${SB_BUILD:-$(date -u +%Y%m%d%H%M%S)}"
 . scripts/clean-paths.sh
 neutral_target
 clean_paths
+clean_c_paths aarch64-apple-darwin x86_64-apple-darwin
 . scripts/remote/easy.sh
 easy
 easy_wait

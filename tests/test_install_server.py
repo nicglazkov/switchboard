@@ -240,6 +240,17 @@ class OneAtATime(Installs):
         fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return f
 
+    def test_signal_while_taking_lock_does_not_undo_another_install(self):
+        self.share.mkdir(parents=True)
+        staging = self.share / 'app.new'
+        staging.mkdir()
+        self.shim('flock', '#!/bin/sh\nkill -TERM "$INSTALL_PID"\nexit 1\n')
+        script = self.kit('1.2.3')
+        boot = self.shim('launcher', '#!/bin/bash\nexport INSTALL_PID=$$\nexec bash "$@"\n')
+        code, out = self.run_script(boot, str(script), '--yes', '--no-hub', '--plain')
+        self.assertNotEqual(code, 0, out)
+        self.assertTrue(staging.exists())
+
     def test_a_second_install_changes_nothing_while_one_runs(self):
         self.assertEqual(self.install('1.0.0', '--no-hub')[0], 0)
         lock = self.hold()  # (the server that install started doesn't hold it)
@@ -273,6 +284,76 @@ class OneAtATime(Installs):
         code, out = self.install('1.0.0', '--no-hub')
         self.assertEqual((code, self.BUSY in out), (1, True), out)
         lock.close()
+
+    def test_first_install_lock_is_unlinked_while_held_and_never_by_a_loser(self):
+        """A losing concurrent first install never removes the active lock file, and a holder removes it before freeing fd 9."""
+        import fcntl, threading
+        # 1. Two first installs both observe LOCK_WAS=0 before one_at_a_time: the loser must not unlink the winner's lock.
+        ready, taken = self.tmp / 'ready', self.tmp / 'taken'
+        self.shim('uname', f"""#!/bin/sh
+if [ ! -f "{taken}" ]; then
+  : > "{ready}"
+  while [ ! -f "{taken}" ]; do sleep 0.02; done
+fi
+exec /usr/bin/uname "$@"
+""")
+        held = {}
+
+        def take_lock():
+            end = time.time() + 10
+            while not ready.exists() and time.time() < end:
+                time.sleep(0.01)
+            held['f'] = self.hold()
+            taken.write_text('1')
+
+        t = threading.Thread(target=take_lock, daemon=True)
+        t.start()
+        code, out = self.install('1.0.0', '--no-hub')
+        t.join(5)
+        self.assertEqual((code, self.BUSY in out), (1, True), out)
+        lock_file = self.share / 'install.lock'
+        self.assertTrue(lock_file.exists(), 'loser must not remove the winner lock file')
+        self.assertEqual(os.stat(lock_file).st_ino, os.fstat(held['f'].fileno()).st_ino)
+        held['f'].close()
+        lock_file.unlink()
+        self.share.rmdir()
+        (self.fake / 'uname').unlink()
+
+        # 2. A refused first install that holds the lock removes install.lock BEFORE releasing fd 9.
+        probe = self.tmp / 'lock-state'
+        self.shim('rm', f"""#!/bin/sh
+for a in "$@"; do
+  case "$a" in
+    */install.lock)
+      "{sys.executable}" -c '
+import fcntl, sys
+try:
+    f = open(sys.argv[1], "a")
+    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    res = "unlocked"
+except BlockingIOError:
+    res = "locked"
+open(sys.argv[2], "w").write(res)
+' "$a" "{probe}"
+      ;;
+  esac
+done
+exec /bin/rm "$@"
+""")
+        # Hold the chosen server port so the first install refuses cleanly after taking install.lock.
+        from tests.helpers import free_port
+        busy = free_port()
+        sock = socket.socket()
+        sock.bind(('127.0.0.1', busy))
+        sock.listen(1)
+        self.addCleanup(sock.close)
+        code, out = self.run_script(self.kit('1.0.1'), '--yes', '--no-setup', '--plain', '--no-hub',
+                                    '--ports', f'{busy},{free_port()},{free_port()}')
+        self.assertEqual(code, 1, out)
+        self.assertTrue(probe.exists(), out)
+        self.assertEqual(probe.read_text(), 'locked', 'install.lock must be unlinked while still locked by fd 9')
+        self.assertFalse(lock_file.exists())
+        self.assertFalse(self.share.exists())
         code, out = self.install('2.0.0', '--no-hub')
         self.assertEqual((code, 'could not lock' in out), (0, False), out)
 
@@ -315,6 +396,85 @@ print('switchboard-hub A')
         self.assertEqual(p.wait(60), 0)
         self.assertEqual((self.tmp / 'looked').read_text(), 'held')
         self.hold()  # and it's free afterwards
+
+    def test_both_uninstalls_stop_while_an_install_runs_and_change_nothing(self):
+        self.assertEqual(self.install('1.0.0', '--no-hub', '--no-start')[0], 0)
+        lock = self.hold()
+        try:
+            code, out = self.run_script(INSTALL / 'install-server.sh', '--uninstall', '--plain')
+            self.assertEqual(code, 1, out)
+            self.assertIn('already running', out.lower())
+            self.assertEqual(self.installed_version(), '1.0.0', 'install-server.sh --uninstall changed nothing')
+            code2, out2 = self.run_script(self.bin / 'switchboard', 'uninstall', '--yes')
+            self.assertEqual(code2, 1, out2)
+            self.assertIn('already running', out2.lower())
+            self.assertEqual(self.installed_version(), '1.0.0', 'switchboard uninstall changed nothing')
+        finally:
+            lock.close()
+
+    def test_an_install_during_uninstall_stops_with_a_plain_message(self):
+        self.assertEqual(self.install('1.0.0', '--no-hub', '--no-start')[0], 0)
+        # Put a fake sb.py helper whose uninstall pauses briefly while an install tries to run.
+        flag_in = self.tmp / 'uninstall_in'
+        flag_go = self.tmp / 'uninstall_go'
+        sb = self.home / '.claude' / 'switchboard' / 'sb.py'
+        sb.parent.mkdir(parents=True, exist_ok=True)
+        sb.write_text(f"""import pathlib, time
+pathlib.Path({str(flag_in)!r}).write_text('in')
+end = time.time() + 15
+while not pathlib.Path({str(flag_go)!r}).exists() and time.time() < end:
+    time.sleep(0.05)
+""")
+        p = subprocess.Popen(['bash', str(self.bin / 'switchboard'), 'uninstall', '--yes'],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, env=self.env)
+        try:
+            end = time.time() + 15
+            while not flag_in.exists() and time.time() < end:
+                time.sleep(0.05)
+            self.assertTrue(flag_in.exists(), 'uninstall reached helper step')
+            code, out = self.install('2.0.0', '--no-hub', '--no-start')
+            self.assertEqual(code, 1, out)
+            self.assertIn('already running', out.lower())
+        finally:
+            flag_go.write_text('go')
+            p.communicate(timeout=30)
+        self.assertEqual(p.returncode, 0)
+        self.assertFalse((self.share / 'app').exists(), 'uninstall finished cleanly without the install interfering')
+
+    def test_a_lock_on_a_deleted_file_does_not_count_as_held(self):
+        from unittest import mock
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
+        import selfupdate
+        self.assertEqual(self.install('1.0.0', '--no-hub', '--no-start')[0], 0)
+        # Hold a lock on an unlinked install.lock file (simulating a deleted lock file), while another process holds the new live lock.
+        stale = self.hold()
+        (self.share / 'install.lock').unlink()
+        live = self.hold()
+        try:
+            # 1. Passing the deleted lock fd to install-server.sh must NOT bypass the live lock.
+            os.set_inheritable(stale.fileno(), True)
+            p = subprocess.run(['bash', str(self.kit('2.0.0')), '--yes', '--no-setup', '--plain', '--no-service', '--no-start', '--no-hub'],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                               env=dict(self.env, SWITCHBOARD_LOCK_FD=str(stale.fileno())), pass_fds=(stale.fileno(),), timeout=30)
+            self.assertEqual(p.returncode, 1, p.stdout)
+            self.assertIn('already running', p.stdout.lower())
+            # 2. selfupdate.take_lock must refuse while the live lock is held, and acquire a fresh live inode once freed.
+            with mock.patch.object(selfupdate, 'SHARE', self.share):
+                with self.assertRaises(RuntimeError):
+                    selfupdate.take_lock()
+        finally:
+            stale.close()
+            live.close()
+        # Once freed, selfupdate.take_lock succeeds and holds the current inode on disk.
+        with mock.patch.object(selfupdate, 'SHARE', self.share):
+            fd = selfupdate.take_lock()
+            try:
+                st_fd = os.fstat(fd)
+                st_path = os.stat(self.share / 'install.lock')
+                self.assertEqual((st_fd.st_dev, st_fd.st_ino), (st_path.st_dev, st_path.st_ino))
+            finally:
+                os.close(fd)
 
     def test_after_a_killed_install_the_next_one_goes_back_to_the_server_that_worked(self):
         self.assertEqual(self.install('1.0.0', '--hub-binary', self.hub('A'))[0], 0)
@@ -611,6 +771,32 @@ exit 0
         self.assertIn('~/.local/bin/switchboard-app is taken', out)
         self.assertEqual((self.bin / 'switchboard').read_bytes(), self.APP)
         self.assertEqual((self.bin / 'switchboard-app').read_text(), 'mine')
+
+    def test_first_install_never_writes_through_a_staging_link(self):
+        self.bin.mkdir(parents=True)
+        mine = self.home / 'notes'
+        mine.write_text('keep')
+        link = self.bin / 'switchboard.new'
+        link.symlink_to(mine)
+        code, out = self.install('1.0.0', '--no-hub', '--no-start')
+        self.assertNotEqual(code, 0, out)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(mine.read_text(), 'keep')
+
+    def test_foreign_script_and_backup_survive_install_and_uninstall(self):
+        self.bin.mkdir(parents=True)
+        ctl = self.bin / 'switchboard'
+        backup = self.bin / 'switchboard.before'
+        backup.write_text('my backup')
+        ctl.write_text('#!/bin/sh\necho mine')
+        code, out = self.install('1.0.0', '--no-hub', '--no-start')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(backup.read_text(), 'my backup')
+        self.assertEqual((self.bin / 'switchboard-before').read_text(), '#!/bin/sh\necho mine')
+        ctl.write_text('#!/bin/sh\ntouch "$HOME/ran"')
+        self.run_script(INSTALL / 'install-server.sh', '--uninstall', '--plain')
+        self.assertTrue(ctl.exists())
+        self.assertFalse((self.home / 'ran').exists())
 
     def test_a_standby_has_the_parts_of_a_home_computer_and_nothing_running(self):
         code, out = self.run_script(self.kit('1.0.0'), '--yes', '--plain', '--standby', '--hub-binary', self.hub('A'))

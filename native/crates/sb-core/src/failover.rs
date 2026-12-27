@@ -146,6 +146,20 @@ impl FailoverSnapshot {
     }
 }
 
+/// Build the POST /api/failover mark_safe request body for per-chat automatic failover permission.
+pub fn mark_safe_body(machine: &str, sid: &str, safe: bool) -> serde_json::Value {
+    serde_json::json!({"op": "mark_safe", "machine": machine, "sid": sid, "safe": safe})
+}
+
+/// Build the POST /api/failover resolve request body, including `primary` when choosing which copy may push.
+pub fn resolve_body(fork_id: &str, choice: &str, primary: Option<&str>) -> serde_json::Value {
+    let mut body = serde_json::json!({"op": "resolve", "fork_id": fork_id, "choice": choice});
+    if let Some(p) = primary.filter(|p| matches!(*p, "moved" | "original")) {
+        body["primary"] = serde_json::json!(p);
+    }
+    body
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,5 +209,31 @@ mod tests {
         assert!(snap.diverged_forks().is_empty());
         assert!(!snap.push_blocked_for("studio", "s2"));
         assert!(snap.push_blocked_for("laptop", "s1"));
+    }
+
+    #[test]
+    fn resolve_body_includes_primary_for_keep_both() {
+        let moved = resolve_body("fk-1", "keep_both", Some("moved"));
+        assert_eq!(moved["choice"], "keep_both");
+        assert_eq!(moved["primary"], "moved");
+
+        let orig = resolve_body("fk-1", "keep_both", Some("original"));
+        assert_eq!(orig["primary"], "original");
+
+        let plain = resolve_body("fk-1", "keep_moved", None);
+        assert!(plain.get("primary").is_none());
+    }
+
+    #[test]
+    fn mark_safe_body_and_snapshot_track_per_chat_permission() {
+        let on = mark_safe_body("laptop", "s1", true);
+        assert_eq!(on, serde_json::json!({"op": "mark_safe", "machine": "laptop", "sid": "s1", "safe": true}));
+        let off = mark_safe_body("laptop", "s1", false);
+        assert_eq!(off["safe"], false);
+
+        let mut snap = FailoverSnapshot::default();
+        assert!(!snap.is_safe_to_repeat("laptop:s1"));
+        snap.safe_to_repeat.push("laptop:s1".into());
+        assert!(snap.is_safe_to_repeat("laptop:s1"));
     }
 }

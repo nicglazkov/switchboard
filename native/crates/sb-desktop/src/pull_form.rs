@@ -179,6 +179,9 @@ impl PullForm {
                 // (an answer about another branch, when the chat went to one, says nothing about this)
                 let mine = p.branch.as_ref() == Some(&self.branch);
                 self.sure = mine && p.gh.as_deref() == Some("ok");
+                if self.sure && p.ready() && self.note.is_some() {
+                    self.note = Some("GitHub found no open pull request. You can try again.".into());
+                }
                 let open = p.pr.clone().filter(|_| mine && p.open());
                 let _ = self.line.update(cx, |l, cx| l.know(p, cx));
                 if let Some(pr) = open {
@@ -429,7 +432,7 @@ mod tests {
             assert!(!f.sure && f.note.is_some());
             // nothing is open: the button works again, with what went wrong beside it
             f.looked(Ok(pull(json!({}))), cx);
-            assert!(f.sure && f.note.is_some());
+            assert!(f.sure && f.note.as_deref().unwrap().contains("You can try again"));
             f.looked(Ok(pull(json!({"pr": open()}))), cx);
         });
         line.read_with(cx, |l, cx| assert!(l.form(cx).is_none() && l.pr(cx).is_some(), "it was open after all"));

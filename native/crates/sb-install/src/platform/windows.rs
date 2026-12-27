@@ -261,6 +261,42 @@ impl Graphics {
     }
 }
 
+const TEMP_OWNER: &str = ".switchboard-installer";
+
+#[cfg(any(windows, test))]
+fn reserve_temp(dir: &Path) -> std::io::Result<()> {
+    // A PID can be reused. Never adopt an existing folder, even one with our name.
+    std::fs::create_dir(dir)?;
+    if let Err(e) = std::fs::write(dir.join(TEMP_OWNER), NAME) {
+        let _ = std::fs::remove_dir(dir);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Removes leftover `sb-setup-<pid>` and `sb-uninstall-<pid>` folders in `temp` whose installer process is gone.
+/// Leaves `my_pid`, live PIDs and unrelated folders alone.
+pub fn clean_stale_setup_dirs(temp: &Path, my_pid: u32, alive: impl Fn(u32) -> bool) {
+    let Ok(entries) = std::fs::read_dir(temp) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let rest = name.strip_prefix("sb-setup-").or_else(|| name.strip_prefix("sb-uninstall-"));
+        let Some(pid) =
+            rest.filter(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit())).and_then(|r| r.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid != my_pid
+            && !alive(pid)
+            && entry.file_type().is_ok_and(|t| t.is_dir())
+            && std::fs::read_to_string(entry.path().join(TEMP_OWNER)).is_ok_and(|s| s == NAME)
+        {
+            let _ = crate::swap::remove_tree(&entry.path());
+        }
+    }
+}
+
 #[cfg(windows)]
 pub use real::Windows;
 #[cfg(windows)]
@@ -289,7 +325,16 @@ mod real {
 
     impl Windows {
         pub fn new(places: Places) -> Windows {
+            Self::clean_stale();
             Windows { places, unpacked: Mutex::new(None), self_delete: Mutex::new(None) }
+        }
+
+        fn clean_stale() {
+            let live: std::collections::HashSet<u32> = sys::processes().into_iter().map(|(p, _)| p).collect();
+            if live.is_empty() {
+                return;
+            }
+            super::clean_stale_setup_dirs(&std::env::temp_dir(), std::process::id(), |pid| live.contains(&pid));
         }
 
         fn present(&self, key: &str, value: Option<&str>) -> bool {
@@ -342,8 +387,10 @@ mod real {
             if !crate::pack::attached(&exe).map_err(|e| e.to_string())?.is_some() {
                 return Err(missing());
             }
-            let dir = std::env::temp_dir().join(format!("sb-setup-{}", std::process::id())).join(NAME);
-            let _ = crate::swap::remove_tree(&dir);
+            Self::clean_stale();
+            let root = std::env::temp_dir().join(format!("sb-setup-{}", std::process::id()));
+            super::reserve_temp(&root).map_err(|e| format!("Couldn't create a temporary setup folder. {e}"))?;
+            let dir = root.join(NAME);
             if let Err(e) = crate::pack::extract(&exe, &dir) {
                 let _ = crate::swap::remove_tree(dir.parent().unwrap_or(&dir));
                 return Err(format!("Couldn't unpack {NAME}. {e} Download the installer again and retry."));
@@ -496,8 +543,9 @@ mod real {
                 }
                 // A running exe can be renamed but not deleted: move it out, and delete it once it has quit.
                 let away = std::env::temp_dir().join(format!("sb-uninstall-{}", std::process::id()));
-                std::fs::create_dir_all(&away)?;
+                super::reserve_temp(&away)?;
                 if let Err(e) = std::fs::rename(own, away.join(uninstaller_name())) {
+                    let _ = std::fs::remove_file(away.join(super::TEMP_OWNER));
                     let _ = std::fs::remove_dir(&away);
                     return Err(e);
                 }
@@ -942,5 +990,29 @@ mod tests {
         assert_eq!(Graphics::Hardware.warning(), None);
         assert!(Graphics::None.warning().unwrap().contains("DirectX 11"));
         assert!(Graphics::SoftwareOnly.warning().unwrap().contains("may feel slow"));
+    }
+
+    #[test]
+    fn stale_setup_folders_are_cleaned_while_live_ones_stay() {
+        let d = crate::testdir::path("sb-install-stale-setup");
+        let _ = std::fs::remove_dir_all(&d);
+        for name in ["sb-setup-111", "sb-uninstall-112", "sb-setup-222", "sb-setup-333", "sb-setup-notes", "other"] {
+            std::fs::create_dir_all(&d).unwrap();
+            reserve_temp(&d.join(name)).unwrap();
+            std::fs::write(d.join(name).join("x"), "data").unwrap();
+        }
+        let other = d.join("sb-setup-444");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("mine"), "data").unwrap();
+        assert!(reserve_temp(&other).is_err());
+        clean_stale_setup_dirs(&d, 333, |pid| pid == 222);
+        assert!(other.join("mine").exists());
+        assert!(!d.join("sb-setup-111").exists(), "dead setup dir goes");
+        assert!(!d.join("sb-uninstall-112").exists(), "dead uninstall dir goes");
+        assert!(d.join("sb-setup-222").exists(), "live setup dir stays");
+        assert!(d.join("sb-setup-333").exists(), "own setup dir stays");
+        assert!(d.join("sb-setup-notes").exists(), "non-pid folder stays");
+        assert!(d.join("other").exists(), "unrelated folder stays");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

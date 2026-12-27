@@ -4,8 +4,9 @@
 
 # Switchboard
 
-Switchboard shows the [Claude Code](https://claude.com/claude-code) chats from all your computers on one board,
-where you can answer them, open their terminals and start new ones.
+Switchboard shows the coding-agent chats ([Claude Code](https://claude.com/claude-code), Codex, Antigravity,
+OpenCode, and GitHub Copilot) from all your computers on one board, where you can answer them, open their
+terminals and start new ones. [Compare platform support](docs/platforms.md).
 
 [![CI](https://github.com/nicglazkov/switchboard/actions/workflows/ci.yml/badge.svg)](https://github.com/nicglazkov/switchboard/actions/workflows/ci.yml)
 [![Docs](https://github.com/nicglazkov/switchboard/actions/workflows/docs.yml/badge.svg)](https://nicglazkov.github.io/switchboard/)
@@ -34,7 +35,7 @@ It runs on your own computers. There is no account and no cloud service.
 | Part | Runs on |
 |---|---|
 | Server | macOS or Linux. Windows works with fewer features |
-| Helper | macOS, Linux or Windows, with Claude Code installed and signed in |
+| Helper | macOS, Linux, or Windows, with Claude Code, Codex, Antigravity, OpenCode, or Copilot installed |
 | Desktop app | macOS 11 or later, 64-bit Windows, Linux x86_64 |
 | Phone apps | Not released. There is nothing to download for iPhone or Android |
 
@@ -44,7 +45,7 @@ The installers bring their own Python. Where that build doesn't run, the compute
 
 - A small **server** runs on one of your computers that stays on. The docs call this the home computer. It keeps
   the board.
-- A **helper** on each computer where you use Claude Code reports that computer's chats to the server.
+- A **helper** on each computer where you run coding agents reports that computer's chats to the server.
 - The **app** shows the board and sends back what you type.
 
 One computer can be all three. The chats stay where they are: a chat on your desktop still runs on your desktop,
@@ -70,7 +71,7 @@ cold** or **Quiet**. From it you can:
     ```
 
 2. Add your computers. Setup shows a one-time code and a line to paste on each Mac, Linux or Windows computer
-   where you use Claude Code.
+   where you run coding agents.
 3. Install the app from the [latest release](https://github.com/nicglazkov/switchboard/releases/latest):
 
     | | |

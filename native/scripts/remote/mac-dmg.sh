@@ -39,6 +39,7 @@ bash scripts/remote/mac-build.sh
 . scripts/clean-paths.sh
 neutral_target
 clean_paths
+clean_c_paths aarch64-apple-darwin x86_64-apple-darwin
 easy_wait
 cargo build --config target/clean-paths.toml --release --locked -q -p sb-install --target aarch64-apple-darwin --target x86_64-apple-darwin
 rm -rf "$I"
@@ -207,9 +208,25 @@ if [ -n "${SB_SIGN_IDENTITY:-}" ]; then
     fi
     xcrun stapler staple "$OUT"
     xcrun stapler validate "$OUT"
+    # Apple notarizes every signed bundle inside the DMG, so the ticket staples straight onto Switchboard.app.
+    xcrun stapler staple dist/Switchboard.app
+    xcrun stapler validate dist/Switchboard.app
   else
     echo "notarizing: skipped (set SB_NOTARY_PROFILE, or SB_NOTARY_KEY_ID, SB_NOTARY_ISSUER and SB_NOTARY_KEY_PATH)"
   fi
+  # Re-pack Switchboard-mac.zip from the Developer ID-signed (and stapled) app so in-app updates never swap a
+  # signed app for an ad hoc one (#585).
+  rm -f dist/Switchboard-mac.zip
+  ditto -c -k --keepParent dist/Switchboard.app dist/Switchboard-mac.zip
+  mkdir -p "$W/zip-check"
+  ditto -x -k dist/Switchboard-mac.zip "$W/zip-check"
+  codesign --verify --deep --strict "$W/zip-check/Switchboard.app"
+  info=$(codesign -dv "$W/zip-check/Switchboard.app" 2>&1)
+  if grep -qE '^(Signature=adhoc|TeamIdentifier=not set)$' <<<"$info"; then
+    echo "mac-dmg: Switchboard.app inside Switchboard-mac.zip is still ad hoc signed" >&2
+    exit 1
+  fi
+  echo "mac zip (signed): $(stat -f %z dist/Switchboard-mac.zip) bytes"
 fi
 hdiutil verify -quiet "$OUT"
 echo "dmg: $OUT $(stat -f %z "$OUT") bytes"

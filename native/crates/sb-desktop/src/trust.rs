@@ -170,6 +170,7 @@ pub fn card(
             div()
                 .mt(px(4.))
                 .flex()
+                .flex_wrap()
                 .justify_end()
                 .gap(px(8.))
                 .child(

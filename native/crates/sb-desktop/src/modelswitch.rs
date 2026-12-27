@@ -59,6 +59,8 @@ struct Sub {
     pick: ui::Drop,
 }
 
+const HANDOVER_SAYS: &str = "This chat is asking something. Answer it first.";
+
 /// One press of the button, and what came of it.
 struct Press {
     /// The id it goes out under. The same one again gets the first answer, so it never makes two chats.
@@ -597,6 +599,14 @@ impl ModelSwitch {
         if m.id.is_empty() {
             return self.close(window, cx);
         }
+        if !g.agent.is_acp()
+            && !self.press.now
+            && self.session(cx).is_some_and(|s| s.status.as_deref() == Some("waiting"))
+        {
+            self.press.error = Some(HANDOVER_SAYS.into());
+            cx.notify();
+            return;
+        }
         if !matches!(g.agent, Agent::Claude | Agent::Silk) {
             return self.go_on(g.agent, m.id.clone(), None, cx);
         }
@@ -613,6 +623,14 @@ impl ModelSwitch {
     /// The same chat goes on with another model of its provider, or with another effort.
     fn go_on(&mut self, agent: Agent, model: String, effort: Option<String>, cx: &mut Context<Self>) {
         if self.press.sending {
+            return;
+        }
+        if !agent.is_acp()
+            && !self.press.now
+            && self.session(cx).is_some_and(|s| s.status.as_deref() == Some("waiting"))
+        {
+            self.press.error = Some(HANDOVER_SAYS.into());
+            cx.notify();
             return;
         }
         let Some(key) = self.key.clone() else { return };
@@ -1282,12 +1300,95 @@ impl ModelSwitch {
         if let Some(error) = self.press.error.clone() {
             rows.push(ui::wrap(error).px(px(8.)).text_color(t.bad).into_any_element());
         }
-        let once =
-            now.is_acp() && app.snap.machine(&s.machine).is_some_and(|m| m.features.iter().any(|f| f == "model_once"));
-        if working || once {
+        if let Some(sw) = s.model_switch.clone() {
+            let interrupted = sw.state == "interrupted";
+            let (m1, sid1) = (s.machine.clone(), s.sid.clone());
+            let (m2, sid2) = (s.machine.clone(), s.sid.clone());
+            let mut box_el = div()
+                .mx(px(4.))
+                .mb(px(4.))
+                .p(px(8.))
+                .rounded(px(ui::R_ITEM))
+                .bg(t.panel2)
+                .border_1()
+                .border_color(if interrupted { t.cold } else { t.line2 })
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(ui::wrap(sw.note.clone()).text_size(px(12.)).text_color(if interrupted {
+                    t.cold
+                } else {
+                    t.dim
+                }));
+            if interrupted {
+                box_el = box_el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            ui::line_btn(t, "ms-finish-interrupted", 26.)
+                                .px(px(8.))
+                                .text_size(px(12.))
+                                .child("Finish switch")
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    let core = this.app.read(cx).core.clone();
+                                    let (m, sid) = (m1.clone(), sid1.clone());
+                                    this.press.sending = true;
+                                    this.press.error = None;
+                                    cx.spawn(async move |this, cx| {
+                                        let res = cx
+                                            .background_executor()
+                                            .spawn(async move { core.model_switch_action(&m, &sid, "finish") })
+                                            .await;
+                                        let _ = this.update(cx, |v, cx| {
+                                            v.press.sending = false;
+                                            if let Err(e) = res {
+                                                v.press.error = Some(e.to_string());
+                                            } else {
+                                                v.app.update(cx, |a, cx| {
+                                                    a.refresh_in(std::time::Duration::from_millis(200), cx)
+                                                });
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .detach();
+                                })),
+                        )
+                        .child(
+                            ui::ghost(t, "ms-dismiss-interrupted", Some("Dismiss"), None)
+                                .h(px(26.))
+                                .text_size(px(12.))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    let core = this.app.read(cx).core.clone();
+                                    let (m, sid) = (m2.clone(), sid2.clone());
+                                    cx.spawn(async move |this, cx| {
+                                        let _ = cx
+                                            .background_executor()
+                                            .spawn(async move { core.model_switch_action(&m, &sid, "dismiss") })
+                                            .await;
+                                        let _ = this.update(cx, |v, cx| {
+                                            v.app.update(cx, |a, cx| {
+                                                a.refresh_in(std::time::Duration::from_millis(200), cx)
+                                            });
+                                        });
+                                    })
+                                    .detach();
+                                })),
+                        ),
+                );
+            }
+            rows.push(box_el.into_any_element());
+        }
+        // "Next message only" works across ACP, Claude, and Codex chats when advertised (#176).
+        let once = app.snap.supports_model_once(s);
+        let asking = s.status.as_deref() == Some("waiting") && !now.is_acp();
+        if working || asking || once {
             let mut timing = div().flex().flex_wrap().gap(px(4.)).mt(px(6.));
-            for (id, label) in [("idle", "After reply"), ("now", "Stop reply now"), ("once", "Next message only")] {
-                if (id == "once" && !once) || (id == "now" && !working) {
+            let now_label = if asking { "Drop question and switch now" } else { "Stop reply now" };
+            for (id, label) in [("idle", "After reply"), ("now", now_label), ("once", "Next message only")] {
+                if (id == "once" && !once) || (id == "now" && !working && !asking) {
                     continue;
                 }
                 let on = id == self.press.timing();
@@ -1306,6 +1407,15 @@ impl ModelSwitch {
                 );
             }
             rows.push(timing.into_any_element());
+            if asking && self.press.now {
+                rows.push(
+                    ui::wrap("Switching now restarts the chat and drops the open question.")
+                        .px(px(8.))
+                        .text_size(px(12.))
+                        .text_color(t.need)
+                        .into_any_element(),
+                );
+            }
         }
         if !now.is_acp() {
             let cost = if let Some(line) = s.cost_line(AppState::now()) {
@@ -1480,6 +1590,7 @@ impl ModelSwitch {
                 .track_focus(&self.stop(cx))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
+                .active(|d| d.opacity(0.8))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     let key = key.clone();
                     this.before = None;
@@ -1515,6 +1626,7 @@ impl ModelSwitch {
                 .track_focus(&self.stop(cx))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
+                .active(|d| d.opacity(0.8))
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.start_sub(window, cx)))
         });
         let line = || div().h(px(1.)).mx(px(8.)).bg(t.line);
@@ -2206,6 +2318,7 @@ impl Render for ModelSwitch {
             .aria_label(format!("Model: {name}. Change the model or agent, or start a sub-chat"))
             .aria_expanded(open)
             .hover(move |s| s.bg(hover))
+            .active(|d| d.opacity(0.8))
             .child(au::outline_mark(&t, runs, 15., t.ink2))
             .child(ui::line(name).max_w(px(if window.viewport_size().width <= px(crate::foryou::TIGHT) {
                 96.
@@ -2244,8 +2357,7 @@ impl Render for ModelSwitch {
 /// The start box and the chat panel use the same model and effort controls.
 pub(crate) fn model_button(t: &Theme, id: SharedString, label: &str, on: bool, soon: bool) -> gpui::Stateful<Div> {
     let hover = t.hover;
-    div()
-        .id(id)
+    ui::focusable_flat(div().id(id), t)
         .min_h(px(30.))
         .px(px(8.))
         .flex()
@@ -2259,6 +2371,7 @@ pub(crate) fn model_button(t: &Theme, id: SharedString, label: &str, on: bool, s
         .aria_selected(on)
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
+        .active(|d| d.opacity(0.8))
         .children(crate::provider_icons::maker(label, t.dark, 14.))
         .child(ui::wrap(label.to_string()).flex_1().min_w_0().when(on, |d| d.font_weight(FontWeight::SEMIBOLD)))
         .when(soon, |d| d.child(ui::line("Next message").text_size(px(12.)).text_color(t.dim)))
@@ -2492,7 +2605,7 @@ mod tests {
             s.show(window, cx);
             s.pick(&g, &g.models[1], window, cx);
             assert!(s.press.sending && s.on_list());
-            (s.press.sending, s.press.submitted) = (false, None); // it was answered
+            s.press = Press::new();
             s.own_effort("max".into(), window, cx);
             assert!(!s.press.sending, "one it doesn't have");
             s.own_effort("high".into(), window, cx);
@@ -2948,6 +3061,28 @@ mod tests {
             assert!(s.open && matches!(s.step, Step::Hand(_)));
             s.set(Some("studio:p1"), None, false, cx);
             assert!(!s.open && matches!(s.step, Step::List));
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn switching_same_provider_model_while_asking_refuses_until_now(cx: &mut gpui::TestAppContext) {
+        let w = open(serde_json::json!({"status": "waiting"}), cx);
+        w.update(cx, |s, window, cx| {
+            let g = s.groups(cx).into_iter().find(|g| g.same).unwrap();
+            let other = g.models.iter().find(|m| !m.id.is_empty() && m.id != "opus").unwrap().clone();
+            s.pick(&g, &other, window, cx);
+            assert!(!s.press.sending, "must not restart while asking");
+            assert_eq!(s.press.error.as_deref(), Some(HANDOVER_SAYS));
+            // Same guard on go_on (Codex same-provider path)
+            s.press.error = None;
+            s.go_on(Agent::Codex, "gpt-5.4".into(), None, cx);
+            assert!(!s.press.sending);
+            assert_eq!(s.press.error.as_deref(), Some(HANDOVER_SAYS));
+            // Explicit Now proceeds after telling the person the question drops
+            s.press.now = true;
+            s.go_on(Agent::Codex, "gpt-5.4".into(), None, cx);
+            assert!(s.press.sending);
         })
         .unwrap();
     }

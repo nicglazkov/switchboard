@@ -216,5 +216,82 @@ class LaunchNamesTest(JobBase):
         self.assertEqual(self.name_of(), self.at + 'Lights (copy)')
 
 
+class OlderHelperNameTest(unittest.TestCase):
+    def test_refused_rename_stops_retrying_and_tells_the_user(self):
+        import tempfile, time
+        sys.path.insert(0, str(ROOT / 'server'))
+        import server as srv
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__('shutil').rmtree(tmp, ignore_errors=True))
+
+        class FakeFleet:
+            machines = {'studio': {'name': 'studio', 'label': 'Studio'}}
+            state = {'studio': {'name': 'studio', 'label': 'Studio', 'online': True, 'features': [], 'sessions': [{'sid': SID_A}]}}
+            lock = __import__('threading').Lock()
+
+            def __init__(self):
+                self.calls = []
+                self.fail_with = None
+
+            def snapshot(self):
+                return {'machines': [self.state['studio']]}
+
+            def call(self, name, req, timeout=40):
+                self.calls.append((name, req))
+                if self.fail_with == 'offline':
+                    raise srv.fleet_mod.FleetError('offline')
+                return {'ok': False, 'error': 'bad name'}
+
+            def accounts_of(self, name):
+                return ['default']
+
+            def config(self):
+                return [self.machines['studio']]
+
+            def refresh_one(self, name):
+                pass
+
+        fleet = FakeFleet()
+        app = srv.App(fleet, tmp / 'state', tmp / 'cfg')
+        res = app.feat.action('studio', 'rename', {'sid': SID_A, 'name': 'Починить вход'})
+        self.assertTrue(res['ok'])
+        self.assertIn('needs an update', res.get('note', ''))
+        self.assertEqual(len(fleet.calls), 1)
+
+        # Even after 60s elapse, _deliver_name must not retry the refused name while helper lacks any_name.
+        app._name_tries[f'studio/{SID_A}'] = time.time() - 120
+        app._deliver_name(fleet.state['studio'], f'studio/{SID_A}', 'Починить вход')
+        time.sleep(0.05)
+        self.assertEqual(len(fleet.calls), 1, 'refused name must not be resent every minute')
+
+        # Once the helper updates (any_name appears), _name_refused clears and delivery retries.
+        fleet.state['studio']['features'] = ['any_name']
+        app._name_tries[f'studio/{SID_A}'] = time.time() - 120
+        app._deliver_name(fleet.state['studio'], f'studio/{SID_A}', 'Починить вход')
+        time.sleep(0.1)
+        self.assertEqual(len(fleet.calls), 2, 'updated helper with any_name must retry previously refused rename')
+
+        # A 400 on an already-updated helper must not claim it needs an update or permanently block retries.
+        res_updated = app.feat.action('studio', 'rename', {'sid': SID_A, 'name': 'Починить вход'})
+        self.assertTrue(res_updated['ok'])
+        self.assertNotIn('note', res_updated)
+        self.assertNotIn(f'studio/{SID_A}', app._name_refused)
+        fleet.state['studio']['features'] = []
+
+        # An offline computer (502) IS retried once 60s pass.
+        fleet.fail_with = 'offline'
+        app.set_name(f'studio/{SID_A}', 'Other name')
+        app._name_tries[f'studio/{SID_A}'] = time.time() - 120
+        app._deliver_name(fleet.state['studio'], f'studio/{SID_A}', 'Other name')
+        time.sleep(0.1)
+        self.assertEqual(len(fleet.calls), 4, 'offline computer should still be retried')
+
+        # Starting a new chat with a new-style name on an older helper says it needs an update.
+        with self.assertRaises(srv.HttpError) as ctx:
+            app._new_session({'machine': 'studio', 'folder': 'proj', 'prompt': 'hi', 'name': 'Починить вход', 'trust': True}, 'web')
+        self.assertEqual(ctx.exception.code, 400)
+        self.assertIn('needs an update', str(ctx.exception))
+
+
 if __name__ == '__main__':
     unittest.main()

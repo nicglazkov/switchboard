@@ -507,6 +507,42 @@ class Server(unittest.TestCase):
             self.look()
             self.assertEqual(self.p.project_of('tower', 'app'), a, how)
 
+    def test_missing_folder_and_lost_seen_stay_apart_and_gone_rows_are_bounded(self):
+        # 1. Missing for multiple looks, then comes back with another project's origin: stays apart (#517)
+        self.start([row('Code/app', **APP)], [row('notes')])
+        a, b = self.p.project_of('desk', 'Code/app'), self.p.project_of('tower', 'notes')
+        self.post(op='apart', projects=[a, b])
+        self.rows['tower'] = []
+        self.look()
+        self.look()
+        self.assertIsNone(self.p.project_of('tower', 'notes'))
+        self.rows['tower'] = [row('notes', **APP)]
+        self.look()
+        self.assertEqual((self.p.project_of('desk', 'Code/app'), self.p.project_of('tower', 'notes')), (a, b))
+
+        # 2. projects_seen.json is lost completely (even if tower fetches before desk): stays apart (#517)
+        self.p.cfg_file.unlink()
+        self.start([row('Code/app', **APP)], [row('notes')])
+        a2, b2 = self.p.project_of('desk', 'Code/app'), self.p.project_of('tower', 'notes')
+        self.post(op='apart', projects=[a2, b2])
+        self.p.file.unlink(missing_ok=True)
+        self.p.seen = {}
+        self.p._map = None
+        self.rows['tower'] = [row('notes', **APP)]
+        self.p.fetch('tower')
+        self.p.fetch('desk')
+        self.assertEqual((self.p.project_of('desk', 'Code/app'), self.p.project_of('tower', 'notes')), (a2, b2))
+
+        # 3. Rows kept for missing folders don't pile up forever (capped by GONE_MAX and expired by GONE_DAYS)
+        self.rows['tower'] = [row(f'tmp-{i}') for i in range(projects.GONE_MAX + 30)]
+        self.p.fetch('tower')
+        self.rows['tower'] = []
+        self.p.fetch('tower')
+        self.assertLessEqual(len(self.p.seen['tower'].get('gone') or []), projects.GONE_MAX)
+        self.now += projects.GONE_DAYS + 10
+        self.p.fetch('tower')
+        self.assertEqual(self.p.seen['tower'].get('gone') or [], [])
+
     def test_a_folder_that_changes_to_an_origin_it_was_taken_apart_from_is_on_its_own(self):
         self.rows = {'desk': [row('Code/app', **APP), row('other/app', **APP)], 'tower': [row('x/app', **FORK)]}
         self.look()
@@ -777,6 +813,14 @@ class Server(unittest.TestCase):
         self.assertEqual(len(self.view()), 2)
         self.post(op='remove', machine='desk', folder='notes')
         self.assertEqual(self.p.cfg()['added'], [])
+        # Even with an open chat in notes, polling does not rediscover the removed plain folder
+        self.chats['desk'] = [{'sid': '11111111-1111-1111-1111-111111111111', 'folder': 'notes', 'status': 'idle'}]
+        self.look()
+        self.assertIsNone(self.p.project_of('desk', 'notes'))
+        self.assertNotIn('notes', self.asked[-1][1])
+        # Explicitly adding it back restores it
+        self.post(op='add', machine='desk', folder='notes')
+        self.assertIsNotNone(self.p.project_of('desk', 'notes'))
 
     def test_a_project_keeps_its_id_when_it_gets_git_then_an_origin(self):
         self.rows = {'desk': [row('new', git=False)], 'tower': []}

@@ -724,6 +724,7 @@ impl Render for FindBar {
         }
         let t = self.theme.unwrap_or_else(|| Theme::get(cx));
         let input = self.field(window, cx);
+        self.found.partial = self.reading.error.is_some() || self.reading.deep || self.reading.left_out || self.cut;
         let count = match self.query() {
             None => String::new(),
             // (nothing yet isn't "no matches")

@@ -915,12 +915,14 @@ impl SettingsView {
 
     fn server_log_view(&self, t: &Theme, l: &Logs, cx: &Context<Self>) -> AnyElement {
         let (hover, sel) = (t.hover, t.sel);
-        let mut tabs = div().flex().items_center().gap(px(2.));
+        let mut tabs = div().flex().flex_wrap().items_center().gap(px(2.));
         for (part, label) in [("server", "Server"), ("hub", "Terminals"), ("downloads", "Downloads")] {
             let on = l.part == part;
             tabs = tabs.child(
-                div()
-                    .id(SharedString::from(format!("srv-log-{part}")))
+                ui::focusable_flat(div().id(SharedString::from(format!("srv-log-{part}"))), t)
+                    .role(gpui::Role::Tab)
+                    .aria_label(label)
+                    .aria_selected(on)
                     .h(px(26.))
                     .px(px(10.))
                     .flex()
@@ -930,6 +932,7 @@ impl SettingsView {
                     .text_size(px(12.5))
                     .when(on, |d| d.bg(sel).text_color(t.ink).font_weight(FontWeight::SEMIBOLD))
                     .when(!on, |d| d.text_color(t.dim).hover(move |s| s.bg(hover)))
+                    .active(|d| d.opacity(0.8))
                     .child(label)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.server_logs(part, cx))),
             );
@@ -961,6 +964,8 @@ impl SettingsView {
                 div()
                     .flex()
                     .items_center()
+                    .flex_wrap()
+                    .gap_y(px(6.))
                     .child(tabs)
                     .child(div().flex_1())
                     .child(div().mr(px(6.)).text_size(px(12.)).text_color(t.faint).child("Newest first"))

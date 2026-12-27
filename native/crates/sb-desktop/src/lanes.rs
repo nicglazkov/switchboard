@@ -37,6 +37,11 @@ const LABEL: f32 = 150.;
 const GAPS: f32 = 50.;
 
 impl Geo {
+    pub fn board(w: f32, solo: bool, panel: f32) -> Self {
+        let docked = Self::at(w, solo, panel);
+        if docked.scrolls(w) { Self::at(w, solo, 0.) } else { docked }
+    }
+
     /// `sheet`: the detail sheet's width when it is open, else 0.
     pub fn at(w: f32, solo: bool, sheet: f32) -> Geo {
         let wide = w >= 1280.;
@@ -75,7 +80,7 @@ impl Geo {
     /// The room added after the grid's last column while the details panel (`panel` wide, 0 when shut) floats over
     /// the board's right side: enough to scroll that column out from under the panel, with a gap between them.
     pub fn tail(&self, panel: f32) -> f32 {
-        if panel > 0. { (panel + INS_GAP * 2. - self.pad).max(0.) } else { 0. }
+        if panel > 0. && self.sheet == 0. { (panel + INS_GAP * 2. - self.pad).max(0.) } else { 0. }
     }
 
     /// Where state column `col` (0 to 4) starts and ends inside the grid, as view::grid_row shares the row out. The
@@ -158,37 +163,6 @@ fn os_name(os: Option<&str>) -> String {
 }
 
 impl BoardView {
-    fn face(&self, c: &Ctx, s: &Session, size: f32) -> Option<AnyElement> {
-        if c.app.settings.hide_chat_icons {
-            return None;
-        }
-        let key = s.key.clone();
-        let tile = crate::provider_icons::project(s.chat_icon.as_deref().unwrap_or("◇"), size);
-        Some(
-            ui::focusable_flat(tile.id("chat-face"), &c.t)
-                .relative()
-                .flex_none()
-                .cursor_pointer()
-                .role(gpui::Role::Button)
-                .aria_label("Choose chat icon")
-                .child(
-                    div()
-                        .absolute()
-                        .right_0()
-                        .bottom_0()
-                        .rounded_full()
-                        .bg(c.t.panel)
-                        .child(crate::acct_ui::said_mark(&c.t, c.app.runs(s), 12.)),
-                )
-                .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    this.icon_for = Some(key.clone());
-                    cx.notify();
-                }))
-                .into_any_element(),
-        )
-    }
-
     /// `tail`: the room the floating details panel covers at the right (Geo::tail; 0 when it is shut). The grid
     /// keeps its width either way; with a tail it can be scrolled sideways to bring the covered columns out.
     /// `panel`: that panel, placed against the area the columns have. It starts under the status line,
@@ -253,13 +227,14 @@ impl BoardView {
                 .into_any_element();
         }
         let hidden = app.hidden_set();
-        let by_project = self.solo.is_none() && app.settings.group_by_project;
+        let by_project = self.solo.is_none() && (app.settings.group_by_project || board::hide_computers(&app.snap));
         let (heads, rows): (Vec<AnyElement>, Vec<AnyElement>) = if by_project {
             let pb = board::build_by_project(&app.snap, c.now, &hidden);
-            let b = board::build(&app.snap, c.now, &hidden, None);
+            let b = pb.navigation(&app.snap, c.now);
             let heads =
                 Column::ALL.iter().map(|col| self.lane_head(c, *col, pb.column_counts[col.index()] as usize)).collect();
-            let rows = pb.lanes.iter().map(|plane| self.project_row(c, &b, plane, g)).collect();
+            let rows =
+                pb.lanes.iter().zip(&b.lanes).map(|(plane, lane)| self.project_row(c, &b, plane, lane, g)).collect();
             (heads, rows)
         } else {
             let b = board::build(&app.snap, c.now, &hidden, self.solo.as_deref());
@@ -410,37 +385,6 @@ impl BoardView {
         if let Some(away) = c.app.away() {
             return self.away_bar(c, g, away).into_any_element();
         }
-        if let Some(s) = self.icon_for.as_deref().and_then(|k| c.app.snap.session(k)) {
-            let mut row = div().flex().flex_wrap().gap(px(3.)).bg(t.panel);
-            for (i, label) in
-                ["📚", "🧩", "🪴", "🛠️", "🎨", "🚲", "📌", "🔎", "Project icon", "Cancel"].into_iter().enumerate()
-            {
-                let (machine, sid) = (s.machine.clone(), s.sid.clone());
-                row = row.child(
-                    ui::ghost(&t, ("face", i), Some(label), None).role(gpui::Role::Button).aria_label(label).on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.icon_for = None;
-                            cx.notify();
-                            if i == 9 {
-                                return;
-                            }
-                            let (m, id) = (machine.clone(), sid.clone());
-                            this.app.update(cx, |app, cx| {
-                                app.call(
-                                    cx,
-                                    move |core| core.chat_icon(&m, &id, if i == 8 { "" } else { label }),
-                                    |app, res, cx| match res {
-                                        Ok(()) => app.refresh(cx),
-                                        Err(e) => app.toast("Couldn't change the icon", Some(e.to_string()), true, cx),
-                                    },
-                                )
-                            });
-                        }),
-                    ),
-                );
-            }
-            return row.into_any_element();
-        }
         let note = c.app.snap.plan.note.clone();
         let (dot, text) = match &note {
             Some(n) => (
@@ -464,7 +408,7 @@ impl BoardView {
         };
         div()
             .flex_none()
-            .min_h(px(52.))
+            .h(px(52.))
             .px(px(g.pad))
             .py(px(10.))
             .flex()
@@ -472,7 +416,11 @@ impl BoardView {
             .gap(px(14.))
             .child(div().flex_none().size(px(8.)).rounded_full().bg(dot))
             .child(
-                ui::wrap(text)
+                div()
+                    .id("board-note")
+                    .truncate()
+                    .tooltip(ui::tip_text(text.clone()))
+                    .child(text)
                     .flex_1()
                     .min_w_0()
                     .text_size(px(14.))
@@ -492,6 +440,12 @@ impl BoardView {
             }))
             .child(
                 ui::line_btn(&t, "quick-chat", 30.)
+                    .aria_label("Quick chat")
+                    .tooltip(ui::tip(if cfg!(target_os = "macos") {
+                        "Quick chat (Command+Shift+J). Drop files into the box or choose Attach files."
+                    } else {
+                        "Quick chat (Ctrl+Shift+J). Drop files into the box or choose Attach files."
+                    }))
                     .child("Quick chat")
                     .on_click(cx.listener(|v, _: &ClickEvent, window, cx| v.open_quick(window, cx))),
             )
@@ -529,7 +483,14 @@ impl BoardView {
     }
 
     /// One project lane across all computers (#228): project name and computer availability on the left, five state cells across.
-    fn project_row(&self, c: &Ctx, b: &board::Board, plane: &board::ProjectLane, g: Geo) -> AnyElement {
+    fn project_row(
+        &self,
+        c: &Ctx,
+        b: &board::Board,
+        plane: &board::ProjectLane,
+        lane: &board::Lane,
+        g: Geo,
+    ) -> AnyElement {
         let t = c.t;
         let single_computer = board::hide_computers(&c.app.snap);
         let where_line = if single_computer {
@@ -541,15 +502,13 @@ impl BoardView {
         } else {
             None
         };
-        let target_machine = if plane.machines.len() == 1 {
-            plane.machines.first().cloned().unwrap_or_default()
-        } else {
-            "auto".to_string()
-        };
-        let prep_machine = plane.machines.first().cloned().unwrap_or_default();
-        let prep_folder = plane.folder.clone();
+        let (target_machine, target_folder) = plane.start_copy(&c.app.snap).unwrap_or_else(|| {
+            let machine = plane.machines.first().cloned().unwrap_or_default();
+            if plane.machines.len() == 1 { (machine, plane.folder.clone()) } else { ("auto".into(), String::new()) }
+        });
+        let prep_machine = target_machine.clone();
+        let prep_folder = target_folder.clone();
         let prep_pid = plane.id.clone();
-        let target_folder = plane.folder.clone();
         let pid_id = plane.id.clone();
         let label = (g.label > 0.).then(|| {
             div()
@@ -618,21 +577,14 @@ impl BoardView {
                 })
                 .into_any_element()
         });
-        let stub = board::Lane {
-            machine: plane.id.clone(),
-            cells: plane.cells.clone(),
-            tally: plane.tally.clone(),
-            sent: Vec::new(),
-            sent_working: 0,
-            more: Vec::new(),
-            rows_asking: 0,
-            waiting: Vec::new(),
-            quiet_shown: plane.quiet_shown,
-            trees: Vec::new(),
-        };
         let cells: Vec<AnyElement> =
-            plane.cells.iter().enumerate().map(|(i, keys)| self.cell(c, b, &stub, Column::ALL[i], keys)).collect();
-        div().border_b_1().border_color(t.line).child(crate::view::grid_row(label, cells)).into_any_element()
+            plane.cells.iter().enumerate().map(|(i, keys)| self.cell(c, b, lane, Column::ALL[i], keys)).collect();
+        div()
+            .border_b_1()
+            .border_color(t.line)
+            .child(crate::view::grid_row(label, cells))
+            .children(self.sent_group(c, lane, g))
+            .into_any_element()
     }
 
     /// Banners shown when a sleeping computer wakes up and both copies were kept (#227).
@@ -648,6 +600,7 @@ impl BoardView {
                 let fid1 = fork.id.clone();
                 let fid2 = fork.id.clone();
                 let fid3 = fork.id.clone();
+                let fid4 = fork.id.clone();
                 let orig_label = fork.orig_label.clone();
                 let dst_label = fork.dst_label.clone();
                 let msg = format!(
@@ -670,6 +623,7 @@ impl BoardView {
                         div()
                             .flex_none()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(6.))
                             .child(
@@ -717,16 +671,43 @@ impl BoardView {
                                     })),
                             )
                             .child(
-                                ui::ghost(&t, SharedString::from(format!("fo-both-{fid3}")), Some("Keep both"), None)
+                                ui::ghost(&t, SharedString::from(format!("fo-both-moved-{fid3}")), None, None)
                                     .h(px(26.))
                                     .text_size(px(12.))
+                                    .child(format!("Keep both ({dst_label} pushes)"))
                                     .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         let core = this.app.read(cx).core.clone();
                                         let id = fid3.clone();
                                         cx.spawn(async move |this, cx| {
                                             let _ = cx
                                                 .background_executor()
-                                                .spawn(async move { core.failover_resolve(&id, "keep_both") })
+                                                .spawn(async move {
+                                                    core.failover_resolve_primary(&id, "keep_both", Some("moved"))
+                                                })
+                                                .await;
+                                            let _ = this.update(cx, |v, cx| {
+                                                v.app.update(cx, |s, cx| {
+                                                    s.refresh_in(std::time::Duration::from_millis(200), cx)
+                                                });
+                                            });
+                                        })
+                                        .detach();
+                                    })),
+                            )
+                            .child(
+                                ui::ghost(&t, SharedString::from(format!("fo-both-orig-{fid4}")), None, None)
+                                    .h(px(26.))
+                                    .text_size(px(12.))
+                                    .child(format!("Keep both ({orig_label} pushes)"))
+                                    .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        let core = this.app.read(cx).core.clone();
+                                        let id = fid4.clone();
+                                        cx.spawn(async move |this, cx| {
+                                            let _ = cx
+                                                .background_executor()
+                                                .spawn(async move {
+                                                    core.failover_resolve_primary(&id, "keep_both", Some("original"))
+                                                })
                                                 .await;
                                             let _ = this.update(cx, |v, cx| {
                                                 v.app.update(cx, |s, cx| {
@@ -753,7 +734,8 @@ impl BoardView {
         div()
             .id("away-bar")
             .flex_none()
-            .min_h(px(52.))
+            .h(px(76.))
+            .overflow_y_scroll()
             .px(px(g.pad))
             .py(px(10.))
             .flex()
@@ -769,7 +751,7 @@ impl BoardView {
                     .flex_col()
                     .gap(px(2.))
                     .child(
-                        ui::wrap(away.line().to_string())
+                        ui::wrap(format!("{} {}", away.line(), away.home_status(c.now)))
                             .text_size(px(14.))
                             .line_height(relative(1.4))
                             .text_color(t.ink2),
@@ -976,7 +958,7 @@ impl BoardView {
                 }),
             )
             .child(ui::lamp(&t, lamp, 7.))
-            .children(self.face(c, s, 20.))
+            .child(crate::acct_ui::said_mark(&t, c.app.runs(s), 20.))
             .child(
                 div()
                     .id(SharedString::from(format!("sent-n-{}", s.key)))
@@ -991,7 +973,7 @@ impl BoardView {
                         if ev.click_count() >= 2 {
                             this.enter(key.clone(), cx);
                         } else {
-                            this.select(Some(key.clone()), cx);
+                            this.select_board(Some(key.clone()), false, cx);
                         }
                     })),
             )
@@ -1056,6 +1038,8 @@ impl BoardView {
             why.word().to_string()
         } else if offline {
             "Offline".to_string()
+        } else if m.is_some_and(|m| m.slow == Some(true)) {
+            "Slow to answer".to_string()
         } else if os.is_empty() {
             plural(n, "chat")
         } else {
@@ -1112,7 +1096,7 @@ impl BoardView {
                     .flex()
                     .items_start()
                     .gap(px(8.))
-                    .child(div().flex_none().mt(px(6.)).size(px(8.)).rounded_full().bg(t.machine(ml)))
+                    .child(ui::machine_icon(machine, 19., t.machine(ml)))
                     .child(
                         div()
                             .flex_1()
@@ -1306,28 +1290,16 @@ impl BoardView {
         } else {
             match col {
                 Column::Need if s.held => ("Message on hold".into(), t.need),
-                Column::Need if ask.is_some() || request.is_some() || s.starts_only => {
-                    (format!("Waiting {}", fmt::mins((now - s.waits_since()).max(60.) as u64)), t.need)
-                }
-                Column::Need => match s.wait_line(now, Some(sb_core::model::NEEDS_CARD)) {
-                    Some(line) => (line, t.need),
-                    None => (format!("Waiting {}", fmt::mins((now - s.active).max(60.) as u64)), t.need),
-                },
+                Column::Need => (format!("Waiting {}", fmt::mins((now - s.waits_since()).max(60.) as u64)), t.need),
                 // Waiting more than a day: out of Needs you, and its line still says it waits (model.rs PARKED).
                 Column::Cold | Column::Quiet if s.parked(now) => (s.phrase(now), t.dim),
-                Column::Run if s.stalled => (live.text(), t.dim),
-                Column::Run => ("Working".into(), t.ink2),
+                // The pill in the header already says "stalled" or "working": never repeat the state word below.
+                Column::Run if s.stalled => (cap(&live.detail), t.dim),
+                Column::Run => (String::new(), t.ink2),
                 Column::Warm => (cap(&live.detail), if live.urgent { t.cold } else { t.ink2 }),
                 // What each choice costs right now (the agent's model); the detail sheet says how it is estimated.
                 Column::Cold => match &s.cost {
-                    Some(c) => (
-                        format!(
-                            "Resume {} · Start fresh {}",
-                            fmt::k(c.resume.cold.round() as u64),
-                            fmt::k(c.fresh.total.round() as u64)
-                        ),
-                        t.cold,
-                    ),
+                    Some(c) => (cold_cost_line(c.resume.cold.round() as u64, c.fresh.total.round() as u64), t.cold),
                     None => (format!("Resuming reads {} again", s.ctx_label()), t.cold),
                 },
                 Column::Quiet if live.kind == sb_core::live::LiveKind::Cold => (cap(&live.detail), t.dim),
@@ -1398,8 +1370,9 @@ impl BoardView {
                 && s.ctx > 0
                 && size_fits(c.card_w, &state_len, l, stale)
         });
+        let a11y_state = card_a11y_state(&state, pill.map(|(w, _)| w), live.word);
         let card_a11y =
-            format!("{}, on {}, {}{}", s.topic, s.machine_label, state, if needs { ", needs you" } else { "" });
+            format!("{}, on {}, {}{}", s.topic, s.machine_label, a11y_state, if needs { ", needs you" } else { "" });
         ui::focusable(div().id(SharedString::from(format!("card-{}", s.key))), &t)
             .role(gpui::Role::ListBoxOption)
             .aria_label(card_a11y)
@@ -1443,7 +1416,7 @@ impl BoardView {
                 if ev.click_count() >= 2 {
                     this.enter(key.clone(), cx);
                 } else {
-                    this.select(Some(key.clone()), cx);
+                    this.select_board(Some(key.clone()), false, cx);
                 }
             }))
             .child(
@@ -1452,7 +1425,7 @@ impl BoardView {
                     .flex()
                     .items_start()
                     .gap_x(px(8.))
-                    .children(self.face(c, s, 20.))
+                    .child(crate::acct_ui::said_mark(&t, c.app.runs(s), 13.5 * 1.38))
                     .child(
                         div()
                             .flex_1()
@@ -1482,7 +1455,69 @@ impl BoardView {
                     .when(s.star, |d| d.child(div().flex_none().mt(px(5.)).child(ui::icon("star-on", 12., t.cold))))
                     .when_some(pill, |d, (w, pc)| d.child(ui::state_pill(&t, w, pc).mt(px(1.)))),
             )
-            // who sent it, right under its name and mark, so the state and the ask below stay together
+            .child(
+                // Row 2: one line of details (state, cost/size when there is room, Model and flags on the right).
+                // Wraps cleanly between items instead of breaking inside a word or clipping controls.
+                div()
+                    .min_h(px(24.))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x(px(6.))
+                    .gap_y(px(3.))
+                    .text_size(px(12.))
+                    .text_color(t.faint)
+                    .when(!state.is_empty(), |d| {
+                        let cut = state_cut || list.is_some();
+                        d.child(
+                            div()
+                                .max_w_full()
+                                .when(!cut, |d| d.flex_none())
+                                .when(cut, |d| d.min_w_0().flex_shrink(1.))
+                                .flex()
+                                .items_center()
+                                .gap_x(px(6.))
+                                .when(stale && job.is_none(), |d| d.child(ui::icon("clock", 11., t.faint).flex_none()))
+                                .child(
+                                    if cut { ui::line(state) } else { div().min_w_0().max_w_full().child(state) }
+                                        .text_color(state_c)
+                                        .when(needs && !stale, |d| d.font_weight(FontWeight::SEMIBOLD)),
+                                ),
+                        )
+                    })
+                    // The context size goes on narrow windows (the state line says what matters), as in the design.
+                    // A big chat's badge takes its place: it names the cost the size stands for.
+                    .when_some(cost_beside, |d, e| d.child(crate::chrome::cost_badge(&t, &e, stale)))
+                    .when_some(size, |d, l| d.child(div().flex_none().whitespace_nowrap().child(l)))
+                    .child(
+                        div()
+                            .ml_auto()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_x(px(6.))
+                            .when(by_claude, |d| d.child(ui::tag(&t, CLAUDE_TAG)))
+                            .children(list)
+                            .child({
+                                let key = s.key.clone();
+                                ui::ghost(&t, SharedString::from(format!("model-{key}")), Some("Model"), None)
+                                    .aria_label("Change model and effort")
+                                    .on_click(c.cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_terminal(key.clone(), false, cx);
+                                        if let Some(i) = this.tab_for(&key, cx) {
+                                            let sw = this.tabs[i].read(cx).switcher(cx);
+                                            sw.update(cx, |panel, cx| {
+                                                panel.set(Some(&key), None, false, cx);
+                                                panel.show(window, cx);
+                                            });
+                                        }
+                                    }))
+                            })
+                            .child(div().flex_none().child(self.flags_btn(c, s))),
+                    ),
+            )
+            // Secondary notes below the details row so every card starts with title + state, then details.
             .when_some(from, |d, f| {
                 let up = s.parent.clone().filter(|p| c.app.snap.session(p).is_some());
                 let ink = t.ink2;
@@ -1508,53 +1543,12 @@ impl BoardView {
             .when_some(s.check_line().map(check_text), |d, line| {
                 d.child(ui::line(line).text_size(px(12.)).text_color(t.dim))
             })
+            .when_some(s.status_note_line(), |d, note| {
+                d.child(ui::line(note.to_string()).text_size(px(12.)).text_color(t.dim))
+            })
             .when_some(crate::waiting::on_row(c.app, s), |d, w| {
                 d.child(div().flex().child(ui::state_pill(&t, w, t.dim)))
             })
-            .child(
-                // One line: the state, the size when there is room, and the flags button at the right edge.
-                div()
-                    .min_h(px(24.))
-                    .flex()
-                    .items_center()
-                    .gap_x(px(6.))
-                    .text_size(px(12.))
-                    .text_color(t.faint)
-                    // The state wraps rather than push the flags button out of a narrow card.
-                    .when(stale && job.is_none(), |d| d.child(ui::icon("clock", 11., t.faint).flex_none()))
-                    .child(
-                        if state_cut || list.is_some() { ui::line(state) } else { ui::wrap(state) }
-                            .flex_shrink(1.)
-                            .min_w_0()
-                            .text_color(state_c)
-                            .when(needs && !stale, |d| d.font_weight(FontWeight::SEMIBOLD)),
-                    )
-                    // The context size goes on narrow windows (the state line says what matters), as in the design.
-                    // A big chat's badge takes its place: it names the cost the size stands for.
-                    .when_some(cost_beside, |d, e| d.child(crate::chrome::cost_badge(&t, &e, stale)))
-                    .when_some(size, |d, l| d.child(div().whitespace_nowrap().child(l)))
-                    // (the tag pushes itself to the right: a spacer before it would cost the state one more gap)
-                    .when(!by_claude, |d| d.child(ui::spacer()))
-                    .when(by_claude, |d| d.child(ui::tag(&t, CLAUDE_TAG).ml_auto()))
-                    .children(list)
-                    .child({
-                        let key = s.key.clone();
-                        ui::ghost(&t, SharedString::from(format!("model-{key}")), Some("Model"), None)
-                            .aria_label("Change model and effort")
-                            .on_click(c.cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                cx.stop_propagation();
-                                this.open_terminal(key.clone(), false, cx);
-                                if let Some(i) = this.tab_for(&key, cx) {
-                                    let sw = this.tabs[i].read(cx).switcher(cx);
-                                    sw.update(cx, |panel, cx| {
-                                        panel.set(Some(&key), None, false, cx);
-                                        panel.show(window, cx);
-                                    });
-                                }
-                            }))
-                    })
-                    .child(div().flex_none().child(self.flags_btn(c, s))),
-            )
             // When grouped by project across multiple computers, show which computer runs this chat (one click opens details).
             .when(c.app.settings.group_by_project && !board::hide_computers(&c.app.snap), |d| {
                 let ml = c.app.snap.machine(&s.machine).map(|m| m.lamp()).unwrap_or(sb_core::MachineLamp::Warn);
@@ -1566,8 +1560,9 @@ impl BoardView {
                         .gap(px(5.))
                         .text_size(px(11.5))
                         .text_color(t.faint)
-                        .child(div().size(px(6.)).rounded_full().bg(t.machine(ml)))
-                        .child(s.machine_label.clone()),
+                        .child(ui::machine_icon(&s.machine, 14., t.machine(ml)))
+                        .child(ui::line(s.machine_label.clone()).flex_1())
+                        .when(c.app.snap.machine(&s.machine).is_some_and(|m| m.is_offline()), |d| d.child("Offline")),
                 )
             })
             .when_some(c.app.snap.master_jobs.iter().find(|j| j.master.matches(&s.key)), |d, j| {
@@ -1575,7 +1570,7 @@ impl BoardView {
                 d.child(
                     ui::line_btn(&t, SharedString::from(format!("master-{id}")), 26.)
                         .child(ui::icon("list", 14., t.accent))
-                        .child(format!("Open job · {}/{} done", j.workers_done, j.workers_total))
+                        .child(format!("Open job, {}/{} done", j.workers_done, j.workers_total))
                         .on_click(c.cx.listener(move |this, _: &ClickEvent, window, cx| {
                             cx.stop_propagation();
                             this.open_master(id.clone(), window, cx);
@@ -1630,15 +1625,44 @@ impl BoardView {
                 },
             )
             .when_some(cost_below, |d, e| d.child(div().flex().child(crate::chrome::cost_badge(&t, &e, stale))))
-            .when_some(quick.or(request), |d, q| d.child(div().mt(px(2.)).child(q)))
-            // What the server asks about a chat this one wants to start. It shows once: in the details while they're open.
-            // (the list of sub-chats takes their place, and has no buttons for it)
             .when(needs, |d| {
-                d.children(if on && !self.sub_list_shows() {
+                // Row 3: the question or answer button, sized to its content (caps and scrolls only if very tall).
+                let start = if on && !self.sub_list_shows() {
                     c.app.open_starts(s).first().map(|a| crate::startask::start_line(&t, a))
                 } else {
                     crate::startask::start_card(&t, &self.app, c.app, s, crate::startask::At::Board)
-                })
+                };
+                let body = quick.or(request).or_else(|| {
+                    (job.is_none() && !s.starts_only && !s.held)
+                        .then(|| s.wait_line(now, Some(sb_core::model::NEEDS_CARD)))
+                        .flatten()
+                        .map(|line| {
+                            ui::wrap(line)
+                                .w_full()
+                                .text_size(px(12.5))
+                                .line_height(relative(1.4))
+                                .text_color(t.ink2)
+                                .line_clamp(2)
+                                .text_ellipsis()
+                                .into_any_element()
+                        })
+                });
+                if body.is_none() && start.is_none() {
+                    return d;
+                }
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("board-question-{}", s.key)))
+                        .mt(px(2.))
+                        .flex_none()
+                        .max_h(px(140.))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .children(body)
+                        .children(start),
+                )
             })
             .into_any_element()
     }
@@ -1682,10 +1706,18 @@ impl BoardView {
         let age = fmt::sago(s.active, c.now);
         let full = fmt::when(s.active, c.now);
         let check = s.check_line().map(check_text);
-        let said = s.parked(c.now).then(|| s.phrase(c.now)).or_else(|| check.clone());
+        let said = s
+            .parked(c.now)
+            .then(|| s.phrase(c.now))
+            .or_else(|| check.clone())
+            .or_else(|| s.status_note_line().map(str::to_string));
         // (the row's tooltip names the provider: its icon can't have one of its own there)
         let runs = c.app.runs(s);
-        let tip = format!("{}. {}", runs.name(), quiet_tip(said, &full));
+        let grouped = self.solo.is_none() && c.app.settings.group_by_project && !board::hide_computers(&c.app.snap);
+        let mut tip = format!("{}. {}", runs.name(), quiet_tip(said, &full));
+        if grouped {
+            tip.push_str(&format!(". On {}", s.machine_label));
+        }
         let live = c.app.live_of(s, c.now, None);
         let (pill, pill_c) = (live.pill, crate::chrome::pill_color(&t, &live));
         div()
@@ -1713,10 +1745,11 @@ impl BoardView {
                 if ev.click_count() >= 2 {
                     this.enter(key.clone(), cx);
                 } else {
-                    this.select(Some(key.clone()), cx);
+                    this.select_board(Some(key.clone()), false, cx);
                 }
             }))
-            .children(self.face(c, s, 26.))
+            .when(grouped, |d| d.child(ui::machine_icon(&s.machine, 13., t.dim)))
+            .child(crate::acct_ui::said_mark(&t, c.app.runs(s), 26.))
             .child(ui::line(s.topic.clone()).flex_1())
             // No cold pill here: nearly every quiet chat is cold, so a pill on each row said nothing and cut the
             // names short. A pill that says something else stays (`quiet_pill`), and a scheduled-task check with
@@ -1761,7 +1794,7 @@ impl BoardView {
                 .children(keys.iter().map(|k| ui::kbd(&t, k)))
                 .child(div().ml(px(4.)).child(text.to_string()))
         };
-        let full = w >= 1280.;
+        let full = w >= 1480.;
         // No computers to show (finding the server, joining, setting one up): the board's keys do nothing there.
         let board = !c.app.snap.machines.is_empty();
         let link = |id: &'static str, ic: &'static str, label: String| {
@@ -1787,17 +1820,17 @@ impl BoardView {
             .text_size(px(12.5))
             .text_color(t.faint)
             .child(hint(&[&ui::mod_cap("K")], "commands"))
-            .child(hint(&[&ui::mod_cap("T")], "terminal"))
-            .when(board, |d| d.child(hint(&["N"], "new")))
+            .when(w >= 1040., |d| d.child(hint(&[&ui::mod_cap("T")], "terminal")))
+            .when(w >= 1160. && board, |d| d.child(hint(&["N"], "new")))
             .when(full && board && self.pier.view.is_none(), |d| {
                 d.child(hint(&["J", "K"], "chats")).child(hint(&["H", "L"], "columns")).child(hint(&["F"], "fresh"))
             })
             .child(ui::spacer())
-            .when(!c.app.snap.master_jobs.is_empty(), |d| {
-                d.child(link("sb-master", "list", "Jobs".into()).on_click(
+            .child(div().flex_none().w(px(82.)).children((!c.app.snap.master_jobs.is_empty()).then(|| {
+                link("sb-master", "list", "Jobs".into()).on_click(
                     cx.listener(|this, _: &ClickEvent, window, cx| this.open_master(String::new(), window, cx)),
-                ))
-            })
+                )
+            })))
             .child(
                 link("sb-files", "folder", "Files".into())
                     .when_some(c.app.away_reason(), |d, why| d.opacity(ui::OFF).tooltip(ui::tip_text(why)))
@@ -1808,14 +1841,14 @@ impl BoardView {
                     .when_some(c.app.away_reason(), |d, why| d.opacity(ui::OFF).tooltip(ui::tip_text(why)))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.view_history(cx))),
             )
-            .when(rep > 0, |d| {
-                d.child(link("sb-rep", "swap", format!("Replaced {rep}")).on_click(cx.listener(
+            .child(div().flex_none().w(px(150.)).children((rep > 0).then(|| {
+                link("sb-rep", "swap", format!("Replaced {rep}")).on_click(cx.listener(
                     |this, _: &ClickEvent, window, cx| {
                         this.open_archive(crate::archive::ArcTab::Replaced, None, window, cx)
                     },
-                )))
-            })
-            .children(self.notices_link(c))
+                ))
+            })))
+            .child(div().flex_none().w(px(136.)).children(self.notices_link(c)))
     }
 }
 
@@ -1866,14 +1899,30 @@ fn x_fades(grid: f32, view: f32, offset: f32) -> (bool, bool) {
     (offset < -1., max > 1. && offset > -max + 1.)
 }
 
-/// Whether a card's cost badge ("expensive") fits on the state line beside the state without breaking it in two
-/// ("Waiting" over "10m"). Widths are estimates for 12 px text, which is close enough: the badge is either clearly
-/// in or out. `card_w` is the board's estimate of a card's width, 14 px more than what the line has.
+/// Horizontal padding on a board card (`pl(12.) + pr(10.)`).
+const CARD_PAD_X: f32 = 22.;
+/// Right-side controls on the details line: the Model button (~48 px), its gap (6 px) and the flags button (~32 px).
+const CONTROLS_W: f32 = 86.;
+
+/// What the Cold column's card says for its two choices, using words instead of a dot separator.
+fn cold_cost_line(resume: u64, fresh: u64) -> String {
+    format!("Resume {} or start fresh {}", fmt::k(resume), fmt::k(fresh))
+}
+
+/// Accessible state text for a card: when the details line omits the state because the header pill already says it
+/// (e.g. "working"), fall back to the pill or live word so screen readers still announce it once.
+fn card_a11y_state<'a>(state: &'a str, pill: Option<&'a str>, live_word: &'a str) -> String {
+    if !state.is_empty() { state.to_string() } else { pill.map(cap).unwrap_or_else(|| live_word.to_string()) }
+}
+
+/// Whether a card's cost badge ("expensive") fits on the details line beside the state and right-side controls
+/// without forcing a word break or clipping the Model/flags buttons.
 fn cost_fits(card_w: f32, state: &str, badge: &str, stale: bool) -> bool {
     let text = |s: &str, per: f32| s.chars().count() as f32 * per;
     let clock = if stale { 17. } else { 0. };
-    // the badge's own padding and icon, the gaps either side of it, and the flags button at the right edge
-    card_w >= 170. && clock + text(state, 6.6) + text(badge, 6.2) + 26. + 12. + 24. <= card_w - 14.
+    let state_w = if state.is_empty() { 0. } else { text(state, 6.8) + 6. };
+    // the badge's own padding and icon, gap before controls, and Model + flags at the right edge
+    card_w >= 170. && clock + state_w + text(badge, 6.5) + 26. + 6. + CONTROLS_W <= card_w - CARD_PAD_X
 }
 
 /// The board's check box that also lists the chats Claude started, and what its tooltip says.
@@ -1884,32 +1933,34 @@ const SHOW_ALL_HINT: &str = "Include chats started by agents";
 const CLAUDE_TAG: &str = "Sub-chat";
 const CLAUDE_TAG_W: f32 = 58.;
 
-/// Whether the "Claude" tag fits on a card's state line beside the whole state. Where it does not, the state is
-/// said shorter (`state_short`) or cut to one line instead of wrapping under it. The same estimates as `cost_fits`.
+/// Whether the "Sub-chat" tag fits on a card's details line beside the whole state and Model/flags controls. Where it
+/// does not, the state is said shorter (`state_short`) or cut to one line instead of wrapping under it.
 fn claude_fits(card_w: f32, state: &str, stale: bool) -> bool {
     let clock = if stale { 17. } else { 0. };
-    // the state, the tag and its gap, and the flags button at the right edge
-    clock + state.chars().count() as f32 * 6.6 + CLAUDE_TAG_W + 24. <= card_w - 14.
+    let state_w = if state.is_empty() { 0. } else { state.chars().count() as f32 * 6.8 + 6. };
+    // the state, the tag and its gap, and Model + flags at the right edge
+    clock + state_w + CLAUDE_TAG_W + CONTROLS_W <= card_w - CARD_PAD_X
 }
 
-/// A card's state in fewer words, for a line the "Claude" tag leaves too little of: a warm chat keeps its
+/// A card's state in fewer words, for a line the "Sub-chat" tag leaves too little of: a warm chat keeps its
 /// countdown ("Good for 7:59") and a cold one what resuming costs ("Resume 287k"), whole, where an ellipsis would
 /// take exactly that ("Cache good fo..."). The details panel has the rest. None for a state with no shorter way.
 fn state_short(state: &str) -> Option<String> {
     if let Some(left) = state.strip_prefix("Cache good for ") {
         return Some(format!("Good for {left}"));
     }
-    let (resume, fresh) = state.split_once(" · Start fresh ")?;
+    let (resume, fresh) = state.split_once(" or start fresh ")?;
     (resume.starts_with("Resume ") && !fresh.is_empty()).then(|| resume.to_string())
 }
 
-/// Whether a card's context size ("120k") fits on the state line after the state. Where it does not it is left
-/// out, as on a narrow card: the line would break in two and make the card taller. The same estimates as `cost_fits`.
+/// Whether a card's context size ("120k") fits on the details line after the state and beside Model/flags. Where it
+/// does not it is left out, so it never breaks the state or pushes controls out of a narrow card.
 fn size_fits(card_w: f32, state: &str, size: &str, stale: bool) -> bool {
-    let text = |s: &str| s.chars().count() as f32 * 6.6;
+    let text = |s: &str| s.chars().count() as f32 * 6.8;
     let clock = if stale { 17. } else { 0. };
-    // the gaps around the size and the flags button at the right edge
-    card_w >= 190. && clock + text(state) + text(size) + 18. + 25. <= card_w - 14.
+    let state_w = if state.is_empty() { 0. } else { text(state) + 6. };
+    // the gap before controls and Model + flags at the right edge
+    card_w >= 190. && clock + state_w + text(size) + 6. + CONTROLS_W <= card_w - CARD_PAD_X
 }
 
 #[cfg(test)]
@@ -1921,33 +1972,38 @@ mod tests {
 
     #[test]
     fn the_claude_tag_never_wraps_a_cards_state_line() {
-        // A 1280 window's card: a short state keeps the tag beside it; a long one is cut to its one line.
-        assert!(claude_fits(194., "Working", false));
-        assert!(claude_fits(194., "Waiting 10m", false));
-        assert!(!claude_fits(194., "Resume 120k, fresh 30k", false));
-        assert!(!claude_fits(194., "As of 35s ago", true), "the clock takes room too");
+        // Working cards omit "Working" on the details line (the pill already says it), so the tag fits easily.
+        assert!(claude_fits(194., "", false));
+        // With Model + flags on the right, a 194 px card has room for short states only on wider windows.
+        assert!(!claude_fits(194., "Waiting 10m", false));
+        assert!(claude_fits(260., "Waiting 10m", false));
+        assert!(!claude_fits(194., "Resume 120k or start fresh 30k", false));
+        assert!(!claude_fits(260., "As of 35s ago", true), "the clock takes room too");
         // A wide window has room for the whole line.
-        assert!(claude_fits(300., "Resume 120k, fresh 30k", false));
-        // With the tag there, the cost badge shows only where all three fit.
-        assert!(!cost_fits(194. - super::CLAUDE_TAG_W, "Working", "expensive", false));
-        assert!(cost_fits(300. - super::CLAUDE_TAG_W, "Working", "expensive", false));
+        assert!(claude_fits(380., "Resume 120k or start fresh 30k", false));
+        // With the tag there, the cost badge shows only where all fit beside Model and flags.
+        assert!(!cost_fits(212. - super::CLAUDE_TAG_W, "", "expensive", false));
+        assert!(cost_fits(300. - super::CLAUDE_TAG_W, "", "expensive", false));
     }
 
     #[test]
     fn a_state_the_claude_tag_crowds_is_said_shorter_and_whole() {
-        use super::state_short;
+        use super::{cold_cost_line, state_short};
+        let cold = cold_cost_line(521_000, 149_000);
+        assert_eq!(cold, "Resume 521k or start fresh 149k");
+        assert!(!cold.contains('·'), "no dot separator between Resume and Start fresh");
         // What matters stays: a warm chat's countdown, a cold one's cost to resume.
         assert_eq!(state_short("Cache good for 40:59").as_deref(), Some("Good for 40:59"));
-        assert_eq!(state_short("Resume 287k · Start fresh 149k").as_deref(), Some("Resume 287k"));
-        // ...and both then fit beside the tag on cards of a 1280 and a 1440 window (197 and 221 wide).
-        for w in [197., 221.] {
-            assert!(!claude_fits(w, "Cache good for 40:59", false), "{w}");
-            assert!(!claude_fits(w, "Resume 287k, fresh 149k", false), "{w}");
-            assert!(claude_fits(w, "Good for 40:59", false), "{w}");
-            assert!(claude_fits(w, "Resume 287k", false), "{w}");
-        }
+        assert_eq!(state_short("Resume 287k or start fresh 149k").as_deref(), Some("Resume 287k"));
+        // ...and both then fit beside the tag and Model/flags on a 270 px card where the full text did not.
+        assert!(!claude_fits(270., "Cache good for 40:59", false));
+        assert!(!claude_fits(270., "Resume 287k or start fresh 149k", false));
+        assert!(claude_fits(270., "Good for 40:59", false));
+        assert!(claude_fits(270., "Resume 287k", false));
         // Nothing shorter to say: the line is cut as before.
-        for s in ["Working", "Waiting 10m", "Re-reads 120k", "As of 35s ago", "Resume 120k", "Resume 1k, fresh "] {
+        for s in
+            ["Working", "Waiting 10m", "Re-reads 120k", "As of 35s ago", "Resume 120k", "Resume 1k or start fresh "]
+        {
             assert_eq!(state_short(s), None, "{s}");
         }
     }
@@ -1955,13 +2011,15 @@ mod tests {
     #[test]
     fn a_cards_size_shows_only_where_it_leaves_the_state_on_one_line() {
         use super::size_fits;
-        // A 1280 window's card: a long countdown has no room for the size after it, a short state has.
-        assert!(!size_fits(197., "Cache good for 22:59", "120k", false));
-        assert!(size_fits(197., "Waiting 12m", "61k", false));
-        // A 1440 window's card takes both, and a narrow card never shows the size.
-        assert!(size_fits(221., "Cache good for 22:59", "120k", false));
-        assert!(!size_fits(221., "Cache good for 22:59", "120k", true), "the clock takes room too");
-        assert!(!size_fits(180., "Working", "9k", false));
+        // A 1280 window's card (212 px): a long countdown drops the size so Model/flags never clip;
+        // a working card (empty state line) and a short wait keep it.
+        assert!(!size_fits(212., "Cache good for 22:59", "120k", false));
+        assert!(size_fits(212., "", "19k", false));
+        assert!(size_fits(212., "Waiting 9m", "87k", false));
+        // A wide card takes a long countdown and size together; a clock pushes it over on a tight card.
+        assert!(size_fits(290., "Cache good for 22:59", "120k", false));
+        assert!(!size_fits(290., "Cache good for 22:59", "120k", true), "the clock takes room too");
+        assert!(!size_fits(180., "", "9k", false));
     }
 
     #[test]
@@ -1991,15 +2049,25 @@ mod tests {
 
     #[test]
     fn the_cost_badge_shows_only_where_the_state_keeps_to_one_line() {
-        // A 1280 window's card: "Working" and the badge fit; a longer state keeps the line to itself.
-        assert!(cost_fits(194., "Working", "expensive", false));
-        assert!(!cost_fits(194., "Waiting 10m", "expensive", false), "it broke into Waiting / 10m");
-        assert!(!cost_fits(194., "As of 35s ago", "expensive", true), "it broke into As of / 35s ago");
+        // A 1280 window's card (212 px): a working card (pill says "working", details state is empty) fits the
+        // expensive badge beside Model + flags without breaking any word; a non-empty state does not get squeezed.
+        assert!(cost_fits(212., "", "expensive", false));
+        assert!(!cost_fits(212., "Working", "expensive", false), "would break inside Working beside Model + flags");
+        assert!(!cost_fits(212., "Waiting 10m", "expensive", false), "it broke into Waiting / 10m");
+        assert!(!cost_fits(212., "As of 35s ago", "expensive", true), "it broke into As of / 35s ago");
         // A wide window has room for both.
         assert!(cost_fits(300., "Waiting 10m", "expensive", false));
-        assert!(cost_fits(300., "As of 35s ago", "expensive", true));
+        assert!(cost_fits(320., "As of 35s ago", "expensive", true));
         // Too narrow for a badge at all, as before.
-        assert!(!cost_fits(160., "Working", "expensive", false));
+        assert!(!cost_fits(160., "", "expensive", false));
+    }
+
+    #[test]
+    fn working_card_announces_state_once_for_accessibility() {
+        use super::card_a11y_state;
+        assert_eq!(card_a11y_state("", Some("working"), "Working"), "Working");
+        assert_eq!(card_a11y_state("Nothing for 12m", Some("stalled"), "Stalled"), "Nothing for 12m");
+        assert_eq!(card_a11y_state("Waiting 9m", Some("warm"), "Needs you"), "Waiting 9m");
     }
 
     #[test]
@@ -2018,6 +2086,26 @@ mod tests {
         for w in (900..1500).map(|w| w as f32) {
             let g = Geo::at(w, false, 0.);
             assert_eq!(g.scrolls(w), g.grid_min > w - g.pad * 2., "{w}");
+        }
+    }
+
+    #[test]
+    fn reserve_details_only_when_all_five_columns_fit() {
+        for w in [900., 1280., 1440., 1920.] {
+            let panel = panel_w(w, None);
+            let g = Geo::board(w, false, panel);
+            assert_eq!(g.sheet > 0., w == 1920.);
+            if g.sheet > 0. {
+                assert!(!g.scrolls(w));
+                assert_eq!(g.tail(panel), 0.);
+                assert_eq!(reveal(g.col_span(w, 4), 0., g.board_w(w) - g.pad * 2., g.tail(panel), g.grid_w(w)), 0.);
+            } else {
+                assert_eq!(g.grid_w(w), Geo::at(w, false, 0.).grid_w(w));
+                assert!(
+                    reveal(g.col_span(w, 4), 0., g.board_w(w) - g.pad * 2., g.tail(panel), g.grid_w(w)) > 0.,
+                    "{w}"
+                );
+            }
         }
     }
 

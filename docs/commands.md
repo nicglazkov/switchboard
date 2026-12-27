@@ -287,8 +287,12 @@ Other forms:
 - `home move COMPUTER`: moves the home computer to that paired computer. Add `--retire` to have the old one
   keep no key and leave the list. The move goes on if you close the command, and `home status` says how far it
   is.
-- `home move --resume`: finishes a move that stopped.
-- `home move --undo`: calls off a move that stopped, while that is still possible.
+- `home move --resume [--confirm]`: finishes a move that stopped. Add `--confirm` only for an older version's
+  `--retire` move after you have checked that the other computer is running as home.
+- `home move --undo [--confirm]`: calls off a move that stopped, while that is still possible. Add `--confirm`
+  only for an older version's move after you have checked that the other computer is not home.
+- `home move --take-back`: makes the old home computer home again from its kept key if the new home computer is
+  gone for good before it ever answered. Refuses while the new home computer answers.
 - `home backup`: writes a backup file. The first one prints the recovery code, once. If that command was closed
   before it ended, the next backup prints the code. `--to FILE` names the
   file. The default is a new file in `home-backup` in the state folder.

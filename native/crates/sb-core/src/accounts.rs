@@ -509,6 +509,39 @@ impl Win {
             (_, None) => "reset not known yet".into(),
         }
     }
+    pub fn short_reset(&self, now: f64) -> String {
+        match (self.kind, self.reset.filter(|r| *r > now)) {
+            (WinKind::Today, _) => "at midnight".into(),
+            (WinKind::Five, Some(r)) if r - now < 60. => "in <1m".into(),
+            (WinKind::Five, Some(r)) => format!("in {}", fmt::until(r - now)),
+            (WinKind::Plan, Some(r)) => fmt::md(r),
+            (_, Some(r)) => fmt::when_exact(r, now),
+            (_, None) => String::new(),
+        }
+    }
+
+    pub fn spoken(&self, now: f64) -> String {
+        let mut reset = self.short_reset(now);
+        for (short, long) in [
+            ("Mon ", "Monday "),
+            ("Tue ", "Tuesday "),
+            ("Wed ", "Wednesday "),
+            ("Thu ", "Thursday "),
+            ("Fri ", "Friday "),
+            ("Sat ", "Saturday "),
+            ("Sun ", "Sunday "),
+        ] {
+            reset = reset.replace(short, long);
+        }
+        reset = reset.replace("am", " AM").replace("pm", " PM").replace("<1m", "under a minute");
+        let label = if self.kind == WinKind::Five { "5 hours" } else { self.label() };
+        let mut words = format!("{label}, {}", self.value().replace('%', " percent used"));
+        if !reset.is_empty() {
+            words.push_str(&format!(", resets {reset}"));
+        }
+        words
+    }
+
     /// The Accounts table's Resets cell.
     pub fn reset_cell(&self, now: f64) -> String {
         match (self.kind, self.reset.filter(|r| *r > now)) {
@@ -811,11 +844,26 @@ impl Account {
         matches!(self.agent, Agent::OpenCode | Agent::Copilot)
             || (self.metered && self.agent != Agent::Silk && self.windows.is_empty() && self.balance.is_none())
     }
+    pub fn usage_windows(&self) -> impl Iterator<Item = &Win> {
+        self.windows.iter().filter(|w| !w.absent && (w.pct.is_some() || w.sub.is_some()))
+    }
+
+    pub fn usage_name(&self) -> String {
+        if self.agent.is_acp() {
+            return self.agent.name().into();
+        }
+        match (self.id.as_str(), self.name.as_str()) {
+            ("default", "Default") => "Claude".into(),
+            ("codex-default", "Default") | ("codex", "codex") if self.agent == Agent::Codex => "Codex".into(),
+            _ => self.name.clone(),
+        }
+    }
+
     /// How old the account's usage numbers are when older than 10 minutes ("As of 25m ago"). None when fresh or unknown.
     pub fn usage_age(&self, now: f64) -> Option<String> {
         let at = self.usage_at?;
         let age = now - at;
-        (age >= 600.0).then(|| format!("As of {} ago", fmt::until(age)))
+        (age > 600.0).then(|| format!("As of {} ago", fmt::until(age)))
     }
     /// The live window closest to or at its limit, used for warning checks across multi-group accounts.
     pub fn hottest(&self, now: f64) -> Option<&Win> {
@@ -965,6 +1013,21 @@ fn norm_folder(f: &str) -> String {
     f.to_string()
 }
 
+/// The folder a Claude chat really starts in: a chat in the home folder moves to `home_work` (or `root` when not
+/// home, else `~/Claude`), matching `agent/sb.py` `launch_dir` (#936).
+pub fn effective_folder(folder: &str, home_work: Option<&str>, root: Option<&str>) -> String {
+    if norm_folder(folder) != "~" {
+        return folder.to_string();
+    }
+    if let Some(hw) = home_work.filter(|s| !s.trim().is_empty()) {
+        return hw.to_string();
+    }
+    if let Some(r) = root.filter(|s| !s.trim().is_empty() && norm_folder(s) != "~") {
+        return r.to_string();
+    }
+    "~/Claude".into()
+}
+
 /// "Max" from "max", "Pro" from "pro", "Team" from "team".
 pub fn plan_short(raw: &str) -> Option<String> {
     let p = raw.trim();
@@ -1074,6 +1137,12 @@ pub struct Sources<'a> {
 
 /// Every account, grouped by agent (Claude Code first), the default first in its group, then by name.
 pub fn build(src: &Sources, now: f64) -> Vec<Account> {
+    build_rows(src, now, false).into_iter().map(|(a, _)| a).collect()
+}
+
+// Registry IDs route actions. For reading usage, even codex-default may be a
+// different login on each computer. Join the two feeds for that computer first.
+fn build_rows(src: &Sources, now: f64, reading: bool) -> Vec<(Account, Option<String>)> {
     // id -> (merged row, [(machine, label, state)])
     let mut rows: Vec<(ApiAccountRow, Vec<OnMachine>)> = Vec::new();
     let mut add = |machine: &str, label: &str, r: &ApiAccountRow| {
@@ -1084,7 +1153,13 @@ pub fn build(src: &Sources, now: f64) -> Vec<Account> {
             state: state_of(r),
             folders: r.folders.clone(),
         };
-        match rows.iter_mut().find(|(x, _)| x.id == id) {
+        let provider = Agent::known(r.agent.as_deref());
+        match rows.iter_mut().find(|(x, ms)| {
+            x.id == id
+                && (!reading
+                    || (Agent::known(x.agent.as_deref()) == provider
+                        && (provider != Some(Agent::Codex) || ms[0].machine == machine)))
+        }) {
             Some((x, ms)) => {
                 merge(x, r);
                 match ms.iter_mut().find(|m| m.machine == machine) {
@@ -1148,7 +1223,7 @@ pub fn build(src: &Sources, now: f64) -> Vec<Account> {
         );
     }
     let sessions: Vec<&Session> = src.machines.iter().flat_map(|m| m.sessions.iter()).collect();
-    let mut out: Vec<Account> = rows
+    let mut out: Vec<_> = rows
         .into_iter()
         // (one of a provider this app doesn't know isn't Claude's, so it isn't listed)
         .filter(|(r, _)| Agent::known(r.agent.as_deref()).is_some())
@@ -1188,7 +1263,9 @@ pub fn build(src: &Sources, now: f64) -> Vec<Account> {
                     (m.id.clone(), label.to_string())
                 })
                 .collect();
-            let mine = sessions.iter().filter(|s| account_of(s) == r.id);
+            let mine = sessions
+                .iter()
+                .filter(|s| account_of(s) == r.id && (!reading || agent != Agent::Codex || s.machine == ms[0].machine));
             let running = mine.clone().filter(|s| s.alive && matches!(s.activity, Activity::Working)).count() as u32;
             let held = mine.filter(|s| s.alive && matches!(s.activity, Activity::Held)).count() as u32;
             let any_hit = windows.iter().any(|w| w.hit(now));
@@ -1197,47 +1274,53 @@ pub fn build(src: &Sources, now: f64) -> Vec<Account> {
             } else {
                 r.name.trim().to_string()
             };
-            Account {
-                color: Color::parse(r.color.as_deref(), default),
-                id: r.id.clone(),
-                name,
-                agent,
-                default,
-                api_key,
-                plan,
-                state,
-                windows,
-                balance,
-                running,
-                waiting: if any_hit { held } else { 0 },
-                folders: r.folders.clone(),
-                machines: ms,
-                week_cost: r.week_cost,
-                metered,
-                models,
-                model_rows: r.models.iter().filter(|m| !m.id.trim().is_empty()).cloned().collect(),
-                models_note: r.models_note.clone().filter(|n| !n.trim().is_empty()),
-                usage_error: usage
-                    .filter(|u| u.at.is_none() && !quiet)
-                    .and_then(|u| u.error.as_deref())
-                    .map(str::trim)
-                    .filter(|e| !e.is_empty())
-                    .map(str::to_string),
-                refresh_error: usage
-                    .filter(|u| u.at.is_some() && !quiet)
-                    .and_then(|u| u.error.as_deref())
-                    .map(str::trim)
-                    .filter(|e| !e.is_empty())
-                    .map(str::to_string),
-                usage_at: usage
-                    .and_then(|u| u.at)
-                    .or_else(|| if default { src.plan.updated } else { r.limits.as_ref().and_then(|l| l.updated) }),
-                listed: true,
-            }
+            let identity = usage
+                .filter(|_| reading && agent == Agent::Codex && !api_key && state.ok())
+                .and_then(|u| u.usage_id.clone());
+            (
+                Account {
+                    color: Color::parse(r.color.as_deref(), default),
+                    id: r.id.clone(),
+                    name,
+                    agent,
+                    default,
+                    api_key,
+                    plan,
+                    state,
+                    windows,
+                    balance,
+                    running,
+                    waiting: if any_hit { held } else { 0 },
+                    folders: r.folders.clone(),
+                    machines: ms,
+                    week_cost: r.week_cost,
+                    metered,
+                    models,
+                    model_rows: r.models.iter().filter(|m| !m.id.trim().is_empty()).cloned().collect(),
+                    models_note: r.models_note.clone().filter(|n| !n.trim().is_empty()),
+                    usage_error: usage
+                        .filter(|u| u.at.is_none() && !quiet)
+                        .and_then(|u| u.error.as_deref())
+                        .map(str::trim)
+                        .filter(|e| !e.is_empty())
+                        .map(str::to_string),
+                    refresh_error: usage
+                        .filter(|u| u.at.is_some() && !quiet)
+                        .and_then(|u| u.error.as_deref())
+                        .map(str::trim)
+                        .filter(|e| !e.is_empty())
+                        .map(str::to_string),
+                    usage_at: usage
+                        .and_then(|u| u.at)
+                        .or_else(|| if default { src.plan.updated } else { r.limits.as_ref().and_then(|l| l.updated) }),
+                    listed: true,
+                },
+                identity,
+            )
         })
-        .filter(|a| a.agent.shown())
+        .filter(|(a, _)| a.agent.shown())
         .collect();
-    out.sort_by(|a, b| {
+    out.sort_by(|(a, _), (b, _)| {
         a.agent.cmp(&b.agent).then(b.default.cmp(&a.default)).then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     out
@@ -1452,6 +1535,93 @@ pub fn acp_rows(machines: &[Machine], enabled: impl Fn(Agent) -> bool, now: f64)
     out
 }
 
+/// A read-only total and the original, separately addressable logins.
+pub struct UsageGroup {
+    pub row: Account,
+    pub members: Vec<Account>,
+}
+
+impl UsageGroup {
+    pub fn matches(&self, key: &str) -> bool {
+        self.members.iter().any(|a| usage_key(a) == key)
+    }
+}
+
+pub fn usage_key(a: &Account) -> String {
+    if a.agent == Agent::Codex
+        && let Some(m) = a.machines.first()
+    {
+        format!("{}:{}", a.id, m.machine)
+    } else {
+        a.id.clone()
+    }
+}
+
+pub fn usage_groups(src: &Sources, enabled: impl Fn(Agent) -> bool, now: f64) -> Vec<UsageGroup> {
+    let mut rows = build_rows(src, now, true);
+    for a in acp_rows(src.machines, enabled, now) {
+        let identity = src
+            .machines
+            .iter()
+            .find(|m| m.name == a.machines[0].machine)
+            .and_then(|m| m.acp(a.agent))
+            .and_then(|x| x.usage.as_ref())
+            .filter(|_| a.agent == Agent::Antigravity && a.state == State::SignedIn)
+            .and_then(|u| u.usage_id.clone());
+        rows.push((a, identity));
+    }
+    let mut groups: Vec<UsageGroup> = Vec::new();
+    let mut seen = std::collections::BTreeMap::new();
+    for (a, identity) in rows {
+        let key = identity.filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+        let index = key.map(|k| *seen.entry((a.agent, k)).or_insert(groups.len()));
+        if let Some(g) = index.and_then(|i| groups.get_mut(i)) {
+            let row = &mut g.row;
+            if a.usage_at > row.usage_at {
+                row.usage_at = a.usage_at;
+                row.windows = a.windows.clone();
+                row.plan = a.plan.clone();
+                row.balance = a.balance.clone();
+                row.refresh_error = a.refresh_error.clone();
+                row.usage_error = a.usage_error.clone();
+            }
+            row.running += a.running;
+            row.waiting += a.waiting;
+            for m in &a.machines {
+                if !row.machines.iter().any(|x| x.machine == m.machine) {
+                    row.machines.push(m.clone());
+                }
+            }
+            let name = a.usage_name();
+            if a.agent == Agent::Codex && name != "Codex" && !g.members.iter().any(|x| x.usage_name() == name) {
+                if row.name == "Codex" {
+                    row.name = name;
+                } else {
+                    row.name.push_str(&format!(" / {name}"));
+                }
+            }
+            g.members.push(a);
+        } else {
+            let mut row = a.clone();
+            row.name = a.usage_name();
+            groups.push(UsageGroup { row, members: vec![a] });
+        }
+    }
+    groups
+}
+
+/// Keys here are only for matching focus and rendering, never for a command.
+pub fn usage_list(groups: &[UsageGroup], focus: Option<&str>) -> Vec<Account> {
+    groups
+        .iter()
+        .map(|g| {
+            let mut row = g.row.clone();
+            row.id = focus.filter(|f| g.matches(f)).map(str::to_owned).unwrap_or_else(|| usage_key(&g.members[0]));
+            row
+        })
+        .collect()
+}
+
 pub fn thousands(n: i64) -> String {
     let d = n.abs().to_string();
     let mut out = String::new();
@@ -1547,7 +1717,7 @@ pub enum ChipBody {
     Unlisted,
 }
 
-/// Another account beside the main one in the chip: busy, or at its limit.
+/// Another account beside the main one in the chip, with warnings first.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Other {
     pub id: String,
@@ -1623,13 +1793,17 @@ pub fn chip(accts: &[Account], focus: Option<&str>, now: f64) -> Option<Chip> {
             None => ChipBody::Windows,
         },
     };
-    let others = accts
+    let mut others: Vec<Other> = accts
         .iter()
         .filter(|a| a.id != who.id && a.state.ok())
         .filter_map(|a| {
             let limit = a.limit(now).is_some();
             let near = a.near_limit(now);
-            if !limit && !near && a.running == 0 {
+            if !limit
+                && !near
+                && a.running == 0
+                && (!listed || (a.balance.is_none() && a.usage_windows().all(|w| w.pct.is_none())))
+            {
                 return None;
             }
             let best = a.hottest(now);
@@ -1651,6 +1825,8 @@ pub fn chip(accts: &[Account], focus: Option<&str>, now: f64) -> Option<Chip> {
             })
         })
         .collect();
+    // Keep warnings visible when the header only has room for a few entries.
+    others.sort_by_key(|o| (!o.limit, !matches!(o.tone, Tone::Warn)));
     Some(Chip { who, body, others })
 }
 
@@ -1694,11 +1870,14 @@ mod tests {
         Machine {
             name: name.into(),
             label: name.to_uppercase(),
+            form: None,
             os: None,
             online: Some(true),
+            slow: None,
             error: None,
             updated: None,
             root: String::new(),
+            home_work: None,
             root_label: String::new(),
             sessions: vec![],
             replaced: vec![],
@@ -1706,6 +1885,7 @@ mod tests {
             can: None,
             has_caps: false,
             features: vec![],
+            agent_features: Default::default(),
             chrome: None,
             computer_use: None,
             antigravity: None,
@@ -2138,6 +2318,40 @@ mod tests {
         assert_eq!(tied(&a, "/Users/you/work").map(|a| a.id.as_str()), Some("w"));
         assert!(tied(&a, "/Users/you/play").is_none());
         assert_eq!(tied(&a, "~/work/app").map(|a| a.id.as_str()), Some("w"));
+        // #936: home folder moves to ~/Claude or ~/Desktop/Claude, and tied-account lookup follows it
+        assert_eq!(
+            effective_folder("~", Some("/Users/you/Desktop/Claude"), Some("/Users/you")),
+            "/Users/you/Desktop/Claude"
+        );
+        assert_eq!(effective_folder("/Users/you", None, Some("/Users/you/Claude")), "/Users/you/Claude");
+        assert_eq!(effective_folder("/Users/you", None, Some("/Users/you")), "~/Claude");
+        assert_eq!(
+            effective_folder("/Users/you/work", Some("/Users/you/Claude"), Some("/Users/you")),
+            "/Users/you/work"
+        );
+        let two = vec![
+            Account { id: "home-a".into(), folders: vec!["/Users/you".into()], ..a[0].clone() },
+            Account { id: "claude-b".into(), folders: vec!["/Users/you/Claude".into()], ..a[0].clone() },
+        ];
+        assert_eq!(
+            tied(&two, &effective_folder("~", Some("/Users/you/Claude"), Some("/Users/you"))).map(|a| a.id.as_str()),
+            Some("claude-b")
+        );
+        assert_eq!(
+            tied(&two[..1], &effective_folder("~", Some("/Users/you/Claude"), Some("/Users/you")))
+                .map(|a| a.id.as_str()),
+            Some("home-a")
+        );
+        assert_eq!(
+            start_account(
+                &two,
+                Some("home-a"),
+                Some(&effective_folder("~", Some("/Users/you/Claude"), Some("/Users/you")))
+            )
+            .map(|a| a.id.as_str()),
+            Some("home-a"),
+            "explicit pick always wins"
+        );
     }
 
     #[test]
@@ -2357,6 +2571,65 @@ mod tests {
     }
 
     #[test]
+    fn usage_names_keep_custom_spelling_and_hide_an_absent_window() {
+        let ms = [machine(
+            "desk",
+            json!([
+                {"id":"default","name":"Home Office"},
+                {"id":"codex","name":"codex","agent":"codex","signed_in":true,"limits":{"seven_day":0}},
+                {"id":"codex-default","name":"C Studio","agent":"codex","signed_in":true}
+            ]),
+        )];
+        let all = build_from(&ms, None);
+        assert_eq!(all[0].usage_name(), "Home Office");
+        let cx = all.iter().find(|a| a.id == "codex").unwrap();
+        assert_eq!(cx.usage_name(), "Codex");
+        assert_eq!(cx.usage_windows().map(Win::label).collect::<Vec<_>>(), vec!["Week"]);
+        assert_eq!(cx.usage_windows().next().unwrap().short_reset(NOW), "");
+        assert_eq!(all.iter().find(|a| a.id == "codex-default").unwrap().usage_name(), "C Studio");
+    }
+
+    #[test]
+    fn reports_join_only_within_a_provider_by_identity_and_keep_focus() {
+        let hash = "0123456789abcdef0123456789abcdef";
+        let make = |name: &str, id: &str, label: &str, at: f64, pct: f64, digest: Option<&str>| {
+            let mut m = machine(
+                name,
+                json!([{"id":id, "name":label,"agent":"codex","signed_in":true,
+                "usage":{"usage_id":digest,"at":at,"limits":[{"kind":"weekly_all","pct":pct}]}}]),
+            );
+            m.antigravity = Some(serde_json::from_value(json!({"state":"ok","signed_in":true,"version":"1.6.4",
+                "usage":{"usage_id":digest,"at":at,"limits":[{"kind":"weekly_scoped","pct":pct,"label":"Gemini Models"}]}})).unwrap());
+            m
+        };
+        let ms = [
+            make("a", "codex-default", "Default", NOW, 77., Some(hash)),
+            make("b", "work", "My Work", NOW - 30., 76., Some(hash)),
+            make("c", "codex-default", "Default", NOW, 77., None),
+            make("d", "codex-default", "Default", NOW, 77., None),
+        ];
+        let groups =
+            usage_groups(&Sources { machines: &ms, listed: None, plan: &plan(), default_usage: None }, |_| true, NOW);
+        let rows = usage_list(&groups, Some("work:b"));
+        assert_eq!(rows.len(), 7);
+        assert_eq!(rows[0].name, "Claude");
+        let order = popover_order(&rows, Some("work:b"));
+        assert_eq!(order[0].name, "My Work");
+        assert_eq!(order[1].name, "Claude");
+        assert_eq!(order[2].name, "Codex");
+        assert_eq!(order[0].machines.len(), 2);
+        assert_eq!(order[0].usage_windows().count(), 1);
+        assert_eq!(order[0].usage_windows().next().unwrap().spoken(NOW), "Week, 77 percent used");
+        let rows = usage_list(&groups, Some("acp:antigravity:b"));
+        let chip = chip(&rows, Some("acp:antigravity:b"), NOW).unwrap();
+        assert_eq!(chip.others.len(), 6);
+        assert_eq!(chip.others.iter().filter(|o| o.name == "My Work").count(), 1);
+        assert_eq!(chip.who.name, "Antigravity");
+        assert_eq!(chip.who.machines.len(), 2);
+        assert_eq!(chip.who.windows[0].value(), "77%");
+    }
+
+    #[test]
     fn antigravity_keeps_both_groups_apart_and_handles_missing_reset() {
         let usage: ApiAccount = serde_json::from_value(json!({
             "at": NOW - 120.0,
@@ -2378,6 +2651,7 @@ mod tests {
         assert_eq!(ws[2].group.as_deref(), Some("Claude and GPT models"));
         assert_eq!((ws[2].kind, ws[2].pct), (WinKind::Five, Some(85.0)));
         assert_eq!(ws[3].group.as_deref(), Some("Claude and GPT models"));
+        assert_eq!(ws[3].short_reset(NOW), "");
         assert_eq!((ws[3].kind, ws[3].pct, ws[3].reset), (WinKind::Week, Some(0.0), None));
     }
 

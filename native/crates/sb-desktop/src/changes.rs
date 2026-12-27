@@ -48,9 +48,14 @@ struct Seen {
     /// The branch and commit it was asked for.
     pull_of: Option<(String, String)>,
     pull_at: Option<Instant>,
+    failures: u8,
     pulling: bool,
     /// Moves when something newer is known: a question to GitHub from before is dropped.
     pull_no: u64,
+}
+
+fn retry_after(failures: u8) -> Duration {
+    AGAIN * (1 << failures.saturating_sub(1).min(4))
 }
 
 pub struct Line {
@@ -156,6 +161,14 @@ impl Line {
         };
         if up && due && !v.loading {
             self.load(active, working, cx);
+        } else if up
+            && !v.loading
+            && !v.pulling
+            && v.failures > 0
+            && v.pull_at.is_some_and(|at| at.elapsed() >= retry_after(v.failures))
+            && let Some(of) = v.pull_of.clone()
+        {
+            self.load_pull(of, true, cx);
         }
     }
 
@@ -190,7 +203,8 @@ impl Line {
                     if old.is_some_and(|o| o.0 != of.0) {
                         v.pull = None; // (another branch: its pull request isn't this one's)
                     }
-                    if old != Some(&of) || !known && !v.working && v.pull_at.is_none_or(|t| t.elapsed() >= AGAIN) {
+                    let due = v.pull_at.is_none_or(|t| t.elapsed() >= retry_after(v.failures));
+                    if old != Some(&of) || (v.failures > 0 || !known && !v.working) && due {
                         self.load_pull(of, false, cx);
                     }
                 }
@@ -203,6 +217,9 @@ impl Line {
         let Some((m, sid)) = self.key.as_deref().and_then(split) else { return };
         if std::mem::replace(&mut self.seen.pulling, true) {
             return;
+        }
+        if self.seen.pull_of.as_ref() != Some(&of) {
+            self.seen.failures = 0;
         }
         (self.seen.pull_of, self.seen.pull_at) = (Some(of), Some(Instant::now()));
         let (core, epoch, no) = (self.app.read(cx).core.clone(), self.epoch, self.seen.pull_no);
@@ -223,6 +240,11 @@ impl Line {
         }
         let v = &mut self.seen;
         v.pulling = false;
+        v.pull_at = Some(Instant::now());
+        v.failures = match &res {
+            Ok(p) if p.error.is_none() && p.gh.as_deref().is_none_or(|gh| gh == "ok") => 0,
+            _ => v.failures.saturating_add(1),
+        };
         if let Ok(p) = res {
             if p.branch == v.list.as_ref().and_then(|c| c.branch.clone()) {
                 v.pull = Some(p);
@@ -485,6 +507,11 @@ impl Render for Line {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn github_retries_back_off() {
+        assert_eq!([1, 2, 3, 5, 255].map(|n| retry_after(n).as_secs()), [60, 120, 240, 960, 960]);
+    }
     use gpui::{TestAppContext, VisualTestContext};
     use serde_json::json;
 
@@ -591,6 +618,22 @@ mod tests {
             l.show(Some("studio:zz".into()), None, cx);
             l.loaded(before, on("fix/cart"), cx);
             assert!(l.seen.list.is_none(), "a late answer about the chat before");
+        });
+    }
+
+    #[gpui::test]
+    fn an_idle_chat_retries_a_failed_check_and_stops_after_success(cx: &mut TestAppContext) {
+        let (l, _, cx) = line(json!({"branch": "fix/cart"}), cx);
+        l.update(cx, |l, cx| {
+            l.loaded(l.epoch, list(json!({"repo":true,"branch":"fix/cart","head":"c1","files":[],"count":0})), cx);
+            l.pulled(l.epoch, pull(json!({"branch":"fix/cart","gh":"unsure","error":"offline"})), cx);
+            assert_eq!(l.seen.failures, 1);
+            l.seen.pull_at = Instant::now().checked_sub(AGAIN);
+            l.seen.at = Some(Instant::now());
+            l.look(cx);
+            assert!(l.seen.pulling);
+            l.pulled(l.epoch, pull(json!({"branch":"fix/cart","gh":"ok"})), cx);
+            assert_eq!(l.seen.failures, 0);
         });
     }
 

@@ -42,8 +42,8 @@ thread_local! {
 #[cfg(target_os = "linux")]
 static LESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
-/// On Linux a program has to be started to know this, so it's asked once, away from the screen's thread, when setup's
-/// picture first shows. Until it answers, or if it doesn't within 2 seconds, things move.
+/// On Linux a program has to be started to know this, so it's asked once, away from the screen's thread, when setup
+/// or the board first opens. Hold still until it answers or the two-second timeout expires.
 pub fn ask_desktop<T: 'static>(cx: &mut gpui::Context<T>) {
     #[cfg(target_os = "linux")]
     {
@@ -63,6 +63,19 @@ pub fn ask_desktop<T: 'static>(cx: &mut gpui::Context<T>) {
     }
     #[cfg(not(target_os = "linux"))]
     let _ = cx;
+}
+
+#[cfg(target_os = "linux")]
+fn desktop_motion(less: Option<bool>) -> bool {
+    less.unwrap_or(true)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn still_while_reading_motion_preference() {
+    assert!(desktop_motion(None));
+    assert!(desktop_motion(Some(true)));
+    assert!(!desktop_motion(Some(false)));
 }
 
 /// What a program prints. None if it can't be started or isn't done in time: then it's ended.
@@ -129,7 +142,7 @@ fn read_reduce_motion() -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        LESS.get().copied().unwrap_or(false)
+        desktop_motion(LESS.get().copied())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     false
@@ -175,23 +188,37 @@ fn shape_icon(s: Shape, outline: bool) -> &'static str {
     }
 }
 
-/// The built-in shape and what's written on it.
-fn built_in(runs: &Runs) -> (Shape, &'static str) {
+/// The built-in shape and what's written on it, or None when the agent isn't known (shown as our plain chat bubble).
+fn built_in(runs: &Runs) -> Option<(Shape, &'static str)> {
     match runs {
-        Runs::Agent(a) => (a.shape(), a.letter()),
-        Runs::OwnApi => (Shape::Square, "{}"),
-        Runs::Unknown(_) => (Shape::Square, "?"),
+        Runs::Agent(a) => Some((a.shape(), a.letter())),
+        Runs::OwnApi => Some((Shape::Square, "{}")),
+        Runs::Unknown(_) => None,
     }
 }
 
+/// Plain chat bubble for a chat whose agent is not known (never the wrong provider).
+fn unknown_bubble(size: f32, ink: Hsla) -> Div {
+    div()
+        .relative()
+        .flex_none()
+        .size(px(size))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(svg().path("icons/agent-chat.svg").size(px(size)).text_color(ink))
+}
+
 /// An agent's mark: the provider's own icon as it is (provider_icons.rs), else the built-in shape filled with the
-/// profile's color, the letter on it.
+/// profile's color, the letter on it (or our plain chat bubble when the agent is not known).
 pub fn mark(t: &Theme, runs: impl Into<Runs>, c: Color, size: f32) -> Div {
     let runs = runs.into();
     if let Some(d) = provider_icons::icon(&runs, t.dark, size) {
         return d;
     }
-    let (shape, letter) = built_in(&runs);
+    let Some((shape, letter)) = built_in(&runs) else {
+        return unknown_bubble(size, t.dim);
+    };
     let ink: Hsla = gpui::rgb(Color::letter_rgb(t.dark)).into();
     div()
         .relative()
@@ -213,7 +240,11 @@ pub fn mark(t: &Theme, runs: impl Into<Runs>, c: Color, size: f32) -> Div {
         )
 }
 
-/// An account's mark. Its tooltip names the provider, which the account's own name beside it doesn't.
+/// Only peers of the same provider need a color dot.
+pub fn usage_mark(t: &Theme, runs: Runs, c: Color, size: f32, multiple: bool) -> Div {
+    if multiple { color_mark(t, runs, c, size) } else { outline_mark(t, runs, size, t.ink) }
+}
+
 pub fn acct_mark(t: &Theme, a: &Account, size: f32) -> gpui::Stateful<Div> {
     let runs = a.runs();
     let tip = crate::ui::tip_text(runs.name().to_string());
@@ -236,13 +267,15 @@ pub fn color_mark(t: &Theme, runs: Runs, c: Color, size: f32) -> Div {
 }
 
 /// The agent's mark beside a name or a group's header: the provider's own icon, else the built-in shape as an outline
-/// in `ink`.
+/// in `ink` (or our plain chat bubble when the agent is not known).
 pub fn outline_mark(t: &Theme, runs: impl Into<Runs>, size: f32, ink: Hsla) -> Div {
     let runs = runs.into();
     if let Some(d) = provider_icons::icon(&runs, t.dark, size) {
         return d;
     }
-    let (shape, letter) = built_in(&runs);
+    let Some((shape, letter)) = built_in(&runs) else {
+        return unknown_bubble(size, ink);
+    };
     div()
         .relative()
         .flex_none()
@@ -409,4 +442,17 @@ pub fn run_text(t: &Theme, text: impl Into<SharedString>, running: bool) -> Div 
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(if running { t.run } else { t.dim })
         .child(text.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_agent_has_no_provider_shape_and_uses_plain_chat_bubble() {
+        assert_eq!(built_in(&Runs::Unknown(None)), None);
+        assert_eq!(built_in(&Runs::Unknown(Some("mystery".into()))), None);
+        assert!(built_in(&Runs::Agent(sb_core::accounts::Agent::Claude)).is_some());
+        assert!(built_in(&Runs::Agent(sb_core::accounts::Agent::Codex)).is_some());
+    }
 }

@@ -67,6 +67,8 @@ struct Finding {
     bring: bool,
     /// Older pieces still to load on the way to it.
     back: u8,
+    /// Rows prepended above since the last `find_sync`, so `Found` shifts its `Here` place with them.
+    shift: i64,
 }
 
 /// How one answer stands.
@@ -119,6 +121,8 @@ pub struct ChatPage {
     pub terminal: Option<gpui::WeakEntity<crate::term::TermTab>>,
     pub terminal_wait: Option<&'static str>,
     asks: Vec<ApiRequest>,
+    /// Guards the Allow/Deny cards against a double click or a new card swapping in under the pointer (#674).
+    quiet: ui::Quiet<Vec<String>>,
     request: Option<RequestForm>,
     /// Why its question can't be answered from here.
     asks_why: Option<String>,
@@ -126,6 +130,8 @@ pub struct ChatPage {
     /// The text box belongs to a window; what is typed moves along (`typed`).
     input: Option<(WindowId, Entity<TextareaState>, Subscription)>,
     typed: String,
+    // A chat without a terminal can only wake with a message. Confirm that exact draft.
+    wake_draft: Option<String>,
     /// Something was written here since the page opened (not only kept from before).
     wrote: bool,
     /// Text for the box, put there on the next frame.
@@ -163,6 +169,16 @@ pub struct ChatPage {
 
 impl ChatPage {
     pub fn new(app: Entity<AppState>, machine: String, sid: String, cx: &mut Context<Self>) -> ChatPage {
+        Self::new_for(app, machine, sid, None, cx)
+    }
+
+    pub fn new_for(
+        app: Entity<AppState>,
+        machine: String,
+        sid: String,
+        agent: Option<Agent>,
+        cx: &mut Context<Self>,
+    ) -> ChatPage {
         let sub = cx.observe(&app, |p, _, cx| {
             p.settle(cx);
             cx.notify();
@@ -188,17 +204,19 @@ impl ChatPage {
         let foryou_line = cx.new(|cx| crate::foryou::Line::new(&foryou, cx));
         let mut p = ChatPage {
             rest: None,
+            wake_draft: None,
             find: None,
             finding: Finding::default(),
             hint: None,
             app,
             machine,
             sid,
-            agent: Agent::Antigravity,
+            agent: agent.unwrap_or(Agent::Antigravity),
             page: Page::default(),
             terminal: None,
             terminal_wait: None,
             asks: Vec::new(),
+            quiet: ui::Quiet::default(),
             request: None,
             asks_why: None,
             answers: HashMap::new(),
@@ -258,6 +276,7 @@ impl ChatPage {
     fn same(&mut self, cx: &mut Context<Self>) {
         let now = self.app.read(cx).typed(&self.chat()).unwrap_or_default();
         if self.typed != now && !(now.is_empty() && self.typed.trim().is_empty()) {
+            self.wake_draft = None;
             self.typed = now.to_string();
             self.put = Some(self.typed.clone());
             cx.notify();
@@ -469,6 +488,7 @@ impl ChatPage {
         r.asks.retain(|a| a.by.as_deref() != Some("switchboard"));
         self.answers.retain(|id, _| r.asks.iter().any(|a| a.id == *id));
         self.asks_why = r.says.or(r.why).filter(|_| r.asks.is_empty());
+        self.quiet.see(r.asks.iter().map(|a| a.id.clone()).collect());
         self.asks = r.asks;
     }
 
@@ -486,6 +506,9 @@ impl ChatPage {
                         let had = p.page.row_count();
                         p.page.take_older(at, t);
                         let added = p.page.row_count().saturating_sub(had);
+                        if added > 0 {
+                            p.finding.shift += added as i64 * PARTS;
+                        }
                         if added > 0 && p.list.item_count() == had + 2 {
                             let mut top = p.list.logical_scroll_top();
                             p.list.splice(1..1, added);
@@ -540,7 +563,10 @@ impl ChatPage {
                     | Row::Said(t)
                     | Row::Thought(t)
                     | Row::Pasted { text: t, .. }
-                    | Row::Note { text: t, .. } => hay.text(n + TEXT, t),
+                    | Row::Note { text: t, .. } => {
+                        self.finding.cut |= is_cut(t);
+                        hay.text(n + TEXT, t);
+                    }
                     Row::Tool { what, cmd, out, .. } => {
                         hay.text(n + TEXT, first_line(what));
                         // (the command is often the line itself)
@@ -558,9 +584,13 @@ impl ChatPage {
         let source = self.find.as_ref().and_then(|f| f.1.clone());
         let source = source.map(|s| Source { page: Some(self.page.before()), ..s });
         let hay = self.finding.hay.clone();
+        let shift = std::mem::take(&mut self.finding.shift);
         bar.update(cx, |b, cx| {
             (b.hidden, b.theme, b.cut) = (false, None, self.finding.cut);
             b.source(source, cx);
+            if shift != 0 {
+                b.found.shift_here(shift);
+            }
             if let Some(h) = hay {
                 b.text(h, None, cx);
             }
@@ -674,6 +704,35 @@ impl ChatPage {
             self.keep(cx);
             cx.notify();
             return cx.emit(PageEvent::Ask);
+        }
+        if self.terminal.is_none()
+            && self.whose(cx).is_acp()
+            && (self.rest.is_some() || self.session(cx).is_none_or(|s| !s.alive))
+            && !self.typed.trim().is_empty()
+        {
+            self.typed = self.typed.trim_end().to_string();
+            self.put = Some(self.typed.clone());
+            self.keep(cx);
+            self.wake_draft = Some(self.typed.clone());
+            return cx.notify();
+        }
+        self.wake_draft = None;
+        self.send_now(cx);
+    }
+
+    fn confirm_wake(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = self.wake_draft.take() else { return };
+        cx.notify();
+        let app = self.app.read(cx);
+        if self.typed != text
+            || app.typed(&self.chat()) != Some(text.as_str())
+            || !app.unsent(&self.chat()).is_empty()
+            || !self.can_send(cx)
+            || self.blocked(cx).is_some()
+            || self.rest.as_ref().is_some_and(|r| r.ask)
+        {
+            self.error = Some("Check the chat and your draft before sending.".into());
+            return;
         }
         self.send_now(cx);
     }
@@ -899,6 +958,7 @@ impl ChatPage {
                 InputEvent::Change => {
                     let now = input.read(cx).value().to_string();
                     if this.typed != now && this.put.is_none() {
+                        this.wake_draft = None;
                         (this.typed, this.wrote) = (now, true);
                         this.keep(cx);
                     }
@@ -972,7 +1032,7 @@ impl ChatPage {
                     .text_size(px(13.))
                     .text_color(t.dim),
             )
-            .when(!tight || ink == t.need, |d| {
+            .when(!tight || ink == t.need || word == "Offline", |d| {
                 d.child(div().flex_none().text_size(px(12.5)).text_color(ink).child(word))
             })
             .when((work || ask) && !(self.terminal.is_some() && ask), |d| {
@@ -986,6 +1046,7 @@ impl ChatPage {
                 let b = ui::line_btn(t, "chat-stop", 28.)
                     .role(gpui::Role::Button)
                     .aria_label(word)
+                    .tooltip(ui::tip(word))
                     .child(ui::icon("stop", 12., t.dim))
                     .when(!tight, |d| d.child(word));
                 d.child(if self.stopping {
@@ -1015,7 +1076,7 @@ impl ChatPage {
     }
 
     fn tool(&self, t: &Theme, n: usize, row: &Row, cx: &Context<Self>) -> Option<Div> {
-        let Row::Tool { id, verb, what, cmd, out, state } = row else { return None };
+        let Row::Tool { id, verb, what, cmd, out, add, cut, has_diff, state } = row else { return None };
         let id = tool_id(*id, n);
         let part = n as i64 * PARTS;
         let more = cmd.is_some() || out.is_some();
@@ -1052,6 +1113,26 @@ impl ChatPage {
                 part + TEXT,
                 first_line(what),
             )))
+            .when_some(*add, |d, a| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .font_family(crate::theme::NUM)
+                        .text_size(px(11.5))
+                        .text_color(t.warm)
+                        .child(format!("+{a}")),
+                )
+            })
+            .when_some(*cut, |d, c| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .font_family(crate::theme::NUM)
+                        .text_size(px(11.5))
+                        .text_color(t.bad)
+                        .child(format!("-{c}")),
+                )
+            })
             .when(!word.is_empty(), |d| d.child(div().flex_none().text_color(ink).child(word)))
             .when(more, |d| {
                 ui::focusable_flat(d, t)
@@ -1059,6 +1140,7 @@ impl ChatPage {
                     .aria_label(format!("{} {verb} {what}", if open { "Collapse" } else { "Expand" }))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
+                    .active(|d| d.opacity(0.8))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if !this.open.remove(&id) {
                             this.open.insert(id.clone());
@@ -1074,7 +1156,24 @@ impl ChatPage {
                         // (the same words as the line above are marked there)
                         d.child(div().min_w_0().text_color(t.ink).child(self.marked(t, part + CMD, c)))
                     })
-                    .when_some(*out, |d, o| d.child(div().min_w_0().child(self.marked(t, part + OUT, o)))),
+                    .when_some(*out, |d, o| {
+                        if *has_diff {
+                            let mut diff_box = div().min_w_0().flex().flex_col();
+                            for dl in o.lines() {
+                                let col = if dl.starts_with("+ ") || dl.starts_with("+\t") {
+                                    t.warm
+                                } else if dl.starts_with("- ") || dl.starts_with("-\t") {
+                                    t.bad
+                                } else {
+                                    t.dim
+                                };
+                                diff_box = diff_box.child(div().min_w_0().text_color(col).child(dl.to_string()));
+                            }
+                            d.child(diff_box)
+                        } else {
+                            d.child(div().min_w_0().child(self.marked(t, part + OUT, o)))
+                        }
+                    }),
             )
         }))
     }
@@ -1208,6 +1307,12 @@ impl ChatPage {
         col.child(row)
     }
 
+    fn click_answer(&mut self, id: String, choice: Choice, ev: Option<&ClickEvent>, cx: &mut Context<Self>) {
+        if !self.quiet.dead(ev) {
+            self.answer(id, choice, cx);
+        }
+    }
+
     /// One question, its whole text, and exactly the answers it offers.
     fn card(&self, t: &Theme, r: &ApiRequest, cx: &Context<Self>) -> Div {
         let how = self.answers.get(&r.id);
@@ -1224,11 +1329,11 @@ impl ChatPage {
                     let el = SharedString::from(format!("chat-{}-{}", c.key(), r.id));
                     let b = if c == Choice::Allow { ui::primary_btn(t, el, 32.) } else { ui::line_btn(t, el, 32.) };
                     row = row.child(
-                        b.role(gpui::Role::Button)
-                            .aria_label(c.label())
-                            .text_size(px(13.))
-                            .child(c.label())
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.answer(id.clone(), c, cx))),
+                        b.role(gpui::Role::Button).aria_label(c.label()).text_size(px(13.)).child(c.label()).on_click(
+                            cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                                this.click_answer(id.clone(), c, Some(ev), cx)
+                            }),
+                        ),
                     );
                 }
                 if buttons.is_empty() {
@@ -1357,7 +1462,6 @@ impl ChatPage {
                     col.child(
                         div()
                             .w_full()
-                            .group("said")
                             .flex()
                             .items_start()
                             .gap(px(6.))
@@ -1372,8 +1476,6 @@ impl ChatPage {
                             )
                             .child(
                                 ui::icon_btn(t, SharedString::from(format!("chat-copy-{n}")), "copy", 24.)
-                                    .opacity(0.)
-                                    .group_hover("said", |s| s.opacity(1.))
                                     .aria_label("Copy")
                                     .tooltip(ui::tip_text("Copy"))
                                     .on_click(move |_: &ClickEvent, _, cx| crate::state::copy_text(cx, copy.clone())),
@@ -1390,15 +1492,38 @@ impl ChatPage {
                         .child(self.marked(t, part, text)),
                 ),
                 // (only the last thing in the chat offers to sign in: an older one is past)
-                Row::Note { text, sign_in, answers } => {
-                    let last = self.page.latest_answers(n);
-                    col.child(self.note(
-                        t,
-                        self.marked(t, part, text),
-                        *sign_in && n + 1 == self.page.row_count(),
-                        *answers && last,
-                        cx,
-                    ))
+                Row::Note { text, sign_in, answers, model_change } => {
+                    if *model_change {
+                        col.child(
+                            div()
+                                .w_full()
+                                .py(px(4.))
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(div().flex_1().h(px(1.)).bg(t.line2))
+                                .child(
+                                    div()
+                                        .px(px(8.))
+                                        .py(px(2.))
+                                        .rounded(px(999.))
+                                        .bg(t.panel2)
+                                        .text_size(px(11.5))
+                                        .text_color(t.dim)
+                                        .child(self.marked(t, part, text)),
+                                )
+                                .child(div().flex_1().h(px(1.)).bg(t.line2)),
+                        )
+                    } else {
+                        let last = self.page.latest_answers(n);
+                        col.child(self.note(
+                            t,
+                            self.marked(t, part, text),
+                            *sign_in && n + 1 == self.page.row_count(),
+                            *answers && last,
+                            cx,
+                        ))
+                    }
                 }
                 Row::Tool { .. } => col.children(self.tool(t, n, row, cx)),
             };
@@ -1512,11 +1637,9 @@ impl ChatPage {
             _ if self.terminal.is_some() && self.working(cx) => {
                 Some(("Your message goes to the running chat.".into(), t.dim))
             }
-            _ if self.working(cx) => Some((
-                "Your message will wait until the current reply finishes. Choose Stop to end that reply now."
-                    .to_string(),
-                t.dim,
-            )),
+            _ if self.working(cx) => {
+                Some(("Your message waits for this reply to finish. Choose Stop to interrupt it.".to_string(), t.dim))
+            }
             _ => None,
         };
         // A sleeping chat: what stands in a message's way is said once there is one, and with none the button starts it.
@@ -1537,6 +1660,30 @@ impl ChatPage {
                 .gap(px(8.))
                 .children((self.typed.len() > crate::typed::MAX).then(|| small(t, TOO_LONG).text_color(t.bad)))
                 .children(line.map(|(l, c)| small(t, l).text_color(c)))
+                .when(self.wake_draft.is_some(), |d| {
+                    d.child(ui::wrap("Start this chat and send your message?").text_color(t.ink)).child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .child(
+                                ui::primary_btn(t, "wake-send", 34.)
+                                    .role(gpui::Role::Button)
+                                    .aria_label("Yes, start this chat and send my message")
+                                    .child("Yes, send")
+                                    .on_click(cx.listener(|p, _: &ClickEvent, _, cx| p.confirm_wake(cx))),
+                            )
+                            .child(
+                                ui::line_btn(t, "wake-cancel", 34.)
+                                    .role(gpui::Role::Button)
+                                    .aria_label("Keep my draft without sending")
+                                    .child("Not now")
+                                    .on_click(cx.listener(|p, _: &ClickEvent, _, cx| {
+                                        p.wake_draft = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                })
                 .when(files.is_some_and(|f| f.pending == 0 && !f.failed.is_empty()), |d| {
                     d.child(
                         ui::ghost(t, "omit-files", Some("Continue without failed files"), None)
@@ -1848,6 +1995,25 @@ mod tests {
     }
 
     #[gpui::test]
+    fn sleeping_agent_needs_consent_for_this_draft_once(cx: &mut TestAppContext) {
+        let p = page(true, "stopped", cx);
+        p.update(cx, |p, cx| {
+            p.typed = "first".into();
+            p.send(cx);
+            p.send(cx);
+            assert!(p.page.out().is_empty());
+            assert_eq!(p.wake_draft.as_deref(), Some("first"));
+            p.typed = "edited".into();
+            p.confirm_wake(cx);
+            assert!(p.page.out().is_empty());
+            p.send(cx);
+            p.confirm_wake(cx);
+            p.confirm_wake(cx);
+            assert_eq!(p.page.out().len(), 1);
+        });
+    }
+
+    #[gpui::test]
     fn a_message_goes_out_once(cx: &mut TestAppContext) {
         let p = page(true, "idle", cx);
         p.update(cx, |p, cx| {
@@ -1901,6 +2067,39 @@ mod tests {
             p.answers.insert("q".into(), Answer::Gone(Choice::Deny));
             p.answer("q".into(), Choice::Deny, cx);
             assert!(matches!(p.answers.get("q"), Some(Answer::Gone(Choice::Deny))), "answered already");
+        });
+    }
+
+    #[gpui::test]
+    fn a_double_click_or_fresh_swap_answers_at_most_one_question_on_the_allow_card(cx: &mut TestAppContext) {
+        let p = page(true, "waiting", cx);
+        p.update(cx, |p, cx| {
+            let mut q1 = ask(&["allow", "deny"]);
+            q1.id = "q1".into();
+            let mut q2 = ask(&["allow", "deny"]);
+            q2.id = "q2".into();
+            // Card just swapped in: click_answer is blocked until the quiet window passes.
+            p.quiet.see(vec!["q1".into()]);
+            p.asks = vec![q1];
+            p.click_answer("q1".into(), Choice::Allow, None, cx);
+            assert!(p.answers.is_empty(), "a fresh card ignores an immediate click");
+            // Once settled, a single click answers q1.
+            p.quiet.wake();
+            p.click_answer("q1".into(), Choice::Allow, None, cx);
+            assert!(matches!(p.answers.get("q1"), Some(Answer::Going)));
+            // q2 swaps into its place: a quick second click must not answer q2.
+            p.quiet.see(vec!["q2".into()]);
+            p.asks = vec![q2];
+            p.click_answer("q2".into(), Choice::Allow, None, cx);
+            assert!(!p.answers.contains_key("q2"), "second click after swap must not answer q2");
+            // Even after settling, a double-click event (click_count == 2) is rejected.
+            p.quiet.wake();
+            let dbl = ClickEvent::Mouse(gpui::MouseClickEvent {
+                down: gpui::MouseDownEvent { click_count: 2, ..Default::default() },
+                up: gpui::MouseUpEvent { click_count: 2, ..Default::default() },
+            });
+            p.click_answer("q2".into(), Choice::Allow, Some(&dbl), cx);
+            assert!(!p.answers.contains_key("q2"), "double click must not answer");
         });
     }
 

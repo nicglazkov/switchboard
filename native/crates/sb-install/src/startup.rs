@@ -11,38 +11,62 @@ use crate::brand::NAME;
 /// In the app's log folder. The uninstaller removes it with the app's own logs.
 pub const LOG: &str = "installer.log";
 
-/// Errors are text only (--quiet), or the window is open and says them itself.
-static TEXT_ONLY: AtomicBool = AtomicBool::new(false);
+/// Errors stay text on stderr and in the log (--quiet): no message box.
+static QUIET: AtomicBool = AtomicBool::new(false);
+/// The window is open: from here on it shows errors itself, though panics are still written to the log.
+static WINDOW_OPEN: AtomicBool = AtomicBool::new(false);
 
-/// Call first. A crash before the window opens is reported like any other error.
+fn panic_message(what: Option<&str>, window_open: bool) -> String {
+    let lead =
+        if window_open { "The installer stopped unexpectedly." } else { "The installer stopped before it could open." };
+    format!("{lead} {} Try opening it again.", what.unwrap_or("No reason given."))
+}
+
+/// Call first. A crash before the window opens is reported like any other error; a crash after the window opens is
+/// still written to `installer.log`.
 pub fn begin(quiet: bool) {
-    TEXT_ONLY.store(quiet, Ordering::Relaxed);
+    QUIET.store(quiet, Ordering::Relaxed);
+    WINDOW_OPEN.store(false, Ordering::Relaxed);
     let print = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         print(info);
-        if !TEXT_ONLY.load(Ordering::Relaxed) {
-            let p = info.payload();
-            let what = p.downcast_ref::<&str>().copied().or_else(|| p.downcast_ref::<String>().map(String::as_str));
-            tell(&format!(
-                "The installer stopped before it could open. {} Try opening it again.",
-                what.unwrap_or("No reason given.")
-            ));
+        let p = info.payload();
+        let what = p.downcast_ref::<&str>().copied().or_else(|| p.downcast_ref::<String>().map(String::as_str));
+        let open = WINDOW_OPEN.load(Ordering::Relaxed);
+        let msg = panic_message(what, open);
+        if QUIET.load(Ordering::Relaxed) || open {
+            record(&msg);
+        } else {
+            tell(&msg);
         }
     }));
 }
 
-/// The window is open: from here on it says what goes wrong.
+/// The window is open: from here on it says what goes wrong (panics are still logged).
 pub fn window_is_open() {
-    TEXT_ONLY.store(true, Ordering::Relaxed);
+    WINDOW_OPEN.store(true, Ordering::Relaxed);
 }
 
-/// Says why the installer can't start.
+/// Says why the installer can't start. In quiet mode writes to stderr and `installer.log`; otherwise shows a message
+/// box on Windows too.
 pub fn cannot_start(why: &str) {
     eprintln!("switchboard-install: {why}");
-    if !TEXT_ONLY.load(Ordering::Relaxed) {
+    if QUIET.load(Ordering::Relaxed) || WINDOW_OPEN.load(Ordering::Relaxed) {
+        record(why);
+    } else {
         tell(why);
     }
 }
+
+#[cfg(windows)]
+fn record(why: &str) {
+    use crate::platform::windows::Places;
+    let folder = Places::from_env().map_or_else(|_| std::env::temp_dir(), |p| p.logs);
+    let _ = note(&folder, why).or_else(|_| note(&std::env::temp_dir(), why));
+}
+
+#[cfg(not(windows))]
+fn record(_why: &str) {}
 
 #[cfg(windows)]
 fn tell(why: &str) {
@@ -92,6 +116,19 @@ mod tests {
         let said = words("APPDATA isn't set", Some(&at));
         assert!(said.starts_with("APPDATA isn't set\n") && said.contains(&at.display().to_string()), "{said}");
         assert_eq!(words("why", None), "why");
+        std::fs::remove_dir_all(d.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn crash_messages_cover_before_and_after_window_opens() {
+        let before = panic_message(Some("boom"), false);
+        assert!(before.contains("before it could open") && before.contains("boom"), "{before}");
+        let after = panic_message(Some("late boom"), true);
+        assert!(after.contains("unexpectedly") && after.contains("late boom"), "{after}");
+        let d = crate::testdir::path("sb-install-startup-late").join("logs");
+        let at = note(&d, &after).unwrap();
+        let log = std::fs::read_to_string(&at).unwrap();
+        assert!(log.contains("late boom"), "{log}");
         std::fs::remove_dir_all(d.parent().unwrap()).unwrap();
     }
 }

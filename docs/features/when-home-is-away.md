@@ -16,6 +16,17 @@ chats, open their terminals and reply to them. What only the home computer holds
 There is nothing to switch on. The board changes over about 20 seconds after the home computer stops answering,
 and changes back when it answers again.
 
+## While you wait
+
+The app can tell when it last heard from home. It cannot tell sleep from lost access.
+Home cannot send alerts while it is off. Check **Needs you** when it comes back.
+Leave new chats and work that needs home until then. Check the chat before sending again
+if you lost a reply. A computer that still answers may have kept working.
+
+To help keep home available, turn on **Keep awake when plugged in** on that computer.
+It uses more energy. Turning it off releases the request. Switchboard never puts the computer
+to sleep, shuts it down or restarts it.
+
 ## How it works
 
 The home computer keeps the list of paired devices. Each time the list changes, the home computer signs it with

@@ -47,13 +47,13 @@ pub enum Lamp {
 impl Lamp {
     pub fn word(self) -> &'static str {
         match self {
-            Lamp::Run => "Working",
-            Lamp::Warm => "Warm",
-            Lamp::Held => "Held",
-            Lamp::Wait => "Waiting",
-            Lamp::Stall => "Stalled",
-            Lamp::Cold => "Cold",
-            Lamp::Idle => "Idle",
+            Lamp::Run => crate::chat_states::RUN,
+            Lamp::Warm => crate::chat_states::WARM,
+            Lamp::Held => crate::chat_states::HELD,
+            Lamp::Wait => crate::chat_states::NEED,
+            Lamp::Stall => crate::chat_states::STALL,
+            Lamp::Cold => crate::chat_states::COLD,
+            Lamp::Idle => crate::chat_states::IDLE,
         }
     }
     /// Sort rank, most urgent first.
@@ -262,6 +262,9 @@ pub struct Session {
     /// Canonical project id from the server (projects.py), shared across computers.
     #[serde(default)]
     pub project_id: Option<String>,
+    /// Durable model/effort switch status (#176): interrupted by restart or waiting to return after one message.
+    #[serde(default)]
+    pub model_switch: Option<crate::api::ApiModelSwitch>,
     pub active: f64,
     pub ctx: u64,
     /// Where this chat compacts, in tokens, as its computer reports it; 0 when its helper is older and does not
@@ -301,7 +304,6 @@ pub struct Session {
     pub keep: bool,
     /// Starred: its tab sits at the left and is restored on launch even when the chat has stopped.
     pub star: bool,
-    pub chat_icon: Option<String>,
     /// Not running, and last active before its machine last started: the restart (a power cut, an update) ended
     /// it, nobody stopped it. A tab it had comes back on launch saying so, with Resume.
     #[serde(default)]
@@ -361,6 +363,9 @@ pub struct Session {
     /// What the server asks about the chats this one wants to start or write to, the oldest first.
     #[serde(default)]
     pub starts: Vec<crate::startask::StartAsk>,
+    /// Active "Don't start" sub-chat decisions for this chat (#655).
+    #[serde(default)]
+    pub sub_declines: Vec<crate::api::ApiSubDecline>,
     /// What a Claude chat asks itself and can be told from here, in short, the oldest first (request.rs).
     #[serde(default)]
     pub requests: Vec<crate::talk::ApiRequest>,
@@ -380,6 +385,9 @@ pub struct Session {
     /// Its daily scheduled-task check says the person is needed (a running chat only).
     #[serde(default)]
     pub check: Option<Note>,
+    /// Why Switchboard can't follow this chat's status (#513). None when followed normally.
+    #[serde(default)]
+    pub status_note: Option<String>,
     /// What its agent still needs from the person (#652). None: nothing.
     #[serde(default)]
     pub todo: Option<crate::todo::Count>,
@@ -389,6 +397,9 @@ pub struct Session {
     /// Its branch and pull request, as far as the server knows them already (#168).
     #[serde(default)]
     pub git: Option<crate::changes::Git>,
+    /// This chat took over in a switch and failed to sign in on its first reply (#664): the original chat's key (`machine:sid`).
+    #[serde(default)]
+    pub handover_login_failed: Option<String>,
 }
 
 /// A note the server keeps about a chat (`stop_note`, `check`). `at` is on this computer's clock, 0 when not known.
@@ -683,13 +694,17 @@ impl Session {
         let c = self.check.as_ref().filter(|_| self.alive && !self.held)?;
         Some(c.text.as_str()).filter(|t| !t.trim().is_empty())
     }
+    /// Why this chat's status isn't followed, if Switchboard could not tell which program is its Codex (#513).
+    pub fn status_note_line(&self) -> Option<&str> {
+        self.status_note.as_deref().map(str::trim).filter(|t| !t.is_empty())
+    }
     /// Its machine's data is older than LIVE_STALE (`link`: the app's own link to the server is up).
     pub fn stale_data(&self, now: f64, link: bool) -> bool {
         !link || (self.as_of > 0.0 && now - self.as_of > LIVE_STALE)
     }
     pub fn word(&self, now: f64) -> &'static str {
         if self.parked(now) {
-            return "Parked";
+            return crate::chat_states::PARKED;
         }
         // one that is not running reads as the quiet chat it is: it comes back when it is used
         self.lamp(now).word()
@@ -880,12 +895,12 @@ impl Session {
                 if self.alive && !self.background() {
                     "Open, idle".into()
                 } else {
-                    "Idle".into()
+                    crate::chat_states::IDLE.into()
                 }
             }
             Lamp::Held => "Message on hold".into(),
             Lamp::Wait => self.wait_line(now, Some(NEEDS_CARD)).unwrap_or_else(|| "Waiting for you".into()),
-            Lamp::Run => "Working".into(),
+            Lamp::Run => crate::chat_states::RUN.into(),
         }
     }
 
@@ -1184,14 +1199,22 @@ impl Replaced {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Machine {
+    #[serde(default)]
+    pub form: Option<String>,
     pub name: String,
     pub label: String,
     pub os: Option<String>,
     pub online: Option<bool>,
+    /// Its link is up and its last answers came too late: what it said before stands.
+    #[serde(default)]
+    pub slow: Option<bool>,
     pub error: Option<String>,
     pub updated: Option<f64>,
     /// The Claude folder's absolute path, as the machine reports it.
     pub root: String,
+    /// Where Claude chats started in the home folder actually land (`agent/sb.py` `_home_work`, #936).
+    #[serde(default)]
+    pub home_work: Option<String>,
     /// "Home folder" or the Claude folder's last segment.
     pub root_label: String,
     pub sessions: Vec<Session>,
@@ -1205,6 +1228,9 @@ pub struct Machine {
     /// v2: what its agent can do ("browse", "rename", "summary", "flags", ...).
     #[serde(default)]
     pub features: Vec<String>,
+    /// Per-agent capabilities reported by the helper's adapters (#173). Empty on older helpers.
+    #[serde(default)]
+    pub agent_features: std::collections::BTreeMap<String, Vec<String>>,
     /// v2: Claude in Chrome there.
     #[serde(default)]
     pub chrome: Option<crate::api::ApiChrome>,
@@ -1262,6 +1288,39 @@ impl Mem {
             orphan_mb: m.orphans.iter().map(|o| o.mb.unwrap_or(0.0).max(0.0)).sum(),
         })
     }
+}
+
+pub fn computer_kind(form: Option<&str>) -> &'static str {
+    match form {
+        Some("laptop") => "Laptop",
+        Some("desktop") => "Desktop",
+        Some("server") => "Server",
+        Some("mini") => "Mini",
+        _ => "Computer",
+    }
+}
+
+pub fn computer_icon(form: Option<&str>, os: Option<&str>) -> &'static str {
+    match form {
+        Some("laptop") => "laptop",
+        Some("mini") => "mini",
+        Some("server") => "server",
+        Some("desktop") if os == Some("mac") => "mac",
+        Some("desktop") => "tower",
+        _ => "desktop",
+    }
+}
+
+#[test]
+fn computer_kind_wins_over_os() {
+    assert_eq!(computer_icon(Some("laptop"), Some("linux")), "laptop");
+    assert_eq!(computer_icon(Some("server"), Some("mac")), "server");
+    assert_eq!(computer_icon(Some("mini"), None), "mini");
+    assert_eq!(computer_icon(Some("desktop"), Some("windows")), "tower");
+    assert_eq!(computer_kind(None), "Computer");
+    assert_eq!(computer_kind(Some("unknown")), "Computer");
+    assert_eq!(computer_icon(None, Some("windows")), "desktop");
+    assert_eq!(computer_icon(Some("unknown"), Some("mac")), "desktop");
 }
 
 impl Machine {
@@ -1754,6 +1813,7 @@ pub fn session_at(
         folder,
         project,
         project_id: s.project.clone().filter(|p| !p.is_empty()),
+        model_switch: s.model_switch.clone(),
         active,
         ctx,
         ctx_limit: ctx_limit.unwrap_or(0),
@@ -1779,7 +1839,6 @@ pub fn session_at(
         flags: Flags::from_api(s.flags.as_ref()),
         keep: s.keep.unwrap_or(false),
         star: s.star.unwrap_or(false),
-        chat_icon: s.chat_icon.clone(),
         cut: cut_by_restart(alive(s.kind.as_deref(), status), active, local(m.boot)),
         chrome_missing: s.chrome_missing.unwrap_or(false),
         by_claude: s.started_by.as_deref() == Some("claude"),
@@ -1827,9 +1886,16 @@ pub fn session_at(
         }),
         stop_note: Note::from_api(s.stop_note.as_ref(), local, 300),
         check: Note::from_api(s.check.as_ref(), local, 300),
+        status_note: text_field(s.status_note.as_deref(), 400),
+        sub_declines: s.sub_declines.iter().filter(|d| !d.id.trim().is_empty()).cloned().collect(),
         todo: s.todo.clone().filter(|t| t.any()),
         at_limit: s.at_limit.clone(),
         git: s.git.clone(),
+        handover_login_failed: s
+            .handover_login_failed
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .map(|id| format!("{}:{id}", m.name)),
     }
 }
 
@@ -1905,11 +1971,14 @@ pub fn normalize(raw: &ApiSessions, fetched_at: f64) -> Snapshot {
             Machine {
                 name: m.name.clone(),
                 label,
+                form: m.form.clone(),
+                slow: m.slow,
                 os: m.os.clone(),
                 online: m.online,
                 error: m.error.clone().filter(|e| !e.is_empty()),
                 updated: m.updated,
                 root,
+                home_work: m.home_work.clone().filter(|s| !s.trim().is_empty()),
                 root_label: rl,
                 sessions,
                 replaced: rep,
@@ -1917,6 +1986,7 @@ pub fn normalize(raw: &ApiSessions, fetched_at: f64) -> Snapshot {
                 can: m.can.clone().filter(|c| !c.is_empty()),
                 has_caps: m.caps.as_ref().is_some_and(|c| c.is_object()),
                 features: m.features.clone(),
+                agent_features: m.agent_features.clone(),
                 chrome: m.chrome.clone(),
                 computer_use: m.computer_use.clone(),
                 antigravity: m.antigravity.clone().filter(|_| !crate::talk::agy_held_back(m.os.as_deref())),
@@ -1991,6 +2061,67 @@ impl Snapshot {
             failover: Default::default(),
         }
     }
+    /// Whether `s`'s agent supports `feature` on its computer according to `agent_features` (#173).
+    /// Returns `None` when the helper is older and did not send per-agent capabilities.
+    pub fn agent_has(&self, s: &Session, feature: &str) -> Option<bool> {
+        let m = self.machine(&s.machine)?;
+        let ag = s.agent.as_deref().unwrap_or("claude");
+        let list = m.agent_features.get(ag)?;
+        Some(list.iter().any(|f| f == feature))
+    }
+
+    /// Whether "Next message only" model switching is supported for `s` (#176).
+    /// Uses per-agent `agent_features` when the helper sends it; on older helpers without
+    /// `agent_features`, only ACP chats with `model_once` advertise it.
+    pub fn supports_model_once(&self, s: &Session) -> bool {
+        if let Some(has) = self.agent_has(s, "model_once") {
+            return has;
+        }
+        s.is_acp() && self.machine(&s.machine).is_some_and(|m| m.features.iter().any(|f| f == "model_once"))
+    }
+
+    /// Known copies of a project for the Prepare picker, always keeping the currently opened copy.
+    pub fn project_copies(
+        &self,
+        project: Option<&str>,
+        current_machine: &str,
+        current_folder: &str,
+    ) -> Vec<crate::api::ApiProjectCopy> {
+        let mut out: Vec<crate::api::ApiProjectCopy> = Vec::new();
+        if let Some(pid) = project
+            && let Some(p) = self.projects.iter().find(|p| p.id == pid)
+        {
+            for c in &p.copies {
+                if c.machine.is_empty() || c.folder.is_empty() {
+                    continue;
+                }
+                if out.iter().any(|x| x.machine == c.machine && x.folder == c.folder) {
+                    continue;
+                }
+                let label = if c.label.is_empty() {
+                    self.label_of(&c.machine).unwrap_or_else(|| c.machine.clone())
+                } else {
+                    c.label.clone()
+                };
+                out.push(crate::api::ApiProjectCopy { machine: c.machine.clone(), label, folder: c.folder.clone() });
+            }
+        }
+        if !current_machine.is_empty()
+            && !current_folder.is_empty()
+            && !out.iter().any(|x| x.machine == current_machine && x.folder == current_folder)
+        {
+            out.insert(
+                0,
+                crate::api::ApiProjectCopy {
+                    machine: current_machine.to_string(),
+                    label: self.label_of(current_machine).unwrap_or_else(|| current_machine.to_string()),
+                    folder: current_folder.to_string(),
+                },
+            );
+        }
+        out
+    }
+
     /// A time of the server's on this computer's clock.
     pub fn local(&self, at: f64) -> f64 {
         at + self.server_now.filter(|n| *n > 0.0).map_or(0.0, |n| (self.fetched_at - n).round())
@@ -2722,7 +2853,7 @@ mod tests {
             assert_eq!(s.lamp(now), Lamp::Wait);
             assert!(s.needs_you(now) && s.asked() && s.ask_now(now).is_some());
             assert_eq!(col(now), (Some(board::Column::Need), 1, 1, 1));
-            assert_eq!((s.word(now), s.phrase(now).as_str()), ("Waiting", "Needs: pick a name"));
+            assert_eq!((s.word(now), s.phrase(now).as_str()), ("Needs you", "Needs: pick a name"));
             assert!(explain(now).starts_with("Claude asked something and is waiting for your answer"));
         }
         // Cold is a fact of its own: what the answer costs.
@@ -2786,7 +2917,7 @@ mod tests {
             let s = snap.session("studio:q1").unwrap();
             assert!(!s.alive && s.asked() && s.auto_stopped() && !s.parked(NOW));
             // exactly as a cold asked chat that still runs: never Stopped, never Parked
-            assert_eq!((s.lamp(NOW), s.word(NOW)), (Lamp::Wait, "Waiting"));
+            assert_eq!((s.lamp(NOW), s.word(NOW)), (Lamp::Wait, "Needs you"));
             assert_eq!(s.phrase(NOW), "Needs: pick a name");
             assert_eq!(s.left_off(), None, "its question is the line; no second one");
             let said = plain_text(&s.explain(NOW));
@@ -2832,11 +2963,11 @@ mod tests {
         let snap = row("working", "Running the test suite");
         let s = snap.session("studio:w1").unwrap();
         // the saved text alone, and the word any quiet chat has: nothing names a stop
-        assert_eq!((s.word(NOW), s.left_off()), ("Idle", Some("Running the test suite")));
+        assert_eq!((s.word(NOW), s.left_off()), ("Quiet", Some("Running the test suite")));
         assert!(!s.phrase(NOW).contains("Stopped") && !plain_text(&s.explain(NOW)).contains("Stopped"));
         let snap = row("command", "npm run dev");
         let s = snap.session("studio:w1").unwrap();
-        assert_eq!((s.word(NOW), s.left_off()), ("Idle", Some("npm run dev")));
+        assert_eq!((s.word(NOW), s.left_off()), ("Quiet", Some("npm run dev")));
         assert!(s.auto_stopped() && !s.asked());
         assert_eq!(
             board::build(&snap, NOW, &Default::default(), None).locate("studio:w1").map(|x| x.1),
@@ -2874,6 +3005,20 @@ mod tests {
         let none =
             fleet(r#"{"sid":"c1","title":"Nightly report","kind":"background","status":"idle","check":"soon"}"#, true);
         assert_eq!(none.session("studio:c1").unwrap().check_line(), None, "an odd value is dropped");
+    }
+
+    #[test]
+    fn status_note_is_parsed_and_trimmed() {
+        let snap = fleet(
+            r#"{"sid":"x1","title":"Tests","kind":"background","status":"idle","status_note":"  This chat's status isn't followed.  "}"#,
+            true,
+        );
+        let s = snap.session("studio:x1").unwrap();
+        assert_eq!(s.status_note_line(), Some("This chat's status isn't followed."));
+        let blank = fleet(r#"{"sid":"x2","title":"Tests","status":"idle","status_note":"  "}"#, true);
+        assert_eq!(blank.session("studio:x2").unwrap().status_note_line(), None);
+        let odd = fleet(r#"{"sid":"x3","title":"Tests","status":"idle","status_note":9}"#, true);
+        assert_eq!(odd.session("studio:x3").unwrap().status_note_line(), None);
     }
 
     #[test]
@@ -3062,5 +3207,60 @@ mod tests {
         // An older server: no groups at all.
         let old: ApiSessions = serde_json::from_str(r#"{"machines": [], "groups": "nope"}"#).unwrap();
         assert!(normalize(&old, NOW).groups.is_empty());
+    }
+
+    #[test]
+    fn supports_model_once_checks_agent_features_and_old_helpers() {
+        let raw: ApiSessions = serde_json::from_str(
+            r#"{"machines": [
+                {"name": "old", "online": true, "features": ["model_once"], "sessions": [
+                    {"sid": "s1", "status": "idle"},
+                    {"sid": "s2", "agent": "codex", "status": "idle"},
+                    {"sid": "s3", "agent": "antigravity", "status": "idle"}
+                ]},
+                {"name": "new", "online": true, "features": ["model_once"],
+                 "agent_features": {"claude": ["model_once"], "codex": ["resume"]},
+                 "sessions": [
+                    {"sid": "s4", "status": "idle"},
+                    {"sid": "s5", "agent": "codex", "status": "idle"}
+                ]}
+            ]}"#,
+        )
+        .unwrap();
+        let snap = normalize(&raw, NOW);
+        // Older helper without agent_features: only ACP chats get model_once
+        assert!(!snap.supports_model_once(snap.session("old:s1").unwrap()));
+        assert!(!snap.supports_model_once(snap.session("old:s2").unwrap()));
+        assert!(snap.supports_model_once(snap.session("old:s3").unwrap()));
+        // New helper with agent_features: obeys each agent's own capability list
+        assert!(snap.supports_model_once(snap.session("new:s4").unwrap()));
+        assert!(!snap.supports_model_once(snap.session("new:s5").unwrap()));
+    }
+
+    #[test]
+    fn project_copies_lists_every_copy_and_keeps_current() {
+        let raw: ApiSessions = serde_json::from_str(
+            r#"{"machines": [
+                {"name": "studio", "label": "Studio", "online": true, "sessions": []},
+                {"name": "laptop", "label": "Laptop", "online": true, "sessions": []}
+            ], "projects": [
+                {"id": "p-app", "name": "app", "copies": [
+                    {"machine": "studio", "label": "Studio", "folder": "code/app"},
+                    {"machine": "laptop", "label": "Laptop", "folder": "work/app"},
+                    {"machine": "laptop", "label": "Laptop", "folder": "work/app"}
+                ]}
+            ]}"#,
+        )
+        .unwrap();
+        let snap = normalize(&raw, NOW);
+        let copies = snap.project_copies(Some("p-app"), "studio", "code/app");
+        assert_eq!(copies.len(), 2);
+        assert_eq!((copies[0].machine.as_str(), copies[0].folder.as_str()), ("studio", "code/app"));
+        assert_eq!((copies[1].machine.as_str(), copies[1].folder.as_str()), ("laptop", "work/app"));
+
+        // If the opened folder is not yet in projects, keep it at the front without losing the others
+        let extra = snap.project_copies(Some("p-app"), "laptop", "other/app");
+        assert_eq!(extra.len(), 3);
+        assert_eq!(extra[0].folder, "other/app");
     }
 }

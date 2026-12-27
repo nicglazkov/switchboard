@@ -73,6 +73,15 @@ class ThreadsTest(unittest.TestCase):
         m = next(m for m in snap['machines'] if m['name'] == name)
         return {s['sid']: s for s in m['sessions']}, {s['sid']: s for s in m['replaced']}
 
+    def test_exact_end_changes_inside_one_ten_minute_window(self):
+        t = self.make().feat.threads
+        row = chat(1, 'Work', 2, 1)
+        row['active'] = NOW // 600 * 600 - 500
+        for _ in range(2):
+            t.observe([{'name': 'desk', 'sessions': [row]}], save=False)
+            self.assertEqual(next(iter(t.graph()[0].values()))['ended'], row['active'])
+            row['active'] += 1
+
     def test_same_topic_same_folder_is_one_thread(self):
         self.make()
         self.m.sessions['desk'] = [chat(1, 'Home Assistant', 50, 40), chat(2, 'Oct 12 9:00a Home Assistant (fresh)', 20, 1),
@@ -227,7 +236,7 @@ class ThreadsTest(unittest.TestCase):
         for body, msg in [({'sid': sid(1), 'to': {'machine': 'desk', 'sid': sid(2)}}, 'already continues'),
                           ({'sid': sid(1), 'to': {'machine': 'desk', 'sid': sid(1)}}, "can't continue itself"),
                           ({'sid': sid(1), 'to': {'machine': 'desk', 'sid': sid(7)}}, "hasn't seen that chat"),
-                          ({'sid': sid(1), 'to': {'machine': 'nope', 'sid': sid(2)}}, 'unknown machine'),
+                          ({'sid': sid(1), 'to': {'machine': 'nope', 'sid': sid(2)}}, 'unknown computer'),
                           ({'sid': 'x', 'to': {'machine': 'desk', 'sid': sid(2)}}, 'bad session id')]:
             with self.assertRaises(server.HttpError) as e:
                 app.post('/api/action', dict(body, machine='desk', verb='link'))

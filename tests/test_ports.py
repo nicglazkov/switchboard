@@ -226,6 +226,24 @@ Aktive Verbindungen
             said['/node/SHA256SUMS'] = b'a' * 64 + b'  sb.py\n'
             self.assertTrue(ports.switchboard(1))
 
+    def test_tunnel_port_8136_names_other_program_but_allows_hub(self):
+        with mock.patch.object(ports, 'busy', return_value=True):
+            with mock.patch.object(ports, 'who', return_value=('nginx', False)):
+                self.assertEqual(ports.tunnel_taken(8136), 'nginx already uses port 8136.')
+            with mock.patch.object(ports, 'who', return_value=('switchboard-hub', False)):
+                self.assertIsNone(ports.tunnel_taken(8136))
+        with mock.patch.object(ports, 'busy', return_value=False):
+            self.assertIsNone(ports.tunnel_taken(8136))
+
+    def test_old_desktop_detection_for_custom_hub_port(self):
+        import term
+        self.assertTrue(term.old_desktop_for_ports('SwitchboardDesktop/0.9.37'))
+        self.assertFalse(term.old_desktop_for_ports('SwitchboardDesktop/0.9.38'))
+        self.assertFalse(term.old_desktop_for_ports('SwitchboardDesktop/test'))
+        self.assertTrue(term.loopback_host('127.0.0.1:8130'))
+        self.assertTrue(term.loopback_host('localhost:8140'))
+        self.assertFalse(term.loopback_host('192.0.2.10:8130'))
+
 
 class TakenPort(Installs):
     """install-server.sh when another program has the server's port."""
@@ -244,6 +262,8 @@ class TakenPort(Installs):
         self.assertRegex(out, rf'(?i)python[\d.]* \(app\.py\) already uses port {self.taken}\.')
         self.assertIn('--other-ports', out)
         self.assertFalse((self.share / 'app').exists())
+        self.assertFalse((self.share / 'install.lock').exists(), 'refused first install must not leave install.lock')
+        self.assertFalse(self.share.exists(), 'refused first install must not leave an empty share folder')
         self.assertIsNone(self.program.poll(), 'the other program still runs')
 
     def test_other_ports_and_an_update_that_keeps_them(self):

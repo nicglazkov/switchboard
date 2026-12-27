@@ -70,7 +70,8 @@ class FleetError(Exception):
     maybe_delivered = False  # True when the machine may have got the request although no answer came back
 
 
-SLOW_POLLS = 3  # polls in a row that reach a machine and get no answer before it is called offline
+SLOW_POLLS = 3  # polls in a row that reach a machine and get no answer before it is called offline, or slow while its link is up
+LINK_FRESH = 60  # how long the hub's word on who is linked counts (nodes.sync asks every 2 s)
 
 
 class MaybeDelivered(OSError):
@@ -88,11 +89,25 @@ class Busy(OSError):
 SSH_BEFORE = ('connect to host', 'Could not resolve hostname', 'kex_exchange_identification', 'ssh_exchange_identification',
               'banner exchange', 'Host key verification failed', 'Permission denied (', 'Too many authentication failures',
               'Unable to negotiate', 'Bad configuration option', 'Bad owner or permissions')
+# Lines ssh writes with LogLevel=VERBOSE once auth, a session or a shared connection is underway: anything after one of
+# these may have sent the request, even if another line looks like a refusal.
+SSH_PAST = ('Authentication succeeded', 'Entering interactive session', 'Sending command:', 'Sending subsystem:',
+            'Exit status ', 'Transferred:', 'auto-mux:', 'Control socket', 'mux_client')
 
 
 def ssh_midway(msg):
     """May the request have been delivered before ssh ended with these words?"""
     return not any(w in msg for w in SSH_BEFORE)
+
+
+def ssh_log_midway(log_text):
+    """Decide from ssh's own -E LogLevel=VERBOSE log (never remote stderr) whether the request may have arrived."""
+    lines = [l.strip() for l in (log_text or '').splitlines() if l.strip()]
+    if not lines:
+        return True
+    if any(w in l for l in lines for w in SSH_PAST):
+        return True
+    return not any(w in l for l in lines for w in SSH_BEFORE)
 
 
 def valid_target(t):
@@ -131,6 +146,11 @@ def clean_machine(m):
             out[k] = True
     if type(m.get('sub_max')) is int and 0 <= m['sub_max'] <= 1000:  # its own limit for chats that chats start (subchats.py). Missing: the one for all
         out['sub_max'] = m['sub_max']
+    paired = m.get('paired')
+    if (isinstance(paired, (int, float)) and not isinstance(paired, bool)) or (
+        isinstance(paired, str) and 0 < len(paired) <= 64 and '\x00' not in paired
+    ):
+        out['paired'] = paired
     return out
 
 
@@ -425,25 +445,41 @@ def mark_age(s, now):
 
 def ssh_transport(target, req, timeout):
     import os
+    import tempfile
+    fd, log_path = tempfile.mkstemp(prefix='sb-ssh-', suffix='.log')
+    os.close(fd)
     try:
-        r = subprocess.run(['ssh', '-T', '-i', os.path.expanduser(KEY), '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes',
-                            '-o', 'ConnectTimeout=5', '-o', 'ServerAliveInterval=5', target],
-                           input=json.dumps(req), capture_output=True, timeout=timeout,
-                           # not the server's own encoding: under LANG=C one accent in a chat title failed the machine
-                           encoding='utf-8', errors='replace')
-    except subprocess.TimeoutExpired:
-        raise MaybeDelivered('timed out')
-    out = r.stdout.strip()
-    if not out:
-        err = (r.stderr or '').strip().splitlines()
-        msg = err[-1] if err else f'ssh exited {r.returncode}'
-        # ssh's own exit is 255 and 126 and 127 say that nothing could run there: any other is from what ran
-        never = r.returncode in (126, 127) or (r.returncode == 255 and not ssh_midway(msg))
-        raise (OSError if never else MaybeDelivered)(msg)
-    try:
-        return json.loads(out.splitlines()[-1])
-    except ValueError:  # it ran, and said something that is not an answer
-        raise MaybeDelivered('its answer could not be read')
+        try:
+            r = subprocess.run(['ssh', '-T', '-E', log_path, '-o', 'LogLevel=VERBOSE', '-i', os.path.expanduser(KEY),
+                                '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'ConnectTimeout=5',
+                                '-o', 'ServerAliveInterval=5', target],
+                               input=json.dumps(req), capture_output=True, timeout=timeout,
+                               # not the server's own encoding: under LANG=C one accent in a chat title failed the machine
+                               encoding='utf-8', errors='replace')
+        except subprocess.TimeoutExpired:
+            raise MaybeDelivered('timed out')
+        out = r.stdout.strip()
+        if not out:
+            try:
+                log_text = Path(log_path).read_text(encoding='utf-8', errors='replace')
+            except OSError:
+                log_text = ''
+            ssh_lines = [l.strip() for l in log_text.splitlines() if l.strip() and not l.startswith(('debug1:', 'debug2:', 'debug3:', 'OpenSSH_'))]
+            err = (r.stderr or '').strip().splitlines()
+            msg = next((l for l in ssh_lines if any(w in l for w in SSH_BEFORE)),
+                       ssh_lines[-1] if ssh_lines else (err[-1] if err else f'ssh exited {r.returncode}'))
+            # Only ssh's own -E log with exit 255 can prove nothing ran there; remote 127/255 or a shared mux may have arrived.
+            never = r.returncode == 255 and not ssh_log_midway(log_text)
+            raise (OSError if never else MaybeDelivered)(msg)
+        try:
+            return json.loads(out.splitlines()[-1])
+        except ValueError:  # it ran, and said something that is not an answer
+            raise MaybeDelivered('its answer could not be read')
+    finally:
+        try:
+            os.unlink(log_path)
+        except OSError:
+            pass
 
 
 class Fleet:
@@ -453,10 +489,13 @@ class Fleet:
         self.machines = {m['name']: dict(m) for m in machines}
         self.order = [m['name'] for m in machines]
         self.transport = transport
+        self.account_epochs = {}
         self.state = {n: self._blank() for n in self.order}
         self.lock = threading.Lock()
         self.history = None  # a WeekHistory, attached by the server: the week's samples for the iPhone widgets
         self._histories = {}  # another Claude Code account's WeekHistory, made beside the default one (history_for)
+        self.node_links = {}  # linked machine -> when the hub says its current link came up (nodes.sync)
+        self.links_at = float('-inf')  # when the hub last said who is linked
         self.unlinked = set()  # linked machines the hub no longer lists (nodes.sync): not asked until it does again
         self._account_busy = threading.Lock()  # one Refresh of the account's usage report at a time
         self._held = {}  # machine: the highest weekly number an agent from before merged limits has shown (limits)
@@ -520,9 +559,19 @@ class Fleet:
         return dict(s, status='stopped')
 
     @staticmethod
+    def _clean_agent_features(raw):
+        if not isinstance(raw, dict):
+            return {}
+        out = {}
+        for ag, feats in raw.items():
+            if isinstance(ag, str) and ag and isinstance(feats, list):
+                out[ag] = [f for f in feats if isinstance(f, str)]
+        return out
+
+    @staticmethod
     def _blank():
-        return {'online': None, 'error': None, 'sessions': [], 'replaced': [], 'limits': None, 'account': None, 'updated': None, 'as_of': None, 'skew': 0.0, 'root': None,
-                'launcher': None, 'mem': None, 'disk': None, 'features': [], 'versions': None, 'models': None, 'setup': [], 'root_set': None, 'root_suggest': None, 'agents_ok': True, 'boot': None, 'accounts': []}
+        return {'online': None, 'error': None, 'sessions': [], 'replaced': [], 'limits': None, 'account': None, 'updated': None, 'as_of': None, 'skew': 0.0, 'root': None, 'home_work': None,
+                'launcher': None, 'mem': None, 'disk': None, 'features': [], 'agent_features': {}, 'versions': None, 'models': None, 'setup': [], 'root_set': None, 'root_suggest': None, 'agents_ok': True, 'boot': None, 'accounts': []}
 
     def config(self):
         """The machine list as saved: in order, without what the machines report."""
@@ -613,7 +662,7 @@ class Fleet:
             os_ = (self.machines.get(name) or {}).get('os')
         return self._edit(name, root=check_root(root, windows=os_ == 'windows'))
 
-    def set_roam(self, name, on):
+    def set_roam(self, name, on, by_user=True):
         """Whether chats on the machine may start anywhere in its home folder, or only in its Claude folder."""
         if not isinstance(on, bool):
             raise FleetError('roam is true or false')
@@ -625,7 +674,36 @@ class Fleet:
             if new == old:
                 return False
             self.machines = dict(self.machines, **{name: new})
-        self._saved()
+        self._saved(by_user)
+        return True
+
+    def note_paired(self, name, paired, reset=False):
+        """Record the hub's `paired` marker for a linked computer. When another pairing took over the same name
+        (a different `paired` value, or returning after being unlinked), reset `roam` and per-computer `GRANTS`
+        back to their safe off values (#706). Same pairing keeps its choices across restarts."""
+        if paired is not None and not ((isinstance(paired, (int, float)) and not isinstance(paired, bool)) or (
+            isinstance(paired, str) and 0 < len(paired) <= 64 and '\x00' not in paired
+        )):
+            paired = None
+        with self.lock:
+            old = self.machines.get(name)
+            if old is None or not str(old.get('target') or '').startswith('node:'):
+                return False
+            different = (paired is not None and old.get('paired') is not None and old.get('paired') != paired) or reset
+            new = dict(old)
+            if different:
+                for k in GRANTS:
+                    new.pop(k, None)
+                if new.get('roam') is not False:
+                    new['roam'] = False
+            if paired is not None:
+                new['paired'] = paired
+            if new == old:
+                return False
+            self.machines = dict(self.machines, **{name: new})
+        if different:
+            log(f'{name}: new pairing detected; reset roam and per-computer answer grants to off')
+        self._saved(by_user=False)
         return True
 
     def set_answers(self, name, key, on, by_user=True):
@@ -658,7 +736,7 @@ class Fleet:
         with self.lock:
             old = self.machines.get(name)
             if old is None:
-                raise FleetError('unknown machine')
+                raise FleetError('unknown computer')
             if all(old.get(k) == v for k, v in kw.items()):
                 return False
             self.machines = dict(self.machines, **{name: dict(old, **kw)})
@@ -744,6 +822,10 @@ class Fleet:
         servers = helper_servers(self.servers, getattr(self, 'keys', 'off'), port)
         if servers:
             req['servers'] = servers
+            # When keys are off and this server started with no prefs.json (new or lost data folder, #598), tell the
+            # helper not to overwrite addresses it already saved from an established server until setup finishes here.
+            if getattr(self, 'servers_unset', False) and getattr(self, 'keys', 'off') == 'off':
+                req['servers_unset'] = True
         if getattr(self, 'summary_model', None):
             req['summary_model'] = self.summary_model
         wait = getattr(self, 'options_wait', ())
@@ -795,7 +877,7 @@ class Fleet:
 
     def _take_spend(self, d, status):  # under the lock
         if status in (durable.RECOVERED, durable.BROKEN) and not self.spend:
-            log('spend.json could not be read: ' + ('its last good copy is in use' if d is not None else 'the machines are asked again'))
+            log('spend.json could not be read: ' + ('its last good copy is in use' if d is not None else 'the computers are asked again'))
         got = {n: clean_spend(r) for n, r in (d or {}).items() if n in self.machines}
         self.spend = {n: r for n, r in got.items() if r and 'total' in r}
 
@@ -879,12 +961,13 @@ class Fleet:
             sent = _num(r.get('clock')) or _num(r.get('now'))  # the machine's own clock as it answered
             # only rows and limits of the right shape: one machine's odd answer never breaks the list for the others
             rows = lambda k: [clean_row(s) for s in r[k] if isinstance(s, dict)] if isinstance(r.get(k), list) else []
-            upd = {'online': True, 'error': None, 'sessions': rows('sessions'), 'replaced': rows('replaced'),
+            upd = {'online': True, 'slow': False, 'error': None, 'sessions': rows('sessions'), 'replaced': rows('replaced'),
                    'limits': r.get('limits') if isinstance(r.get('limits'), dict) else None,
                    'account': clean_account(r.get('account')),
-                   'updated': time.time(), 'as_of': got, 'skew': round(got - sent, 3) if sent else 0.0, 'root': r.get('root'), 'launcher': r.get('launcher'), 'mem': r.get('mem'),
+                   'updated': time.time(), 'as_of': got, 'skew': round(got - sent, 3) if sent else 0.0, 'root': r.get('root'), 'home_work': r.get('home_work'), 'launcher': r.get('launcher'), 'mem': r.get('mem'),
                    'disk': r.get('disk') if isinstance(r.get('disk'), dict) else None,
-                   'features': r.get('features') if isinstance(r.get('features'), list) else [], 'asked': asked,
+                   'features': r.get('features') if isinstance(r.get('features'), list) else [],
+                   'agent_features': self._clean_agent_features(r.get('agent_features')), 'asked': asked,
                    'versions': r.get('versions') if isinstance(r.get('versions'), dict) else None,
                    'models': r.get('models') if isinstance(r.get('models'), dict) else None,
                    'setup': [i for i in r.get('setup') or [] if isinstance(i, dict) and i.get('id')][:12],
@@ -892,6 +975,7 @@ class Fleet:
                    'root_set': r.get('root_set') if isinstance(r.get('root_set'), bool) else None,
                    'roam': r.get('roam') if isinstance(r.get('roam'), bool) else None,
                    'answer_file': r.get('answer_file') is True,
+                   'awake_state': r.get('awake_state') if isinstance(r.get('awake_state'), dict) and r['awake_state'].get('state') in ('held', 'battery', 'unavailable', 'off') else None,
                    'root_suggest': r.get('root_suggest') if isinstance(r.get('root_suggest'), str) else None,
                    # False: Claude Code there could not be asked what runs, so no row's kind or status says
                    # anything (a chat with neither is not a stopped one). An agent that never says is believed.
@@ -901,9 +985,13 @@ class Fleet:
                    'boot': self._boot(name, got, r.get('up'))}
         except Exception as e:
             r = None
-            if self._slow(name, e, count):
-                return  # it is there and did not answer in time: what it last said stands for now
-            upd = {'online': False, 'error': _short(e), 'asked': asked}
+            if self._slow(name, e, count):  # it is there and did not answer in time: what it last said stands for now
+                if self._late.get(name, 0) >= SLOW_POLLS:
+                    self.store(name, {'slow': True})
+                elif isinstance(e, Busy) and (self.state.get(name) or {}).get('slow'):  # it answered
+                    self.store(name, {'slow': False})
+                return
+            upd = {'online': False, 'slow': False, 'error': _short(e), 'asked': asked}
         else:
             self._late.pop(name, None)
         if r is not None:
@@ -917,7 +1005,8 @@ class Fleet:
     def _slow(self, name, e, count=True):
         """True when a failed poll says the machine is slow, not gone: the request reached it and no answer came
         back in time (MaybeDelivered), it was online at its last answer, and this has not happened SLOW_POLLS times
-        in a row. A busy machine can take longer than the wait to list its chats; calling it offline for that
+        in a row. While the hub holds a live link to it (nodes.sync, which marks it offline the moment that link drops) it
+        is never called offline for being late: it is `slow` from then on. A busy machine can take longer than the wait to list its chats; calling it offline for that
         closed its chats in the apps and opened them again a few seconds later. A machine that is not linked, or
         cannot be reached at all, is offline at once as before. One that says it is busy has answered, so it is
         never called offline for that and the count starts over. count=False is a look (Fleet.look): its wait is
@@ -932,7 +1021,11 @@ class Fleet:
             if isinstance(e, Busy) or not count:
                 return True
             n = self._late[name] = self._late.get(name, 0) + 1
-        return n < SLOW_POLLS
+        return n < SLOW_POLLS or self._linked(name)
+
+    def _linked(self, name):
+        """The hub said within the last LINK_FRESH seconds that this machine's link is up."""
+        return name in self.node_links and time.monotonic() - self.links_at < LINK_FRESH
 
     def _boot(self, name, got, up):
         """When the machine last started, by this server's clock, from the uptime it reports (None from an agent
@@ -962,7 +1055,11 @@ class Fleet:
                 said['limits'] = [shown.get(k) for k in ('seven_day', 'seven_day_reset', 'five_hour', 'five_hour_reset')] \
                     + [(_num(shown.get('updated')) or 0) // LIMITS_STEP]
             digest = json.dumps(said, sort_keys=True, default=str)
+            if 'online' in upd and upd['online'] != self.state[name].get('online'):
+                self.account_epochs[name] = self.account_epochs.get(name, 0) + 1
             self.state[name].update(upd)
+            for row in (self.state[name].get('sessions') or []) + (self.state[name].get('replaced') or []):
+                self._overlay(name, row, self.clock())  # a list that shows the stop ends its hold, also when nobody looks
             changed = self._digest.get(name) != digest
             self._digest[name] = digest
         if changed and self.on_change:
@@ -988,6 +1085,7 @@ class Fleet:
                 if not isinstance(r, dict):
                     continue
                 r = {'features': [f for f in r.get('features') or [] if isinstance(f, str)] if isinstance(r.get('features'), list) else [],
+                     'agent_features': self._clean_agent_features(r.get('agent_features')),
                      'versions': r.get('versions') if isinstance(r.get('versions'), dict) else None,
                      'models': r.get('models') if isinstance(r.get('models'), dict) else None,
                      'accounts': clean_accounts(r.get('accounts'))}
@@ -1032,17 +1130,22 @@ class Fleet:
         if self.history is None and not any(SPEND_FEATURE in (st.get('features') or []) for st in self.state.values()):
             return
         now = self.clock()
-        snap = self.snapshot()['machines']
+        snap = self._machine_snap()
         lim = self.limits(now, snap)
         self._since = week_start(lim.get('seven_day_reset'), now)  # the next poll asks the machines from here
         if self.history is not None:
-            for aid in self.account_ids():  # each account keeps its own week, and an error in one stays there
+            groups = {ACCOUNT_DEFAULT: snap}
+            for machine in snap:
+                for row in machine.get('accounts') or []:
+                    if row['id'] != ACCOUNT_DEFAULT:
+                        groups.setdefault(row['id'], []).append(dict(machine, accounts=[row]))
+            for aid, machines in groups.items():
                 try:
                     if aid != ACCOUNT_DEFAULT:
-                        lim = self.limits(now, snap, account=aid)
+                        lim = self.limits(now, machines, account=aid)
                     h = self.history_for(aid)
                     if h is not None and (lim or aid == ACCOUNT_DEFAULT):
-                        h.record(lim.get('seven_day'), lim.get('seven_day_reset'), now, self.said(snap, aid))
+                        h.record(lim.get('seven_day'), lim.get('seven_day_reset'), now, self.said(machines, aid))
                 except Exception:
                     log(f'usage history failed ({aid}): ' + traceback.format_exc())
 
@@ -1279,20 +1382,16 @@ class Fleet:
 
     def account_ids(self):
         """Every account any machine reported, the default one first."""
-        out = [ACCOUNT_DEFAULT]
         with self.lock:
-            for n in self.order:
-                for a in (self.state[n].get('accounts') or []):
-                    if a['id'] not in out:
-                        out.append(a['id'])
-        return out
+            ids = (a['id'] for n in self.order for a in self.state[n].get('accounts') or [])
+            return list(dict.fromkeys([ACCOUNT_DEFAULT, *ids]))
 
     def metered(self, aid, snap=None):
         """True for an account on an API endpoint (Silk Compute): it pays by credit and has no Claude plan limits, so
         nothing that reads the 5 hours or the week may count it as a plan account."""
         if aid in (None, ACCOUNT_DEFAULT):
             return False
-        snap = self.snapshot()['machines'] if snap is None else snap
+        snap = self._machine_snap() if snap is None else snap
         return any(a.get('metered') for _, a in self.account_rows(snap, aid))
 
     def account_rows(self, snap, aid):
@@ -1371,14 +1470,14 @@ class Fleet:
                 'online': sum(1 for m in snap if m['online']), 'machines': len(snap),
                 'week_daily': daily, 'week_trace': trace, 'tz': DAY_TZ,
                 'machine_list': [{'name': m['name'], 'label': m['label'], 'online': bool(m['online']), 'os': m.get('os') or '',
-                                  'icon': m['icon'],
+                                  'icon': m['icon'], **({'form': m['form']} if m.get('form') else {}),
                                   'running': _running(live[m['name']]), 'cold': _cold(live[m['name']])} for m in snap]}
 
     def usage(self, account=ACCOUNT_DEFAULT):
         """GET /api/usage: the plan limits the Week chip shows, this week by day, and past weeks' final percents, of
         one account (the default one unless asked)."""
         now = self.clock()
-        snap = self.snapshot()['machines']
+        snap = self._machine_snap()
         newest = self.limits(now, snap, account=account)
         week, reset = newest.get('seven_day'), newest.get('seven_day_reset')
         h = self.history_for(account)
@@ -1402,7 +1501,7 @@ class Fleet:
     def call(self, name, req, timeout=40):
         m = self.machines.get(name)
         if not m:
-            raise FleetError('unknown machine')
+            raise FleetError('unknown computer')
         try:
             return self.transport(m['target'], req, timeout)
         except Exception as e:
@@ -1411,7 +1510,7 @@ class Fleet:
             # an OSError says that it never left; anything a transport didn't expect may have come after it did
             err.maybe_delivered = isinstance(e, MaybeDelivered) or not isinstance(e, OSError)
             if not err.maybe_delivered and not busy:  # it could not be reached at all: announced now, not at the next poll
-                self.store(name, {'online': False, 'error': _short(e)})
+                self.store(name, {'online': False, 'slow': False, 'error': _short(e)})
             # A call that went out and got no answer says nothing of the machine: one slow verb is not offline.
             raise err
 
@@ -1664,7 +1763,7 @@ def clean_setup(d):
 
 def setup_view(d, os):
     """clean_setup's answer for the apps. action: what can be done there, with the command it runs. None: only what `page` says.
-    state 'unknown': it's there and was too slow to say its version. 'unsupported': the helper there is from
+    state 'unknown': it may be there (too slow to say its version, held by macOS, or in a folder that couldn't be read). 'unsupported': the helper there is from
     before Switchboard installed Codex on Windows (#613) and doesn't look for it.
     signed_in (Codex): what it last said of its normal folder there, ~/.codex. Left out when nobody can say (#915)."""
     out = {'codex': {'version': None, 'action': None, 'command': None, 'page': SETUP_PAGES['codex'], 'state': 'unsupported',
@@ -1680,8 +1779,11 @@ def setup_view(d, os):
             continue
         there = x['here'] and x['version']  # (one that doesn't run can be installed again)
         command = x['update'] if there else (SETUP_PS if os == 'windows' else SETUP_SH).get(agent)
+        unsure = x['here'] and not x['version']
+        label = {'claude': 'Claude Code', 'codex': 'Codex'}[agent]
         out[agent] = {'version': x['version'], 'action': ('update' if there else 'install') if command else None, 'command': command, 'page': SETUP_PAGES[agent],
-                      **({'state': 'unknown'} if x['here'] and not x['version'] and x.get('slow') else {}),
+                      **({'state': 'unknown'} if unsure else {}),
+                      **({'why': f"Can't tell whether {label} is on this computer. Check again."} if unsure and not x.get('slow') else {}),
                       **({'signed_in': x['signed_in']} if there and 'signed_in' in x else {}),
                       **({'key_set': True} if x.get('key_set') else {})}
     return out
@@ -1768,6 +1870,8 @@ def clean_account(a, *, agent=None):
         rows = [r for r in rows if r['name'] and r['pct'] is not None][:16]
         if rows:
             out['products'] = {'as_of': num(p.get('as_of')), 'start': num(p.get('start')), 'rows': rows}
+    if isinstance(a.get('usage_id'), str) and re.fullmatch(r'[0-9a-f]{32}', a['usage_id']):
+        out['usage_id'] = a['usage_id']
     if a.get('no_session') is True:  # Codex: the plan has a week and no 5-hour window
         out['no_session'] = True
     if a.get('no_balance') is True:  # a custom API account: its API has no balance to read (not an error)

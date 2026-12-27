@@ -202,11 +202,6 @@ def _catalog(machines):
             'main': [x['id'] for x in rows if x.get('main')], 'all': [x['id'] for x in rows]}
 
 
-def _fam_of(mid, cat):
-    """A model's family: from its id (claude-<family>-...), else what the catalog says."""
-    return _version(mid)[0] or cat['family'].get(mid)
-
-
 def reported_names(machines):
     """Every model name a machine's Claude Code reported: the aliases in its help, its catalog's aliases and ids,
     availableModels and its default model. A start may pass any of them to --model (flags.model_ok)."""

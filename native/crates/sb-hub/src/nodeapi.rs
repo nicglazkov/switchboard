@@ -131,7 +131,7 @@ async fn internal_unpair(
             log(format!("node {machine} unpaired"));
             ok(json!({"ok": true}))
         }
-        Ok(false) => err(404, format!("No linked machine is named {machine}.")),
+        Ok(false) => err(404, format!("No linked computer is named {machine}.")),
         Err(e) => err(500, format!("The hub couldn't save the change ({e}).")),
     }
 }
@@ -174,7 +174,7 @@ async fn internal_rpc(
         return r;
     }
     let Some(node) = hub.nodes.get(&machine) else {
-        return err(404, format!("No linked machine is named {machine}."));
+        return err(404, format!("No linked computer is named {machine}."));
     };
     let Ok(req) = serde_json::from_str::<Value>(&body) else {
         return err(400, "The request isn't JSON.");

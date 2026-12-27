@@ -543,7 +543,6 @@ pub struct BoardView {
     /// The inspector's Attach tool picker: which chat, what is checked, and where it stands.
     pub tools_pick: Option<crate::inspector::ToolsPick>,
     /// The right-click menu: which chat, and where the pointer was.
-    pub icon_for: Option<String>,
     pub menu: Option<(String, gpui::Point<gpui::Pixels>)>,
     pub confirm: Option<(String, Confirm)>,
     /// The confirm is the fix "Restart with Chrome" (not Start fresh).
@@ -1101,7 +1100,6 @@ impl BoardView {
             how_open: false,
             cont_open: None,
             tools_pick: None,
-            icon_for: None,
             menu: None,
             confirm: None,
             confirm_chrome: false,
@@ -1227,17 +1225,22 @@ impl BoardView {
 
     fn board(&self, cx: &App) -> Board {
         let app = self.app.read(cx);
-        board::build(&app.snap, AppState::now(), &app.hidden_set(), self.solo.as_deref())
+        let now = AppState::now();
+        if self.solo.is_none() && (app.settings.group_by_project || board::hide_computers(&app.snap)) {
+            return board::build_by_project(&app.snap, now, &app.hidden_set()).navigation(&app.snap, now);
+        }
+        board::build(&app.snap, now, &app.hidden_set(), self.solo.as_deref())
     }
 
     fn order(&self, cx: &App) -> Vec<String> {
         let b = self.board(cx);
         let app = self.app.read(cx);
-        let (open, shut): (HashSet<String>, HashSet<String>) = if self.solo.is_some() {
-            (b.lanes.iter().map(|l| l.machine.clone()).collect(), HashSet::new())
-        } else {
-            (self.open.clone(), app.settings.shut.iter().cloned().collect())
-        };
+        let (open, shut): (HashSet<String>, HashSet<String>) =
+            if self.solo.is_some() || app.settings.group_by_project || board::hide_computers(&app.snap) {
+                (b.lanes.iter().map(|l| l.machine.clone()).collect(), HashSet::new())
+            } else {
+                (self.open.clone(), app.settings.shut.iter().cloned().collect())
+            };
         // Board::order, with the Quiet rows that show.
         let mut keys = Vec::new();
         for lane in b.lanes.iter().filter(|l| !shut.contains(&l.machine)) {
@@ -1278,6 +1281,10 @@ impl BoardView {
     }
 
     pub fn select(&mut self, key: Option<String>, cx: &mut Context<Self>) {
+        self.select_board(key, true, cx);
+    }
+
+    pub fn select_board(&mut self, key: Option<String>, reveal: bool, cx: &mut Context<Self>) {
         if key != self.sel {
             self.ins_scroll.set_offset(gpui::point(px(0.), px(0.)));
             self.sel_at = AppState::now();
@@ -1295,8 +1302,11 @@ impl BoardView {
                     self.open.insert(machine);
                 }
                 self.show_sub(k, &b, cx);
-                self.board_scroll.scroll_to_item(li);
-                // ...and out from under the details panel, which floats over the board's right side.
+                if reveal {
+                    self.board_scroll.scroll_to_item(li);
+                }
+                // Always scroll sideways if a floating details panel would cover the clicked column;
+                // on wide docked layouts reveal_col is a no-op.
                 self.reveal_col(col.index(), cx);
             }
         }
@@ -2372,9 +2382,12 @@ impl BoardView {
 
     /// From Files: New with that machine and folder picked.
     pub fn open_new_in(&mut self, machine: String, folder: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_new(Some(machine), window, cx);
+        self.open_new(Some(machine.clone()), window, cx);
         if let Overlay::New(s) = &self.overlay {
-            s.update(cx, |s, cx| s.preset_folder(folder, cx));
+            s.update(cx, |s, cx| {
+                s.set_machine(machine, cx);
+                s.preset_folder(folder, cx);
+            });
         }
     }
 
@@ -3584,9 +3597,7 @@ impl Render for BoardView {
         let now = AppState::now();
         let selected =
             self.sel.as_ref().filter(|k| app.snap.session(k).is_some() || app.snap.replaced_row(k).is_some()).cloned();
-        // Details float in a panel over the board's right side, at the width their drag handle left. The board is
-        // laid out for the whole window whether the panel is open or not: opening it, closing it or dragging it
-        // wider moves no column and no card. What it covers can be scrolled out from under it (the tail).
+        // Reserve the details column even while closed. Narrow windows use an overlay.
         let sheet_w = crate::lanes::panel_w(w, app.settings.inspector_w);
         let sheet_open = self.setup.is_none()
             && term_tab.is_none()
@@ -3594,8 +3605,9 @@ impl Render for BoardView {
             && self.pier.view.is_none()
             && (self.detached.is_none() || self.sub_list_shows())
             && selected.is_some();
-        let g = crate::lanes::Geo::at(w, self.solo.is_some(), 0.);
-        let tail = g.tail(if sheet_open { sheet_w } else { 0. });
+        let g = crate::lanes::Geo::board(w, self.solo.is_some(), sheet_w);
+        // Keep an existing scroll position on close without offering empty space on a fresh board.
+        let tail = if sheet_open || self.lanes_x.offset().x != px(0.) { g.tail(sheet_w) } else { 0. };
         // Nothing to scroll sideways (the panel is shut and the columns fit): the board is back at its start.
         if tail == 0. && !g.scrolls(w) && self.lanes_x.offset().x != px(0.) {
             self.lanes_x.set_offset(gpui::point(px(0.), px(0.)));
@@ -3740,8 +3752,7 @@ impl Render for BoardView {
             .child(self.titlebar(&c, decorations, active, maxed));
         // The details float in a panel over the board, which stays usable underneath; popped out, they live in
         // their own window. The panel comes in once, when it opens: another card swaps what it shows in place.
-        // It lies over the columns only (board_area places it): the status line and the "open but not in use"
-        // strip above them keep their buttons in reach.
+        // The status line stays above the panel so every action remains available.
         let panel = selected.as_ref().filter(|_| sheet_open).map(|k| {
             div()
                 .id("detail-sheet")
@@ -3752,7 +3763,7 @@ impl Render for BoardView {
                 .w(px(sheet_w))
                 .rounded(px(ui::R_SHEET))
                 .border_1()
-                .border_color(t.line2)
+                .border_color(if t.dark { t.dim } else { t.line2 })
                 .bg(t.panel)
                 .shadow(t.drop())
                 .overflow_hidden()
@@ -3896,10 +3907,11 @@ impl BoardView {
             return;
         }
         let w = self.win_w;
-        let g = crate::lanes::Geo::at(w, self.solo.is_some(), 0.);
-        let tail = g.tail(crate::lanes::panel_w(w, self.app.read(cx).settings.inspector_w));
+        let sheet_w = crate::lanes::panel_w(w, self.app.read(cx).settings.inspector_w);
+        let g = crate::lanes::Geo::board(w, self.solo.is_some(), sheet_w);
+        let tail = g.tail(sheet_w);
         let at = -f32::from(self.lanes_x.offset().x);
-        let to = crate::lanes::reveal(g.col_span(w, col), at, w - g.pad * 2., tail, g.grid_w(w));
+        let to = crate::lanes::reveal(g.col_span(w, col), at, g.board_w(w) - g.pad * 2., tail, g.grid_w(w));
         if to != at {
             self.lanes_x.set_offset(gpui::point(px(-to), px(0.)));
         }
@@ -4063,6 +4075,7 @@ impl BoardView {
         let t = c.t;
         let cx = c.cx;
         let can_send = ask.can_send();
+        let hover = t.hover;
         let body: AnyElement = match &ask.preview {
             None => div()
                 .py(px(14.))
@@ -4093,7 +4106,9 @@ impl BoardView {
                             .border_1()
                             .border_color(if on { t.accent } else { t.line2 })
                             .bg(if on { t.bg } else { t.panel2 })
-                            .when(!ch.available, |d| d.opacity(ui::OFF))
+                            .role(gpui::Role::RadioButton)
+                            .aria_selected(on)
+                            .aria_label(ch.label.clone())
                             .flex()
                             .flex_col()
                             .gap(px(4.))
@@ -4102,12 +4117,12 @@ impl BoardView {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
+                                    .flex_wrap()
                                     .child(
-                                        div()
+                                        ui::wrap(ch.label.clone())
                                             .text_size(px(13.))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(t.ink)
-                                            .child(ch.label.clone()),
+                                            .text_color(if ch.available { t.ink } else { t.dim }),
                                     )
                                     .when(ch.recommended, |d| {
                                         d.child(
@@ -4135,9 +4150,13 @@ impl BoardView {
                                 ui::wrap(why.clone()).text_size(px(12.)).line_height(relative(1.35)).text_color(t.bad)
                             }));
                         if ch.available {
-                            card.cursor_pointer().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.app.update(cx, |s, cx| s.pick_move_mode(mode_val.clone(), cx));
-                            }))
+                            ui::focusable(card, &t)
+                                .cursor_pointer()
+                                .hover(move |d| d.bg(hover))
+                                .active(|d| d.opacity(0.8))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.app.update(cx, |s, cx| s.pick_move_mode(mode_val.clone(), cx));
+                                }))
                         } else {
                             card
                         }
@@ -4157,8 +4176,12 @@ impl BoardView {
                                     w.excluded_secrets.join(", ")
                                 ));
                             }
-                            div()
-                                .id("mv-carry-work")
+                            ui::focusable(div().id("mv-carry-work"), &t)
+                                .role(gpui::Role::CheckBox)
+                                .aria_label("Bring uncommitted files along")
+                                .aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False })
+                                .hover(move |d| d.bg(hover))
+                                .active(|d| d.opacity(0.8))
                                 .mt(px(2.))
                                 .p(px(11.))
                                 .rounded(px(ui::R_CTRL))
@@ -4214,7 +4237,8 @@ impl BoardView {
                     .into_any_element()
             }
         };
-        let go_btn = ui::primary_btn(&t, "mv-go", 32.).px(px(14.)).child(format!("Move to {}", ask.dst_label));
+        let go_btn =
+            ui::primary_btn(&t, "mv-go", 32.).aria_label(format!("Move to {}", ask.dst_label)).child("Move chat");
         let go_btn = if can_send {
             go_btn.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.app.update(cx, |s, cx| s.confirm_move(cx));
@@ -4224,7 +4248,8 @@ impl BoardView {
         };
         let card = div()
             .id("move-ask")
-            .w(px(440.))
+            .max_h(relative(0.92))
+            .w(px(480.))
             .max_w(relative(0.92))
             .p(px(18.))
             .rounded(px(ui::R_POP))
@@ -4251,9 +4276,10 @@ impl BoardView {
                     )
                     .child(ui::line(ask.title.clone()).text_size(px(12.5)).text_color(t.dim)),
             )
-            .child(body)
+            .child(div().id("mv-options").min_h_0().flex_shrink(1.).overflow_y_scroll().p(px(3.)).child(body))
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .justify_end()
                     .gap(px(8.))

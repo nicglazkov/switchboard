@@ -19,6 +19,18 @@ use crate::ui;
 
 const INSPECTOR_W: f32 = 380.;
 
+// Include both table gutters, row padding and every inter-column gap.
+fn table_width(narrow: bool, spend: bool) -> f32 {
+    let profile_and_insets = if narrow { 156. + 32. + 28. } else { 180. + 48. + 28. };
+    profile_and_insets + cols(narrow, spend).iter().map(|(_, width)| width + 12.).sum::<f32>()
+}
+
+fn table_layout(width: f32, details: bool, spend: bool) -> (bool, bool) {
+    let stacked = details && width < INSPECTOR_W + table_width(true, spend);
+    let available = if details && !stacked { width - INSPECTOR_W } else { width };
+    (available < table_width(false, spend), stacked)
+}
+
 /// An account on an API Switchboard reads no usage from (a custom endpoint): what stands in for its limits.
 pub(crate) const QUIET_LINE: &str = "Its API doesn't report a balance or limits, so there is nothing to show here.";
 
@@ -230,7 +242,8 @@ impl AccountsView {
         self.epoch += 1;
         self.ins_scroll.set_offset(gpui::point(px(0.), px(0.)));
         if let Some(id) = id {
-            self.app.update(cx, |s, cx| s.load_acct_usage(id, cx));
+            let raw = id.split(':').next().unwrap_or_default().to_owned();
+            self.app.update(cx, |s, cx| s.load_acct_usage(raw, cx));
         }
         cx.notify();
     }
@@ -569,13 +582,25 @@ impl Render for AccountsView {
         let now = AppState::now();
         let app = self.app.read(cx);
         app.accounts_shown.set(now);
-        let accts = app.accounts_told();
+        let mut accts = app.accounts_told();
+        let mut groups = app.usage_groups();
+        // Keep setup's fresh sign-in answers and all original action targets.
+        for g in &mut groups {
+            if g.row.agent == Agent::Claude
+                && let Some(a) = accts.iter().find(|a| a.id == g.row.id)
+            {
+                g.row.state = a.state.clone();
+                g.row.machines = a.machines.clone();
+            }
+        }
+        accts.retain(|a| a.agent != Agent::Codex);
+        accts.extend(groups.iter().filter(|g| g.row.agent == Agent::Codex).flat_map(|g| g.members.clone()));
         let err = app.acct_err.clone().or_else(|| app.accounts_err.clone().filter(|_| app.accounts_list.is_none()));
         let machines: std::collections::BTreeSet<&str> =
-            accts.iter().flat_map(|a| a.machines.iter().map(|m| m.machine.as_str())).collect();
+            groups.iter().flat_map(|g| g.row.machines.iter().map(|m| m.machine.as_str())).collect();
         let sub = match machines.len() {
-            0 | 1 => ac::count_words(accts.len()),
-            n => format!("{} on {n} computers", ac::count_words(accts.len())),
+            0 | 1 => ac::count_words(groups.len()),
+            n => format!("{} on {n} computers", ac::count_words(groups.len())),
         };
         self.spend = accts.iter().any(|a| a.week_cost.is_some());
         // The window opens with the default account's details beside the list (a short list leaves the room for
@@ -589,21 +614,24 @@ impl Render for AccountsView {
             let (id, st) = (a.id.clone(), self.app.clone());
             cx.defer(move |cx| st.update(cx, |s, cx| s.load_acct_usage(id, cx)));
         }
-        let sel = self.sel.as_ref().and_then(|id| accts.iter().find(|a| &a.id == id)).cloned();
+        let sel =
+            self.sel.as_ref().and_then(|id| accts.iter().find(|a| &a.id == id || ac::usage_key(a) == *id)).cloned();
         let w = f32::from(window.viewport_size().width);
-        let narrow = sel.is_some() && w < 1240.;
+        let (narrow, stacked) = table_layout(w, sel.is_some(), self.spend);
         let header = div()
             .flex_none()
             .px(px(24.))
             .pt(px(20.))
             .pb(px(16.))
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(12.))
             .child(
                 div()
                     .flex()
                     .items_baseline()
+                    .flex_wrap()
                     .gap(px(10.))
                     .child(div().text_size(px(20.)).font_weight(FontWeight::BOLD).text_color(t.ink).child("Accounts"))
                     .child(div().text_size(px(13.)).text_color(t.dim).child(sub)),
@@ -633,7 +661,7 @@ impl Render for AccountsView {
                     .child("Add account")
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.start_add(window, cx))),
             );
-        let mut table = div().flex().flex_col().px(px(24.)).pb(px(24.));
+        let mut table = div().flex().flex_col().px(px(if narrow { 16. } else { 24. })).pb(px(24.));
         if let Some(e) = err {
             table = table.child(
                 div()
@@ -654,40 +682,53 @@ impl Render for AccountsView {
         table = table.child(self.head_row(&t, narrow));
         let mut i = 0u64;
         for agent in Agent::SHOWN {
-            let group: Vec<&Account> = accts.iter().filter(|a| a.agent == agent).collect();
+            let group: Vec<_> = groups.iter().filter(|g| g.row.agent == agent).collect();
             if group.is_empty() {
                 continue;
             }
             table = table.child(group_row(&t, agent));
-            for a in group {
-                table = table.child(self.acct_row(
-                    &t,
-                    a,
-                    sel.as_ref().map(|s| s.id == a.id).unwrap_or(false),
-                    narrow,
-                    i,
-                    now,
-                    cx,
-                ));
+            let multiple = group.len() > 1;
+            for g in group {
+                let on = sel.as_ref().is_some_and(|a| g.matches(&ac::usage_key(a)));
+                table = table.child(self.acct_row(&t, &g.row, on, multiple, narrow, i, now, cx));
+                if g.members.len() > 1 {
+                    let mut links = div().flex().flex_wrap().gap(px(12.)).pl(px(16.)).py(px(8.));
+                    for member in &g.members {
+                        let key = ac::usage_key(member);
+                        let title = format!("{} on {}", member.name, member.machines[0].label);
+                        links = links.child(
+                            ui::link(&t, SharedString::from(format!("login-{key}")), title.clone())
+                                .aria_label(format!("Manage {title}"))
+                                .on_click(
+                                    cx.listener(move |this, _: &ClickEvent, _, cx| this.select(Some(key.clone()), cx)),
+                                ),
+                        );
+                    }
+                    table = table.child(links);
+                }
                 i += 1;
             }
         }
         for agent in Agent::ACP {
-            table = table.children(self.acp_group(&t, agent, narrow, cx));
+            table = table.children(self.acp_group(&t, agent, narrow, &groups, cx));
         }
-        if accts.len() <= 1 {
+        if groups.len() <= 1 {
             table = table.child(self.empty_card(&t, cx));
         }
-        let main = div().flex_1().min_w_0().h_full().flex().flex_col().child(header).child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .relative()
-                .child(div().id("acct-scroll").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(table))
-                .child(ui::scrollbar(&self.scroll)),
-        );
+        let main =
+            div().flex_1().min_w_0().min_h_0().when(!stacked, |d| d.h_full()).flex().flex_col().child(header).child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(
+                        div().id("acct-scroll").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(table),
+                    )
+                    .child(ui::scrollbar(&self.scroll)),
+            );
         let mut body = div()
             .id("accounts")
+            .when(stacked, |d| d.flex_col())
             .size_full()
             .relative()
             .flex()
@@ -695,13 +736,20 @@ impl Render for AccountsView {
             .text_color(t.ink)
             .font_family(crate::theme::UI)
             .child(main);
-        if let Some(a) = sel {
-            body = body.child(self.inspector(&t, &a, now, cx));
+        if let Some(a) = &sel {
+            body = body.child(self.inspector(
+                &t,
+                a,
+                groups.iter().filter(|g| g.row.agent == a.agent).count() > 1,
+                now,
+                stacked,
+                cx,
+            ));
         }
         if self.add.is_some() {
             body = body.child(self.add_sheet(&t, window, cx));
         } else if let Some((id, del)) = self.remove.clone()
-            && let Some(a) = accts.iter().find(|a| a.id == id)
+            && let Some(a) = sel.as_ref().filter(|a| a.id == id).or_else(|| accts.iter().find(|a| a.id == id))
         {
             body = body.child(self.remove_sheet(&t, a, del, cx));
         }
@@ -711,7 +759,7 @@ impl Render for AccountsView {
 
 /// The table's columns: (title, width). Profile takes what is left.
 fn cols(narrow: bool, spend: bool) -> Vec<(&'static str, f32)> {
-    // Narrow (details open on a smaller window): the meters give up some width, Resets and This week go.
+    // Narrow (with or without details): the meters give up some width, Resets and This week go.
     let mut v = if narrow {
         vec![("State", 132.), ("Main limit", 150.), ("5 hours", 120.)]
     } else {
@@ -754,7 +802,7 @@ impl AccountsView {
             .text_size(px(11.5))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(t.dim)
-            .child(div().flex_1().min_w(px(180.)).pl(px(41.)).child("Profile"));
+            .child(div().flex_1().min_w(px(if narrow { 156. } else { 180. })).pl(px(41.)).child("Profile"));
         for (name, w) in cols(narrow, self.spend) {
             row = row.child(div().flex_none().w(px(w)).child(name));
         }
@@ -762,7 +810,14 @@ impl AccountsView {
     }
 
     /// The agents without accounts of their own: a row for each computer that has one, with how its sign-in stands.
-    fn acp_group(&self, t: &Theme, agent: Agent, narrow: bool, cx: &App) -> Option<AnyElement> {
+    fn acp_group(
+        &self,
+        t: &Theme,
+        agent: Agent,
+        narrow: bool,
+        groups: &[ac::UsageGroup],
+        cx: &App,
+    ) -> Option<AnyElement> {
         let app = self.app.read(cx);
         if app.acp_chats(agent) != Some(true) {
             return None;
@@ -773,31 +828,25 @@ impl AccountsView {
         let span = w.iter().map(|c| c.1).sum::<f32>() + 12. * (w.len() - 1) as f32;
         let on = app.snap.machines.iter().filter_map(|m| Some((m, crate::agents_win::stands(m, agent)?)));
         let rows: Vec<AnyElement> = on
-            .map(|(m, (line, press))| {
+            .filter_map(|(m, (line, press))| {
                 let name = m.name.clone();
+                let key = format!("{}{}:{}", ac::ACP_FOCUS, agent.key(), name);
+                let group = groups.iter().find(|g| g.matches(&key));
+                if press.is_none() && group.is_some_and(|g| g.row.id != key) {
+                    return None;
+                }
+                let account = group.map(|g| &g.row);
+                let places = account
+                    .map(|a| a.machines.iter().map(|x| x.label.as_str()).collect::<Vec<_>>().join(", "))
+                    .unwrap_or_else(|| m.label.clone());
                 let version = m.acp(agent).and_then(|a| a.version.clone()).map(|v| format!("Version {v}"));
-                let agy_usage = (agent == Agent::Antigravity)
-                    .then(|| {
-                        m.acp(agent)
-                            .and_then(|a| (a.state() == sb_core::talk::AgyState::Ready).then_some(a.usage.as_ref()))
-                            .flatten()
-                    })
-                    .flatten();
-                let agy_wins = ac::agy_windows(agy_usage, now);
-                let agy_age = agy_usage
-                    .and_then(|u| u.at)
-                    .map(|at| now - at)
-                    .filter(|age| *age >= 600.0)
-                    .map(|age| format!("As of {} ago", sb_core::fmt::until(age)));
-                let agy_err = agy_usage
-                    .and_then(|u| u.error.as_deref())
-                    .map(str::trim)
-                    .filter(|e| !e.is_empty())
-                    .map(str::to_string);
+                let agy_wins = account.map(|a| a.windows.as_slice()).unwrap_or_default();
+                let agy_age = account.and_then(|a| a.usage_age(now));
+                let agy_err = account.and_then(|a| a.refresh_error.clone().or_else(|| a.usage_error.clone()));
                 let right = if !agy_wins.is_empty() {
                     let mut col = div().flex_1().min_w_0().flex().flex_col().gap(px(6.));
                     let mut last_group: Option<&str> = None;
-                    for (k, win) in agy_wins.iter().enumerate() {
+                    for (k, win) in agy_wins.iter().enumerate().filter(|(_, w)| !w.absent && w.pct.is_some()) {
                         if let Some(g) = win.group.as_deref()
                             && last_group != Some(g)
                         {
@@ -812,6 +861,9 @@ impl AccountsView {
                         }
                         col = col.child(
                             div()
+                                .id(SharedString::from(format!("acct-agy-label-{name}-{k}")))
+                                .role(gpui::Role::Image)
+                                .aria_label(win.spoken(now))
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))
@@ -836,7 +888,7 @@ impl AccountsView {
                                         .min_w_0()
                                         .text_size(px(11.5))
                                         .text_color(t.dim)
-                                        .child(win.reset_words(now)),
+                                        .child(win.short_reset(now)),
                                 ),
                         );
                     }
@@ -859,41 +911,48 @@ impl AccountsView {
                     };
                     ui::wrap(text).flex_1().text_size(px(12.5)).text_color(t.dim).into_any_element()
                 };
-                div()
-                    .min_h(px(56.))
-                    .px(px(14.))
-                    .py(px(8.))
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .border_b_1()
-                    .border_color(t.line)
-                    .child(au::mark(t, agent, Color::Named(5), 28.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(
-                                ui::line(m.label.clone())
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.ink),
-                            )
-                            .children(version.map(|v| ui::line(v).text_size(px(12.)).text_color(t.dim))),
-                    )
-                    .child(div().flex_none().w(px(span)).flex().items_center().gap(px(12.)).child(right).children(
-                        press.map(|label| {
-                            ui::line_btn(t, SharedString::from(format!("acct-{}-{name}", agent.key())), 28.)
-                                .child(label)
-                                .on_click(move |_: &ClickEvent, _, cx| {
-                                    crate::agents_win::open(Some(agent), Some(name.clone()), cx)
-                                })
-                        }),
-                    ))
-                    .into_any_element()
+                Some(
+                    div()
+                        .min_h(px(56.))
+                        .px(px(14.))
+                        .py(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .border_b_1()
+                        .border_color(t.line)
+                        .child(au::mark(t, agent, Color::Named(5), 28.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    ui::wrap(places)
+                                        .text_size(px(14.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.ink),
+                                )
+                                .children(
+                                    version
+                                        .filter(|_| account.is_none_or(|a| a.machines.len() == 1))
+                                        .map(|v| ui::line(v).text_size(px(12.)).text_color(t.dim)),
+                                ),
+                        )
+                        .child(div().flex_none().w(px(span)).flex().items_center().gap(px(12.)).child(right).children(
+                            press.map(|label| {
+                                ui::line_btn(t, SharedString::from(format!("acct-{}-{name}", agent.key())), 28.)
+                                    .aria_label(format!("{label} on {}", m.label))
+                                    .child(label)
+                                    .on_click(move |_: &ClickEvent, _, cx| {
+                                        crate::agents_win::open(Some(agent), Some(name.clone()), cx)
+                                    })
+                            }),
+                        ))
+                        .into_any_element(),
+                )
             })
             .collect();
         (!rows.is_empty()).then(|| div().child(group_row(t, agent)).children(rows).into_any_element())
@@ -952,6 +1011,7 @@ impl AccountsView {
         t: &Theme,
         a: &Account,
         on: bool,
+        multiple: bool,
         narrow: bool,
         i: u64,
         now: f64,
@@ -959,11 +1019,17 @@ impl AccountsView {
     ) -> AnyElement {
         let edge = au::color(a.color, t);
         let (hover, selbg) = (t.hover, t.accent.alpha(if t.dark { 0.12 } else { 0.08 }));
-        let id = a.id.clone();
+        let id = ac::usage_key(a);
         let delay = i * au::STAGGER_MS;
         let epoch = self.epoch;
-        let profile =
-            div().flex_1().min_w(px(180.)).flex().items_center().gap(px(12.)).child(au::acct_mark(t, a, 28.)).child(
+        let profile = div()
+            .flex_1()
+            .min_w(px(if narrow { 156. } else { 180. }))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .child(au::usage_mark(t, a.runs(), a.color, 28., multiple))
+            .child(
                 div()
                     .min_w_0()
                     .flex()
@@ -973,19 +1039,30 @@ impl AccountsView {
                         div()
                             .flex()
                             .items_center()
+                            .flex_wrap()
                             .gap(px(7.))
                             .child(
-                                ui::line(a.name.clone())
+                                ui::wrap(a.name.clone())
                                     .text_size(px(14.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.ink),
                             )
                             .when(a.default_tag(), |d| d.child(ui::tag(t, "Default"))),
                     )
-                    .child(ui::line(a.plan_long()).text_size(px(12.)).text_color(t.dim)),
+                    .child(ui::line(a.plan_long()).text_size(px(12.)).text_color(t.dim))
+                    .when(a.agent == Agent::Codex, |d| {
+                        d.child(
+                            ui::wrap(a.machines.iter().map(|m| m.label.as_str()).collect::<Vec<_>>().join(", "))
+                                .text_size(px(12.))
+                                .text_color(t.dim),
+                        )
+                    }),
             );
-        let mut row = div()
-            .id(SharedString::from(format!("acct-{}", a.id)))
+        let mut row = ui::focusable_flat(div().id(SharedString::from(format!("acct-{id}"))), t)
+            .role(gpui::Role::Button)
+            .aria_selected(on)
+            .aria_label(a.name.clone())
+            .active(|d| d.opacity(0.8))
             .relative()
             .min_h(px(56.))
             .pl(px(14.))
@@ -999,7 +1076,7 @@ impl AccountsView {
             .cursor_pointer()
             .when(!on, |d| d.hover(move |s| s.bg(hover)))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                let next = if this.sel.as_deref() == Some(id.as_str()) { None } else { Some(id.clone()) };
+                let next = if on { None } else { Some(id.clone()) };
                 this.select(next, cx);
             }))
             .child(div().absolute().left_0().top(px(8.)).bottom(px(8.)).w(px(3.)).rounded_r(px(2.)).bg(edge))
@@ -1030,8 +1107,9 @@ impl AccountsView {
                             t.dim
                         }))
                         .children(action.map(|label| {
-                            ui::line_btn(t, SharedString::from(format!("acct-act-{}", a.id)), 28.)
+                            ui::line_btn(t, SharedString::from(format!("acct-act-{}", ac::usage_key(a))), 28.)
                                 .text_size(px(12.5))
+                                .aria_label(format!("{label} for {}", a.name))
                                 .child(label)
                                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                     cx.stop_propagation();
@@ -1053,7 +1131,7 @@ impl AccountsView {
                 )
                 .into_any_element();
         }
-        let main = a.main();
+        let main = a.main().filter(|w| !w.absent);
         let cw = cols(narrow, self.spend);
         row = row.child(div().flex_none().w(px(cw[1].1)).children(if a.metered {
             // An account that pays by credit: its balance in place of a meter, and what is left of its plan
@@ -1076,15 +1154,15 @@ impl AccountsView {
                     .into_any_element(),
             )
         } else {
-            main.map(|w| cell_meter(t, format!("tbl-{}-main", a.id), epoch, delay, w, w.long_label(), now))
+            main.map(|w| cell_meter(t, format!("tbl-{i}-main"), epoch, delay, w, w.long_label(), now))
         }));
         let five = a.five();
         row = row.child(div().flex_none().w(px(cw[2].1)).child(match five {
-            Some(w) if !w.absent => cell_meter(t, format!("tbl-{}-five", a.id), epoch, delay, w, "", now),
-            _ => div().text_size(px(12.5)).text_color(t.faint).child("Not on this plan").into_any_element(),
+            Some(w) if !w.absent => cell_meter(t, format!("tbl-{i}-five"), epoch, delay, w, "", now),
+            _ => div().into_any_element(),
         }));
         if !narrow {
-            let reset = main.map(|w| w.reset_cell(now)).unwrap_or_default();
+            let reset = main.map(|w| w.short_reset(now)).unwrap_or_default();
             row = row.child(
                 div()
                     .flex_none()
@@ -1187,8 +1265,10 @@ impl AccountsView {
 
 /// A table cell's meter: the bar and its value, and the window's name under it when given.
 fn cell_meter(t: &Theme, id: String, epoch: u64, delay: u64, w: &ac::Win, label: &'static str, now: f64) -> AnyElement {
-    let _ = now;
     div()
+        .id(SharedString::from(format!("{id}-label")))
+        .role(gpui::Role::Image)
+        .aria_label(w.spoken(now))
         .flex()
         .flex_col()
         .gap(px(4.))
@@ -1208,7 +1288,15 @@ fn cell_meter(t: &Theme, id: String, epoch: u64, delay: u64, w: &ac::Win, label:
 // ---------- details ----------
 
 impl AccountsView {
-    fn inspector(&self, t: &Theme, a: &Account, now: f64, cx: &Context<Self>) -> AnyElement {
+    fn inspector(
+        &self,
+        t: &Theme,
+        a: &Account,
+        multiple: bool,
+        now: f64,
+        stacked: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let app = self.app.read(cx);
         let epoch = self.epoch;
         let head = div()
@@ -1221,7 +1309,7 @@ impl AccountsView {
             .gap(px(12.))
             .border_b_1()
             .border_color(t.line)
-            .child(au::acct_mark(t, a, 36.))
+            .child(au::usage_mark(t, a.runs(), a.color, 36., multiple))
             .child(
                 div()
                     .flex_1()
@@ -1229,7 +1317,7 @@ impl AccountsView {
                     .flex()
                     .flex_col()
                     .gap(px(4.))
-                    .child(ui::line(a.name.clone()).text_size(px(16.)).font_weight(FontWeight::BOLD).text_color(t.ink))
+                    .child(ui::wrap(a.usage_name()).text_size(px(16.)).font_weight(FontWeight::BOLD).text_color(t.ink))
                     .child(
                         ui::line(format!("{}, {}", a.agent.name(), a.plan_long()))
                             .text_size(px(12.5))
@@ -1237,9 +1325,11 @@ impl AccountsView {
                     )
                     .child(div().pt(px(4.)).flex().child(au::state_pill(t, a, now))),
             )
-            .child(ui::icon_btn(t, "ins-close", "close", 13.).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.select(None, cx);
-            })));
+            .child(ui::icon_btn(t, "ins-close", "close", 26.).aria_label("Close account details").on_click(
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.select(None, cx);
+                }),
+            ));
         let mut body = div().flex().flex_col().px(px(20.)).pb(px(20.));
         // A model of its API went away or moved up lately: what replaced it.
         if let Some(n) = &a.models_note {
@@ -1270,7 +1360,7 @@ impl AccountsView {
             if let Some(b) = &a.balance {
                 lim = lim.child(big_line(t, "Balance", b.clone(), None));
             }
-            for (k, w) in a.windows.iter().enumerate() {
+            for (k, w) in a.usage_windows().enumerate() {
                 // (a plan paid in money with no known allowance: what is left and when it renews, no meter)
                 if a.metered && w.pct.is_none() {
                     let left = w.sub.clone().unwrap_or_else(|| "No plan active".into());
@@ -1280,37 +1370,42 @@ impl AccountsView {
                             .flex_col()
                             .gap(px(4.))
                             .child(big_line(t, "Plan", left.replace(" of the plan left", " left"), None))
-                            .when(!w.absent, |d| {
-                                d.child(div().text_size(px(12.)).text_color(t.dim).child(w.reset_words(now)))
+                            .when(!w.short_reset(now).is_empty(), |d| {
+                                d.child(div().text_size(px(12.)).text_color(t.dim).child(w.short_reset(now)))
                             }),
                     );
                     continue;
                 }
-                let mut col = div().flex().flex_col().gap(px(7.)).child(
-                    div()
-                        .flex()
-                        .items_baseline()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.ink)
-                                .child(crate::usage::kind_title(w.kind)),
-                        )
-                        .child(ui::spacer())
-                        .child(au::value(t, w.value(), w.tone(), 13.)),
-                );
+                let mut col = div()
+                    .id(SharedString::from(format!("ins-meter-{k}")))
+                    .role(gpui::Role::Image)
+                    .aria_label(w.spoken(now))
+                    .flex()
+                    .flex_col()
+                    .gap(px(7.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.ink)
+                                    .child(crate::usage::kind_title(w.kind)),
+                            )
+                            .child(ui::spacer())
+                            .child(au::value(t, w.value(), w.tone(), 13.)),
+                    );
                 col = col.child(au::win_meter(t, format!("ins-{}-{k}", a.id), epoch, k as u64 * au::STAGGER_MS, w, 8.));
-                let mut note = w.reset_words(now);
+                let mut note = w.short_reset(now);
                 if let Some(p) = w.pace {
                     note = format!("{note}. On pace for {}%", (p * 100.).round() as i64);
                 }
-                if w.absent {
-                    note = "Not on this plan".into();
+                if !note.is_empty() {
+                    col = col.child(div().text_size(px(12.)).text_color(t.dim).child(note));
                 }
-                col =
-                    col.child(div().text_size(px(12.)).text_color(if w.hit(now) { t.bad } else { t.dim }).child(note));
                 lim = lim.child(col);
             }
             body = body.child(lim);
@@ -1432,7 +1527,7 @@ impl AccountsView {
                     .items_center()
                     .gap(px(8.))
                     .text_size(px(12.5))
-                    .child(ui::icon("desktop", 13., t.dim))
+                    .child(ui::machine_icon(&m.machine, 13., t.dim))
                     .child(ui::line(m.label.clone()).flex_1().text_color(t.ink2))
                     .child(
                         div().flex_none().text_color(if m.state.alarm() { t.bad } else { t.dim }).child(a.word_on(m)),
@@ -1476,12 +1571,11 @@ impl AccountsView {
         let panel = div()
             .id("acct-ins")
             .flex_none()
-            .w(px(INSPECTOR_W))
-            .h_full()
+            .when(stacked, |d| d.w_full().h(relative(0.5)).border_t_1())
+            .when(!stacked, |d| d.w(px(INSPECTOR_W)).h_full().border_l_1())
             .flex()
             .flex_col()
             .bg(t.panel)
-            .border_l_1()
             .border_color(t.line)
             .child(head)
             .child(
@@ -1500,7 +1594,7 @@ impl AccountsView {
                     .child(ui::scrollbar(&self.ins_scroll)),
             )
             .child(foot);
-        if au::reduce_motion() {
+        if stacked || au::reduce_motion() {
             return panel.into_any_element();
         }
         use gpui::AnimationExt;
@@ -1540,12 +1634,14 @@ impl AccountsView {
                     .text_color(t.ink2)
                     .child(ui::icon("lock", 11., t.dim))
                     .child(ui::line(sb_core::fmt::last_seg(f)).max_w(px(200.)))
-                    .child(ui::icon_btn(t, SharedString::from(format!("untie-{i}")), "close", 10.).on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            // Only the computers that have it, each with its own folders.
-                            this.app.update(cx, |s, cx| s.untie_folder(&acct, &gone, cx));
-                        }),
-                    )),
+                    .child(
+                        ui::icon_btn(t, SharedString::from(format!("untie-{i}")), "close", 24.)
+                            .aria_label(format!("Untie {f}"))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                // Only the computers that have it, each with its own folders.
+                                this.app.update(cx, |s, cx| s.untie_folder(&acct, &gone, cx));
+                            })),
+                    ),
             );
         }
         s = s.child(chips);
@@ -1759,10 +1855,14 @@ impl AccountsView {
                     let on = f.agent == agent;
                     let accent = t.accent;
                     let hover = t.hover;
-                    let tile = div()
-                        .id(SharedString::from(format!("add-agent-{}", agent.key())))
+                    let tile = ui::focusable(div().id(SharedString::from(format!("add-agent-{}", agent.key()))), t)
+                        .role(gpui::Role::RadioButton)
+                        .aria_label(agent.name())
+                        .aria_selected(on)
+                        .active(|d| d.opacity(0.8))
                         .w(px(209.))
-                        .h(px(64.))
+                        .min_h(px(64.))
+                        .py(px(8.))
                         .px(px(12.))
                         .flex()
                         .items_center()
@@ -2177,8 +2277,14 @@ impl AccountsView {
                 }
             }
         }
-        let _ = window;
-        let card = div().id("add-card").flex().flex_col().child(head).child(body).child(foot);
+        let card = div()
+            .id("add-card")
+            .max_h(px((f32::from(window.viewport_size().height) - 144.).max(200.)))
+            .flex()
+            .flex_col()
+            .child(head.flex_none())
+            .child(div().id(("acct-step", n as usize)).min_h_0().overflow_y_scroll().child(body))
+            .child(foot.flex_none().flex_wrap());
         self.scrim(t, card, cx)
     }
 
@@ -2333,6 +2439,20 @@ mod tests {
     use super::*;
     use gpui::TestAppContext;
     use sb_core::accounts::OnMachine;
+
+    #[test]
+    fn account_grid_keeps_every_visible_column_inside_the_window() {
+        for spend in [false, true] {
+            for width in [760., 900., 1100., 1240., 1400., 1600.] {
+                for details in [false, true] {
+                    let (narrow, stacked) = table_layout(width, details, spend);
+                    let side = if details && !stacked { INSPECTOR_W } else { 0. };
+                    assert!(side + table_width(narrow, spend) <= width);
+                    assert_eq!(stacked, details && width < 1130.);
+                }
+            }
+        }
+    }
 
     fn account(id: &str) -> Account {
         let on = OnMachine { machine: "studio".into(), label: "Studio".into(), state: State::NoKey, folders: vec![] };

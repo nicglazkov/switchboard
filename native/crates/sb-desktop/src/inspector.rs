@@ -63,14 +63,26 @@ fn quiet_note(s: &Session) -> Option<(&'static str, String, bool)> {
         let command = s.stop_note.as_ref().is_some_and(|n| n.kind == "command");
         return Some((if command { LEFT_RUNNING } else { LEFT_OFF }, text.to_string(), command));
     }
-    s.check_line().map(|text| ("Check", text.to_string(), false))
+    if let Some(text) = s.check_line() {
+        return Some(("Check", text.to_string(), false));
+    }
+    s.status_note_line().map(|text| ("Status", text.to_string(), false))
+}
+
+fn show_state_sentence(kind: LiveKind, offline: bool, stale: bool) -> bool {
+    !offline && (kind != LiveKind::Run || stale)
+}
+
+#[test]
+fn the_action_card_explains_offline_and_working_chats_once() {
+    assert!(!show_state_sentence(LiveKind::Run, false, false));
+    assert!(show_state_sentence(LiveKind::Run, false, true));
+    assert!(!show_state_sentence(LiveKind::Idle, true, false));
+    assert!(show_state_sentence(LiveKind::Wait, false, false));
 }
 
 /// One plain sentence about where it stands.
-fn state_sentence(s: &Session, l: &Live, now: f64, offline: bool) -> String {
-    if offline {
-        return format!("{} is offline, so you can't open this chat right now.", s.machine_label);
-    }
+fn state_sentence(s: &Session, l: &Live, now: f64) -> String {
     // What the answer costs once the cache is cold.
     let costs = if s.asked_cold(now) && s.ctx > 0 {
         format!(" Its cache has gone cold, so your answer re-reads {}.", s.ctx_label())
@@ -177,20 +189,23 @@ impl BoardView {
         let rename_btn = star.as_ref().filter(|_| !o.detached && c.app.snap.can_rename(machine)).map(|(key, _)| {
             let key = key.clone();
             let on = self.renaming(&key, crate::rename::EditAt::Details);
-            ui::icon_btn(&t, "ins-rename", "pencil", 26.).flex_none().when(on, |d| d.bg(t.press)).on_click(cx.listener(
-                move |this, _: &ClickEvent, window, cx| {
+            ui::icon_btn(&t, "ins-rename", "pencil", 26.)
+                .aria_label(if on { "Cancel rename" } else { "Rename chat" })
+                .flex_none()
+                .when(on, |d| d.bg(t.press))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     if this.renaming(&key, crate::rename::EditAt::Details) {
                         this.cancel_chat_name(cx);
                     } else {
                         this.rename_chat(key.clone(), window, cx);
                     }
-                },
-            ))
+                }))
         });
         let star_btn = star.map(|(key, on)| {
             let (hover, press) = (t.hover, t.press);
-            div()
-                .id("ins-star")
+            ui::focusable_flat(div().id("ins-star"), &t)
+                .role(gpui::Role::Button)
+                .aria_label(if on { "Unstar chat" } else { "Star chat" })
                 .flex_none()
                 .size(px(26.))
                 .flex()
@@ -222,6 +237,7 @@ impl BoardView {
             .when(o.close && !o.detached, |d| {
                 d.child(
                     ui::icon_btn(&t, "ins-popout", "popout", 26.)
+                        .aria_label("Open details in a window")
                         .flex_none()
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pop_out(cx))),
                 )
@@ -229,6 +245,7 @@ impl BoardView {
             .when(o.detached, |d| {
                 d.child(
                     ui::icon_btn(&t, "ins-dock", "sidebar", 26.)
+                        .aria_label("Dock details")
                         .flex_none()
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dock(cx))),
                 )
@@ -236,6 +253,7 @@ impl BoardView {
             .when(o.close && !o.detached, |d| {
                 d.child(
                     ui::icon_btn(&t, "ins-close", "x", 26.)
+                        .aria_label("Close details")
                         .flex_none()
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.select(None, cx))),
                 )
@@ -289,11 +307,7 @@ impl BoardView {
         let now = c.now;
         // The one live mapping, the same words and colors as the card and a terminal's strip.
         let live = c.app.live_of(s, now, None);
-        let lc = match live.kind {
-            _ if live.stale.is_some() => t.faint,
-            LiveKind::Idle | LiveKind::Stall | LiveKind::Parked => t.dim,
-            _ => crate::chrome::live_color(&t, &live),
-        };
+        let lc = crate::chrome::live_color(&t, &live);
         let state = div()
             .flex()
             .items_center()
@@ -427,14 +441,113 @@ impl BoardView {
             .children(self.request_card(c, s, offline))
             .children(self.ask_card(c, s, offline))
             .children(crate::startask::start_card(&t, &self.app, c.app, s, crate::startask::At::Details))
-            .children(crate::waiting::limit_card(&t, &self.app, c.app, s, crate::waiting::At::Details))
-            .child(
-                ui::wrap(state_sentence(s, &live, now, offline))
+            .children((!s.sub_declines.is_empty()).then(|| {
+                let mut rows = div()
                     .mt(px(8.))
-                    .text_size(px(13.))
-                    .line_height(relative(1.5))
-                    .text_color(t.ink2),
-            )
+                    .p(px(10.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(t.line)
+                    .bg(t.bg2)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.ink)
+                            .child("Blocked sub-chats"),
+                    );
+                for (i, d) in s.sub_declines.iter().enumerate() {
+                    let (machine, sid, did) = (s.machine.clone(), s.sid.clone(), d.id.clone());
+                    let label =
+                        if d.line.is_empty() { format!("Blocked {} sub-chats", d.agent) } else { d.line.clone() };
+                    rows = rows.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(ui::wrap(label).flex_1().text_size(px(12.)).text_color(t.dim))
+                            .child(
+                                ui::line_btn(&t, SharedString::from(format!("sub-undec-{i}")), 24.)
+                                    .px(px(8.))
+                                    .text_size(px(11.5))
+                                    .child("Take back")
+                                    .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        let core = this.app.read(cx).core.clone();
+                                        let (m, s, id) = (machine.clone(), sid.clone(), did.clone());
+                                        cx.spawn(async move |this, cx| {
+                                            let res = cx
+                                                .background_executor()
+                                                .spawn(async move { core.clear_sub_decline(&m, &s, &id) })
+                                                .await;
+                                            let _ = this.update(cx, |v, cx| {
+                                                v.app.update(cx, |st, cx| {
+                                                    if let Err(e) = res {
+                                                        st.toast("Couldn't take back", Some(e.to_string()), true, cx);
+                                                    } else {
+                                                        st.refresh_in(std::time::Duration::from_millis(100), cx);
+                                                    }
+                                                });
+                                            });
+                                        })
+                                        .detach();
+                                    })),
+                            ),
+                    );
+                }
+                rows.into_any_element()
+            }))
+            .children(crate::waiting::limit_card(&t, &self.app, c.app, s, crate::waiting::At::Details))
+            .children(s.handover_login_failed.as_ref().map(|old_key| {
+                let target = old_key.clone();
+                div()
+                    .mt(px(8.))
+                    .p(px(10.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(t.bad)
+                    .bg(t.bg2)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.ink)
+                            .child("Couldn't sign in after the switch"),
+                    )
+                    .child(
+                        ui::wrap("This chat couldn't sign in, so it couldn't answer. The original chat still works.")
+                            .text_size(px(12.))
+                            .text_color(t.ink2),
+                    )
+                    .child(
+                        div().flex().child(
+                            ui::line_btn(&t, SharedString::from(format!("handover-orig-{}", s.sid)), 26.)
+                                .px(px(10.))
+                                .text_size(px(12.))
+                                .child("Open original chat")
+                                .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_terminal(target.clone(), false, cx);
+                                })),
+                        ),
+                    )
+            }))
+            // The action card already explains offline and active chats. Keep stale warnings.
+            .when(show_state_sentence(live.kind, offline, live.stale.is_some()), |d| {
+                d.child(
+                    ui::wrap(state_sentence(s, &live, now))
+                        .mt(px(8.))
+                        .text_size(px(13.))
+                        .line_height(relative(1.5))
+                        .text_color(t.ink2),
+                )
+            })
             // What it was at when Switchboard stopped it in the middle of something, and what its daily look at a
             // scheduled task found: one quiet line each, never a badge.
             .children(quiet_note(s).map(|(label, text, command)| {
@@ -467,6 +580,7 @@ impl BoardView {
             .children(self.ins_tools(c, s).filter(|_| s.is_claude()))
             .children(self.ins_chrome(c, s).filter(|_| s.is_claude()))
             .when(s.is_claude(), |d| d.child(self.ins_computer(c, s)))
+            .children(self.ins_failover(c, s))
             .child(self.ins_more(c, s, offline))
             .when(!rest.is_empty(), |d| d.child(self.ins_actions(c, &s.key, &rest)))
             .children(self.ins_history(c, s));
@@ -1000,6 +1114,99 @@ impl BoardView {
     }
 
     /// Computer use, one click: on a Mac it is turned on for the chat's folder and the chat relaunches (it waits for
+    /// Per-chat "Safe to repeat" failover switch in chat details (#227), with the computer's own switch status.
+    fn ins_failover(&self, c: &Ctx, s: &Session) -> Option<AnyElement> {
+        if s.parent.is_some() {
+            return None;
+        }
+        let has_snap = c.app.snap.machine(&s.machine).is_some_and(|m| m.features.iter().any(|f| f == "workspace_snap"));
+        let machine_on = c.app.snap.failover.is_enabled(&s.machine);
+        let safe = c.app.snap.failover.is_safe_to_repeat(&s.key);
+        if !has_snap && !machine_on && !safe {
+            return None;
+        }
+        let t = c.t;
+        let machine = s.machine.clone();
+        let machine_for_btn = s.machine.clone();
+        let sid = s.sid.clone();
+        let label = s.machine_label.clone();
+        let next = !safe;
+        let status = if machine_on {
+            format!("Sleep handover on {label}: on.")
+        } else {
+            format!("Sleep handover on {label}: off.")
+        };
+        Some(
+            div()
+                .mt(px(16.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.dim)
+                                .child("Safe to repeat"),
+                        )
+                        .child(
+                            ui::switch(&t, SharedString::from(format!("ins-safe-{}", s.sid)), safe, false)
+                                .aria_label("Safe to repeat")
+                                .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    let core = this.app.read(cx).core.clone();
+                                    let (m, id) = (machine.clone(), sid.clone());
+                                    cx.spawn(async move |this, cx| {
+                                        let _ = cx
+                                            .background_executor()
+                                            .spawn(async move { core.failover_mark_safe(&m, &id, next) })
+                                            .await;
+                                        let _ = this.update(cx, |v, cx| {
+                                            v.app.update(cx, |st, cx| {
+                                                st.refresh_in(std::time::Duration::from_millis(200), cx)
+                                            });
+                                        });
+                                    })
+                                    .detach();
+                                })),
+                        ),
+                )
+                .child(
+                    ui::wrap("A step may run twice if this computer sleeps and the chat carries on elsewhere.")
+                        .text_size(px(12.))
+                        .line_height(relative(1.45))
+                        .text_color(t.faint),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(div().text_size(px(12.)).text_color(t.dim).child(status))
+                        .child(
+                            ui::ghost(
+                                &t,
+                                SharedString::from(format!("ins-fo-set-{}", s.sid)),
+                                Some("Computer settings"),
+                                None,
+                            )
+                            .h(px(24.))
+                            .text_size(px(12.))
+                            .on_click(move |_: &ClickEvent, _, cx| {
+                                crate::settings::open_machine(machine_for_btn.clone(), cx);
+                            }),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// Claude to finish first, and a chat open in a terminal gets the command to run there). Elsewhere it says why not.
     fn ins_computer(&self, c: &Ctx, s: &Session) -> AnyElement {
         let t = c.t;
@@ -1665,9 +1872,11 @@ impl BoardView {
         for m in others {
             let (k, to) = (key.to_string(), m.name.clone());
             menu = menu.child(
-                div()
-                    .id(SharedString::from(format!("cont-{key}-{}", m.name)))
-                    .h(px(30.))
+                ui::focusable_flat(div().id(SharedString::from(format!("cont-{key}-{}", m.name))), &t)
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("Continue on {}", m.label))
+                    .min_h(px(30.))
+                    .py(px(5.))
                     .px(px(8.))
                     .flex()
                     .items_center()
@@ -1677,8 +1886,9 @@ impl BoardView {
                     .text_size(px(13.))
                     .text_color(t.ink)
                     .hover(move |st| st.bg(press))
+                    .active(|d| d.opacity(0.8))
                     .child(ui::machine_icon(&m.name, 15., t.dim))
-                    .child(m.label.clone())
+                    .child(ui::wrap(m.label.clone()).flex_1())
                     .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.cont_open = None;
                         let (k, to) = (k.clone(), to.clone());
@@ -1971,6 +2181,17 @@ impl BoardView {
                                             .text_color(t.ink),
                                     ),
                             );
+                        if let Some(local) = &note.local_text {
+                            let heading = if note.local_truncated || note.truncated {
+                                "Compare the notes. Only part is shown. Your local copy stays in use."
+                            } else {
+                                "These notes differ. Your local copy stays in use."
+                            };
+                            card = card
+                                .child(ui::wrap(heading))
+                                .child(ui::wrap(format!("Local copy\n{local}")))
+                                .child(ui::wrap(format!("Copy on {}", note.label)));
+                        }
                         if let Some(why) = &note.refused {
                             card = card.child(
                                 div().text_size(px(11.5)).text_color(t.bad).child(ui::wrap(format!("Hidden: {why}"))),

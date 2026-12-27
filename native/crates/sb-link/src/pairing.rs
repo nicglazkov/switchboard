@@ -55,6 +55,8 @@ pub const MAX_OFFERS: usize = 8;
 pub const FRAME_MAX: usize = 2048;
 /// How long the frames of one exchange may take in all, not counting the host's `mint`.
 pub const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long an ABORT frame may take to write before the host gives up and moves on.
+pub const ABORT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const OS_MAX: usize = 16;
 pub const TOKEN_MAX: usize = 256;
 const HINT_LEN: usize = 8;
@@ -559,13 +561,14 @@ async fn expect<R: AsyncRead + Unpin>(r: &mut R, want: u8) -> Result<Vec<u8>, Pa
     }
 }
 
-/// Tells the other side why the exchange is over. Best effort: it may already be gone.
+/// Tells the other side why the exchange is over. Best effort: it may already be gone, and a stalled peer
+/// must never hold up a restart.
 async fn abort<W: AsyncWrite + Unpin>(w: &mut W, e: &PairError) {
     let mut body = vec![e.abort_reason()];
     if let PairError::Version(_) = e {
         body.push(VERSION);
     }
-    let _ = write_frame(w, ABORT, &body).await;
+    let _ = tokio::time::timeout(ABORT_TIMEOUT, write_frame(w, ABORT, &body)).await;
 }
 
 // ---- keys ---------------------------------------------------------------------------------------------------

@@ -81,6 +81,12 @@ class ProjectNotesTest(unittest.TestCase):
         self.assertEqual(res['offline'], [])
         self.assertEqual(res['unsupported'], [])
 
+        comparison = self.app.get('/api/project_notes', {'machine': ['studio'], 'sid': [self.studio_sid], 'compare': ['1']})
+        pair = next(n for n in comparison['notes'] if n.get('local_text'))
+        self.assertEqual(pair['local_text'], (s_mem / 'MEMORY.md').read_text())
+        self.assertEqual(pair['text'], (l_mem / 'MEMORY.md').read_text())
+        self.assertFalse(any('local_text' in n for n in res['notes']))
+
         # Never includes Studio's own note or unrelated project notes
         machines = {n['machine'] for n in res['notes']}
         self.assertEqual(machines, {'laptop', 'tower'})

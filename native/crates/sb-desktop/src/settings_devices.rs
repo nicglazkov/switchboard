@@ -96,6 +96,9 @@ pub(super) struct Pane {
     held: Option<HeldList>,
     blocking: Option<String>,
     block_err: Option<String>,
+    /// Settling a rival home claim ("This one stays home", #572).
+    staying: bool,
+    stay_err: Option<String>,
 }
 
 /// A computer that has just paired shows up as a new machine, and Settings would open its page to ask for its
@@ -496,6 +499,31 @@ impl SettingsView {
         .detach();
     }
 
+    fn devices_home_stay(&mut self, cx: &mut Context<Self>) {
+        if self.dev.staying {
+            return;
+        }
+        self.dev.staying = true;
+        self.dev.stay_err = None;
+        cx.notify();
+        let core = self.app.read(cx).core.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx.background_executor().spawn(async move { core.keys_home_stay() }).await;
+            let _ = this.update(cx, |v, cx| {
+                v.dev.staying = false;
+                match res {
+                    Ok(()) => {
+                        v.dev.notes.claimed = None;
+                        v.devices_load(cx);
+                    }
+                    Err(e) => v.dev.stay_err = Some(format!("Couldn't settle it. {e} Try again.")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Close the network port: the first click arms it, the second sends it. Reached only when the server has a
     /// route for the switch (sb_core::keys::CLOSE_PORT_ROUTE); without one there is no button to click.
     fn devices_close_port(&mut self, cx: &mut Context<Self>) {
@@ -847,7 +875,7 @@ impl SettingsView {
             .items_center()
             .gap(px(10.))
             .when(i > 0, |r| r.border_t_1().border_color(t.line))
-            .child(ui::icon(if d.phone { "phone" } else { "laptop" }, 16., t.dim))
+            .child(ui::icon(if d.phone { "phone" } else { "desktop" }, 16., t.dim))
             .child(
                 div()
                     .flex_1()
@@ -1207,6 +1235,33 @@ impl SettingsView {
             )
             .children(self.dev.error.as_ref().map(|e| self.devices_trouble(t, e)))
             .children(self.dev.notes.lines().into_iter().map(|l| ui::wrap(l).text_size(px(12.5)).text_color(t.ink2)))
+            .children(self.dev.notes.claimed.as_ref().map(|line| {
+                let busy = self.dev.staying;
+                div()
+                    .p(px(10.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(t.bad)
+                    .bg(t.bg2)
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(ui::wrap(line.clone()).text_size(px(12.5)).text_color(t.ink))
+                    .children(self.dev.stay_err.as_ref().map(|e| self.devices_trouble(t, e)))
+                    .child(
+                        div().flex().child(
+                            ui::line_btn(t, "devices-home-stay", 28.)
+                                .px(px(12.))
+                                .text_size(px(12.5))
+                                .child(if busy { "Settling..." } else { "This one stays home" })
+                                .when(!busy, |b| {
+                                    b.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.devices_home_stay(cx);
+                                    }))
+                                }),
+                        ),
+                    )
+            }))
             .into_any_element()
     }
 
@@ -1278,13 +1333,7 @@ impl SettingsView {
             .and_then(|list| list.iter().find(|d| d.id == r.id))
             .and_then(|d| d.machine.clone());
         let form = computer.as_deref().and_then(|n| self.row_of(n)).and_then(|m| m.form);
-        let kind = match form.as_deref() {
-            Some("laptop") => "Laptop",
-            Some("desktop") => "Desktop",
-            Some("mini") => "Mini",
-            Some("server") => "Server",
-            _ => r.kind,
-        };
+        let kind = if r.phone { r.kind } else { sb_core::model::computer_kind(form.as_deref()) };
         let open = self.dev.confirm.as_deref() == Some(r.id.as_str());
         let id = r.id.clone();
         let status = div()
@@ -1326,7 +1375,11 @@ impl SettingsView {
                     .items_center()
                     .gap_x(px(12.))
                     .gap_y(px(8.))
-                    .child(ui::icon(if r.phone { "phone" } else { "laptop" }, 22., t.dim))
+                    .child(ui::icon(
+                        if r.phone { "phone" } else { ui::machine_glyph(computer.as_deref().unwrap_or("")) },
+                        22.,
+                        t.dim,
+                    ))
                     .child(
                         div()
                             .flex_1()

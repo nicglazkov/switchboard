@@ -322,7 +322,8 @@ async fn public_guard(req: axum::extract::Request, next: axum::middleware::Next)
 /// and JSON for a POST. (`not_local` still checks the peer.)
 async fn internal_guard(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     if req.uri().path().starts_with("/internal/") && !internal_ok(req.headers(), req.method()) {
-        return (StatusCode::FORBIDDEN, Json(json!({"ok": false, "error": "only from this machine"}))).into_response();
+        return (StatusCode::FORBIDDEN, Json(json!({"ok": false, "error": "Only this computer can do that."})))
+            .into_response();
     }
     next.run(req).await
 }
@@ -350,8 +351,9 @@ async fn healthz(State(hub): State<Arc<Hub>>) -> impl IntoResponse {
 
 /// The `/internal/*` routes answer only this machine (the server); anything else gets this 403.
 pub fn not_local(peer: &SocketAddr) -> Option<Response> {
-    (!peer.ip().to_canonical().is_loopback())
-        .then(|| (StatusCode::FORBIDDEN, Json(json!({"ok": false, "error": "only from this machine"}))).into_response())
+    (!peer.ip().to_canonical().is_loopback()).then(|| {
+        (StatusCode::FORBIDDEN, Json(json!({"ok": false, "error": "Only this computer can do that."}))).into_response()
+    })
 }
 
 /// Which background sessions have a terminal open right now. The server's reaper never stops those. `up` is how many
@@ -485,11 +487,11 @@ async fn session(hub: Arc<Hub>, mut ws: WebSocket, origin: Option<String>, q: Te
             return refuse(&mut ws, proto::CLOSE_INTERNAL, &msg).await;
         }
         (None, None, Err(e)) => {
-            log(format!("term failed: machine list: {e}"));
+            log(format!("term failed: computer list: {e}"));
             return refuse(
                 &mut ws,
                 proto::CLOSE_INTERNAL,
-                "The hub has no machine list yet. Restart the Switchboard server.",
+                "The hub has no computer list yet. Restart the Switchboard server.",
             )
             .await;
         }
@@ -499,7 +501,7 @@ async fn session(hub: Arc<Hub>, mut ws: WebSocket, origin: Option<String>, q: Te
                 return refuse(
                     &mut ws,
                     proto::CLOSE_INTERNAL,
-                    &format!("The hub does not know the machine {}.", claims.m),
+                    &format!("The hub does not know the computer {}.", claims.m),
                 )
                 .await;
             }

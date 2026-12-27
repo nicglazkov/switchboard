@@ -352,6 +352,32 @@ class RefuseTest(Base):
             homestate.swap(c2, s2)
         self.assertEqual(e.exception.kind, 'damaged')
 
+    def test_failed_flush_preserves_old_marker(self):
+        from unittest import mock
+        path = self.root / 'marker'
+        path.write_bytes(b'{}')
+        with mock.patch.object(os, 'fsync', side_effect=OSError('full')), self.assertRaises(OSError):
+            homestate._put_json(path, {'new': True})
+        self.assertEqual(path.read_bytes(), b'{}')
+        self.assertFalse(list(self.root.glob('.save-*')))
+
+    def test_swap_marker_and_staged_writes_are_atomic(self):
+        from unittest import mock
+        out, r, c2, s2 = self.packed()
+        replaces = []
+        real_replace = os.replace
+
+        def spy_replace(src, dst):
+            replaces.append(Path(dst).name)
+            return real_replace(src, dst)
+
+        with mock.patch('homestate.os.replace', side_effect=spy_replace):
+            homestate.stage(c2, s2, out)
+            homestate.swap(c2, s2)
+        # staged server.json + stage marker + swap's swapping/cleared markers all went through os.replace
+        self.assertGreaterEqual(replaces.count('staged.json'), 3)
+        self.assertIn('server.json', replaces)
+
     def archive_files(self, out):
         with tarfile.open(out) as t:
             return {m.name: t.extractfile(m).read() for m in t.getmembers()

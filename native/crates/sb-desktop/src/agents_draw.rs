@@ -204,6 +204,7 @@ impl AgentsView {
                             }))
                     })
                     .child(div().flex_none().pt(px(2.)).size(px(16.)).child(mark))
+                    .child(ui::machine_icon(&m.name, 16., t.dim))
                     .child(
                         div()
                             .flex_1()
@@ -596,7 +597,12 @@ impl AgentsView {
                 let chosen = self.chosen(cx);
                 let word = self.go_text(&chosen, cx);
                 // (it gives way before Cancel does)
-                let go = ui::primary_btn(t, "ag-go", 30.).flex_shrink(1.).min_w_0().child(ui::line(word));
+                let go = ui::primary_btn(t, "ag-go", 30.)
+                    .flex_shrink(1.)
+                    .min_w_0()
+                    .aria_label(word.clone())
+                    .tooltip(ui::tip_text(word.clone()))
+                    .child(ui::line(word));
                 let go = if chosen.is_empty() {
                     go.opacity(ui::OFF).cursor_default()
                 } else {

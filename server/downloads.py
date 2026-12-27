@@ -13,6 +13,8 @@ server. Standard library only.
 """
 import argparse
 import functools
+import os
+import socket
 import socketserver
 import sys
 import threading
@@ -51,7 +53,11 @@ class Handler(SimpleHTTPRequestHandler):
 
 
 class Server(ThreadingHTTPServer):
+    allow_reuse_address = os.name != 'nt'
+
     def server_bind(self):  # without the name lookup, as in server.py
+        if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         socketserver.TCPServer.server_bind(self)
         self.server_name, self.server_port = self.server_address[:2]
 

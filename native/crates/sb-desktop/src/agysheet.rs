@@ -116,7 +116,7 @@ impl NewSheet {
         let app = self.app.read(cx);
         // Codex with no account yet is offered too: the sheet says what each computer lacks.
         let account = app.accounts().iter().any(|a| a.agent == Agent::Codex);
-        let there = |s: &sb_core::setup::ApiSetup| s.version.is_some() || s.slow();
+        let there = |s: &sb_core::setup::ApiSetup| s.version.is_some() || s.slow() || s.action.is_some();
         let mut setups = app.snap.machines.iter().filter_map(|m| m.agent_setup.as_ref()?.get("codex"));
         let codex = account || self.codex_bare || setups.any(there);
         if !Agent::ACP.iter().any(|a| app.snap.acp_on(*a)) && (account || !codex) {
@@ -144,6 +144,7 @@ impl NewSheet {
             };
             row.child(
                 ui::seg_btn(t, gpui::SharedString::from(format!("nw-agent-{name}")), on, false)
+                    .aria_label(name)
                     .child(au::outline_mark(t, a, 14., if on { t.ink } else { t.dim }))
                     .child(name)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_agent(a, cx))),

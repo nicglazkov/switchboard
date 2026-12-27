@@ -791,6 +791,65 @@ class AddUpTest(unittest.TestCase):
                 got = self.app.job('server', jid)
                 self.assertEqual((got['error'].startswith('Your message'), got['maybe_sent']), (self.say in asks, True))
 
+    def test_three_waiters_share_an_hour_of_checks(self):
+        self.start()
+        app, calls = self.app, []
+        app.poll_every = 3
+        app.busy = lambda *args: calls.append(args) or {'live': True}
+        app.clock = lambda: now
+        for now in range(0, 3600, 60):
+            for jid in ('a', 'b', 'c'):
+                app._waiting_busy('desk', SID, jid, 0, 'busy')
+        self.assertEqual(len(calls), 60)
+        app._waiting_busy('desk', SID, 'a', 1, 'busy')
+        self.assertEqual(len(calls), 61)
+
+    def test_waiting_busy_never_caches_unknown_or_shares_all_clear(self):
+        self.start()
+        app, calls = self.app, []
+        app.poll_every = 3
+        app.clock = lambda: 100
+        # 1. An unknown (unreachable) busy answer must not be cached for later waiters.
+        answers = [
+            {'live': True, 'unknown': True, 'summary': 'offline'},
+            {'live': True, 'summary': 'still replying'},
+        ]
+        app.busy = lambda *args: calls.append(args) or answers.pop(0)
+        r1 = app._waiting_busy('desk', SID, 'a', 0, 'busy')
+        r2 = app._waiting_busy('desk', SID, 'b', 0, 'busy')
+        self.assertTrue(r1.get('unknown'))
+        self.assertFalse(r2.get('unknown'))
+        self.assertEqual(len(calls), 2)
+
+        # 2. A follower joining an in-flight check that returns all-clear must re-check
+        # rather than letting two waiting jobs proceed on one all-clear.
+        app._busy_checks.clear()
+        calls.clear()
+        entered, release = threading.Event(), threading.Event()
+
+        def slow_busy(*args):
+            calls.append(args)
+            if len(calls) == 1:
+                entered.set()
+                release.wait(2)
+                return {'live': False}
+            return {'live': True, 'summary': 'first waiter started'}
+
+        app.busy = slow_busy
+        out = {}
+        t1 = threading.Thread(target=lambda: out.setdefault('a', app._waiting_busy('desk', SID, 'a', 0, 'busy')))
+        t1.start()
+        self.assertTrue(entered.wait(2))
+        t2 = threading.Thread(target=lambda: out.setdefault('b', app._waiting_busy('desk', SID, 'b', 0, 'busy')))
+        t2.start()
+        time.sleep(0.05)
+        release.set()
+        t1.join(2)
+        t2.join(2)
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(out['a']['live'])
+        self.assertTrue(out['b']['live'])
+
     def test_a_wait_writes_to_its_job_only_under_the_lock(self):
         self.start()
         app, seen = self.app, []
@@ -1049,6 +1108,7 @@ class WaitChecksTest(unittest.TestCase):
         a, b = self.order(), self.order('fresh')
         self.wait(self.app, a), self.wait(self.app, b)
         self.assertLessEqual(self.count('list'), 70)
+        self.assertLessEqual(self.count('busy'), 70)
 
     def test_it_goes_a_few_seconds_after_the_reply_ends(self):
         def ends():
@@ -1177,12 +1237,40 @@ class SshWordsTest(unittest.TestCase):
             self.assertTrue(fleet.ssh_midway(msg), msg)
 
     def test_an_exit_that_is_not_sshs_own_is_from_the_helper_there(self):
-        for code, err, maybe in ((1, 'Traceback: boom', True), (137, '', True), (-9, '', True), (255, 'client_loop: Broken pipe', True),
-                                 (255, 'ssh: connect to host x port 22: No route to host', False), (127, 'python3: command not found', False)):
-            with self.subTest(code=code, err=err), mock.patch.object(fleet.subprocess, 'run', lambda *a, **k: mock.Mock(
-                    stdout='', stderr=err, returncode=code)), self.assertRaises(OSError) as e:
+        cases = (
+            # OpenSSH 8.2 wording (surely never arrived)
+            (255, 'OpenSSH_8.2p1 Ubuntu-4ubuntu0.11\ndebug1: Connecting to x [10.0.0.2] port 22.\nssh: connect to host x port 22: No route to host\n', '', False),
+            (255, 'OpenSSH_8.2p1\ndebug1: Connection established.\nkex_exchange_identification: Connection closed by remote host\n', '', False),
+            # OpenSSH 9.6 adds a final Connection closed line after kex failure (still surely never arrived)
+            (255, 'OpenSSH_9.6p1 Ubuntu-3ubuntu13\ndebug1: Connecting to x [10.0.0.2] port 22.\ndebug1: Connection established.\nkex_exchange_identification: Connection closed by remote host\nConnection closed by UNKNOWN port 65535\n', '', False),
+            # Dead shared ControlMaster connection (may have arrived)
+            (255, 'OpenSSH_9.6p1\ndebug1: auto-mux: Trying existing master\nmux_client_request_session: read from master failed: Broken pipe\n', '', True),
+            (255, 'OpenSSH_9.6p1\ndebug1: auto-mux: Trying existing master\nControl socket connect(/tmp/mux): Connection refused\n', 'ssh: connect to host fake port 22: No route to host', True),
+            # Remote exit 255 printing ssh-like words on remote stderr (remote stderr is ignored; -E log shows session ran)
+            (255, 'OpenSSH_9.6p1\ndebug1: Authentication succeeded (publickey).\ndebug1: Entering interactive session.\ndebug1: Exit status 255\n', 'ssh: connect to host inner port 22: No route to host', True),
+            # Remote exit 127 (command ran or remote shell failed after connecting; never treated as surely unsent)
+            (127, 'OpenSSH_9.6p1\ndebug1: Authentication succeeded (publickey).\ndebug1: Entering interactive session.\ndebug1: Exit status 127\n', 'python3: command not found', True),
+            # Ordinary helper errors / midway disconnects
+            (1, 'debug1: Entering interactive session.\ndebug1: Exit status 1\n', 'Traceback: boom', True),
+            (137, '', '', True),
+            (-9, '', '', True),
+            (255, 'client_loop: Broken pipe\n', '', True),
+        )
+        for code, ssh_log, stderr, maybe in cases:
+            seen_argv = []
+
+            def run(argv, *a, **k):
+                seen_argv.append(list(argv))
+                self.assertIn('-E', argv)
+                self.assertIn('LogLevel=VERBOSE', argv)
+                Path(argv[argv.index('-E') + 1]).write_text(ssh_log, encoding='utf-8')
+                return mock.Mock(stdout='', stderr=stderr, returncode=code)
+
+            with self.subTest(code=code, ssh_log=ssh_log[:40]), mock.patch.object(fleet.subprocess, 'run', run), \
+                    self.assertRaises(OSError) as e:
                 fleet.ssh_transport('me@x', {'verb': 'start'}, 5)
-            self.assertEqual(isinstance(e.exception, fleet.MaybeDelivered), maybe, (code, err))
+            self.assertEqual(isinstance(e.exception, fleet.MaybeDelivered), maybe, (code, ssh_log, stderr))
+            self.assertFalse(Path(seen_argv[0][seen_argv[0].index('-E') + 1]).exists(), 'temp -E log is removed')
 
 
 class QuietJobTest(unittest.TestCase):

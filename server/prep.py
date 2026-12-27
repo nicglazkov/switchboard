@@ -135,7 +135,7 @@ class Prep:
         if not inspect_folder:
             raise self.HttpError(400, 'Choose a project folder to inspect.')
 
-        req = {'verb': 'project_prep_plan', 'folder': inspect_folder}
+        req = {'verb': 'project_prep_plan', 'folder': inspect_folder, 'copy_plan': bool(copy_src)}
         need_accounts = body.get('need_accounts')
         if isinstance(need_accounts, list) and all(isinstance(x, str) for x in need_accounts):
             req['need_accounts'] = need_accounts[:16]
@@ -176,6 +176,31 @@ class Prep:
             'note': 'These commands can run project scripts and change files outside this folder.',
         }
 
+    def _call_raw(self, machine, req, timeout=360):
+        """Call the helper without stripping structured ok=False replies (such as need=replan or step results)."""
+        fleet = getattr(self.app, 'fleet', None)
+        if fleet is not None and callable(getattr(fleet, 'call', None)):
+            try:
+                return fleet.call(machine, req, timeout)
+            except Exception as e:
+                if hasattr(e, 'maybe_delivered'):
+                    err = self.HttpError(502, str(e))
+                    err.maybe_delivered = bool(e.maybe_delivered)
+                    raise err from e
+                raise
+        return self.app._call(machine, req, timeout=timeout)
+
+    def _kept_folder_error(self, label, run_folder, snap_id=None):
+        err = self.HttpError(
+            502,
+            f'{label} stopped answering while preparation was running in {run_folder}. '
+            f'The copied folder was kept so nothing is removed under a running command. '
+            f'Check {label} before trying again.',
+            {'kept_folder': run_folder, **({'snap_id': snap_id} if snap_id else {})},
+        )
+        err.maybe_delivered = True
+        return err
+
     def run(self, body):
         """Run ONLY the exact commands the person reviewed and approved for this plan_hash."""
         if body.get('approved') is not True:
@@ -199,49 +224,109 @@ class Prep:
         if not self._has_feature(machine):
             raise self.HttpError(400, f'Update Switchboard on {label} to prepare projects automatically.')
 
+        copy_from = body.get('copy_from')
+        src_copy = None
+        if copy_from is not None:
+            if not isinstance(copy_from, dict):
+                raise self.HttpError(400, 'copy_from must be an object with machine and folder')
+            src_m = self.app._machine(copy_from.get('machine'))
+            src_f = copy_from.get('folder')
+            if src_m == machine:
+                raise self.HttpError(400, 'Choose a different computer to copy from.')
+            if not isinstance(src_f, str) or not src_f.strip():
+                raise self.HttpError(400, 'copy_from.folder is required')
+            for name in (src_m, machine):
+                if 'prep_copy' not in (self._state(name).get('features') or ()):
+                    raise self.HttpError(409, f'Update Switchboard on {self._label(name)} before copying and preparing.')
+            ws = getattr(getattr(self.app, 'feat', None), 'workspace', None)
+            if ws is None:
+                raise self.HttpError(409, 'Copying a project before preparing is not available on this server.')
+            src_copy = (ws, src_m, src_f.strip())
+
         rkey = (machine, folder)
         with self.lock:
             if rkey in self._running:
                 raise self.HttpError(409, 'Preparation is already running for this folder.')
             self._running.add(rkey)
+        work = None
+        run_folder = folder
         try:
+            if src_copy is not None:
+                ws, src_m, src_f = src_copy
+                work = ws.transfer(None, src_m, machine, {'folder': src_f}, None)
+                run_folder = work['folder']
             req = {
                 'verb': 'project_prep_run',
-                'folder': folder,
+                'folder': run_folder,
+                'copy_plan': bool(src_copy),
                 'plan_hash': plan_hash,
                 'approved_commands': approved_commands,
             }
             if isinstance(body.get('timeout_s'), (int, float)) and not isinstance(body.get('timeout_s'), bool):
                 req['timeout_s'] = body['timeout_s']
-            res = self.app._call(machine, req, timeout=360)
+            res = self._call_raw(machine, req, timeout=360)
+        except Exception as e:
+            if work is not None and src_copy is not None:
+                refused_before_run = (
+                    isinstance(e, self.HttpError)
+                    and e.code < 500
+                    and not getattr(e, 'maybe_delivered', False)
+                )
+                if refused_before_run:
+                    src_copy[0].rollback(machine, work.get('snap_id'))
+                    raise
+                raise self._kept_folder_error(label, run_folder, work.get('snap_id')) from e
+            raise
         finally:
             with self.lock:
                 self._running.discard(rkey)
 
         if not isinstance(res, dict):
+            if work is not None and src_copy is not None:
+                raise self._kept_folder_error(label, run_folder, work.get('snap_id'))
             raise self.HttpError(502, f'Unexpected reply from {label}.')
         if res.get('need') == 'replan':
+            if work is not None and src_copy is not None:
+                src_copy[0].rollback(machine, work.get('snap_id'))
             raise self.HttpError(409, res.get('error') or 'Setup files changed. Review the updated commands first.', {
                 'need': 'replan', 'plan': res.get('plan'),
             })
         if not res.get('ok'):
+            results = res.get('results') or []
+            timed_out = any(
+                isinstance(r, dict) and r.get('exit_code') is None and 'timed out' in str(r.get('output') or '').lower()
+                for r in results
+            ) or 'timed out' in str(res.get('error') or '').lower()
+            if work is not None and src_copy is not None:
+                if timed_out:
+                    msg = (
+                        f"{res.get('error') or 'Preparation timed out.'} "
+                        f'The copied folder ({run_folder}) was kept so nothing is removed under a running command. '
+                        f'Check {label} before trying again.'
+                    )
+                    extra = {
+                        'results': results, 'plan_hash': plan_hash, 'kept_folder': run_folder,
+                        **({'snap_id': work.get('snap_id')} if work.get('snap_id') else {}),
+                    }
+                    raise self.HttpError(400, msg, extra)
+                src_copy[0].rollback(machine, work.get('snap_id'))
             raise self.HttpError(400, res.get('error') or 'Preparation failed.', {
-                'results': res.get('results') or [], 'plan_hash': plan_hash,
+                'results': results, 'plan_hash': plan_hash,
             })
 
         ready_at = res.get('ready_at') or self.app.clock()
         with self.lock:
             if self.mem.open():
-                self.ready_map[self._ready_key(machine, folder)] = {
+                self.ready_map[self._ready_key(machine, run_folder)] = {
                     'plan_hash': plan_hash,
                     'at': ready_at,
                 }
                 self._save_ready()
-        return {
+        out = {
             'ok': True,
             'machine': machine,
             'label': label,
-            'folder': folder,
+            'folder': run_folder,
             'ready': True,
             'ready_at': ready_at,
             'plan_hash': plan_hash,
@@ -250,3 +335,8 @@ class Prep:
             'missing_tools': res.get('missing_tools') or [],
             'missing_accounts': res.get('missing_accounts') or [],
         }
+        if work is not None and src_copy is not None:
+            out['copied_from'] = {'machine': src_copy[1], 'label': self._label(src_copy[1]), 'folder': src_copy[2]}
+            out['snap_id'] = work.get('snap_id')
+            out['excluded_secrets'] = work.get('excluded_secrets') or []
+        return out

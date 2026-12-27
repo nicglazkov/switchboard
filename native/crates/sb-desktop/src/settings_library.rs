@@ -976,10 +976,12 @@ impl SettingsView {
                                     .text_color(t.dim),
                             ),
                     )
-                    .child(ui::icon_btn(t, id, "x", 26.).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        close(this, cx);
-                        cx.notify();
-                    }))),
+                    .child(ui::icon_btn(t, id, "x", 26.).aria_label(format!("Close {title}")).on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            close(this, cx);
+                            cx.notify();
+                        },
+                    ))),
             )
     }
 
@@ -1005,7 +1007,10 @@ impl SettingsView {
                     .border_1()
                     .border_color(if on { t.accent.alpha(0.6) } else { t.line })
                     .child(ui::machine_icon(&m.name, 14., if on { t.ink } else { t.dim }))
-                    .child(m.label.clone())
+                    .max_w_full()
+                    .aria_label(m.label.clone())
+                    .tooltip(ui::tip_text(m.label.clone()))
+                    .child(ui::line(m.label.clone()))
                     .when(off, |d| d.child(div().text_color(t.faint).child("offline")))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if !off {

@@ -122,6 +122,12 @@ else
   BX_TL="+" BX_TR="+" BX_BL="+" BX_BR="+" BX_H="-" BX_V="|"
 fi
 
+# The updater hands its lock over under any number, 4 too: it moves to 9 before 4 is used (see take_lock).
+case "${SWITCHBOARD_LOCK_FD:-}" in
+  ''|9|*[!0-9]*) ;;
+  *) eval "exec 9>&$SWITCHBOARD_LOCK_FD $SWITCHBOARD_LOCK_FD>&-"; SWITCHBOARD_LOCK_FD=9 ;;
+esac
+exec 4>&2  # original stderr, so on_exit still prints if a signal hits during a 2>/dev/null command
 if [ "$FANCY" = 1 ]; then
   exec 3>&1  # the terminal, while a step's own output goes to the log
   NCOL=$(tput colors 2>/dev/null || true)
@@ -172,7 +178,7 @@ spin_start() {  # $1 = what the step is doing
   [ "${#label}" -gt "$max" ] && label="${label:0:$((max - 3))}..."
   cursor off
   (
-    exec 9>&-  # (see one_at_a_time)
+    exec 9>&- 4>&-  # (see one_at_a_time)
     trap 'exit 0' TERM
     i=0
     while :; do
@@ -221,6 +227,7 @@ CUR="" DIE_MSG="" STEP_N=0 STEP_TOTAL=0 T0=0 LOG_MARK=0
 # update leaves the server that was working, not the new files with nothing running.
 # SWAPPED: 0 nothing to go back to, 1 the new server hasn't answered, 2 it has, and what was kept is being removed.
 SWAPPED=0 STOPPED=0 WAS_UP=0 PUT_BACK=0 SAID_BACK=0 PY_NEW=0 WENT_OFF="" BY_HAND_WAS=0 UNIT_BACK=0 IN_PLACE=0 RESTART=0 FINISHED=0
+UNDO_DONE=0 UNDO_DID=0 UNDO_LEFT=""
 # What named the ports before this install moved them (ports_aside), and what the environment said of them.
 PORTS_OLD="$SHARE/run/ports-was"
 ENV_PORT="${SWITCHBOARD_PORT:-}" ENV_DL_PORT="${SWITCHBOARD_DOWNLOADS_PORT:-}" ENV_HUB_PORT="${SWITCHBOARD_HUB_PORT:-}"
@@ -356,15 +363,100 @@ keep_new() {
   rm -rf "$SHARE/app.gone" "$SHARE/app.old" "$BIN/switchboard-hub.old" "$HUB_UNIT.old" "$SHARE/python.old" "$SHARE"/app.bad* "$SHARE"/python.bad*
   SWAPPED=0
 }
+is_our_ctl() { [ -f "$1" ] && [ ! -L "$1" ] && head -n 5 "$1" 2>/dev/null | grep -q 'Switchboard server on this machine'; }
+undo_rm() {
+  local p="$1"
+  [ -e "$p" ] || [ -L "$p" ] || return 0
+  UNDO_DID=1
+  rm -rf "$p" 2>/dev/null || true
+  if [ -e "$p" ] || [ -L "$p" ]; then
+    UNDO_LEFT="$UNDO_LEFT${UNDO_LEFT:+$'\n'}$(tilde "$p")"
+  fi
+}
+# Stopped during a first install (#623): stop and remove only what this run put in place.
+# Anything that was already here (settings, data, keys, node.json, a non-Switchboard file) stays untouched.
+undo_first_install() {
+  local f svc_gone=0
+  UNDO_DONE=1
+  IN_PLACE=0
+  if [ "$STOPPED" = 1 ] && [ -x "$BIN/switchboard" ] && is_our_ctl "$BIN/switchboard"; then
+    "$BIN/switchboard" stop >/dev/null 2>&1 || true
+  fi
+  for f in $SVC_FILES; do
+    rm -f "$SVC_DIR/$f.new" 2>/dev/null || true
+    case " ${SVC_WAS:-} " in *" $f "*) continue ;; esac
+    [ -e "$SVC_DIR/$f" ] || [ -L "$SVC_DIR/$f" ] || continue
+    UNDO_DID=1
+    if [ "$OSN" = mac ]; then
+      launchctl bootout "gui/$(id -u)/${f%.plist}" >/dev/null 2>&1 || true
+    else
+      unit_off "${f%.service}" >/dev/null 2>&1 || true
+      svc_gone=1
+    fi
+    rm -f "$SVC_DIR/$f" 2>/dev/null || true
+    if [ -e "$SVC_DIR/$f" ] || [ -L "$SVC_DIR/$f" ]; then
+      UNDO_LEFT="$UNDO_LEFT${UNDO_LEFT:+$'\n'}$(tilde "$SVC_DIR/$f")"
+    fi
+  done
+  [ "$svc_gone" = 0 ] || systemctl --user daemon-reload >/dev/null 2>&1 || true
+  if [ "${NODE_WAS:-1}" = 0 ] && [ -x "$BIN/switchboard-node" ] && node_hub_is_here; then
+    UNDO_DID=1
+    "$BIN/switchboard-node" uninstall >/dev/null 2>&1 || true
+  fi
+  for f in "$SHARE/app.new" "$SHARE/python.new" "$BIN/switchboard.new" "$BIN/switchboard-hub.new" "$SHARE/env.new" \
+           "$SHARE/downloads/node.new" "$SHARE/downloads/python.new" "$SHARE/downloads/python.tmp"; do
+    undo_rm "$f"
+  done
+  undo_rm "$APP"
+  [ "${PY_WAS:-1}" = 1 ] || undo_rm "$SHARE/python"
+  [ "${DL_WAS:-1}" = 1 ] || undo_rm "$SHARE/downloads"
+  for f in $WENT_OFF; do
+    if [ -f "$SVC_OFF/$f" ] && ! mv -f "$SVC_OFF/$f" "$SVC_DIR/$f"; then
+      RUN_WAS=1
+      UNDO_LEFT="$UNDO_LEFT${UNDO_LEFT:+$'\n'}$(tilde "$SVC_OFF/$f")"
+    fi
+  done
+  [ "${RUN_WAS:-1}" = 1 ] || undo_rm "$SHARE/run"
+  [ "${ENV_WAS:-1}" = 1 ] || undo_rm "$SHARE/env"
+  [ "${BY_HAND_WAS:-1}" = 1 ] || undo_rm "$BY_HAND"
+  [ "${PORTS_JSON_WAS:-1}" = 1 ] || undo_rm "$CFG/ports.json"
+  [ "${BIN_HUB_WAS:-1}" = 1 ] || undo_rm "$BIN/switchboard-hub"
+  if [ "$CTL_ASIDE" = 1 ] && { [ -e "$BIN/switchboard-before" ] || [ -L "$BIN/switchboard-before" ]; }; then
+    UNDO_DID=1
+    mv -f "$BIN/switchboard-before" "$BIN/switchboard" 2>/dev/null || \
+      UNDO_LEFT="$UNDO_LEFT${UNDO_LEFT:+$'\n'}$(tilde "$BIN/switchboard")"
+  elif [ "${BIN_SB_WAS:-1}" = 0 ] && { [ -e "$BIN/switchboard" ] || [ -L "$BIN/switchboard" ]; }; then
+    if is_our_ctl "$BIN/switchboard"; then
+      undo_rm "$BIN/switchboard"
+    else
+      UNDO_DID=1
+      UNDO_LEFT="$UNDO_LEFT${UNDO_LEFT:+$'\n'}$(tilde "$BIN/switchboard") (not Switchboard's, left as it is)"
+    fi
+  fi
+  if [ "$OSN" = mac ] && [ "${LA_LOGS_WAS:-1}" = 0 ]; then
+    undo_rm "$HOME/Library/Logs/Switchboard"
+  fi
+  [ "$UNDO_DID" = 0 ] || clean_apple_pycache >/dev/null 2>&1 || true
+  if [ "${LOGS_WAS:-1}" = 0 ] && [ "$FANCY" = 0 ]; then
+    rm -rf "$SHARE/logs" 2>/dev/null || true
+  fi
+  if [ "${LOCK_HELD:-0}" = 1 ]; then
+    [ "${LOCK_WAS:-1}" = 1 ] || rm -f "$SHARE/install.lock" 2>/dev/null || true
+    [ "${SHARE_WAS:-1}" = 1 ] || rmdir "$SHARE" 2>/dev/null || true
+    exec 9>&- 2>/dev/null || true
+  fi
+  [ "${BIN_WAS:-1}" = 1 ] || rmdir "$BIN" 2>/dev/null || true
+  [ "${CFG_WAS:-1}" = 1 ] || rmdir "$CFG" 2>/dev/null || true
+}
 # Starts the parts. launchd refuses one that was told to stop and isn't gone yet, for longer than `start` waits.
 start_parts() {
   local said rc=0
-  if [ "$OSN" != mac ]; then "$BIN/switchboard" start 9>&-; return; fi
-  said=$("$BIN/switchboard" start 2>&1 9>&-) || rc=$?
+  if [ "$OSN" != mac ]; then "$BIN/switchboard" start 9>&- 4>&-; return; fi
+  said=$("$BIN/switchboard" start 2>&1 9>&- 4>&-) || rc=$?
   case "$said" in
     *"could not start"*)
       rc=0
-      said=$("$BIN/switchboard" start --missing 2>&1 9>&-) || rc=$?
+      said=$("$BIN/switchboard" start --missing 2>&1 9>&- 4>&-) || rc=$?
       [ -z "$said" ] || printf '%s\n' "$said" >&2
       return "$rc" ;;
     *)
@@ -384,6 +476,17 @@ now_here() {
       printf '%s' "$BACK_NOTE"
     fi
   elif [ "$PUT_BACK" = 2 ]; then printf '%s' "$NOT_BACK_NOTE"
+  elif [ "$UNDO_DONE" = 1 ]; then
+    if [ -n "$UNDO_LEFT" ]; then
+      local list; list=$(printf '%s' "$UNDO_LEFT" | tr '\n' ',' | sed 's/,/, /g')
+      if [ -x "$BIN/switchboard" ] && is_our_ctl "$BIN/switchboard"; then
+        printf 'Some files could not be removed: %s. To remove them, run: ~/.local/bin/switchboard uninstall' "$list"
+      else
+        printf 'Some files could not be removed: %s. Remove them yourself (for example with rm -rf).' "$list"
+      fi
+    elif [ "$UNDO_DID" = 1 ]; then
+      printf 'What this install put in place was removed.'
+    fi
   elif [ "$IN_PLACE" = 0 ]; then :
   elif [ "$NO_START" = 1 ]; then printf 'The new version is in place.'
   else printf 'The new server is in place and runs.'; fi
@@ -422,16 +525,27 @@ on_exit() {  # $1 = the exit code
   local rc=$1 note=""
   set +e  # (printing may fail)
   if [ "$FINISHED" = 0 ]; then
-    if [ "$SWAPPED" = 1 ]; then put_back; [ "$rc" != 0 ] || rc=1
-    elif [ "$SWAPPED" = 2 ]; then to_the_end keep_new; fi
-    [ "$RESTART" = 0 ] || to_the_end start_again
+    if [ "$UNINSTALL" = 0 ] && [ "${HERE_BEFORE:-1}" = 0 ] && { [ "$rc" = 129 ] || [ "$rc" = 130 ] || [ "$rc" = 143 ]; }; then
+      to_the_end undo_first_install
+    else
+      if [ "$SWAPPED" = 1 ]; then put_back; [ "$rc" != 0 ] || rc=1
+      elif [ "$SWAPPED" = 2 ]; then to_the_end keep_new; fi
+      [ "$RESTART" = 0 ] || to_the_end start_again
+    fi
     [ "$rc" = 0 ] || note=$(now_here)
   fi
   [ "$PY_NEW" = 0 ] || rm -rf "$SHARE/python.new"
   [ -z "${PY_TMP:-}" ] || rm -rf "$PY_TMP"
+  if [ "$FINISHED" = 0 ] && [ "$UNDO_DONE" = 0 ] && [ "$rc" != 0 ] && [ "${HERE_BEFORE:-1}" = 0 ] && [ ! -d "$APP" ] && [ ! -d "$SHARE/app.old" ]; then
+    if [ "${LOCK_HELD:-0}" = 1 ]; then
+      [ "${LOCK_WAS:-1}" = 1 ] || rm -f "$SHARE/install.lock" 2>/dev/null || true
+      [ "${SHARE_WAS:-1}" = 1 ] || rmdir "$SHARE" 2>/dev/null || true
+      exec 9>&- 2>/dev/null || true
+    fi
+  fi
   if [ "$FANCY" = 0 ]; then
     # (a step that stopped by itself, not through die, which says this in its own line)
-    [ -z "$note" ] || printf 'install-server.sh: stopped before it finished. %s\n' "$note" >&2
+    [ -z "$note" ] || printf 'install-server.sh: stopped before it finished. %s\n' "$note" >&4
     exit "$rc"
   fi
   spin_stop
@@ -458,25 +572,55 @@ trap 'caught 130' INT
 trap 'caught 143' TERM
 trap : PIPE  # (a print that fails is an error like any other; what this starts gets the usual one)
 
-# One install at a time, by hand or by an update (selfupdate.py, which takes this lock first and hands it over here). It
-# is held by file 9, so the system frees it when this script is gone, however it ended. What it starts and leaves
-# running must not keep it: that gets 9>&-. The file itself stays. Macs have no flock command, but they have Perl.
-one_at_a_time() {
-  local rc=0 why="" fd="${SWITCHBOARD_LOCK_FD:-}"
+# Whether they were there before: a first install that stops takes away only what it made itself (#623).
+SHARE_WAS=0; [ -d "$SHARE" ] && SHARE_WAS=1
+LOCK_WAS=0; [ -e "$SHARE/install.lock" ] && LOCK_WAS=1
+LOCK_HELD=0  # (1 once this script has the lock: nobody else's is removed)
+lock_same_inode() {  # true when open fd 9 is still the live file at $1 (a lock on a deleted file never counts, #557)
+  if command -v perl >/dev/null 2>&1; then
+    perl -e 'my @a = stat(STDIN); my @b = stat($ARGV[0]); exit((@a && @b && $a[0] == $b[0] && $a[1] == $b[1]) ? 0 : 1)' "$1" <&9 2>/dev/null
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os, sys; a = os.fstat(0); b = os.stat(sys.argv[1]); sys.exit(0 if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino) else 1)' "$1" <&9 2>/dev/null
+  else
+    return 0
+  fi
+}
+
+# One install or uninstall at a time, by hand or by an update (selfupdate.py, which takes this lock first and hands it
+# over here). Held by file 9, so the system frees it when this script is gone, however it ended. What it starts and
+# leaves running must not keep it: that gets 9>&-. After locking we check that fd 9 is still the file on disk (#557).
+take_lock() {
+  local rc=0 why="" fd="${SWITCHBOARD_LOCK_FD:-}" tries=0
   unset SWITCHBOARD_LOCK_FD
-  case "$fd" in
-    9) ;;
-    ''|*[!0-9]*) if ! { mkdir -p "$SHARE" && : >>"$SHARE/install.lock"; } 2>/dev/null; then
-        die "could not write in $(tilde "$SHARE"), so nothing was changed. Check that the disk isn't full and that the folder is yours."
-      fi
-      exec 9>>"$SHARE/install.lock" ;;
-    *) eval "exec 9>&$fd $fd>&-" ;;
-  esac
-  # (1 is only "somebody has it". A computer that can't lock files at all still gets its server.)
-  if command -v flock >/dev/null; then why=$(flock -n 9 2>&1) || rc=$?
-  else why=$(perl -MErrno=EWOULDBLOCK -e 'open(F, ">&=9") && flock(F, 6) and exit 0; exit 1 if $! == EWOULDBLOCK; print "$!"; exit 2' 2>&1) || rc=$?; fi
-  [ "$rc" != 1 ] || die "An update is already running on this computer. If it never ends, restart the home computer."
-  [ "$rc" = 0 ] || say "This computer could not lock a file (${why:-error $rc}). Don't start another install or update until this one ends."
+  while [ "$tries" -lt 5 ]; do
+    tries=$((tries + 1))
+    rc=0; why=""
+    case "$fd" in
+      9) ;;
+      ''|*[!0-9]*) if ! { mkdir -p "$SHARE" && : >>"$SHARE/install.lock"; } 2>/dev/null; then
+          die "could not write in $(tilde "$SHARE"), so nothing was changed. Check that the disk isn't full and that the folder is yours."
+        fi
+        exec 9>>"$SHARE/install.lock" ;;
+    esac
+    # (1 is only "somebody has it". A computer that can't lock files at all still gets its server.)
+    if command -v flock >/dev/null; then why=$(flock -n 9 2>&1) || rc=$?
+    else why=$(perl -MErrno=EWOULDBLOCK -e 'open(F, ">&=9") && flock(F, 6) and exit 0; exit 1 if $! == EWOULDBLOCK; print "$!"; exit 2' 2>&1) || rc=$?; fi
+    [ "$rc" != 1 ] || die "An update is already running on this computer. If it never ends, restart the home computer."
+    if [ "$rc" != 0 ]; then
+      say "This computer could not lock a file (${why:-error $rc}). Don't start another install or update until this one ends."
+      return 0
+    fi
+    if lock_same_inode "$SHARE/install.lock"; then
+      LOCK_HELD=1
+      return 0
+    fi
+    exec 9>&-
+    fd=""
+  done
+  die "An update is already running on this computer. If it never ends, restart the home computer."
+}
+
+one_at_a_time() {
   # An install that was killed left the old server in app.old. It goes back first: nobody knows if the new one works.
   [ -d "$SHARE/app.old" ] || [ -d "$PORTS_OLD" ] || return 0
   # It is started too, so that it runs if this install ends before it has stopped anything itself.
@@ -528,7 +672,38 @@ fi
 HUB_UNIT="$HOME/.config/systemd/user/switchboard-hub.service"
 [ "$OSN" != mac ] || HUB_UNIT="$HOME/Library/LaunchAgents/com.switchboard.hub.plist"
 
-[ "$UNINSTALL" = 1 ] || one_at_a_time
+# Never arm undo before acquiring the lock and taking the complete snapshot.
+[ "$UNINSTALL" = 1 ] || take_lock
+CTL_ASIDE=0
+# Snapshot what existed before a first install changes anything (#623).
+HERE_BEFORE=1
+BIN_WAS=0; [ -d "$BIN" ] && BIN_WAS=1
+BIN_SB_WAS=0; { [ -e "$BIN/switchboard" ] || [ -L "$BIN/switchboard" ]; } && BIN_SB_WAS=1
+BIN_HUB_WAS=0; { [ -e "$BIN/switchboard-hub" ] || [ -L "$BIN/switchboard-hub" ]; } && BIN_HUB_WAS=1
+PY_WAS=0; [ -e "$SHARE/python" ] && PY_WAS=1
+ENV_WAS=0; [ -e "$SHARE/env" ] && ENV_WAS=1
+DL_WAS=0; [ -e "$SHARE/downloads" ] && DL_WAS=1
+RUN_WAS=0; [ -e "$SHARE/run" ] && RUN_WAS=1
+LOGS_WAS=0; [ -e "$SHARE/logs" ] && LOGS_WAS=1
+LA_LOGS_WAS=0; [ -e "$HOME/Library/Logs/Switchboard" ] && LA_LOGS_WAS=1
+CFG_WAS=0; [ -d "$CFG" ] && CFG_WAS=1
+PORTS_JSON_WAS=0; [ -e "$CFG/ports.json" ] && PORTS_JSON_WAS=1
+NODE_WAS=0; [ -e "${SWITCHBOARD_NODE_CONFIG:-$CFG/node.json}" ] && NODE_WAS=1
+SVC_WAS=""
+for _f in $SVC_FILES; do
+  if [ -e "$SVC_DIR/$_f" ] || [ -L "$SVC_DIR/$_f" ]; then SVC_WAS="$SVC_WAS $_f"; fi
+done
+
+if [ "$UNINSTALL" = 0 ]; then
+  if [ ! -e "$APP" ] && [ ! -L "$APP" ] && [ ! -d "$SHARE/app.old" ]; then
+    # Outside our private tree these names may belong to another program.
+    for _f in "$BIN/switchboard.new" "$BIN/switchboard-hub.new" "$BIN/switchboard-hub.old"; do
+      if [ -e "$_f" ] || [ -L "$_f" ]; then die "Move $(tilde "$_f") somewhere safe before installing."; fi
+    done
+    HERE_BEFORE=0
+  fi
+  one_at_a_time
+fi
 
 if [ "$FANCY" = 1 ]; then
   mkdir -p "$(dirname "$LOGF")"
@@ -612,6 +787,7 @@ app_aside() {
     if [ -e "$new" ] || [ -L "$new" ]; then
       die "a program is at $(tilde "$old"), where the switchboard command goes, and $(tilde "$new") is taken. Move one of them, then run this again."
     fi
+    CTL_ASIDE=1
     mv "$old" "$new"
     say "A program that was at $(tilde "$old") is now $(tilde "$new")"
   elif is_app "$new"; then
@@ -633,17 +809,19 @@ app_aside() {
 uninstall() {
   stays
   local ctl="$BIN/switchboard"
-  if is_app "$ctl" || is_program "$ctl"; then ctl=""; fi  # (the app, its link or another program: not this server's to run or remove)
+  if ! is_our_ctl "$ctl"; then ctl=""; fi  # (the app, its link or another program: not this server's to run or remove)
   [ -n "$ctl" ] && [ -x "$ctl" ] && "$BIN/switchboard" stop >/dev/null 2>&1 || true
   drop_services
   rm -f "$SHARE/no-service"
   node_part
   # Switchboard's own Python goes too, unless the helper for Claude Code is still here and runs with it.
   [ -f "$HOME/.claude/switchboard/sb.py" ] || rm -rf "$SHARE/python" "$SHARE/python.old"
-  rm -rf "$APP" "$SHARE/app.old" "$SHARE/downloads" "$SHARE/run" "$SHARE/update" "$SHARE/env" "$SHARE/env.new" "$SHARE/uninstall" "$SHARE/install.lock" "$BIN/switchboard-hub" "$BIN/switchboard-hub.old" ${ctl:+"$ctl"}
+  rm -rf "$APP" "$SHARE/app.old" "$SHARE/downloads" "$SHARE/run" "$SHARE/update" "$SHARE/env" "$SHARE/env.new" "$SHARE/uninstall" "$BIN/switchboard-hub" "$BIN/switchboard-hub.old" ${ctl:+"$ctl"}
   # (what an update that was killed can leave)
   rm -rf "$SHARE/app.new" "$SHARE/app.gone" "$SHARE"/app.bad* "$SHARE"/python.bad* "$SHARE/python.new" "$BIN/switchboard-hub.new" "$BIN/switchboard-hub.old.new" "$BIN/switchboard.new"
   clean_apple_pycache
+  rm -f "$SHARE/install.lock"
+  exec 9>&-
 }
 clean_apple_pycache() {  # #680: remove only Switchboard's subfolders in Apple's Python cache
   local base="$HOME/Library/Caches/com.apple.python" h real sub d
@@ -682,6 +860,7 @@ drop_services() {
 }
 
 if [ "$UNINSTALL" = 1 ]; then
+  take_lock
   if [ "$FANCY" = 0 ]; then
     uninstall
     say "Switchboard is removed from this computer."
@@ -809,8 +988,7 @@ fi
 # program has one that is taken. That program is never stopped.
 ports_py() { "$PY" -B "$REPO/server/ports.py" "$@"; }
 # PORTS_WAS is what the Switchboard that is here uses, and PORTS_FILE what is kept for it, without the environment.
-PORTS_WAS="" PORTS_FILE="" TAKEN="" HERE_BEFORE=0
-[ ! -d "$APP" ] || HERE_BEFORE=1
+PORTS_WAS="" PORTS_FILE="" TAKEN=""
 ports_look() {  # sets PORTS, and TAKEN: a line for each that another program has
   local skip="" p
   PORTS_WAS=$(ports_py get | tr ' ' ',')
@@ -1070,6 +1248,14 @@ s_server() {
     say "Python in $PY_OWN"
   fi
   app_aside
+  if { [ -e "$BIN/switchboard" ] || [ -L "$BIN/switchboard" ]; } && ! is_our_ctl "$BIN/switchboard"; then
+    if [ -d "$BIN/switchboard" ] || [ -e "$BIN/switchboard-before" ] || [ -L "$BIN/switchboard-before" ]; then
+      die "Move $(tilde "$BIN/switchboard") somewhere safe before installing."
+    fi
+    CTL_ASIDE=1
+    mv "$BIN/switchboard" "$BIN/switchboard-before"
+    say "A program that was at $(tilde "$BIN/switchboard") is now $(tilde "$BIN/switchboard-before")"
+  fi
   # (each file a part or a repair needs is written beside its place and moved in, so a run that is killed leaves no half.
   # Two commands, not "a && b": set -e lets a failed a go by, and a full disk has to end the run.)
   install -m 755 "$HERE/switchboard" "$BIN/switchboard.new"
@@ -1083,7 +1269,7 @@ s_server() {
 
 # ---------------------------------------------------------------- the hub and the nodes
 build() {  # $1 = crate; prints the path of the binary it built
-  ( cd "$REPO/native" && "$CARGO" build --release --locked -q -p "$1" >&2 9>&- ) || return 1
+  ( cd "$REPO/native" && "$CARGO" build --release --locked -q -p "$1" >&2 9>&- 4>&- ) || return 1
   echo "$REPO/native/target/release/$2"
 }
 s_hub() {
@@ -1365,7 +1551,7 @@ s_start() {
 link_maybe() { [ "$NO_LINK" = 0 ] && [ "$NO_HUB" = 0 ] && [ "$NO_START" = 0 ] && [ ! -f "${SWITCHBOARD_NODE_CONFIG:-$CFG/node.json}" ]; }
 s_link() {
   local said rc=0
-  said=$("$BIN/switchboard" link --first 2>&1 9>&-) || rc=$?
+  said=$("$BIN/switchboard" link --first 2>&1 9>&- 4>&-) || rc=$?
   case "$rc" in
     0) say "This computer is linked to its own server, so its chats show on the board."
        detail "Linked to its own server, so its chats show on the board" ;;
@@ -1396,7 +1582,7 @@ s_keys() {
     warn "Keys only stays on. To open the ports: switchboard keys on"
   else
     RESTART=1  # (it stops the server and starts it: if this ends in between, on_exit starts it)
-    said=$("$BIN/switchboard" keys on 2>&1 9>&-) || rc=$?
+    said=$("$BIN/switchboard" keys on 2>&1 9>&- 4>&-) || rc=$?
     RESTART=0
   fi
   if [ "$rc" != 0 ]; then
@@ -1414,7 +1600,7 @@ s_keys() {
 # Only mint the offer once setup has finished choosing a relay.
 make_offer() {
   local rc=0
-  KEYS_CODE=$("$BIN/switchboard" code 2>&1 9>&-) || rc=$?
+  KEYS_CODE=$("$BIN/switchboard" code 2>&1 9>&- 4>&-) || rc=$?
   if [ "$rc" != 0 ]; then
     say "A code for the next computer could not be made:"
     printf '%s\n' "$KEYS_CODE" | sed 's/^/  /'
@@ -1437,7 +1623,7 @@ sets_maybe() { [ -n "$SETS" ]; }
 s_sets() {
   local said rc=0
   RESTART=1  # (as in s_keys)
-  said=$("$PY" "$APP/install/setup.py" --set "$SETS" 2>&1 9>&-) || rc=$?
+  said=$("$PY" "$APP/install/setup.py" --set "$SETS" 2>&1 9>&- 4>&-) || rc=$?
   RESTART=0
   printf '%s\n' "$said"
   if [ "$rc" = 0 ]; then detail "Set: $SETS"
@@ -1493,7 +1679,7 @@ fi
 # The install is done. Setup waits for answers, and another update may run meanwhile.
 keep_new
 FINISHED=1
-exec 9>&-
+exec 9>&- 4>&-
 
 # ---------------------------------------------------------------- first-run setup
 SETUP_RAN=0

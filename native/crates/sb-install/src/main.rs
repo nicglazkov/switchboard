@@ -86,10 +86,35 @@ fn make_setup(args: &[String]) -> Result<String, String> {
     Ok(format!("{out}: {size} bytes, {} files attached", list.len()))
 }
 
+fn decode_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for a in args {
+        match a.into_string() {
+            Ok(s) => out.push(s),
+            Err(_) => {
+                return Err(
+                    "An argument on the command line isn't valid text (Unicode). Check the command and try again."
+                        .into(),
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn main() {
-    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let os_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     #[cfg(windows)]
     platform::windows::attach_console();
+    let quiet = os_args.iter().any(|a| a == "--quiet" || a == "-q");
+    startup::begin(quiet);
+    let raw = match decode_args(os_args) {
+        Ok(v) => v,
+        Err(e) => {
+            startup::cannot_start(&e);
+            std::process::exit(2);
+        }
+    };
     if raw.first().map(String::as_str) == Some("--make-setup") {
         match make_setup(&raw[1..]) {
             Ok(said) => println!("{said}"),
@@ -117,7 +142,6 @@ fn main() {
         }
         return;
     }
-    startup::begin(raw.iter().any(|a| a == "--quiet" || a == "-q"));
     let mut args = match parse(raw.into_iter()) {
         Ok(a) => a,
         Err(e) => {
@@ -174,5 +198,14 @@ mod tests {
     fn make_setup_needs_files() {
         assert!(make_setup(&[]).is_err());
         assert!(make_setup(&["out.exe".into()]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_unicode_argument_returns_plain_error() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = std::ffi::OsString::from_vec(vec![b'-', b'-', 0xff]);
+        let err = decode_args(vec![std::ffi::OsString::from("--quiet"), bad]).unwrap_err();
+        assert!(err.contains("Unicode"), "{err}");
     }
 }

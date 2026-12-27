@@ -485,9 +485,11 @@ impl Render for LimitSwitch {
                                     .child("Pick another account to carry on. Nothing switches by itself."),
                             ),
                     )
-                    .child(ui::icon_btn(&t, "ls-x", "x", 24.).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.close(cx);
-                    }))),
+                    .child(ui::icon_btn(&t, "ls-x", "x", 24.).aria_label("Close account switcher").on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.close(cx);
+                        }),
+                    )),
             )
             .child(div().relative().child(body).child(ui::scrollbar(&self.scroll)))
             .child(

@@ -786,6 +786,7 @@ class WinRuleTest(ChatBase):
         self.sb.ACP_STOP_S = self.sb.ACP_CLOSE_S = -20
         with mock.patch.object(self.sb, '_win_windows', side_effect=OSError('no')), \
                 mock.patch.object(self.sb, '_win_started', lambda p, end=None: ended.append((p, end)) if end else self.at.get(p)), \
+                mock.patch.object(self.sb, '_acp_release', lambda f: f and f.close()), \
                 mock.patch.object(self.sb, 'acp_running', lambda sid: not ended), \
                 mock.patch.object(self.sb, 'acp_hold', lambda *a, **kw: open(self.sb._acp_file(sid, 'lock'), 'a+b') if ended else None):
             self.assertTrue(self.sb.acp_stop(self.sb.acp_get(sid)))
@@ -1488,6 +1489,23 @@ class BusyRecordTest(ChatBase):
                 self.assertEqual(self.sb.acp_set(sid, session='s-1')['session'], 's-1')
         self.assertEqual(self.sb.acp_get(sid)['session'], 's-1')
 
+    def test_unsent_note_is_written_before_message_is_taken(self):
+        sid = self.start('')
+        k = self.sb.AcpKeeper(sid, None)
+        p = self.sb._acp_dir(sid) / '001.msg'
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text('still here')
+        seen, log = [], self.sb._acp_file(sid, 'jsonl')
+        real_take = k.take
+
+        def take(path):
+            seen.append(log.read_text() if log.exists() else '')
+            return real_take(path)
+        with mock.patch.object(self.sb, '_acp_place', side_effect=OSError('gone')), mock.patch.object(k, 'take', take):
+            k.send(p, 'still here')
+        self.assertEqual(len(seen), 1)
+        self.assertIn('still here', seen[0], f'note missing before take: {seen[0]!r}')
+
     def test_a_write_that_is_refused_for_a_moment_is_made_again(self):
         sid = self.start('')
         real, f, n = self.sb._replace, self.sb._acp_file(sid, 'json'), []
@@ -1612,6 +1630,68 @@ class BusyRecordTest(ChatBase):
         for _ in range(3):
             self.row(sid)
         self.assertEqual(len(self.lines(sid)), 1)
+
+    def test_keeper_bounds_retries_after_starting_record_is_written(self):
+        self.here()
+        sid = self.start('')
+        self.sb._acp_post(sid, 'say', 'still waiting')
+        def fail(*args):
+            if fail.calls > 2:
+                self.fail('retry budget restarted')
+            fail.calls += 1
+            raise OSError('busy')
+        fail.calls = 0
+        clock = mock.Mock(wraps=time)
+        clock.monotonic.side_effect = lambda: 10.0 if fail.calls >= 2 else 0.0
+        with mock.patch.object(self.sb, '_acp_place', fail), mock.patch.object(self.sb, 'time', clock):
+            with self.assertRaisesRegex(OSError, 'busy'):
+                self.sb.acp_run_main(sid)
+
+    def test_a_starting_keeper_retries_a_busy_record_on_read_and_write(self):
+        self.here()
+        sid = self.start('')
+        real_read, real_set = self.sb._acp_read, self.sb.acp_set
+        reads, writes = [0], [0]
+
+        def busy_read(s):
+            reads[0] += 1
+            if reads[0] <= 2:
+                raise PermissionError(errno.EACCES, 'busy')
+            return real_read(s)
+
+        def busy_set(s, **fields):
+            if fields.get('status') == 'starting' and writes[0] < 1:
+                writes[0] += 1
+                raise PermissionError(errno.EACCES, 'busy')
+            return real_set(s, **fields)
+
+        with mock.patch.object(self.sb, '_acp_read', busy_read), mock.patch.object(self.sb, 'acp_set', busy_set), \
+                mock.patch.object(self.sb, 'ACP_IDLE_S', 0.1):
+            self.sb._acp_post(sid, 'say', 'after stop')
+            self.assertEqual(self.sb.acp_run_main(sid), 0)
+        self.assertGreaterEqual(reads[0], 3)
+        self.assertEqual(writes[0], 1)
+        self.assertIn('text: You wrote: after stop', self.lines(sid))
+
+    def test_windows_lock_is_unlocked_before_its_handle_is_closed(self):
+        events = []
+
+        class FakeFile:
+            def seek(self, pos):
+                events.append(('seek', pos))
+            def fileno(self):
+                return 7
+            def close(self):
+                events.append(('close',))
+
+        import types
+        fake_msvcrt = types.SimpleNamespace(
+            LK_UNLCK=0,
+            locking=lambda fd, mode, n: events.append(('locking', fd, mode, n)),
+        )
+        with mock.patch.object(self.sb, 'IS_WIN', True), mock.patch.dict(sys.modules, {'msvcrt': fake_msvcrt}):
+            self.sb._acp_release(FakeFile())
+        self.assertEqual(events, [('seek', 0), ('locking', 7, 0, 1), ('close',)])
 
 
 class TimesTest(ChatBase):

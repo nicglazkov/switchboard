@@ -75,8 +75,20 @@ class CleanPathsTest(unittest.TestCase):
         odd.mkdir()
         self.assertNotEqual(self.run_in_work('clean_paths; echo built', cwd=odd).stdout, 'built\n')
 
+    def test_android_cxx_paths_are_mapped(self):
+        result = self.run_in_work('clean_c_paths x86_64-linux-android; echo "$CXXFLAGS_x86_64_linux_android"')
+        self.assertIn('-ffile-prefix-map=', result.stdout)
+
 
 class EveryReleaseBuildTest(unittest.TestCase):
+    def test_native_dependencies_remap_release_folders(self):
+        for file in ('remote/linux-build.sh', 'remote/mac-build.sh', 'remote/mac-dmg.sh',
+                     'build-mobile-ios.sh', 'build-mobile-android.sh'):
+            script = (SCRIPTS / file).read_text()
+            build = re.search(r'^\s*cargo (?:build|ndk) ', script, re.M)
+            self.assertIsNotNone(build, file)
+            self.assertLess(script.index('clean_c_paths '), build.start())
+
     def test_every_build_people_download_uses_it(self):
         seen = 0
         for p in sorted([*SCRIPTS.glob('build-*.sh'), *(SCRIPTS / 'remote').glob('*-build.*'), SCRIPTS / 'remote/mac-dmg.sh']):

@@ -117,7 +117,7 @@ impl SettingsView {
                     this.phones.confirm = None;
                     cx.notify();
                 }));
-            div().flex().items_center().gap(px(6.)).child(no).child(yes).into_any_element()
+            div().flex().flex_wrap().items_center().gap(px(6.)).child(no).child(yes).into_any_element()
         } else {
             let id = p.id.clone();
             ui::ghost(t, SharedString::from(format!("st-ph-rm-{i}")), Some("Remove"), None)

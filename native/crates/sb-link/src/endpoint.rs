@@ -319,6 +319,8 @@ pub struct PathStatus {
     pub error: Option<String>,
     /// The other side said this device is not paired with it (any more).
     pub refused: bool,
+    /// Monotonic generation bumped on every newly established connection.
+    pub conn_id: u64,
 }
 
 fn path_of(conn: &Connection) -> (Option<PathKind>, Option<u64>, Option<SocketAddr>) {
@@ -677,6 +679,9 @@ impl LinkEndpoint {
             .or_default()
             .push(Live { conn: conn.clone(), since: unix_now() });
         self.touch(id);
+        if let (Some(PathKind::Direct), _, Some(at)) = path_of(&conn) {
+            self.called.lock().unwrap_or_else(|e| e.into_inner()).insert(id, at);
+        }
         while let Ok((send, recv)) = conn.accept_bi().await {
             // asked again at every stream: a device removed a moment ago gets nothing more
             if !self.gate.allows(&id.0) {
@@ -855,6 +860,7 @@ struct DialState {
     error: Option<String>,
     refused: bool,
     since: Option<u64>,
+    conn_id: u64,
 }
 
 /// The dialling side's one connection to home, kept up.
@@ -925,7 +931,8 @@ impl Tunnel {
                 Ok(conn) => {
                     {
                         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        *s = DialState { error: None, refused: false, since: Some(unix_now()) };
+                        let conn_id = s.conn_id.wrapping_add(1);
+                        *s = DialState { error: None, refused: false, since: Some(unix_now()), conn_id };
                     }
                     self.conn.send_replace(Some(conn.clone()));
                     let why = self.watch(&conn, &clocks).await;
@@ -1007,9 +1014,20 @@ impl Tunnel {
         match self.current() {
             Some(conn) => {
                 let (path, rtt_ms, remote) = path_of(&conn);
-                PathStatus { connected: true, path, rtt_ms, remote, since: s.since, error: None, refused: false }
+                PathStatus {
+                    connected: true,
+                    path,
+                    rtt_ms,
+                    remote,
+                    since: s.since,
+                    error: None,
+                    refused: false,
+                    conn_id: s.conn_id,
+                }
             }
-            None => PathStatus { error: s.error.clone(), refused: s.refused, ..PathStatus::default() },
+            None => {
+                PathStatus { error: s.error.clone(), refused: s.refused, conn_id: s.conn_id, ..PathStatus::default() }
+            }
         }
     }
 

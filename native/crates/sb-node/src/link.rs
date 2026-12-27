@@ -667,18 +667,240 @@ async fn rpc_capped(cfg: &NodeConfig, req: &Value, timeout: u64, output_max: usi
         }
         Ok(Ok(Some(o))) => o,
     };
-    let stdout = String::from_utf8_lossy(&stdout);
-    match stdout.lines().rev().find(|l| !l.trim().is_empty()).and_then(|l| serde_json::from_str::<Value>(l).ok()) {
-        Some(v) => v,
-        None => {
-            let err = String::from_utf8_lossy(&stderr);
-            let last = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
-            let why = if last.is_empty() {
-                format!("sb.py exited {} with no answer", status.code().unwrap_or(-1))
-            } else {
-                last
-            };
-            json!({"ok": false, "error": why})
+    let (v, dropped) = decode_rpc_output(status.success(), status.code(), &stdout, &stderr);
+    if dropped > 0 {
+        log(format!(
+            "rpc: left out {dropped} unreadable row{} from sb.py's answer",
+            if dropped == 1 { "" } else { "s" }
+        ));
+    }
+    v
+}
+
+/// Decodes `sb.py` process output into a JSON reply and dropped-row count.
+/// When `sb.py` exits non-zero and prints non-JSON text to stdout alongside an error on stderr,
+/// prefers stderr's last line instead of hiding it behind a JSON parse error.
+fn decode_rpc_output(status_ok: bool, code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> (Value, usize) {
+    let stdout = String::from_utf8_lossy(stdout);
+    let mut parse_err = None;
+    if let Some(line) = stdout.lines().rev().find(|l| !l.trim().is_empty()) {
+        match parse_rpc_answer(line) {
+            Ok((v, dropped)) => return (v, dropped),
+            Err(why) => parse_err = Some(why),
+        }
+    }
+    let err = String::from_utf8_lossy(stderr);
+    let last = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+    let why = if !status_ok && !last.is_empty() {
+        last
+    } else if let Some(why) = parse_err {
+        why
+    } else if last.is_empty() {
+        format!("sb.py exited {} with no answer", code.unwrap_or(-1))
+    } else {
+        last
+    };
+    (json!({"ok": false, "error": why}), 0)
+}
+
+/// Parses one JSON answer from `sb.py`. If `serde_json` rejects it because one or more elements of a list hold
+/// unreadable text (such as an unpaired surrogate) or an out-of-range number, drops only those elements and returns
+/// the rest alongside how many were dropped. Returns an error in plain words if the answer cannot be read at all.
+fn parse_rpc_answer(line: &str) -> Result<(Value, usize), String> {
+    match serde_json::from_str::<Value>(line) {
+        Ok(v) => Ok((v, 0)),
+        Err(first_err) => {
+            if let Some((cleaned, dropped)) = salvage_json_lists(line)
+                && dropped > 0
+                && let Ok(v) = serde_json::from_str::<Value>(&cleaned)
+            {
+                return Ok((v, dropped));
+            }
+            Err(format!("sb.py's answer couldn't be read ({first_err})"))
+        }
+    }
+}
+
+/// Scans a JSON value structurally (tracking quotes, backslash escapes and nesting) and drops any unreadable element
+/// from JSON arrays inside it. Never logs or copies the bad element.
+fn salvage_json_lists(raw: &str) -> Option<(String, usize)> {
+    let bytes = raw.as_bytes();
+    let mut i = skip_ws(bytes, 0);
+    let mut out = String::with_capacity(raw.len());
+    let mut dropped = 0usize;
+    salvage_value(raw, bytes, &mut i, &mut out, &mut dropped, 0)?;
+    i = skip_ws(bytes, i);
+    if i != bytes.len() {
+        return None;
+    }
+    Some((out, dropped))
+}
+
+fn skip_ws(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+/// Advances past one balanced JSON token/value (string, object, array, or primitive) without validating string
+/// escapes or numeric ranges.
+fn scan_value_end(b: &[u8], start: usize, depth: usize) -> Option<usize> {
+    if depth > 64 || start >= b.len() {
+        return None;
+    }
+    match b[start] {
+        b'"' => {
+            let mut i = start + 1;
+            while i < b.len() {
+                match b[i] {
+                    b'\\' => i += 2,
+                    b'"' => return Some(i + 1),
+                    _ => i += 1,
+                }
+            }
+            None
+        }
+        b'{' | b'[' => {
+            let close = if b[start] == b'{' { b'}' } else { b']' };
+            let mut i = start + 1;
+            let mut d = 1usize;
+            while i < b.len() && d > 0 {
+                match b[i] {
+                    b'"' => i = scan_value_end(b, i, depth + 1)?,
+                    b'{' | b'[' => {
+                        d += 1;
+                        if d > 64 {
+                            return None;
+                        }
+                        i += 1;
+                    }
+                    b'}' | b']' => {
+                        d -= 1;
+                        if d == 0 && b[i] != close {
+                            return None;
+                        }
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+            (d == 0).then_some(i)
+        }
+        _ => {
+            let mut i = start;
+            while i < b.len() && !matches!(b[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+                i += 1;
+            }
+            (i > start).then_some(i)
+        }
+    }
+}
+
+fn salvage_value(
+    raw: &str,
+    b: &[u8],
+    i: &mut usize,
+    out: &mut String,
+    dropped: &mut usize,
+    depth: usize,
+) -> Option<()> {
+    if depth > 32 {
+        return None;
+    }
+    *i = skip_ws(b, *i);
+    if *i >= b.len() {
+        return None;
+    }
+    match b[*i] {
+        b'{' => {
+            out.push('{');
+            *i += 1;
+            let mut first = true;
+            loop {
+                *i = skip_ws(b, *i);
+                if *i >= b.len() {
+                    return None;
+                }
+                if b[*i] == b'}' {
+                    out.push('}');
+                    *i += 1;
+                    return Some(());
+                }
+                if !first {
+                    if b[*i] != b',' {
+                        return None;
+                    }
+                    out.push(',');
+                    *i = skip_ws(b, *i + 1);
+                }
+                first = false;
+                if *i >= b.len() || b[*i] != b'"' {
+                    return None;
+                }
+                let key_end = scan_value_end(b, *i, depth + 1)?;
+                out.push_str(&raw[*i..key_end]);
+                *i = skip_ws(b, key_end);
+                if *i >= b.len() || b[*i] != b':' {
+                    return None;
+                }
+                out.push(':');
+                *i += 1;
+                salvage_value(raw, b, i, out, dropped, depth + 1)?;
+            }
+        }
+        b'[' => {
+            out.push('[');
+            *i += 1;
+            let mut first_in = true;
+            let mut first_out = true;
+            loop {
+                *i = skip_ws(b, *i);
+                if *i >= b.len() {
+                    return None;
+                }
+                if b[*i] == b']' {
+                    out.push(']');
+                    *i += 1;
+                    return Some(());
+                }
+                if !first_in {
+                    if b[*i] != b',' {
+                        return None;
+                    }
+                    *i = skip_ws(b, *i + 1);
+                }
+                first_in = false;
+                let elem_start = *i;
+                let elem_end = scan_value_end(b, elem_start, depth + 1)?;
+                let slice = &raw[elem_start..elem_end];
+                *i = elem_end;
+                if serde_json::from_str::<Value>(slice).is_ok() {
+                    if !first_out {
+                        out.push(',');
+                    }
+                    first_out = false;
+                    out.push_str(slice);
+                } else if let Some((sub, sub_dropped)) = salvage_json_lists(slice)
+                    && sub_dropped > 0
+                    && serde_json::from_str::<Value>(&sub).is_ok()
+                {
+                    if !first_out {
+                        out.push(',');
+                    }
+                    first_out = false;
+                    out.push_str(&sub);
+                    *dropped += sub_dropped;
+                } else {
+                    *dropped += 1;
+                }
+            }
+        }
+        _ => {
+            let end = scan_value_end(b, *i, depth + 1)?;
+            out.push_str(&raw[*i..end]);
+            *i = end;
+            Some(())
         }
     }
 }
@@ -847,6 +1069,38 @@ mod tests {
         assert!(tail.len() >= 1000 && tail.len() <= 2000 + (16 << 10), "{}", tail.len());
         assert!(data.ends_with(&tail));
         assert_eq!(read_tail(Some(&data[..10]), 1000).await, &data[..10]);
+    }
+
+    #[test]
+    fn rpc_answer_drops_bad_rows_and_reports_unreadable_json() {
+        let huge = format!("1{}", "0".repeat(399));
+        let raw = format!(
+            r#"{{"ok":true,"sessions":[{{"sid":"a","title":"first"}},{{"sid":"bad1","title":"\ud800","n":{huge}}},{{"sid":"b","title":"third"}}]}}"#
+        );
+        let (v, dropped) = parse_rpc_answer(&raw).expect("two good rows survive");
+        assert_eq!(dropped, 1);
+        assert_eq!(v["ok"], true);
+        let sids: Vec<&str> = v["sessions"].as_array().unwrap().iter().map(|r| r["sid"].as_str().unwrap()).collect();
+        assert_eq!(sids, vec!["a", "b"]);
+
+        let err = parse_rpc_answer("not json at all").unwrap_err();
+        assert!(err.contains("couldn't be read"), "{err}");
+        assert!(!err.contains("no answer"), "{err}");
+
+        // Non-zero exit with non-JSON stdout reports stderr instead of hiding it.
+        let (v, dropped) =
+            decode_rpc_output(false, Some(1), b"warning: something\n", b"Traceback\nRuntimeError: boom\n");
+        assert_eq!(dropped, 0);
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"], "RuntimeError: boom");
+
+        // Exit 0 with non-JSON stdout still reports unreadable answer even if stderr has a warning.
+        let (v0, _) = decode_rpc_output(true, Some(0), b"not json", b"deprecation warning\n");
+        assert!(v0["error"].as_str().unwrap().contains("couldn't be read"), "{v0}");
+
+        // Valid JSON reply on non-zero exit is still returned as-is.
+        let (vj, _) = decode_rpc_output(false, Some(1), br#"{"ok":false,"error":"from json"}"#, b"noise\n");
+        assert_eq!(vj["error"], "from json");
     }
 
     #[cfg(unix)]

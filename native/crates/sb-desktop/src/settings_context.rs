@@ -352,7 +352,7 @@ impl Render for ContextPage {
             "Choose when Claude Code summarizes older messages. Smaller model limits and your own settings still apply.",
         );
         let Some(prefs) = self.app.read(cx).prefs.clone() else {
-            let load = ui::loading(&t, "st-cx-prefs", "Reading your choice from the server");
+            let load = SettingsView::missing_prefs(&self.app, &t, "st-cx-prefs", cx);
             return div().child(head).child(load);
         };
         let server = saved(&prefs);

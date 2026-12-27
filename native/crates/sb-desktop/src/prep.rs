@@ -3,7 +3,7 @@
 
 use gpui::{
     AnyElement, ClickEvent, Context, Entity, EventEmitter, FontWeight, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Window, div, prelude::*, px, relative,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::*, px, relative,
 };
 use sb_core::prep::{PrepPlan, PrepRunResult};
 
@@ -52,6 +52,16 @@ impl PrepModal {
         me
     }
 
+    pub fn select_copy(&mut self, machine: String, folder: String, cx: &mut Context<Self>) {
+        if self.running || (self.machine == machine && self.folder == folder) {
+            return;
+        }
+        self.machine = machine;
+        self.folder = folder;
+        self.loading = false;
+        self.load(cx);
+    }
+
     pub fn load(&mut self, cx: &mut Context<Self>) {
         if self.loading || self.running {
             return;
@@ -65,9 +75,14 @@ impl PrepModal {
         let m = self.machine.clone();
         let f = self.folder.clone();
         let p = self.project.clone();
+        let want_m = m.clone();
+        let want_f = f.clone();
         cx.spawn(async move |this, cx| {
             let res = cx.background_executor().spawn(async move { core.prep_plan(&m, &f, p.as_deref()) }).await;
             let _ = this.update(cx, |me, cx| {
+                if me.machine != want_m || me.folder != want_f {
+                    return;
+                }
                 me.loading = false;
                 match res {
                     Ok(plan) => {
@@ -100,6 +115,11 @@ impl PrepModal {
                 match res {
                     Ok(out) => {
                         if let Some(p) = me.plan.as_mut() {
+                            if p.needs_copy_from.is_some() && !out.folder.is_empty() {
+                                me.folder = out.folder.clone();
+                                p.folder = out.folder.clone();
+                                p.needs_copy_from = None;
+                            }
                             p.ready = out.ready;
                             p.needs_approval = !out.ready;
                         }
@@ -139,7 +159,7 @@ impl PrepModal {
                     .text_size(px(13.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.warm)
-                    .child(format!("{} is ready for this project. New chats start without waiting.", plan.label)),
+                    .child(format!("Prepared {} on {}.", plan.folder, plan.label)),
             );
         }
         if !plan.setup_files.is_empty() {
@@ -239,7 +259,7 @@ impl PrepModal {
         }
 
         let can_approve = plan.can_approve() && !self.running;
-        let mut actions = div().pt(px(6.)).flex().items_center().justify_end().gap(px(8.));
+        let mut actions = div().pt(px(6.)).flex().flex_wrap().items_center().justify_end().gap(px(8.));
         actions = actions.child(ui::ghost(t, "prep-refresh", Some("Refresh"), None).on_click(cx.listener(
             |this, _: &ClickEvent, _, cx| {
                 if !this.running {
@@ -248,13 +268,20 @@ impl PrepModal {
             },
         )));
         if plan.can_approve() {
-            let reviewed = plan.plan_hash.clone();
+            let reviewed = plan.approval_request();
+            let approve_label = if self.running {
+                "Preparing..."
+            } else if plan.needs_copy_from.is_some() {
+                "Approve, copy, and run"
+            } else {
+                "Approve and run"
+            };
             actions = actions.child(
                 ui::primary_btn(t, "prep-approve", 32.)
                     .when(!can_approve, |d| d.opacity(ui::OFF))
-                    .child(if self.running { "Preparing..." } else { "Approve and run" })
+                    .child(approve_label)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if this.plan.as_ref().is_some_and(|p| p.plan_hash == reviewed) {
+                        if this.plan.as_ref().and_then(PrepPlan::approval_request) == reviewed {
                             this.approve_and_run(cx);
                         }
                     })),
@@ -272,14 +299,35 @@ impl Render for PrepModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::get(cx);
         let well = if t.dark { t.bg2 } else { t.bg };
-        let label = self.app.read(cx).snap.label_of(&self.machine).unwrap_or_else(|| self.machine.clone());
+        let (label, copies, other_targets) = {
+            let snap = &self.app.read(cx).snap;
+            let copies = snap.project_copies(self.project.as_deref(), &self.machine, &self.folder);
+            let others: Vec<(String, String)> = if self.project.is_some() {
+                snap.machines
+                    .iter()
+                    .filter(|m| {
+                        !m.is_offline()
+                            && m.features.iter().any(|f| f == "project_prep")
+                            && m.features.iter().any(|f| f == "workspace_snap")
+                            && !copies.iter().any(|c| c.machine == m.name)
+                    })
+                    .map(|m| (m.name.clone(), m.label.clone()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (snap.label_of(&self.machine).unwrap_or_else(|| self.machine.clone()), copies, others)
+        };
         let mut card = div().p(px(20.)).flex().flex_col().gap(px(12.)).bg(t.panel).text_color(t.ink).child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap(px(12.))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap(px(2.))
@@ -294,9 +342,66 @@ impl Render for PrepModal {
                 )
                 .child(
                     ui::icon_btn(&t, "prep-x", "close", 26.)
+                        .aria_label("Close preparation")
                         .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(PrepEvent::Close))),
                 ),
         );
+
+        if copies.len() > 1 {
+            let mut row = div().flex().flex_wrap().items_center().gap(px(6.));
+            for (i, cp) in copies.into_iter().enumerate() {
+                let selected = cp.machine == self.machine && cp.folder == self.folder;
+                let cm = cp.machine.clone();
+                let cf = cp.folder.clone();
+                let caption = format!("{}: {}", cp.label, cp.folder);
+                row = row.child(
+                    ui::ghost(&t, SharedString::from(format!("prep-copy-{i}")), None, None)
+                        .h(px(26.))
+                        .text_size(px(12.))
+                        .when(selected, |d| d.bg(t.press))
+                        .when(self.running && !selected, |d| d.opacity(ui::OFF))
+                        .child(ui::machine_icon(&cm, 14., t.dim))
+                        .max_w_full()
+                        .aria_label(caption.clone())
+                        .tooltip(ui::tip_text(caption.clone()))
+                        .child(ui::line(caption))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.select_copy(cm.clone(), cf.clone(), cx);
+                        })),
+                );
+            }
+            card =
+                card.child(div().flex().flex_col().gap(px(4.)).child(ui::lbl("Copy to prepare", t.faint)).child(row));
+        }
+        if !other_targets.is_empty() {
+            let mut row = div().flex().flex_wrap().items_center().gap(px(6.));
+            for (i, (om, olabel)) in other_targets.into_iter().enumerate() {
+                let selected = om == self.machine && self.folder.is_empty();
+                row = row.child(
+                    ui::ghost(&t, SharedString::from(format!("prep-other-{i}")), None, None)
+                        .h(px(26.))
+                        .text_size(px(12.))
+                        .when(selected, |d| d.bg(t.press))
+                        .when(self.running && !selected, |d| d.opacity(ui::OFF))
+                        .child(ui::machine_icon(&om, 14., t.dim))
+                        .max_w_full()
+                        .aria_label(format!("Copy to {olabel}"))
+                        .tooltip(ui::tip_text(format!("Copy to {olabel}")))
+                        .child(ui::line(format!("Copy to {olabel}")))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.select_copy(om.clone(), String::new(), cx);
+                        })),
+                );
+            }
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(ui::lbl("Copy and prepare on another computer", t.faint))
+                    .child(row),
+            );
+        }
 
         if let Some(err) = &self.error {
             card = card.child(

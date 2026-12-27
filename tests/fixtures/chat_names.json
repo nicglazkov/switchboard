@@ -16,12 +16,21 @@
     {"name": "👩‍👩‍👧‍👦👍🏽🇯🇵1️⃣❤️", "seen": 5},
     {"name": "🏴\udb40\udc67\udb40\udc62\udb40\udc65\udb40\udc6e\udb40\udc67\udb40\udc7f plan", "seen": 6},
     {"name": "1234567890123456789012345678901234567890123456789012345678901234", "seen": 64},
-    {"name": "👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽", "seen": 32}
+    {"name": "👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽👍🏽", "seen": 32},
+    {"name": "น้ำ กำ", "seen": 3},
+    {"name": "ນ້ຳ ກຳ", "seen": 3},
+    {"name": "ខ្មែរ", "seen": 2},
+    {"name": "မ္မ မြန်မာ", "seen": 6},
+    {"name": "ｶﾞｷﾞﾊﾟ", "seen": 3}
   ],
   "bad": [
     {"name": "", "why": "empty"},
     {"name": "   ", "why": "empty"},
     {"name": "\u200d\ufe0f", "why": "empty"},
+    {"name": "\u2800", "why": "empty"},
+    {"name": "\u034f", "why": "empty"},
+    {"name": "\udb40\udd00", "why": "empty"},
+    {"name": "a\u034fb", "why": "hidden"},
     {"name": "\u3164", "why": "hidden"},
     {"name": " lead", "why": "space"},
     {"name": "trail\u3000", "why": "space"},

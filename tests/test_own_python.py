@@ -328,6 +328,13 @@ class Pack(Fetch):
         with tarfile.open(kit) as tar:
             self.assertEqual(tar.extractfile('switchboard-server-kit/server/update.pub').read().decode(), key + '\n')
         self.assertNotEqual(self.pack('--no-python', SB_UPDATE_PUBKEY='nonsense')[0], 0)
+        next_key = 'L' * 43 + '='
+        code, out, kit = self.pack('--no-python', SB_UPDATE_PUBKEY=key, SB_UPDATE_PUBKEY_NEXT=next_key)
+        self.assertEqual(code, 0, out)
+        with tarfile.open(kit) as tar:
+            self.assertEqual(tar.extractfile('switchboard-server-kit/server/update.pub').read().decode().splitlines(),
+                             [key, next_key])
+        self.assertNotEqual(self.pack('--no-python', SB_UPDATE_PUBKEY=key, SB_UPDATE_PUBKEY_NEXT='bad')[0], 0)
         kit.unlink()
         self.write_pins(mac_arm64='0' * 64)
         shutil.rmtree(self.tmp / 'cache')

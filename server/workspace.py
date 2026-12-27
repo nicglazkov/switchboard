@@ -7,6 +7,9 @@ import os
 import re
 import threading
 import time
+from pathlib import Path
+
+import durable
 
 SID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 RUN_ID_RE = re.compile(r'r-[0-9a-f]{12}')
@@ -39,6 +42,57 @@ class Workspace:
         self._runs_lock = threading.Lock()
         self._runs = {}
         self._starting = set()
+        self._dropping = set()
+        self._runs_mem = durable.Memory(Path(state_dir) / 'remote_runs.json', self._take_runs, bak=False) if state_dir else None
+        if self._runs_mem:
+            self._runs_mem.open()
+
+    def _take_runs(self, raw, _status):
+        if not isinstance(raw, dict):
+            return
+        loaded = {
+            rid: dict(rec) for rid, rec in raw.items()
+            if isinstance(rid, str) and RUN_ID_RE.fullmatch(rid) and isinstance(rec, dict) and isinstance(rec.get('dst'), str)
+        }
+
+        for rid, rec in loaded.items():
+            self._runs.setdefault(rid, rec)
+
+    def _completed(self, run_id, reply):
+        if reply.get('done') is True:
+            with self._runs_lock:
+                rec = self._runs.get(run_id)
+                if rec and not rec.get('done'):
+                    rec['done'] = True
+                    self._save_runs()
+
+    def _save_runs(self, required=False):
+        if not self._runs_mem:
+            return
+        if not self._runs_mem.open():
+            if required:
+                raise self.HttpError(503, 'Cannot save the command. Nothing started.')
+            return
+        keep = dict(sorted(self._runs.items(), key=lambda kv: kv[1].get('started_at') or 0)[-200:])
+        for rid, rec in self._runs.items():
+            if not rec.get('done') or rec.get('drop_pending') or (rec.get('snap_id') and not rec.get('dropped')):
+                keep[rid] = rec
+        try:
+            for rid in self._runs.keys() - keep.keys():
+                # Eviction must never make an old retry look like a fresh command.
+                directory = Path(self.state_dir) / 'finished-runs'
+                directory.mkdir(exist_ok=True, mode=0o700)
+                (directory / rid).touch(mode=0o600)
+            self._runs_mem.save(keep)
+            self._runs = keep
+            if os.name != 'nt':
+                try:
+                    os.chmod(self._runs_mem.path, 0o600)
+                except OSError:
+                    pass
+        except OSError:
+            if required:
+                raise self.HttpError(503, 'Cannot save the command. Nothing started.')
 
     def _label(self, name):
         return self.app._label(name) if hasattr(self.app, '_label') else name
@@ -158,12 +212,13 @@ class Workspace:
             allow_ignored = _clean_allow_ignored(allow_ignored)
         except ValueError as e:
             raise self.HttpError(400, str(e))
-        have_r = self._call(jid, dst, {'verb': 'ws_have', 'folder': dst_folder}, timeout=30)
+        standalone = dst_folder is None
+        have_r = {} if standalone else self._call(jid, dst, {'verb': 'ws_have', 'folder': dst_folder}, timeout=30)
         snap_req = {'verb': 'ws_snapshot', **src_req, 'have': have_r.get('have') or [],
                     'allow_ignored': allow_ignored, 'target_os': self._target_os(dst)}
         snap_r = self._call(jid, src, snap_req, timeout=60)
         apply_req = {
-            'verb': 'ws_apply', 'folder': dst_folder, 'snap_id': snap_r['snap_id'],
+            'verb': 'ws_apply', 'folder': dst_folder, 'standalone': standalone, 'snap_id': snap_r['snap_id'],
             'bundle_b64': snap_r['bundle_b64'], 'ignored_b64': snap_r.get('ignored_b64') or '',
             'repo': snap_r.get('repo') or {}, 'branch': snap_r.get('branch'), 'head': snap_r.get('head'),
             'detached': bool(snap_r.get('detached')), 'unborn': bool(snap_r.get('unborn')),
@@ -250,16 +305,29 @@ class Workspace:
     def _start_once(self, body, run_id, dst, command, folder):
         # Idempotent retry: never snapshot or run twice for the same run_id
         with self._runs_lock:
+            if self._runs_mem and not self._runs_mem.open():
+                raise self.HttpError(503, 'The command history could not be read. Try again shortly.')
             existing = self._runs.get(run_id)
+            if not existing and self.state_dir and body.get('reattach') is not True:
+                try:
+                    (Path(self.state_dir) / 'finished-runs' / run_id).stat()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    raise self.HttpError(503, 'Cannot check past commands. Nothing started.')
+                else:
+                    raise self.HttpError(409, 'This command already finished. Nothing started.')
         if existing or body.get('reattach') is True:
             if existing and existing['dst'] != dst:
                 raise self.HttpError(409, 'That command ID belongs to another computer.')
             self._require_ready(dst, 'remote_run', 'checking remote commands')
             poll = self.app._call(dst, {'verb': 'cmd_poll', 'run_id': run_id, 'offset': 0}, timeout=20)
             if not existing:
-                existing = {'run_id': run_id, 'dst': dst, 'snap_id': poll.get('snap_id')}
+                existing = {'run_id': run_id, 'dst': dst, 'snap_id': poll.get('snap_id'), 'started_at': time.time()}
                 with self._runs_lock:
                     self._runs[run_id] = existing
+                    self._save_runs()
+            self._completed(run_id, poll)
             return {
                 'ok': True, 'run_id': run_id, 'again': True, 'machine': existing['dst'],
                 'state': poll.get('state', 'running'), 'done': bool(poll.get('done')),
@@ -306,8 +374,18 @@ class Workspace:
             'included_ignored': work['included_ignored'] if work else [],
             'started_at': time.time(),
         }
-        with self._runs_lock:
-            self._runs[run_id] = rec
+        try:
+            with self._runs_lock:
+                self._runs[run_id] = rec
+                try:
+                    self._save_runs(required=True)
+                except Exception:
+                    self._runs.pop(run_id, None)
+                    raise
+        except Exception:
+            if work is not None:
+                self.rollback(dst, work['snap_id'])
+            raise
         try:
             self._require_remote_run_allowed(dst)
             r = self.app._call(dst, cmd_req, timeout=30)
@@ -316,12 +394,14 @@ class Workspace:
             if isinstance(e, self.HttpError) and e.code < 500 and not getattr(e, 'maybe_delivered', False):
                 with self._runs_lock:
                     self._runs.pop(run_id, None)
+                    self._save_runs()
                 if work is not None:
                     self.rollback(dst, work['snap_id'])
                 msg = str(e)
                 if any(x in msg.lower() for x in ('does not allow', 'rules', 'turned off')):
                     raise self.HttpError(403, msg)
             raise
+        self._completed(run_id, r)
         return {
             'ok': True, 'run_id': run_id, 'again': bool(r.get('again')), 'machine': dst,
             'state': r.get('state', 'running'), 'done': bool(r.get('done')),
@@ -348,9 +428,38 @@ class Workspace:
         deadline = time.monotonic() + wait_s
         while True:
             r = self.app._call(rec['dst'], {'verb': 'cmd_poll', 'run_id': run_id, 'offset': offset}, timeout=20)
-            if r.get('done') or r.get('output') or time.monotonic() >= deadline:
+            if r.get('done'):
+                self._completed(run_id, r)
+                dropped = not r.get('keep_work') and self._finish_pending_drop(run_id)
+                out = dict(r, machine=rec['dst'], excluded_secrets=rec.get('excluded_secrets') or [])
+                if dropped:
+                    out['dropped'] = True
+                return out
+            if r.get('output') or time.monotonic() >= deadline:
                 return dict(r, machine=rec['dst'], excluded_secrets=rec.get('excluded_secrets') or [])
             time.sleep(min(0.25, max(0.05, deadline - time.monotonic())))
+
+    def _finish_pending_drop(self, run_id):
+        with self._runs_lock:
+            rec = self._runs.get(run_id)
+            if not rec or not rec.get('drop_pending') or not rec.get('snap_id') or run_id in self._dropping:
+                return False
+            self._dropping.add(run_id)
+            dst, snap_id = rec['dst'], rec['snap_id']
+        try:
+            self.app._call(dst, {'verb': 'ws_drop', 'snap_id': snap_id}, timeout=20)
+        except Exception:
+            with self._runs_lock:
+                self._dropping.discard(run_id)
+            return False
+        with self._runs_lock:
+            self._dropping.discard(run_id)
+            cur = self._runs.get(run_id)
+            if cur:
+                cur['drop_pending'] = False
+                cur['dropped'] = True
+                self._save_runs()
+        return True
 
     def fetch_remote_file(self, run_id, query=None):
         """GET /api/remote_run/<run_id>/file?path=<rel>: bring one named non-secret artifact back."""
@@ -380,7 +489,19 @@ class Workspace:
         if not rec:
             raise self.HttpError(404, 'No such remote command run.')
         self._require_ready(rec['dst'], 'remote_run', 'stopping remote commands')
+        want_drop = isinstance(body, dict) and body.get('drop') is True
+        if want_drop and rec.get('snap_id') and not rec.get('dropped'):
+            with self._runs_lock:
+                cur = self._runs.get(run_id)
+                if cur:
+                    cur['drop_pending'] = True
+                    self._save_runs()
         r = self.app._call(rec['dst'], {'verb': 'cmd_stop', 'run_id': run_id}, timeout=20)
-        if isinstance(body, dict) and body.get('drop') is True and rec.get('snap_id') and r.get('done'):
-            self.rollback(rec['dst'], rec['snap_id'])
-        return dict(r, machine=rec['dst'])
+        self._completed(run_id, r)
+        dropped = self._finish_pending_drop(run_id) if r.get('done') and not r.get('keep_work') else False
+        out = dict(r, machine=rec['dst'])
+        if dropped:
+            out['dropped'] = True
+        elif want_drop and rec.get('snap_id') and not r.get('done'):
+            out['drop_pending'] = True
+        return out

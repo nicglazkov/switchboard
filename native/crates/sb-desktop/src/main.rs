@@ -134,9 +134,26 @@ fn main() {
     update::at_launch();
     #[cfg(target_os = "windows")]
     update::sweep_old();
+    let cli_urls: Vec<String> = std::env::args_os().skip(1).filter_map(|s| s.into_string().ok()).collect();
+    #[cfg(not(target_os = "macos"))]
+    let link_port_file = logs::dir().map(|d| d.join("link-port"));
+    #[cfg(not(target_os = "macos"))]
+    if let Some(ref pf) = link_port_file {
+        let mut forwarded = false;
+        for arg in &cli_urls {
+            if alerts::try_forward_link(pf, arg) {
+                forwarded = true;
+            }
+        }
+        if forwarded {
+            return;
+        }
+    }
     let application = gpui_platform::application().with_assets(assets::Assets);
     let (links, incoming) = std::sync::mpsc::channel();
-    for arg in std::env::args_os().skip(1).filter_map(|s| s.into_string().ok()) {
+    #[cfg(not(target_os = "macos"))]
+    let _link_guard = link_port_file.and_then(|pf| alerts::start_link_listener(pf, links.clone()));
+    for arg in cli_urls {
         if let Some(key) = alerts::session_link(&arg) {
             let _ = links.send(key);
         }

@@ -308,7 +308,7 @@ class FleetSavesTest(unittest.TestCase):
         (changed, said) = quiet(self.app.fleet.learn, 'studio', {'os': 'mac', 'device': {'os': 'mac', 'form': 'laptop'}})
         self.assertTrue(changed)
         self.assertFalse(self.p.exists())
-        self.assertIn('could not save the machine list', said)
+        self.assertIn('could not save the computer list', said)
 
     def test_a_linked_machine_that_comes_back_stays_in_its_claude_folder(self):
         import nodes

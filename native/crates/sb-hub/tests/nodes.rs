@@ -628,22 +628,37 @@ async fn a_damaged_server_json_keeps_the_hub_program_on_this_computer() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn without_a_keys_entry_the_hub_program_opens_no_tunnel_port() {
-    // an install from before keys: where it was told to listen, and nothing new
+    // an install from before keys: where it was told to listen, and nothing new.
+    // Hold the tunnel port with our own listener so no unrelated process can take it; if the hub tries to open a
+    // tunnel listener with keys off, binding fails against `hold` and logs "cannot listen ... for tunnel connections".
     for server_json in [None, Some(r#"{"bind": ["0.0.0.0"], "hosts": ["studio"], "origins": [], "peers": []}"#)] {
         let home = home_with(server_json);
-        let (port, tunnel) = (free_port(), free_port());
+        let port = free_port();
+        let hold = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let tunnel = hold.local_addr().unwrap().port();
         let hub = Program::start(&home, &format!("127.0.0.1:{port}"), tunnel);
         hub.wait_for(&format!(" on 127.0.0.1:{port}, up to 16 terminals")).await;
         let main: std::net::SocketAddr = ([127, 0, 0, 1], port).into();
         assert_eq!(http(main, "GET", "/healthz", "").await.0, 200);
         assert_eq!(http(main, "GET", "/internal/open", "").await.0, 200);
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(!listens(([127, 0, 0, 1], tunnel).into()).await, "a tunnel port with keys off");
         let said = hub.said();
         assert!(!said.contains("tunnel") && !said.contains("keys"), "{said}");
         drop(hub);
+        drop(hold);
         let _ = std::fs::remove_dir_all(home);
     }
+    // Sanity check: with keys on and the tunnel port held, the hub logs the bind failure for the tunnel listener.
+    let home =
+        home_with(Some(r#"{"bind": ["0.0.0.0"], "hosts": ["studio"], "origins": [], "peers": [], "keys": "both"}"#));
+    let port = free_port();
+    let hold = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let tunnel = hold.local_addr().unwrap().port();
+    let hub = Program::start(&home, &format!("127.0.0.1:{port}"), tunnel);
+    hub.wait_for(&format!("cannot listen on 127.0.0.1:{tunnel} for tunnel connections")).await;
+    drop(hub);
+    drop(hold);
+    let _ = std::fs::remove_dir_all(home);
 }
 
 async fn open_with(lab: &Lab, t: &str) -> Ws {

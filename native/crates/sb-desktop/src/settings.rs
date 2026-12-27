@@ -98,6 +98,10 @@ const NAV: [(&str, &[Section]); 5] = [
 
 /// The sidebar's width: its longest line, "AI and your Claude setup", fits in the bold it takes when selected.
 const NAV_W: f32 = 236.;
+/// One season preview tile's width and the gap between tiles in Appearance: wide enough for both Light and Dark
+/// swatches ("Readable text" at 10 px) while fitting two tiles per row cleanly at the 720-760 px window widths.
+const SEASON_TILE_W: f32 = 204.;
+const SEASON_TILE_GAP: f32 = 10.;
 /// A settings page's text column is never wider than this, however wide the window: lines stay readable.
 const PAGE_W: f32 = 760.;
 /// The room kept between the selected line and the sidebar's edge when it is scrolled into sight, so it clears
@@ -433,7 +437,46 @@ const QUIET_NOTE: &str = "Pause iPhone alerts using your home computer's time zo
     hours end, including on your computers when Questions is on.";
 const HIDE_NOTE: &str = "Remove names and question text before sending iPhone alerts. Computer alerts still show them.";
 
+// A read can finish without preferences, or succeed on a server missing one field.
+fn prefs_notice(failed: bool, loaded: bool) -> Option<&'static str> {
+    if loaded {
+        Some("The server didn’t report iPhone notification settings.")
+    } else if failed {
+        Some("Couldn’t load settings from the server.")
+    } else {
+        None
+    }
+}
+
+#[test]
+fn a_finished_settings_read_never_leaves_a_spinner() {
+    assert_eq!(prefs_notice(false, false), None);
+    assert!(prefs_notice(true, false).is_some());
+    assert!(prefs_notice(false, true).is_some());
+}
+
 impl SettingsView {
+    pub(crate) fn missing_prefs(app: &Entity<AppState>, t: &Theme, id: &'static str, cx: &App) -> AnyElement {
+        let state = app.read(cx);
+        let Some(message) = prefs_notice(state.prefs_failed, state.prefs.is_some()) else {
+            return ui::loading(t, id, "Loading settings").into_any_element();
+        };
+        let app = app.clone();
+        let retry = state.prefs_failed.then(|| {
+            ui::line_btn(t, id, 28.)
+                .child("Try again")
+                .on_click(move |_, _, cx| {
+                    app.update(cx, |st, cx| {
+                        st.prefs_failed = false;
+                        st.load_prefs(|_, _| {}, cx);
+                        cx.notify();
+                    })
+                })
+                .into_any_element()
+        });
+        ui::setting_row(t, message, None, retry).into_any_element()
+    }
+
     pub fn new(section: Section, window: &mut Window, cx: &mut Context<Self>) -> SettingsView {
         let app = crate::state::app(cx);
         let field = cx.new(|cx| InputState::new(window, cx));
@@ -983,8 +1026,8 @@ impl SettingsView {
                     })),
             );
         }
-        // Four seasons side by side in both light and dark so the person can compare and pick one.
-        let mut preview = div().mt(px(10.)).flex().flex_wrap().gap(px(10.));
+        // Four seasons in light and dark, wrapping cleanly at narrow window widths (720-760 px) without overlapping.
+        let mut preview = div().w_full().min_w_0().mt(px(10.)).flex().flex_wrap().gap(px(SEASON_TILE_GAP));
         for (i, s) in Season::ALL.into_iter().enumerate() {
             let lt = Theme::for_look(false, Some(s));
             let dt = Theme::for_look(true, Some(s));
@@ -992,7 +1035,9 @@ impl SettingsView {
             let swatch = |th: Theme, tag: &'static str| {
                 div()
                     .flex_1()
-                    .p(px(7.))
+                    .min_w_0()
+                    .overflow_hidden()
+                    .p(px(6.))
                     .rounded(px(5.))
                     .bg(th.bg)
                     .border_1()
@@ -1002,17 +1047,29 @@ impl SettingsView {
                     .gap(px(4.))
                     .child(
                         div()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(4.))
                             .child(
-                                div().text_size(px(10.5)).font_weight(FontWeight::MEDIUM).text_color(th.ink).child(tag),
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(th.ink)
+                                    .child(tag),
                             )
-                            .child(div().size(px(8.)).rounded_full().bg(th.accent)),
+                            .child(div().flex_none().size(px(8.)).rounded_full().bg(th.accent)),
                     )
                     .child(
                         div()
-                            .px(px(5.))
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .px(px(4.))
                             .py(px(3.))
                             .rounded(px(3.))
                             .bg(th.panel)
@@ -1026,7 +1083,9 @@ impl SettingsView {
             preview = preview.child(
                 div()
                     .id(("st-season-prev", i))
-                    .w(px(172.))
+                    .flex_none()
+                    .w(px(SEASON_TILE_W))
+                    .overflow_hidden()
                     .p(px(8.))
                     .rounded(px(ui::R_CARD))
                     .border_1()
@@ -1050,7 +1109,15 @@ impl SettingsView {
                             )
                             .when(picked, |d| d.child(ui::icon("check", 12., t.accent))),
                     )
-                    .child(div().flex().gap(px(6.)).child(swatch(lt, "Light")).child(swatch(dt, "Dark")))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .gap(px(6.))
+                            .child(swatch(lt, "Light"))
+                            .child(swatch(dt, "Dark")),
+                    )
                     .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
                         crate::theme::set_season(SeasonPref::Fixed(s), window, cx)
                     })),
@@ -1072,13 +1139,6 @@ impl SettingsView {
                 }),
                 seg.into_any_element(),
             ))
-            .child(Self::row(t, "Chat icons", Some("On this computer"), ui::line_btn(t, "chat-icons", 30.)
-                .child(if self.app.read(cx).settings.hide_chat_icons { "Show icons" } else { "Hide icons" })
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.app.update(cx, |app, cx| {
-                    app.settings.hide_chat_icons = !app.settings.hide_chat_icons;
-                    app.save_settings();
-                    cx.notify();
-                }))).into_any_element()))
             .child(Self::row(
                 t,
                 "Text size",
@@ -1119,8 +1179,10 @@ impl SettingsView {
             let on = look.scheme == id;
             let (pick, peek) = (id.clone(), id.clone());
             grid = grid.child(
-                div()
-                    .id(SharedString::from(format!("st-scheme-{id}")))
+                ui::focusable_flat(div().id(SharedString::from(format!("st-scheme-{id}"))), t)
+                    .role(gpui::Role::RadioButton)
+                    .aria_selected(on)
+                    .aria_label(name.clone())
                     .w(px(176.))
                     .p(px(8.))
                     .flex()
@@ -1130,6 +1192,7 @@ impl SettingsView {
                     .cursor_pointer()
                     .when(on, |d| d.bg(t.sel).shadow(vec![Theme::ring(t.accent)]))
                     .when(!on, |d| d.hover(move |s| s.bg(hover)))
+                    .active(|d| d.opacity(0.8))
                     .child(crate::term::swatch(t, &pal, 160., 44.))
                     .child(
                         div()
@@ -1737,6 +1800,7 @@ impl SettingsView {
                     .gap(px(12.))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
+                    .active(|d| d.opacity(0.8))
                     .when(i == 0, |d| d.rounded_t(px(ui::R_CARD - 1.)))
                     .when(i + 1 == n, |d| d.rounded_b(px(ui::R_CARD - 1.)))
                     .when(i > 0, |d| d.border_t_1().border_color(t.line))
@@ -2159,20 +2223,16 @@ impl SettingsView {
             [("auto", "Detect"), ("laptop", "Laptop"), ("desktop", "Desktop"), ("mini", "Mini"), ("server", "Server")]
         {
             let id = name.clone();
-            kinds =
-                kinds.child(ui::line_btn(t, SharedString::from(format!("form-{value}")), 30.).child(label).on_click(
-                    cx.listener(move |v, _: &ClickEvent, _, cx| {
+            kinds = kinds.child(
+                ui::line_btn(t, SharedString::from(format!("form-{value}")), 30.)
+                    .aria_label(format!("{label}, {name}"))
+                    .child(label)
+                    .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
                         v.send(serde_json::json!({"op":"form", "machine":id, "form":value}), cx);
-                    }),
-                ));
+                    })),
+            );
         }
-        let kind = match m.form.as_deref() {
-            Some("laptop") => "Laptop",
-            Some("desktop") => "Desktop",
-            Some("mini") => "Mini",
-            Some("server") => "Server",
-            _ => "Computer",
-        };
+        let kind = sb_core::model::computer_kind(m.form.as_deref());
         let mut about = vec![];
         if let Some(on) = m.keep_awake {
             let id = name.clone();
@@ -2236,7 +2296,12 @@ impl SettingsView {
                 .map(|c| div().font_family(NUM).text_size(px(13.)).text_color(t.dim).child(c).into_any_element());
             about.insert(3, Self::crow(t, "Claude Code", v.claude.is_none().then(|| unknown.into()), version));
         }
-        about.push(Self::crow(t, "Kind", Some(kind.into()), Some(kinds.into_any_element())));
+        let kind = match m.manual_form {
+            Some(false) if m.form.is_some() => format!("Detect ({kind})"),
+            Some(false) => "Computer".to_string(),
+            _ => kind.to_string(),
+        };
+        about.push(Self::crow(t, "Kind", Some(kind), Some(kinds.into_any_element())));
         body = body.child(Self::group(t, "About this computer", None, about));
 
         // Install, Update, Sign in
@@ -2402,7 +2467,75 @@ impl SettingsView {
                 .into_any_element(),
         )
         .into_any_element();
-        Some(Self::group(t, "Sleep handover", None, vec![row]))
+        let mut rows = vec![row];
+        if on {
+            let app = self.app.read(cx);
+            let chats: Vec<(String, String, String, String, bool)> = app
+                .snap
+                .sessions()
+                .into_iter()
+                .filter(|s| s.machine == m.name && !s.stale && s.parent.is_none())
+                .map(|s| {
+                    let title = if s.title.trim().is_empty() { s.folder.clone() } else { s.title.clone() };
+                    let safe = app.snap.failover.is_safe_to_repeat(&s.key);
+                    (s.machine.clone(), s.sid.clone(), title, s.folder.clone(), safe)
+                })
+                .collect();
+            if chats.is_empty() {
+                rows.push(
+                    ui::wrap("No active chats on this computer yet. Mark a chat safe to repeat here once it starts.")
+                        .text_size(px(12.))
+                        .text_color(t.faint)
+                        .into_any_element(),
+                );
+            } else {
+                for (cm, csid, title, folder, safe) in chats {
+                    let sub = if folder.is_empty() {
+                        "Allow automatic carry-on if this computer sleeps.".to_string()
+                    } else {
+                        format!("{folder} · Allow automatic carry-on if this computer sleeps.")
+                    };
+                    let id = SharedString::from(format!("st-sleep-safe-{csid}"));
+                    let next = !safe;
+                    rows.push(
+                        ui::option_row(
+                            t,
+                            title.clone(),
+                            sub,
+                            "",
+                            ui::switch(t, id, safe, false)
+                                .aria_label(format!("Safe to repeat: {title}"))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    let core = this.app.read(cx).core.clone();
+                                    let (mname, sid) = (cm.clone(), csid.clone());
+                                    this.error = None;
+                                    cx.spawn(async move |this, cx| {
+                                        let res = cx
+                                            .background_executor()
+                                            .spawn(async move { core.failover_mark_safe(&mname, &sid, next) })
+                                            .await;
+                                        let _ = this.update(cx, |v, cx| {
+                                            match res {
+                                                Ok(()) => {
+                                                    v.app.update(cx, |s, cx| {
+                                                        s.refresh_in(std::time::Duration::from_millis(200), cx)
+                                                    });
+                                                }
+                                                Err(e) => v.error = Some(e.to_string()),
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .detach();
+                                }))
+                                .into_any_element(),
+                        )
+                        .into_any_element(),
+                    );
+                }
+            }
+        }
+        Some(Self::group(t, "Sleep handover", None, rows))
     }
 
     fn folder_group(&self, t: &Theme, m: &ApiMachineRow, focused: bool, cx: &Context<Self>) -> AnyElement {
@@ -2597,6 +2730,7 @@ impl SettingsView {
                             .rounded(px(ui::R_ITEM))
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover))
+                            .active(|d| d.opacity(0.8))
                             .child(ui::icon("folder", 14., t.dim))
                             .child(ui::wrap(f.name.clone()).flex_1().min_w_0().text_size(px(13.)).text_color(t.ink))
                             .when(f.kids, |d| d.child(ui::icon("chev", 12., t.faint)))
@@ -3150,7 +3284,7 @@ impl SettingsView {
         );
         let prefs = self.app.read(cx).prefs.clone();
         let mut phone: Vec<AnyElement> = match &prefs {
-            None => vec![ui::loading(t, "st-n-kinds", "Asking the server").into_any_element()],
+            None => vec![Self::missing_prefs(&self.app, t, "st-n-kinds", cx)],
             Some(p) if p.notify.is_empty() => vec![Self::crow(
                 t,
                 "Notification types",
@@ -3240,7 +3374,12 @@ impl SettingsView {
     fn push_block(&self, t: &Theme, id: &'static str, card: bool, cx: &Context<Self>) -> AnyElement {
         let push = self.app.read(cx).prefs.as_ref().and_then(|p| p.push.clone());
         let Some(push) = push else {
-            return ui::loading(t, id, "Asking the server about iPhone notifications").into_any_element();
+            // The notification types above already show the pending read or retry.
+            return if card && self.app.read(cx).prefs.is_none() {
+                div().into_any_element()
+            } else {
+                Self::missing_prefs(&self.app, t, id, cx)
+            };
         };
         if push.ready {
             return ui::setting_row(t, "iPhone notifications", Some(push.explain.into()), None).into_any_element();
@@ -3309,7 +3448,7 @@ impl SettingsView {
                 )
                 .into_any_element()
             } else {
-                ui::loading(t, "st-pv-load", "Reading your choices from the server").into_any_element()
+                Self::missing_prefs(&self.app, t, "st-pv-load", cx)
             };
             return div().child(head).child(body).into_any_element();
         };
@@ -3887,6 +4026,7 @@ impl SettingsView {
             .text_size(px(13.5))
             .when(on, |d| d.bg(t.sel).text_color(t.ink).font_weight(FontWeight::SEMIBOLD))
             .when(!on, |d| d.text_color(t.ink2).hover(move |st| st.bg(hover)))
+            .active(|d| d.opacity(0.8))
             .child(if ic == "mac" {
                 ui::machine_icon("", 15., if on { t.ink } else { t.dim })
             } else {
@@ -3971,6 +4111,9 @@ impl SettingsView {
                         nav = nav.child(
                             ui::focusable(div().id(SharedString::from(format!("st-nav-m-{}", m.name))), &t)
                                 .flex_none()
+                                .role(gpui::Role::Tab)
+                                .aria_selected(mon)
+                                .aria_label(m.label.clone())
                                 .min_h(px(30.))
                                 .py(px(5.))
                                 .pl(px(30.))
@@ -3983,6 +4126,7 @@ impl SettingsView {
                                 .text_size(px(13.))
                                 .when(mon, |d| d.bg(t.sel).text_color(t.ink).font_weight(FontWeight::SEMIBOLD))
                                 .when(!mon, |d| d.text_color(t.dim).hover(move |st| st.bg(hover)))
+                                .active(|d| d.opacity(0.8))
                                 .child(div().flex_none().size(px(7.)).rounded_full().bg(match m.online {
                                     Some(true) => t.warm,
                                     Some(false) => t.bad,
@@ -4496,6 +4640,24 @@ mod view_tests {
             assert!(!v.notes_saving);
         })
         .unwrap();
+    }
+
+    #[test]
+    fn season_preview_tiles_fit_two_per_row_at_narrow_settings_widths() {
+        // Content pane width = window width - sidebar (NAV_W) - horizontal body padding (32 * 2).
+        for win_w in [720.0_f32, 760.0] {
+            let content_w = win_w - NAV_W - 64.;
+            assert!(
+                SEASON_TILE_W * 2. + SEASON_TILE_GAP <= content_w,
+                "two tiles ({}) must fit inside {content_w}px at {win_w}px window width",
+                SEASON_TILE_W * 2. + SEASON_TILE_GAP
+            );
+        }
+        // Inside one tile: 8px padding + 1px border each side, 6px gap between Light and Dark swatches.
+        let swatch_w = (SEASON_TILE_W - 18. - 6.) / 2.;
+        // Inside one swatch: 6px padding + 1px border, then 4px padding + 1px border around "Readable text".
+        let text_w = swatch_w - 14. - 10.;
+        assert!(text_w >= 64., "each swatch needs room for Readable text without overflowing (got {text_w}px)");
     }
 
     #[gpui::test]

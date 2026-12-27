@@ -29,6 +29,14 @@ class DocsLinksTest(unittest.TestCase):
                     bad.append(f'{page.relative_to(DOCS)}: {file}#{at}')
         self.assertEqual(bad, [])
 
+    def test_every_page_is_in_the_menu_or_left_out_on_purpose(self):
+        conf = (DOCS.parent / 'mkdocs.yml').read_text(encoding='utf-8')
+        menu = set(re.findall(r'([\w./-]+\.md)\s*$', conf.split('\nnav:')[1], re.M))
+        out = [ln.strip().strip('/') for ln in re.search(r'^exclude_docs: \|\n((?:  .+\n)+)', conf, re.M).group(1).splitlines()]
+        pages = {p.relative_to(DOCS).as_posix() for p in DOCS.rglob('*.md')}
+        left = sorted(p for p in pages - menu if not any(p == o or p.startswith(o + '/') for o in out))
+        self.assertEqual(left, [], 'the site is not built with a page that has no place in mkdocs.yml')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1,42 +1,48 @@
+import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from tests.helpers import fresh_sb
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
 import features
 
 
-class ChatIcons(unittest.TestCase):
-    def test_thread(self):
+class ChatIconsCompat(unittest.TestCase):
+    def test_decorate_omits_chat_icon_and_strips_legacy_project_png(self):
         with tempfile.TemporaryDirectory() as tmp:
-            icons = features.ChatIcons(Path(tmp) / 'icons.json')
-            row = {'sid': 'next', 'thread': 'first'}
-            snap = {'machines': [{'sessions': [row]}]}
-            icons.choose('first', [], '📚')
-            icons.decorate(snap)
-            self.assertEqual(row['chat_icon'], '📚')
-            icons.choose('first', [], '')
-            icons.decorate(snap)
-            self.assertNotEqual(row['chat_icon'], '📚')
+            saved = Path(tmp) / 'chat-icons.json'
+            saved.write_text(json.dumps({'first': '📚'}), encoding='utf-8')
+            art_saved = Path(tmp) / 'chat-icons_art.json'
+            art_saved.write_text(json.dumps({'first': '89504e470d0a1a0a'}), encoding='utf-8')
 
-    def test_project_art_follows_the_thread(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            icons = features.ChatIcons(Path(tmp) / 'icons.json')
-            first = {'sid': 'first', 'project_png': '89504e470d0a1a0a'}
-            icons.decorate({'machines': [{'sessions': [first]}]})
-            second = {'sid': 'next', 'thread': 'first', 'folder': 'notes'}
-            icons.decorate({'machines': [{'sessions': [second]}]})
-            self.assertEqual(second['chat_icon'], first['chat_icon'])
-            self.assertNotIn('project_png', first)
+            feat = object.__new__(features.Features)
+            for attr in ('threads', 'stars', 'reaper', 'auto', 'projects', 'library', 'groups',
+                         'budget', 'dispatch', 'later', 'changes', 'master', 'activity',
+                         'failover', 'switches'):
+                m = mock.MagicMock()
+                m.decorate = lambda snap: None
+                setattr(feat, attr, m)
 
-    def test_oversize_and_links(self):
+            row = {'sid': 'first', 'project_png': '89504e470d0a1a0a', 'chat_icon': '📚'}
+            snap = {'machines': [{'sessions': [row], 'replaced': []}]}
+            feat.decorate(snap)
+            self.assertNotIn('chat_icon', row)
+            self.assertNotIn('project_png', row)
+            # Saved files on disk are left alone.
+            self.assertEqual(json.loads(saved.read_text(encoding='utf-8')), {'first': '📚'})
+            self.assertEqual(json.loads(art_saved.read_text(encoding='utf-8')), {'first': '89504e470d0a1a0a'})
+
+    def test_chat_icon_action_is_noop_ok_for_older_apps(self):
         with tempfile.TemporaryDirectory() as tmp:
-            sb = fresh_sb(tmp)
-            path = Path(tmp) / 'logo.png'
-            path.write_bytes(bytes(9000))
-            self.assertIsNone(sb._project_art(tmp))
-            path.unlink()
-            path.symlink_to(path)
-            self.assertIsNone(sb._project_art(tmp))
+            saved = Path(tmp) / 'chat-icons.json'
+            sid = '11111111-2222-3333-4444-555555555555'
+            saved.write_text(json.dumps({sid: '📚'}), encoding='utf-8')
+            feat = object.__new__(features.Features)
+            feat.app = mock.MagicMock()
+            feat.HttpError = RuntimeError
+            out = feat.action('studio', 'chat_icon', {'sid': sid, 'emoji': '🧩'})
+            self.assertEqual(out, {'ok': True})
+            feat.app.bump.assert_not_called()
+            self.assertEqual(json.loads(saved.read_text(encoding='utf-8')), {sid: '📚'})

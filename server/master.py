@@ -12,9 +12,7 @@ WORKER_ID_RE = re.compile(r'w-[0-9a-f]{12}')
 SID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}')
 ACTIVE_WORKER = ('queued', 'starting', 'working', 'asked', 'merging')
-ENDED_WORKER = ('merged', 'failed', 'stopped')
 ENDED_JOB = ('done', 'stopped', 'failed')
-LIVE_STATUS = ('idle', 'busy', 'waiting')
 EVENTS_MAX = 200
 EST_TOKENS_PER_WORKER = 60_000
 EST_MIN_PER_WORKER = 6
@@ -192,7 +190,7 @@ class MasterJobs(checks.Checks):
                 if c.get('sid') and not c.get('waiting'):
                     wkeys.add(ck(c['machine'], c['sid']))
             for w in (j.get('workers') or {}).values():
-                if w.get('machine') and w.get('sid') and w.get('state') not in ('asked', 'stopped', 'failed') and m.get('status') != 'dead' and j.get('state') != 'stopping':
+                if w.get('machine') and w.get('sid') and w.get('state') not in ('stopped', 'failed') and m.get('status') != 'dead' and j.get('state') != 'stopping':
                     wkeys.add(ck(w['machine'], w['sid']))
         self.app.fleet.master_disk = any(j.get('state') not in ENDED_JOB and (j.get('limits') or {}).get('min_free_disk_mb')
                                          for j in self.jobs.values())
@@ -384,6 +382,8 @@ class MasterJobs(checks.Checks):
         ev = {'seq': seq, 'at': self.app.clock(), 'kind': kind, 'text': str(text)[:600], 'read': False}
         if wid:
             ev['wid'] = wid
+        if kind in ('worker_asked', 'worker_done'):
+            job['pending_event'] = seq
         evs.append(ev)
         if len(evs) > EVENTS_MAX:
             del evs[:-EVENTS_MAX]
@@ -1161,7 +1161,7 @@ class MasterJobs(checks.Checks):
             return {
                 'ok': True, 'job': self._summary(j),
                 'workers': [self._worker_view(w) for w in (j.get('workers') or {}).values()],
-                'tasks': self._plan(j), 'check_summary': checks.summary(j), 'final': j.get('final'),
+                'tasks': self._plan(j), 'check_summary': checks.summary(j), 'final': {k: v for k, v in j['final'].items() if k != 'pictures'} if j.get('final') else None,
                 'merge_queue': list(j.get('merge_queue') or []),
                 'events': [dict(e) for e in j.get('events') or []],
             }
@@ -1422,8 +1422,9 @@ class MasterJobs(checks.Checks):
         status = row.get('status')
         now = self.app.clock()
         if status == 'waiting':
-            # Keep a waiting worker visible until it can be answered directly.
+            # Only an explicit escalation puts this question on the job row.
             q_text = row.get('needs') or ((row.get('ask') or {}).get('summary') if isinstance(row.get('ask'), dict) else None) or 'Worker is waiting for an answer.'
+            q_text = str(q_text)[:600]
             with self.lock:
                 j = self.jobs[jid]
                 cur = j['workers'][wid]
@@ -1537,6 +1538,26 @@ class MasterJobs(checks.Checks):
         finally:
             self.poll_lock.release()
 
+    def _deliver_event(self, j):
+        # Coalesce events and send a fixed instruction. Worker text stays in the job.
+        with self.lock:
+            seq, master = j.get('pending_event'), dict(j['master'])
+            if not seq or j['state'] != 'running' or master.get('status') != 'idle':
+                return
+        body = dict(machine=master['machine'], sid=master['sid'], when='idle',
+                    id=f"event-{j['id']}-{seq}",
+                    text="A worker finished or asked a question. Read workers(do='list'). "
+                         "Use escalate for questions that need the person.")
+        try:
+            result = self.app.message(body, 'master_event', None)
+        except self.HttpError:
+            return  # Retry on the next poll without blocking merges.
+        if result.get('ok'):
+            with self.lock:
+                if j.get('pending_event') == seq and j['master'].get('sid') == master['sid']:
+                    j.pop('pending_event')
+                    self._save()
+
     @serialized
     def _poll_job(self, jid, snap_by_name):
         with self.lock:
@@ -1567,6 +1588,7 @@ class MasterJobs(checks.Checks):
         for wid in list(j['workers']):
             self._poll_worker(jid, wid, snap_by_name)
         if online and row and m.get('status') != 'dead' and j.get('grant_hash'):
+            self._deliver_event(j)
             self._drain_queued(jid)
             self._drain_merges(jid)
             return j['state'] == 'running' and self._has_checks(j)
@@ -1708,8 +1730,8 @@ class MasterJobs(checks.Checks):
             check_cmd=j.get('check_cmd'),
             allow_nested=bool(j.get('allow_nested')),
             workers=[self._worker_view(w) for w in (j.get('workers') or {}).values()],
-            tasks=self._plan(j), retries=j.get('retries', 2), final=j.get('final'),
-            check_summary=checks.summary(j), github=j.get('github'), comments=j.get('comments', False),
+            tasks=self._plan(j), retries=j.get('retries', 2), final={k: v for k, v in j['final'].items() if k != 'pictures'} if j.get('final') else None,
+            final_report=checks.final_report(j), check_summary=checks.summary(j), github=j.get('github'), comments=j.get('comments', False),
             merge_queue=list(j.get('merge_queue') or []),
             events=list(j.get('events') or []),
         )

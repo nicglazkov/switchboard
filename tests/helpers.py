@@ -17,7 +17,7 @@ _held = collections.deque()
 atexit.register(lambda: [s.close() for s in _held])
 
 
-def free_port():
+def free_port(*, lease=None):
     """A port for a server that is started later. Not one from the system's own range (32768 and up on Linux): any
     connection or other test may be given that one before the server is up. Its UDP twin stays bound here for a while,
     so that the test files running beside this one do not pick it too. The Rust tests (keys_tests.rs) take theirs from
@@ -27,10 +27,15 @@ def free_port():
         try:
             twin.bind(('127.0.0.1', port))
             with socket.socket() as s:
-                s.bind(('127.0.0.1', port))
+                # The installer's check binds all interfaces. A loopback-only
+                # probe misses listeners bound to a different address.
+                s.bind(('0.0.0.0' if lease is not None else '127.0.0.1', port))
         except OSError:
             twin.close()
             continue
+        if lease is not None:
+            lease(twin.close)
+            return port
         _held.append(twin)
         if len(_held) > 40:
             _held.popleft().close()

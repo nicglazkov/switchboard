@@ -134,8 +134,11 @@ class HandoverServerTest(unittest.TestCase):
 
     def test_once_is_never_silently_permanent(self):
         app = self.app(agent='codex', account='cx')
-        self.fails(app, 400, model='gpt-6-codex', when='once')
-        self.assertEqual(self.m.got('resume'), [])
+        self.fails(app, 400, agent='claude', model='opus', when='once')  # another agent: a new chat
+        self.assertEqual((self.m.got('resume'), self.m.got('start')), ([], []))
+        self.wait(app, self.ask(app, model='gpt-6-codex', when='once')['job'])  # the same chat: it goes back after one reply
+        sw, = app.feat.switches.items.values()
+        self.assertEqual((sw['once'], sw['state'], sw['to_model']), (True, 'waiting_reply', 'gpt-6-codex'))
 
     def test_a_codex_chat_changes_its_model_the_same_way(self):
         app = self.app(agent='codex', account='cx')
@@ -700,6 +703,37 @@ class ContinueMoveServerTest(unittest.TestCase):
         imports = [c for c in m.got('import_chat') if c.get('stage') == 'finish']
         self.assertEqual([c['kind'] for c in imports], ['native', 'whole_text'])
         self.assertIn('full conversation text', j['note'])
+
+    def test_same_provider_switch_refuses_while_asking_for_claude_and_codex_unless_now(self):
+        # Claude chat stopped at a question
+        app, _ = self.setup_pair()
+        app.fleet.state['desk']['features'] = list(app.fleet.state['desk']['features']) + ['relaunch']
+        app.fleet.state['desk']['sessions'][0]['status'] = 'waiting'
+        for when in (None, 'idle'):
+            body = {'machine': 'desk', 'sid': SID, 'agent': 'claude', 'model': 'opus'}
+            if when:
+                body['when'] = when
+            with self.assertRaises(server.HttpError) as cm:
+                app.post('/api/handover', body)
+            self.assertEqual(cm.exception.code, 409)
+            self.assertEqual(str(cm.exception), 'This chat is asking something. Answer it first.')
+        # Explicit when='now' still works
+        ok = app.post('/api/handover', {'machine': 'desk', 'sid': SID, 'agent': 'claude', 'model': 'opus', 'when': 'now'})
+        self.assertTrue(ok.get('ok') or ok.get('job'))
+
+        # Codex chat stopped at a question
+        app2, _ = self.setup_pair()
+        app2.fleet.state['desk']['sessions'][0].update(agent='codex', status='waiting', model='gpt-5.4')
+        for when in (None, 'idle'):
+            body = {'machine': 'desk', 'sid': SID, 'agent': 'codex', 'model': 'gpt-6-codex'}
+            if when:
+                body['when'] = when
+            with self.assertRaises(server.HttpError) as cm:
+                app2.post('/api/handover', body)
+            self.assertEqual(cm.exception.code, 409)
+            self.assertEqual(str(cm.exception), 'This chat is asking something. Answer it first.')
+        ok2 = app2.post('/api/handover', {'machine': 'desk', 'sid': SID, 'agent': 'codex', 'model': 'gpt-6-codex', 'when': 'now'})
+        self.assertTrue(ok2.get('ok') or ok2.get('job'))
 
 
 if __name__ == '__main__':

@@ -26,7 +26,8 @@ NAMES = ('server', 'downloads', 'hub')
 USUAL = (8130, 8131, 8132)
 ENV = ('SWITCHBOARD_PORT', 'SWITCHBOARD_DOWNLOADS_PORT', 'SWITCHBOARD_HUB_PORT')
 FILE = 'ports.json'
-OWN = {8136, 8137}  # the hub's listener for paired computers and switchboard-node's own: never picked
+TUNNEL_PORT = 8136
+OWN = {TUNNEL_PORT, 8137}  # the hub's listener for paired computers and switchboard-node's own: never picked
 TOP = 32768         # from here up a system hands ports out by itself (Linux), so one picked there may be taken later
 WAIT = 1.5          # seconds a program on a port gets to say what it is
 
@@ -304,12 +305,35 @@ def sentence(port, name, ours):
     return f"Another program already uses port {port}. Its name couldn't be found."
 
 
+def tunnel_port(env=None):
+    """Port of the hub's tunnel listener for paired computers (8136, unless SWITCHBOARD_HUB_TUNNEL_LISTEN sets another)."""
+    raw = (os.environ if env is None else env).get('SWITCHBOARD_HUB_TUNNEL_LISTEN') or ''
+    m = re.search(r':(\d+)$', raw.strip())
+    return int(m.group(1)) if m else TUNNEL_PORT
+
+
+def tunnel_taken(port=None):
+    """Sentence naming what holds the hub's tunnel port (8136) when another program has it, else None."""
+    p = tunnel_port() if port is None else port
+    if not busy(p):
+        return None
+    name, ours = who(p)
+    if name and name.lower() in ('switchboard-hub', 'switchboard-hub.exe'):
+        return None
+    return sentence(p, name, ours)
+
+
 def main(argv):
     sys.stdout.reconfigure(errors='replace')  # (a name in letters the console doesn't have)
     try:
         what = argv[0]
         if what == 'get':
             print(*read())
+            return 0
+        if what == 'tunnel':
+            why = tunnel_taken()
+            if why:
+                print(why)
             return 0
         ports = tuple(int(x) for x in argv[1].split(','))
         # (a home whose environment names other kinds of ports, like 443, goes on as it was: only what is asked for with

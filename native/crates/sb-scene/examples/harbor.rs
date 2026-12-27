@@ -207,6 +207,16 @@ fn bench() {
     let [mid, slow, most] = [0.5, 0.99, 1.].map(|p| at(&mut gaps, p));
     println!("between pictures: {mid:.1} ms, the slowest 1% {slow:.1}, the slowest {most:.1}; {:?}", stage.count());
     println!("processor: {spent:.0}% of one core; memory open: {} MB", used().1);
+    // Keep working ships in the scene. Allow an in-flight frame to finish.
+    stage.seen(false);
+    std::thread::sleep(Duration::from_secs(1));
+    while rx.try_recv().is_ok() {
+        stage.take();
+    }
+    let covered = stage.count().0;
+    std::thread::sleep(Duration::from_secs(10));
+    println!("covered for 10 s: {} pictures", stage.count().0 - covered);
+    stage.seen(true);
     // Nothing works and nobody waits: it comes to rest.
     let mut h = made(4, 20);
     h.chats.iter_mut().for_each(|c| c.doing = Doing::Finished);

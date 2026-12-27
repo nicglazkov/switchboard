@@ -457,10 +457,10 @@ pub fn uninstall(
     let app = plan.remove.iter().find(|i| i.what == What::App).map(|i| i.path.clone()).unwrap_or_default();
     quit_running(p, &app, stop, ask_force, ev)?;
     let mut out = Outcome::default();
-    // The login item, the Dock icon and the shortcuts first, so nothing points at a missing app if a later step fails;
-    // the Settings > Apps entry after the app, so a failed removal can still be retried from there.
+    // The app first, so a failed removal (such as a file in the app folder held open on Windows) leaves the
+    // shortcuts, login item, Dock icon and Settings > Apps entry intact until the app itself is gone.
     let order =
-        [What::LoginItem, What::Dock, What::Shortcuts, What::App, What::Registry, What::Caches, What::Data, What::Node];
+        [What::App, What::LoginItem, What::Dock, What::Shortcuts, What::Registry, What::Caches, What::Data, What::Node];
     for what in order {
         let items: Vec<_> = plan.remove.iter().filter(|i| i.what == what).collect();
         if items.is_empty() {
@@ -883,6 +883,8 @@ mod tests {
         calls: std::sync::Mutex<Vec<String>>,
         /// The app's folder is open in a terminal: it can be emptied but not removed.
         folder_stays: bool,
+        /// Another program holds a file in the app folder open.
+        app_busy: bool,
     }
 
     impl Registering {
@@ -917,6 +919,9 @@ mod tests {
             Ok("start menu".into())
         }
         fn remove_app(&self, app: &Path) -> io::Result<Applied> {
+            if self.app_busy {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "file in use"));
+            }
             swap::remove_tree(app)?;
             if self.folder_stays {
                 std::fs::create_dir_all(app)?;
@@ -945,7 +950,12 @@ mod tests {
 
     #[test]
     fn a_registering_system_registers_every_install_and_applies_choices_once() {
-        let r = Registering { t: setup("registering", false), calls: Default::default(), folder_stays: false };
+        let r = Registering {
+            t: setup("registering", false),
+            calls: Default::default(),
+            folder_stays: false,
+            app_busy: false,
+        };
         let s = prepare(&r, &opts(&r.t, "0.8.3")).unwrap();
         let asked = Choices { desktop_shortcut: true, ..Default::default() };
         let mut events = vec![];
@@ -967,7 +977,12 @@ mod tests {
 
     #[test]
     fn an_empty_folder_that_stays_does_not_stop_the_uninstall() {
-        let r = Registering { t: setup("folder-stays", false), calls: Default::default(), folder_stays: true };
+        let r = Registering {
+            t: setup("folder-stays", false),
+            calls: Default::default(),
+            folder_stays: true,
+            app_busy: false,
+        };
         let s = prepare(&r, &opts(&r.t, "1.0.0")).unwrap();
         install(&r, &s, Choices::default(), &|| false, &mut || false, &mut |_| {}).unwrap();
         let plan = uninstall_plan(&r, &s.dest, true);
@@ -975,5 +990,24 @@ mod tests {
         assert_eq!(r.calls.lock().unwrap().last().unwrap(), "unregister", "no dead entry in Settings");
         assert!(!r.t.root.join("home/settings").exists(), "the settings went too");
         assert_eq!(out.notes, ["The empty folder is still there."]);
+    }
+
+    #[test]
+    fn a_failed_app_removal_leaves_shortcuts_and_login_item_intact() {
+        let r =
+            Registering { t: setup("app-busy", false), calls: Default::default(), folder_stays: false, app_busy: true };
+        let s = prepare(&r, &opts(&r.t, "1.0.0")).unwrap();
+        install(&r, &s, Choices::default(), &|| false, &mut || false, &mut |_| {}).unwrap();
+        let shortcut = r.t.root.join("home/desktop/Switchboard.lnk");
+        std::fs::create_dir_all(shortcut.parent().unwrap()).unwrap();
+        std::fs::write(&shortcut, "lnk").unwrap();
+        r.calls.lock().unwrap().clear();
+        let mut plan = uninstall_plan(&r, &s.dest, false);
+        plan.remove.push(uninstall::Item { what: uninstall::What::LoginItem, path: "HKCU\\Run\\Switchboard".into() });
+        plan.remove.push(uninstall::Item { what: uninstall::What::Shortcuts, path: shortcut.clone() });
+        let err = uninstall(&r, &plan, &|| false, &mut || false, &mut |_| {}).unwrap_err();
+        assert!(err.contains("file in use"), "{err}");
+        assert!(shortcut.exists(), "shortcut must stay when app removal fails");
+        assert!(r.calls.lock().unwrap().is_empty(), "neither login item nor registry should be touched: {:?}", r.calls);
     }
 }

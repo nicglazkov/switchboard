@@ -55,7 +55,12 @@ printf %s "$SB_BUILD" > dist/Switchboard-mac.zip.build; echo node > dist/switchb
     'native/scripts/build-dmg.sh': NOTE + r'''
 echo "until ${SB_MAC_EASY_UNTIL:-none}."
 [ "${SB_SIGN_STEP:-}" = sign ] || echo "aa  app ${LEAK:-}" > dist/unsigned-mac.sha256
-for f in Switchboard-1.2.3.dmg switchboard-node-mac switchboard-hub-mac; do echo "$f$S" > dist/$f; done''',
+for f in Switchboard-1.2.3.dmg switchboard-node-mac switchboard-hub-mac; do echo "$f$S" > dist/$f; done
+if [ -n "${SB_SIGN_IDENTITY:-}" ]; then
+python3 -c "
+import zipfile
+with zipfile.ZipFile('dist/Switchboard-mac.zip', 'w') as z: z.writestr('S.app/server-kit/python/p', 'signed')"
+fi''',
     'native/scripts/build-windows.sh': NOTE + r'''
 [ "${SB_SIGN_STEP:-}" = sign ] || echo "aa  app ${LEAK:-}" > dist/unsigned-windows.sha256
 S=${SB_WIN_SIGN_CERT:+ signed}
@@ -173,6 +178,8 @@ class ReleaseTest(unittest.TestCase):
         self.git('push', '-q', 'origin', 'HEAD:main', cwd=self.tmp / 'seed')
         for name in ('release.py', 'artifact_paths.py', 'publish_render.py', 'update-key.sh', 'hosts.sh'):
             self.put('native/scripts/' + name, (SCRIPTS / name).read_text())
+        # The release harness simulates a human review. The receipt itself has separate tests.
+        self.put('native/scripts/public_review.py', "import sys\nassert len(sys.argv) == 4\n")
         for name, text in STUBS.items():
             self.put(name, 'set -eu\n' + text + '\n')
         self.put('scripts/changelog.py', CHANGELOG_PY)
@@ -836,6 +843,33 @@ class ReleaseTest(unittest.TestCase):
             self.assertIn('stopped at: checksums and the parts list', said)
             self.assertIn('private commit id', said)
             shutil.rmtree(self.tmp / 'work')
+
+    def test_mac_zip_signature_rejects_ad_hoc_and_accepts_developer_id(self):
+        import zipfile
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location('release_sig', SCRIPTS / 'release.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        zp = self.tmp / 'Switchboard-mac.zip'
+        with zipfile.ZipFile(zp, 'w') as z:
+            z.writestr('Switchboard.app/Contents/MacOS/Switchboard', b'\xcf\xfa\xed\xfe')
+
+        def fake_run(info):
+            def run(cmd, **kw):
+                if cmd[0] == 'ditto':
+                    return mock.Mock(returncode=0, stdout='', stderr='')
+                if cmd[:2] == ['codesign', '--verify']:
+                    return mock.Mock(returncode=0, stdout='', stderr='')
+                return mock.Mock(returncode=0, stdout='', stderr=info)
+            return run
+
+        with mock.patch.object(mod.sys, 'platform', 'darwin'), \
+                mock.patch.object(mod.shutil, 'which', lambda x: f'/usr/bin/{x}'):
+            with mock.patch.object(mod.subprocess, 'run', fake_run('Signature=adhoc\nTeamIdentifier=not set\n')):
+                with self.assertRaisesRegex(mod.Stop, 'ad hoc signed'):
+                    mod.verify_mac_zip_signature(str(zp))
+            with mock.patch.object(mod.subprocess, 'run', fake_run('Authority=Developer ID Application: Example\nTeamIdentifier=ABCDE12345\n')):
+                mod.verify_mac_zip_signature(str(zp))
 
 
 class KnownLeaksTest(unittest.TestCase):

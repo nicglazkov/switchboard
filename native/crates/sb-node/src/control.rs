@@ -178,6 +178,7 @@ async fn devices(State(k): State<Arc<Shared>>) -> Response {
         // ("removing": computers that were removed and that the hub has not forgotten yet)
         // ("check": nobody has looked at the list since this home computer was brought back from a backup)
         Ok(d) => answer(json!({"ok": true, "devices": d, "removing": k.removing(), "check": k.to_check(),
+                               "claimed": k.claimed_home(),
                                "roster": k.status().ok().and_then(|s| s.roster)})),
         Err(e) => refuse(StatusCode::CONFLICT, e),
     }
@@ -295,12 +296,30 @@ async fn home_move(State(k): State<Arc<Shared>>, bytes: axum::body::Bytes) -> Re
         Ok(v) => v,
         Err(r) => return *r,
     };
-    let bad =
-        || refuse_as(StatusCode::BAD_REQUEST, &Refusal::new("bad_input", "Say which computer, or resume, or undo."));
-    let ask = match (v["resume"] == true, v["undo"] == true, v["to"].as_str()) {
-        (true, false, None) => MoveAsk::Resume,
-        (false, true, None) => MoveAsk::Undo,
-        (false, false, Some(id)) => match id.parse::<DeviceId>() {
+    let bad = || {
+        refuse_as(
+            StatusCode::BAD_REQUEST,
+            &Refusal::new("bad_input", "Say which computer, or resume, or undo, or take_back."),
+        )
+    };
+    let confirm = v["confirm"] == true;
+    let ask = match (v["resume"] == true, v["undo"] == true, v["take_back"] == true, v["to"].as_str()) {
+        (true, false, false, None) => {
+            if confirm {
+                MoveAsk::ResumeConfirmed
+            } else {
+                MoveAsk::Resume
+            }
+        }
+        (false, true, false, None) => {
+            if confirm {
+                MoveAsk::UndoConfirmed
+            } else {
+                MoveAsk::Undo
+            }
+        }
+        (false, false, true, None) => MoveAsk::TakeBack,
+        (false, false, false, Some(id)) => match id.parse::<DeviceId>() {
             Ok(id) => MoveAsk::To { id, retire: v["retire"] == true },
             Err(_) => return bad(),
         },
@@ -721,10 +740,43 @@ pub async fn home_cmd(args: &[String]) -> i32 {
             Asked::Nobody => crate::fail(NOT_RUNNING, 1),
         },
         Some("move") => {
-            let ask_body = if flag("--resume") {
-                json!({"resume": true})
+            let ask_body = if flag("--take-back") {
+                complain!("This makes this computer the home computer again from its kept key.");
+                complain!(
+                    "Only do this if the new home computer is gone for good. That other computer must NEVER run as the home computer again."
+                );
+                complain!("Type yes to continue:");
+                let mut answer = String::new();
+                if std::io::stdin().read_line(&mut answer).is_err() || answer.trim() != "yes" {
+                    return crate::fail("Nothing was changed.", 1);
+                }
+                json!({"take_back": true})
+            } else if flag("--resume") {
+                let confirm = flag("--confirm");
+                if confirm {
+                    complain!(
+                        "You are confirming that the other computer is now the home computer, so this computer can finish retiring."
+                    );
+                    complain!("Type yes to continue:");
+                    let mut answer = String::new();
+                    if std::io::stdin().read_line(&mut answer).is_err() || answer.trim() != "yes" {
+                        return crate::fail("Nothing was changed.", 1);
+                    }
+                }
+                json!({"resume": true, "confirm": confirm})
             } else if flag("--undo") {
-                json!({"undo": true})
+                let confirm = flag("--confirm");
+                if confirm {
+                    complain!(
+                        "You are confirming that the other computer is NOT the home computer, so this computer will become home again."
+                    );
+                    complain!("Never run two home computers at once. Type yes to continue:");
+                    let mut answer = String::new();
+                    if std::io::stdin().read_line(&mut answer).is_err() || answer.trim() != "yes" {
+                        return crate::fail("Nothing was changed.", 1);
+                    }
+                }
+                json!({"undo": true, "confirm": confirm})
             } else {
                 let Some(name) = plain.first() else { return crate::usage() };
                 let rows = match list(&k).await {
@@ -745,6 +797,10 @@ pub async fn home_cmd(args: &[String]) -> i32 {
             match ask(&k, "POST", "/home/move", Some(ask_body), 3700).await {
                 Asked::Yes(v) if v["state"] == "undone" => {
                     say!("The move was called off. This computer is the home computer, as before.");
+                    0
+                }
+                Asked::Yes(v) if v["state"] == "taken_back" => {
+                    say!("This computer is the home computer again. Never start the other computer as home again.");
                     0
                 }
                 Asked::Yes(v) => {

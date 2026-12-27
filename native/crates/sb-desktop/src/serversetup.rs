@@ -135,13 +135,9 @@ pub fn installing_confirm(is: Installing, restart: bool, busy: Option<String>) -
              will stay in place."
                 .into()
         }
-        Installing::Going { command: true, .. } => {
-            "Stopping now may leave part of the server running. Run setup again to finish. To remove the server, run \
-             ~/.local/bin/switchboard uninstall in a terminal."
+        Installing::Going { before: false, .. } => {
+            "If you stop now, setup will remove what it put in place so far. Run setup again any time to start over."
                 .into()
-        }
-        Installing::Going { .. } => {
-            "Stopping now may leave part of the server running. Run setup again to finish.".into()
         }
     };
     let (ok, cancel) = match is {
@@ -1120,8 +1116,14 @@ impl BoardView {
             .iter()
             .filter(|m| mine.is_some() && Some(&m.name) != mine.as_ref() && Some(m.name.to_lowercase()) != home)
             .skip(usize::from(far.is_some() && home.is_none()));
-        // What kind of computer it is isn't known.
-        let others = others.map(|m| (format!("computer {}", m.name), m.label.clone(), sb_scene::Kind::Desktop));
+        let others = others.map(|m| {
+            let kind = match m.form.as_deref() {
+                Some("laptop") => sb_scene::Kind::Laptop,
+                Some("server") => sb_scene::Kind::Server,
+                _ => sb_scene::Kind::Desktop,
+            };
+            (format!("computer {}", m.name), m.label.clone(), kind)
+        });
         let phones = s.phones.iter().map(|p| (format!("phone {}", p.id), p.name.clone(), sb_scene::Kind::Phone));
         setupscene::connect(&mut now, &mut who, others.chain(phones).collect());
         let last = app.snap.sessions().into_iter().next();
@@ -1401,7 +1403,7 @@ impl BoardView {
         let t = c.t;
         let cx = c.cx;
         let mark = match ch.mark {
-            Mark::Wait => ui::spinner(gpui::ElementId::from(format!("chk-spin-{i}")), 16., t.dim),
+            Mark::Wait => crate::setupscene::busy(c.cx, gpui::ElementId::from(format!("chk-spin-{i}")), 16., t.dim),
             Mark::Ok => badge(t.warm, "check"),
             Mark::Warn => badge(t.cold, "warn"),
             Mark::Bad => badge(t.bad, "x"),
@@ -1584,7 +1586,9 @@ impl BoardView {
                     .justify_center()
                     .child(div().size(px(6.)).rounded_full().bg(t.line2))
                     .into_any_element(),
-                StepState::Now => ui::spinner(gpui::ElementId::from(format!("step-spin-{i}")), 16., t.accent),
+                StepState::Now => {
+                    crate::setupscene::busy(c.cx, gpui::ElementId::from(format!("step-spin-{i}")), 16., t.accent)
+                }
                 StepState::Done => badge(t.warm, "check"),
                 StepState::Failed => badge(t.bad, "x"),
             };
@@ -2764,9 +2768,8 @@ mod tests {
     #[test]
     fn the_question_says_what_a_stop_leaves() {
         let says = |before, command| installing_confirm(Installing::Going { before, command }, false, None).body;
-        let uninstall = "~/.local/bin/switchboard uninstall";
-        assert_eq!(says(false, true).contains(uninstall), CAN_STOP);
-        assert!(!says(false, false).contains(uninstall) && !says(true, true).contains(uninstall));
+        assert_eq!(says(false, true).contains("remove what it put in place"), CAN_STOP);
+        assert_eq!(says(false, false).contains("remove what it put in place"), CAN_STOP);
         assert_eq!(says(true, true).contains("restore the previous server"), CAN_STOP);
         assert_eq!(installing_confirm(Installing::Leaving, true, None).cancel, "Restart now");
     }

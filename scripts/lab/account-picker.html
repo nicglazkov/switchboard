@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Account picker comparison</title>
+<style>
+body{font:16px system-ui;color:#182c39;background:#f5f8fa;margin:4vw;max-width:900px}
+select,input,button{font:inherit;padding:.5rem;border:1px solid #abc;border-radius:6px;background:white;color:inherit;max-width:100%;box-sizing:border-box}
+main{display:grid;gap:1rem;margin-block:1rem} main.side{grid-template-columns:minmax(100px,25%) 1fr}
+nav,section{min-width:0} nav button{display:block;width:100%}
+button[aria-pressed=true],button[aria-selected=true]{background:#154f76;color:white}
+#rows{display:grid;gap:4px;margin-block:.6rem}#rows button{text-align:left;overflow-wrap:anywhere}
+.cards #rows{grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr))}
+:focus-visible{outline:3px solid #c26115}
+@media(max-width:560px){main.side{display:block}nav button{display:inline-block;width:auto}}
+</style>
+<h1>Choose where to start</h1>
+<label>Computers <select id="size"><option>1</option><option>12</option><option selected>3000</option></select></label>
+<label>Layout <select id="layout"><option value="side">Account sidebar</option><option value="list">Account menu</option><option value="cards">Cards</option></select></label>
+<main><nav aria-label="Account"></nav><section>
+<input type="search" placeholder="Computer name or ID" aria-label="Find a computer">
+<p id="count" role="status"></p><div role="listbox" aria-label="Computers" id="rows"></div>
+<button id="prev">Previous</button> <button id="next">Next</button>
+</section></main>
+<output></output>
+<script>
+const $=s=>document.querySelector(s), accounts=['Personal','Work'], limit=12
+let account=accounts[0], data=[], matches=[], index=0
+function selectAccount(value){
+ account=value
+ const nav=$('nav')
+ nav.replaceChildren()
+ if($('#layout').value==='list'){
+  const menu=document.createElement('select')
+  menu.setAttribute('aria-label','Account')
+  accounts.forEach(a=>menu.add(new Option(a,a,false,a===account)))
+  menu.onchange=()=>{selectAccount(menu.value);$('nav select').focus()}
+  nav.append(menu)
+ } else for(const a of accounts){
+  const b=document.createElement('button')
+  b.textContent=a
+  b.setAttribute('aria-pressed',a===account)
+  b.onclick=()=>{selectAccount(a);$('nav [aria-pressed=true]').focus()}
+  nav.append(b)
+ }
+ filter()
+}
+function reset(){
+ $('main').className=$('#layout').value
+ data=accounts.flatMap(a=>Array.from({length:Number($('#size').value)},(_,i)=>({account:a,id:String(i+1).padStart(4,'0'),label:accounts[i%2]})))
+ selectAccount(account)
+}
+function filter(){
+ $('output').value=''
+ const q=$('input').value.trim().toLowerCase()
+ matches=data.filter(d=>d.account===account && (d.label+' '+d.id).toLowerCase().includes(q))
+ draw(0,false)
+}
+function draw(i,focus=true){
+ index=Math.max(0,Math.min(i,matches.length-1))
+ const start=Math.floor(index/limit)*limit, rows=$('#rows')
+ rows.replaceChildren()
+ $('#count').textContent=matches.length ? (start+1)+' to '+Math.min(start+limit,matches.length)+' of '+matches.length : 'No computers found'
+ $('#prev').disabled=start===0
+ $('#next').disabled=start+limit>=matches.length
+ matches.slice(start,start+limit).forEach((d,j)=>{
+  const b=document.createElement('button')
+  b.textContent=d.label+' · '+d.id+' · '+d.account+' account'
+  b.setAttribute('role','option')
+  b.setAttribute('aria-selected',start+j===index)
+  b.tabIndex=start+j===index?0:-1
+  b.onclick=()=>{draw(start+j);$('output').value='Selected '+b.textContent}
+  rows.append(b)
+ })
+ if(focus) rows.children[index-start]?.focus()
+}
+$('#rows').onkeydown=e=>{
+ const to={ArrowDown:index+1,ArrowUp:index-1,Home:0,End:matches.length-1,PageDown:index+limit,PageUp:index-limit}[e.key]
+ if(to!==undefined){e.preventDefault();draw(to)}
+}
+$('#prev').onclick=()=>draw(index-limit)
+$('#next').onclick=()=>draw(index+limit)
+$('input').oninput=filter
+$('#size').onchange=$('#layout').onchange=reset
+reset()
+if(location.hash==='#check'){
+ for(const mode of ['side','list','cards']){
+  $('#layout').value=mode
+  reset()
+  selectAccount('Work')
+  $('#rows').dispatchEvent(new KeyboardEvent('keydown',{key:'End'}))
+  if(document.documentElement.scrollWidth>document.documentElement.clientWidth) throw Error('Layout too wide: '+mode)
+  if(index!==2999 || $('#rows').children.length>limit || document.activeElement!==$('#rows').lastChild) throw Error(mode)
+  $('input').value='3000'
+  filter()
+  $('#rows button').click()
+  if(matches.length!==1 || !$('output').value.endsWith('Work account')) throw Error(mode)
+  $('input').value=''
+ }
+ reset()
+ $('output').value='All three layouts passed at this width.'
+}
+</script></html>

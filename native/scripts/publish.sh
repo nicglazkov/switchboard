@@ -9,6 +9,7 @@
 #   Switchboard-windows.zip          (from build-windows.sh)
 #   Switchboard-linux-x86_64         (from build-linux.sh)
 #   Switchboard-linux-x86_64.tar.gz  (optional)
+#   Switchboard-linux-x86_64.deb     (optional)
 #   Switchboard-android.apk          (optional; android/dist/, else the copy on the publish
 #                                     host in ~/switchboard-android from android/scripts/build.sh)
 #
@@ -82,7 +83,9 @@ MISSING=()
 for f in Switchboard-mac.zip Switchboard-windows.zip Switchboard-linux-x86_64; do
   if [ -f "$DIST/$f" ]; then FILES+=("$DIST/$f"); else MISSING+=("$f"); fi
 done
-[ -f "$DIST/Switchboard-linux-x86_64.tar.gz" ] && FILES+=("$DIST/Switchboard-linux-x86_64.tar.gz")
+for f in Switchboard-linux-x86_64.tar.gz Switchboard-linux-x86_64.deb; do
+  [ ! -f "$DIST/$f" ] || FILES+=("$DIST/$f")
+done
 APK="$NATIVE/../android/dist/Switchboard-android.apk"
 [ -f "$APK" ] && FILES+=("$APK")
 

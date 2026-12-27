@@ -27,7 +27,7 @@ Use the package for your processor. From the folder containing the downloaded pa
 | Processor | Install or upgrade |
 |---|---|
 | Intel or AMD 64-bit | `sudo apt install ./Switchboard-linux-x86_64.deb` |
-| ARM64 | `sudo apt install ./Switchboard-linux-arm64.deb` |
+| ARM64 | Not available yet |
 
 Open **Switchboard** from the applications menu or run `switchboard-app`. Use the package manager for updates. To remove the packaged app, run `sudo apt remove switchboard`. This removes the installed program, icon and menu entry. Your chats and personal settings stay in your account.
 

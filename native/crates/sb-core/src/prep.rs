@@ -81,6 +81,8 @@ pub struct PrepRunRequest {
     pub approved: bool,
     pub plan_hash: String,
     pub approved_commands: Vec<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copy_from: Option<PrepCopySource>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -99,6 +101,8 @@ pub struct PrepStepResult {
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct PrepRunResult {
+    #[serde(default)]
+    pub folder: String,
     #[serde(default)]
     pub ok: bool,
     #[serde(default)]
@@ -120,15 +124,11 @@ pub struct PrepRunResult {
 impl PrepPlan {
     /// True only when there are reviewed project-scoped steps to run on this computer and it is not already ready.
     pub fn can_approve(&self) -> bool {
-        self.supported
-            && !self.ready
-            && self.needs_approval
-            && self.needs_copy_from.is_none()
-            && !self.steps.is_empty()
-            && self.plan_hash.len() == 64
+        self.supported && !self.ready && self.needs_approval && !self.steps.is_empty() && self.plan_hash.len() == 64
     }
 
-    /// Build an explicit person-approved run request from the exact plan shown on screen.
+    /// Build an explicit person-approved run request from the exact plan shown on screen,
+    /// carrying `copy_from` when the project will be copied to this computer first (#226).
     pub fn approval_request(&self) -> Option<PrepRunRequest> {
         if !self.can_approve() {
             return None;
@@ -140,6 +140,7 @@ impl PrepPlan {
             approved: true,
             plan_hash: self.plan_hash.clone(),
             approved_commands: self.steps.iter().map(|s| s.command.clone()).collect(),
+            copy_from: self.needs_copy_from.clone(),
         })
     }
 }
@@ -189,7 +190,7 @@ mod tests {
     }
 
     #[test]
-    fn ready_or_copy_needed_plan_cannot_run_directly() {
+    fn ready_plan_cannot_run_and_copy_plan_carries_copy_from() {
         let ready = sample_plan(true, false);
         assert!(!ready.can_approve());
         assert!(ready.approval_request().is_none());
@@ -197,8 +198,15 @@ mod tests {
         let mut needs_copy = sample_plan(false, true);
         needs_copy.needs_copy_from =
             Some(PrepCopySource { machine: "laptop".into(), label: "Laptop".into(), folder: "web".into() });
-        assert!(!needs_copy.can_approve());
-        assert!(needs_copy.approval_request().is_none());
+        assert!(needs_copy.can_approve());
+        let req = needs_copy.approval_request().expect("copy-and-prepare should build approval request");
+        assert!(req.approved);
+        assert_eq!(req.copy_from.as_ref().map(|c| c.machine.as_str()), Some("laptop"));
+        needs_copy.machine = "work".into();
+        assert_ne!(needs_copy.approval_request().as_ref(), Some(&req));
+        let reply: PrepRunResult = serde_json::from_str(r#"{"ok":true,"folder":"snap:s-0123456789ab"}"#).unwrap();
+        assert_eq!(reply.folder, "snap:s-0123456789ab");
+        assert_eq!(req.approved_commands, vec![vec!["npm".to_string(), "ci".to_string()]]);
     }
 
     #[test]

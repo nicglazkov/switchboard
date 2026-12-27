@@ -791,6 +791,7 @@ impl TermTab {
             }
             Start::Asleep(c) => {
                 tab.key = Some(format!("{}:{}", c.machine, c.sid));
+                tab.asleep.agent = sb_core::accounts::Agent::known(c.agent.as_deref());
                 (tab.machine, tab.sid, tab.label, tab.title) = (c.machine, Some(c.sid), c.label, c.title);
                 tab.rest(true, cx);
             }
@@ -2069,6 +2070,10 @@ impl TermTab {
             sid,
             title: self.chat(cx).map_or_else(|| self.title.clone(), |s| s.title.clone()),
             label: self.label.clone(),
+            agent: self
+                .chat(cx)
+                .and_then(|s| s.agent.clone())
+                .or_else(|| self.asleep.agent.map(|a| a.key().to_string())),
         };
         self.epoch += 1;
         self.stop_reconnect();
@@ -2782,7 +2787,8 @@ impl TermTab {
             return;
         }
         let wait = self.link_away() || self.settling();
-        if self.phase != Phase::Open && !wait {
+        let file_wait = files && (wait || self.phase.connecting() || self.sleeping());
+        if self.phase != Phase::Open && !wait && !file_wait {
             if self.local.is_none() {
                 self.not_pasted_note("The terminal is disconnected. Reconnect, then paste again.", cx);
             }
@@ -4321,8 +4327,12 @@ impl Render for TermTab {
             self.load_flags(cx);
         }
         let look = colors::look(cx);
-        self.run_blink(look.blink && focused, window, cx);
         let settled = self.cursor_settled(window, cx);
+        let blink = look.blink
+            && focused
+            && self.phase == Phase::Open
+            && cursor_can_blink(self.term.mode().contains(TermMode::SHOW_CURSOR), settled);
+        self.run_blink(blink, window, cx);
         let cursor_look = grid::CursorLook {
             shape: match look.cursor.as_str() {
                 "bar" => alacritty_terminal::vte::ansi::CursorShape::Beam,
@@ -4507,6 +4517,11 @@ impl GridView {
     }
 }
 
+// Each tick invalidates the whole grid. Match the visibility rules in grid::build.
+fn cursor_can_blink(shown: bool, draw: settle::Draw) -> bool {
+    draw.drawn() && (shown || draw == settle::Draw::Held)
+}
+
 impl Render for GridView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (Some(this), Some((pal, cursor_look, _))) = (self.tab.upgrade(), self.look) else {
@@ -4677,6 +4692,15 @@ impl EntityInputHandler for TermTab {
 #[cfg(test)]
 mod link_tests {
     use super::*;
+
+    #[test]
+    fn hidden_cursor_does_not_redraw_the_grid_on_a_timer() {
+        use settle::Draw;
+        assert!(!cursor_can_blink(false, Draw::Yes));
+        assert!(!cursor_can_blink(true, Draw::No));
+        assert!(cursor_can_blink(false, Draw::Held));
+        assert!(cursor_can_blink(true, Draw::Yes));
+    }
 
     #[test]
     fn commands_stop_when_the_connection_they_started_on_is_gone() {
@@ -5852,6 +5876,21 @@ mod held_paste_tests {
             t.reconnect = None;
             t.phase = Phase::Failed("The hub is away.".into());
             assert_eq!(t.path_step(), upload::ReplyStep::GiveUp);
+        });
+    }
+
+    #[gpui::test]
+    fn an_image_pasted_while_a_chat_is_starting_waits_for_the_terminal(cx: &mut TestAppContext) {
+        let (tab, _rx) = attached(cx);
+        tab.update(cx, |t, _| {
+            t.reviving = false;
+            t.reconnect = None;
+            for p in [Phase::Job("j1".into()), Phase::Ticket, Phase::Dial, Phase::Hub] {
+                t.phase = p;
+                assert_eq!(t.path_step(), upload::ReplyStep::Wait);
+            }
+            t.phase = Phase::Open;
+            assert_eq!(t.path_step(), upload::ReplyStep::Type);
         });
     }
 }

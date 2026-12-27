@@ -108,9 +108,21 @@ impl Card {
         self.offers.iter().find(|o| o.best).or(self.offers.first())
     }
 
+    /// A message starts this chat without asking: only for agents that have no other way to start (ACP).
+    /// Older servers also sent `message_wakes: true` when a computer couldn't tell whether a Claude or Codex chat
+    /// runs; for those, `acp` is false so the card shows the reason and holds the message.
+    pub fn message_starts(&self, acp: bool) -> bool {
+        acp && self.offers.is_empty() && self.message_wakes == Some(true)
+    }
+
+    /// There is something to show: a question, or why there is none. A chat that a message starts needs neither.
+    pub fn shows_for(&self, acp: bool) -> bool {
+        !self.offers.is_empty() || (!self.message_starts(acp) && self.why.is_some())
+    }
+
     /// There is something to show: a question, or why there is none. A chat that a message starts needs neither.
     pub fn shows(&self) -> bool {
-        !self.offers.is_empty() || (self.message_wakes != Some(true) && self.why.is_some())
+        self.shows_for(true)
     }
 }
 
@@ -212,7 +224,19 @@ mod tests {
         let c = card(json!({"asleep": true, "offers": [], "why": "Studio is offline."}));
         assert!(c.main().is_none() && c.shows());
         // Antigravity: the next message starts it, so nothing is asked
-        assert!(!card(json!({"asleep": true, "offers": [], "why": "Write to it.", "message_wakes": true})).shows());
+        let acp = card(json!({"asleep": true, "offers": [], "why": "Write to it.", "message_wakes": true}));
+        assert!(!acp.shows() && acp.message_starts(true));
+        // A computer that couldn't check a Claude/Codex chat: even an older server's message_wakes: true must show
+        // the reason and hold the message.
+        let unsure = card(json!({
+            "asleep": true,
+            "question": "Can't check this chat right now.",
+            "offers": [],
+            "why": "Studio can't tell right now if this chat is running. Try again in a minute.",
+            "message_wakes": true
+        }));
+        assert!(unsure.shows_for(false) && !unsure.message_starts(false));
+        assert_eq!(unsure.title, "Can't check this chat right now.");
     }
 
     #[test]

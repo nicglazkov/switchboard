@@ -181,8 +181,10 @@ starts only once.
 If the server or the connection stops right as the task starts, Switchboard asks the computer whether the task got
 there. When it can't find out, it says so to the chat that sent the task and doesn't send it again.
 
-The desktop app lists waiting tasks. See [Scheduled work](../board.md#scheduled-work). The phone apps
-and the web app don't yet.
+Open **Scheduled work** on desktop to see who sent each task and why it waits.
+**Change start** changes the time without rewriting the task. **Stop** affects only that task.
+Under **Sent by chats**, choose **Refresh** to check a stop. **Stopping** means the computer has yet to confirm.
+See [Scheduled work](../board.md#scheduled-work).
 
 ## Chats a chat starts next to it
 

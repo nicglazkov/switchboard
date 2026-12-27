@@ -108,8 +108,8 @@ if [ "$STEP" = build ]; then
   scp -q "$H:$REMOTE/native/dist/switchboard-node-mac" "$H:$REMOTE/native/dist/switchboard-hub-mac" dist/
 fi
 if [ -n "${SB_SIGN_IDENTITY:-}" ]; then
-  # The Developer ID signed node and hub replace build-mac.sh's ad hoc ones, for publish.sh and the server kit.
-  scp -q "$H:$REMOTE/native/dist/switchboard-node-mac" "$H:$REMOTE/native/dist/switchboard-hub-mac" dist/
+  # The Developer ID signed app zip, node and hub replace build-mac.sh's ad hoc ones, for publish.sh and the server kit.
+  scp -q "$H:$REMOTE/native/dist/Switchboard-mac.zip" "$H:$REMOTE/native/dist/switchboard-node-mac" "$H:$REMOTE/native/dist/switchboard-hub-mac" dist/
   codesign -dv dist/switchboard-node-mac 2>&1 | grep -E '^(Identifier|TeamIdentifier)='
 fi
 ls -l "dist/Switchboard-$VER.dmg"

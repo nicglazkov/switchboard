@@ -205,7 +205,16 @@ fn trees(
     hidden: &HashSet<String>,
     now: f64,
 ) -> (Vec<ApiBrowseRow>, Children) {
-    let roots = sb_core::board::tree_roots(snap, now, hidden);
+    let mut links = sb_core::board::tree_roots(snap, now, hidden);
+    for row in &rows {
+        let k = key(&row.machine, &row.sid);
+        let parent =
+            snap.session(&k).and_then(|s| s.parent.clone()).or_else(|| row.parent.as_ref().and_then(|p| p.key()));
+        if let Some(p) = parent.filter(|p| !hidden.contains(p) && !hidden.contains(&k)) {
+            links.entry(k).or_insert(p);
+        }
+    }
+    let roots = sb_core::board::resolve_roots(links.keys().map(String::as_str), |k| links.get(k).map(String::as_str));
     let mut heads = Vec::new();
     let mut children = Children::new();
     let mut positions = HashMap::new();
@@ -214,12 +223,17 @@ fn trees(
         if let Some(p) = roots.get(&k) {
             // The server already filtered the page. A matching child brings its parent too.
             if !positions.contains_key(p) {
-                let Some(parent) = snap.session(p) else {
+                let Some((machine, sid)) = p.split_once(':') else {
                     heads.push(r);
                     continue;
                 };
                 positions.insert(p.clone(), heads.len());
-                heads.push(from_board(parent));
+                heads.push(snap.session(p).map(from_board).unwrap_or_else(|| ApiBrowseRow {
+                    machine: machine.into(),
+                    sid: sid.into(),
+                    title: Some("Parent chat".into()),
+                    ..Default::default()
+                }));
             }
             children.entry(p.clone()).or_default().push(r);
         } else if let Some(&i) = positions.get(&k) {
@@ -381,6 +395,7 @@ pub fn open_chat(app: &Entity<AppState>, r: &ApiBrowseRow, cx: &mut App) {
                 sid: r.sid.clone(),
                 title: r.title.clone().unwrap_or_else(|| "Untitled".into()),
                 label: r.label.clone().unwrap_or_else(|| r.machine.clone()),
+                agent: r.agent.clone(),
             };
             app.update(cx, |_, cx| cx.emit(AppEvent::OpenAsleep(chat)))
         }
@@ -483,6 +498,9 @@ impl BrowserView {
 
     /// The chats, or what was said in them.
     fn show_said(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !on {
+            self.said.update(cx, |s, _| s.leave_messages());
+        }
         self.in_said = on;
         self.drop.close();
         self.q.update(cx, |q, cx| {
@@ -528,6 +546,9 @@ impl BrowserView {
         }
         if !self.folder.is_empty() {
             query.push_str(&format!("&folder={}", enc(&self.folder)));
+        }
+        if !self.agent.is_empty() {
+            query.push_str(&format!("&agent={}", enc(self.agent)));
         }
         // one request per server state the filter stands for (Quiet is two), each paged by itself
         let queries: Vec<String> = states_asked(self.state)
@@ -885,6 +906,7 @@ impl BrowserView {
             .cursor_pointer()
             .when(on, |d| d.bg(t.sel))
             .when(!on, |d| d.hover(move |s| s.bg(hover)))
+            .active(|d| d.opacity(0.8))
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                 this.sel_row = None;
                 this.pick(r2.clone(), cx);
@@ -1053,6 +1075,7 @@ impl BrowserView {
             .border_color(if on { t.accent } else { t.line })
             .when(on, |d| d.bg(t.sel))
             .when(!on, |d| d.cursor_pointer().hover(move |s| s.bg(hover)))
+            .active(|d| d.opacity(0.8))
             .child(
                 div()
                     .flex()
@@ -1628,9 +1651,15 @@ impl BrowserView {
             for (name, label) in mchoices {
                 let on = self.machine == name;
                 let id = if name.is_empty() { "br-m-all".to_string() } else { format!("br-m-{name}") };
-                seg = seg.child(ui::seg_btn(&t, SharedString::from(id), on, false).child(label).on_click(
-                    cx.listener(move |this, _: &ClickEvent, _, cx| this.set_filter(Some(name.clone()), None, cx)),
-                ));
+                seg = seg.child(
+                    ui::seg_btn(&t, SharedString::from(id), on, false)
+                        .aria_label(label.clone())
+                        .when(!name.is_empty(), |b| b.child(ui::machine_icon(&name, 14., t.dim)))
+                        .child(label)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.set_filter(Some(name.clone()), None, cx)
+                        })),
+                );
             }
             seg.into_any_element()
         } else {
@@ -1638,7 +1667,7 @@ impl BrowserView {
             self.drop_list(
                 &t,
                 "br-machine",
-                Some("mac"),
+                Some(ui::machine_glyph(&self.machine)),
                 cur,
                 mchoices,
                 self.machine.clone(),
@@ -1647,23 +1676,21 @@ impl BrowserView {
             )
         };
         let in_said = self.in_said;
-        let agents = in_said.then(|| {
-            ui::choice(
-                &t,
-                cx,
-                "br-agent",
-                self.drop.is_open("br-agent"),
-                &AGENTS,
-                self.agent,
-                false,
-                None,
-                |v| &mut v.drop,
-                |v, a, cx| {
-                    v.agent = a;
-                    v.load(false, cx);
-                },
-            )
-        });
+        let agents = Some(ui::choice(
+            &t,
+            cx,
+            "br-agent",
+            self.drop.is_open("br-agent"),
+            &AGENTS,
+            self.agent,
+            false,
+            None,
+            |v| &mut v.drop,
+            |v, a, cx| {
+                v.agent = a;
+                v.load(false, cx);
+            },
+        ));
         let since = in_said.then(|| {
             ui::choice(
                 &t,
@@ -1721,8 +1748,10 @@ impl BrowserView {
         });
         let threads = self.threads;
         let (hover, accent, line2, on_accent) = (t.hover, t.accent, t.line2, t.on_accent);
-        let thread_btn = div()
-            .id("br-threads")
+        let thread_btn = ui::focusable_flat(div().id("br-threads"), &t)
+            .role(gpui::Role::CheckBox)
+            .aria_label("One row per thread")
+            .aria_toggled(if threads { gpui::Toggled::True } else { gpui::Toggled::False })
             .flex_none()
             .h(px(28.))
             .px(px(8.))
@@ -1732,6 +1761,7 @@ impl BrowserView {
             .rounded(px(ui::R_CTRL))
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
+            .active(|d| d.opacity(0.8))
             .text_size(px(12.5))
             .text_color(if threads { t.ink } else { t.dim })
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -2039,6 +2069,15 @@ mod tests {
             assert_eq!(super::tree_activity(&heads[0], &kids), 5.);
             assert!(heads[0].history.is_empty());
         }
+        let historical = |id: &str| {
+            serde_json::from_value(serde_json::json!({
+                "machine":"a", "sid":id, "parent":{"machine":"a","sid":"absent"}
+            }))
+            .unwrap()
+        };
+        let (heads, kids) = super::trees(vec![historical("one"), historical("two")], &snap, &Default::default(), 1000.);
+        assert_eq!(heads.len(), 1);
+        assert_eq!(kids["a:absent"].len(), 2);
         let mut child = chat("c");
         child.history.push(chat("old"));
         let (heads, kids) = super::trees(vec![child, chat("p")], &snap, &Default::default(), 1000.);
@@ -2210,8 +2249,11 @@ mod answers_tests {
             false => r#"{"ok":true}"#,
         });
         app.update(cx, |s, _| s.core = core);
-        let (v, cx) = cx.add_window_view(super::BrowserView::new);
-        v.update_in(cx, |v, window, cx| v.look_for("header".into(), window, cx));
+        let (v, cx) = cx.add_window_view(|window, cx| {
+            let mut view = super::BrowserView::new(window, cx);
+            view.look_for("header".into(), window, cx);
+            view
+        });
         cx.run_until_parked();
         v.read_with(cx, |v, _| {
             assert!(v.in_said && !v.loading);

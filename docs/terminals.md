@@ -7,7 +7,7 @@ description: Open any Claude Code chat's terminal in the Switchboard app, whiche
 <p class="sb-meta">Last validated: Dec 26, 2026</p>
 
 !!! note ""
-    A chat's terminal needs a Mac or Linux home computer. Your own shells work with any home computer.
+    A chat's terminal needs a home computer with the hub installed. Your own shells work with any home computer.
 
 This page covers the terminal tabs in the Switchboard desktop app. A tab holds either the terminal of a chat
 (one Claude Code conversation), whichever of your computers it runs on, or a shell of your own on the computer

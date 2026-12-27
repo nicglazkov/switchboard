@@ -123,7 +123,7 @@ class HelperSyncFilesTest(unittest.TestCase):
     def test_write_saves_backup_and_undo_restores_exact_bytes(self):
         (self.home / '.claude').mkdir(parents=True)
         p = self.home / '.claude' / 'CLAUDE.md'
-        p.write_text('Original line\n', encoding='utf-8')
+        p.write_bytes(b'Original line\n')  # (bytes: Windows would write \r\n)
 
         # Secret content is refused before touching disk
         with self.assertRaises(self.sb.RpcError):
@@ -243,8 +243,10 @@ class ServerSharedFilesTest(unittest.TestCase):
         self.assertTrue(diff['ok'])
         self.assertEqual(len(diff['diffs']), 1)
         self.assertTrue(diff['diffs'][0]['changed'])
-        self.assertIn('-Old line', diff['diffs'][0]['diff'])
-        self.assertIn('+Line B', diff['diffs'][0]['diff'])
+        self.assertTrue(diff['diffs'][0]['changed_since_share'])
+        self.assertIn(laptop_f.read_text(), diff['diffs'][0]['diff'])
+        self.assertIn(studio_f.read_text(), diff['diffs'][0]['diff'])
+        self.assertFalse(self._apply_preview(diff)['written'])
         self.assertEqual(laptop_f.read_text(encoding='utf-8'), '# Laptop instructions\nLine A\nOld line\n')
 
         # 4. Person clicks Apply in desktop app -> writes Laptop and saves server + helper backups
@@ -254,8 +256,11 @@ class ServerSharedFilesTest(unittest.TestCase):
             self._apply_preview(diff)
         self.assertEqual(ctx.exception.code, 409)
         self.assertIn('Old line', laptop_f.read_text(encoding='utf-8'))
+        # Establish an agreed baseline, then update a shared item and undo it.
+        studio_f.write_bytes(laptop_f.read_bytes())
+        self.assertEqual(self._apply_preview()['unchanged'], ['laptop'])
         studio_f.write_bytes(before)
-        applied = self._apply_preview(diff)
+        applied = self._apply_preview()
         self.assertEqual(applied['written'], ['laptop'])
         self.assertEqual(laptop_f.read_text(encoding='utf-8'), '# Studio instructions\nLine A\nLine B\n')
         self.assertTrue(any((self.state / 'shared-backups').iterdir()))
@@ -298,7 +303,7 @@ class ServerSharedFilesTest(unittest.TestCase):
         studio_f = self.homes['studio'] / '.claude' / 'CLAUDE.md'
         laptop_f = self.homes['laptop'] / '.claude' / 'CLAUDE.md'
         studio_f.write_text('Version 1\n', encoding='utf-8')
-        laptop_f.write_text('Old laptop\n', encoding='utf-8')
+
 
         # First share succeeds and records synced sha for both computers
         r1 = self._apply_preview()
@@ -312,6 +317,8 @@ class ServerSharedFilesTest(unittest.TestCase):
         # Diff flags changed_since_share=True
         d = self.app.post('/api/shared_files/diff', {'id': 'claude:CLAUDE.md', 'source': 'studio'}, ua='SwitchboardDesktop/1.0')
         self.assertTrue(d['diffs'][0]['changed_since_share'])
+        for text in (studio_f.read_text(), laptop_f.read_text()):
+            self.assertIn(text, d['diffs'][0]['diff'])
 
         # Apply REFUSES to overwrite Laptop because it changed there since the last share
         r2 = self._apply_preview(d)
@@ -325,7 +332,10 @@ class ServerSharedFilesTest(unittest.TestCase):
         (self.homes['studio'] / '.claude').mkdir(parents=True)
         (self.homes['studio'] / '.claude' / 'CLAUDE.md').write_text('Atomic check\n', encoding='utf-8')
         (self.homes['laptop'] / '.claude').mkdir(parents=True)
-        (self.homes['laptop'] / '.claude' / 'CLAUDE.md').write_text('Old', encoding='utf-8')
+
+        (self.homes['laptop'] / '.claude' / 'CLAUDE.md').write_text('Atomic check\n', encoding='utf-8')
+        self._apply_preview()
+        (self.homes['studio'] / '.claude' / 'CLAUDE.md').write_text('Updated\n', encoding='utf-8')
         replaces = []
         real_replace = os.replace
 
@@ -340,6 +350,30 @@ class ServerSharedFilesTest(unittest.TestCase):
         dsts = [dst for _, dst in replaces]
         self.assertTrue(any(dst.endswith('CLAUDE.md') for dst in dsts), f'expected CLAUDE.md via os.replace, got {dsts}')
         self.assertTrue(any('shared-backups' in dst for dst in dsts), f'expected backup via os.replace, got {dsts}')
+
+    def test_list_all_uses_meta_only_so_only_here_text_never_leaves_computer(self):
+        (self.homes['studio'] / '.claude').mkdir(parents=True)
+        (self.homes['studio'] / '.claude' / 'CLAUDE.md').write_text('Private local notes\n', encoding='utf-8')
+        seen_reqs = []
+        seen_replies = []
+        orig_call = self.app._call
+
+        def spy_call(name, req, timeout=15):
+            seen_reqs.append((name, dict(req)))
+            r = orig_call(name, req, timeout=timeout)
+            seen_replies.append(r)
+            return r
+
+        self.app._call = spy_call
+        try:
+            res = self.app.get('/api/shared_files')
+        finally:
+            self.app._call = orig_call
+        self.assertTrue(res['ok'])
+        self.assertTrue(all(req.get('meta_only') is True for _, req in seen_reqs))
+        for reply in seen_replies:
+            for row in reply.get('files') or []:
+                self.assertIsNone(row.get('text'))
 
 
 if __name__ == '__main__':

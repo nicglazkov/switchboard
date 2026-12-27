@@ -73,10 +73,19 @@ BASE="${BASE%/}"
 # it before it installs it (server/selfupdate.py). It comes from SB_UPDATE_PUBKEY, as it does for the apps.
 if [ -f "$REPO/native/scripts/hosts.sh" ]; then . "$REPO/native/scripts/hosts.sh"; sb_host_opt SB_UPDATE_PUBKEY || true; fi
 PUBKEY="${SB_UPDATE_PUBKEY:-}"
+if [ -n "${SB_UPDATE_PUBKEY_NEXT:-}" ]; then
+  [ -n "$PUBKEY" ] || { echo "Set SB_UPDATE_PUBKEY before adding another key" >&2; exit 1; }
+  PUBKEY="$PUBKEY
+$SB_UPDATE_PUBKEY_NEXT"
+fi
 if [ -z "$PUBKEY" ]; then
   echo "pack-server-kit.sh: SB_UPDATE_PUBKEY is not set, so servers from this kit can't be updated from the app" >&2
-elif ! [[ "$PUBKEY" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
-  echo "pack-server-kit.sh: SB_UPDATE_PUBKEY is not a key as update-key.sh prints it" >&2; exit 1
+else
+  while IFS= read -r key; do
+    if ! [[ "$key" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
+      echo "pack-server-kit.sh: expected one public key per line" >&2; exit 1
+    fi
+  done <<< "$PUBKEY"
 fi
 
 [ -f "$REPO/server/server.py" ] && [ -f "$REPO/agent/sb.py" ] || { echo "pack-server-kit.sh: run this in a copy of the repository" >&2; exit 1; }

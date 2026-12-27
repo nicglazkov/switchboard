@@ -867,11 +867,9 @@ impl BoardView {
                 Part::Group(g) if folded.contains(&groups[g].id) => Some(groups[g].id.clone()),
                 _ => None,
             };
-            let name: gpui::SharedString = format!("all-tab-{i}").into();
             list = list.child(
                 div()
                     .id(("all-tab", i))
-                    .group(name.clone())
                     .relative()
                     .flex_none()
                     .h(px(34.))
@@ -923,17 +921,17 @@ impl BoardView {
                     })
                     .when(tb.bell && !on, |d| d.child(div().flex_none().size(px(6.)).rounded_full().bg(t.need)))
                     .child(
-                        div()
-                            .id(("all-tab-x", i))
+                        ui::focusable_flat(div().id(("all-tab-x", i)), &t)
+                            .role(gpui::Role::Button)
+                            .aria_label("Close tab")
                             .flex_none()
                             .size(px(22.))
                             .flex()
                             .items_center()
                             .justify_center()
                             .rounded(px(ui::R_CHIP))
-                            .opacity(0.)
-                            .group_hover(name, |s| s.opacity(1.))
                             .hover(move |s| s.bg(press))
+                            .active(|d| d.opacity(0.8))
                             .tooltip(ui::tip("Close tab"))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1192,18 +1190,22 @@ impl BoardView {
         // (somebody's own account may be called opencode, and this chat isn't on it)
         Some(match s.acp() {
             Some(agent) => format!("{}{}:{}", sb_core::accounts::ACP_FOCUS, agent.key(), s.machine),
+            None if s.agent.as_deref() == Some("codex") && s.account.is_some() => {
+                format!("{}:{}", sb_core::accounts::account_of(s), s.machine)
+            }
             None => sb_core::accounts::account_of(s).to_string(),
         })
     }
 
     /// The usage chip: who the focused chat runs on (mark, name, plan), that account's windows as labeled meters,
-    /// then any other account that is busy, close to its limit, or at its limit. It opens the usage panel.
+    /// then the other accounts with usage, warnings first. It opens the usage panel.
     fn week_chip(&self, c: &Ctx) -> AnyElement {
         use crate::acct_ui as au;
         use sb_core::accounts::{self as ac, ChipBody, WinKind};
         let t = c.t;
-        let accts = c.app.accounts_all();
         let focus = self.focus_account(c);
+        let accts = ac::usage_list(&c.app.usage_groups(), focus.as_deref());
+        let multiple = |agent| accts.iter().filter(|a| a.agent == agent).count() > 1;
         let Some(chip) = ac::chip(&accts, focus.as_deref(), c.now) else { return div().into_any_element() };
         let w = self.win_w;
         let show_others = w >= 1180.;
@@ -1214,23 +1216,35 @@ impl BoardView {
         let warn = !alarm && chip.warn();
         let old = (c.app.snap.plan.limits_old(c.now) && chip.who.default) || chip.who.usage_age(c.now).is_some();
         let who = &chip.who;
-        let mut row = div().flex().items_center().gap(px(10.)).child(
-            div().flex().items_center().gap(px(7.)).child(au::color_mark(&t, who.runs(), who.color, 18.)).child(
-                div()
-                    .flex()
-                    .items_baseline()
-                    .gap(px(5.))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.ink).child(who.name.clone()))
-                    // (an account not in the list has no plan to name)
-                    .when(chip.body != ChipBody::Unlisted, |d| {
-                        d.child(div().text_color(t.dim).child(who.plan_short()))
-                    }),
-            ),
+        let mut row = div().flex().items_center().gap(px(8.)).child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(au::usage_mark(&t, who.runs(), who.color, 16., multiple(who.agent)))
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap(px(4.))
+                        .child(
+                            ui::line(who.name.clone())
+                                .max_w(px(if w < 900. { 88. } else { 144. }))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.ink),
+                        )
+                        // (an account not in the list has no plan to name)
+                        .when(w >= 1000. && !who.agent.is_acp() && chip.body != ChipBody::Unlisted, |d| {
+                            d.child(div().text_color(t.dim).child(who.plan_short()))
+                        }),
+                ),
         );
         match &chip.body {
             ChipBody::Windows => {
-                if let Some(b) = who.balance.clone() {
-                    row = row.child(au::value(&t, b, sb_core::Tone::Ok, 12.));
+                if let Some(b) =
+                    who.balance.clone().filter(|_| show_five || who.usage_windows().all(|w| w.pct.is_none()))
+                {
+                    row = row.child(au::value(&t, b.trim_end_matches(" credits").to_owned(), sb_core::Tone::Ok, 12.));
                 }
                 let grouped = who.windows.iter().any(|w| w.group.is_some());
                 let chip_wins: Vec<(String, &ac::Win)> = if grouped {
@@ -1260,8 +1274,7 @@ impl BoardView {
                         })
                         .collect()
                 } else {
-                    who.windows
-                        .iter()
+                    who.usage_windows()
                         .filter(|win| {
                             !(win.kind == WinKind::Five && (!show_five || win.absent))
                                 && !(who.metered && win.pct.is_none())
@@ -1269,15 +1282,24 @@ impl BoardView {
                         .map(|win| (win.label().to_string(), win))
                         .collect()
                 };
+                let chip_wins = if !show_five {
+                    who.hottest(c.now)
+                        .filter(|w| !w.absent && w.pct.is_some())
+                        .map(|win| (String::new(), win))
+                        .into_iter()
+                        .collect()
+                } else {
+                    chip_wins
+                };
                 for (i, (label, win)) in chip_wins.into_iter().enumerate() {
                     row = row.child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.))
+                            .gap(px(4.))
                             .when(old, |d| d.opacity(0.7))
-                            .child(div().text_size(px(11.5)).text_color(t.dim).child(label))
-                            .child(div().w(px(40.)).child(au::win_meter(
+                            .when(show_five, |d| d.child(div().text_size(px(12.)).text_color(t.dim).child(label)))
+                            .child(div().w(px(if show_five { 40. } else { 24. })).child(au::win_meter(
                                 &t,
                                 format!("chip-{}-{i}", who.id),
                                 0,
@@ -1285,12 +1307,13 @@ impl BoardView {
                                 win,
                                 5.,
                             )))
-                            .child(au::value(&t, win.value(), win.tone(), 11.5)),
+                            .child(au::value(&t, win.value(), win.tone(), 12.)),
                     );
                 }
             }
             ChipBody::Limit(words) => {
-                row = row.child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.bad).child(words.clone()))
+                let text = if show_five { words.clone() } else { "Limit".into() };
+                row = row.child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.bad).child(text))
             }
             ChipBody::SignedOut => {
                 row = row.child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.dim).child("Signed out"))
@@ -1304,13 +1327,15 @@ impl BoardView {
         }
         if show_others && !chip.others.is_empty() {
             row = row.child(div().flex_none().w(px(1.)).h(px(16.)).bg(t.line2));
-            for o in &chip.others {
+            let slots = (((w - 1180.) / 108.) as usize + 1).min(5);
+            for o in chip.others.iter().take(slots) {
+                let dots = accts.iter().find(|a| a.id == o.id).is_some_and(|a| multiple(a.agent));
                 row = row.child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(5.))
-                        .child(au::color_mark(&t, o.runs.clone(), o.color, 14.))
+                        .gap(px(4.))
+                        .child(au::usage_mark(&t, o.runs.clone(), o.color, 16., dots))
                         .child(if o.limit {
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -1318,20 +1343,25 @@ impl BoardView {
                                 .text_color(t.bad)
                                 .child(o.value.clone())
                         } else {
-                            au::value(&t, o.value.clone(), o.tone, 11.5)
+                            au::value(&t, o.value.clone(), o.tone, 12.)
                         }),
                 );
+            }
+            if chip.others.len() > slots {
+                row = row.child(div().text_color(t.dim).child(format!("+{}", chip.others.len() - slots)));
             }
         }
         let open = self.plan_open;
         let bad = t.bad;
         let cold = t.cold;
         // A keyboard stop like the buttons beside it: Tab reaches it, Enter or Space opens Usage.
+        let spoken =
+            who.usage_windows().filter(|w| w.pct.is_some()).map(|w| w.spoken(c.now)).collect::<Vec<_>>().join(". ");
         ui::focusable(div().id("week"), &t)
+            .aria_label(format!("Usage. {}. {spoken}", chip.label()))
             .flex_none()
             .h(px(30.))
-            .pl(px(7.))
-            .pr(px(10.))
+            .px(px(8.))
             .flex()
             .items_center()
             .rounded(px(ui::R_CTRL))
@@ -1537,10 +1567,8 @@ impl BoardView {
     }
 }
 
-/// The color of a live state, the same on the board, the inspector, the lists and a terminal's tab and strip:
-/// working the run color, warm green (amber in its last minute), cold amber when a big chat would re-read a lot and a
-/// muted blue-gray when it is small, waiting the need color, stalled its own, parked and quiet muted. Data older than
-/// LIVE_STALE (or a dropped link) is grey whatever it says.
+/// Keep the state color stable. The timer and cost text carry the extra detail.
+/// Old data uses a muted ring.
 pub fn live_color(t: &Theme, l: &sb_core::live::Live) -> gpui::Hsla {
     use sb_core::live::LiveKind as K;
     if l.stale.is_some() {
@@ -1549,13 +1577,11 @@ pub fn live_color(t: &Theme, l: &sb_core::live::Live) -> gpui::Hsla {
     match l.kind {
         _ if l.hint => t.run,
         K::Run => t.run,
-        K::Warm if l.urgent => t.cold,
         K::Warm => t.warm,
-        K::Cold if l.expensive.is_some() => t.cold,
-        K::Cold => crate::theme::mix(t.run, t.faint, 0.6),
+        K::Cold => t.cold,
         K::Wait | K::Held => t.need,
         K::Stall => t.stall,
-        K::Parked | K::Idle => t.faint,
+        K::Parked | K::Idle => t.idle,
     }
 }
 
@@ -1568,12 +1594,10 @@ pub fn pill_color(t: &Theme, l: &sb_core::live::Live) -> gpui::Hsla {
     match l.pill_kind {
         K::Run => t.run,
         K::Stall => t.stall,
-        K::Parked => t.dim,
-        K::Warm if l.urgent => t.cold,
+        K::Parked | K::Idle => t.idle,
         K::Warm => t.warm,
-        K::Cold if l.expensive.is_some() => t.cold,
-        K::Cold => t.dim,
-        _ => t.faint,
+        K::Cold => t.cold,
+        K::Wait | K::Held => t.need,
     }
 }
 
@@ -1661,16 +1685,14 @@ pub fn cost_badge(t: &Theme, text: &str, stale: bool) -> gpui::Div {
 /// The cache's own chip: "Warm 4:12", "Cold, re-reads 312k", "Cache ?". It sits in one fixed place on the terminal's
 /// strip whatever the chat is doing, so needing you never hides whether a reply is cheap. Filled while warm, a hairline
 /// when cold or not known; grey with the rest when the data is old.
-pub fn cache_chip(t: &Theme, tag: &sb_core::live::CacheTag, big: bool, stale: bool) -> gpui::Div {
+pub fn cache_chip(t: &Theme, tag: &sb_core::live::CacheTag, _big: bool, stale: bool) -> gpui::Div {
     use sb_core::live::LiveKind as K;
     let c = if stale {
         t.faint
     } else {
         match tag.kind {
-            K::Warm if tag.urgent => t.cold,
             K::Warm => t.warm,
-            K::Cold if big => t.cold,
-            K::Cold => crate::theme::mix(t.run, t.faint, 0.6),
+            K::Cold => t.cold,
             _ => t.faint,
         }
     };

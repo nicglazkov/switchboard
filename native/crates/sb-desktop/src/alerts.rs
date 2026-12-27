@@ -3,6 +3,11 @@
 
 use sb_core::api::ApiAlert;
 use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
+use std::time::Duration;
 
 #[derive(Default)]
 pub struct Alerts {
@@ -104,6 +109,106 @@ pub fn session_link(url: &str) -> Option<String> {
     Some(format!("{machine}:{sid}"))
 }
 
+/// Keeps the single-instance session-link port file clean when the app exits (#208).
+#[cfg_attr(target_os = "macos", allow(dead_code))] // (macOS hands links to the app that runs already)
+pub struct LinkGuard {
+    path: PathBuf,
+    content: String,
+}
+
+impl Drop for LinkGuard {
+    fn drop(&mut self) {
+        if std::fs::read_to_string(&self.path).ok().as_deref() == Some(self.content.as_str()) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Forward a `switchboard://session/...` URL to an already-running desktop instance on loopback (#208).
+/// Returns true only when the running instance verified our token and acknowledged the handoff.
+#[cfg_attr(target_os = "macos", allow(dead_code))] // (macOS hands links to the app that runs already)
+pub fn try_forward_link(port_file: &Path, url: &str) -> bool {
+    if session_link(url).is_none() {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(port_file) else {
+        return false;
+    };
+    let mut parts = raw.split_whitespace();
+    let Some(port) = parts.next().and_then(|s| s.parse::<u16>().ok()).filter(|p| *p > 0) else {
+        return false;
+    };
+    let Some(token) = parts.next().filter(|t| !t.is_empty() && t.len() <= 128) else {
+        return false;
+    };
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
+        return false;
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    if writeln!(stream, "{token} {url}").is_err() || stream.flush().is_err() {
+        return false;
+    }
+    let mut reply = String::new();
+    let mut reader = BufReader::new(stream.take(32));
+    reader.read_line(&mut reply).is_ok() && reply.trim() == "OK"
+}
+
+/// Listen on loopback for `switchboard://session/...` links forwarded by another launch on Windows/Linux (#208).
+#[cfg_attr(target_os = "macos", allow(dead_code))] // (macOS hands links to the app that runs already)
+pub fn start_link_listener(port_file: PathBuf, tx: Sender<String>) -> Option<LinkGuard> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).ok()?;
+    let port = listener.local_addr().ok()?.port();
+    let token = sb_core::talk::new_id();
+    let content = format!("{port} {token}\n");
+    if let Some(parent) = port_file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f =
+            std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&port_file).ok()?;
+        f.write_all(content.as_bytes()).ok()?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&port_file, content.as_bytes()).ok()?;
+    }
+    let want = token.clone();
+    std::thread::Builder::new()
+        .name("sb-link-ipc".into())
+        .spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                let Ok(mut reply) = stream.try_clone() else {
+                    continue;
+                };
+                let mut line = String::new();
+                let mut reader = BufReader::new(stream.take(512));
+                if reader.read_line(&mut line).is_err() {
+                    continue;
+                }
+                let mut parts = line.trim().splitn(2, ' ');
+                let tok = parts.next().unwrap_or("");
+                let url = parts.next().unwrap_or("");
+                if tok != want {
+                    continue;
+                }
+                let Some(key) = session_link(url) else {
+                    continue;
+                };
+                if tx.send(key).is_ok() {
+                    let _ = reply.write_all(b"OK\n");
+                }
+            }
+        })
+        .ok()?;
+    Some(LinkGuard { path: port_file, content })
+}
+
 #[cfg(test)]
 #[test]
 fn messages_between_chats_stay_quiet() {
@@ -124,6 +229,27 @@ fn only_chat_links_target_a_tab() {
     assert_eq!(session_link("switchboard://session/work/x?resume=1"), None);
     assert_eq!(session_link("switchboard://pair/1"), None);
     assert_eq!(session_link(&format!("switchboard://session/a/{sid}/more")), None);
+}
+
+#[cfg(test)]
+#[test]
+fn link_listener_forwards_valid_session_links_and_rejects_bad_ones() {
+    let dir = std::env::temp_dir().join(format!("sb-link-test-{}", sb_core::talk::new_id()));
+    let port_file = dir.join("link-port");
+    // Missing port file falls back cleanly
+    assert!(!try_forward_link(&port_file, "switchboard://session/studio/s1"));
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let guard = start_link_listener(port_file.clone(), tx).expect("listener starts");
+    assert!(try_forward_link(&port_file, "switchboard://session/studio/s1"));
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).ok().as_deref(), Some("studio:s1"));
+    // Non-session link is rejected without forwarding
+    assert!(!try_forward_link(&port_file, "switchboard://pair/1"));
+    assert!(rx.try_recv().is_err());
+
+    drop(guard);
+    assert!(!port_file.exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(test)]

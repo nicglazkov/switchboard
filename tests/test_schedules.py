@@ -217,6 +217,24 @@ class SchedulesServerTest(unittest.TestCase):
         self.assertEqual(cm.exception.code, 400)
         self.assertIn('already passed', str(cm.exception).lower())
 
+    def test_monthly_tool_watch_schedule_preset_validates_and_runs_on_the_first(self):
+        import json
+        preset_path = Path(__file__).resolve().parent.parent / 'docs' / 'specs' / '2026-12-24-feature-push' / 'tool-watch-schedule.json'
+        body = json.loads(preset_path.read_text(encoding='utf-8'))
+        # Test against a concrete machine so build_new_plan runs without Auto enabled in this fixture.
+        body['machine'] = 'desk'
+        # Base clock is 2026-06-01 08:00 America/Los_Angeles (15:00 UTC), so next 09:00 UTC on the 1st is 2026-07-01.
+        r = self.app.post('/api/schedules', body)
+        self.assertTrue(r['ok'])
+        sc = r['schedule']
+        self.assertEqual(sc['name'], 'Monthly tool watch')
+        self.assertEqual(sc['rule'], {'kind': 'custom', 'cron': '0 9 1 * *', 'tz': 'UTC'})
+        want = datetime(2026, 7, 1, 9, 0, tzinfo=timezone.utc).timestamp()
+        self.assertEqual(sc['next_at'], want)
+        self.now[0] = want
+        self.app.feat.later.tick()
+        self.wait_started(sc['id'], count=1)
+
 
 if __name__ == '__main__':
     unittest.main()

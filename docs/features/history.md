@@ -71,7 +71,10 @@ The list loads a page at a time. **Show more** loads the next page, and **Refres
 2. Type a word or two. Every word has to be in the same message. Words in quotes have to stand together.
 3. Select a match. The chat opens beside the list at that message, with what came before and after it.
 
-A long text that was pasted into a message is cut to the part with the match. **Show full message** opens the rest.
+A long text that was pasted into a message is cut to the part with the match. Choose **Show full message** to expand it. For pastes over 6,000 characters the helper keeps the start and end for display. **Show start and end** opens those two pieces with `[...]` between them. Find warns when it can only search part of a message.
+
+Search names each computer where the oldest chats no longer fit and gives the cutoff date. If the disk is nearly full, it also tells you which computer needs space before it can add newer chats.
+
 **Load earlier messages** and **Load later messages** read on in the chat. **Open terminal** goes back to the chat
 itself. Reading a chat here never starts it.
 

@@ -10,6 +10,8 @@ use crate::api::{lenient_opt, lenient_strings, lenient_vec};
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Item {
     #[serde(default)]
+    pub dispatch: Option<String>,
+    #[serde(default)]
     pub id: String,
     /// waiting | starting | started | failed | unclear | cancelled
     #[serde(default)]
@@ -38,6 +40,8 @@ pub struct Item {
     /// "you", "claude", or "auto" (the setting for chats at a limit put it here).
     #[serde(default, deserialize_with = "lenient_opt")]
     pub by: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub sender: Option<String>,
     /// The chat it goes on with. None: it starts a new one.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub chat: Option<String>,
@@ -55,6 +59,18 @@ pub struct Item {
 }
 
 impl Item {
+    pub fn cancel_label(&self) -> &'static str {
+        if self.sender.is_some() || self.by.as_deref() == Some("claude") { "Stop" } else { "Cancel" }
+    }
+
+    pub fn says_line(&self) -> String {
+        match &self.sender {
+            Some(who) => format!("{} From {who}.", self.says()),
+            None if self.by.as_deref() == Some("claude") => format!("{} A chat sent this.", self.says()),
+            None => self.says(),
+        }
+    }
+
     /// Not over yet.
     pub fn live(&self) -> bool {
         matches!(self.state.as_str(), "waiting" | "starting")
@@ -72,6 +88,10 @@ impl Item {
 
     pub fn can(&self, op: &str) -> bool {
         self.can.iter().any(|c| c == op)
+    }
+
+    pub fn can_reschedule(&self) -> bool {
+        self.can("change") && self.chat.is_none() && !self.fixed.iter().any(|f| f == "when")
     }
 
     /// Its text can be written anew.
@@ -135,6 +155,15 @@ pub fn above<'a>(items: &'a [Item], id: &str) -> Option<&'a str> {
     let l: Vec<&Item> = items.iter().filter(|i| i.state == "waiting").collect();
     let at = l.iter().position(|i| i.id == id)?;
     Some(l[at.checked_sub(1)?].id.as_str())
+}
+
+/// Move just past the next waiting item. A missing before ID means the end.
+pub fn move_down(items: &[Item], id: &str) -> Option<serde_json::Value> {
+    let mut waiting = items.iter().filter(|i| i.state == "waiting");
+    waiting.find(|i| i.id == id)?;
+    waiting.next()?;
+    let before = waiting.next().map(|i| &i.id);
+    Some(serde_json::json!({"op":"move", "id":id, "before":before}))
 }
 
 /// The button that opens the list: "3 waiting", "2 to check", "2 scheduled", or "Schedules" when connected.
@@ -339,9 +368,117 @@ pub struct ApiDone {
     pub items: Vec<Item>,
 }
 
+/// A task can wait for approval before it ever has a Later item.
+#[derive(Deserialize)]
+pub struct DispatchList {
+    #[serde(deserialize_with = "lenient_vec")]
+    pub tasks: Vec<Dispatch>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct Sender {
+    pub title: Option<String>,
+    pub label: Option<String>,
+    pub sid: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct Dispatch {
+    pub id: String,
+    pub state: String,
+    pub name: Option<String>,
+    pub task: Option<String>,
+    pub machine: Option<String>,
+    pub label: Option<String>,
+    pub from: Sender,
+    pub note: Option<String>,
+    pub error: Option<String>,
+    pub stopping: bool,
+    pub later: Option<String>,
+    pub can: Vec<String>,
+}
+
+impl Dispatch {
+    pub fn visible(&self, items: &[Item]) -> bool {
+        if matches!(self.state.as_str(), "stopped" | "failed" | "done") {
+            return false;
+        }
+        self.stopping
+            || !items.iter().any(|i| {
+                i.can("cancel") && (i.dispatch.as_ref() == Some(&self.id) || self.later.as_ref() == Some(&i.id))
+            })
+    }
+
+    pub fn status(&self) -> &'static str {
+        match self.state.as_str() {
+            "stopped" => "Stopped",
+            "done" => "Finished",
+            "failed" => "Failed",
+            _ if self.stopping => "Stopping",
+            "waiting" | "queued" => "Waiting",
+            "starting" => "Starting",
+            "asked" => "Needs an answer",
+            "running" | "working" => "Working",
+            _ => "Sent",
+        }
+    }
+
+    pub fn sender(&self) -> String {
+        let chat = self
+            .from
+            .title
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| self.from.sid.as_ref().map(|sid| format!("Chat {}", sid.chars().take(8).collect::<String>())))
+            .unwrap_or_else(|| "Another chat".into());
+        match &self.from.label {
+            Some(label) => format!("{chat} on {label}"),
+            None => chat,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_senders_prompt_stays_fixed_when_changing_time() {
+        let mut item = Item {
+            can: vec!["change".into()],
+            fixed: vec!["prompt".into()],
+            prompt: Some("Work".into()),
+            ..Default::default()
+        };
+        assert!(item.can_reschedule() && !item.can_edit());
+        item.fixed.push("when".into());
+        assert!(!item.can_reschedule());
+    }
+
+    #[test]
+    fn dispatch_overlap_and_stop_in_progress() {
+        let mut task = Dispatch { id: "d-one".into(), state: "waiting".into(), ..Default::default() };
+        let mut row = Item { dispatch: Some(task.id.clone()), ..Default::default() };
+        assert!(task.visible(std::slice::from_ref(&row)));
+        row.can.push("cancel".into());
+        assert!(!task.visible(std::slice::from_ref(&row)));
+        task.stopping = true;
+        assert_eq!(task.status(), "Stopping");
+        assert!(task.visible(&[row]));
+        task.state = "stopped".into();
+        assert!(!task.visible(&[]));
+    }
+
+    #[test]
+    fn waiting_sender_and_stop() {
+        let rows = items(serde_json::json!([{"state":"waiting","waiting":"Full.","sender":"Build on Desk"},{}]));
+        assert_eq!(rows[0].says_line(), "Full. From Build on Desk.");
+        assert_eq!(rows[0].cancel_label(), "Stop");
+        assert_eq!(rows[1].cancel_label(), "Cancel");
+    }
 
     fn items(v: serde_json::Value) -> Vec<Item> {
         serde_json::from_value::<ApiDone>(serde_json::json!({ "items": v })).unwrap().items
@@ -394,6 +531,9 @@ mod tests {
         let l = items(serde_json::json!([
             {"id": "a", "state": "waiting"}, {"id": "b", "state": "starting"}, {"id": "c", "state": "waiting"}
         ]));
+        assert_eq!(move_down(&l, "a").unwrap()["before"], serde_json::Value::Null);
+        assert!(move_down(&l, "b").is_none());
+        assert!(move_down(&l, "c").is_none());
         assert_eq!((above(&l, "a"), above(&l, "b"), above(&l, "c")), (None, None, Some("a")));
     }
 

@@ -177,6 +177,28 @@ def settings():
     return dict(zip(out[::2], out[1::2]))
 
 
+def verify_mac_zip_signature(zip_path):
+    """Checks that Switchboard.app inside Switchboard-mac.zip has a valid Developer ID signature (not ad hoc)."""
+    if sys.platform != 'darwin' or not shutil.which('codesign') or not shutil.which('ditto'):
+        return
+    with zipfile.ZipFile(zip_path) as z:
+        names = z.namelist()
+    if 'Switchboard.app/Contents/MacOS/Switchboard' not in names:
+        return  # test fixture without a real Mach-O app bundle
+    with tempfile.TemporaryDirectory(prefix='sb-mac-sig-') as tmp:
+        r = subprocess.run(['ditto', '-x', '-k', zip_path, tmp], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise Stop(f'Switchboard-mac.zip could not be unpacked for signature check: {r.stderr.strip()}')
+        app = os.path.join(tmp, 'Switchboard.app')
+        v = subprocess.run(['codesign', '--verify', '--deep', '--strict', app], capture_output=True, text=True)
+        if v.returncode != 0:
+            raise Stop(f'Switchboard.app inside Switchboard-mac.zip failed codesign verify: {v.stderr.strip()}')
+        d = subprocess.run(['codesign', '-dv', app], capture_output=True, text=True)
+        info = d.stdout + '\n' + d.stderr
+        if d.returncode != 0 or 'Signature=adhoc' in info or 'TeamIdentifier=not set' in info:
+            raise Stop('Switchboard.app inside Switchboard-mac.zip is ad hoc signed, not Developer ID signed')
+
+
 def approvals():
     """Every approval the owner has made, or []. Each has an id, when it was made, and either versions and until (a
     batch) or version and built (one release, exactly as it was built)."""
@@ -645,7 +667,8 @@ class Release:
 
     def do_sign_mac(self):
         self.sign('sign_mac', 'mac', 'native/scripts/build-dmg.sh', 'src/switchboard-release-dmg')
-        return self.dist_files(f'Switchboard-{self.version}.dmg', 'switchboard-node-mac', 'switchboard-hub-mac')
+        verify_mac_zip_signature(os.path.join(self.dist, 'Switchboard-mac.zip'))
+        return self.dist_files(f'Switchboard-{self.version}.dmg', 'Switchboard-mac.zip', 'switchboard-node-mac', 'switchboard-hub-mac')
 
     def do_sign_windows(self):
         if not self.have.get('SB_WIN_SIGN_CERT'):
@@ -671,6 +694,9 @@ class Release:
         if newer:
             raise Stop(newer)
         self.no_commit(step)
+        self.no_paths(step, [os.path.join(self.out, n) for n in sorted(os.listdir(self.out))])
+        self.run(step, [sys.executable, 'native/scripts/public_review.py', self.out,
+                        os.path.join(self.dir, 'review'), self.commit])
 
     def whole(self):
         """out/ has every file of a release and no other, each as its step made it."""

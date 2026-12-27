@@ -70,6 +70,10 @@ pub type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub trait Backend: Send + Sync + 'static {
     /// Whether the home computer is reached just now.
     fn home_up(&self) -> bool;
+
+    fn removed(&self) -> bool {
+        false
+    }
     /// A stream to the home computer's `target`, its first line already written. It should fail at once when
     /// home is known to be out of reach.
     fn open_home(&self, target: Target) -> Fut<'_, io::Result<Io>>;
@@ -360,6 +364,10 @@ impl StandIn {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        // A removed member must never offer the local offline service either.
+        if self.backend.removed() {
+            return;
+        }
         if self.away_since().is_none() {
             // as the forwarder does: one stream to home, and bytes both ways
             let opened = tokio::time::timeout(tunnel::OPEN_TIMEOUT, self.backend.open_home(target)).await;

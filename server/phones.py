@@ -63,10 +63,23 @@ class Phones:
             raise self.HttpError(400, 'Choose a paired phone or tablet.')
         if not any(r['id'] == dev and r.get('kind') == 'phone' for r in nodes_mod.devices()['devices']):
             raise self.HttpError(409, 'Check the paired devices again.')
+        clean = name.strip()
         with self.app.prefs_lock:
             names = self.app._load_json('phone-names.json')
-            names[dev] = name.strip()
+            names[dev] = clean
             self.app._save_json('phone-names.json', names)
+        dev_lock = getattr(self.app, 'devices_lock', None)
+        if dev_lock is not None:
+            with dev_lock:
+                for file, _ in FILES:
+                    d = self.app._load_json(file)
+                    changed = False
+                    for r in d.values():
+                        if isinstance(r, dict) and r.get('device') == dev and r.get('name') != clean:
+                            r['name'] = clean
+                            changed = True
+                    if changed:
+                        self.app._save_json(file, d)
         return {'ok': True}
 
     def listed(self):
@@ -175,13 +188,15 @@ class Phones:
         """GET /api/push/devices: every token kept, by an id that is not the token. `known`: its device is on the
         paired list; null when it named one and the node did not answer."""
         listed, out = None, []
+        names = self.app._load_json('phone-names.json')
         rows = [(what, t, r) for file, what in FILES for t, r in self.app._load_json(file).items() if isinstance(r, dict)]
         if any(r.get('device') for _, _, r in rows):
             listed = self.listed()
         for what, tok, r in rows:
             dev = r.get('device')
             known = False if not dev else None if listed is None else dev in listed
-            out.append({'id': token_id(tok), 'kind': what, 'name': (listed or {}).get(dev) or r.get('name') or 'iPhone',
+            shown = (listed or {}).get(dev) or (names.get(dev) if isinstance(names, dict) else None) or r.get('name') or 'iPhone'
+            out.append({'id': token_id(tok), 'kind': what, 'name': shown,
                         'device': dev, 'known': known, 'added': r.get('added')})
         return {'ok': True, 'devices': sorted(out, key=lambda x: -(x['added'] if isinstance(x['added'], (int, float)) else 0))}
 

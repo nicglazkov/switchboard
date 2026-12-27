@@ -156,6 +156,16 @@ class ValidateTest(RpcBase):
 
 
 class BuildAskTest(RpcBase):
+    def test_cancel_ends_only_the_card_process_tree(self):
+        from unittest import mock
+        sb = self.sb
+        expired = sb.subprocess.TimeoutExpired(['card'], 0.5)
+        with mock.patch.object(sb.subprocess, 'Popen') as start, mock.patch.object(sb, 'time_limit'), mock.patch.object(sb, 'kill_tree') as kill:
+            start.return_value.communicate.side_effect = [expired, ('', '')]
+            with self.assertRaises(sb.subprocess.TimeoutExpired):
+                sb.run_tree(['card'], 'prompt', 30, cancelled=lambda: True)
+            kill.assert_called_once_with(start.return_value)
+
     def setUp(self):
         super().setUp()
         sb_options(self.sb, ai_ask_cards=True)  # these test the Haiku pass, which is opt-in
@@ -197,8 +207,28 @@ class BuildAskTest(RpcBase):
         self.sb.spawn_ask = lambda *x: spawned.append(x)
         self.append(assistant('2026-10-01T00:03:00Z', 'Or option 3?'))
         later = self.sb.session_ask(SID_A, Path(self.path), RPC_NOW - 30, None, 'Pick one', RPC_NOW)  # changed since
-        self.assertEqual((later['kind'], later['source'], later['summary']), ('open', 'claude_code', 'Pick one'))
+        self.assertEqual((later['kind'], later['summary']), ('open', 'Pick one'))
+        self.assertTrue(later['source'].startswith('writing:'))
+        ticket = later['source'].split(':')[1]
+        def late(*args):
+            reply = self.sb.rpc({'verb': 'cancel_card', 'sid': SID_A, 'ticket': ticket}, RPC_NOW)
+            self.assertTrue(reply['ok'], reply)
+            return out
+        self.sb.build_ask(self.path, SID_A, None, runner=late)
+        self.assertEqual(self.sb._jget(self.sb._ask_cache(SID_A)), cached)
+        after = self.sb.session_ask(SID_A, Path(self.path), RPC_NOW - 30, None, 'Pick one', RPC_NOW)
+        self.assertEqual(after['source'], 'claude_code')
         self.assertEqual(len(spawned), 1)
+
+    def test_failed_spawn_leaves_no_stale_writing_card(self):
+        self.sb.spawn_ask = lambda *x: (_ for _ in ()).throw(OSError('cannot spawn'))
+        first = self.sb.session_ask(SID_A, Path(self.path), RPC_NOW - 60, None, 'Pick one', RPC_NOW)
+        self.assertEqual(first['source'], 'claude_code')
+        # Even if another chat now holds the Haiku slot, a failed spawn must not advertise a writing ticket.
+        self.assertTrue(self.sb.ask_slot(RPC_NOW))
+        second = self.sb.session_ask(SID_A, Path(self.path), RPC_NOW - 60, None, 'Pick one', RPC_NOW)
+        self.assertEqual(second['source'], 'claude_code')
+        self.sb.ask_release()
 
     def append(self, *rows):
         with open(self.path, 'a', encoding='utf-8') as f:
@@ -285,7 +315,7 @@ class BuildAskTest(RpcBase):
                 self.slow_claude(seconds)
                 self.assertTrue(sb.ask_slot(RPC_NOW))
                 sb.run_need_ask(self.path, SID_A, '')
-                self.assertEqual(sb.session_ask(SID_A, Path(self.path), RPC_NOW - 60, None, None, RPC_NOW)['source'], source)
+                self.assertEqual(sb.session_ask(SID_A, Path(self.path), time.time() - 60, None, None, time.time())['source'], source)  # (a failed pass says when the next one may run, by the real clock)
         self.assertGreater(sb.ASK_LOCK_TTL, 150 + 10, 'no second pass starts beside one that is still at it')
         self.slow_claude(45)
         with self.assertRaises(sb.RpcError):  # picking a computer still gives up: the server has 20 s for it
@@ -342,7 +372,8 @@ class ListAskTest(RpcBase):
         t = time.time()
         s = self.row(status='idle', state='blocked')
         self.assertLess(time.time() - t, 5)
-        self.assertEqual(s['ask'], {'kind': 'open', 'summary': 'Answer 3 questions', 'source': 'claude_code',
+        self.assertRegex(s['ask']['source'], r'^writing:[a-f0-9]{24}$')
+        self.assertEqual(s['ask'], {'kind': 'open', 'summary': 'Answer 3 questions', 'source': s['ask']['source'],
                                     'for': RPC_NOW - 60})
         self.assertEqual(s['suggested_reply'], 'Not a member')  # kept for old clients
         self.assertEqual(len(spawned), 1)

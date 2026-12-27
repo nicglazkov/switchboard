@@ -388,6 +388,121 @@ class RealProcessTest(unittest.TestCase):
             except OSError:
                 pass
 
+    @unittest.skipIf(os.name == 'nt', 'POSIX permissions')
+    def test_paths_rechecks_permissions(self):
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(self.sb, 'SB_HOME', Path(root)):
+            self.sb.paths()
+            os.chmod(root, 0o755)
+            self.sb.paths()
+            self.assertFalse(os.stat(root).st_mode & 0o077)
+
+    def test_idle_launcher_exits_and_clears_beat(self):
+        """A launcher with nothing queued exits after idle_s and deletes its beat file (#266)."""
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        q, asks, state = tmp / 'queue', tmp / 'asks', tmp / 'state'
+        for d in (q, asks, state):
+            d.mkdir()
+        me = tmp / 'sb.py'
+        me.write_text('# stub\n')
+        calls = []
+        def drain():
+            calls.append(True)
+            if len(calls) == 1:
+                time.sleep(0.06)
+                self.sb._last_launch = time.monotonic()
+            return 0
+        with mock.patch.object(self.sb, 'paths_q', lambda: {'queue': q}), \
+                mock.patch.object(self.sb, '_asks_dir', lambda: asks), \
+                mock.patch.object(self.sb, 'paths', lambda: {'state': state, 'log': tmp / 'sb.log'}), \
+                mock.patch.object(self.sb, 'sweep_tmp', lambda: None), \
+                mock.patch.object(self.sb, 'launch_queue', drain):
+            rc = self.sb.launcher_daemon(me=me, sleep=lambda _: time.sleep(0.01), idle_s=0.05)
+        self.assertEqual(rc, 0)
+        self.assertGreater(len(calls), 1)
+        self.assertFalse((q / '.launcher').exists())
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX signals')
+    def test_close_during_attach_reaps_the_client(self):
+        import signal
+        sb, child, handlers = self.sb, mock.Mock(), {}
+        child.poll.return_value = None
+        def launch(*args, **kwargs):
+            handlers[signal.SIGTERM](signal.SIGTERM, None)
+            return child
+        with mock.patch.object(sb, 'codex_tmux', return_value=['tmux']), \
+                mock.patch.object(sb, 'codex_alive', return_value={}), \
+                mock.patch.object(sb, 'codex_in_tmux', return_value=True), \
+                mock.patch.object(signal, 'signal', side_effect=lambda sig, fn: handlers.update({sig: fn})), \
+                mock.patch.object(os, 'chdir'), mock.patch.object(subprocess, 'Popen', side_effect=launch):
+            with self.assertRaises(SystemExit):
+                sb.codex_attach({'run': 'r1'})
+        child.terminate.assert_called_once()
+        child.wait.assert_called_once_with(timeout=2)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX signals')
+    def test_codex_attach_ends_tmux_child_on_term(self):
+        """When codex_attach receives SIGTERM, its tmux attach child is ended too (#266)."""
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        pidfile = tmp / 'child.pid'
+        fake_tmux = tmp / 'tmux'
+        fake_tmux.write_text(f'#!/bin/sh\necho $$ > "{pidfile}"\nexec sleep 30\n')
+        fake_tmux.chmod(0o755)
+        code = (
+            f'import sys; sys.path.insert(0, {str(Path(self.sb.__file__).parent)!r}); import sb\n'
+            f'sb.codex_tmux = lambda *a: [{str(fake_tmux)!r}, *a]\n'
+            f'sb.codex_in_tmux = lambda *a, **k: True\n'
+            f'sb.codex_alive = lambda *a, **k: {{}}\n'
+            f'sb.codex_attach({{"run": "r1"}})\n'
+        )
+        p = subprocess.Popen([sys.executable, '-c', code])
+        self.addCleanup(p.wait)
+        until(lambda: pidfile.exists() and pidfile.read_text().strip().isdigit(), 'child started')
+        child_pid = int(pidfile.read_text().strip())
+        p.terminate()
+        p.wait(timeout=5)
+        until(lambda: not self._alive(child_pid), 'tmux attach child ended on SIGTERM')
+
+    def test_awake_worker_reaps_child_on_battery_and_exit(self):
+        """awake_worker waits on its sleep-inhibitor child when unplugged or exiting so no zombie stays (#265)."""
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        state = tmp / 'state'
+        state.mkdir()
+        (state / 'awake.json').write_text(json.dumps({'until': time.time() + 30}))
+        waited, terminated = [], []
+
+        class FakeProc:
+            def __init__(self):
+                self.stdin = mock.Mock()
+                self._gone = False
+            def poll(self):
+                return 0 if self._gone else None
+            def terminate(self):
+                terminated.append(1)
+            def wait(self, timeout=None):
+                waited.append(timeout)
+                self._gone = True
+                return 0
+
+        power_seq = iter([True, False])
+        sleeps = []
+
+        def fake_sleep(_):
+            sleeps.append(1)
+            if len(sleeps) >= 2:
+                (state / 'awake.json').write_text(json.dumps({'until': 0}))
+
+        with mock.patch.object(self.sb, 'IS_WIN', False), \
+                mock.patch.object(self.sb, 'paths', lambda: {'state': state, 'log': tmp / 'sb.log'}), \
+                mock.patch.object(self.sb, 'external_power', side_effect=lambda: next(power_seq, False)), \
+                mock.patch.object(self.sb.subprocess, 'Popen', return_value=FakeProc()), \
+                mock.patch.object(self.sb.time, 'sleep', side_effect=fake_sleep):
+            self.assertEqual(self.sb.awake_worker(), 0)
+        self.assertEqual(len(terminated), 1)
+        self.assertEqual(len(waited), 1)
+
 
 if __name__ == '__main__':
     unittest.main()

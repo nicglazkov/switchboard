@@ -31,6 +31,7 @@ import chatnames
 import durable
 import fleet as fleet_mod
 import flags as flags_mod
+import models as models_mod
 
 CLAUDE, CODEX, AGY, ACP = 'claude', 'codex', 'antigravity', fleet_mod.ACP
 AGENTS = (CLAUDE, CODEX, *ACP)
@@ -99,8 +100,6 @@ HEARD_GAP = 180         # two lists of a computer this close together: it was th
 ASK_EVERY, ASK_AT_ONCE = 60, 5  # a launch of which nobody heard the end is asked about this often, and so many at a time
 LANDED_FOR = 43200      # a computer that got a start knows its job at least this long
 LOST_KEEP, OWN_KEEP, MADE_KEEP = 500, 3000, 5000
-# what Settings says "Sub-chats ask before they act" off means (native/crates/sb-desktop/src/settings_subs.rs)
-SUB_ASK_MEANS = 'Sub-chats can run any command and change any file on that computer without asking.'
 # kept for older apps calling op=agy_free
 FREE_MEANS = 'Antigravity may run any command on {on} without asking you, for any chat that starts one there.'
 SUB_FREE = fleet_mod.SUB_FREE
@@ -274,6 +273,23 @@ class Places:
                 'chat': f'{NO_PLACE}: the chat that sent it has {n} chat{s} working or waiting for an answer, the most at a time.',
                 'computer': f"{NO_PLACE} on {self.app._label(machine)}: {n} chat{s} that other chats started work{'s' * (n == 1)} there, the most at a time.",
                 'all': f"{NO_PLACE}: {n} chat{s} that other chats started work{'s' * (n == 1)} on your computers, the most at a time."}[k]
+
+    def free_machines(self, chat, machines, but=None):
+        """(machines with a free place, reason when none): checks chat and all limits first, then each computer (#872)."""
+        at = [m for did, m in self.at.items() if did != but]
+        for k, n, most in (('chat', self.of(chat, but) if chat else 0, self.max['chat']),
+                           ('all', len(at), self.max['all'])):
+            if most and n >= most:
+                s = '' if n == 1 else 's'
+                why = {
+                    'chat': f'{NO_PLACE}: the chat that sent it has {n} chat{s} working or waiting for an answer, the most at a time.',
+                    'all': f"{NO_PLACE}: {n} chat{s} that other chats started work{'s' * (n == 1)} on your computers, the most at a time.",
+                }[k]
+                return [], why
+        free = [m for m in machines if self.over(chat, m, but=but) is None]
+        if not free:
+            return [], f'{NO_PLACE}: every computer Auto can use is at its limit right now.'
+        return free, None
 
 
 class SubChats:
@@ -1319,17 +1335,63 @@ class SubChats:
     def asks(self, name, sid):
         return [dict(q) for q in self._questions()(ck(name, sid))]
 
+    def _declines(self):
+        """(chat) -> active 'Don't start' decisions for this chat, oldest first (#655)."""
+        with self.lock:
+            self.asksm.open()
+            nos = [(qid, dict(v)) for qid, v in self.said.items()
+                   if v.get('yes') is False and isinstance(v.get('machine'), str) and isinstance(v.get('sid'), str)]
+        if not nos:
+            return None
+        nos.sort(key=lambda kv: kv[1].get('at') or 0)
+        parents = self.dispatch._parents()
+
+        def of(key):
+            line = self._line(key, parents)
+            return [{'id': qid, 'agent': v.get('agent') or CLAUDE, 'line': v.get('line') or '', 'at': v.get('at') or 0}
+                    for qid, v in nos if ck(v['machine'], v['sid']) in line]
+        return of
+
     def surface(self, machines):
         """The parent's row says that it needs the person, and shows the question beside those of the chat itself."""
         of = self._questions() if self.held else None
-        for m in machines if of else ():
+        dec = self._declines()
+        for m in machines if (of or dec) else ():
             for s in m.get('sessions') or []:
-                qs = of(ck(m['name'], s['sid'])) if isinstance(s.get('sid'), str) else []
+                if not isinstance(s.get('sid'), str):
+                    continue
+                key = ck(m['name'], s['sid'])
+                qs = of(key) if of else []
                 if qs:
                     s['asks'] = list(s.get('asks') or []) + [dict({k: v for k, v in q.items() if k not in ('detail', 'questions')}, more=True) for q in qs]
                     s.pop('asks_why', None)
                     if s.get('activity') not in ('needs', 'held'):
-                        s.update(activity='needs', stalled=False, needs=qs[0]['hint'])
+                        s.update(activity='needs', stalled=False, needs=s.get('needs') or qs[0]['hint'])
+                ds = dec(key) if dec else []
+                if ds:
+                    s['sub_declines'] = ds
+
+    def clear_decline(self, body, origin=None):
+        """POST /api/subchats/decline/clear {machine, sid, id}: take back a 'Don't start' decision (#655). Person/app only."""
+        if origin not in ('iPhone', 'Android', 'desktop') or self.app._non_person_sender(body, origin, ''):
+            raise self.HttpError(403, 'Only a person in Switchboard can take back a declined sub-chat rule.')
+        name, sid = self._caller(body)
+        qid = body.get('id')
+        if not isinstance(qid, str) or not qid:
+            raise self.HttpError(400, 'Say which declined rule to take back.')
+        line = self._line(ck(name, sid), self.dispatch._parents())
+        with self.lock:
+            self.asksm.need()
+            v = self.said.get(qid)
+            if not v or v.get('yes') is not False:
+                return {'ok': True, 'already': True}
+            owner = ck(v.get('machine'), v.get('sid')) if v.get('machine') and v.get('sid') else None
+            if not owner or owner not in line:
+                raise self.HttpError(403, 'That declined rule belongs to another chat.')
+            with self.asksm.change(self._asks_held):
+                self.said.pop(qid, None)
+        self.app.bump()
+        return {'ok': True}
 
     def asked(self, qid):
         """Is this id one of the questions asked here?"""
@@ -1353,7 +1415,13 @@ class SubChats:
             raise self.HttpError(400, 'That question is not of this chat.')
         now = self.app.clock()
         with self.lock, self.asksm.change(self._asks_held):  # first of all: whatever ends the server now, the answer is kept
-            self.said[qid] = {'yes': yes, 'at': now}
+            first = next((h for h in mine.values() if h.get('kind') == 'start'), None)
+            meta = {}
+            if not yes and first:
+                agent_name = AGENT_WORD.get(first.get('agent') or CLAUDE, 'sub-chat')
+                meta = {'machine': first['machine'], 'sid': first['sid'], 'agent': first.get('agent') or CLAUDE,
+                        'line': (first.get('q') or {}).get('line') or f'Declined {agent_name} sub-chats'}
+            self.said[qid] = {'yes': yes, 'at': now, **meta}
             for k, h in mine.items():
                 if yes:
                     self.said.update({f"{ck(h['machine'], h['sid'])} {n[0]}": {'yes': True, 'at': now} for n in h['needs']})
@@ -1398,7 +1466,7 @@ class SubChats:
 
     # ---- starting one
     def start(self, body):
-        """POST /api/subchats {id?, from, task, agent?, model?, account?, machine?, folder?, name?}."""
+        """POST /api/subchats {id?, from, task, agent?, model?, effort?, account?, machine?, folder?, name?}."""
         out = self.dispatch.start(body, self._start)
         if out.get('state') != 'waiting':
             self.mine(out['id'], body.get('from'))  # an id somebody else's task has is not this caller's to read
@@ -1407,7 +1475,7 @@ class SubChats:
     def _start(self, did, body):
         app, bad = self.app, lambda why: self.HttpError(400, why)
         self._on()
-        for k in ('agent', 'model', 'account', 'machine', 'folder', 'name'):
+        for k in ('agent', 'model', 'effort', 'account', 'machine', 'folder', 'name'):
             if not isinstance(body.get(k), (str, type(None))) or len(body.get(k) or '') > 300:
                 raise bad(f'{k} must be a short text')
         task = body.get('task')
@@ -1424,8 +1492,13 @@ class SubChats:
             had = self.held.get(did)
         if had and not self._theirs(had, home, up['sid']):
             raise self.HttpError(404, NO_CHAT)
-        key = hashlib.sha256(json.dumps([task.strip()] + [body.get(k) or None for k in ('agent', 'model', 'account', 'machine', 'folder', 'name')])
-                             .encode()).hexdigest()[:24]
+        effort = (body.get('effort') or '').strip().lower() or None
+        # Preserve retry keys from older servers for requests without effort.
+        parts = [task.strip()] + [body.get(k) or None for k in ('agent', 'model', 'account', 'machine', 'folder', 'name')]
+        def retry_key(values):
+            return hashlib.sha256(json.dumps(values).encode()).hexdigest()[:24]
+        key = retry_key(parts[:3] + [effort] + parts[3:]) if effort else retry_key(parts)
+        alternate = retry_key(parts[:3] + [body.get('effort') or None] + parts[3:])
         raw_machine = (body.get('machine') or '').strip()
         prior = (had or {}).get('routed') or {}
         acct = prior.get('account') or body.get('account') or None
@@ -1514,14 +1587,18 @@ class SubChats:
         can = 'any_name' in (there.get('features') or [])
         title = name or self.dispatch.topic(task, 64, can)
         # what the chat's own computer checks goes through the same doors as a chat a person starts
-        ask = {'folder': folder, 'name': title, 'account': acct, 'model': body.get('model') or None,
+        ask = {'folder': folder, 'name': title, 'account': acct, 'model': body.get('model') or None, 'effort': effort,
                'prompt': f'{"Your task: " if COMMAND_RE.match(task) else ""}{task.strip()}\n\n{NOTE.format(a=app._label(home))}'}
         got = []
         keep = lambda n, plan, when=None: got.append(plan)
         feats = there.get('features') or []
         has_sub_free = SUB_FREE in feats
         if agent == CODEX:
-            app._new_codex(target, dict(ask, agent=CODEX, codex=rights['codex']), 'web', keep)
+            codex_opts = dict(rights['codex'])
+            if effort:
+                self._check_codex_effort(target, acct, ask['model'], effort)
+                codex_opts['effort'] = effort
+            app._new_codex(target, dict(ask, agent=CODEX, codex=codex_opts), 'web', keep)
             if not ask_first and has_sub_free:
                 got[0]['req']['sub'] = True
         elif agent in ACP:
@@ -1547,7 +1624,7 @@ class SubChats:
                'sub': True, 'agent': agent, 'key': key}
         d, needs = self.dispatch, self._needs(home, up, agent, target, folder, rec['account'] if agent not in ACP else None)
         with self.going:
-            there_is = self._again(home, up['sid'], key, did)
+            there_is = self._again(home, up['sid'], (key, alternate), did)
             if there_is:
                 return there_is
             self._room(home, up['sid'], did, target)
@@ -1555,7 +1632,8 @@ class SubChats:
             needs = self._open_needs(home, up['sid'], needs)
             if needs:
                 return self._hold('start', did, dict(body, id=did), home, up, agent, needs,
-                                  {'model': body.get('model') or None, 'machine': target, 'folder': folder}, key=key, name=title, routed=routed)
+                                  {'model': body.get('model') or None, 'effort': effort, 'machine': target, 'folder': folder},
+                                  key=key, name=title, routed=routed)
             with d.placing:
                 self._room(home, up['sid'], did, target)  # (a task may have taken the last place since)
                 with d.lock:  # before its launch goes out: a server that ends in between still knows it
@@ -1573,7 +1651,7 @@ class SubChats:
                 "you don't edit the same ones."] if shares else []
         return dict(d._answer(did, rec), agent=agent, name=title, folder=folder, shares_folder=shares, note=' '.join(said + note))
 
-    def _opens(self, name, agent):
+    def _opens(self, name, agent, verb='started'):
         """HttpError when macOS may ask the person at that Mac before it opens the agent's program (#638): the start would hang there
         until somebody answers, and nobody but the parent would know. It gets the sentence that says what to do."""
         st, os_ = self.app.fleet.state.get(name) or {}, self.app._os(name)
@@ -1581,13 +1659,30 @@ class SubChats:
             self.app._sure_acp(name, agent)  # (turned off comes first)
             why = fleet_mod.acp_view(st.get(agent), os_, agent).get('why')
         else:
+            raw = (st.get('agent_setup') or {}).get(agent) or {}
             has = fleet_mod.setup_view(st.get('agent_setup'), os_).get(agent) or {}
-            why = has.get('why') if has.get('state') == 'unknown' else None
+            why = has.get('why') if raw.get('held') and has.get('state') == 'unknown' else None
         if why:
-            raise self.HttpError(409, f'Nothing was started. Somebody has to allow it on {self.app._label(name)} first. {why}')
+            raise self.HttpError(409, f'Nothing was {verb}. Somebody has to allow it on {self.app._label(name)} first. {why}')
+
+    def _check_codex_effort(self, target, acct, model, effort):
+        """Check effort against the Codex model's reported levels before creating a chat (#687)."""
+        snap = [m for m in self.app.fleet.snapshot()['machines'] if m['name'] == target]
+        view = models_mod.codex_view(snap, acct)
+        rows = view.get('models') or []
+        if effort not in view['efforts']:
+            raise self.HttpError(400, f"Codex takes {' or '.join(view['efforts'])} as its effort.")
+        if rows:
+            row = next((r for r in rows if r['id'] == model), None) if model else next((r for r in rows if r.get('default')), None)
+            if row is not None:
+                levels = row.get('efforts') or []
+                if not levels:
+                    raise self.HttpError(400, f"{row['id']} has no effort to pick.")
+                if effort not in levels:
+                    raise self.HttpError(400, f"{row['id']} takes {' or '.join(levels)} as its effort.")
 
     def _claude(self, target, ask, flags, free_sub=False, sub_update=False):
-        app, acct, model = self.app, ask['account'], ask['model']
+        app, acct, model, effort = self.app, ask['account'], ask['model'], ask.get('effort')
         if 'flags' not in ((app.fleet.state.get(target) or {}).get('features') or []):
             raise self.HttpError(409, f'Update Switchboard on {app._label(target)} to start chats there from another chat.')
         if acct and acct != fleet_mod.ACCOUNT_DEFAULT and acct not in app.fleet.accounts_of(target):
@@ -1596,6 +1691,22 @@ class SubChats:
             raise self.HttpError(400, 'That account is not a Claude Code account.')
         if not app.model_ok(model, acct):
             raise self.HttpError(400, f'Claude Code has no model called {model[:60]}. machines() lists them.')
+        flags = [list(f) for f in flags]
+        if effort:
+            snap = [m for m in app.fleet.snapshot()['machines'] if m['name'] == target]
+            if acct and models_mod.account_view(snap, acct) is not None:
+                raise self.HttpError(400, 'That account has no effort levels to pick.')
+            view = models_mod.view(snap)
+            efforts = view.get('efforts') or list(models_mod.EFFORTS_STANDIN)
+            if not re.fullmatch(flags_mod.CHIP_FLAGS['--effort'], effort) and effort not in efforts:
+                raise self.HttpError(400, f"Claude Code takes {', '.join(efforts)} as effort.")
+            if model:
+                row = next((r for r in (view.get('models') or []) + (view.get('more') or [])
+                            if r.get('id') == model or r.get('version') == model), None)
+                levels = (row or {}).get('efforts') or []
+                if levels and effort not in levels:
+                    raise self.HttpError(400, f"{model} takes {' or '.join(levels)} as its effort.")
+            flags = [f for f in flags if not (f and f[0] == '--effort')] + [['--effort', effort]]
         app.check_folder(target, ask['folder'], False, skip_trust=free_sub, sub_update=sub_update)
         req = {'verb': 'start', 'folder': ask['folder'], 'prompt': ask['prompt'], 'mode': 'normal', 'name': ask['name'], 'flags': flags}
         if acct and (acct != fleet_mod.ACCOUNT_DEFAULT or fleet_mod.ACCOUNTS_FEATURE in (app.fleet.state[target].get('features') or [])):
@@ -1754,15 +1865,15 @@ class SubChats:
             raise self.HttpError(409, f'{what}, which is the most at a time. The user can change that in Settings. '
                                       + ('Wait with check until one is done.' if k == 'chat' else 'Try again in a few minutes.'))
 
-    def _again(self, name, sid, key, did_now):
+    def _again(self, name, sid, keys, did_now):
         """The same chat asked for a second time under another id: an answer that got lost, or a model that repeats itself."""
         now = self.app.clock()
         with self.lock:
-            held = next((k for k, h in self.held.items() if k != did_now and h.get('key') == key and not h.get('over') and self._theirs(h, name, sid)), None)
+            held = next((k for k, h in self.held.items() if k != did_now and h.get('key') in keys and not h.get('over') and self._theirs(h, name, sid)), None)
         if held:
             return self._waiting(held)
         for did, rec in sorted(self._all(name, sid).items(), key=lambda kv: -kv[1]['created']):
-            if rec.get('key') != key:
+            if rec.get('key') not in keys:
                 continue
             if rec['state'] == 'failed' and not rec.get('unsent'):  # (unsent: a message to it failed. The chat is there)
                 if rec.get('unsure'):
@@ -1832,6 +1943,10 @@ class SubChats:
                 return self._hold('tell', did, dict(body, id=mid or 'm-' + os.urandom(8).hex()), home, up, rec.get('agent') or CLAUDE, needs,
                                   {'model': None, 'machine': rec['machine'], 'folder': rec.get('folder') or ''}, said=said, name=rec.get('name'),
                                   switched=told.get('note'))
+            st = self.app.fleet.state.get(rec['machine']) or {}
+            row = next((s for s in st.get('sessions') or () if s.get('sid') == rec['sid']), None)
+            if not row or row.get('status') in (None, 'stopped') or st.get('agents_ok') is False:
+                self._opens(rec['machine'], rec.get('agent') or CLAUDE, verb='sent')
             try:  # what it said last, so that this isn't taken for its answer
                 r = self.app._call(rec['machine'], {'verb': 'report', 'sid': rec['sid']}, timeout=20)
                 old = {'text': r.get('text') or '', 'at': r.get('at')}
@@ -2432,10 +2547,6 @@ class SubChats:
         batch = [items[j] for j in chosen]
         text = hdr_multi(len(batch)) + '\n\n' + '\n\n'.join(f'{i}. {blocks[j]}' for i, j in enumerate(chosen, 1))
         return batch, text
-
-    def _format_up(self, items):
-        """Format upward events into a single clearly marked message (pack-compatible wrapper)."""
-        return self._pack_up(items)[1]
 
     def _deliver_to_parent(self, name, row, text, mid):
         """Send an upward message to parent row (idle or sleeping), for Claude, Codex, or ACP."""

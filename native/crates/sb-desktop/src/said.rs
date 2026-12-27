@@ -49,6 +49,7 @@ pub struct SaidView {
     app: Entity<AppState>,
     pub(crate) query: Query,
     /// A search, or a chat, asked for since makes an older answer count for nothing.
+    repeat: std::sync::Arc<()>,
     seq: u64,
     open_seq: u64,
     found: Found,
@@ -66,12 +67,29 @@ pub struct SaidView {
     side: ScrollHandle,
 }
 
+fn paste_button(whole: bool, text: &str) -> &'static str {
+    if whole {
+        "Show less"
+    } else if sb_core::find::is_cut(text) {
+        "Show start and end"
+    } else {
+        "Show full message"
+    }
+}
+
 impl SaidView {
+    pub fn leave_messages(&mut self) {
+        self.repeat = Default::default();
+        self.seq += 1;
+        self.loading = false;
+    }
+
     pub fn new(app: Entity<AppState>, cx: &mut Context<Self>) -> SaidView {
         cx.observe(&app, |_, _, cx| cx.notify()).detach();
         SaidView {
             app,
             query: Query::default(),
+            repeat: Default::default(),
             seq: 0,
             open_seq: 0,
             found: Found::default(),
@@ -101,6 +119,7 @@ impl SaidView {
         if self.loading && query == self.query {
             return;
         }
+        self.repeat = Default::default();
         self.agains = 0;
         self.more_error = None;
         self.query = query;
@@ -134,13 +153,18 @@ impl SaidView {
     /// `quiet`: the same search again, as far down as the list goes now. Its answer moves nothing the person is reading.
     fn run(&mut self, before: Option<String>, quiet: bool, cx: &mut Context<Self>) {
         self.seq += 1;
+        self.repeat = Default::default();
+        let wanted = std::sync::Arc::downgrade(&self.repeat);
         let (seq, more, q) = (self.seq, before.is_some(), self.query.clone());
         let had = if quiet { self.found.chats.clone() } else { Vec::new() };
         let core = self.app.read(cx).core.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let ask = move || match quiet {
-                true => said::again(&q, &had, |q, before| core.search_said(q, before)),
+                true => said::again(&q, &had, |q, before| {
+                    wanted.upgrade().ok_or(sb_core::CoreError::Unreachable)?;
+                    core.search_said(q, before)
+                }),
                 false => core.search_said(&q, before.as_deref()),
             };
             let res = cx.background_executor().spawn(async move { ask() }).await;
@@ -155,11 +179,22 @@ impl SaidView {
 
     fn came(&mut self, res: Result<Found, sb_core::CoreError>, more: bool, quiet: bool, cx: &mut Context<Self>) {
         self.loading = false;
+        if let Ok(page) = &res
+            && self.open.as_ref().is_some_and(|o| page.disabled(&o.chat.machine))
+        {
+            self.open = None;
+            self.open_seq += 1;
+        }
         match res {
             Ok(f) if more => {
                 let had = self.found.chats.len();
+                let removed = self.found.chats.iter().any(|c| f.disabled(&c.machine));
                 self.found.add(f);
-                self.list.splice(had..had, self.found.chats.len() - had);
+                if removed {
+                    self.list.reset(self.found.chats.len());
+                } else {
+                    self.list.splice(had..had, self.found.chats.len() - had);
+                }
                 self.again_soon(cx);
             }
             Ok(f) if quiet => {
@@ -530,14 +565,9 @@ impl SaidView {
                     let whole = o.whole.contains(&from);
                     let cut = said::short(&text, &marks);
                     let button = cut.is_some().then(|| {
-                        ui::ghost(
-                            t,
-                            ("said-paste", from),
-                            Some(if whole { "Show less" } else { "Show full message" }),
-                            None,
-                        )
-                        .debug_selector(move || format!("said-paste-{from}"))
-                        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| s.fold(from, cx)))
+                        ui::ghost(t, ("said-paste", from), Some(paste_button(whole, &text)), None)
+                            .debug_selector(move || format!("said-paste-{from}"))
+                            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| s.fold(from, cx)))
                     });
                     let (text, marks) = cut.filter(|_| !whole).unwrap_or((text, marks));
                     found(div()).flex_none().w_full().flex().justify_end().child(
@@ -730,6 +760,22 @@ mod tests {
     use super::*;
     use gpui::TestAppContext;
 
+    #[test]
+    fn shortened_paste_is_never_called_whole() {
+        assert_eq!(paste_button(false, "before\n[...]\nafter"), "Show start and end");
+        assert_eq!(paste_button(false, "short"), "Show full message");
+    }
+
+    #[gpui::test]
+    fn leaving_messages_stops_repeats(cx: &mut TestAppContext) {
+        let (v, cx) = view(cx);
+        v.update(cx, |s, _| {
+            let old = std::sync::Arc::downgrade(&s.repeat);
+            s.leave_messages();
+            assert!(old.upgrade().is_none());
+        });
+    }
+
     fn found(v: serde_json::Value) -> Found {
         serde_json::from_value(v).unwrap()
     }
@@ -828,6 +874,19 @@ mod tests {
 
     fn failed() -> Result<Found, sb_core::CoreError> {
         Err(sb_core::CoreError::Timeout)
+    }
+
+    #[gpui::test]
+    fn turning_search_off_also_closes_the_preview(cx: &mut TestAppContext) {
+        let (v, cx) = view(cx);
+        v.update(cx, |s, cx| {
+            s.came(Ok(some(0, 2, Some("n"))), false, false, cx);
+            assert!(s.open.is_some());
+            let off = found(serde_json::json!({"chats": [], "missing": [{"machine":"studio","why":"off"}]}));
+            s.came(Ok(off), true, false, cx);
+            assert!(s.open.is_none() && s.found.chats.is_empty());
+        });
+        cx.run_until_parked();
     }
 
     #[gpui::test]

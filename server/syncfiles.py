@@ -175,7 +175,7 @@ class SharedFiles:
         except OSError:
             pass
 
-    def _fetch_all(self, names=None):
+    def _fetch_all(self, names=None, meta_only=False, file_id=None):
         """Query online computers for their allowlisted files in parallel. Returns (machines_info, per_machine_files)."""
         snap = self.app.fleet.snapshot()['machines']
         wanted = set(names) if names is not None else None
@@ -194,10 +194,15 @@ class SharedFiles:
                 online.append(info)
 
         per_machine = {}
+        req = {'verb': 'sync_files_list'}
+        if meta_only:
+            req['meta_only'] = True
+        if file_id:
+            req['id'] = file_id
 
         def ask(info):
             try:
-                r = self.app._call(info['name'], {'verb': 'sync_files_list'}, timeout=15)
+                r = self.app._call(info['name'], dict(req), timeout=15)
                 rows = r.get('files') if isinstance(r.get('files'), list) else []
                 by_id = {}
                 for row in rows:
@@ -209,6 +214,8 @@ class SharedFiles:
                         continue
                     text = row.get('text') if isinstance(row.get('text'), str) else None
                     refused = row.get('refused') if isinstance(row.get('refused'), str) and row.get('refused') else None
+                    if refused:
+                        text = None
                     if text is not None and not refused:
                         refused = scan_secret(text)
                         if refused:
@@ -244,7 +251,7 @@ class SharedFiles:
         return machines_info, per_machine
 
     def list_all(self):
-        machines_info, per_machine = self._fetch_all()
+        machines_info, per_machine = self._fetch_all(meta_only=True)
         found_ids = set()
         for by_id in per_machine.values():
             found_ids.update(by_id.keys())
@@ -359,7 +366,7 @@ class SharedFiles:
             targets = [t for t in targets if t != source]
         else:
             targets = [m for m in self.app.fleet.machines if m != source]
-        machines_info, per_machine = self._fetch_all([source, *targets])
+        machines_info, per_machine = self._fetch_all([source, *targets], file_id=fid)
         by_info = {m['name']: m for m in machines_info}
         s_info = by_info.get(source)
         if not s_info or not s_info['online']:
@@ -406,8 +413,13 @@ class SharedFiles:
             t_sha = (row.get('sha256') or _sha256(t_text)) if t_exists else None
             changed = (not t_exists) or (t_sha != src_sha)
             last_sha = synced_map.get(t)
-            changed_since_share = last_sha is not None and t_sha != last_sha
-            udiff = _unified_diff(t_text if t_exists else '', src_text, path_shown, src_label, t_info['label']) if changed else ''
+            # No common revision means an existing different file is local too.
+            changed_since_share = changed and (t_exists if last_sha is None else t_sha != last_sha)
+            if changed and changed_since_share:
+                udiff = ('Local copy on ' + t_info['label'] + '\n' + (t_text if t_exists else '(removed)')
+                         + '\nShared copy from ' + src_label + '\n' + src_text)
+            else:
+                udiff = _unified_diff(t_text if t_exists else '', src_text, path_shown, src_label, t_info['label']) if changed else ''
             diffs.append({'machine': t, 'label': t_info['label'], 'changed': changed, 'target_exists': t_exists,
                           'target_sha256': t_sha, 'changed_since_share': changed_since_share, 'refused': None, 'diff': udiff})
         return {
@@ -449,6 +461,10 @@ class SharedFiles:
                 continue
             # Never overwrite a target file that changed on that computer since the last share.
             last_sha = synced_map.get(t)
+            if last_sha is None and t_exists:
+                refused.append({'machine': t, 'label': t_info['label'],
+                                'reason': 'This computer has its own copy. Compare both texts before sharing.'})
+                continue
             if last_sha is not None and t_sha != last_sha:
                 refused.append({
                     'machine': t,
@@ -516,7 +532,7 @@ class SharedFiles:
         restored, offline, errors = [], [], []
         remaining = {}
         snap = {m['name']: m for m in self.app.fleet.snapshot()['machines']}
-        _, copies = self._fetch_all(list(backups))
+        _, copies = self._fetch_all(list(backups), meta_only=True, file_id=fid)
         for m, bid in backups.items():
             if not (snap.get(m) or {}).get('online'):
                 offline.append({'machine': m, 'label': self.app._label(m), 'reason': 'Offline'})
@@ -577,7 +593,7 @@ class SharedFiles:
         targets, offline, unsupported = [], [], []
         for m in snap:
             n = m['name']
-            if n == exclude:
+            if n == exclude and not (n == machine and one('compare') == '1'):
                 continue
             label = m.get('label') or n
             if not m.get('online'):
@@ -634,6 +650,16 @@ class SharedFiles:
                             offline.append({'machine': n, 'label': label, 'reason': err})
                     else:
                         notes.extend(out)
+        if machine and one('compare') == '1':
+            # Compare only the same agent's item. Keep these texts out of saved state.
+            local = {(n['agent'], n['name']): n for n in notes if n['machine'] == machine}
+            notes = [n for n in notes if n['machine'] != machine]
+            for note in notes:
+                own = local.get((note['agent'], note['name']))
+                if own and own['text'] is not None and note['text'] is not None:
+                    if own['text'] != note['text'] or own['truncated'] or note['truncated']:
+                        note['local_text'] = own['text']
+                        note['local_truncated'] = own['truncated']
         notes.sort(key=lambda x: (0 if x['name'].upper() == 'MEMORY.MD' else 1, -(x.get('mtime') or 0), x['label'].lower()))
         return {'ok': True, 'project': project, 'notes': notes, 'offline': offline, 'unsupported': unsupported}
 

@@ -63,7 +63,6 @@ LIVE = {
                           'relaunch': ['bypassPermissions', 'dontAsk'],
                           'note': 'Shift+Tab cycles Asks first, Accept edits, Plan and Auto. Bypass and Never asks need a relaunch.'},
 }
-LIVE_UNVERIFIED = ('--effort ultracode needs Claude Code 2.1.284 or later', '/model may ask to confirm when the cache is warm')
 # The names the apps show, the same words as the New sheet.
 LABELS = {
     '--chrome': 'Claude in Chrome', '--no-chrome': 'No Chrome', '--permission-mode': 'Permissions', '--add-dir': 'Also open',

@@ -1,5 +1,6 @@
 """Search everything that was said (agent/sb.py rpc_search, server/features.py Search). Every chat here is made up."""
 import json, os, random, shutil, signal, stat, sys, unittest
+from unittest import mock
 from pathlib import Path
 from tests.test_codex import SID_X, SID_Y
 from tests.test_codex_chats import Chats, ev, meta
@@ -523,6 +524,30 @@ class HelperSearch(SearchBase):
             self.assertEqual(self.sids('marigold'), [SID_1])
         self.sound()
 
+    def test_existing_index_remains_searchable_without_writing_during_backoff(self):
+        self.chat(SID_1, [said('user', 'marigold')])
+        self.assertEqual(self.sids('marigold'), [SID_1])
+        with mock.patch.object(self.sb, '_search_disk_tight', return_value=True), mock.patch.object(self.sb, 'search_pass') as run:
+            self.sb._search_full_note(NOW)
+            r = self.find('marigold')
+            run.assert_not_called()
+            self.assertEqual((r['chats'][0]['sid'], r['full'], r['partial']), (SID_1, True, False))
+
+    def test_full_disk_search_backs_off_and_reports_waiting_for_space(self):
+        with mock.patch.object(self.sb, '_search_disk_tight', return_value=True):
+            w1 = self.sb._search_full_note(1000.0)
+            self.assertEqual(w1, 60)
+            self.assertTrue(self.sb._search_full_waiting(1030.0))
+            self.assertFalse(self.sb._search_full_waiting(1061.0))
+            w2 = self.sb._search_full_note(1061.0)
+            self.assertEqual(w2, 120)
+            self.assertTrue(self.sb._search_full_waiting(1150.0))
+            r = self.sb.rpc_search({'q': 'marigold'}, 1100.0)
+            self.assertEqual((r['ok'], r['full'], r['partial'], r['chats']), (True, True, False, []))
+            self.assertEqual(self.spawned, [])
+        with mock.patch.object(self.sb, '_search_disk_tight', return_value=False):
+            self.assertFalse(self.sb._search_full_waiting(1100.0))
+
 
 class ServerSearch(v.ServerBase):
     def setUp(self):
@@ -619,6 +644,47 @@ class ServerSearch(v.ServerBase):
         for bad in ({}, {'on': 1, 'machine': 'desk'}, {'on': True}, {'on': True, 'machine': 'nope'}):
             with self.subTest(bad=bad), self.assertRaises(server.HttpError):
                 self.app.post('/api/search/index', bad)
+
+    def test_one_result_page_can_cross_more_than_seven_hidden_chats(self):
+        self.found['desk'] = [self.hit(i, i) for i in range(1, 10)]
+        self.found['tower'] = [self.hit(10, 30)]
+        hidden = {v.sid(i) for i in range(1, 9)}
+        self.app.feat.search.started = type('S', (), {
+            'hider': lambda s: lambda k, r=None: k.split('/')[-1] in hidden
+        })()
+        first = self.get(q='x', limit=1)
+        self.assertEqual(first['chats'][0]['sid'], v.sid(9))
+        self.assertEqual(self.get(q='x', limit=1, before=first['next'])['chats'][0]['sid'], v.sid(10))
+
+    def test_unlisted_hidden_chats_on_one_computer_do_not_cut_other_results_short(self):
+        # Desk has 2 hidden chats (newer: 10s and 20s ago) plus 1 visible chat (50s ago); tower has 1 visible chat (90s ago).
+        # Asking with limit=2 must re-ask desk with the hidden chats skipped so desk's visible chat at 50s ago is returned before tower's.
+        self.found['desk'] = [self.hit(1, 10), self.hit(2, 20), self.hit(3, 50)]
+        self.found['tower'] = [self.hit(4, 90)]
+        self.app.feat.search.started = type('S', (), {
+            'hider': lambda s: lambda k, r=None: k.endswith(v.sid(1)) or k.endswith(v.sid(2))
+        })()
+        r = self.get(q='x', limit='2')
+        self.assertEqual([(c['sid'], c['machine']) for c in r['chats']], [(v.sid(3), 'desk'), (v.sid(4), 'tower')])
+        self.assertEqual(r['total'], 2)
+        self.assertFalse(r['more'])
+
+    def test_codex_keep_and_started_move_from_stand_in_id_to_real_id(self):
+        run = 'a1b2c3d4e5f6a7b8c9d0'
+        stand_in = f'{run[:8]}-{run[8:12]}-{run[12:16]}-{run[16:20]}-000000000000'
+        real_sid = v.sid(99)
+        self.app.feat.reaper.set_keep('desk', stand_in, True)
+        self.app.feat.started.mark(f'desk/{stand_in}', 'claude')
+        snap = {'machines': [{'name': 'desk', 'sessions': [
+            {'sid': real_sid, 'bg_id': run, 'agent': 'codex', 'title': 'Codex chat'},
+        ]}]}
+        self.app.feat.reaper.migrate_codex(snap['machines'])
+        self.app.feat.started.apply(snap, show=True)
+        keep = self.app.feat.reaper.keep()
+        self.assertIn(f'desk/{real_sid}', keep)
+        self.assertNotIn(f'desk/{stand_in}', keep)
+        self.assertEqual(snap['machines'][0]['sessions'][0]['started_by'], 'claude')
+        self.assertNotIn(f'desk/{stand_in}', self.app.feat.started.d)
 
     def test_a_result_opens_at_its_message(self):
         self.app.get(f'/api/transcript/desk/{v.sid(1)}', {'at': ['120']})

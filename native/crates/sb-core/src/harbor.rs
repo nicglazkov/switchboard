@@ -23,8 +23,8 @@ pub enum Berth {
 impl Berth {
     pub fn word(self) -> &'static str {
         match self {
-            Berth::Needs => "Needs you",
-            Berth::Working => "Working",
+            Berth::Needs => crate::chat_states::NEED,
+            Berth::Working => crate::chat_states::RUN,
             Berth::Still => "Waiting at sea",
             Berth::Home => "Done",
         }
@@ -119,6 +119,7 @@ pub struct Tower {
     pub machine: String,
     pub label: String,
     pub os: Option<String>,
+    pub form: Option<String>,
     /// It answers, as far as anybody knows.
     pub on: bool,
 }
@@ -160,7 +161,7 @@ impl Harbor {
         for lane in &b.lanes {
             let Some(m) = snap.machine(&lane.machine) else { continue };
             let (name, label, os) = (m.name.clone(), m.label.clone(), m.os.clone());
-            towers.push(Tower { machine: name, label, os, on: !m.is_offline() });
+            towers.push(Tower { machine: name, label, os, form: m.form.clone(), on: !m.is_offline() });
             let sessions: HashMap<&String, &Session> = m.sessions.iter().map(|s| (&s.key, s)).collect();
             for (col, cell) in Column::ALL.iter().zip(&lane.cells) {
                 for s in cell.iter().filter(|k| !below.contains(k)).filter_map(|k| sessions.get(k)) {
@@ -313,6 +314,15 @@ mod tests {
         assert_eq!(at("studio:quiet"), Berth::Home);
         assert_eq!(h.sum(), "2 need you, 1 working, 1 waiting at sea, 1 done");
         assert_eq!(h.ships.last().unwrap().key, "studio:quiet", "what needs you comes first, what's done last");
+    }
+
+    #[test]
+    fn tower_uses_the_report_even_when_its_name_suggests_a_laptop() {
+        let mut s = snap(&[("laptop", "asks", Activity::Needs)]);
+        s.machines[0].form = Some("server".into());
+        assert_eq!(build(&s).towers[0].form.as_deref(), Some("server"));
+        s.machines[0].form = None;
+        assert!(build(&s).towers[0].form.is_none());
     }
 
     #[test]

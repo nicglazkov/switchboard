@@ -26,6 +26,15 @@ use crate::ui;
 const PREVIEW_LINES: usize = 2000;
 const SIDEBAR_W: f32 = 214.;
 const PANE_W: f32 = 380.;
+
+// Leave room for the path, navigation and New chat here above the file names.
+fn stack_preview(width: f32) -> bool {
+    width < SIDEBAR_W + PANE_W + 410.
+}
+
+fn machine_segments(stacked: bool, machines: &[(String, String, bool)]) -> bool {
+    machines.len() <= (if stacked { 2 } else { 4 }) && machines.iter().all(|(_, label, _)| label.chars().count() <= 15)
+}
 const ROW_H: f32 = 32.;
 /// The list's size and date columns.
 const SIZE_W: f32 = 76.;
@@ -174,8 +183,11 @@ pub fn place_badge(t: &Theme, p: &ApiPlace) -> Option<gpui::Div> {
 pub fn place_row(t: &Theme, id: impl Into<gpui::ElementId>, p: &ApiPlace, on: bool) -> gpui::Stateful<gpui::Div> {
     let hover = t.hover;
     let ink = if on { t.ink } else { t.ink2 };
-    div()
-        .id(id.into())
+    ui::focusable_flat(div().id(id.into()), t)
+        .role(gpui::Role::Button)
+        .aria_label(p.name.clone())
+        .tooltip(ui::tip_text(p.name.clone()))
+        .active(|d| d.opacity(0.8))
         .h(px(30.))
         .px(px(8.))
         .flex()
@@ -571,7 +583,7 @@ impl FilesView {
 
     /// Chats on this machine whose folder is this one (or inside it), newest first.
     /// The first six are listed; the number is how many more there are.
-    fn chats_here(&self, cx: &App) -> (Vec<(String, String, bool)>, usize) {
+    fn chats_here(&self, cx: &App) -> (Vec<(String, String, bool, sb_core::accounts::Runs)>, usize) {
         let nav = self.nav.read(cx);
         let app = self.app.read(cx);
         let Some(m) = app.snap.machine(&nav.machine) else { return (Vec::new(), 0) };
@@ -583,7 +595,7 @@ impl FilesView {
                 let f = s.folder_addr.trim_end_matches('/');
                 !s.stale && if here.is_empty() { f.is_empty() } else { places::contains(here, f) }
             })
-            .map(|s| (s.key.clone(), s.topic.clone(), s.alive))
+            .map(|s| (s.key.clone(), s.topic.clone(), s.alive, app.runs(s)))
             .collect();
         let more = all.len().saturating_sub(6);
         (all.into_iter().take(6).collect(), more)
@@ -842,7 +854,15 @@ impl FilesView {
                     .text_size(px(13.))
                     .text_color(if last { t.ink } else { t.dim })
                     .when(last, |d| d.font_weight(FontWeight::SEMIBOLD))
-                    .when(!last, |d| d.cursor_pointer().hover(move |s| s.bg(hover)))
+                    .tooltip(ui::tip_text(c.label.clone()))
+                    .when(!last, |d| {
+                        ui::focusable_flat(d, t)
+                            .role(gpui::Role::Button)
+                            .aria_label(c.label.clone())
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover))
+                            .active(|s| s.opacity(0.8))
+                    })
                     .children(ic.map(|i| ui::icon(i, 13., if last { t.accent } else { t.dim })))
                     .child(ui::line(c.label))
                     .when(!last, |d| {
@@ -879,6 +899,7 @@ impl FilesView {
             .border_color(t.rule)
             .child(
                 ui::icon_btn(t, "fx-back", "back", 28.)
+                    .aria_label("Back")
                     .when(self.back.is_empty(), |d| d.opacity(0.35).cursor_default())
                     .when(!self.back.is_empty(), |d| {
                         d.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.step_history(false, cx)))
@@ -886,6 +907,7 @@ impl FilesView {
             )
             .child(
                 ui::icon_btn(t, "fx-fwd", "chev", 28.)
+                    .aria_label("Forward")
                     .when(self.fwd.is_empty(), |d| d.opacity(0.35).cursor_default())
                     .when(!self.fwd.is_empty(), |d| {
                         d.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.step_history(true, cx)))
@@ -893,6 +915,7 @@ impl FilesView {
             )
             .child(
                 ui::icon_btn(t, "fx-up", "up", 28.)
+                    .aria_label("Parent folder")
                     .when(!has_up, |d| d.opacity(0.35).cursor_default())
                     .when(has_up, |d| d.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.parent(cx)))),
             )
@@ -961,7 +984,7 @@ impl FilesView {
         if nav.machine.is_empty() {
             return state_card(
                 t,
-                "mac",
+                "desktop",
                 t.dim,
                 "No computers available in Files".into(),
                 "Add a computer or update Switchboard on a computer you've already added.".into(),
@@ -1081,7 +1104,8 @@ impl FilesView {
         col = col.child(
             div()
                 .flex_none()
-                .h(px(28.))
+                .min_h(px(28.))
+                .py(px(4.))
                 .px(px(20.))
                 .flex()
                 .items_center()
@@ -1149,7 +1173,7 @@ impl FilesView {
         let hover = t.hover;
         let mut c =
             div().flex().flex_col().gap(px(2.)).child(div().pb(px(4.)).child(ui::lbl("Chats in this folder", t.faint)));
-        for (key, topic, alive) in chats {
+        for (key, topic, alive, runs) in chats {
             let (k1, k2, p) = (key.clone(), key.clone(), path.clone());
             c = c.child(
                 div()
@@ -1162,7 +1186,7 @@ impl FilesView {
                     .gap(px(8.))
                     .rounded(px(ui::R_CTRL))
                     .hover(move |s| s.bg(hover))
-                    .child(ui::icon("term", 14., t.dim))
+                    .child(crate::acct_ui::said_mark(t, runs, 14.))
                     .child(ui::line(topic).flex_1().min_w_0().text_size(px(13.)).text_color(t.ink))
                     .when_some(p, |d, p| {
                         d.child(
@@ -1423,18 +1447,21 @@ impl Render for FilesView {
 }
 
 impl FilesView {
-    fn body(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = Theme::get(cx);
         let now = AppState::now();
         let cur_machine = self.machine(cx);
         let machines: Vec<(String, String, bool)> =
             self.app.read(cx).snap.machines.iter().map(|m| (m.name.clone(), m.label.clone(), files_ok(m))).collect();
-        // The machine: segmented buttons for up to four machines, a dropdown past that.
-        let mseg = if machines.len() <= 4 {
+        let stacked = stack_preview(f32::from(window.viewport_size().width));
+        let mseg = if machine_segments(stacked, &machines) {
             let mut seg = ui::seg_box(&t);
             for (name, label, ok) in machines {
                 let on = cur_machine == name;
-                let mut b = ui::seg_btn(&t, SharedString::from(format!("fx-m-{name}")), on, !ok).child(label);
+                let mut b = ui::seg_btn(&t, SharedString::from(format!("fx-m-{name}")), on, !ok)
+                    .aria_label(label.clone())
+                    .child(ui::machine_icon(&name, 14., t.dim))
+                    .child(label);
                 if ok {
                     b = b.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_machine(name.clone(), cx)));
                 }
@@ -1444,12 +1471,12 @@ impl FilesView {
         } else {
             let open = self.drop.is_open("fx-machine");
             let cur = machines.iter().find(|m| m.0 == cur_machine).map(|m| m.1.clone()).unwrap_or_default();
-            let trigger = ui::dropdown(&t, "fx-machine", Some("mac"), cur, open).on_click(cx.listener(
-                |this, _: &ClickEvent, _, cx| {
+            let trigger = ui::dropdown(&t, "fx-machine", Some(ui::machine_glyph(&cur_machine)), cur, open).on_click(
+                cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.drop.toggle("fx-machine");
                     cx.notify();
-                },
-            ));
+                }),
+            );
             let menu = open.then(|| {
                 let items = machines
                     .into_iter()
@@ -1506,6 +1533,7 @@ impl FilesView {
             )
             .child(
                 ui::icon_btn(&t, "fx-reload", "restore", 28.)
+                    .aria_label("Reload files")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.nav.update(cx, |n, cx| n.reload(cx)))),
             );
 
@@ -1537,34 +1565,41 @@ impl FilesView {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(SIDEBAR_W))
-                            .h_full()
-                            .min_h_0()
-                            .border_r_1()
-                            .border_color(t.rule)
-                            .bg(t.panel)
-                            .child(self.sidebar(&t, cx)),
-                    )
+                    .when(stacked, |d| d.flex_col())
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .h_full()
+                            .min_h_0()
                             .flex()
-                            .flex_col()
-                            .child(self.path_bar(&t, cx))
-                            .child(div().flex_1().min_h_0().child(self.list(&t, cx))),
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(SIDEBAR_W))
+                                    .h_full()
+                                    .min_h_0()
+                                    .border_r_1()
+                                    .border_color(t.rule)
+                                    .bg(t.panel)
+                                    .child(self.sidebar(&t, cx)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .flex()
+                                    .flex_col()
+                                    .child(self.path_bar(&t, cx))
+                                    .child(div().flex_1().min_h_0().child(self.list(&t, cx))),
+                            ),
                     )
                     .child(
                         div()
                             .flex_none()
-                            .w(px(PANE_W))
-                            .h_full()
+                            .when(stacked, |d| d.w_full().h(relative(0.42)).border_t_1())
+                            .when(!stacked, |d| d.w(px(PANE_W)).h_full().border_l_1())
                             .min_h_0()
-                            .border_l_1()
                             .border_color(t.rule)
                             .bg(t.panel)
                             .child(self.pane(&t, now, cx)),
@@ -1597,6 +1632,7 @@ impl FilesView {
             .child(div().flex_1())
             .child(
                 ui::icon_btn(t, "fx-reload", "restore", 28.)
+                    .aria_label("Reload files")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.nav.update(cx, |n, cx| n.reload(cx)))),
             );
         let foot = div()
@@ -2060,6 +2096,21 @@ fn still_asked(asked: (u64, u64), now: (u64, u64)) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn file_preview_moves_below_the_list_before_names_run_out_of_space() {
+        assert!(super::stack_preview(760.));
+        assert!(super::stack_preview(900.));
+        assert!(!super::stack_preview(1024.));
+    }
+
+    #[test]
+    fn computer_picker_keeps_long_labels_out_of_the_toolbar() {
+        let short = vec![("id".into(), "Studio".into(), true); 3];
+        assert!(super::machine_segments(false, &short));
+        assert!(!super::machine_segments(true, &short));
+        assert!(!super::machine_segments(false, &[("id".into(), "A very long computer name".into(), true)]));
+    }
+
     #[test]
     fn a_mac_window_is_titled_by_what_it_is_and_the_others_keep_the_apps_name() {
         use super::window_title;

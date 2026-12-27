@@ -916,11 +916,6 @@ impl Client {
         self.with_base(|base| self.post_json(base, "/api/action", &body).map(|_| ()))
     }
 
-    pub fn chat_icon(&self, machine: &str, sid: &str, emoji: &str) -> Result<(), CoreError> {
-        let body = serde_json::json!({"machine":machine,"sid":sid,"verb":"chat_icon","emoji":emoji});
-        self.with_base(|base| self.post_json(base, "/api/action", &body).map(|_| ()))
-    }
-
     /// Star on or off (`on` None toggles). Returns what the server stored.
     pub fn star(&self, machine: &str, sid: &str, on: Option<bool>) -> Result<bool, CoreError> {
         let body = ActionBody {
@@ -1082,7 +1077,7 @@ impl Client {
 
     /// GET /api/project_notes (#223)
     pub fn project_notes(&self, machine: &str, sid: &str) -> Result<crate::project_notes::ApiProjectNotes, CoreError> {
-        self.get_json(&format!("/api/project_notes?machine={}&sid={}", enc(machine), enc(sid)))
+        self.get_json(&format!("/api/project_notes?machine={}&sid={}&compare=1", enc(machine), enc(sid)))
     }
 
     fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, CoreError> {
@@ -1347,6 +1342,20 @@ impl Client {
         })
     }
 
+    pub fn sent_work(&self) -> Result<crate::later::DispatchList, CoreError> {
+        self.get_json("/api/dispatch")
+    }
+
+    pub fn stop_sent_work(&self, id: &str) -> Result<crate::later::Dispatch, CoreError> {
+        if !id.strip_prefix("d-").is_some_and(|s| s.len() == 12 && s.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return Err(CoreError::Bad("Unknown task.".into()));
+        }
+        self.with_base(|base| {
+            let bytes = self.post_json(base, &format!("/api/dispatch/{id}/stop"), &serde_json::json!({}))?;
+            serde_json::from_slice(&bytes).map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))
+        })
+    }
+
     /// GET /api/later/<id>.
     pub fn later_item(&self, id: &str) -> Result<crate::later::Item, CoreError> {
         self.get_json::<crate::later::ApiItem>(&format!("/api/later/{id}")).map(|r| r.item)
@@ -1501,6 +1510,12 @@ impl Client {
 
     pub fn keys_remove_device(&self, id: &str) -> Result<(), CoreError> {
         let body = serde_json::json!({ "remove": id });
+        self.with_base(|base| self.post_json(base, "/api/keys/devices", &body).map(|_| ()))
+    }
+
+    /// POST /api/keys/devices {"stay": true}: this home computer stays home and settles a rival trial restore (#572).
+    pub fn keys_home_stay(&self) -> Result<(), CoreError> {
+        let body = serde_json::json!({ "stay": true });
         self.with_base(|base| self.post_json(base, "/api/keys/devices", &body).map(|_| ()))
     }
 
@@ -2014,6 +2029,12 @@ impl Client {
         Ok(v["note"].as_str().map(str::trim).filter(|n| !n.is_empty()).map(str::to_string))
     }
 
+    /// POST /api/subchats/decline/clear: take back a "Don't start" sub-chat decision (#655).
+    pub fn clear_sub_decline(&self, machine: &str, sid: &str, id: &str) -> Result<(), CoreError> {
+        let body = serde_json::json!({"machine": machine, "sid": sid, "id": id});
+        self.with_base(|base| self.post_json(base, "/api/subchats/decline/clear", &body).map(|_| ()))
+    }
+
     /// POST /api/message: a job. `id` is the message's own.
     pub fn message(&self, machine: &str, sid: &str, text: &str, id: &str) -> Result<ApiPostReply, CoreError> {
         let body = serde_json::json!({"machine": machine, "sid": sid, "text": text, "id": id});
@@ -2073,7 +2094,7 @@ impl Client {
     }
 
     pub fn failover_mark_safe(&self, machine: &str, sid: &str, safe: bool) -> Result<(), CoreError> {
-        let body = serde_json::json!({"op": "mark_safe", "machine": machine, "sid": sid, "safe": safe});
+        let body = crate::failover::mark_safe_body(machine, sid, safe);
         self.with_base(|base| self.post_json(base, "/api/failover", &body).map(|_| ()))
     }
 
@@ -2097,7 +2118,16 @@ impl Client {
     }
 
     pub fn failover_resolve(&self, fork_id: &str, choice: &str) -> Result<crate::failover::ForkSummary, CoreError> {
-        let body = serde_json::json!({"op": "resolve", "fork_id": fork_id, "choice": choice});
+        self.failover_resolve_primary(fork_id, choice, None)
+    }
+
+    pub fn failover_resolve_primary(
+        &self,
+        fork_id: &str,
+        choice: &str,
+        primary: Option<&str>,
+    ) -> Result<crate::failover::ForkSummary, CoreError> {
+        let body = crate::failover::resolve_body(fork_id, choice, primary);
         self.with_base(|base| {
             let (status, out) = self.post_raw_as(base, "/api/failover", &body, None)?;
             check(status, &out)?;
@@ -2105,6 +2135,16 @@ impl Client {
                 serde_json::from_slice(&out).map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))?;
             Ok(r.fork)
         })
+    }
+
+    pub fn cancel_card(&self, machine: &str, sid: &str, ticket: &str) -> Result<(), CoreError> {
+        let body = serde_json::json!({"verb":"cancel_card","machine":machine,"sid":sid,"ticket":ticket});
+        self.with_base(|base| self.post_json(base, "/api/action", &body).map(|_| ()))
+    }
+
+    pub fn model_switch_action(&self, machine: &str, sid: &str, op: &str) -> Result<(), CoreError> {
+        let body = serde_json::json!({"op": op, "machine": machine, "sid": sid});
+        self.with_base(|base| self.post_json(base, "/api/model_switch", &body).map(|_| ()))
     }
 }
 

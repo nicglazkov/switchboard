@@ -170,6 +170,8 @@ impl Hit {
 /// A computer that is not in the results.
 #[derive(Clone, Default, Deserialize)]
 pub struct Missing {
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub why: Option<String>,
     #[serde(default)]
     pub machine: String,
     #[serde(default)]
@@ -200,13 +202,22 @@ pub struct Reading {
 }
 
 impl Found {
+    pub fn disabled(&self, machine: &str) -> bool {
+        self.missing.iter().any(|m| m.machine == machine && m.why.as_deref() == Some("off"))
+    }
+
     /// The next page goes below what is here. What a computer says about itself there counts from now on, and what one
     /// said before stays: the pages from then still lack something.
     pub fn add(&mut self, page: Found) {
+        self.chats.retain(|chat| !page.disabled(&chat.machine));
         let have: HashSet<String> = self.chats.iter().map(Chat::key).collect();
         self.chats.extend(page.chats.into_iter().filter(|c| !have.contains(&c.key())));
         self.next = page.next;
-        self.total = self.total.max(page.total);
+        self.total = if page.missing.iter().any(|m| m.why.as_deref() == Some("off")) {
+            page.total.max(self.chats.len() as u64)
+        } else {
+            self.total.max(page.total)
+        };
         self.missing.retain(|m| page.missing.iter().all(|n| n.machine != m.machine));
         self.missing.extend(page.missing);
         self.reading.retain(|r| page.reading.iter().all(|n| n.machine != r.machine));
@@ -217,7 +228,10 @@ impl Found {
     pub fn renew(&mut self, new: Found) {
         let old = std::mem::replace(self, new);
         let have: HashSet<String> = self.chats.iter().map(Chat::key).collect();
-        let silent = |c: &Chat| self.missing.iter().any(|m| m.machine == c.machine) && !have.contains(&c.key());
+        let silent = |c: &Chat| {
+            self.missing.iter().any(|m| m.machine == c.machine && m.why.as_deref() != Some("off"))
+                && !have.contains(&c.key())
+        };
         let kept: Vec<Chat> = old.chats.into_iter().filter(silent).collect();
         if !kept.is_empty() {
             self.total = self.total.max(old.total);
@@ -264,23 +278,32 @@ impl Found {
                 out.push(format!("On {who}, chats last used before {} aren't searched.", crate::fmt::md(cut)));
             }
             if r.full {
-                out.push(format!("{who}'s disk is almost full, so its newest chats may be missing."));
+                out.push(format!(
+                    "{who}'s disk is almost full, so search is waiting for space and its newest chats may be missing."
+                ));
             }
         }
         out
     }
 }
 
-/// The same search again, down to the last chat of `had`: what came in between is in it, however many pages are open.
+/// The most pages `again` reads when refreshing a long list (#932, #950).
+const AGAIN_PAGES: usize = 5;
+
+/// The same search again, down to the last chat of `had`: what came in between is in it, up to `AGAIN_PAGES` pages.
 pub fn again<E>(q: &Query, had: &[Chat], ask: impl Fn(&Query, Option<&str>) -> Result<Found, E>) -> Result<Found, E> {
     let q = Query { limit: had.len().clamp(PAGE, PAGE_MAX), ..q.clone() };
     let mut out = ask(&q, None)?;
-    while let (Some(next), Some(low), Some(end)) = (out.next.clone(), out.chats.last(), had.last()) {
+    let mut pages = 1usize;
+    while pages < AGAIN_PAGES
+        && let (Some(next), Some(low), Some(end)) = (out.next.clone(), out.chats.last(), had.last())
+    {
         if low.order(end) != Ordering::Less {
             break;
         }
         let n = out.chats.len();
         out.add(ask(&q, Some(&next))?);
+        pages += 1;
         if out.chats.len() == n {
             break;
         }
@@ -457,9 +480,19 @@ mod tests {
             [
                 "Laptop is off or out of reach.",
                 "Tower is still reading its older chats (12 left).",
-                "Studio's disk is almost full, so its newest chats may be missing."
+                "Studio's disk is almost full, so search is waiting for space and its newest chats may be missing."
             ]
         );
+    }
+
+    #[test]
+    fn a_cutoff_names_the_computer_and_date() {
+        let f: Found = serde_json::from_value(serde_json::json!({
+            "chats": [], "reading": [{"label":"Laptop", "cut":1700000000}]
+        }))
+        .unwrap();
+        let date = crate::fmt::md(1_700_000_000.);
+        assert_eq!(f.gaps(), [format!("On Laptop, chats last used before {date} aren't searched.")]);
     }
 
     #[test]
@@ -582,6 +615,36 @@ mod tests {
         assert_eq!(sids(&got), ["a", "new", "b", "newer", "c", "d"]);
         assert_eq!(got.next.as_deref(), Some("3"));
         assert!(again(&q, &had, |_, before| if before.is_some() { Err(()) } else { Ok(pages(None)) }).is_err());
+    }
+
+    #[test]
+    fn a_search_made_again_caps_its_page_reads() {
+        let had = page(&[("s", "old", 1.)], None).chats;
+        let q = Query { text: "x".into(), ..Default::default() };
+        let asks = std::cell::Cell::new(0usize);
+        let got = again::<()>(&q, &had, |_, _| {
+            let k = asks.get() + 1;
+            asks.set(k);
+            Ok(page(&[("s", &format!("c{k}"), 1000. - k as f64)], Some(&format!("p{k}"))))
+        })
+        .unwrap();
+        assert_eq!(asks.get(), AGAIN_PAGES);
+        assert_eq!(got.chats.len(), AGAIN_PAGES);
+    }
+
+    #[test]
+    fn turning_search_off_removes_old_hits_on_refresh_and_more() {
+        for more in [false, true] {
+            let mut f = page(&[("s", "a", 9.), ("t", "b", 8.)], None);
+            let mut new = page(&[("s", "a", 9.)], None);
+            new.missing = vec![Missing { machine: "t".into(), why: Some("off".into()), ..Default::default() }];
+            if more {
+                f.add(new);
+            } else {
+                f.renew(new);
+            }
+            assert_eq!(sids(&f), ["a"]);
+        }
     }
 
     #[test]

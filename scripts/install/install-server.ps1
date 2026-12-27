@@ -93,9 +93,9 @@ function PortOf([string]$set, [string]$name, [string]$usual) {
     return $usual
 }
 $Port = PortOf $env:SWITCHBOARD_PORT 'server' '8130'
-# The ports whose dns-sd is this server's. When nothing says which port a server in its own folder has, none is: the
-# usual port is the one of the real server then.
-$OurPorts = @(@($NotedPort, $env:SWITCHBOARD_PORT) | Where-Object { $_ })
+# The ports whose dns-sd is this server's. When a port is noted in env.txt, only that one counts; when nothing says
+# which port a server in its own folder has, none is: the usual port is the one of the real server then.
+$OurPorts = if ($NotedPort) { @($NotedPort) } elseif ($env:SWITCHBOARD_PORT) { @($env:SWITCHBOARD_PORT) } else { @() }
 if (-not $OurPorts -and -not $env:SWITCHBOARD_BASE -and (-not $ByHandHere -or (Test-Path $EnvFile))) { $OurPorts = @($Port) }
 $DlPort = PortOf $env:SWITCHBOARD_DOWNLOADS_PORT 'downloads' '8131'
 $HubPort = PortOf $env:SWITCHBOARD_HUB_PORT 'hub' '8132'
@@ -135,11 +135,35 @@ function HasTask([string]$name) { try { Quietly { schtasks /Query /TN $name 2>$n
 # Stops the server, and the dns-sd it started to announce itself, which keeps app in use. switchboard.ps1 stops both, but
 # the one on this PC may be from before it did.
 function StopServer {
-    if (Test-Path $Ctl) { Ctl-Out @('stop') | Out-Null }
+    $srvProcs = @()
+    if (-not $OurPorts) {
+        try {
+            $srvPath = Join-Path $App 'server\server.py'
+            $srvProcs = @(Get-CimInstance Win32_Process -Filter "Name = 'python.exe' OR Name = 'pythonw.exe'" |
+                Where-Object { $_.CommandLine -and $_.CommandLine -like "*$srvPath*" })
+        } catch { $srvProcs = @() }
+    }
+    if (Test-Path $Ctl) {
+        # Older controllers prefer the shell port. Give them only this installation's port while stopping.
+        $savedPort = $env:SWITCHBOARD_PORT
+        try {
+            if ($NotedPort) { $env:SWITCHBOARD_PORT = $NotedPort }
+            Ctl-Out @('stop') | Out-Null
+        } finally { $env:SWITCHBOARD_PORT = $savedPort }
+    }
     try {
-        foreach ($p in $OurPorts) {
-            Get-CimInstance Win32_Process -Filter "Name = 'dns-sd.exe'" | Where-Object { $_.CommandLine -like "* _switchboard._tcp local $p url=*" } |
-                ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        if ($OurPorts) {
+            foreach ($p in $OurPorts) {
+                Get-CimInstance Win32_Process -Filter "Name = 'dns-sd.exe'" | Where-Object { $_.CommandLine -like "* _switchboard._tcp local $p url=*" } |
+                    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+            }
+        } elseif ($srvProcs) {
+            Get-CimInstance Win32_Process -Filter "Name = 'dns-sd.exe'" | Where-Object {
+                $d = $_
+                $d.CommandLine -like '* _switchboard._tcp local * url=*' -and ($srvProcs | Where-Object {
+                    $d.ParentProcessId -eq $_.ProcessId -and (-not $_.CreationDate -or -not $d.CreationDate -or $d.CreationDate -ge $_.CreationDate)
+                })
+            } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
         }
     } catch { }
 }
@@ -739,7 +763,7 @@ if ($Keys) { Say 'Computers that joined with a key need no rule: they connect to
 # ---------------------------------------------------------------- first-run setup
 if (-not $NoSetup -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
     Step 'First-run setup'
-    & $Py (Join-Path $App 'install\setup.py')
+    & $Py (Join-Path $App 'install\setup.py') --server "http://127.0.0.1:$Port"
 } else {
     Say ''
     Say "Next: run  powershell -File `"$Ctl`" setup  to pick the server's address, add your computers and choose the optional settings."

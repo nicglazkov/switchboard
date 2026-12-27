@@ -189,7 +189,7 @@ class Dispatch(LabCase):
         ok = {'from': {'machine': 'studio'}, 'machine': 'laptop', 'task': 'x'}
         cases = [(dict(ok, **{'from': {'machine': 'nope'}}), 'from.machine'), (dict(ok, **{'from': {'machine': 'studio', 'sid': '../x'}}), 'from.sid'),
                  (dict(ok, task='   '), 'empty'), (dict(ok, task='x' * 18_001), 'too long'), (dict(ok, mode='turbo'), 'mode'),
-                 (dict(ok, machine='nope'), 'unknown machine'), (dict(ok, folder=['a']), 'folder')]
+                 (dict(ok, machine='nope'), 'unknown computer'), (dict(ok, folder=['a']), 'folder')]
         for body, words in cases:
             code, r = self.lab.post('/api/dispatch', body)
             self.assertEqual(code, 400, (body, r))

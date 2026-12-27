@@ -416,11 +416,21 @@ pub struct Found {
     pub view: Option<Range<i64>>,
     pub hits: Vec<Hit>,
     pub more: bool,
+    /// Only part of the chat was searched (older messages failed/capped, or long messages were cut).
+    pub partial: bool,
     pub cur: Option<usize>,
     at: Option<(Place, Around)>,
 }
 
 impl Found {
+    /// Older rows were prepended above what is currently shown, so shift the saved Here place by `by` rows.
+    pub fn shift_here(&mut self, by: i64) {
+        if by != 0
+            && let Some((Place::Here(row, _), _)) = &mut self.at
+        {
+            *row = row.saturating_add(by);
+        }
+    }
     /// The matches changed. `fresh`: they are another query's, so a place to start is picked.
     pub fn line_up(&mut self, fresh: bool) {
         self.collect();
@@ -436,7 +446,7 @@ impl Found {
 
     /// Nothing to look for: no matches, and no place to come back to.
     pub fn clear(&mut self) {
-        (self.here, self.at, self.cur, self.more) = (None, None, None, false);
+        (self.here, self.at, self.cur, self.more, self.partial) = (None, None, None, false, false);
         self.past.clear();
         self.hits.clear();
     }
@@ -625,6 +635,7 @@ pub fn count(found: &Found) -> String {
     let n = found.hits.len();
     let total = if found.more { format!("{}+", crate::fmt::count(&n.to_string())) } else { n.to_string() };
     match (n, found.cur) {
+        (0, _) if found.partial => "No matches here".into(),
         (0, _) => "No matches".into(),
         (_, Some(c)) => format!("{} of {total}", c + 1),
         (1, None) => "1 match".into(),
@@ -785,6 +796,18 @@ mod tests {
         }
         assert_eq!(seen, [2, 0, 1, 2, 1]);
         assert_eq!(count(&found(screen(0, &["none"]), vec![], "cat")), "No matches");
+        let mut part = found(screen(0, &["none"]), vec![], "cat");
+        part.partial = true;
+        assert_eq!(count(&part), "No matches here");
+        // Shifting here when older identical rows prepend keeps the current match on the original row
+        let mut f = found(screen(0, &["same cat"]), vec![], "cat");
+        assert_eq!(f.cur, Some(0));
+        f.shift_here(1);
+        let h = Arc::new(screen(0, &["same cat", "same cat"]));
+        let hits = Arc::new(all(&h, "cat", false));
+        f.here = Some((h, hits));
+        f.line_up(false);
+        assert_eq!(f.cur, Some(1), "stays on the original row after an identical older row prepends");
     }
 
     #[test]

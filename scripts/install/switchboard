@@ -390,6 +390,50 @@ under() { [ "$OSN" = linux ] && grep -q "/$1\.service" "${SWITCHBOARD_CGROUP:-/p
 #   the helper's changes to Claude Code; the server and the downloads; what is outside the programs
 #   (server/leftovers.py, the list the installer uses too); the programs; the list; the hub; switchboard-node.
 # Settings, history and keys stay unless --purge is given. Run again after it was stopped halfway, it does the rest.
+lock_same_inode() {  # true when open fd 9 is still the live file at $1 (#557)
+  if command -v perl >/dev/null 2>&1; then
+    perl -e 'my @a = stat(STDIN); my @b = stat($ARGV[0]); exit((@a && @b && $a[0] == $b[0] && $a[1] == $b[1]) ? 0 : 1)' "$1" <&9 2>/dev/null
+  elif [ -n "${PY:-}" ]; then
+    "$PY" -c 'import os, sys; a = os.fstat(0); b = os.stat(sys.argv[1]); sys.exit(0 if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino) else 1)' "$1" <&9 2>/dev/null
+  else
+    return 0
+  fi
+}
+
+take_install_lock() {  # shares install.lock with install-server.sh and selfupdate.py (#557)
+  local rc=0 why="" tries=0
+  while [ "$tries" -lt 5 ]; do
+    tries=$((tries + 1))
+    rc=0; why=""
+    if ! { mkdir -p "$SHARE" && : >>"$SHARE/install.lock"; } 2>/dev/null; then
+      echo "Could not write in $(tilde "$SHARE"), so nothing was removed." >&2
+      return 1
+    fi
+    exec 9>>"$SHARE/install.lock"
+    if command -v flock >/dev/null 2>&1; then why=$(flock -n 9 2>&1) || rc=$?
+    elif command -v perl >/dev/null 2>&1; then why=$(perl -MErrno=EWOULDBLOCK -e 'open(F, ">&=9") && flock(F, 6) and exit 0; exit 1 if $! == EWOULDBLOCK; print "$!"; exit 2' 2>&1) || rc=$?
+    elif [ -n "${PY:-}" ]; then why=$("$PY" -c 'import errno, fcntl, sys
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(1)
+except OSError as e:
+    print(e.strerror or e); sys.exit(2)' 2>&1) || rc=$?
+    else rc=0; fi
+    if [ "$rc" = 1 ]; then
+      exec 9>&-
+      echo "An install, update or uninstall is already running on this computer. Wait for it to finish, then try again." >&2
+      return 1
+    fi
+    if [ "$rc" != 0 ] || lock_same_inode "$SHARE/install.lock"; then
+      return 0
+    fi
+    exec 9>&-
+  done
+  echo "An install, update or uninstall is already running on this computer. Wait for it to finish, then try again." >&2
+  return 1
+}
+
 uninstall() {
   local purge=0 yes=0 keys=0 a out="" d sb="$HOME/.claude/switchboard/sb.py" had_keys=0 node=0 swept=0 stuck=0 how what tool="" f chats=""
   local args=() nodeargs=()
@@ -400,6 +444,7 @@ uninstall() {
       *) echo "usage: switchboard uninstall [--purge] [--yes]" >&2; return 2 ;;
     esac
   done
+  take_install_lock || return 1
   if [ -x "$BIN/switchboard-node" ]; then node=1
   elif [ -e "$BIN/switchboard-node" ]; then left "$(tilde "$BIN/switchboard-node")  could not be run to remove itself. Delete this file."; fi
   # The list, where a run that was stopped halfway finds it again (the server's own folder goes before the end).
@@ -436,7 +481,7 @@ uninstall() {
 
   # 1. the helper: Claude Code's hooks, status line and tools go back to how they were
   if [ -f "$sb" ]; then
-    if [ -n "$PY" ] && out=$("$PY" "$sb" uninstall 2>&1); then
+    if [ -n "$PY" ] && out=$("$PY" "$sb" uninstall 9>&- 2>&1); then
       [ "$chats" != 0 ] || rm -f "$sb"
       removed "the helper: its hooks, status line and tools are out of Claude Code ($(tilde "$HOME/.claude"))"
     else
@@ -477,7 +522,7 @@ EOF
     elif [ -f "$sb" ]; then left "$(tilde "$SHARE/python")  Switchboard's own Python, which the helper still uses"
     else removed "Switchboard's own Python"; fi
   fi
-  for d in app app.old app.new downloads downloads.new downloads.old update env env.new no-service install.lock; do rm -rf "${SHARE:?}/$d"; done
+  for d in app app.old app.new downloads downloads.new downloads.old update env env.new no-service; do rm -rf "${SHARE:?}/$d"; done
   # (what an update that was killed can leave)
   rm -rf "${SHARE:?}/app.gone" "${SHARE:?}"/app.bad* "${SHARE:?}"/python.bad* "$BIN/switchboard-hub.new" "$BIN/switchboard-hub.old.new" "$BIN/switchboard.new"
   clean_apple_pycache
@@ -501,6 +546,8 @@ EOF
   # 6. the hub, then the node; the other way round when this runs under the hub
   if under switchboard-hub; then uninstall_node; uninstall_last; uninstall_hub
   else uninstall_hub; uninstall_last; uninstall_node; fi
+  rm -f "${SHARE:?}/install.lock"
+  exec 9>&-
   if [ "$purge" = 1 ]; then
     # (the node's own files: an older one leaves some, and one that still ran makes its locks again)
     [ "$node" = 2 ] || rm -f "$CFG"/{node,node-port,roster,blocked}.json{,.bak,.bad-*} "$CFG"/device.key{,.bak,.bad-*} "$CFG"/{keys,node}.lock \
@@ -545,12 +592,16 @@ uninstall_last() {  # what a second run would need: only the steps that cannot f
   rm -rf "${SHARE:?}/uninstall"
   if [ "$purge" = 1 ]; then  # (what the hub wrote while the rest was being removed; the node takes its own files)
     for d in "${SHARE:?}"/* "${SHARE:?}"/.[!.]*; do
-      case "${d##*/}" in python|paired.json*|roster-state.json*) ;; home-backup) rmdir "$d" 2>/dev/null ;; *) rm -rf "$d" ;; esac
+      case "${d##*/}" in python|paired.json*|roster-state.json*|install.lock) ;; home-backup) rmdir "$d" 2>/dev/null ;; *) rm -rf "$d" ;; esac
     done
   fi
-  [ "$purge" = 0 ] || rmdir "$SHARE" "$CFG" 2>/dev/null
   # (this script; the desktop app was once saved under this name on Linux)
-  [ "$(head -c 2 "$BIN/switchboard" 2>/dev/null | tr -d '\0')" != '#!' ] || rm -f "$BIN/switchboard"
+  if [ -f "$BIN/switchboard" ] && [ ! -L "$BIN/switchboard" ] &&
+      head -n 5 "$BIN/switchboard" | grep -q 'Switchboard server on this machine'; then
+    rm -f "$BIN/switchboard"
+  fi
+  rm -f "${SHARE:?}/install.lock"  # (here too: stopping the last service can end this script)
+  [ "$purge" = 0 ] || rmdir "$SHARE" "$CFG" 2>/dev/null
 }
 uninstall_node() {  # (it prints each thing as it goes, and stops its service last)
   [ "$node" = 1 ] || return 0

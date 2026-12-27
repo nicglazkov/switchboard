@@ -1,11 +1,8 @@
-//! The usage panel under the header's usage chip: every account, the focused chat's first, each with its limit
-//! windows in words (how full, when they reset), how many chats run on it, and labeled mini meters. A row opens that
-//! account in the Accounts window; so does "Open Accounts", where each account's budget, extra usage and use by
-//! day are.
+//! Usage by sign-in. Only the account list scrolls. Each window owns one line.
 
 use gpui::{
-    AnyElement, ClickEvent, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, prelude::*, px,
+    AnyElement, ClickEvent, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, Role,
+    SharedString, StatefulInteractiveElement, Styled, div, prelude::*, px,
 };
 use sb_core::accounts::{self as ac, Account, WinKind};
 
@@ -15,8 +12,8 @@ use crate::ui;
 use crate::view::{BoardView, Ctx};
 
 /// The panel's width, and the room its own header and footer take.
-const W: f32 = 430.;
-const FRAME_H: f32 = 100.;
+const W: f32 = 480.;
+const FRAME_H: f32 = 104.;
 
 impl BoardView {
     pub fn plan_popover(&self, c: &Ctx, right: f32, win_h: f32) -> impl IntoElement {
@@ -25,17 +22,25 @@ impl BoardView {
         let cx = c.cx;
         c.app.usage_shown.set(c.now);
         c.app.accounts_shown.set(c.now);
-        let accts = c.app.accounts_all();
+        let groups = c.app.usage_groups();
         let focus = self.focus_account(c);
+        let accts = ac::usage_list(&groups, focus.as_deref());
         let rows = ac::popover_order(&accts, focus.as_deref());
         // The "This chat" tag only when a chat is in focus and its account is listed; on the bare board (or for a
         // chat on an account not in the list) the default account stands in, untagged.
         let tagged = ac::focus_listed(&accts, focus.as_deref());
-        let room = (win_h - ui::header() - 4. - 12. - FRAME_H).max(160.);
+        let room = (win_h - ui::header() - 4. - 12. - FRAME_H).max(48.);
         let epoch = self.plan_epoch;
-        let mut list = div().flex().flex_col().px(px(8.)).py(px(6.));
+        let mut list = div().flex().flex_col().p(px(8.));
         for (i, a) in rows.iter().enumerate() {
-            list = list.child(self.usage_row(c, a, i == 0, tagged && i == 0, i, epoch));
+            if i > 0 {
+                list = list.child(div().flex_none().h(px(1.)).my(px(4.)).ml(px(64.)).mr(px(8.)).bg(t.line));
+            }
+            let multiple = accts.iter().filter(|x| x.agent == a.agent).count() > 1;
+            let Some(source) = groups.iter().flat_map(|g| &g.members).find(|x| ac::usage_key(x) == a.id) else {
+                continue;
+            };
+            list = list.child(self.usage_row(c, a, source, tagged && i == 0, multiple, i));
         }
         let panel = div()
             .id("plan")
@@ -55,13 +60,13 @@ impl BoardView {
             .flex_col()
             .child(
                 div()
-                    .h(px(46.))
+                    .h(px(48.))
                     .flex_none()
                     .px(px(16.))
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink).child("Usage"))
+                    .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink).child("Usage"))
                     .child(ui::spacer())
                     .when_some(c.app.accounts_err.as_ref().filter(|_| c.app.accounts_list.is_none()), |d, _| {
                         d.child(div().text_size(px(12.)).text_color(t.cold).child("Accounts not read yet"))
@@ -69,7 +74,8 @@ impl BoardView {
                     .child(div().text_size(px(12.)).text_color(t.dim).child(ac::count_words(accts.len())))
                     .child({
                         let asking = c.app.usage_asking;
-                        ui::icon_btn(&t, "usage-refresh", "relaunch", 26.)
+                        ui::icon_btn(&t, "usage-refresh", "relaunch", 32.)
+                            .aria_label("Check usage again")
                             .when(asking, |d| d.opacity(0.5))
                             .tooltip(ui::tip("Check usage again"))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -96,9 +102,9 @@ impl BoardView {
             .child(
                 div()
                     .flex_none()
-                    .min_h(px(44.))
+                    .min_h(px(48.))
                     .px(px(16.))
-                    .py(px(10.))
+                    .py(px(8.))
                     .border_t_1()
                     .border_color(t.line)
                     .flex()
@@ -106,39 +112,27 @@ impl BoardView {
                     .gap(px(12.))
                     .text_size(px(12.))
                     .child(
-                        ui::wrap(if accts.iter().any(|a| a.windows.iter().any(|w| w.pace.is_some())) {
-                            "The tick marks an even pace for the week"
-                        } else {
-                            "Limits come with each reply"
-                        })
-                        .flex_1()
-                        .text_color(t.dim),
+                        ui::link(&t, "usage-add", "Add account")
+                            .aria_label("Add account")
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.plan_open = false;
+                                cx.notify();
+                                cx.defer(|cx| {
+                                    crate::accounts::open_with(
+                                        None,
+                                        Some(crate::accounts::Show::Add(1, ac::Agent::Claude)),
+                                        cx,
+                                    )
+                                });
+                            })),
                     )
-                    .when(accts.iter().any(|a| a.agent == ac::Agent::Claude && !a.metered), |d| {
-                        d.child(
-                            ui::link(&t, "usage-manage", "Manage on claude.ai")
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .child(ui::icon("out", 11., t.accent))
-                                .on_click(|_: &ClickEvent, _, cx| cx.open_url("https://claude.ai/settings/usage")),
-                        )
-                    })
-                    .child(ui::link(&t, "usage-add", "Add account").flex().items_center().gap(px(4.)).on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.plan_open = false;
-                            cx.notify();
-                            cx.defer(|cx| {
-                                crate::accounts::open_with(
-                                    None,
-                                    Some(crate::accounts::Show::Add(1, ac::Agent::Claude)),
-                                    cx,
-                                )
-                            });
-                        }),
-                    ))
+                    .child(ui::spacer())
                     .child(
                         ui::link(&t, "usage-accounts", "Open Accounts")
+                            .aria_label("Open Accounts")
                             .flex()
                             .items_center()
                             .gap(px(4.))
@@ -172,7 +166,7 @@ impl BoardView {
             .justify_end()
             .items_start()
             .pt(px(ui::header() + 4.))
-            .pr(px(right))
+            .pr(px(right.min((self.win_w - W - 8.).max(8.))))
             .pl(px(8.))
             .on_mouse_down(
                 MouseButton::Left,
@@ -184,73 +178,140 @@ impl BoardView {
             .child(panel)
     }
 
-    /// One account: mark, name, plan, "This chat", a line per window, its chats, and the mini meters on the right.
-    fn usage_row(&self, c: &Ctx, a: &Account, first: bool, this_chat: bool, i: usize, epoch: u64) -> AnyElement {
+    fn usage_row(
+        &self,
+        c: &Ctx,
+        a: &Account,
+        source: &Account,
+        this_chat: bool,
+        multiple: bool,
+        i: usize,
+    ) -> AnyElement {
         let t = c.t;
         let now = c.now;
-        let (hover, sel) = (t.hover, t.accent.alpha(if t.dark { 0.14 } else { 0.10 }));
-        let id = a.id.clone();
+        let id = ac::usage_key(source);
         let is_acp = a.agent.is_acp();
-        let mut lines = div().flex().flex_col().gap(px(3.)).text_size(px(12.5)).text_color(t.ink2);
-        match a.state_line() {
-            Some(l) => lines = lines.child(div().text_color(if a.state.alarm() { t.bad } else { t.dim }).child(l)),
-            None if a.reports_nothing() => {
-                let msg = if matches!(a.agent, ac::Agent::OpenCode | ac::Agent::Copilot) {
-                    "Doesn't report usage"
-                } else {
-                    "No usage reported by its API"
-                };
-                lines = lines.child(div().text_color(t.dim).child(msg));
-            }
-            None if a.checking() => {
-                lines = lines.child(
-                    div()
-                        .text_color(if a.usage_error.is_some() { t.cold } else { t.dim })
-                        .child(a.usage_error.clone().unwrap_or_else(|| "Checking limits".into())),
-                );
-            }
-            None => {
-                if let Some(b) = &a.balance {
-                    lines = lines.child(word_line(&t, "Balance", b.clone(), false));
-                }
-                let mut last_group: Option<&str> = None;
-                for w in &a.windows {
-                    if let Some(g) = w.group.as_deref()
-                        && last_group != Some(g)
-                    {
-                        last_group = Some(g);
+        let mut lines = div().flex_1().min_w_0().flex().flex_col().gap(px(4.)).text_size(px(12.)).text_color(t.ink2);
+        let mut heading = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .child(ui::wrap(a.name.clone()).text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink))
+            .when(!is_acp, |d| d.child(ui::wrap(a.plan_short()).text_color(t.dim)))
+            .when(this_chat, |d| d.child(au::this_chat(&t)));
+        if let Some((words, _)) = a.activity() {
+            heading = heading.child(ui::spacer()).child(div().flex_none().text_color(t.dim).child(words));
+        }
+        lines = lines.child(heading);
+        if is_acp || a.agent == ac::Agent::Codex || a.machines.len() > 1 {
+            let places = a.machines.iter().map(|m| m.label.as_str()).collect::<Vec<_>>().join(", ");
+            lines = lines.child(ui::wrap(places).text_color(t.dim));
+        }
+        if let Some(line) = a.state_line() {
+            lines = lines.child(ui::wrap(line).text_color(if a.state.alarm() { t.bad } else { t.dim }));
+        } else if a.reports_nothing() {
+            lines = lines.child(div().text_color(t.dim).child("No usage reported"));
+        } else if a.checking() {
+            lines = lines
+                .child(ui::wrap(a.usage_error.clone().unwrap_or_else(|| "Checking limits".into())).text_color(t.dim));
+        } else {
+            let mut group = None;
+            for (k, w) in a.usage_windows().enumerate() {
+                if group != w.group.as_deref() {
+                    group = w.group.as_deref();
+                    if let Some(g) = group {
                         lines = lines.child(
                             div()
-                                .pt(px(2.))
-                                .text_size(px(11.5))
+                                .pt(px(4.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.dim)
-                                .child(g.to_string()),
+                                .child(g.replace("Gemini Models", "Gemini models")),
                         );
                     }
-                    lines = lines.child(word_line(&t, w.label(), w.line(now), w.hit(now)));
                 }
-                if let Some(age) = a.usage_age(now) {
-                    lines = lines.child(div().text_size(px(11.5)).text_color(t.dim).child(age));
+                let reset = w.short_reset(now);
+                let mut line = div()
+                    .min_h(px(20.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().flex_none().w(px(48.)).child(w.label()));
+                if w.pct.is_some() {
+                    let key = format!("pop-{}-{k}", a.id);
+                    let words = w.spoken(now);
+                    let tip = if w.pace.is_some() {
+                        format!("{words}. The tick marks an even pace for the week.")
+                    } else {
+                        words.clone()
+                    };
+                    line = line
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("{key}-info")))
+                                .role(Role::Image)
+                                .aria_label(words)
+                                .tooltip(ui::tip_text(tip))
+                                .flex_1()
+                                .min_w_0()
+                                .py(px(8.))
+                                .child(au::win_meter(&t, key, self.plan_epoch, i as u64 * au::STAGGER_MS, w, 4.)),
+                        )
+                        .child(div().flex_none().w(px(48.)).flex().justify_end().child(au::value(
+                            &t,
+                            w.value(),
+                            w.tone(),
+                            12.,
+                        )));
+                } else if let Some(sub) = &w.sub {
+                    line = line
+                        .child(div().flex_1().flex().justify_end().child(ui::wrap(sub.replace(" of the plan", ""))));
                 }
-                if let Some(err) = &a.refresh_error {
-                    lines = lines
-                        .child(div().text_size(px(11.5)).text_color(t.cold).child(format!("Couldn't refresh: {err}")));
-                }
+                lines = lines.child(line.child(ui::wrap(reset).flex_none().w(px(120.)).text_color(t.dim)));
+            }
+            if let Some(b) = &a.balance {
+                lines = lines.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .pr(px(128.))
+                        .child("Credits")
+                        .child(ui::spacer())
+                        .child(au::value(&t, b.trim_end_matches(" credits").to_owned(), sb_core::Tone::Ok, 12.)),
+                );
+            }
+            if let Some(age) = a.usage_age(now) {
+                lines = lines.child(div().text_color(t.dim).child(age));
+            }
+            if let Some(err) = &a.refresh_error {
+                lines = lines.child(ui::wrap(format!("Couldn't refresh: {err}")).text_color(t.cold));
             }
         }
-        // Extra usage, when the account's own report has it (Claude plans).
-        let usage = if a.default { c.app.usage.as_ref() } else { c.app.acct_usage.get(&a.id) };
-        if let Some(x) = sb_core::usage::extra_view(usage.and_then(|u| u.account.as_ref())) {
-            let words = match (&x.spent, &x.limit) {
-                (Some(s), Some(l)) if x.on => format!("{s} of {l} this month"),
-                (Some(s), None) if x.on => format!("{s} this month"),
-                _ => x.state.to_string(),
-            };
-            lines = lines.child(word_line(&t, "Extra usage", words, matches!(x.tone, sb_core::Tone::Bad)));
-        }
-        if let Some((words, run)) = a.activity() {
-            lines = lines.child(au::run_text(&t, words, run));
+        if a.agent == ac::Agent::Claude && !a.metered {
+            let usage = if a.default { c.app.usage.as_ref() } else { c.app.acct_usage.get(&a.id) };
+            if let Some(x) = sb_core::usage::extra_view(usage.and_then(|u| u.account.as_ref())) {
+                let words = match (&x.spent, &x.limit) {
+                    (Some(s), Some(l)) if x.on => format!("{s} of {l} this month"),
+                    (Some(s), None) if x.on => format!("{s} this month"),
+                    _ => x.state.to_string(),
+                };
+                lines = lines.child(ui::wrap(format!("Extra usage: {words}")).text_color(t.dim));
+            }
+            lines = lines.child(
+                div().flex().child(
+                    ui::link(&t, SharedString::from(format!("usage-manage-{id}")), "Manage on claude.ai")
+                        .aria_label("Manage usage on claude.ai")
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(ui::icon("out", 12., t.accent))
+                        .on_click(|_: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            cx.open_url("https://claude.ai/settings/usage");
+                        }),
+                ),
+            );
         }
         let sign_in_machine = (a.state == ac::State::SignedOut)
             .then(|| {
@@ -268,126 +329,53 @@ impl BoardView {
                 }
             })
             .flatten();
-        let mut gauges = div().flex_none().w(px(110.)).flex().flex_col().gap(px(6.));
         if let Some(m) = sign_in_machine {
-            let acct_clone = a.clone();
+            let acct_clone = source.clone();
             let agent = a.agent;
-            gauges = gauges.child(
-                ui::line_btn(&t, SharedString::from(format!("pop-signin-{}", a.id)), 26.).child("Sign in").on_click(
-                    c.cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        cx.stop_propagation();
-                        this.plan_open = false;
-                        cx.notify();
-                        if agent.is_acp() {
-                            let m = m.clone();
-                            cx.defer(move |cx| crate::agents_win::open(Some(agent), Some(m), cx));
-                        } else {
-                            let acct = acct_clone.clone();
-                            let m = m.clone();
-                            let method = (agent == ac::Agent::Codex).then_some("chatgpt");
-                            this.app.update(cx, |s, cx| s.start_sign_in(m, &acct, method, cx));
-                        }
-                    }),
+            lines = lines.child(
+                div().flex().child(
+                    ui::line_btn(&t, SharedString::from(format!("pop-signin-{}", a.id)), 32.)
+                        .aria_label(format!("Sign in to {}", a.name))
+                        .child("Sign in")
+                        .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.plan_open = false;
+                            cx.notify();
+                            if agent.is_acp() {
+                                let m = m.clone();
+                                cx.defer(move |cx| crate::agents_win::open(Some(agent), Some(m), cx));
+                            } else {
+                                let acct = acct_clone.clone();
+                                let m = m.clone();
+                                let method = (agent == ac::Agent::Codex).then_some("chatgpt");
+                                this.app.update(cx, |s, cx| s.start_sign_in(m, &acct, method, cx));
+                            }
+                        })),
                 ),
             );
-        } else if a.state.ok() && !a.checking() && !a.reports_nothing() {
-            // (a plan paid in money with no known allowance has no meter: its line says what is left)
-            for (k, w) in a.windows.iter().enumerate().filter(|(_, w)| !(a.metered && w.pct.is_none())) {
-                let meter_label = match w.group.as_deref() {
-                    Some("Gemini Models") => format!("Gemini {}", w.label()),
-                    Some("Claude and GPT models") => format!("Claude/GPT {}", w.label()),
-                    Some(g) => format!("{g} {}", w.label()),
-                    None => w.label().to_string(),
-                };
-                gauges = gauges.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.))
-                        .child(div().text_size(px(11.)).text_color(t.dim).child(meter_label))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(div().flex_1().child(au::win_meter(
-                                    &t,
-                                    format!("pop-{}-{k}", a.id),
-                                    epoch,
-                                    i as u64 * au::STAGGER_MS,
-                                    w,
-                                    5.,
-                                )))
-                                .child(div().w(px(36.)).flex().justify_end().child(au::value(
-                                    &t,
-                                    w.value(),
-                                    w.tone(),
-                                    11.5,
-                                ))),
-                        ),
-                );
-            }
         }
-        div()
-            .id(SharedString::from(format!("pop-row-{}", a.id)))
-            .px(px(9.))
-            .py(px(9.))
+        ui::focusable(div().id(SharedString::from(format!("pop-row-{}", a.id))), &t)
+            .role(Role::Group)
+            .aria_label(format!("Open {} in Accounts", a.name))
+            .flex_none()
+            .p(px(8.))
             .flex()
             .items_start()
-            .gap(px(10.))
+            .gap(px(8.))
             .rounded(px(ui::R_CARD))
-            .when(first, |d| d.bg(sel))
-            .when(!first && i > 1, |d| d.border_t_1().border_color(t.line))
+            .when(this_chat, |d| d.bg(t.accent.alpha(if t.dark { 0.14 } else { 0.10 })))
             .cursor_pointer()
-            .when(!first, |d| d.hover(move |s| s.bg(hover)))
+            .when(!this_chat, |d| d.hover(move |s| s.bg(t.hover)))
             .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.plan_open = false;
                 cx.notify();
                 let focus = (!is_acp).then(|| id.clone());
                 cx.defer(move |cx| crate::accounts::open(focus, cx));
             }))
-            .child(au::acct_mark(&t, a, 26.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                ui::line(a.name.clone())
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.ink),
-                            )
-                            .child(div().flex_none().text_size(px(12.)).text_color(t.dim).child(a.plan_short()))
-                            .when(this_chat, |d| d.child(au::this_chat(&t))),
-                    )
-                    .child(lines),
-            )
-            .child(gauges)
+            .child(div().flex_none().w(px(48.)).child(au::usage_mark(&t, a.runs(), a.color, 24., multiple)))
+            .child(lines)
             .into_any_element()
     }
-}
-
-/// "**5h** 34%, resets in 2h 10m"
-fn word_line(t: &Theme, label: &'static str, rest: String, bad: bool) -> Div {
-    div()
-        .flex()
-        .gap(px(4.))
-        .child(
-            div()
-                .flex_none()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(if bad { t.bad } else { t.ink })
-                .child(label),
-        )
-        .child(ui::line(rest).text_color(if bad { t.bad } else { t.ink2 }))
 }
 
 /// The window kinds in the order the details list them.

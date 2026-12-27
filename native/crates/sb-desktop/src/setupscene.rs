@@ -194,9 +194,7 @@ fn outer((x, y, w, h): Place, (iw, ih): (f32, f32)) -> Place {
     (x - bx * px, y - by * py, w + 2. * bx * px, h + 2. * by * py)
 }
 
-/// A small file that's there while the graphics chip is being started. A driver that crashes takes the app with it, and
-/// then the file is still there the next time: that version of the app shows the still pictures from then on. A force
-/// quit in that moment looks the same, so the harbor, which people leave on, gives up only at the second in a row.
+/// Stays on disk while the driver is in use. Two abnormal exits trigger still pictures on the next launch.
 pub struct Mark(PathBuf);
 
 impl Mark {
@@ -204,7 +202,7 @@ impl Mark {
     /// after that gets one more.
     fn start(dir: &Path, name: &str, version: &str, tries: usize) -> Option<Mark> {
         let at = dir.join(name);
-        // A line for each start that didn't get to a picture.
+        // One line per attempt that did not close cleanly.
         let write = |n: usize| std::fs::write(&at, vec![version; n].join("\n"));
         let failed = std::fs::read_to_string(&at).map_or(0, |s| s.lines().filter(|v| *v == version).count());
         if failed >= tries {
@@ -240,11 +238,26 @@ pub fn folder() -> Option<PathBuf> {
     }
 }
 
-/// The mark of a search for the chip that began before there was a `Picture`.
-static EARLY: Mutex<Option<Mark>> = Mutex::new(None);
-
-fn early() -> std::sync::MutexGuard<'static, Option<Mark>> {
-    EARLY.lock().unwrap_or_else(PoisonError::into_inner)
+// The probe and renderer can overlap. Keep one mark until both threads finish,
+// including late driver calls on resize and shutdown. One forced quit gets a retry.
+fn setup_mark() -> Option<Arc<Mark>> {
+    static ACTIVE: Mutex<std::sync::Weak<Mark>> = Mutex::new(std::sync::Weak::new());
+    static STILL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut slot = ACTIVE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(mark) = slot.upgrade() {
+        return Some(mark);
+    }
+    if STILL.load(Relaxed) {
+        return None;
+    }
+    let Some(mark) = Mark::start(&folder()?, MARK, sb_core::version(), 2) else {
+        STILL.store(true, Relaxed);
+        return None;
+    };
+    let mark = Arc::new(mark);
+    *slot = Arc::downgrade(&mark);
+    Some(mark)
 }
 
 /// SB_SCENE=off shows the still pictures, for checking them and for a computer whose driver misbehaves.
@@ -252,23 +265,26 @@ pub fn off() -> bool {
     cfg!(test) || std::env::var("SB_SCENE").is_ok_and(|v| v == "off")
 }
 
+// Keep the probe's attempt count through the handoff even when the window opens slowly.
+static PROBE: Mutex<Option<Arc<Mark>>> = Mutex::new(None);
+
 /// Setup is about to be shown: looks for the graphics chip while the window opens. Windows needs half a second for that.
 pub fn get_ready(cx: &gpui::App) {
-    let Some(mark) = folder().filter(|_| !off()).and_then(|d| Mark::start(&d, MARK, sb_core::version(), 1)) else {
+    if off() {
         return;
-    };
-    *early() = Some(mark);
-    // The `Picture` has taken the mark by the end, or there is none.
-    let done = || drop(early().take());
-    cx.on_app_quit(move |_| {
-        done();
-        async {}
-    })
-    .detach();
-    std::thread::spawn(move || {
-        sb_scene::find_chip();
-        done();
-    });
+    }
+    if let Some(mark) = setup_mark() {
+        *PROBE.lock().unwrap_or_else(PoisonError::into_inner) = Some(mark.clone());
+        cx.on_app_quit(|_| {
+            PROBE.lock().unwrap_or_else(PoisonError::into_inner).take();
+            async {}
+        })
+        .detach();
+        std::thread::spawn(move || {
+            sb_scene::find_chip();
+            drop(mark);
+        });
+    }
 }
 
 /// The app is ending: closes the scene, and only then waits for it.
@@ -327,7 +343,6 @@ pub struct Picture {
     /// What was shown before, until this one is all there, and since when it comes in.
     was: Option<Was>,
     since: Instant,
-    mark: Option<Mark>,
     /// The first picture takes too long.
     late: bool,
     spots: Names,
@@ -351,17 +366,11 @@ impl Picture {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Picture {
         let (tx, rx) = smol::channel::unbounded();
         let off = off();
-        let found = early().take();
-        let mark = match found {
-            Some(m) => Some(Some(m)),
-            None => folder().filter(|_| !off).map(|d| Mark::start(&d, MARK, sb_core::version(), 1)),
-        };
-        let crashed = matches!(mark, Some(None));
-        if crashed {
-            log::warn!("setup picture: still, because the graphics chip didn't get to a picture last time");
-        }
-        let stage = (!off && !crashed).then(|| {
+        let probe = PROBE.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let mark = if off { None } else { probe.or_else(setup_mark) };
+        let stage = mark.map(|mark| {
             Stage::open(move |n| {
+                let _keep_until_renderer_exits = &mark;
                 let _ = tx.try_send(n);
             })
         });
@@ -374,7 +383,6 @@ impl Picture {
                     if let News::Still(why) = n {
                         log::info!("setup picture: still ({why:?})");
                         p.stage = None;
-                        p.mark = None;
                     }
                     cx.notify();
                 });
@@ -391,7 +399,6 @@ impl Picture {
             });
         });
         let quit = cx.on_app_quit(|p: &mut Picture, _| {
-            p.mark = None;
             leave(&mut p.stage, wait_closed);
             async {}
         });
@@ -413,7 +420,6 @@ impl Picture {
             around: None,
             was: None,
             since: Instant::now(),
-            mark: mark.flatten(),
             late: false,
             spots: vec![],
             setup: Setup::default(),
@@ -634,7 +640,7 @@ impl Picture {
         if let Some(stage) = &self.stage {
             let new = stage.take().and_then(|f| Some((f.names, image::RgbaImage::from_raw(f.w, f.h, f.bgra)?)));
             if let Some((spots, buf)) = new {
-                (self.spots, self.mark) = (spots, None);
+                self.spots = spots;
                 self.swap(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])), None, window);
                 return;
             }
@@ -800,6 +806,33 @@ fn paint(i: Arc<RenderImage>, around: Option<Arc<RenderImage>>, at: Place) -> gp
     div().absolute().inset_0().children(out).child(one(i, at))
 }
 
+// Several pages share one lighthouse view. Give the action its own one-shot
+// cue even with still pictures. No elapsed time stands for work completed.
+fn cue(page: Option<Page>) -> &'static str {
+    match page {
+        None => "link",
+        Some(Page::Again) => "gear",
+        Some(Page::Intro) => "server",
+        Some(Page::Checks) => "search",
+        Some(Page::Confirm) => "docs",
+        Some(Page::Running) => "download",
+        Some(Page::Failed) => "info",
+        Some(Page::Home) => "pencil",
+        Some(Page::Connections) => "home",
+        Some(Page::Options) => "flag",
+        Some(Page::Account) => "key",
+        Some(Page::Phone) => "phone",
+        Some(Page::Computers) => "desktop",
+        Some(Page::Chat) => "send",
+        Some(Page::Done) => "check",
+        Some(Page::SoFar) => "history",
+    }
+}
+
+pub fn busy(cx: &gpui::App, id: impl Into<gpui::ElementId>, size: f32, color: gpui::Hsla) -> AnyElement {
+    if calm(cx) { ui::icon("clock", size, color).into_any_element() } else { ui::spinner(id, size, color) }
+}
+
 /// Fades in once, after `wait` of the time has passed.
 fn fade(d: gpui::Div, id: impl Into<gpui::ElementId>, wait: f32, calm: bool) -> AnyElement {
     if calm {
@@ -925,6 +958,10 @@ pub fn calm(cx: &gpui::App) -> bool {
     crate::acct_ui::reduce_motion() || cx.reduce_motion()
 }
 
+fn stack_strip(width: f32, wide_body: bool) -> bool {
+    wide_body || width < 1140.
+}
+
 impl BoardView {
     /// Opens, feeds or ends the picture, by what's on the screen. From render, before anything is drawn.
     pub fn picture_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -945,9 +982,17 @@ impl BoardView {
     /// The setup screen, or the empty board's: the picture with the strip under it.
     pub fn scene_screen(&self, c: &Ctx, s: Strip, held: Held) -> AnyElement {
         let t = c.t;
-        let tall = s.wide || self.win_w < 940.;
+        // Allow a full column each for the heading, instructions and actions.
+        let tall = stack_strip(self.win_w, s.wide);
         // The strip takes at most this much, and scrolls inside: its buttons stay in sight.
         let most = ((self.win_h - ui::header()) * 0.64).max(200.);
+        let icon = cue(self.setup.as_ref().map(|setup| setup.page));
+        let mark = fade(
+            div().flex_none().pt(px(3.)).child(ui::icon(icon, 22., t.accent)),
+            SharedString::from(format!("setup-cue-{icon}")),
+            0.,
+            calm(c.cx),
+        );
         let head = div()
             .flex_none()
             .when(!tall, |d| d.w(px(340.)))
@@ -956,11 +1001,14 @@ impl BoardView {
             .flex_col()
             .gap(px(6.))
             .child(
-                ui::wrap(s.title.clone())
-                    .text_size(px(24.))
-                    .line_height(relative(1.2))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.ink),
+                div().flex().items_start().gap(px(10.)).child(mark).child(
+                    ui::wrap(s.title.clone())
+                        .min_w_0()
+                        .text_size(px(24.))
+                        .line_height(relative(1.2))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.ink),
+                ),
             )
             .child(ui::wrap(s.sub).text_size(px(14.)).line_height(relative(1.5)).text_color(t.ink2));
         let words = div()
@@ -981,6 +1029,7 @@ impl BoardView {
                 .flex_none()
                 .when(!tall, |d| d.self_end())
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_end()
                 .gap(px(8.))
@@ -1041,9 +1090,55 @@ mod tests {
     use super::*;
     use sb_core::api::{ApiSetupOption, ApiSetupOptions};
 
+    #[test]
+    fn setup_leaves_room_for_instructions_beside_the_buttons() {
+        assert!(stack_strip(760., false));
+        assert!(stack_strip(900., false));
+        assert!(stack_strip(1024., false));
+        assert!(stack_strip(1280., true));
+        assert!(!stack_strip(1280., false));
+    }
+
+    #[test]
+    fn steps_sharing_the_home_scene_have_their_own_cues() {
+        let mut seen = std::collections::HashSet::new();
+        for page in [
+            Page::Again,
+            Page::Intro,
+            Page::Checks,
+            Page::Confirm,
+            Page::Running,
+            Page::Failed,
+            Page::Home,
+            Page::Connections,
+            Page::Options,
+            Page::Account,
+            Page::Phone,
+            Page::Computers,
+            Page::Chat,
+            Page::Done,
+            Page::SoFar,
+        ] {
+            let icon = cue(Some(page));
+            assert!(crate::assets::has_icon(icon) && seen.insert(icon));
+        }
+        assert!(crate::assets::has_icon(cue(None)));
+    }
+
     fn choices(keys: &[&str]) -> Choices {
         let options = keys.iter().map(|k| ApiSetupOption { key: k.to_string(), ..Default::default() }).collect();
         Choices::new(ApiSetupOptions { options, ..Default::default() }, false)
+    }
+
+    #[test]
+    fn setup_mark_survives_the_first_frame_and_window_close() {
+        let dir = crate::testdir::path("scene-late");
+        let probe = Arc::new(Mark::start(&dir, MARK, "1", 2).unwrap());
+        let render = probe.clone();
+        drop(probe);
+        assert!(dir.join(MARK).exists());
+        drop(render);
+        assert!(!dir.join(MARK).exists());
     }
 
     #[test]

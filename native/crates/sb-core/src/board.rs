@@ -32,11 +32,11 @@ impl Column {
     }
     pub fn name(self) -> &'static str {
         match self {
-            Column::Need => "Needs you",
-            Column::Run => "Working",
-            Column::Warm => "Warm",
-            Column::Cold => "Cold",
-            Column::Quiet => "Quiet",
+            Column::Need => crate::chat_states::NEED,
+            Column::Run => crate::chat_states::RUN,
+            Column::Warm => crate::chat_states::WARM,
+            Column::Cold => crate::chat_states::COLD,
+            Column::Quiet => crate::chat_states::IDLE,
         }
     }
     /// The lamp the column head shows.
@@ -136,7 +136,7 @@ pub const ASK_KEEP: usize = 2;
 /// Does a session sit in the lane's "Sent by Claude" line instead of a column? A sent task, unless it waits for
 /// the person (then it is in Needs you like any chat that does).
 pub fn in_sent_group(s: &Session, now: f64) -> bool {
-    s.is_sent() && !s.sent_asks(now)
+    s.is_sent() && !s.star && !s.sent_asks(now)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -269,8 +269,8 @@ impl SubFilter {
     pub fn name(self) -> &'static str {
         match self {
             SubFilter::All => "All",
-            SubFilter::Need => "Needs you",
-            SubFilter::Working => "Working",
+            SubFilter::Need => crate::chat_states::NEED,
+            SubFilter::Working => crate::chat_states::RUN,
             SubFilter::Done => "Done",
         }
     }
@@ -351,7 +351,7 @@ pub fn tree_roots(snap: &Snapshot, now: f64, hidden: &HashSet<String>) -> BTreeM
     })
 }
 
-fn resolve_roots<'a>(
+pub fn resolve_roots<'a>(
     keys: impl Iterator<Item = &'a str>,
     mut parent: impl FnMut(&'a str) -> Option<&'a str>,
 ) -> BTreeMap<String, String> {
@@ -661,6 +661,10 @@ pub fn hide_computers(snap: &Snapshot) -> bool {
 /// One project row on the project-grouped board (#228).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProjectLane {
+    #[serde(default)]
+    pub sent: Vec<String>,
+    #[serde(default)]
+    pub more: Vec<(String, u32)>,
     pub id: String,
     pub name: String,
     /// Machine names that have a copy of this project or a chat in it.
@@ -678,6 +682,20 @@ pub struct ProjectLane {
     pub quiet_shown: usize,
 }
 
+impl ProjectLane {
+    /// A project folder belongs to its computer. Auto accepts a folder name but cannot
+    /// distinguish two unrelated copies with that name.
+    pub fn start_copy(&self, snap: &Snapshot) -> Option<(String, String)> {
+        let project = snap.projects.iter().find(|p| p.id == self.id)?;
+        let copy = project
+            .copies
+            .iter()
+            .filter(|c| !c.folder.is_empty() && snap.machine(&c.machine).is_some())
+            .min_by_key(|c| snap.machine(&c.machine).is_none_or(|m| m.is_offline()))?;
+        Some((copy.machine.clone(), copy.folder.clone()))
+    }
+}
+
 /// Board grouped by canonical project instead of by computer (#228).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProjectBoard {
@@ -686,6 +704,29 @@ pub struct ProjectBoard {
     pub cold_ctx: u64,
     #[serde(default)]
     pub subs: BTreeMap<String, Vec<String>>,
+}
+
+impl ProjectBoard {
+    /// The same row order for drawing, arrow keys and scrolling to a selected chat.
+    pub fn navigation(&self, snap: &Snapshot, now: f64) -> Board {
+        let lanes = self
+            .lanes
+            .iter()
+            .map(|p| Lane {
+                machine: format!("project:{}", p.id),
+                cells: p.cells.clone(),
+                tally: p.tally.clone(),
+                quiet_shown: p.quiet_shown,
+                sent: p.sent.clone(),
+                sent_working: p.sent.iter().filter(|k| snap.session(k).is_some_and(|s| working(s, now))).count() as u32,
+                more: p.more.clone(),
+                rows_asking: 0,
+                waiting: Vec::new(),
+                trees: Vec::new(),
+            })
+            .collect();
+        Board { lanes, column_counts: self.column_counts.clone(), cold_ctx: self.cold_ctx, subs: self.subs.clone() }
+    }
 }
 
 /// Groups the current board's chats by canonical project across all computers (#228).
@@ -705,17 +746,22 @@ pub fn build_by_project(snap: &Snapshot, now: f64, hidden: &HashSet<String>) -> 
         folder: String,
         cells: Vec<Vec<String>>,
         sessions: Vec<String>,
+        sent: Vec<String>,
         latest: f64,
     }
     let mut accs: BTreeMap<String, Acc> = BTreeMap::new();
+    let roots: HashMap<_, _> =
+        base.subs.iter().flat_map(|(p, kids)| kids.iter().map(move |k| (k.as_str(), p.as_str()))).collect();
+    let more: HashMap<_, _> = base.lanes.iter().flat_map(|l| &l.more).cloned().collect();
     for lane in &base.lanes {
-        if dark(snap, &lane.machine) {
-            continue;
-        }
-        for (col_idx, keys) in lane.cells.iter().enumerate() {
+        for (col_idx, keys) in lane.cells.iter().chain(std::iter::once(&lane.sent)).enumerate() {
             let lim = if col_idx == Column::Quiet.index() { lane.quiet_shown.min(keys.len()) } else { keys.len() };
             for k in keys.iter().take(lim) {
-                let Some(s) = snap.session(k) else { continue };
+                let Some(chat) = snap.session(k) else { continue };
+                if dark(snap, &lane.machine) && roots.get(k.as_str()).is_some_and(|p| more.contains_key(*p)) {
+                    continue; // already counted in the parent's remaining questions
+                }
+                let s = roots.get(k.as_str()).and_then(|root| snap.session(root)).unwrap_or(chat);
                 let (pid, pname, pfolder) = if let Some(id) = s.project_id.as_deref() {
                     let meta = proj_by_id.get(id).copied();
                     let name = meta.map(|m| m.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| {
@@ -725,10 +771,8 @@ pub fn build_by_project(snap: &Snapshot, now: f64, hidden: &HashSet<String>) -> 
                         .and_then(|m| m.copies.first().map(|c| c.folder.clone()))
                         .unwrap_or_else(|| s.folder_addr.clone());
                     (id.to_string(), name, folder)
-                } else if !s.project.is_empty() && s.project != "Home folder" && s.project != "Claude" {
-                    (format!("folder:{}", s.project.to_lowercase()), s.project.clone(), s.folder_addr.clone())
                 } else {
-                    ("general".to_string(), "General".to_string(), String::new())
+                    ("general".to_string(), "No project".to_string(), String::new())
                 };
                 let entry = accs.entry(pid.clone()).or_insert_with(|| {
                     let mut machines = Vec::new();
@@ -746,20 +790,20 @@ pub fn build_by_project(snap: &Snapshot, now: f64, hidden: &HashSet<String>) -> 
                         folder: pfolder,
                         cells: vec![Vec::new(); 5],
                         sessions: Vec::new(),
+                        sent: Vec::new(),
                         latest: 0.0,
                     }
                 });
                 if !entry.machines.contains(&s.machine) {
                     entry.machines.push(s.machine.clone());
                 }
-                if entry.folder.is_empty() && !s.folder_addr.is_empty() {
-                    entry.folder = s.folder_addr.clone();
+                if col_idx == lane.cells.len() {
+                    entry.sent.push(k.clone());
+                } else {
+                    entry.cells[col_idx].push(k.clone());
                 }
-                entry.cells[col_idx].push(k.clone());
                 entry.sessions.push(k.clone());
-                if s.active > entry.latest {
-                    entry.latest = s.active;
-                }
+                entry.latest = entry.latest.max(chat.active);
             }
         }
     }
@@ -780,7 +824,10 @@ pub fn build_by_project(snap: &Snapshot, now: f64, hidden: &HashSet<String>) -> 
                 a.machines.iter().map(|m| snap.label_of(m).unwrap_or_else(|| m.clone())).collect();
             let only_on = if multi && machine_labels.len() == 1 { machine_labels.first().cloned() } else { None };
             let quiet_shown = a.cells[Column::Quiet.index()].len();
+            a.sent.sort_by_key(|k| !snap.session(k).is_some_and(|s| working(s, now)));
             let lane = ProjectLane {
+                sent: a.sent,
+                more: a.sessions.iter().filter_map(|k| more.get(k).map(|n| (k.clone(), *n))).collect(),
                 id: a.id,
                 name: a.name,
                 machines: a.machines,
@@ -1043,6 +1090,15 @@ mod tests {
             m.sessions.iter_mut().filter(|x| x.sid == "sub").for_each(|x| x.star = true);
         }
         assert_eq!(on(&s).lanes[0].quiet_shown, QUIET_KEEP + 1, "starred");
+    }
+
+    #[test]
+    fn starred_sent_parent_keeps_children() {
+        let mut s = snap(&[("studio", "p", "quiet", 5., None), ("studio", "kid", "quiet", 4., Some(("studio", "p")))]);
+        let p = s.machines.iter_mut().flat_map(|m| &mut m.sessions).find(|s| s.sid == "p").unwrap();
+        p.star = true;
+        p.sent = Some(Default::default());
+        assert_eq!(on(&s).under("studio:p"), &["studio:kid".to_string()]);
     }
 
     #[test]
@@ -1373,6 +1429,9 @@ mod tests {
         assert_eq!(pb.lanes[1].only_on, None);
         assert_eq!(pb.lanes[1].machines.len(), 2);
         assert_eq!(pb.lanes[1].tally.n, 2);
+        let mut offline = s.clone();
+        offline.machines.iter_mut().find(|m| m.name == "studio").unwrap().online = Some(false);
+        assert_eq!(pb.lanes[1].start_copy(&offline), Some(("laptop".into(), "work/switchboard".into())));
 
         // Single-computer fleet hides computer concepts completely
         let single_raw = serde_json::json!({
@@ -1385,5 +1444,19 @@ mod tests {
         assert!(hide_computers(&single));
         let pb_single = build_by_project(&single, NOW, &HashSet::new());
         assert_eq!(pb_single.lanes[0].only_on, None);
+        assert_eq!(pb_single.lanes[0].name, "No project");
+        assert!(pb_single.lanes[0].folder.is_empty());
+    }
+
+    #[test]
+    fn project_navigation_keeps_an_offline_parent_with_its_question() {
+        let mut s = snap(&[("studio", "boss", "quiet", 5., None), ("laptop", "q", "needs", 1., BOSS)]);
+        s.machines[0].online = Some(false);
+        s.machines[1].sessions[0].project_id = Some("other".into());
+        let pb = build_by_project(&s, NOW, &HashSet::new());
+        let b = pb.navigation(&s, NOW);
+        assert_eq!(pb.lanes.len(), 1);
+        assert_eq!(b.locate("studio:boss").unwrap().0, b.locate("laptop:q").unwrap().0);
+        assert_eq!(b.under("studio:boss"), ["laptop:q"]);
     }
 }

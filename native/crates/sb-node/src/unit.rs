@@ -150,21 +150,25 @@ fn parent_and_start(stat: &str) -> Option<(u32, String)> {
     Some((parent, rest.nth(17)?.to_string()))
 }
 
-/// Requests (`sb.py rpc`) an earlier run of this service left behind when it crashed: in this service's group, run
-/// exactly as this program runs them, and handed over to the parent of this program. Empty outside a service. A chat,
-/// tmux, or an `sb.py` somebody runs in a chat never matches.
-pub fn leftover_requests(proc: &Path, me: u32, python: &str, sb: &str) -> Vec<Left> {
+/// The service cgroup and parent PID of a running service process, from `/proc/<pid>`.
+pub fn service_context(proc: &Path, pid: u32) -> Option<(String, u32)> {
+    let read = |what: &str| std::fs::read_to_string(proc.join(pid.to_string()).join(what)).ok();
+    let group = read("cgroup").filter(|g| g.trim_end().ends_with(".service"))?;
+    let (parent, _) = parent_and_start(&read("stat")?)?;
+    Some((group, parent))
+}
+
+/// Requests (`sb.py rpc`) in `group` whose parent is `parent` (and not `skip`).
+pub fn requests_in(proc: &Path, group: &str, parent: u32, skip: u32, python: &str, sb: &str) -> Vec<Left> {
     let read = |pid: u32, what: &str| std::fs::read_to_string(proc.join(pid.to_string()).join(what)).ok();
-    let Some(group) = read(me, "cgroup").filter(|g| g.trim_end().ends_with(".service")) else { return vec![] };
-    let Some((parent, _)) = read(me, "stat").and_then(|s| parent_and_start(&s)) else { return vec![] };
     let asked = format!("{python}\0{sb}\0rpc\0");
     let mut out: Vec<Left> = std::fs::read_dir(proc)
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
-        .filter(|&pid| pid != me && read(pid, "cmdline").as_deref() == Some(asked.as_str()))
-        .filter(|&pid| read(pid, "cgroup").as_deref() == Some(group.as_str()))
+        .filter(|&pid| pid != skip && read(pid, "cmdline").as_deref() == Some(asked.as_str()))
+        .filter(|&pid| read(pid, "cgroup").as_deref() == Some(group))
         .filter_map(|pid| {
             let (p, started) = parent_and_start(&read(pid, "stat")?)?;
             (p == parent).then_some(Left { pid, started })
@@ -172,6 +176,49 @@ pub fn leftover_requests(proc: &Path, me: u32, python: &str, sb: &str) -> Vec<Le
         .collect();
     out.sort_by_key(|l| l.pid);
     out
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_reaper(proc: &Path, pid: u32) -> bool {
+    if pid == 1 {
+        return true;
+    }
+    let Ok(cmd) = std::fs::read_to_string(proc.join(pid.to_string()).join("cmdline")) else { return false };
+    let mut parts = cmd.split('\0').filter(|s| !s.is_empty());
+    let first = parts.next().unwrap_or_default();
+    let is_systemd = first == "systemd" || first.ends_with("/systemd");
+    is_systemd && parts.any(|a| a == "--user")
+}
+
+/// Orphaned requests (`sb.py rpc`) left in `service` after the service already exited, reparented to systemd --user
+/// (or PID 1). Never matches a chat, tmux, Claude's background service, or an `sb.py` run under a shell.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn orphaned_service_requests(proc: &Path, service: &str, python: &str, sb: &str) -> Vec<Left> {
+    let read = |pid: u32, what: &str| std::fs::read_to_string(proc.join(pid.to_string()).join(what)).ok();
+    let asked = format!("{python}\0{sb}\0rpc\0");
+    let suffix = format!("/{service}");
+    let mut out: Vec<Left> = std::fs::read_dir(proc)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|&pid| read(pid, "cmdline").as_deref() == Some(asked.as_str()))
+        .filter(|&pid| read(pid, "cgroup").is_some_and(|g| g.trim_end().ends_with(&suffix)))
+        .filter_map(|pid| {
+            let (p, started) = parent_and_start(&read(pid, "stat")?)?;
+            is_reaper(proc, p).then_some(Left { pid, started })
+        })
+        .collect();
+    out.sort_by_key(|l| l.pid);
+    out
+}
+
+/// Requests (`sb.py rpc`) an earlier run of this service left behind when it crashed: in this service's group, run
+/// exactly as this program runs them, and handed over to the parent of this program. Empty outside a service. A chat,
+/// tmux, or an `sb.py` somebody runs in a chat never matches.
+pub fn leftover_requests(proc: &Path, me: u32, python: &str, sb: &str) -> Vec<Left> {
+    let Some((group, parent)) = service_context(proc, me) else { return vec![] };
+    requests_in(proc, &group, parent, me, python, sb)
 }
 
 const STEP: &str = "home-step.";
@@ -223,13 +270,16 @@ pub fn steps_left(proc: &Path, dir: &Path) -> Vec<Left> {
     let now = boot(proc);
     let mut out = vec![];
     for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        if !f.file_name().to_string_lossy().starts_with(STEP) {
+        let name = f.file_name();
+        let Some(number) = name.to_str().and_then(|s| s.strip_prefix(STEP)) else { continue };
+        if number.parse::<u32>().is_err() || !f.file_type().is_ok_and(|t| t.is_file()) {
             continue;
         }
-        let text = std::fs::read_to_string(f.path()).unwrap_or_default();
+        let Ok(text) = std::fs::read_to_string(f.path()) else { continue };
         let w: Vec<&str> = text.split_whitespace().collect();
         let same = |pid: &str, at: &str| pid.parse().ok().and_then(|p| started(proc, p)).as_deref() == Some(at);
         if let [pid, at, by, by_at, boot] = w[..]
+            && pid == number
             && boot == now
             && same(pid, at)
         {
@@ -242,6 +292,53 @@ pub fn steps_left(proc: &Path, dir: &Path) -> Vec<Left> {
     }
     out.sort_by_key(|l| l.pid);
     out
+}
+
+/// After a Linux uninstall stops the service, wait up to `grace` for any leftover requests (`sb.py rpc`) or home
+/// steps (`home-step.*`) to finish on their own, end any that still hang, and remove leftover `home-step.*` files.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)] // (each one is a part of the system that a test replaces)
+pub fn end_after_uninstall(
+    proc: &Path,
+    dir: &Path,
+    service_ctx: Option<&(String, u32)>,
+    python: &str,
+    sb: &str,
+    grace: std::time::Duration,
+    mut wait: impl FnMut(std::time::Duration),
+    mut kill: impl FnMut(u32),
+) {
+    let reqs = || match service_ctx {
+        Some((group, parent)) => requests_in(proc, group, *parent, 0, python, sb),
+        None => orphaned_service_requests(proc, "switchboard-node.service", python, sb),
+    };
+    let before_reqs = reqs();
+    let before_steps = steps_left(proc, dir);
+    if !before_reqs.is_empty() || !before_steps.is_empty() {
+        let step = std::time::Duration::from_millis(200);
+        let mut waited = std::time::Duration::ZERO;
+        while waited < grace {
+            let cur_reqs = reqs();
+            let cur_steps = steps_left(proc, dir);
+            let still_req = cur_reqs.iter().any(|l| before_reqs.contains(l));
+            let still_step = cur_steps.iter().any(|l| before_steps.contains(l));
+            if !still_req && !still_step {
+                break;
+            }
+            let slice = step.min(grace - waited);
+            wait(slice);
+            waited += slice;
+        }
+        for l in reqs().iter().filter(|l| before_reqs.contains(l)) {
+            kill(l.pid);
+        }
+        for l in steps_left(proc, dir).iter().filter(|l| before_steps.contains(l)) {
+            kill(l.pid);
+            let _ = std::fs::remove_file(dir.join(format!("{STEP}{}", l.pid)));
+        }
+    }
+    // Remove any dead or stale home-step.* files so none stays after uninstall.
+    let _ = steps_left(proc, dir);
 }
 
 #[cfg(test)]
@@ -410,6 +507,78 @@ mod tests {
         assert_eq!(found, [Left { pid: 101, started: "10177".into() }]);
         put(100, 9, "session-3.scope", &["/h/switchboard-node", "run"]);
         assert_eq!(leftover_requests(&d, 100, "python3", "/h/sb.py"), [], "not run by a service");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn uninstall_ends_hanging_requests_and_home_steps_and_removes_step_files() {
+        let d = scratch("uninstall-leftovers");
+        let (proc, dir) = (d.join("proc"), d.join("config"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(proc.join("sys/kernel/random")).unwrap();
+        std::fs::write(proc.join("sys/kernel/random/boot_id"), "boot-1\n").unwrap();
+        let put = |pid: u32, parent: u32, group: &str, argv: &[&str]| {
+            let p = proc.join(pid.to_string());
+            std::fs::create_dir_all(&p).unwrap();
+            let zeros = "0 ".repeat(17);
+            std::fs::write(p.join("stat"), format!("{pid} (a) S {parent} {zeros}{pid}00 0\n")).unwrap();
+            std::fs::write(p.join("cgroup"), format!("0::/user.slice/{group}\n")).unwrap();
+            std::fs::write(p.join("cmdline"), argv.iter().map(|a| format!("{a}\0")).collect::<String>()).unwrap();
+        };
+        let rpc = ["python3", "/h/sb.py", "rpc"];
+        put(9, 1, "init.scope", &["/lib/systemd/systemd", "--user"]);
+        put(10, 9, "switchboard-node.service", &["/h/switchboard-node", "run"]);
+        put(20, 9, "switchboard-node.service", &["tar", "-cf", "state.tar"]); // hanging home step
+        put(21, 9, "switchboard-node.service", &rpc); // hanging request
+        put(22, 9, "switchboard-node.service", &rpc); // request that finishes in time
+        put(23, 50, "switchboard-node.service", &rpc); // user's sb.py in a chat
+        put(24, 9, "switchboard-node.service", &["tmux", "new-session"]);
+        put(25, 9, "switchboard-node.service", &["claude", "--daemon"]);
+        std::mem::forget(Step::write(&proc, &dir, 10, Some(20)));
+        std::fs::write(dir.join("home-step.999"), "999 1 10 1000 boot-1\n").unwrap(); // stale step file
+
+        let notes = dir.join("home-step.notes");
+        std::fs::write(&notes, "25 2500 10 1000 boot-1\n").unwrap();
+        let ctx = service_context(&proc, 10).unwrap();
+        // Service stops: pid 10 is gone.
+        std::fs::remove_dir_all(proc.join("10")).unwrap();
+        let mut killed = vec![];
+        let mut ticks = 0;
+        end_after_uninstall(
+            &proc,
+            &dir,
+            Some(&ctx),
+            "python3",
+            "/h/sb.py",
+            std::time::Duration::from_millis(400),
+            |_| {
+                ticks += 1;
+                if ticks == 1 {
+                    let _ = std::fs::remove_dir_all(proc.join("22")); // finishes on its own
+                }
+            },
+            |pid| killed.push(pid),
+        );
+        killed.sort();
+        assert_eq!(killed, vec![20, 21], "only hanging home step and hanging rpc request are killed");
+        assert!(notes.exists(), "leave unrelated files alone");
+        std::fs::remove_file(notes).unwrap();
+        let left_files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+        assert!(left_files.is_empty(), "no home-step.* file stays: {left_files:?}");
+
+        // Also works without service_ctx (when the service had already stopped before uninstall ran).
+        let mut killed2 = vec![];
+        end_after_uninstall(
+            &proc,
+            &dir,
+            None,
+            "python3",
+            "/h/sb.py",
+            std::time::Duration::from_millis(10),
+            |_| {},
+            |pid| killed2.push(pid),
+        );
+        assert_eq!(killed2, vec![21], "orphaned request under systemd --user is still found, never chat/tmux/claude");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

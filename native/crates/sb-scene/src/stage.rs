@@ -834,6 +834,37 @@ mod tests {
     }
 
     #[test]
+    fn covered_harbor_skips_working_ships_until_visible() {
+        use crate::harbor::{Chat, Computer, Doing, Harbor};
+        let (tx, rx) = channel();
+        let stage = Stage::<crate::live::Live>::with(|_, _| Ok(Bad(Fake::default())), move |n| drop(tx.send(n)));
+        stage.seen(false);
+        stage.view(View::full(800., 500., 1.));
+        stage.set(Harbor {
+            computers: vec![Computer { id: "a".into(), name: "Home".into(), kind: Default::default(), online: true }],
+            chats: vec![Chat {
+                id: "b".into(),
+                title: "Work".into(),
+                agent: Default::default(),
+                computer: "a".into(),
+                doing: Doing::Working,
+                under: None,
+                named: false,
+            }],
+            ..Default::default()
+        });
+        assert_eq!(quiet(&rx), 0);
+        stage.seen(true);
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(5)), Ok(News::Frame)));
+        stage.seen(false);
+        quiet(&rx);
+        let drawn = stage.count().0;
+        assert_eq!(quiet(&rx), 0);
+        assert_eq!(stage.count().0, drawn);
+        stage.close();
+    }
+
+    #[test]
     fn hidden_means_no_pictures_and_it_goes_on_afterwards() {
         let fake = Fake::default();
         let (stage, rx) = start(&fake);

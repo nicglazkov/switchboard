@@ -86,6 +86,8 @@ static ICONS: &[(&str, &[u8])] = icons![
     "unlock",
     "user",
     "tower",
+    "mini",
+    "server",
     "window",
     "x",
     "zoomin",
@@ -123,6 +125,7 @@ static ICONS: &[(&str, &[u8])] = icons![
     "agent-hex-o",
     "agent-gem-o",
     "agent-square-o",
+    "agent-chat",
 ];
 
 /// The app's own icon (the AppIcon.icns artwork at 512 px, with the macOS rounded square and its margin), for About.

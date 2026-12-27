@@ -409,6 +409,15 @@ class HttpTest(unittest.TestCase):
             self.t.replies['desk'].pop('features', None)
             self.app.fleet.state['desk']['features'] = had
 
+    def test_kind_choice_and_detection(self):
+        def pick(form):
+            status, body = self.req('/api/machines', {'op': 'form', 'machine': 'desk', 'form': form})
+            self.assertEqual(status, 200)
+            return next(m for m in json.loads(body)['machines'] if m['name'] == 'desk')
+        row = pick('server')
+        self.assertEqual((row['manual_form'], row['form']), (True, 'server'))
+        self.assertFalse(pick('auto')['manual_form'])
+
     def test_roam_setting(self):
         st, _ = self.req('/api/machines', {'op': 'roam', 'machine': 'desk', 'roam': False})
         self.assertEqual(st, 200)

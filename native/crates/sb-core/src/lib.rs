@@ -26,6 +26,7 @@ mod board_stream;
 pub mod brand;
 pub mod cache;
 pub mod changes;
+pub mod chat_states;
 pub mod compact;
 pub mod discover;
 pub mod durable;
@@ -254,6 +255,10 @@ impl Core {
         self.client.keys_remove_device(id)
     }
 
+    pub fn keys_home_stay(&self) -> Result<(), CoreError> {
+        self.client.keys_home_stay()
+    }
+
     /// Sets how devices connect to the server: "both" turns keys on, "only" closes the network port, "off" turns
     /// keys off. The server's 409 comes back as the inner Err, in its own words.
     pub fn keys_set_mode(&self, mode: &str) -> Result<Result<bool, keys::ModeRefusal>, CoreError> {
@@ -338,10 +343,6 @@ impl Core {
     }
 
     /// Star (favorite) on or off; returns what the server stored.
-    pub fn chat_icon(&self, machine: &str, sid: &str, emoji: &str) -> Result<(), CoreError> {
-        self.client.chat_icon(machine, sid, emoji)
-    }
-
     pub fn star(&self, machine: &str, sid: &str, on: bool) -> Result<bool, CoreError> {
         self.client.star(machine, sid, Some(on))
     }
@@ -665,6 +666,14 @@ impl Core {
     }
 
     /// One item of the queue with its whole text.
+    pub fn sent_work(&self) -> Result<later::DispatchList, CoreError> {
+        self.client.sent_work()
+    }
+
+    pub fn stop_sent_work(&self, id: &str) -> Result<later::Dispatch, CoreError> {
+        self.client.stop_sent_work(id)
+    }
+
     pub fn later_item(&self, id: &str) -> Result<later::Item, CoreError> {
         self.client.later_item(id)
     }
@@ -958,6 +967,11 @@ impl Core {
         self.client.answer_start(machine, sid, id, yes)
     }
 
+    /// Take back an active "Don't start" sub-chat decision (#655).
+    pub fn clear_sub_decline(&self, machine: &str, sid: &str, id: &str) -> Result<(), CoreError> {
+        self.client.clear_sub_decline(machine, sid, id)
+    }
+
     /// A message to a chat; the job that takes it there. The same `id` is one message, however often it is sent.
     pub fn message(&self, machine: &str, sid: &str, text: &str, id: &str) -> Result<Option<String>, CoreError> {
         Ok(self.client.message(machine, sid, text, id)?.job)
@@ -1068,6 +1082,23 @@ impl Core {
 
     pub fn failover_resolve(&self, fork_id: &str, choice: &str) -> Result<failover::ForkSummary, CoreError> {
         self.client.failover_resolve(fork_id, choice)
+    }
+
+    pub fn failover_resolve_primary(
+        &self,
+        fork_id: &str,
+        choice: &str,
+        primary: Option<&str>,
+    ) -> Result<failover::ForkSummary, CoreError> {
+        self.client.failover_resolve_primary(fork_id, choice, primary)
+    }
+
+    pub fn cancel_card(&self, machine: &str, sid: &str, ticket: &str) -> Result<(), CoreError> {
+        self.client.cancel_card(machine, sid, ticket)
+    }
+
+    pub fn model_switch_action(&self, machine: &str, sid: &str, op: &str) -> Result<(), CoreError> {
+        self.client.model_switch_action(machine, sid, op)
     }
 
     pub fn poll_job(&self, id: &str) -> Result<api::ApiJob, CoreError> {

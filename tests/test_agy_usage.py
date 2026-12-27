@@ -51,6 +51,29 @@ def _sample_agy_json(gemini_week=0.90, gemini_5h=0.61, tp_week=1.0, tp_5h=0.75,
 
 
 class AgyUsageParserTests(unittest.TestCase):
+    def test_usage_identity_is_stable_and_only_the_digest_travels(self):
+        raw = _sample_agy_json(extra_top={'user_email': 'Test@example.org'})
+        agy = sb.agy_usage_report(raw, T0)
+        codex = sb.codex_report({'account': {'account': {'type': 'chatgpt', 'email': ' test@example.org ', 'planType': 'plus'}}}, T0)
+        for report in (agy, codex):
+            wire = fleet.clean_account(report)
+            self.assertEqual(wire['usage_id'], agy['usage_id'])
+            self.assertRegex(wire['usage_id'], r'^[a-f0-9]{32}$')
+            self.assertNotIn('@', json.dumps([report, wire]))
+            self.assertNotIn('usage_id', fleet.clean_account(dict(report, usage_id='test@example.org')))
+        def of(**kw):
+            return sb.codex_report({'account': {'account': {'type': 'chatgpt', 'email': 'test@example.org', **kw}}}, T0).get('usage_id')
+        self.assertIsNone(of(planType='team'), 'a work plan that names no workspace could be any of them')
+        self.assertIsNone(of(), 'nor one that names no plan')
+        self.assertNotEqual(of(planType='team', workspaceName='Example team'), agy['usage_id'])
+        work = sb.usage_identity('test@example.org', workspace='Example team')
+        self.assertNotEqual(work['usage_id'], agy['usage_id'])
+        self.assertNotIn('Example team', json.dumps(work))
+        self.assertNotEqual(sb.usage_identity('other@example.org')['usage_id'], agy['usage_id'])
+        self.assertNotIn('usage_id', sb.agy_usage_report(_sample_agy_json(), T0))
+        raw['command']['data']['email'] = 'other@example.org'
+        self.assertNotIn('usage_id', sb.agy_usage_report(raw, T0))
+
     def test_used_and_left_converted_once_and_groups_kept_apart(self):
         raw = _sample_agy_json(gemini_week=0.90, gemini_5h=0.61, tp_week=1.0, tp_5h=0.0)
         rep = sb.agy_usage_report(raw, T0)

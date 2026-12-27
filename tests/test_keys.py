@@ -568,6 +568,22 @@ class ReadinessRouteTest(unittest.TestCase):
         self.assertTrue(self.get('/api/keys/readiness?days=2')[1]['ready'])
         self.assertEqual(self.get('/api/keys/readiness?days=nonsense')[1]['days'], 7)
 
+    def test_ssh_computer_blocks_keys_only(self):
+        # All paired computers are seen and enough days have passed, except an unpaired SSH computer.
+        self.control.devices[1]['last_seen'] = NOW
+        self.now[0] += 8 * DAY
+        self.app.fleet.machines['box'] = {'name': 'box', 'label': 'Work', 'target': 'me@box.example'}
+        self.app.fleet.order.append('box')
+        st, r = self.get('/api/keys/readiness')
+        self.assertEqual(st, 200)
+        self.assertFalse(r['ready'])
+        blockers = [b for b in r['blockers'] if b.get('machine') == 'box']
+        self.assertEqual(len(blockers), 1)
+        self.assertIn('SSH', blockers[0]['text'])
+        with self.assertRaises(server.HttpError) as ctx:
+            self.app.keys_mode({'keys': 'only'})
+        self.assertEqual(ctx.exception.code, 409)
+
     def test_a_refused_address_is_not_noted(self):
         self.peer[0] = '203.0.113.9'
         out = io.StringIO()

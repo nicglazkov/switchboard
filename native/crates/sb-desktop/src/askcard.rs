@@ -431,6 +431,28 @@ impl BoardView {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.ink),
         );
+        if let Some(ticket) = a.source.as_deref().and_then(|s| s.strip_prefix("writing:")) {
+            let (machine, sid, ticket) = (s.machine.clone(), s.sid.clone(), ticket.to_owned());
+            let cancel = btn(&t, SharedString::from(format!("cancel-card-{}", s.key)), false, false)
+                .child(label("Cancel card".to_string()))
+                .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let core = this.app.read(cx).core.clone();
+                    let (m, id, token) = (machine.clone(), sid.clone(), ticket.clone());
+                    cx.spawn(async move |this, cx| {
+                        let result =
+                            cx.background_executor().spawn(async move { core.cancel_card(&m, &id, &token) }).await;
+                        if let Err(e) = result {
+                            let _ = this.update(cx, |v, cx| {
+                                v.app.update(cx, |state, cx| {
+                                    state.toast(format!("Couldn't cancel the card. {e}"), None, true, cx)
+                                })
+                            });
+                        }
+                    })
+                    .detach();
+                }));
+            card = card.child(ui::wrap("Writing answer choices. You can still reply.")).child(cancel);
+        }
         // It's on the chat's list, and answered there: nothing here types into the terminal.
         if a.todo.is_some() {
             let key = s.key.clone();

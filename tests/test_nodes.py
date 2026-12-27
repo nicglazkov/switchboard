@@ -147,6 +147,29 @@ class NodesTest(unittest.TestCase):
         self.assertNotIn('agy_answers', m, 'it may be another computer: a person turns it on again')
         self.assertTrue(self.fleet.snapshot()['machines'][0]['online'])
 
+    def test_relinking_another_computer_under_same_name_resets_roam_and_answers(self):
+        # First pairing: turn on roam and agy_answers (#706)
+        self.hub.nodes = [{'name': 'lab', 'label': 'Lab', 'os': 'linux', 'online': True, 'since': 1, 'paired': 1700000000}]
+        nodes.sync(self.fleet, hub=self.hub.url)
+        self.fleet.set_roam('lab', True)
+        self.fleet.set_answers('lab', 'agy_answers', True)
+        self.assertEqual(self.fleet.machines['lab']['paired'], 1700000000)
+
+        # Ordinary restart / reconnect of the SAME computer (same `paired`): choices stay on
+        self.hub.nodes = [{'name': 'lab', 'label': 'Lab', 'os': 'linux', 'online': True, 'since': 2, 'paired': 1700000000}]
+        nodes.sync(self.fleet, hub=self.hub.url)
+        self.assertIs(self.fleet.machines['lab'].get('roam'), True)
+        self.assertIs(self.fleet.machines['lab'].get('agy_answers'), True)
+
+        # Another computer linked under the same name while the server missed the unlink (`paired` changed):
+        # both roam and agy_answers reset to their safe off values
+        self.hub.nodes = [{'name': 'lab', 'label': 'Lab', 'os': 'linux', 'online': True, 'since': 3, 'paired': 1700009999}]
+        nodes.sync(self.fleet, hub=self.hub.url)
+        m = self.fleet.machines['lab']
+        self.assertIs(m.get('roam'), False)
+        self.assertNotIn('agy_answers', m)
+        self.assertEqual(m.get('paired'), 1700009999)
+
     def test_one_odd_machine_or_answer_never_stops_the_sync(self):
         self.hub.nodes = [{'name': 'Not A Name!', 'label': 7, 'os': None}, None, {'name': 5}, {'name': 'lab', 'label': ['x'], 'os': 'linux'}]
         self.assertTrue(nodes.sync(self.fleet, hub=self.hub.url))
@@ -170,7 +193,7 @@ class NodesTest(unittest.TestCase):
         for code, msg, maybe in ((504, 'Lab box did not answer in 40 s.', True),
                                  (503, 'The link to Lab box dropped before it answered.', True),
                                  (503, "Lab box isn't linked to the hub right now.", False),
-                                 (404, 'No linked machine is named lab.', False)):
+                                 (404, 'No linked computer is named lab.', False)):
             said['now'] = (code, {'ok': False, 'error': msg})
             with self.assertRaises(OSError) as e:
                 ask()
@@ -260,6 +283,43 @@ class NodesTest(unittest.TestCase):
             self.fleet.transport = failing(fleet.Busy('it has too many requests to answer'))
             self.fleet.poll_one('lab')
             self.assertTrue(self.fleet.state['lab']['online'])
+
+    def test_a_linked_machine_that_answers_late_is_slow_not_offline(self):
+        # 2026-12-27: a laptop under heavy load, its link up the whole time, was offline on the board for minutes
+        self.hub.nodes = [{'name': 'lab', 'label': 'Lab', 'os': 'linux', 'online': True, 'since': 1}]
+        nodes.sync(self.fleet, hub=self.hub.url)
+        self.fleet.poll()
+        answer = self.fleet.transport
+        now = lambda: next(m for m in self.fleet.snapshot()['machines'] if m['name'] == 'lab')
+
+        def late(t, r, to):
+            raise fleet.MaybeDelivered('timed out')
+        self.fleet.transport = late
+        for n in range(1, fleet.SLOW_POLLS + 3):
+            self.fleet.poll_one('lab')
+            self.assertEqual((now()['online'], bool(now().get('slow'))), (True, n >= fleet.SLOW_POLLS))
+        self.fleet.transport = answer
+        self.fleet.poll_one('lab')
+        self.assertEqual((now()['online'], now()['slow']), (True, False))
+        self.fleet.transport = late
+        for _ in range(fleet.SLOW_POLLS):
+            self.fleet.poll_one('lab')
+        self.hub.nodes[0]['online'] = False  # the link itself drops: offline at once
+        nodes.sync(self.fleet, hub=self.hub.url)
+        self.assertEqual((now()['online'], now()['slow']), (False, False))
+
+    def test_an_old_word_on_the_link_does_not_keep_it_online(self):
+        self.hub.nodes = [{'name': 'lab', 'label': 'Lab', 'os': 'linux', 'online': True, 'since': 1}]
+        nodes.sync(self.fleet, hub=self.hub.url)
+        self.fleet.poll()
+
+        def late(t, r, to):
+            raise fleet.MaybeDelivered('the hub did not answer')
+        self.fleet.transport = late
+        self.fleet.links_at -= fleet.LINK_FRESH + 1  # the hub itself stopped answering
+        for _ in range(fleet.SLOW_POLLS):
+            self.fleet.poll_one('lab')
+        self.assertFalse(self.fleet.state['lab']['online'])
 
     def test_a_machine_that_stays_busy_is_not_offline(self):
         nodes.sync(self.fleet, hub=self.hub.url)
@@ -490,6 +550,24 @@ class ControlProxyTest(unittest.TestCase):
         for said, passed in ((True, True), (False, None), ('yes', None), (None, None)):
             with mock.patch.object(nodes, 'control_call', lambda *a, **kw: dict(real(*a, **kw), check=said)):
                 self.assertEqual(self.app.get('/api/keys/devices').get('check'), passed)
+
+    def test_another_home_claim_is_shown_and_settled_with_stay(self):
+        real = nodes.control_call
+        stayed = []
+
+        def fake(method, path, *a, **kw):
+            if path == '/devices':
+                return dict(real(method, path, *a, **kw), claimed={'restored': 1700000000, 'line': 'Another computer was made home and cannot be reached.'})
+            if path == '/home/stay':
+                stayed.append(1)
+                return {'ok': True, 'epoch': 5}
+            return real(method, path, *a, **kw)
+        with mock.patch.object(nodes, 'control_call', fake):
+            got = self.app.get('/api/keys/devices')
+            self.assertEqual(got['claimed']['line'], 'Another computer was made home and cannot be reached.')
+            res = self.app.post('/api/keys/devices', {'stay': True})
+            self.assertEqual(res, {'ok': True, 'epoch': 5})
+        self.assertEqual(len(stayed), 1)
 
     def test_a_device_the_node_refuses_to_remove_keeps_its_computer(self):
         f = self.app.fleet

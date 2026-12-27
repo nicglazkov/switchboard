@@ -29,7 +29,7 @@ of its own: whoever stops the server to move it stops the hub with it (`switchbo
 
 Each prints one line of JSON. The two folders are always named: nothing here falls back to the real ones.
 """
-import argparse, hashlib, json, os, shutil, sys, tarfile, time
+import argparse, hashlib, json, os, shutil, sys, tarfile, tempfile, time
 from pathlib import Path
 
 FORMAT = 1
@@ -366,7 +366,7 @@ def stage(config, state, archive, expect=None):
             _waits(d / 'jobs.json')
         done = {'sha256': digest, 'bytes': size, 'files': len(got), 'at': int(time.time()),
                 'tops': {k: sorted(v) for k, v in tops.items()}}
-        note.write_text(json.dumps(done), encoding='utf-8')
+        _put_json(note, done)
     except BaseException:
         try:
             discard(config, state)
@@ -374,6 +374,21 @@ def stage(config, state, archive, expect=None):
             pass
         raise
     return {'ok': True, 'sha256': digest, 'bytes': size, 'files': len(got)}
+
+
+def _put_json(path, data, indent=None):
+    """Write JSON atomically via a temporary file in the same folder so a crash mid-write never truncates it."""
+    path = Path(path)
+    raw = json.dumps(data, indent=indent).encode('utf-8')
+    fd, name = tempfile.mkstemp(dir=str(path.parent), prefix='.save-')
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
 
 
 def _own(here):
@@ -413,7 +428,7 @@ def _addresses(staged, here):
             time.sleep(wait)
     if mine:
         d.update({k: mine[k] for k in ADDRESSES if k in mine})
-    staged.write_text(json.dumps(d, indent=1), encoding='utf-8')
+    _put_json(staged, d, indent=1)
 
 
 def _waits(staged):
@@ -427,7 +442,7 @@ def _waits(staged):
     for j in waits:
         del j['wait_from']
     if waits:
-        staged.write_text(json.dumps(d, indent=1), encoding='utf-8')
+        _put_json(staged, d, indent=1)
 
 
 def _aside(p, before):
@@ -466,7 +481,7 @@ def swap(config, state):
         for folder in (config, state):
             _remove(folder / BEFORE, folder)
         n['swapping'] = True
-        note.write_text(json.dumps(n), encoding='utf-8')
+        _put_json(note, n)
     tops = n.get('tops') or {}
     if not n.get('cleared'):
         # All home state that was here goes aside first: no old list is read as the new home's, and what is in place
@@ -476,7 +491,7 @@ def swap(config, state):
                 if not own((name,)):
                     _aside(folder / name, folder / BEFORE)
         n['cleared'] = True
-        note.write_text(json.dumps(n), encoding='utf-8')
+        _put_json(note, n)
     moved = 0
     for folder, staged, key in ((config, c_dir, 'c'), (state, s_dir, 's')):
         for name in sorted(os.listdir(staged)) if staged.is_dir() else []:

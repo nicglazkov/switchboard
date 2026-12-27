@@ -1287,6 +1287,85 @@ async fn a_move_from_an_older_version_is_finished_once_the_other_computer_answer
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn take_back_from_kept_key_refuses_while_new_home_answers_and_succeeds_when_gone() {
+    let t = three().await;
+    let kept_bytes = std::fs::read(t.hd.join("device.key")).unwrap();
+    let r = t.home.home_move(home::MoveAsk::To { id: t.tower_id, retire: false }).await.unwrap();
+    assert_eq!(r["state"], "done");
+    looking("tower is home", &[&t.tower], || is_home(&t.tower)).await;
+    // Keep device.key.kept in place (as when the new home died before drop_kept ran)
+    std::fs::write(t.hd.join(home::KEPT_KEY), &kept_bytes).unwrap();
+    let refused = t.home.home_move(home::MoveAsk::TakeBack).await.unwrap_err();
+    assert_eq!(refused.kind, "reachable", "must refuse while new home answers: {refused:?}");
+    assert!(!is_home(&t.home));
+    // Now the new home is gone for good
+    t.tower.shutdown().await;
+    std::fs::write(t.hd.join(home::KEPT_KEY), &kept_bytes).unwrap();
+    let ok = t.home.home_move(home::MoveAsk::TakeBack).await.unwrap();
+    assert_eq!(ok["state"], "taken_back");
+    assert!(!t.hd.join(home::KEPT_KEY).exists());
+    assert_eq!(key_id(&t.hd), Some(t.id));
+    looking("old home is home again", &[&t.home], || is_home(&t.home)).await;
+    for k in [&t.home, &t.laptop] {
+        k.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_retire_move_without_id_can_be_finished_after_confirm_and_never_makes_two_homes() {
+    let t = three().await;
+    *t.home.kit.stop_at.lock().unwrap() = Some("committed");
+    let r = t.home.home_move(home::MoveAsk::To { id: t.tower_id, retire: true }).await;
+    assert_eq!(r.unwrap_err().kind, "stopped");
+    *t.home.kit.stop_at.lock().unwrap() = None;
+    looking("tower is home", &[&t.tower], || is_home(&t.tower)).await;
+    // Simulate older version: no move_id and no next key on a --retire move
+    let path = t.hd.join("home-move.json");
+    let mut j: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    j.as_object_mut().unwrap().remove("move_id");
+    std::fs::write(&path, serde_json::to_vec(&j).unwrap()).unwrap();
+    let _ = std::fs::remove_file(t.hd.join("device.key.next"));
+    // Unconfirmed resume asks for confirmation
+    let err = t.home.home_move(home::MoveAsk::Resume).await.unwrap_err();
+    assert_eq!(err.kind, "unsure");
+    assert!(err.text.contains("--resume --confirm"), "{}", err.text);
+    // Confirmed undo MUST refuse while tower answers as home (never two homes)
+    let undo_err = t.home.home_move(home::MoveAsk::UndoConfirmed).await.unwrap_err();
+    assert_eq!(undo_err.kind, "committed", "{undo_err:?}");
+    // Confirmed resume finishes retiring this computer
+    let ok = t.home.home_move(home::MoveAsk::ResumeConfirmed).await.unwrap();
+    assert_eq!((ok["state"].as_str(), ok["retired"].as_bool()), (Some("done"), Some(true)));
+    assert!(!t.hd.join("device.key").exists());
+    for k in [&t.home, &t.tower, &t.laptop] {
+        k.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_move_without_id_can_be_called_off_after_confirm_when_other_is_not_home() {
+    let t = three().await;
+    *t.home.kit.stop_at.lock().unwrap() = Some("committing");
+    let r = t.home.home_move(home::MoveAsk::To { id: t.tower_id, retire: false }).await;
+    assert_eq!(r.unwrap_err().kind, "stopped");
+    *t.home.kit.stop_at.lock().unwrap() = None;
+    // Other computer is gone/unreachable and did not become home
+    t.tower.shutdown().await;
+    let path = t.hd.join("home-move.json");
+    let mut j: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    j.as_object_mut().unwrap().remove("move_id");
+    std::fs::write(&path, serde_json::to_vec(&j).unwrap()).unwrap();
+    let err = t.home.home_move(home::MoveAsk::Undo).await.unwrap_err();
+    assert_eq!(err.kind, "unsure");
+    assert!(err.text.contains("--undo --confirm"), "{}", err.text);
+    let ok = t.home.home_move(home::MoveAsk::UndoConfirmed).await.unwrap();
+    assert_eq!(ok["state"], "undone");
+    looking("old home is home again", &[&t.home], || is_home(&t.home)).await;
+    for k in [&t.home, &t.laptop] {
+        k.shutdown().await;
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_home_computer_that_cannot_save_that_it_stood_down_stops_once_and_does_not_answer_as_home() {
