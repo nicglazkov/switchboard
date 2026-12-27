@@ -31141,7 +31141,8 @@ def handover_run(jid, now, agents=None):
             r = rpc({'verb': 'stop', 'sid': sid}, now, agents)
             if not r.get('ok'):
                 _handover_info(jid, stopped=False)
-                raise RpcError(f"{r.get('error') or 'Couldn\'t stop the original chat.'} No new chat started. Open the original chat and check what's running.")
+                why = r.get('error') or "Couldn't stop the original chat."
+                raise RpcError(f"{why} No new chat started. Open the original chat and check what's running.")
             _handover_ended(jid, sid, now, agents)
             gone = True
             word = _handover_write(d, old, h.get('note'), now, h.get('mode') == 'whole')  # with the end of the reply that was stopped

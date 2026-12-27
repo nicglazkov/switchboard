@@ -46,6 +46,12 @@ pub type Release = (&'static str, &'static [Group]);
 /// "Android:", "Server:"). scripts/changelog.py writes CHANGELOG.md from this list.
 pub const RELEASES: &[Release] = &[
     (
+        "0.9.37",
+        &[Fixed(&[
+            "Updating a Mac to 0.9.36 could stop halfway, because its helper didn't run on the Python that Apple includes. This version has everything from 0.9.36 and runs there.",
+        ])],
+    ),
+    (
         "0.9.36",
         &[
             Added(&[

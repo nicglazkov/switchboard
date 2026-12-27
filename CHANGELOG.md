@@ -3,6 +3,12 @@
 Every user-visible change in each version of Switchboard, newest first. The app shows the same notes in
 About > What's new. Downloads are on the [releases page](https://github.com/nicglazkov/switchboard/releases).
 
+## 0.9.37 (2026-12-27)
+
+### Fixed
+
+- Updating a Mac to 0.9.36 could stop halfway, because its helper didn't run on the Python that Apple includes. This version has everything from 0.9.36 and runs there.
+
 ## 0.9.36 (2026-12-27)
 
 ### Added
