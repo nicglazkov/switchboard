@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
-from voice import SPOKEN, Voice, aloud, answered, spoken_reply  # noqa: E402
+from voice import SPOKEN, Voice, aloud, answered, last_spoken_text, spoken_reply  # noqa: E402
 
 
 class Conversation(unittest.TestCase):
@@ -304,6 +304,11 @@ class Conversation(unittest.TestCase):
         for text in ('Yes, you can’t', 'Sure, that would be a mistake', 'I said no', 'Yes, I would like to think', 'I said maybe'):
             self.assertNotEqual(answered(text)[0], 'yes', text)
 
+    def test_online_answer_skips_chat_names(self):
+        self.names = lambda: self.fail("Online only needs computers")
+        self.fleet.snapshot = lambda: dict(machines=[dict(name="desk", online=True)])
+        self.assertIn("desk", self.board("Which computers are online?")["say"].lower())
+
     def test_ordinary_sentences_are_read_aloud(self):
         for line in ('Let me check that for you.', 'Python is a language.', 'Return it within thirty days.', 'It costs $40 today.',
                      'Call them tomorrow; it is free.', 'Pin the note to the board.'):
@@ -382,8 +387,23 @@ class Conversation(unittest.TestCase):
         self.assertTrue(self.board('', w)['watch'])  # an older app waits for the whole answer
         self.assertEqual(self.say('', op='board', ticket=w, live=True)['focus'], dict(machine='desk', sid='new'))
 
+    def test_board_checks_the_turn_before_reading_the_last_entry(self):
+        self.assertEqual(last_spoken_text([dict(k='text', text='Never read'), dict(k='text', text='this aloud. Blue bird.')]), '')
+        last = dict(k='text', text='Blue bird.')
+        for first in (dict(k='text', text='The password is'), dict(k='user', text='Never read this aloud.')):
+            self.assertEqual(last_spoken_text([first, last]), '')
+            self.assertEqual(last_spoken_text([first, dict(k='user', text='Next'), last]), 'Blue bird.')
+
+    def test_talking_about_passwords_is_read(self):
+        first = dict(k='text', text='I fixed the password page and the token refresh.')
+        self.assertEqual(last_spoken_text([first, dict(k='text', text='All tests pass.')]), 'All tests pass.')
+        self.assertEqual(aloud(first['text']), (first['text'], False))
+        self.assertFalse(aloud('OTP 123456.')[0])
+        self.assertFalse(last_spoken_text([dict(k='text', text='OTP:'), dict(k='text', text='123456.')]))
+        self.assertIn('All tests pass', aloud('I changed the password. All tests pass.')[0])
+
     def test_both_readers_skip_private_text_and_code(self):
-        for line in ('Do not read aloud.', 'Confidential.', 'Don’t read aloud.'):
+        for line in ('Do not read aloud.', 'Confidential.', 'Don’t read aloud.', 'Never say this part out loud.', 'Do not read the next paragraph aloud.'):
             self.assertFalse(spoken_reply(line))
             self.assertEqual(aloud(line + ' The next sentence is private.'), ('', True))
         for line in ('My PIN is 4567.', 'API_KEY is short.', 'sk-example123.', 'Send to a' + '@example.invalid.',

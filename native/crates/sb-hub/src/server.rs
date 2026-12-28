@@ -801,6 +801,8 @@ async fn relay(hub: &Hub, ws: &mut WebSocket, shared: &Arc<Shared>, seat: Seat) 
     let mut last = tokio::time::Instant::now();
     // pings at the WebSocket level, which every client answers by itself, so a viewer that went away is noticed
     let mut ping = tokio::time::interval(hub.cfg.silence / 3);
+    // A wake from sleep needs one heartbeat, even after missing several.
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     ping.tick().await;
     let mut heard = tokio::time::Instant::now();
     let end = loop {

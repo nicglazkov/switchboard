@@ -98,15 +98,26 @@ const NAV: [(&str, &[Section]); 5] = [
 
 /// The sidebar's width: its longest line, "AI and your Claude setup", fits in the bold it takes when selected.
 const NAV_W: f32 = 236.;
-/// One season preview tile's width and the gap between tiles in Appearance: wide enough for both Light and Dark
-/// swatches ("Readable text" at 10 px) while fitting two tiles per row cleanly at the 720-760 px window widths.
-const SEASON_TILE_W: f32 = 204.;
-const SEASON_TILE_GAP: f32 = 10.;
+// Keep two previews per row on small windows, and four when there is room.
+const SEASON_TILE_GAP: f32 = 8.;
+fn season_tile_width(scale: f32) -> f32 {
+    140. + 64. * (scale - 1.)
+}
 /// A settings page's text column is never wider than this, however wide the window: lines stay readable.
 const PAGE_W: f32 = 760.;
 /// The room kept between the selected line and the sidebar's edge when it is scrolled into sight, so it clears
 /// the fade there and the line next to it shows.
 const NAV_MARGIN: f32 = 26.;
+
+type NavLayout = (usize, usize, i32, u32);
+
+fn nav_layout(index: usize, rows: usize, height: f32, scale: f32) -> NavLayout {
+    (index, rows, height as i32, scale.to_bits())
+}
+
+fn clear_heading(y: f32, first_bottom: f32, top: f32, max: f32) -> f32 {
+    if y < 0. && -y < first_bottom && top >= first_bottom + NAV_MARGIN { -first_bottom.min(max.max(0.)) } else { y }
+}
 
 /// Where a scrolled list must sit (its offset: zero at the top, negative further down) for the row from `top` to
 /// `bottom` to show with `margin` to spare on both sides. `view` is the height that shows, `max` how far the list
@@ -397,7 +408,7 @@ pub struct SettingsView {
     nav_scroll: ScrollHandle,
     /// The sidebar line last brought into sight (its place in the list, and how long the list was), and how many
     /// more frames to try for it: the list must be laid out once before it can be scrolled to a line.
-    nav_reveal: (Option<(usize, usize)>, u8),
+    nav_reveal: (Option<NavLayout>, u8),
     /// The Claude-folder picker's list of folders.
     dir_scroll: ScrollHandle,
     /// Library: Import and New tool (one open at a time), their fields, open version lists, the Set key command
@@ -981,14 +992,14 @@ impl SettingsView {
             .into_any_element()
     }
 
-    fn appearance(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
+    fn appearance(&self, t: &Theme, width: f32, cx: &Context<Self>) -> AnyElement {
         use crate::theme::{Season, SeasonPref};
         let st = &self.app.read(cx).settings;
         let mode = Mode::parse(st.theme.as_deref());
         let spref = SeasonPref::parse(st.season_theme.as_deref());
         let south = st.south_hemisphere;
         let active = crate::theme::active_season(st, AppState::now());
-        let mut seg = ui::seg_box(t);
+        let mut seg = ui::seg_box(t).max_w_full().flex_wrap();
         for (i, (m, label, ic)) in
             [(Mode::Light, "Light", "sun"), (Mode::System, "System", "contrast"), (Mode::Dark, "Dark", "moon")]
                 .into_iter()
@@ -996,12 +1007,13 @@ impl SettingsView {
         {
             seg = seg.child(
                 ui::seg_btn(t, ("st-mode", i), mode == m, false)
+                    .aria_label(label)
                     .child(ui::icon(ic, 13., if mode == m { t.ink } else { t.dim }))
                     .child(label)
                     .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| crate::theme::set_mode(m, window, cx))),
             );
         }
-        let mut s_seg = ui::seg_box(t).flex_wrap();
+        let mut s_seg = ui::seg_box(t).max_w_full().flex_wrap();
         let choices = [
             (SeasonPref::Off, "Off"),
             (SeasonPref::Auto, "Automatic"),
@@ -1011,19 +1023,24 @@ impl SettingsView {
             (SeasonPref::Fixed(Season::Winter), "Winter"),
         ];
         for (i, (p, label)) in choices.into_iter().enumerate() {
-            s_seg =
-                s_seg.child(ui::seg_btn(t, ("st-season", i), spref == p, false).child(label).on_click(
+            s_seg = s_seg.child(
+                ui::seg_btn(t, ("st-season", i), spref == p, false).aria_label(label).child(label).on_click(
                     cx.listener(move |_, _: &ClickEvent, window, cx| crate::theme::set_season(p, window, cx)),
-                ));
+                ),
+            );
         }
-        let mut hemi_seg = ui::seg_box(t);
+        let mut hemi_seg = ui::seg_box(t).max_w_full().flex_wrap();
         for (i, (is_south, label)) in [(false, "Northern"), (true, "Southern")].into_iter().enumerate() {
-            hemi_seg = hemi_seg.child(ui::seg_btn(t, ("st-hemi", i), south == is_south, false).child(label).on_click(
-                cx.listener(move |_, _: &ClickEvent, window, cx| crate::theme::set_hemisphere(is_south, window, cx)),
-            ));
+            hemi_seg = hemi_seg.child(
+                ui::seg_btn(t, ("st-hemi", i), south == is_south, false).aria_label(label).child(label).on_click(
+                    cx.listener(move |_, _: &ClickEvent, window, cx| {
+                        crate::theme::set_hemisphere(is_south, window, cx)
+                    }),
+                ),
+            );
         }
         let text_scale = ui::text_scale(st.ui_text_scale);
-        let mut scale_seg = ui::seg_box(t);
+        let mut scale_seg = ui::seg_box(t).max_w_full().flex_wrap();
         for (i, (sc, label)) in
             [(1.0_f32, "100%"), (1.15, "115%"), (1.3, "130%"), (1.5, "150%")].into_iter().enumerate()
         {
@@ -1039,7 +1056,15 @@ impl SettingsView {
             );
         }
         // Four seasons in light and dark, wrapping cleanly at narrow window widths (720-760 px) without overlapping.
-        let mut preview = div().w_full().min_w_0().mt(px(10.)).flex().flex_wrap().gap(px(SEASON_TILE_GAP));
+        let tile = season_tile_width(text_scale);
+        let mut preview = div()
+            .w_full()
+            .min_w_0()
+            .when(width - NAV_W - 64. < tile * 4. + SEASON_TILE_GAP * 3., |d| d.max_w(px(tile * 2. + SEASON_TILE_GAP)))
+            .mt(px(10.))
+            .flex()
+            .flex_wrap()
+            .gap(px(SEASON_TILE_GAP));
         for (i, s) in Season::ALL.into_iter().enumerate() {
             let lt = Theme::for_look(false, Some(s));
             let dt = Theme::for_look(true, Some(s));
@@ -1048,49 +1073,20 @@ impl SettingsView {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .overflow_hidden()
-                    .p(px(6.))
+                    .px(px(5.))
+                    .py(px(4.))
                     .rounded(px(5.))
                     .bg(th.bg)
                     .border_1()
                     .border_color(th.line)
                     .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(ui::font(10.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(th.ink)
-                                    .child(tag),
-                            )
-                            .child(div().flex_none().size(px(8.)).rounded_full().bg(th.accent)),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .px(px(4.))
-                            .py(px(3.))
-                            .rounded(px(3.))
-                            .bg(th.panel)
-                            .border_1()
-                            .border_color(th.rule)
-                            .text_size(ui::font(10.))
-                            .text_color(th.ink2)
-                            .child("Readable text"),
-                    )
+                    .items_center()
+                    .justify_between()
+                    .gap(px(3.))
+                    .text_size(ui::font(11.))
+                    .text_color(th.ink)
+                    .child(tag)
+                    .child(div().flex_none().size(px(7.)).rounded_full().bg(th.accent))
             };
             preview = preview.child(
                 ui::focusable_flat(div().id(("st-season-prev", i)), t)
@@ -1098,9 +1094,9 @@ impl SettingsView {
                     .aria_label(s.label().to_string())
                     .aria_selected(picked)
                     .flex_none()
-                    .w(px(SEASON_TILE_W))
+                    .w(px(tile))
                     .overflow_hidden()
-                    .p(px(8.))
+                    .p(px(6.))
                     .rounded(px(ui::R_CARD))
                     .border_1()
                     .border_color(if picked { t.accent } else { t.line })
@@ -4270,7 +4266,7 @@ impl SettingsView {
             .aria_label(label)
             .aria_selected(on)
             .flex_none()
-            .h(crate::ui::font(32.))
+            .min_h(crate::ui::font(32.))
             .px(px(10.))
             .flex()
             .items_center()
@@ -4286,7 +4282,7 @@ impl SettingsView {
             } else {
                 ui::icon(ic, 15., if on { t.ink } else { t.dim })
             })
-            .child(ui::line(label))
+            .child(ui::wrap(label).min_w_0().flex_1())
     }
 
     /// A section's line in the sidebar.
@@ -4411,11 +4407,13 @@ impl SettingsView {
         // has been laid out with these lines, so until then another frame is asked for.
         let view = self.nav_scroll.bounds();
         if let Some(ix) = shown {
-            let key = Some((ix, rows));
+            let scale = ui::text_scale(self.app.read(cx).settings.ui_text_scale);
+            let key = Some(nav_layout(ix, rows, f32::from(view.size.height), scale));
             if self.nav_reveal.0 != key {
                 self.nav_reveal = (key, 8);
-            }
-            if self.nav_reveal.1 > 0 {
+                // Bounds still describe the previous text size or list until layout.
+                window.request_animation_frame();
+            } else if self.nav_reveal.1 > 0 {
                 let row = self
                     .nav_scroll
                     .bounds_for_item(ix)
@@ -4423,14 +4421,32 @@ impl SettingsView {
                 match row {
                     Some(b) => {
                         let off = self.nav_scroll.offset();
+                        let top = f32::from(b.top() - view.top());
+                        let height = f32::from(view.size.height);
+                        let mut bottom = f32::from(b.bottom() - view.top());
+                        // Reveal whole computer rows with the overview, keeping the selected row visible.
+                        if self.section == Section::Machines && self.machine.is_none() {
+                            for next in ix + 1..rows {
+                                let Some(row) = self.nav_scroll.bounds_for_item(next) else { break };
+                                let end = f32::from(row.bottom() - view.top());
+                                if end - top + NAV_MARGIN * 2. > height {
+                                    break;
+                                }
+                                bottom = end;
+                            }
+                        }
                         if let Some(y) = reveal_offset(
-                            f32::from(b.top() - view.top()),
-                            f32::from(b.bottom() - view.top()),
-                            f32::from(view.size.height),
+                            top,
+                            bottom,
+                            height,
                             f32::from(off.y),
                             f32::from(self.nav_scroll.max_offset().y),
                             NAV_MARGIN,
                         ) {
+                            // A small scroll can leave half the first heading under the fade.
+                            let first =
+                                self.nav_scroll.bounds_for_item(0).map_or(0., |b| f32::from(b.bottom() - view.top()));
+                            let y = clear_heading(y, first, top, f32::from(self.nav_scroll.max_offset().y));
                             self.nav_scroll.set_offset(gpui::point(off.x, px(y)));
                         }
                         self.nav_reveal.1 = 0;
@@ -4482,7 +4498,7 @@ impl SettingsView {
             .child(foot);
         let body = match self.section {
             Section::Projects => self.project_page(&t, cx),
-            Section::Appearance => self.appearance(&t, cx),
+            Section::Appearance => self.appearance(&t, f32::from(window.viewport_size().width), cx),
             Section::Terminal => self.terminal(&t, cx),
             Section::NewSessions => self.new_sessions(&t, cx),
             Section::Context => {
@@ -4627,6 +4643,22 @@ mod tests {
     fn the_machines_come_last_so_no_page_sits_under_a_list_that_grows() {
         let (name, last) = NAV[NAV.len() - 1];
         assert_eq!((name, last), ("Computers", &[Section::Machines][..]));
+    }
+
+    #[test]
+    fn changing_only_text_size_reveals_the_selected_row_again() {
+        let layout = |scale| nav_layout(12, 18, 500., scale);
+        assert_ne!(layout(1.), layout(1.25));
+        assert_ne!(layout(1.25), layout(1.5));
+        assert_eq!(layout(1.5), layout(1.5));
+    }
+
+    #[test]
+    fn a_small_reveal_clears_the_first_heading_when_there_is_room() {
+        assert_eq!(clear_heading(-18., 38., 460., 200.), -38.);
+        assert_eq!(clear_heading(-18., 50., 460., 200.), -50.);
+        assert_eq!(clear_heading(-18., 50., 460., 30.), -30.);
+        assert_eq!(clear_heading(-18., 50., 56., 200.), -18.);
     }
 
     #[test]
@@ -5034,21 +5066,13 @@ mod view_tests {
     }
 
     #[test]
-    fn season_preview_tiles_fit_two_per_row_at_narrow_settings_widths() {
-        // Content pane width = window width - sidebar (NAV_W) - horizontal body padding (32 * 2).
-        for win_w in [720.0_f32, 760.0] {
-            let content_w = win_w - NAV_W - 64.;
-            assert!(
-                SEASON_TILE_W * 2. + SEASON_TILE_GAP <= content_w,
-                "two tiles ({}) must fit inside {content_w}px at {win_w}px window width",
-                SEASON_TILE_W * 2. + SEASON_TILE_GAP
-            );
+    fn season_preview_tiles_fit_at_each_text_size() {
+        for scale in [1., 1.25, 1.5] {
+            let tile = season_tile_width(scale);
+            assert!(tile * 2. + SEASON_TILE_GAP <= 720. - NAV_W - 64.);
+            assert!((tile - 14. - 6.) / 2. - 12. - 10. >= 32. * scale);
         }
-        // Inside one tile: 8px padding + 1px border each side, 6px gap between Light and Dark swatches.
-        let swatch_w = (SEASON_TILE_W - 18. - 6.) / 2.;
-        // Inside one swatch: 6px padding + 1px border, then 4px padding + 1px border around "Readable text".
-        let text_w = swatch_w - 14. - 10.;
-        assert!(text_w >= 64., "each swatch needs room for Readable text without overflowing (got {text_w}px)");
+        assert!(season_tile_width(1.) * 4. + SEASON_TILE_GAP * 3. <= 900. - NAV_W - 64.);
     }
 
     #[gpui::test]

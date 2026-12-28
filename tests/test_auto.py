@@ -264,18 +264,33 @@ class AutoServer(unittest.TestCase):
     def test_turning_one_on_takes_effect_without_a_restart(self):
         app = self.make(on=())
         self.assertEqual(app.get('/api/caps')['desk'], None)
-        time.sleep(0.01)
         (self.cfg / 'caps.json').write_text(json.dumps({'desk': True}))
         import os
         os.utime(self.cfg / 'caps.json', (time.time() + 5, time.time() + 5))
         app.feat.auto.refresh(app.fleet.snapshot()['machines'], wait=5)
         self.assertEqual(app.get('/api/caps')['desk'], DESK)
 
+    def test_settings_are_read_once_per_machine_list(self):
+        app = self.make()
+        auto = app.feat.auto
+        with mock.patch.object(auto, 'settings', wraps=auto.settings) as settings, \
+                mock.patch.object(app, 'prefs', wraps=app.prefs) as prefs:
+            self.assertGreater(len(app.machines_view()['machines']), 1)
+            settings.assert_called_once_with()
+            prefs.assert_called_once_with()
+
+    def check_no_fetch(self, app):
+        with mock.patch.object(app.feat.auto, 'fetch', wraps=app.feat.auto.fetch) as fetch:
+            refresh = app.feat.auto.refresh
+            with mock.patch.object(app.feat.auto, 'refresh', side_effect=lambda rows: refresh(rows, wait=5)) as poll:
+                app.feat.after_poll()
+                poll.assert_called_once()
+            fetch.assert_not_called()
+
     def test_caps_are_asked_again_only_when_old(self):
         app = self.make()
         n = len(self.f.verbs('caps'))
-        app.feat.after_poll()
-        time.sleep(0.05)
+        self.check_no_fetch(app)
         self.assertEqual(len(self.f.verbs('caps')), n)
 
     def test_an_old_agent_without_caps_is_retried_later_not_every_poll(self):
@@ -284,8 +299,7 @@ class AutoServer(unittest.TestCase):
         app = self.make(fake=f)
         self.assertIsNone(app.get('/api/caps')['desk'])
         n = len(f.verbs('caps'))
-        app.feat.after_poll()
-        time.sleep(0.05)
+        self.check_no_fetch(app)
         self.assertEqual(len(f.verbs('caps')), n)
 
     def test_preview_is_rules_only(self):

@@ -165,7 +165,7 @@ class Checks:
             try:
                 self._save()
             except Exception:
-                if fields.keys() & {'override', 'limits', 'tasks', 'retries'} and 'retry_ticket' not in fields:
+                if fields.keys() & {'override', 'limits', 'tasks', 'retries', 'job_pr'} and 'retry_ticket' not in fields:
                     c.clear()
                     c.update(before)
                     self._rebuild_index()
@@ -217,7 +217,7 @@ class Checks:
                                for w in j['workers'].values()):
                 raise self.HttpError(409, 'Another worker already has this task.')
             approved = next((t['title'] for t in j['tasks'] if t['id'] == task_id), None)
-            if approved:
+            if approved and not j.get('approved_steps'):
                 task = f'Plan: {approved}\n{task}'
             return task, None
         item = j['issues'].get(task_id)
@@ -247,7 +247,31 @@ class Checks:
         action = body.get('action')
         if j['state'] not in ('running', 'paused'):
             raise self.HttpError(409, 'This job has stopped.')
-        if action == 'tasks':
+        if action == 'approve_plan':
+            if (not j.get('plan_pending') or not j.get('plan_token') or body.get('plan_token') != j['plan_token']
+                    or j['workers'] or not j['tasks']):
+                raise self.HttpError(409, 'The plan changed. Review the latest steps.')
+            tasks = j['tasks']
+            if 'tasks' in body:
+                titles = body['tasks']
+                if not isinstance(titles, list) or not titles or any(
+                        not isinstance(t, str) or not t.strip() or len(t.strip()) > 200 for t in titles):
+                    raise self.HttpError(400, 'Give each task a title of up to 200 characters.')
+                tasks = self._clean_tasks(titles)
+            with self.lock:
+                events = list(j['events'])
+                event = self._event(j, 'plan_approved', 'Plan approved. Read the saved steps before starting workers.')
+                try:
+                    self._record(j, tasks=tasks, modes={t['id']: 'review' for t in tasks}, fixed_plan=True,
+                                 plan_pending=False, approved_steps=True, plan_token=None, pending_event=event['seq'])
+                except Exception:
+                    j['events'] = events
+                    raise
+        elif action == 'job_pr':
+            self._job_pr(j, body)
+        elif j.get('plan_pending') and action in ('tasks', 'issues'):
+            raise self.HttpError(409, 'Edit and approve the proposed plan on the job page.')
+        elif action == 'tasks':
             raw = body.get('tasks')
             if j.get('issues') or j['workers'] or not isinstance(raw, list) or not raw:
                 raise self.HttpError(409, 'Choose a task list before starting workers.')
@@ -357,7 +381,7 @@ class Checks:
                     self._record(c, override=True)
                     self._tool_merge(jid, body)
                 else:
-                    if not w.get('claim') or c.get('status') != 'passed' or w.get('pr') or j['state'] != 'running':
+                    if j.get('combined_pr') or not w.get('claim') or c.get('status') != 'passed' or w.get('pr') or j['state'] != 'running':
                         raise self.HttpError(409, 'Check the issue, its review and any existing pull request.')
                     fo = getattr(self.app.feat, 'failover', None)
                     if fo is not None:
@@ -375,6 +399,39 @@ class Checks:
                 raise self.HttpError(400, 'Unknown job action.')
         self.app.bump()
         return self.get_job(jid)
+
+    def _job_pr(self, j, body):
+        final = j.get('final') or {}
+        head = final.get('head')
+        if (j['state'] != 'running' or (j.get('issues') and not j.get('combined_pr')) or j.get('job_pr') or final.get('status') != 'passed'
+                or not head or not j.get('initial') or body.get('head') != head or head == j['initial']
+                or not any(w['state'] == 'merged' for w in j['workers'].values())
+                or any(w['state'] not in ('merged', 'stopped') for w in j['workers'].values())
+                or any(t.get('status') != 'done' for t in j['tasks'])):
+            raise self.HttpError(409, 'Check the final review, unfinished tasks and any existing draft.')
+        repo = j.get('github') or body.get('github')
+        if not isinstance(repo, str) or not re.fullmatch(r'[A-Za-z0-9-]+/[A-Za-z0-9_.-]+', repo):
+            raise self.HttpError(400, 'Enter the GitHub owner and repository.')
+        request = dict(verb='wt_pr', combined=True, github=repo, branch=j['base_branch'],
+                       head=head, base_head=j['initial'], folder=j['folder'])
+        if j.get('repo_id'):
+            request['repo_id'] = j['repo_id']
+        fo = getattr(self.app.feat, 'failover', None)
+        if fo is not None:
+            blocked = fo.push_blocked_reason(j['machine'], folder=j['folder'])
+            if blocked:
+                raise self.HttpError(409, blocked, {'need': 'resolve_failover'})
+        preview = self.app._call(j['machine'], dict(request, preview=True))
+        if (not isinstance(preview, dict) or not all(isinstance(preview.get(k), str) and preview[k].strip()
+                                                     for k in ('account', 'repo_id', 'base_branch'))
+                or (j.get('repo_id') and preview['repo_id'] != j['repo_id'])):
+            raise self.HttpError(409, 'Check the GitHub repository and update the helper before opening a draft.')
+        if self._pins(j, None)[0] != head or j['state'] != 'running':
+            raise self.HttpError(409, 'The job changed. Check the latest review.')
+        self._record(j, job_pr=f'Draft unconfirmed. Check {repo} on GitHub before trying again.')
+        result = self.app._call(j['machine'], dict(request, account=preview['account'],
+                                repo_id=preview['repo_id'], base_branch=preview['base_branch']))
+        self._record(j, job_pr=f"{repo} pull request #{result['number']}")
 
     def _begin(self, j, w):
         final = w is None

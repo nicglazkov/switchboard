@@ -868,6 +868,7 @@ pub struct SetupAsk {
 /// or when its count of earlier chats changes.
 #[derive(Debug, Clone, Default)]
 pub struct ThreadView {
+    entry: Arc<()>,
     pub at: f64,
     pub history: u32,
     /// Oldest first, the chat itself included (`this`).
@@ -876,7 +877,32 @@ pub struct ThreadView {
     pub failed: Option<String>,
 }
 
+const THREAD_CACHE: usize = 128;
+
+fn trim_threads(threads: &mut HashMap<String, ThreadView>, current: &str) {
+    if threads.len() <= THREAD_CACHE {
+        return;
+    }
+    // Keep outstanding requests. Each one trims again when its answer arrives.
+    let oldest = threads
+        .iter()
+        .filter(|(k, t)| k.as_str() != current && !t.loading)
+        .min_by(|(_, a), (_, b)| a.at.total_cmp(&b.at))
+        .map(|(k, _)| k.clone());
+    if let Some(key) = oldest {
+        threads.remove(&key);
+    }
+}
+
 impl ThreadView {
+    fn finish_read(&mut self, entry: &Arc<()>) -> bool {
+        if !Arc::ptr_eq(entry, &self.entry) {
+            return false;
+        }
+        self.loading = false;
+        true
+    }
+
     /// The chat this one carries on from now, if any.
     pub fn parent(&self) -> Option<&ApiThreadChat> {
         let me = self.chats.iter().position(|c| c.this == Some(true))?;
@@ -2023,8 +2049,10 @@ impl AppState {
             self.save_settings_quietly();
         }
         let minute = (now / 60.0).floor() as i64;
-        let counts = self.counts_seconds(now);
-        let counting = std::mem::replace(&mut self.counted, counts) || counts;
+        let visible =
+            cx.windows().into_iter().any(|w| w.update(cx, |_, window, _| crate::wake::drawing(window)).unwrap_or(true));
+        let counts = visible && self.counts_seconds(now);
+        let counting = (std::mem::replace(&mut self.counted, counts) || counts) && visible;
         if counting || minute != self.minute || nt != self.toasts.len() || nj != self.jobs.len() {
             self.minute = minute;
             cx.notify();
@@ -3120,6 +3148,7 @@ impl AppState {
         self.acp_chats_err = None;
         self.agy_busy.retain(|key| !key.starts_with("chats:") || !key.ends_with(":save"));
         self.snap = Snapshot::empty();
+        self.threads.clear();
         self.alerts = Default::default();
         self.asks_from = false;
         self.needs = None;
@@ -5060,13 +5089,20 @@ impl AppState {
         let e = self.threads.entry(key.to_string()).or_default();
         e.loading = true;
         e.history = history;
+        let entry = e.entry.clone();
         let key = key.to_string();
+        let home = self.chat_home();
         self.call(
             cx,
             move |core| core.thread(&machine, &sid),
             move |st, res, cx| {
-                let e = st.threads.entry(key).or_default();
-                e.loading = false;
+                if st.settings.chat_scope != home {
+                    return;
+                }
+                let Some(e) = st.threads.get_mut(&key) else { return };
+                if !e.finish_read(&entry) {
+                    return;
+                }
                 e.at = Self::now();
                 match res {
                     Ok(t) => {
@@ -5075,6 +5111,7 @@ impl AppState {
                     }
                     Err(err) => e.failed = Some(err.to_string()),
                 }
+                trim_threads(&mut st.threads, &key);
                 cx.notify();
             },
         );
@@ -6591,6 +6628,33 @@ mod list_tests {
             s.retry_ids.get_mut("wake:a").unwrap().2 -= std::time::Duration::from_secs(900);
             assert!(s.retry_id("wake:a", choice).is_none());
         });
+    }
+
+    #[test]
+    fn clearing_history_rejects_a_late_read_of_the_same_key() {
+        let mut cache = HashMap::new();
+        let old = cache.entry("chat").or_insert_with(ThreadView::default).entry.clone();
+        cache.clear();
+        let next = cache.entry("chat").or_default();
+        next.loading = true;
+        assert!(!next.finish_read(&old));
+        assert!(next.loading);
+        let fresh = next.entry.clone();
+        assert!(next.finish_read(&fresh));
+        assert!(!next.loading);
+    }
+
+    #[test]
+    fn history_keeps_the_current_chat_and_pending_reads() {
+        let mut cache = HashMap::new();
+        for i in 0..200 {
+            let key = i.to_string();
+            cache.insert(key.clone(), ThreadView { at: i as f64, loading: i == 0, ..Default::default() });
+            trim_threads(&mut cache, &key);
+        }
+        assert_eq!(cache.len(), THREAD_CACHE);
+        assert!(cache.contains_key("0") && cache.contains_key("199"));
+        assert!(!cache.contains_key("1"));
     }
 
     #[test]

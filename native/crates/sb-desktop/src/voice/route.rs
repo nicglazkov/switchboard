@@ -1,7 +1,7 @@
 //! One output identity per call. Missing observations are not transitions.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Output {
-    id: String,
+    pub(super) id: String,
     port: Option<String>,
 }
 
@@ -130,6 +130,78 @@ pub(super) fn current() -> Option<Output> {
 
 #[cfg(windows)]
 mod endpoint;
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(super) fn headset(output: &Output) -> bool {
+    // Windows EndpointFormFactor Headphones (3) and Headset (5).
+    match output.port.as_deref() {
+        Some("3" | "5") => cfg!(windows),
+        Some("analog-output-headphones" | "analog-output-headset" | "headphones-output" | "headset-output") => {
+            cfg!(target_os = "linux")
+        }
+        _ => false,
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn echo_pair(source: &str, sink: &str, sources: &str, sinks: &str) -> bool {
+    // Only use a selected echo-cancel pair, never switch the system defaults.
+    let Some(source) = value(source) else { return false };
+    let Some(sink) = value(sink) else { return false };
+    fn filter<'a>(list: &'a str, header: &str, name: &str) -> Option<&'a str> {
+        list.split(header).skip(1).find(|block| block.lines().any(|l| l.trim().strip_prefix("Name: ") == Some(name)))
+    }
+    let Some(input) = filter(sources, "Source #", source) else { return false };
+    let Some(output) = filter(sinks, "Sink #", sink) else { return false };
+    let owner = |block: &str| block.lines().find_map(|l| l.trim().strip_prefix("Owner Module: ")?.parse::<u32>().ok());
+    let pulse = |block: &str| block.lines().any(|l| l.trim() == "Driver: module-echo-cancel.c");
+    if pulse(input) && pulse(output) {
+        return owner(input).is_some() && owner(input) == owner(output);
+    }
+    // PipeWire's Pulse server reports PipeWire as the driver for both nodes.
+    let virtual_node = |block: &str| {
+        block.contains("Driver: PipeWire")
+            && (block.contains("node.virtual = \"true\"") || block.contains("device.class = \"filter\""))
+    };
+    virtual_node(input)
+        && virtual_node(output)
+        && matches!(
+            (source, sink),
+            ("echo-cancel-source", "echo-cancel-sink")
+                | ("echo_cancel_source", "echo_cancel_sink")
+                | ("echoCancel_source", "echoCancel_sink")
+        )
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn echo_source() -> Option<(String, String)> {
+    let path = std::path::Path::new("/usr/bin/pactl");
+    let source = read(path, &["get-default-source"])?;
+    let sink = read(path, &["get-default-sink"])?;
+    let sources = read(path, &["list", "sources"])?;
+    let sinks = read(path, &["list", "sinks"])?;
+    echo_pair(&source, &sink, &sources, &sinks).then(|| (source.trim().into(), sink.trim().into()))
+}
+
+#[test]
+fn unknown_ports_and_unmatched_virtual_devices_are_not_protected() {
+    assert!(!headset(&Output { id: "headphones".into(), port: None }));
+    assert!(!headset(&Output { id: "usb".into(), port: Some("1".into()) }));
+    assert_eq!(headset(&Output { id: "usb".into(), port: Some("5".into()) }), cfg!(windows));
+    assert_eq!(
+        headset(&Output { id: "usb".into(), port: Some("analog-output-headphones".into()) }),
+        cfg!(target_os = "linux")
+    );
+    let input = "Source #1\nName: mic\nDriver: module-echo-cancel.c\nOwner Module: 8";
+    let output = "Sink #2\nName: out\nDriver: module-echo-cancel.c\nOwner Module: 8";
+    assert!(echo_pair("mic", "out", input, output));
+    assert!(!echo_pair("mic", "out", input, &output.replace('8', "9")));
+    assert!(!echo_pair("mic", "speakers", input, output));
+    let input = "Source #1\nName: echo-cancel-source\nDriver: PipeWire\nnode.virtual = \"true\"";
+    let output = "Sink #2\nName: echo-cancel-sink\nDriver: PipeWire\nnode.virtual = \"true\"";
+    assert!(echo_pair("echo-cancel-source", "echo-cancel-sink", input, output));
+    assert!(!echo_pair("echo-cancel-source", "echo-cancel-sink", input, ""));
+}
 
 #[cfg(test)]
 mod tests {

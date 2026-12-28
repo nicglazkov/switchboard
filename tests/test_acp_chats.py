@@ -228,8 +228,10 @@ class RunTest(ChatBase):
         sid = self.start('hello')
         self.quiet(sid)
         pid, at, name = self.sb.acp_get(sid)['keeper']
-        other = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])
+        other = subprocess.Popen([sys.executable, '-c', 'import time; print(1, flush=True); time.sleep(120)'], stdout=subprocess.PIPE)
         self.addCleanup(lambda: (other.kill(), other.wait()))
+        with other.stdout:
+            self.assertEqual(other.stdout.readline().strip(), b'1')
         self.sb._acp_end([[other.pid, at - 1000, name]])  # its number went to another program
         time.sleep(0.2)
         self.assertIsNone(other.poll())
@@ -363,13 +365,16 @@ class RunTest(ChatBase):
     def test_a_number_that_went_to_another_program_ends_nothing(self):
         for at, lists in ((-1000, 'a list that fails once'), (None, 'a list that fails once'), (-1000, 'lists that work')):
             sid = self.start('')
-            keeper = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+            keeper = subprocess.Popen([sys.executable, '-c', 'import time; print(1, flush=True); time.sleep(60)'], stdout=subprocess.PIPE)
+            self.addCleanup(lambda k=keeper: (k.kill(), k.wait()))
+            with keeper.stdout:
+                self.assertEqual(keeper.stdout.readline().strip(), b'1')
             code = ('import subprocess, sys, time; p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], stdout=subprocess.DEVNULL); '
                     'print(p.pid, flush=True); time.sleep(60)')
             other = subprocess.Popen([sys.executable, '-c', code], stdout=subprocess.PIPE)
             under = int(other.stdout.readline())
             other.stdout.close()
-            self.addCleanup(lambda k=keeper, o=other, u=under: (self.runs(u) and os.kill(u, 9), k.kill(), k.wait(), o.kill(), o.wait()))
+            self.addCleanup(lambda o=other, u=under: (self.runs(u) and os.kill(u, 9), o.kill(), o.wait()))
             mine = self.sb._win_started(keeper.pid) if WIN else time.time()
             self.sb.acp_set(sid, keeper=[keeper.pid, mine, self.sb._codex_ps()[keeper.pid]['name']], agent=other.pid, agent_at=at and time.time() + at)
             self.sb.ACP_STOP_S = self.sb.ACP_CLOSE_S = -20
@@ -388,9 +393,14 @@ class RunTest(ChatBase):
 
     @unittest.skipIf(WIN, 'Windows always says it without ps')
     def test_when_a_program_began_is_known_without_ps(self):
-        p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+        before = time.time()
+        p = subprocess.Popen([sys.executable, '-c', 'import time; print(time.time(), flush=True); time.sleep(60)'], stdout=subprocess.PIPE)
         self.addCleanup(lambda: (p.kill(), p.wait()))
-        self.assertLess(abs(self.sb._acp_began(p.pid) - time.time()), 4)
+        with p.stdout:
+            ready = float(p.stdout.readline())
+        began = self.sb._acp_began(p.pid)
+        self.assertGreater(began, before - 4)
+        self.assertLess(began, ready + 4)
         self.assertIsNone(self.sb._acp_began(2 ** 22 + 5))
 
     @NAMED

@@ -156,11 +156,11 @@ class ManageTest(unittest.TestCase):
     def test_two_taps_at_the_same_moment_start_one_updater(self):
         # Audit, server 12: the "already running" check and the start were two steps, so two requests could both pass.
         import threading
-        started, go, out = [], threading.Event(), []
+        started, go, out = [], threading.Barrier(6, timeout=10), []
 
         def slow(argv, name, log_to=None):
             started.append(argv)
-            time.sleep(0.05)
+            self.assertTrue(serverctl._starting.locked())
 
         def tap():
             go.wait()
@@ -174,7 +174,6 @@ class ManageTest(unittest.TestCase):
             ts = [threading.Thread(target=tap) for _ in range(6)]
             for t in ts:
                 t.start()
-            go.set()
             for t in ts:
                 t.join()
         self.assertEqual(len(started), 1)

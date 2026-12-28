@@ -975,7 +975,6 @@ impl Tunnel {
         let clocks = self.ep.clocks.clone();
         let mut wait = clocks.backoff_first;
         loop {
-            let began = Instant::now();
             let peer = self.peer();
             let dialled = if let Some(conn) = self.ep.direct_first(&peer, ALPN_TUNNEL).await {
                 Ok(conn)
@@ -1013,14 +1012,16 @@ impl Tunnel {
                         *s = DialState { error: None, refused: false, since: Some(unix_now()), conn_id };
                     }
                     self.conn.send_replace(Some(conn.clone()));
+                    let up = Instant::now();
                     let (why, refused) = self.watch(&conn, &clocks).await;
+                    if !refused && up.elapsed() >= clocks.keep_alive {
+                        wait = clocks.backoff_first;
+                    }
                     self.conn.send_replace(None);
                     self.failed(why, refused);
                 }
                 Err((why, refused)) => self.failed(why, refused),
             }
-            // a connection that lasted starts the waits over
-            wait = if began.elapsed() > clocks.backoff_max * 2 { clocks.backoff_first } else { wait };
             tokio::time::sleep(wait).await;
             wait = (wait * 2).min(clocks.backoff_max);
         }
@@ -1038,6 +1039,7 @@ impl Tunnel {
     /// Returns why the connection ended and whether home refused this device. Ends it itself when its path has gone silent.
     async fn watch(&self, conn: &Connection, clocks: &Clocks) -> (String, bool) {
         let mut tick = tokio::time::interval((clocks.silent / 8).max(Duration::from_millis(50)));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let (mut count, mut last) = (heard(conn), Instant::now());
         loop {
             tokio::select! {
@@ -1053,6 +1055,12 @@ impl Tunnel {
                 return ("the connection went silent".into(), false);
             }
         }
+    }
+
+    /// Let a waiting node retry as soon as home is available.
+    pub async fn wait_connected(&self) {
+        let mut rx = self.conn.subscribe();
+        let _ = rx.wait_for(|c| c.as_ref().is_some_and(|c| c.close_reason().is_none())).await;
     }
 
     /// A new stream to the other side, with nothing written on it yet. Fails at once when there is no

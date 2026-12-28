@@ -502,6 +502,13 @@ class AutoStopTest(unittest.TestCase):
         app.feat.after_poll()
         return [c['sid'] for c in self.calls('stop')]
 
+    def test_partial_inventory_still_allows_a_confirmed_idle_row_to_be_checked(self):
+        machine = dict(online=True, agents_ok=False, features=['stop_if_idle', 'wake_check'])
+        row = bg(1, quiet_h=7, cache='cold', cold_at=NOW - H, activity='quiet')
+        self.assertIsNone(features.Reaper.auto_refusal(machine, row, NOW))
+        for change in [dict(bg_id=None), dict(status=None), dict(status='busy')]:
+            self.assertTrue(features.Reaper.auto_refusal(machine, dict(row, **change), NOW))
+
     def test_an_idle_cold_chat_stops_after_the_wait_and_says_so(self):
         app = self.auto()
         self.assertEqual(app.prefs()['auto_stop_h'], 0.5, 'on, half an hour after it goes cold, with no setting touched')

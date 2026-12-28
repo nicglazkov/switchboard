@@ -1712,7 +1712,7 @@ impl ForYou {
             .track_focus(&self.focus)
             .key_context("Board ForYou")
             .map(|d| keyed(d, cx))
-            .w(px(W.min((win_w - 2. * ui::EDGE).max(0.))))
+            .w(px((W * ui::text_scale(self.app.read(cx).settings.ui_text_scale)).min((win_w - 2. * ui::EDGE).max(0.))))
             .max_h(px((win_h - 100.).clamp(200., MAX_H)))
             .flex()
             .flex_col()
@@ -1742,17 +1742,27 @@ impl ForYou {
             )
             .child(
                 div()
-                    .id("fy-list")
-                    .role(Role::List)
-                    .aria_label(title)
+                    .relative()
                     .flex_shrink(1.)
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .when(all && (!self.review.is_empty() || !self.app.read(cx).snap.matching.is_empty()), |d| {
-                        d.child(self.permissions(&t, cx).p(px(12.)))
-                    })
-                    .children(rows),
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("fy-list")
+                            .role(Role::List)
+                            .aria_label(title)
+                            .flex_shrink(1.)
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .when(
+                                all && (!self.review.is_empty() || !self.app.read(cx).snap.matching.is_empty()),
+                                |d| d.child(self.permissions(&t, cx).p(px(12.))),
+                            )
+                            .children(rows),
+                    )
+                    .child(ui::scrollbar(&self.scroll)),
             )
             .children(self.foot(&t, cx));
         let place = gpui::anchored()

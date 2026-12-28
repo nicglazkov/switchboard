@@ -56,6 +56,7 @@ class Views(unittest.TestCase):
             with mock.patch('runpy.run_path', return_value={'_pid_alive': alive}), \
                     mock.patch('threading.Event') as event, mock.patch('os._exit') as exit_server:
                 exec(script.split('threading.Thread(', 1)[0], scope)
+                scope['alive'] = alive  # (a real, living owner would keep the loop going and fill the memory)
                 scope['watch_owner']()
                 self.assertEqual(alive.call_count, 2)
                 event.return_value.wait.assert_called_once()

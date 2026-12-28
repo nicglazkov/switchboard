@@ -10,7 +10,7 @@ This table shows what Codex supports in Switchboard and where it differs from Cl
 | Start fresh | Supported | `rpc_codex` `fresh` (writes a secret-masked handoff note, stops idle old run, launches a fresh Codex chat in the same folder with the same account and options). |
 | Send a message | Supported | Terminal and first/resume prompt; chat page sends on asleep/stopped chats. |
 | Answer a question or prompt | Partial (terminal) | Codex `PermissionRequest` hook detects waiting and `needs`, but Codex CLI has no out-of-band permission-answer API like Claude's `asks`/`answer` hook; answer in the terminal. |
-| Permission modes | Supported at start/relaunch | Approval policy and sandbox passed at start/relaunch; Codex CLI does not expose an external live mode switch without restarting. |
+| Permission modes | Supported at start/relaunch | Choose approvals and sandbox at start. Change approvals in the desktop inspector or on iPhone in Chat details. Switchboard waits for idle and resumes the same chat. A bypassed chat needs a new start to choose approvals. |
 | Model and effort switch | Supported | Same model switch panel and one-message switch (`when: "once"`, #176); Codex CLI has no live `/model` RPC so Switchboard relaunches cleanly and tracks interrupted switches durably. |
 | Compact one chat | Supported | `rpc_codex` `compact` writes a secret-masked handoff note and starts a fresh Codex chat. |
 | Compact a whole History thread | Supported | `rpc_codex` `compact` with `pieces` combines thread notes into a new Codex chat. |
@@ -29,7 +29,7 @@ This table shows what Codex supports in Switchboard and where it differs from Cl
 | Library tools | Supported (read + MCP) | `library` MCP tool is exposed in `CODEX_TOOLS` and shared skills load via `setup_shared_context`; Claude `--plugin-dir` bundles are Claude-specific. |
 | Switchboard MCP tools | Supported | `CODEX_TOOLS` exposes `machines`, `run_on`, `start_chat`, `tell_chat`, `tell_parent`, `check`, `tasks`, `stop_task`, `user_todo`, `workers`, `run_cmd`, `usage`, `continue_on`, and `library` via per-run `-c mcp_servers.switchboard...` flags without touching `config.toml`. |
 | Computer use | Not available | Computer-use MCP is Claude Code's built-in tool; Codex CLI has no equivalent built-in desktop control mode. |
-| Claude in Chrome | Bridge implemented | Per-run `claude_in_chrome` MCP server flag. Page actions, approvals and billing remain unverified. |
+| Claude in Chrome | Bridge implemented | Per-run `claude_in_chrome` MCP server flag. A warning appears if the requested bridge was left out of the launch. Page actions, approvals and billing remain unverified. |
 | Terminal | Supported | Managed tmux on macOS/Linux and native helper PTY on Windows. External terminal chats started outside Switchboard are read-only because Switchboard does not own their PTY. |
 | Paired-device roster (`own`) | Supported | `rpc_own` includes Codex rows alongside Claude rows when Codex accounts are configured. |
 | Cleanup / idle stop | Supported | `codex_idle_refusal` and `Reaper` idle stop (`sleep_check`). |

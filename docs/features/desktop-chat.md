@@ -1,5 +1,11 @@
 # Chat, voice and desktop controls
 
+## Small windows and larger text
+
+When the board buttons need a second line, they start on the left. In New chat, the folder list gives the first message more room. Scroll the form above the timing choices to see the remaining options.
+
+In Settings, the sidebar scrolls to the selected page. Open Computers to bring the first computer names into view. In Appearance, each season shows its light and dark colors together.
+
 ## Start a quick chat
 
 Choose **Quick chat** on the board. If the box is empty, Switchboard can reuse the last computer, folder, account, model and effort saved here. Check the destination before you start. **More options** opens the full form. **Auto** can pick an available computer for any supported agent.

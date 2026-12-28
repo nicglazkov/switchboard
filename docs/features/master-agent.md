@@ -4,6 +4,34 @@ A Claude Code or Codex master plans a job, starts workers and reviews commits. T
 server saves the job, worker launch tickets, task list, events and merge queue in
 `master_jobs.json`. Use helpers that advertise `master_pinned`.
 
+## From a goal to one draft on desktop and iPhone
+
+Choose one of the two starts below after **Estimate job**. Plan approval needs a goal with no supplied tasks or GitHub issues. The combined draft option needs GitHub issues.
+
+1. Start an integration branch at the GitHub default branch tip. Make sure nobody
+   has it checked out. Use the same project and branch on each worker computer.
+2. Enter the goal and leave the task list empty. After the estimate choose
+   **Plan first, wait for my approval**. Open the job, read the steps,
+   choose **Edit plan** if needed, then **Approve plan**. If the master updates
+   the plan during editing, copy your edits and reopen the saved plan.
+   **Start job** keeps the usual immediate start.
+3. For a list of GitHub issues, choose **Start job for one draft pull request**
+   at the estimate instead. The master can combine checked issues locally.
+4. Open a worker to see why its agent was chosen. With both providers signed in,
+   automatic selection favors Codex for implementation and tests and Claude for
+   wording and review. A specific agent or model takes precedence.
+5. For related questions in reports, answer in the main chat once and say which
+   workers the answer covers. The master sends separate replies. Check each
+   live permission request in its own chat. A failed turn or plan limit appears
+   under **Needs attention**. Open that chat before deciding whether to retry
+   or ask the master to replace the worker.
+6. Check the final review and compare any attached pictures. Push the displayed
+   integration commit to GitHub yourself. Choose **Open one draft pull request**.
+   Finish all tasks first. At least one worker must have merged. All other
+   workers must have merged or stopped. The default branch must still be at
+   the starting commit. If the draft is
+   unconfirmed, look on GitHub. Switchboard never merges the draft.
+
 ## Starting and stopping
 
 On the desktop, open Jobs, then New job. Choose the master agent and computer.
@@ -19,7 +47,7 @@ On iPhone, open **Chats > Jobs > New job**. Choose Claude Code or Codex
 and a computer. Enter the project folder and an existing integration branch
 that nobody has checked out. Pick GitHub issues, enter tasks separated by
 commas or leave the list blank for the master to plan. Tap **Estimate job**,
-check the plan and tap **Start job**. You can also open a job from its master chat.
+review the estimate and choose how to start. You can also open a job from its master chat.
 
 On Android, open the chat filter menu and choose **Jobs**. You can open an
 existing job, see its workers, open their chats, refresh, pause, resume or stop.
@@ -99,7 +127,7 @@ signed-in GitHub CLI. The server reserves each issue by repository ID and
 number when assigning it. The master uses its task ID. The worker sees the
 issue as quoted data. Only the person can choose commands or change policy.
 
-Push the reviewed branches yourself before choosing **Open draft pull request**.
+For separate issue drafts, push the reviewed branches yourself before choosing **Open draft pull request**.
 The draft links the issue. Set `comments` to true when importing to also post
 a link on the issue. This is off by default. Check GitHub if the reply is lost.
 Switchboard does not automatically push or merge a GitHub pull request.
@@ -172,8 +200,8 @@ Weekly weighted usage is a separate estimate.
 | `GET /api/master` | `{ok, jobs: [...]}` summary list of all master jobs, newest first. |
 | `GET /api/master/<id>` | `{ok, job: {...}}` full job detail including hidden `workers`, `tasks`, `merge_queue`, `events`, `limits`, `usage`, and `escalated_questions`. |
 | `POST /api/master/estimate` | Body: `{goal, folder?, tasks?, planned_workers?, limits?}`. Returns `{ok, preview: true, limits, home_machine, home_excluded_by_default, estimate: {planned_workers, estimated_tokens_per_worker, estimated_total_tokens, estimated_minutes, machines}, warnings}`. |
-| `POST /api/master` | Body: `{request_id, goal, folder, base_branch, machine?, agent?, model?, account?, tasks?, limits?, preview?}`. Starts a master job (or returns the estimate when `preview: true`). |
-| `POST /api/master/<id>/checks` | App only. Use `cleanup` with `worker` to remove a merged folder. Other actions are `tasks`, `issues`, `mode`, `command`, `retries`, `check`, `inspect`, `override`, `pr` and `final`. Override and PR require the displayed worker and both commit IDs. |
+| `POST /api/master` | Body: `{request_id, goal, folder, base_branch, machine?, agent?, model?, account?, tasks?, limits?, preview?, review_plan?, combined_pr?}`. Starts a master job (or returns the estimate when `preview: true`). |
+| `POST /api/master/<id>/checks` | App only. Use `cleanup` with `worker` to remove a merged folder. Other actions are `approve_plan`, `job_pr`, `tasks`, `issues`, `mode`, `command`, `retries`, `check`, `inspect`, `override`, `pr` and `final`. Override and PR require the displayed worker and both commit IDs. |
 | `POST /api/master/<id>/pause` | Pause the job. Starts nothing new; running workers continue. |
 | `POST /api/master/<id>/resume` | Resume a paused job and drain queued workers and merges. |
 | `POST /api/master/<id>/stop` | Stop all workers and the master, cancel queued work, and keep the worktrees. |

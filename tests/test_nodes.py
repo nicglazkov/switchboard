@@ -228,6 +228,118 @@ class NodesTest(unittest.TestCase):
             self.assertIsNone(nodes.sync(self.fleet))
         self.assertNotIn('lab', self.fleet.node_offline)
 
+    def test_a_new_link_retires_an_old_answer_without_an_offline_poll(self):
+        self.hub.nodes[0]['since'] = 7
+        nodes.sync(self.fleet, hub=self.hub.url, poll_new=False)
+        def late(*args):
+            self.hub.nodes[0]['since'] = 9
+            nodes.sync(self.fleet, hub=self.hub.url, poll_new=False)
+            return {'ok': True, 'sessions': [{'sid': 'old'}]}
+        self.fleet.transport = late
+        self.fleet.poll_one('lab')
+        self.assertEqual(self.fleet.state['lab']['sessions'], [])
+
+    def test_slow_first_answer_after_reconnect_is_unknown(self):
+        nodes.sync(self.fleet, hub=self.hub.url, poll_new=False)
+        self.fleet.store('lab', {'online': False})
+        self.fleet.transport = mock.Mock(side_effect=fleet.MaybeDelivered('timeout'))
+        self.fleet.poll_one('lab')
+        self.assertIsNone(self.fleet.state['lab']['online'])
+        self.assertTrue(self.fleet.state['lab']['slow'])
+
+    def test_bad_list_and_hub_restart_keep_the_last_board(self):
+        self.hub.nodes[0]['online'] = True
+        nodes.sync(self.fleet, hub=self.hub.url, poll_new=False)
+        self.fleet.poll_one('lab')
+        before = self.fleet.state['lab']['sessions']
+        self.assertTrue(before)
+        for answer in ({'ok': True}, {'ok': True, 'sessions': [None]}, OSError('hub restarting')):
+            self.fleet.transport = mock.Mock(side_effect=[answer])
+            self.fleet.poll_one('lab')
+            self.assertTrue(self.fleet.state['lab']['online'])
+            self.assertEqual(self.fleet.state['lab']['sessions'], before)
+        self.fleet.transport = mock.Mock(side_effect=OSError('hub restarting'))
+        with self.assertRaises(fleet.FleetError):
+            self.fleet.call('lab', {'verb': 'list'})
+        self.assertTrue(self.fleet.state['lab']['online'])
+        self.fleet.node_links.clear()
+        self.hub.nodes[0]['online'] = False
+        nodes.sync(self.fleet, hub=self.hub.url)
+        self.assertIs(self.fleet.state['lab']['online'], False)
+
+    def test_new_link_poll_does_not_lock_the_roster(self):
+        self.hub.nodes[0]['since'] = 9
+        held = []
+        def read(*args):
+            held.append(nodes._sync_lock.locked())
+            return dict(ok=True, sessions=[])
+        self.fleet.transport = read
+        nodes.sync(self.fleet, hub=self.hub.url)
+        self.assertEqual(held, [False])
+        prior = self.fleet.state['lab']
+        self.hub.nodes[0]['online'] = False
+        nodes.sync(self.fleet, hub=self.hub.url)
+        self.fleet.poll_one('lab', expected=prior)
+        self.assertEqual(held, [False])
+        self.assertFalse(self.fleet.state['lab']['online'])
+
+    def test_mixed_rows_update_and_request_a_full_list(self):
+        nodes.sync(self.fleet, hub=self.hub.url, poll_new=False)
+        self.fleet.transport = mock.Mock(side_effect=[
+            dict(ok=True, sessions=[dict(sid='a'), dict(sid='b')], features=['list_changes']),
+            dict(ok=True, sessions=[None, dict(sid='a', title='Updated')], features=['list_changes']),
+            dict(ok=True, sessions=[dict(sid='a')])])
+        self.fleet.poll_one('lab')
+        self.fleet.poll_one('lab')
+        row = self.fleet.state['lab']
+        self.assertEqual([x['sid'] for x in row['sessions']], ['a', 'b'])
+        self.assertEqual(row['sessions'][0]['title'], 'Updated')
+        self.assertTrue(row['slow'])
+        self.fleet.poll_one('lab')
+        self.assertNotIn('known_sessions', self.fleet.transport.call_args.args[1])
+        self.assertFalse(row['slow'])
+        self.assertEqual(len(row['sessions']), 1)
+
+    def test_first_poll_ignores_unreadable_ids(self):
+        nodes.sync(self.fleet, hub=self.hub.url, poll_new=False)
+        self.fleet.transport = mock.Mock(return_value=dict(ok=True, sessions=[dict(sid=[]), dict(sid='a')]))
+        self.fleet.poll_one('lab')
+        self.assertEqual([x['sid'] for x in self.fleet.state['lab']['sessions']], ['a'])
+
+    def test_one_bad_row_does_not_spend_another_chats_grace(self):
+        nodes.sync(self.fleet, hub=self.hub.url, poll_new=False)
+        def poll(*rows):
+            self.fleet.transport = mock.Mock(return_value=dict(ok=True, sessions=list(rows)))
+            self.fleet.poll_one('lab')
+        poll(dict(sid='a'), dict(sid='b'), dict(sid='c'))
+        for _ in range(fleet.ODD_LISTS):
+            poll(None, dict(sid='a'), dict(sid='c'))
+        poll(None, dict(sid='c'))
+        self.assertEqual({x['sid'] for x in self.fleet.state['lab']['sessions']}, {'a', 'c'})
+
+    def test_a_row_that_stays_odd_does_not_keep_closed_chats(self):
+        nodes.sync(self.fleet, hub=self.hub.url, poll_new=False)
+        self.fleet.transport = mock.Mock(return_value=dict(ok=True, sessions=[dict(sid='a'), dict(sid='b')]))
+        self.fleet.poll_one('lab')
+        self.fleet.transport = mock.Mock(return_value=dict(ok=True, sessions=[None, dict(sid='a')]))
+        for _ in range(fleet.ODD_LISTS):
+            self.fleet.poll_one('lab')
+            self.assertEqual(len(self.fleet.state['lab']['sessions']), 2)
+        self.fleet.poll_one('lab')
+        row = self.fleet.state['lab']
+        self.assertEqual([x['sid'] for x in row['sessions']], ['a'])
+        self.assertFalse(row['slow'])
+        self.assertTrue(row['online'])
+
+    def test_explicit_offline_clears_unknown_slow_even_without_seen_link(self):
+        nodes.sync(self.fleet, hub=self.hub.url, poll_new=False)
+        self.fleet.node_links.clear()
+        self.fleet.store('lab', dict(online=None, slow=True))
+        self.hub.nodes[0]['online'] = False
+        nodes.sync(self.fleet, hub=self.hub.url)
+        self.assertIs(self.fleet.state['lab']['online'], False)
+        self.assertFalse(self.fleet.state['lab']['slow'])
+
     def test_regular_poll_asks_new_links_only_once(self):
         self.hub.nodes[0]['since'] = 7
         self.assertTrue(nodes.sync(self.fleet, hub=self.hub.url, poll_new=False))

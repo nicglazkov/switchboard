@@ -948,6 +948,23 @@ impl TermTab {
         true
     }
 
+    /// Covering the window pauses painting and transcript reads without parking the terminal.
+    pub(crate) fn window_visibility(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if visible {
+            if let Some(page) = self.visible_page() {
+                page.update(cx, |_, cx| cx.notify());
+            }
+            cx.notify();
+        } else {
+            self.unfocused();
+            self.stop_blink();
+            self.grid_view.update(cx, |g, _| g.hidden = true);
+            if let Some(page) = self.visible_page() {
+                page.update(cx, |p, _| p.hide());
+            }
+        }
+    }
+
     /// The tab is no longer on screen (another tab shows, or it closed): it stops counting as focused, so its bell
     /// shows on the tab again. Hidden, it gets no frame to notice by itself.
     pub fn hide(&mut self, cx: &mut Context<Self>) {
@@ -4249,7 +4266,8 @@ impl Render for TermTab {
         let pal = colors::current(cx);
         // Focus reporting (Claude Code dims its prompt when the terminal loses focus) and the bell clearing.
         // Test builds run on displays with no window manager, where no window is ever active.
-        let focused = self.focus.is_focused(window) && (cfg!(feature = "shots") || window.is_window_active());
+        let focused = self.focus.is_focused(window)
+            && (cfg!(feature = "shots") || (window.is_window_active() && crate::wake::drawing(window)));
         if focused != self.focused {
             self.focused = focused;
             if focused && self.bell {
@@ -4755,7 +4773,7 @@ impl TermTab {
                 }
             }));
         }
-        if !window.visibility().is_visible() {
+        if !crate::wake::drawing(window) {
             self.stop_blink();
             return;
         }
@@ -6257,6 +6275,24 @@ mod held_paste_tests {
         tab.update(cx, |t, cx| {
             t.on_hub(t.epoch, vec![FromHub::CutOff], cx);
             assert_eq!(notes(t), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn covering_a_window_pauses_the_grid_without_parking(cx: &mut TestAppContext) {
+        let (tab, _rx) = attached(cx);
+        tab.update(cx, |t, cx| {
+            let before = t.hidden_since;
+            t.focused = true;
+            t.window_visibility(false, cx);
+            assert!(!t.focused);
+            t.events.send_event(TermEv::Bell);
+            t.drain(cx);
+            assert!(t.bell);
+            assert!(t.grid_view.read(cx).hidden);
+            assert_eq!(t.hidden_since, before);
+            t.window_visibility(true, cx);
+            assert_eq!(t.hidden_since, before);
         });
     }
 

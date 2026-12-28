@@ -526,6 +526,7 @@ fn stop_closes_the_ports_and_start_brings_them_back() {
     phone.stop();
     assert_eq!(phone.status(), LinkStatus::stopped());
     assert!(std::net::TcpStream::connect(("127.0.0.1", ports.api)).is_err(), "the port is closed");
+    assert!(std::net::TcpStream::connect(("127.0.0.1", ports.hub)).is_err(), "the hub port is closed");
     until("home sees it leave", || home.ep.peers().is_empty());
     phone.stop(); // stopping twice is nothing
     phone.network_changed(); // and so is this while stopped
@@ -756,6 +757,8 @@ fn a_phone_that_home_removed_is_not_shown_the_other_computers() {
     // left to sweep, and the phone is turned away when it comes back. Either way it ends up removed.
     assert!(home.ep.sweep() <= 1);
     until("the removal shows", || phone.status().state == LinkState::Removed);
+    phone.network_changed();
+    assert_eq!(phone.status().state, LinkState::Removed);
     std::thread::sleep(Duration::from_millis(900));
     let s = phone.status();
     assert!(!s.away && s.line == words::REMOVED, "{s:?}");

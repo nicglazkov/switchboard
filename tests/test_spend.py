@@ -116,6 +116,27 @@ class CountTest(SpendBase):
                           reply(NOW - 60, 'm3', sid=SID_B, input_tokens=50)])
         self.assertEqual(self.used(), {SID_A: 300, SID_B: 50})
 
+    def test_same_size_replacement_counts_only_new_replies_after_restart(self):
+        t = NOW - HOUR
+        first = reply(t, 'm1', input_tokens=10)
+        p = self.chat(SID_A, [first, reply(t, 'm2', input_tokens=20)])
+        self.assertEqual(self.used(), {SID_A: 30})
+        other = self.write(p.with_suffix('.tmp'), [first, reply(t, 'm3', input_tokens=40)])
+        self.assertEqual(p.stat().st_size, other.stat().st_size)
+        other.replace(p)
+        from tests.helpers import fresh_sb
+        self.sb = fresh_sb(self.tmp)
+        self.assertEqual(self.used(), {SID_A: 70})
+        self.assertEqual(self.used(), {SID_A: 70})
+
+    def test_touch_does_not_recount_replies_without_ids(self):
+        row = reply(NOW - HOUR, 'm1', input_tokens=10)
+        del row['uuid'], row['message']['id']
+        p = self.chat(SID_A, [row, row])
+        self.assertEqual(self.used(), {SID_A: 20})
+        os.utime(p, (NOW - 1, NOW - 1))
+        self.assertEqual(self.used(), {SID_A: 20})
+
     def test_only_what_was_appended_is_read_the_next_time(self):
         t = NOW - HOUR
         p = self.chat(SID_A, [reply(t, 'm1', input_tokens=100)])

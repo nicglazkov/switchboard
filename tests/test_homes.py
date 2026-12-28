@@ -80,6 +80,14 @@ class Homes(unittest.TestCase):
             self.assertEqual(sb.awake_status(now=150.0), {'state': 'held', 'at': 100.0})
             self.assertIsNone(sb.awake_status(now=300.0))
 
+    def test_disabled_scope_skips_the_extra_interpreter(self):
+        argv = ['claude', 'agents']
+        with patch.object(sb.sys, 'platform', 'linux'), patch.object(os, 'getuid', return_value=501, create=True), \
+                patch.object(Path, 'exists', return_value=True), patch.dict(os.environ, SWITCHBOARD_NO_SCOPE='1'):
+            self.assertEqual(sb.scoped_launch('claude', argv), argv)
+            del os.environ['SWITCHBOARD_NO_SCOPE']
+            self.assertEqual(sb.scoped_launch('claude', argv)[2:], ['scope-exec', 'claude'] + argv)
+
     def test_scope_attaches_only_self_and_failure_is_quiet(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp, PATH=tmp), \
                 patch.object(sb.sys, 'platform', 'linux'), patch.object(os, 'getuid', return_value=501, create=True):

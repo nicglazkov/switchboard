@@ -3,6 +3,31 @@
 Every user-visible change in each version of Switchboard, newest first. The app shows the same notes in
 About > What's new. Downloads are on the [releases page](https://github.com/nicglazkov/switchboard/releases).
 
+## 0.9.47 (2026-12-28)
+
+### Added
+
+- For a job with just a goal, ask the master for a plan before starting workers. Edit the steps and approve the plan when you’re ready.
+- Combine work on several GitHub issues into one draft pull request. After the final review passes, push the reviewed branch yourself, then open the draft from the job.
+- Change approvals for a managed Codex chat from the desktop inspector or iPhone chat details. Switchboard waits for the reply to finish and restarts Codex with the same history.
+- iPhone: In Quick chat with Auto, pick photos or files first. Then choose which computer gets them. Your message and folder stay in place.
+- iPhone: Open Page timings in Settings to see how long pages took to show content. Saved results count. Live updates can arrive later.
+
+### Changed
+
+- Switchboard reconnects automatically when you change networks. If a computer is slow to answer, you can keep looking at the last chat list.
+- Spoken answers can start sooner. On Windows and Linux, you can talk over a reply with headphones or when the system reports that echo cancellation is on.
+- iPhone: When you return to a chat, folder or job, you can see the saved page while it refreshes.
+- When the board asks whether to stop a named chat, you can say “Sure” or “Go ahead”. If you add instructions, Switchboard asks again.
+- The desktop app skips more updates when its windows are hidden. Computers can reuse earlier checks of unchanged chat files while the board is open.
+
+### Fixed
+
+- Voice understands “Please stop” as a request to stop work. Say “Give me a second” to pause without stopping the task.
+- If the first reply reports a sign-in failure after a switch, Open original chat now works for Antigravity, OpenCode and Copilot too.
+- Codex chats now warn you if they started without the Chrome bridge you requested.
+- Narrow desktop windows leave more room for chat names in History and your first message in New chat. Settings brings computer names into view above the bottom buttons.
+
 ## 0.9.46 (2026-12-28)
 
 ### Added

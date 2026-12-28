@@ -56,3 +56,22 @@ An observed reply comes from an in-process request with a temporary home and sim
 For a board turn on `POST /api/voice_mode` with `op: "board"`, the optional boolean `helper` defaults to false. When on, an unmatched board question can use Claude Haiku on the person's plan. The lookup can include the question, previous exchange, titles and states of up to 20 live chats and up to three short replies. A reply with `looking: true` and `watch: true` means a read-only lookup is in progress. Poll with the same session, ticket and helper setting and an empty text. On interruption send `text: "cancel"` with that ticket and ignore any late poll. An open proposal uses the usual confirmation and a new ticket. Clients that do not use Board helper can omit `helper`.
 
 For a single-chat `POST /api/voice_mode` turn with `op: "next"`, send `cut: true` and the confirmed end of the spoken reply in `heard`. An empty string means no complete words were confirmed. Omit both fields for an uninterrupted turn. Where the reader reports audio frames without word markers, optional `played_ms` gives nonnegative whole milliseconds played into the interrupted segment after the confirmed text. It excludes time on pause. A missing value means there is no such timing measurement. Older clients can still send just the words. The helper associates this context with the next matching message. No microphone audio is included.
+
+## Master job plans and drafts
+
+An estimate with `plan_version >= 3` supports two optional start choices.
+Send `review_plan: true` without tasks or issues to start only the master.
+While `job.plan_pending` is true, the master saves proposals with the tasks tool.
+Each proposal replaces `job.plan_token`. On the app checks route, send
+`action=approve_plan` with the displayed `plan_token` and optionally a replacement
+`tasks` array of titles. A changed proposal returns 409. The approved plan uses
+the saved task IDs returned in the reply. Each launched worker can include
+`agent_reason`. A report question has `question.from_report` set to true.
+
+Send `combined_pr: true` when starting from issues to combine reviewed work
+without individual drafts. Plain jobs and combined issue jobs accept
+`action=job_pr` on the app checks route with the reviewed final `head` and,
+for plain jobs, `github` as owner/repository. Push the integration branch
+first. The helper checks the starting and reviewed commits against the default
+and integration branches on GitHub. Read `job.job_pr` for the receipt.
+If delivery is uncertain, inspect GitHub. Do not repeat the request.

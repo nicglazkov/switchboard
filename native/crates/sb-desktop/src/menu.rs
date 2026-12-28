@@ -101,7 +101,9 @@ impl BoardView {
         let Some(s) = c.app.snap.session(key) else { return scrim };
 
         // Where its terminal opens comes first (a tab, a window, a floating sheet), then the rest.
-        let places = (s.background() || !s.alive) && !c.app.snap.machine(&s.machine).is_some_and(|m| m.is_offline());
+        let places = !s.is_acp()
+            && (s.background() || !s.alive)
+            && !c.app.snap.machine(&s.machine).is_some_and(|m| m.is_offline());
         let mut rows: Vec<Row> = Vec::new();
         if let Some(j) = c.app.snap.master_jobs.iter().find(|j| j.master.matches(key)) {
             rows.push(Row {
@@ -162,12 +164,12 @@ impl BoardView {
         let seps = danger_at.iter().chain(thread_at.iter()).collect::<std::collections::HashSet<_>>().len();
         let scale = ui::text_scale(c.app.settings.ui_text_scale);
         let (width, row_height) = menu_size(w, scale);
+        let flags = s.is_claude() && c.app.snap.agent_has(s, "relaunch") != Some(false);
         let menu_h = rows.len() as f32 * row_height
             + seps as f32 * 9.
             + 12.
             + if places { 3. * 30. + 9. } else { 0. }
-            + row_height
-            + 9.
+            + if flags { row_height + 9. } else { 0. }
             + if costs { 48. } else { 0. };
         let x = f32::from(at.x).min(w - width - 8.).max(8.);
         let (y, max_height) = vertical_bounds(f32::from(at.y), h, menu_h);
@@ -198,31 +200,33 @@ impl BoardView {
         }
         let fk = key.clone();
         let hover = t.hover;
-        menu = menu
-            .child(
-                ui::focusable(div().id("ctx-flags"), &t)
-                    .track_focus(&self.menu_focus)
-                    .flex_none()
-                    .role(gpui::Role::Button)
-                    .aria_label("Flags")
-                    .h(px(row_height))
-                    .px(px(8.))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .rounded(px(ui::R_ITEM))
-                    .text_size(ui::font(13.))
-                    .text_color(t.ink)
-                    .cursor_pointer()
-                    .hover(move |st| st.bg(hover))
-                    .child(ui::icon("flag", 15., t.faint))
-                    .child(ui::line("Flags").flex_1())
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.close_card_menu(window, cx);
-                        this.open_flags(fk.clone(), cx);
-                    })),
-            )
-            .child(div().my(px(4.)).mx(px(4.)).h(px(1.)).bg(t.rule));
+        if flags {
+            menu = menu
+                .child(
+                    ui::focusable(div().id("ctx-flags"), &t)
+                        .track_focus(&self.menu_focus)
+                        .flex_none()
+                        .role(gpui::Role::Button)
+                        .aria_label("Flags")
+                        .h(px(row_height))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .rounded(px(ui::R_ITEM))
+                        .text_size(ui::font(13.))
+                        .text_color(t.ink)
+                        .cursor_pointer()
+                        .hover(move |st| st.bg(hover))
+                        .child(ui::icon("flag", 15., t.faint))
+                        .child(ui::line("Flags").flex_1())
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.close_card_menu(window, cx);
+                            this.open_flags(fk.clone(), cx);
+                        })),
+                )
+                .child(div().my(px(4.)).mx(px(4.)).h(px(1.)).bg(t.rule));
+        }
         for (i, Row { item, title, icon, cap, disabled, danger, cost, .. }) in rows.into_iter().enumerate() {
             if Some(i) == danger_at || Some(i) == thread_at {
                 menu = menu.child(div().my(px(4.)).mx(px(4.)).h(px(1.)).bg(t.rule));

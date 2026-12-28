@@ -12,8 +12,13 @@ ROOT = Path(__file__).resolve().parents[1]
 INSTALL = ROOT / 'scripts' / 'install'
 PWSH = os.environ.get('SB_TEST_PWSH') or shutil.which('pwsh')
 
-SERVER = '''import http.server, os, socket, runpy, threading
-alive = runpy.run_path(%r)['_pid_alive']
+SERVER = '''import http.server, os, socket, threading
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
 owner = %d
 def watch_owner():
     while alive(owner):
@@ -29,12 +34,12 @@ class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 http.server.HTTPServer(('127.0.0.1', int(os.environ['SWITCHBOARD_PORT'])), H).serve_forever()
-''' % (str(ROOT / 'agent' / 'sb.py'), os.getpid())
+''' % os.getpid()
 BAD = 'raise SystemExit(3)\n'
 
 # `powershell -NoProfile -ExecutionPolicy Bypass -File <switchboard.ps1> <verb>`
 CONTROL = r'''#!%(python)s
-import os, re, signal, subprocess, sys
+import fcntl, os, re, signal, subprocess, sys
 from pathlib import Path
 ctl = Path(sys.argv[sys.argv.index('-File') + 1])
 verb, base = sys.argv[sys.argv.index('-File') + 2], ctl.parent
@@ -44,12 +49,16 @@ if verb == 'stop':
 with open(os.environ['FAKE_LOG'], 'a') as f:
     f.write('ctl ' + verb + '\n')
 pid = Path(os.environ['FAKE_LOG'] + '.pid')
+lease = Path(os.environ['FAKE_LOG'] + '.server-lock')
 def stop():
     if pid.exists():
         try:
             os.kill(int(pid.read_text()), signal.SIGKILL)
         except OSError:
             pass
+        # SIGKILL is asynchronous. Wait for our child's descriptors to close before restarting.
+        with lease.open('a') as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
         pid.unlink()
 def start():
     raw = (base / 'SwitchboardServer.vbs').read_bytes()
@@ -58,7 +67,10 @@ def start():
     folder, py, script = re.search(r'cd /d "([^"]+)".*&& "([^"]+)" -u "([^"]+)"', line).groups()
     if not all(os.path.exists(p) for p in (folder, py, script)):
         sys.exit('The system cannot find the path specified.')
-    p = subprocess.Popen([sys.executable, script], cwd=folder, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with lease.open('a') as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        p = subprocess.Popen([sys.executable, script], cwd=folder, pass_fds=(held.fileno(),),
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     pid.write_text(str(p.pid))
 if verb in ('stop', 'restart'):
     stop()

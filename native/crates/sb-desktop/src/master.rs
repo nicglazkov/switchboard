@@ -33,6 +33,7 @@ pub struct Page {
     invalid: Option<&'static str>,
     confirm: bool,
     plan: bool,
+    editing_plan: Option<String>,
     folded: [bool; 6],
     expanded: Option<String>,
     number: Entity<InputState>,
@@ -96,6 +97,7 @@ impl Page {
             invalid: None,
             confirm: false,
             plan: false,
+            editing_plan: None,
             folded: [false, false, false, false, false, true],
             expanded: None,
             comments: false,
@@ -340,6 +342,22 @@ impl Page {
             if !self.submitted && !rows(e, "machines").iter().any(|m| m["allowed"] == true) {
                 return d.child(back).into_any_element();
             }
+            if !self.submitted
+                && self.estimate["plan_version"].as_u64().unwrap_or(0) >= 3
+                && rows(b, "tasks").is_empty()
+                && b["github"].is_null()
+            {
+                d = d.child(self.button(t, "plan-first", "Plan first, wait for my approval", cx, |p, _, cx| {
+                    p.proposed["review_plan"] = true.into();
+                    p.request("create", p.proposed.clone(), cx);
+                }));
+            }
+            if !self.submitted && self.estimate["plan_version"].as_u64().unwrap_or(0) >= 3 && b["github"].is_string() {
+                d = d.child(self.button(t, "combined-job", "Start job for one draft pull request", cx, |p, _, cx| {
+                    p.proposed["combined_pr"] = true.into();
+                    p.request("create", p.proposed.clone(), cx);
+                }));
+            }
             return d
                 .child(self.button(
                     t,
@@ -381,10 +399,14 @@ impl Page {
                 .child("Enter issue numbers separated by commas or a label starting with @. Starting reads issues through GitHub CLI.")
                 .child(self.field(t, &self.selection, 320.));
         } else {
-            d = d.child(self.field(t, &self.plan_tasks, 420.));
+            d = d.child("Leave tasks blank to review a plan from the master.").child(self.field(
+                t,
+                &self.plan_tasks,
+                420.,
+            ));
         }
         d.child(self.field(t, &self.folder, 360.))
-            .child("Choose an existing branch that is not checked out. Workers need the same project and branch.")
+            .child("Use the same project and branch on each computer. Choose a branch nobody has checked out. For one draft, start it at the latest commit on the GitHub default branch.")
             .child(self.field(t, &self.branch, 260.))
             .child(self.button(
                 t,
@@ -467,7 +489,17 @@ impl Page {
         let master = &self.job["master"];
         if let Some(key) = key(master) {
             let title = text(&self.job, "title").to_string();
-            bar = bar.child(self.button(t, "master-chat", "Open master chat", cx, move |_, _, cx| {
+            let reports = rows(&self.job, "workers")
+                .iter()
+                .filter(|w| w["state"] == "asked" && w["question"]["from_report"] == true)
+                .count();
+            let label = if reports > 0 {
+                bar = bar.child(ui::wrap(format!("Worker reports with questions ({reports}). Name the workers your answer covers. Grant permissions in each worker chat.")));
+                "Answer in master chat"
+            } else {
+                "Open master chat"
+            };
+            bar = bar.child(self.button(t, "master-chat", label, cx, move |_, _, cx| {
                 cx.emit(Event::Chat(key.clone(), title.clone()));
             }));
         }
@@ -624,8 +656,14 @@ impl Page {
         }
         let last = &j["final"];
         let pending = rows(&j["final_report"], "needs_person").iter().filter_map(Value::as_str).collect::<Vec<_>>();
+        if let Some(status) = last["status"].as_str() {
+            d = d.child(ui::wrap(format!("Final review, {status}. {}", text(last, "reason"))));
+        }
         if !pending.is_empty() {
-            d = d.child(ui::wrap(format!("Needs a person, {}", pending.join(", "))));
+            d = d.child(ui::wrap(format!(
+                "{} checks need a person. Open worker details for the reasons.",
+                pending.len()
+            )));
         }
         if !self.history.is_empty() {
             let label = if self.show_history { "Hide earlier pictures" } else { "Show earlier pictures" };
@@ -642,8 +680,34 @@ impl Page {
             let commit = text(last, "head").chars().take(12).collect::<String>();
             d = d.child(ui::line(format!("Attached for {commit}. Check the pictures yourself.")));
         }
-        for image in &self.pictures {
-            d = d.child(gpui::img(image.clone()).w_full().h(px(220.)).object_fit(gpui::ObjectFit::Contain));
+        for pair in self.pictures.chunks(2) {
+            let mut line = div().flex().w_full().gap(px(8.));
+            for image in pair {
+                line = line.child(
+                    gpui::img(image.clone()).flex_1().min_w_0().h(px(220.)).object_fit(gpui::ObjectFit::Contain),
+                );
+            }
+            d = d.child(line);
+        }
+        if let Some(receipt) = j["job_pr"].as_str() {
+            d = d.child(ui::wrap(receipt.to_owned()));
+        } else if ready_for_draft(j) {
+            let head = text(last, "head").to_owned();
+            d = d.child(ui::wrap(format!(
+                "Push {} at {} to GitHub first. The draft targets the default branch. Nothing merges.",
+                text(j, "base_branch"),
+                head.chars().take(12).collect::<String>()
+            )));
+            let github = j["github"].as_str().map(str::to_owned);
+            if let Some(name) = &github {
+                d = d.child(ui::wrap(name.clone()));
+            } else {
+                d = d.child(self.field(t, &self.repo, 280.));
+            }
+            d = d.child(self.button(t, "job-pr", "Open one draft pull request", cx, move |p, _, cx| {
+                let repo = github.clone().unwrap_or_else(|| p.repo.read(cx).value().trim().to_owned());
+                p.request("checks", json!({"action":"job_pr","head":head,"github":repo}), cx);
+            }));
         }
         if !j["final_report"].is_null()
             && matches!(text(j, "state"), "running" | "paused")
@@ -653,9 +717,6 @@ impl Page {
             d = d.child(self.button(t, "report-pictures", label, cx, move |p, _, cx| {
                 p.pick_pictures(head.clone(), cx);
             }));
-        }
-        if !last.is_null() {
-            d = d.child(ui::wrap(format!("Whole job, {}, {}", text(last, "status"), text(last, "reason"))));
         }
         if last["status"] == "checking"
             && let Some(chat) = key(last)
@@ -668,6 +729,41 @@ impl Page {
             return d.into_any_element();
         }
         let bar = || div().flex().flex_wrap().items_center().gap(px(8.));
+        if j["plan_pending"] == true {
+            let Some(token) = j["plan_token"].as_str().map(str::to_owned) else {
+                return d.child("The master is planning. Workers wait for your approval.").into_any_element();
+            };
+            if !self.plan {
+                return d.child("Review the proposed steps below before starting workers.").into_any_element();
+            }
+            if let Some(editing) = &self.editing_plan {
+                d = d
+                    .child("Separate tasks with |. Use \\| inside a task and \\n for a line break.")
+                    .child(self.field(t, &self.tasks, 420.))
+                    .child(self.button(t, "original-plan", "Show saved plan", cx, |p, _, _| p.editing_plan = None));
+                if editing != &token {
+                    return d.child("The plan changed. Copy your edits before reopening it.").into_any_element();
+                }
+            } else {
+                let original =
+                    rows(j, "tasks").iter().map(|a| encode_step(text(a, "title"))).collect::<Vec<_>>().join(" | ");
+                let version = token.clone();
+                d = d.child(self.button(t, "edit-proposal", "Edit plan", cx, move |p, window, cx| {
+                    p.tasks.update(cx, |q, cx| q.set_value(original.clone(), window, cx));
+                    p.editing_plan = Some(version.clone());
+                }));
+            }
+            return d
+                .child(self.button(t, "approve-plan", "Approve plan", cx, move |p, _, cx| {
+                    let mut body = json!({"action":"approve_plan", "plan_token":token});
+                    if p.editing_plan.is_some() {
+                        let tasks = decode_steps(&p.tasks.read(cx).value());
+                        body["tasks"] = json!(tasks);
+                    }
+                    p.request("checks", body, cx);
+                }))
+                .into_any_element();
+        }
         d = d.child(
             bar()
                 .child(format!("Retries per worker, {}", j["retries"]))
@@ -777,6 +873,9 @@ impl Page {
                 ))
                 .text_color(t.dim),
             );
+        if let Some(reason) = w["agent_reason"].as_str() {
+            row = row.child(ui::line(reason.to_owned()).text_color(t.dim));
+        }
         if !why.is_empty() {
             row = row.child(if open { ui::wrap(why) } else { ui::line(why) }.text_color(t.ink2));
         }
@@ -809,7 +908,7 @@ impl Page {
             if !w["pr"].is_null() {
                 row = row.child(ui::wrap(text(w, "pr").to_string()));
             }
-            if !w["claim"].is_null() {
+            if !w["claim"].is_null() && self.job["combined_pr"] != true {
                 let repo = text(&self.job, "github");
                 let comment = if self.job["comments"] == true {
                     "A comment will link the pull request."
@@ -856,7 +955,12 @@ impl Page {
                         if op == "override" && (check["head"].is_null() || check["status"] == "passed") {
                             continue;
                         }
-                        if op == "pr" && (w["claim"].is_null() || check["status"] != "passed" || !w["pr"].is_null()) {
+                        if op == "pr"
+                            && (self.job["combined_pr"] == true
+                                || w["claim"].is_null()
+                                || check["status"] != "passed"
+                                || !w["pr"].is_null())
+                        {
                             continue;
                         }
                         let body =
@@ -896,6 +1000,69 @@ fn request_blocked(pending: Option<&str>, op: &str) -> bool {
         return pending == Some("stop");
     }
     pending.is_some_and(|active| !active.is_empty() || op.is_empty())
+}
+
+fn encode_step(title: &str) -> String {
+    title.replace('\\', "\\\\").replace('|', "\\|").replace('\r', "\\r").replace('\n', "\\n")
+}
+
+fn decode_steps(input: &str) -> Vec<String> {
+    let mut steps = Vec::new();
+    let mut step = String::new();
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '|' => {
+                steps.push(step.trim().to_owned());
+                step.clear();
+            }
+            '\\' => match chars.peek().copied() {
+                Some('n' | 'r' | '\\' | '|') => {
+                    step.push(match chars.next() {
+                        Some('n') => '\n',
+                        Some('r') => '\r',
+                        other => other.unwrap_or('\\'),
+                    });
+                }
+                _ => step.push(c),
+            },
+            _ => step.push(c),
+        }
+    }
+    steps.push(step.trim().to_owned());
+    steps
+}
+
+#[test]
+fn editing_keeps_pipes_and_line_breaks_in_their_tasks() {
+    let steps = ["Check A | B", "First\nSecond", r"Keep \n and \|"];
+    let draft = steps.map(encode_step).join(" | ");
+    assert_eq!(decode_steps(&draft), steps.map(str::to_owned).to_vec());
+}
+
+fn ready_for_draft(job: &Value) -> bool {
+    let workers = rows(job, "workers");
+    job["plan_pending"] == false
+        && job["job_pr"].is_null()
+        && job["state"] == "running"
+        && (job["github"].is_null() || job["combined_pr"] == true)
+        && job["final"]["status"] == "passed"
+        && job["final"]["head"].is_string()
+        && workers.iter().any(|w| w["state"] == "merged")
+        && workers.iter().all(|w| matches!(text(w, "state"), "merged" | "stopped"))
+        && rows(job, "tasks").iter().all(|task| task["status"] == "done")
+}
+
+#[test]
+fn draft_needs_finished_tasks_and_no_previous_attempt() {
+    let mut job = json!({"state":"running", "plan_pending":false, "github":"work/project",
+        "workers":[{"state":"merged"}], "tasks":[{"status":"done"}],
+        "final":{"head":"abc","status":"passed"}});
+    assert!(!ready_for_draft(&job));
+    job["combined_pr"] = json!(true);
+    assert!(ready_for_draft(&job));
+    job["job_pr"] = json!("Unconfirmed");
+    assert!(!ready_for_draft(&job));
 }
 
 fn same_pictures(job: &Value, previous: &Value) -> bool {
@@ -1068,7 +1235,13 @@ impl Render for Page {
                 body = body.child(self.controls(&t, cx)).child(self.checks(&t, cx)).child(self.button(
                     &t,
                     "job-plan",
-                    if self.plan { "Hide plan" } else { "Show plan" },
+                    if self.plan {
+                        "Hide plan"
+                    } else if job["plan_pending"] == true {
+                        "Review plan"
+                    } else {
+                        "Show plan"
+                    },
                     cx,
                     |p, _, _| p.plan = !p.plan,
                 ));

@@ -206,6 +206,7 @@ pub struct ChatPage {
     names: Option<(String, Vec<String>)>,
     listing: bool,
     reading: bool,
+    refresh_after_read: bool,
     reading_older: bool,
     transcript_generation: u64,
     stopping: bool,
@@ -294,6 +295,7 @@ impl ChatPage {
             names: None,
             listing: false,
             reading: false,
+            refresh_after_read: false,
             reading_older: false,
             transcript_generation: 0,
             stopping: false,
@@ -488,6 +490,15 @@ impl ChatPage {
     pub fn hide(&mut self) {
         self.hidden = true;
         self._tick = None;
+    }
+
+    fn show(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.hidden) {
+            self._tick = Some(Self::timer(cx));
+            // A reply already in flight may predate the whole time away.
+            self.refresh_after_read = self.reading;
+            self.read(cx);
+        }
     }
 
     /// What is in the box.
@@ -689,7 +700,7 @@ impl ChatPage {
                 if let Some(Ok(r)) = asks {
                     p.asked(r);
                 }
-                if again {
+                if std::mem::take(&mut p.refresh_after_read) || again {
                     p.read(cx);
                 }
                 cx.notify();
@@ -2402,9 +2413,8 @@ impl Render for ChatPage {
             self.hide();
             return div().p(px(16.)).child("The home changed. Close this tab and reopen the chat.").into_any_element();
         }
-        if std::mem::take(&mut self.hidden) {
-            self._tick = Some(Self::timer(cx));
-            self.read(cx);
+        if crate::wake::drawing(window) {
+            self.show(cx);
         }
         let t = Theme::get(cx);
         if self.terminal.is_some() {
@@ -2570,6 +2580,21 @@ mod tests {
         });
         cx.run_until_parked();
         p.read_with(cx, |p, _| assert!(!p.listing));
+    }
+
+    #[gpui::test]
+    fn restoring_during_a_read_requests_one_fresh_transcript(cx: &mut TestAppContext) {
+        let chat = page(true, "idle", cx);
+        chat.update(cx, |p, cx| {
+            p.typed = "draft".into();
+            p.read(cx);
+            p.hide();
+            p.show(cx);
+            assert!(p.refresh_after_read && p._tick.is_some());
+            assert_eq!(p.typed(), "draft");
+        });
+        cx.run_until_parked();
+        chat.read_with(cx, |p, _| assert!(!p.refresh_after_read && !p.reading));
     }
 
     #[gpui::test]

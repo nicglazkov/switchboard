@@ -375,19 +375,6 @@ fn handle(stream: TcpStream, reply: &dyn Fn(&str, &str, &str) -> (u16, String), 
     }
 }
 
-/// Accepts connections and never answers, like a LAN address seen from another network.
-fn black_hole() -> String {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://{}", l.local_addr().unwrap());
-    thread::spawn(move || {
-        let mut keep = Vec::new();
-        for s in l.incoming().flatten() {
-            keep.push(s);
-        }
-    });
-    base
-}
-
 const SUMMARY: &str = r#"{"five_hour":8,"seven_day":59,"sessions":24,"running":0,"cold":9,"online":3,"machines":3}"#;
 
 fn switchboard() -> (String, Arc<Mutex<Seen>>) {
@@ -408,23 +395,67 @@ fn switchboard() -> (String, Arc<Mutex<Seen>>) {
 
 #[test]
 fn falls_back_to_tailscale_when_the_lan_hangs() {
-    let lan = black_hole();
-    let (ts, _) = switchboard();
+    // Keep the LAN listener open but never reply. Time through the board request,
+    // before parsing the fixture and writing the disk cache.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let lan = format!("http://{}", listener.local_addr().unwrap());
+    let (accepted, pending) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            let _ = accepted.send(stream);
+        }
+    });
+    let sessions = String::from_utf8(fixture("api_sessions.json")).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (ts, _) = serve(move |_, path, _| {
+        tx.send((path.to_owned(), Instant::now())).unwrap();
+        match path {
+            "/api/summary" => (200, SUMMARY.into()),
+            "/api/sessions" => (200, sessions.clone()),
+            _ => (404, String::new()),
+        }
+    });
     let dir = temp_dir("fallback");
     let core = Core::new(CoreConfig {
         servers: vec![lan, ts.clone()],
         cache_dir: Some(dir.display().to_string()),
         user_agent: None,
     });
-    let t = Instant::now();
+    let start = Instant::now();
     let snap = core.refresh().unwrap();
-    assert!(t.elapsed() < Duration::from_millis(2000), "should not wait out the LAN probe: {:?}", t.elapsed());
+    let _pending = pending.recv_timeout(Duration::from_secs(5)).expect("the LAN was probed");
+    let (probe, _) = rx.try_recv().unwrap();
+    let (board, chosen) = rx.try_recv().unwrap();
+    assert_eq!((probe.as_str(), board.as_str()), ("/api/summary", "/api/sessions"));
+    assert!(chosen - start < Duration::from_millis(2000), "should not wait out the LAN probe: {:?}", chosen - start);
     assert_eq!(core.server().as_deref(), Some(ts.as_str()));
     assert_eq!(snap.machines.len(), 3);
     // the next start paints from the cache
     let cached = core.cached_snapshot().unwrap();
     assert_eq!(cached.sessions().len(), snap.sessions().len());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_cached_lan_can_go_silent_between_board_reads() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let down = Arc::new(AtomicBool::new(false));
+    let lost = down.clone();
+    let sessions = String::from_utf8(fixture("api_sessions.json")).unwrap();
+    let (lan, _) = serve(move |_, path, _| {
+        if lost.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_secs(6));
+            return (503, String::new());
+        }
+        if path == "/api/summary" { (200, SUMMARY.into()) } else { (200, sessions.clone()) }
+    });
+    let (ts, _) = switchboard();
+    let core = Core::new(CoreConfig { servers: vec![lan.clone(), ts.clone()], cache_dir: None, user_agent: None });
+    core.refresh().unwrap();
+    assert_eq!(core.server(), Some(lan));
+    down.store(true, Ordering::SeqCst);
+    core.refresh().unwrap();
+    assert_eq!(core.server(), Some(ts));
 }
 
 #[test]

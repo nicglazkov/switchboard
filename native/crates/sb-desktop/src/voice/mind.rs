@@ -14,7 +14,36 @@ pub fn normalized(s: &str) -> String {
 }
 
 pub fn stops_work(phrase: &str) -> bool {
-    matches!(phrase, "stop" | "stop working" | "cancel that")
+    matches!(
+        phrase,
+        "stop"
+            | "stop working"
+            | "cancel that"
+            | "please stop"
+            | "stop please"
+            | "stop working please"
+            | "please stop working"
+    )
+}
+
+pub fn holds_floor(phrase: &str) -> bool {
+    matches!(
+        phrase,
+        "hold on"
+            | "hold on please"
+            | "please hold on"
+            | "uh hold on"
+            | "um hold on"
+            | "wait"
+            | "one second"
+            | "give me a second"
+            | "just a second"
+            | "one moment"
+            | "uh wait"
+            | "um wait"
+            | "wait a second"
+            | "give me a moment"
+    )
 }
 
 pub fn safe(s: &str) -> bool {
@@ -28,6 +57,9 @@ pub fn safe(s: &str) -> bool {
 
 fn delay(s: &str, duration: f64) -> f64 {
     let tail = normalized(&tail(s, 120));
+    if holds_floor(&tail) {
+        return 0.8;
+    }
     let last = tail.split_whitespace().next_back().unwrap_or("");
     let complete = s.ends_with(['.', '!', '?', '。', '？', '！']);
     if tail == "well"
@@ -38,6 +70,10 @@ fn delay(s: &str, duration: f64) -> f64 {
             "i was thinking",
             "what i mean is",
             "give me a second",
+            "i mean",
+            "i meant",
+            "make that",
+            "wait while i think",
             "i guess",
             "i need",
             "i want",
@@ -84,7 +120,7 @@ fn delay(s: &str, duration: f64) -> f64 {
         3.5
     } else if duration >= 60. {
         2.5
-    } else if complete || stops_work(&tail) || tail == "hold on" {
+    } else if complete || stops_work(&tail) {
         0.8
     } else {
         1.6
@@ -205,7 +241,7 @@ impl Mind {
             self.ignored_noise = true;
             return false;
         }
-        let command = stops_work(&phrase) || phrase == "hold on";
+        let command = stops_work(&phrase) || holds_floor(&phrase);
         if !command && (playback.is_some() || now < self.until) {
             let recent = if now < self.until { self.echo.as_str() } else { "" };
             let sample = normalized(&format!("{} {}", recent, tail(playback.unwrap_or_default(), 120)));
@@ -221,9 +257,13 @@ impl Mind {
             if phrase == self.ignored {
                 return false;
             }
-            if phrase.starts_with(&format!("{} ", self.ignored)) {
+            let negated = self
+                .ignored
+                .split_whitespace()
+                .any(|word| matches!(word, "no" | "not" | "never" | "dont") || word.ends_with("n't"));
+            if !negated && phrase.starts_with(&format!("{} ", self.ignored)) {
                 let rest = phrase.strip_prefix(&self.ignored).unwrap_or_default().trim();
-                if self.ignored_noise || (!stops_work(rest) && rest != "hold on") {
+                if self.ignored_noise || (!stops_work(rest) && !holds_floor(rest)) {
                     let mut inside = false;
                     let skip = self.ignored.split_whitespace().count();
                     let start = text
@@ -560,6 +600,11 @@ mod tests {
         for (text, seconds, expected) in [
             ("Ready?", 0., 0.8),
             ("Maybe", 8., 3.5),
+            ("Make that", 1., 3.5),
+            ("I meant", 1., 3.5),
+            ("Wait while I think", 1., 3.5),
+            ("First fix the tests and", 4., 3.5),
+            ("Use red, no, I mean", 2., 3.5),
             ("Hold on", 1., 0.8),
             ("Cancel that", 1., 0.8),
             ("I want", 1., 3.5),
@@ -598,6 +643,18 @@ mod tests {
     }
 
     #[test]
+    fn ten_minute_story_survives_a_device_pause() {
+        let mut m = Mind::default();
+        m.recognize("Take your time. First part.", 0., None);
+        m.seal();
+        m.hold();
+        assert!(!m.due(600.));
+        m.recognize("Last part. I'm done.", 610., None);
+        assert!(m.due(611.));
+        assert_eq!(m.words, "Take your time. First part. Last part. I'm done.");
+    }
+
+    #[test]
     fn release_waits_for_a_final_revision_and_mute_locks_it() {
         let mut m = Mind::default();
         m.recognize("Draft", 1., None);
@@ -623,12 +680,51 @@ mod tests {
     }
 
     #[test]
+    fn walking_interruptions_leave_the_follow_up_intact() {
+        for pause in [
+            "Please hold on",
+            "Uh, hold on",
+            "Just a second",
+            "Wait",
+            "Give me a second",
+            "One second",
+            "One moment",
+            "Uh, wait",
+            "Um, wait",
+            "Hold on",
+            "Give me a moment",
+            "Wait a second",
+        ] {
+            let mut m = Mind::default();
+            assert!(!m.recognize("[noise]", 0., Some("It passed")));
+            assert!(m.recognize(pause, 1., Some("It passed")));
+            assert!(m.due(1.9));
+            assert!(holds_floor(&normalized(&m.words)));
+            assert!(!stops_work(&normalized(&m.words)));
+            m.clear();
+            assert!(m.recognize("Stop changing the theme.", 3., None));
+            assert!(!stops_work(&normalized(&m.words)));
+            assert!(!holds_floor(&normalized(&m.words)));
+        }
+    }
+
+    #[test]
+    fn negation_survives_an_echo_match() {
+        let mut m = Mind::default();
+        assert!(!m.recognize("Don't", 1., Some("Don't")));
+        assert!(m.recognize("Don't stop running tests", 1.1, None));
+        assert_eq!(m.words, "Don't stop running tests");
+    }
+
+    #[test]
     fn only_a_standalone_stop_cancels_work() {
         let mut m = Mind::default();
         assert!(!m.recognize("Mm-hm", 1., None));
         assert!(m.recognize("Stop", 2., Some("Stop here")));
         assert!(stops_work(&normalized(&m.words)));
-        for phrase in ["Stop.", "STOP WORKING", "Cancel that"] {
+        assert!(m.recognize("Stop", 2.1, None));
+        assert_eq!(m.words, "Stop");
+        for phrase in ["Stop.", "Stop working, please", "STOP WORKING", "Cancel that"] {
             assert!(stops_work(&normalized(phrase)));
         }
         for phrase in ["Hold on", "Stop after this file", "Do not stop"] {

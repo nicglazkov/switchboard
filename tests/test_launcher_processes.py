@@ -6,7 +6,7 @@ import json, os, re, shutil, signal, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 from tests.helpers import ROOT
 
-CHATS, WITH_TOOLS = 40, 5  # every fifth chat runs the switchboard MCP server too, as every real chat does
+CHATS, WITH_TOOLS = 100, 5  # every fifth chat runs the switchboard MCP server too, as every real chat does
 
 FAKE_CLAUDE = r'''#!%(python)s -IS
 import json, os, signal, subprocess, sys
@@ -61,7 +61,7 @@ class Leftovers(unittest.TestCase):
         claude.write_text(FAKE_CLAUDE % {'python': sys.executable})
         claude.chmod(0o755)
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(('SB_', 'SWITCHBOARD_', 'CLAUDE', 'SSH_', 'ANTHROPIC', 'CODEX', 'OPENAI'))}
-        self.env.update(SWITCHBOARD_HUB_URL='http://127.0.0.1:1', SWITCHBOARD_NODE_CONTROL='127.0.0.1:1',
+        self.env.update(SWITCHBOARD_NO_SCOPE='1', SWITCHBOARD_HUB_URL='http://127.0.0.1:1', SWITCHBOARD_NODE_CONTROL='127.0.0.1:1',
                         HOME=str(self.tmp / 'home'), SB_USER_HOME=str(self.tmp / 'root'), SB_HOME=str(self.tmp / 'sbhome'),
                         SB_ROOT=str(self.tmp / 'root'), SB_CLAUDE_DIR=str(self.tmp / 'home' / '.claude'),
                         SB_CLAUDE_JSON=str(self.tmp / 'home' / '.claude.json'), SB_LEFTOVERS=str(self.tmp),
@@ -126,6 +126,8 @@ class Leftovers(unittest.TestCase):
 
         def done():
             for j in jobs:
+                if j in got:
+                    continue
                 try:
                     r = json.loads((self.queue / f'{j}.result.json').read_text())
                 except (OSError, ValueError):
@@ -144,16 +146,38 @@ class Leftovers(unittest.TestCase):
         self.helper()
         p = self.launcher()
         mine, = self.start(['mine tools'])  # a chat nobody stops: it has to be there at the end
-        self.assertTrue(until(lambda: len(self.ours()) == 3), 'the launcher, the chat and its tools: what started it is gone')
-        kept = {pid for pid in self.ours() if pid != p.pid}
+
+        def is_tool(cmd):
+            return f'{self.py} mcp' in cmd
+
+        original = int((self.chats / mine).read_text())
+
+        def settled():
+            seen = self.ours()
+            return seen if original in seen and p.pid in seen and len(seen) == 3 and any(is_tool(cmd) for cmd in seen.values()) else None
+
+        seen = until(settled)
+        self.assertTrue(seen, 'the launcher, the chat and its tools: what started it is gone')
+        kept = {pid for pid in seen if pid != p.pid}
         chats = self.start([f'chat {n}' + (' tools' if n % WITH_TOOLS == 0 else '') for n in range(CHATS)])
         self.assertEqual(len(set(chats)), CHATS)
-        self.assertGreaterEqual(len(self.ours()), CHATS + CHATS // WITH_TOOLS)
+        children = {int((self.chats / bg).read_text()) for bg in chats}
+        self.assertEqual(len(children), CHATS)
+
+        def all_started():
+            seen = self.ours()
+            return (children | kept | {p.pid} <= seen.keys()
+                    and sum(is_tool(cmd) for cmd in seen.values()) == 1 + CHATS // WITH_TOOLS)
+
+        self.assertTrue(until(all_started), 'each chat and each tool process is visible')
         for bg in chats:
             self.stop(bg)
         self.assertTrue(until(lambda: set(self.ours()) == kept | {p.pid}, 60), f'left over: {self.ours()}')
         self.assertEqual(self.beat()['pid'], p.pid, 'the same process all along')
-        self.assertEqual([n for n in os.listdir(self.queue) if n.endswith(('.claimed', '.tmp', '.lock'))], [])
+
+        def leftovers():
+            return [n for n in os.listdir(self.queue) if n.endswith(('.claimed', '.tmp', '.lock'))]
+        self.assertTrue(until(lambda: not leftovers()), leftovers())
         self.py.unlink()  # uninstalled
         self.assertEqual(p.wait(timeout=20), 0)
         self.assertFalse((self.queue / '.launcher').exists())

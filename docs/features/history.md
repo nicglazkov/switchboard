@@ -1,14 +1,12 @@
 ---
-description: History lists your Claude Code and Codex chats on every computer, with search in names and in every message, filters, a summary of each chat and one click to open it again or start fresh.
+description: Find a chat by name or folder. Search messages in Claude Code and Codex chats.
 ---
 
 # History
 
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
-History lists the Claude Code and Codex chats you've had on any of your computers, newest first and grouped by day,
-including chats that have left the board, the app's main view of every chat. Use it to find an old chat and
-go back to it.
+History groups chats by day, newest first. It includes chats that have left the board. You can also open available Antigravity, OpenCode and Copilot conversations here. On a narrow desktop, the preview takes less space so you can read more of each title.
 
 ![History: every chat from every computer, with the selected chat's details on the right](../screenshots/history-light.png){ .shot }
 ![History: every chat from every computer, with the selected chat's details on the right](../screenshots/history-dark.png){ .shot }
@@ -16,6 +14,10 @@ go back to it.
 ## Shortcuts in iPhone Search
 
 Search for **Usage**, **Projects** or **Computers** to open that page. When the current chat has a known folder, search for **current folder** to open it in Files.
+
+## Page timings on iPhone
+
+Open **Settings > Page timings** to see the latest time for each action the app measured, including opening Search. Saved results count as soon as they appear. Live updates can arrive later. Quitting the app clears the times.
 
 ## How it works
 
@@ -126,8 +128,8 @@ the Default Codex account are always listed.
 
 ## Limitations
 
-- **Start fresh** and **Compact into one chat** aren't there for Codex chats yet.
-- A Codex chat has no cost, because Codex doesn't write one down.
+- **Start fresh** and **Compact into one chat** need a computer that supports them for Codex.
+- Codex does not report a price per chat. Your plan or account can still incur charges.
 - You can read a chat's messages and summary only while its computer is online. The list still shows the chat, and
   Switchboard says when the computer can't be reached.
 - **Messages** covers what you and the agent wrote, not what tools printed. It covers Claude Code and Codex chats.

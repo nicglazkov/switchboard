@@ -978,7 +978,8 @@ class AddUpTest(unittest.TestCase):
             calls.append(args)
             if len(calls) == 1:
                 entered.set()
-                release.wait(2)
+                if not release.wait(10):
+                    raise AssertionError('the first busy check was never released')
                 return {'live': False}
             return {'live': True, 'summary': 'first waiter started'}
 
@@ -988,9 +989,19 @@ class AddUpTest(unittest.TestCase):
         t1.start()
         self.assertTrue(entered.wait(2))
         t2 = threading.Thread(target=lambda: out.setdefault('b', app._waiting_busy('desk', SID, 'b', 0, 'busy')))
-        t2.start()
-        time.sleep(0.05)
-        release.set()
+        future = app._busy_checks[('desk', SID, 0, 'busy')][1]
+        joined = threading.Event()
+        result = future.result
+        def wait_for_result():
+            joined.set()
+            return result()
+
+        with mock.patch.object(future, 'result', side_effect=wait_for_result):
+            t2.start()
+            try:
+                self.assertTrue(joined.wait(2), 'the follower joined the outstanding check')
+            finally:
+                release.set()
         t1.join(2)
         t2.join(2)
         self.assertEqual(len(calls), 2)
@@ -1101,7 +1112,7 @@ class WaitRestartTest(unittest.TestCase):
         old.post('/api/job/cancel', {'job': jid}) if old.jobs[jid].get('step') == 'waiting' else None
         app = self.restart([OSError('ssh: connect to host x port 22: No route to host')], jobs=text)
         until(lambda: app.jobs[jid].get('step') == 'waiting', 'the wait')
-        time.sleep(0.05)
+        until(lambda: self.sent('busy') >= 2, 'the restarted job rechecks after the first failure')
         self.assertEqual(self.sent(), 0)
         app.post('/api/job/cancel', {'job': jid})
         self.assertIn('Cancelled', self.wait(app, jid)['error'])

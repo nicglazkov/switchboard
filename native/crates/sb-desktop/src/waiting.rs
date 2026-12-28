@@ -1859,7 +1859,7 @@ impl Waiting {
                     this.close(window, cx)
                 }
             }))
-            .w(px(W.min(win_w - 16.)))
+            .w(px((W * ui::text_scale(self.app.read(cx).settings.ui_text_scale)).min(win_w - 16.)))
             .max_h(px((win_h - 100.).clamp(200., MAX_H)))
             .flex()
             .flex_col()
@@ -1904,14 +1904,23 @@ impl Waiting {
             )
             .child(
                 div()
-                    .id("wt-list")
-                    .role(Role::List)
-                    .aria_label(title)
+                    .relative()
                     .flex_shrink(1.)
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .children(rows),
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("wt-list")
+                            .role(Role::List)
+                            .aria_label(title)
+                            .flex_shrink(1.)
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .children(rows),
+                    )
+                    .child(ui::scrollbar(&self.scroll)),
             );
         let place = gpui::anchored()
             .anchor(Anchor::TopRight)

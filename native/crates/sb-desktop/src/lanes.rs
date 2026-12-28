@@ -392,6 +392,7 @@ impl BoardView {
         if let Some(away) = c.app.away() {
             return self.away_bar(c, g, w, away).into_any_element();
         }
+        let w = w / ui::text_scale(c.app.settings.ui_text_scale);
         let note = c.app.snap.plan.note.clone();
         let (dot, text) = match &note {
             Some(n) => (
@@ -434,6 +435,7 @@ impl BoardView {
             )
             .children(act.map(|(label, k)| {
                 ui::line_btn(&t, "note-act", 30.)
+                    .aria_label(label.to_owned())
                     .flex_none()
                     .px(px(12.))
                     .text_size(ui::font(13.))
@@ -444,9 +446,9 @@ impl BoardView {
                     }))
                     .into_any_element()
             }));
-        // Give spare room to the left. When the buttons overflow, scrolling still starts at Quick chat.
+        // On a separate line, align Quick chat with the status above it.
         let controls = div()
-            .ml_auto()
+            .when(w >= 1200., |d| d.ml_auto())
             .flex_none()
             .flex()
             .items_center()

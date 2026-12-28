@@ -136,7 +136,7 @@ it under **Saved setups**.
 
 ## Start later
 
-To [start after a plan reset](scheduled-work.md#start-one-chat-after-a-plan-reset), choose a computer and check the account’s reset time. In Quick chat on iPhone, [choose a computer for attachments](files.md#files-on-iphone) even if you started with Auto.
+To [start after a plan reset](scheduled-work.md#start-one-chat-after-a-plan-reset), choose a computer and check the account’s reset time. In Quick chat on iPhone with **Auto**, you can [pick attachments first](files.md#files-on-iphone) and then choose a computer.
 
 ## Start in a folder Claude hasn't worked in
 

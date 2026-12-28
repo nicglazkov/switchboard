@@ -97,7 +97,8 @@ class BudgetLogicTest(unittest.TestCase):
             source = root / 'old'
             source.mkdir()
             (source / 'notes').write_text('unrelated')
-            report = dict(system='linux', build=41, measured=dict.fromkeys(mod.DEFAULT_LIMITS, 1))
+            old_limits = [k for k in mod.DEFAULT_LIMITS if not k.startswith('helper_20_')]
+            report = dict(system='linux', build=41, measured=dict.fromkeys(old_limits, 1))
             (source / 'linux.json').write_text(json.dumps(report))
             values = dict.fromkeys(mod.sampler.FIELDS, 1)
             for system in mod.POLICY['systems']:
@@ -269,6 +270,26 @@ class BudgetLogicTest(unittest.TestCase):
             with self.assertRaises(SystemExit) as caught:
                 self.mod.main(['--limits', str(lim), '--skip-node'])
             self.assertEqual(caught.exception.code, 2)
+
+    @unittest.skipIf(sys.platform == 'win32', 'the probe uses resource')
+    def test_slow_cold_schedule_scans_are_not_charged_to_the_warm_list(self):
+        from unittest.mock import patch
+        run = self.mod.subprocess.check_output
+
+        def slow(cmd, **kwargs):
+            # A tiny positive allowance lets one new file through per normal poll.
+            probe = cmd[-1].replace('import sb\n', 'import sb\nsb.SCHED_POLL_S = 1e-12\n')
+            return run(cmd[:-1] + [probe], **kwargs)
+
+        with tempfile.TemporaryDirectory() as td, patch.object(self.mod.subprocess, 'check_output', slow):
+            home = Path(td)
+            self.assertEqual(self.mod.measure_helper_list_child(home, self.mod.isolated_env(home), 20), (0, 0))
+
+    def test_warm_list_budgets_require_zero_opens_and_starts(self):
+        for metric in ('helper_20_transcript_reopens', 'helper_20_child_starts'):
+            self.assertEqual(self.mod.DEFAULT_LIMITS[metric], 0)
+            self.assertEqual(self.mod.check_limits({metric: 0}), [])
+            self.assertIn(metric, self.mod.check_limits({metric: 1})[0])
 
     def test_parse_ps_time_formats(self):
         self.assertAlmostEqual(self.mod.parse_ps_time('0:00.25'), 0.25, places=3)

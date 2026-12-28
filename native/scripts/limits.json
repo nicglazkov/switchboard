@@ -14,6 +14,8 @@
     "helper_rest_rss_mb": 70.0,
     "helper_rest_cpu_pct": 3.0,
     "helper_rest_list_ms": 60.0,
+    "helper_20_transcript_reopens": 0,
+    "helper_20_child_starts": 0,
     "helper_300_rss_mb": 85.0,
     "helper_300_list_ms": 140.0,
     "node_rest_rss_mb": 60.0,

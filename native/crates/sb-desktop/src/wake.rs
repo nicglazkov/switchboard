@@ -345,7 +345,7 @@ fn frames(window: &mut Window, cx: &mut App) {
                     if let Ok(mut seen) = LAST_SEEN.lock() {
                         *seen = Some((Instant::now(), gist(window)));
                     }
-                    if VIEW_LATE.swap(false, Ordering::Relaxed) {
+                    if (window.visibility().is_visible() || covered) && VIEW_LATE.swap(false, Ordering::Relaxed) {
                         log::warn!(
                             "window: a change waited seconds for a frame; drawing it by hand. {}, {says}; in front: {}; {}",
                             describe(window),
@@ -410,6 +410,15 @@ fn frames(window: &mut Window, cx: &mut App) {
         .detach();
 }
 
+/// AppKit can already see a window on a waking display before GPUI catches up.
+fn can_draw(visible: bool, native_visible: impl FnOnce() -> bool) -> bool {
+    visible || native_visible()
+}
+
+pub fn drawing(window: &Window) -> bool {
+    can_draw(window.visibility().is_visible(), || on_screen(window) || covered_in_use(window))
+}
+
 /// Nudges now and a few more times over the next seconds.
 pub fn soon(window: &mut Window, cx: &mut App) {
     nudge(window);
@@ -419,7 +428,16 @@ pub fn soon(window: &mut Window, cx: &mut App) {
             for at in AGAIN {
                 cx.background_executor().timer(Duration::from_millis(at - slept)).await;
                 slept = at;
-                if cx.update(|window, _| nudge(window)).is_err() {
+                if !cx
+                    .update(|window, _| {
+                        if !drawing(window) {
+                            return false;
+                        }
+                        nudge(window);
+                        true
+                    })
+                    .unwrap_or(false)
+                {
                     break;
                 }
             }
@@ -679,6 +697,13 @@ pub fn input_log() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_visible_window_on_either_report_keeps_drawing() {
+        assert!(can_draw(true, || panic!("no native check needed")));
+        assert!(can_draw(false, || true));
+        assert!(!can_draw(false, || false));
+    }
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)

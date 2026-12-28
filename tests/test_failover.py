@@ -131,6 +131,18 @@ class FailoverTests(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def test_rollback_preserves_newer_sections(self):
+        import json
+        path = self.cfg_dir / 'failover.json'
+        future = {'generation': 4, 'policy': [None, {'flag': False}], 'reserved': 'later'}
+        path.write_text(json.dumps(dict(future, forks=[], pending={'other': True})), encoding='utf-8')
+        self.fo.post(dict(op='setting', machine='laptop', enabled=True), origin='desktop')
+        saved = json.loads(path.read_text(encoding='utf-8'))
+        self.assertEqual({k: saved[k] for k in future}, future)
+        self.assertTrue(saved['enabled_machines']['laptop'])
+        self.assertEqual(saved['forks'], {})
+        self.assertEqual(saved['pending'], {'other': True})
+
     def test_off_by_default_and_person_only_controls(self):
         snap = {}
         self.fo.decorate(snap)

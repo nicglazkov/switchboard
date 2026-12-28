@@ -1098,6 +1098,11 @@ class BusyServerTest(unittest.TestCase):
         self.app._refresh_soon = lambda *a, **k: None
         self.fleet.poll()
 
+    def another_busy_check(self):
+        # A second poll means the worker processed the first one after the clock change.
+        before = len(self.verbs('busy'))
+        until(lambda: len(self.verbs('busy')) >= before + 2, 'two more busy checks')
+
     def working(self):
         self.busy = {'live': True, 'subagents': ['Audit', 'Logs'], 'commands': ['background command'], 'replying': False,
                      'pending': [], 'summary': '2 subagents and 1 background command are still running.'}
@@ -1236,7 +1241,7 @@ class BusyServerTest(unittest.TestCase):
         r = self.fresh(when='idle')
         self.waiting(r['job'])
         t[0] += 29 * 60
-        time.sleep(0.05)
+        self.another_busy_check()
         self.assertEqual((self.app.job('server', r['job'])['step'], self.verbs('fresh')), ('waiting', []))
         t[0] += 2 * 60
         self.assertEqual(self.wait(r['job'])['state'], 'done')
@@ -1250,7 +1255,7 @@ class BusyServerTest(unittest.TestCase):
         r = self.fresh(when='idle')
         self.assertEqual(self.waiting(r['job'])['note'], '1 background command has been running for 3 hours. It waits up to 4 hours.')
         t[0] += 3600
-        time.sleep(0.05)
+        self.another_busy_check()
         self.assertEqual(self.verbs('fresh'), [])
         t[0] += 3 * 3600 + 60
         j = self.wait(r['job'])
@@ -1266,7 +1271,7 @@ class BusyServerTest(unittest.TestCase):
         self.assertEqual(r.get('need'), 'busy')
         r = self.app.post('/api/action', {'machine': 'studio', 'sid': SID, 'verb': 'stop', 'when': 'idle'})
         self.assertEqual(self.waiting(r['job'])['step'], 'waiting')
-        time.sleep(0.05)
+        self.another_busy_check()
         self.assertEqual(self.verbs('stop'), [])
         self.app.post('/api/job/cancel', {'job': r['job']})
         self.wait(r['job'])
@@ -1292,7 +1297,7 @@ class BusyServerTest(unittest.TestCase):
         self.working()
         r = self.app.post('/api/action', {'machine': 'studio', 'sid': SID, 'verb': 'stop', 'when': 'idle'})
         self.assertTrue(r['job'].startswith('s-'))
-        time.sleep(0.05)
+        self.another_busy_check()
         self.assertEqual(self.verbs('stop'), [])
         self.busy = {'live': False}
         self.assertEqual(self.wait(r['job'])['state'], 'done')

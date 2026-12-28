@@ -1,6 +1,12 @@
 //! One conversation per app. Only this window owns the microphone.
+#[cfg(any(test, not(target_os = "macos")))]
+mod barge;
+#[cfg(windows)]
+mod communications;
 mod health;
 mod mind;
+#[cfg(any(test, windows))]
+mod pcm;
 #[cfg(any(test, not(target_os = "macos")))]
 mod route;
 use mind::{Draft, Feed, Mind, normalized, safe, tail};
@@ -221,6 +227,8 @@ struct Call {
     feed: Feed,
     queue: VecDeque<(String, bool)>, // words, whether this is a chat reply
     last_reply: String,
+    #[cfg(not(target_os = "macos"))]
+    gate: barge::Gate,
     speaking: String,
     played: String,
     output_started: bool,
@@ -267,6 +275,23 @@ struct Call {
     ask: String,
     choices: Vec<(String, String)>,
     proposal: Option<String>,
+}
+
+fn waiting_for_audio(started: bool, now: f64, next: &mut f64) -> bool {
+    if started || now < *next {
+        return false;
+    }
+    *next = now + 2.;
+    true
+}
+
+#[test]
+fn waiting_cue_stops_at_the_first_word() {
+    let mut next = 0.9;
+    assert!(!waiting_for_audio(false, 0.8, &mut next));
+    assert!(waiting_for_audio(false, 1., &mut next));
+    assert!(!waiting_for_audio(false, 1.1, &mut next));
+    assert!(!waiting_for_audio(true, 3., &mut next));
 }
 
 fn start_armed(manual: bool, held: bool, still_down: bool) -> bool {
@@ -375,11 +400,11 @@ fn board_request(proposal: Option<&str>, words: &str, choices: &[(String, String
     if choices.iter().any(|(_, say)| say == words) {
         return original.to_owned();
     }
-    if board_status(&board_request_phrase(words)) {
+    if board_status(&board_request_phrase(words)) || mind::holds_floor(&normalized(words)) {
         return original.to_owned();
     }
-    let phrase = normalized(words);
-    match phrase.strip_prefix("please ").unwrap_or(&phrase) {
+    let phrase = normalized(&board_request_phrase(words));
+    match phrase.as_str() {
         "what did it say"
         | "what did they say"
         | "say that again"
@@ -387,6 +412,24 @@ fn board_request(proposal: Option<&str>, words: &str, choices: &[(String, String
         | "read that again"
         | "repeat the last part"
         | "yes"
+        | "yeah"
+        | "yep"
+        | "yup"
+        | "nope"
+        | "ok"
+        | "huh"
+        | "go for it"
+        | "go ahead"
+        | "yeah go for it"
+        | "yeah go ahead"
+        | "sure go ahead"
+        | "yes please"
+        | "okay go ahead"
+        | "which computer"
+        | "what computer"
+        | "which chat"
+        | "what did i ask"
+        | "are you sure"
         | "sure"
         | "okay"
         | "absolutely"
@@ -394,6 +437,8 @@ fn board_request(proposal: Option<&str>, words: &str, choices: &[(String, String
         | "no"
         | "nah"
         | "mhm"
+        | "mmhm"
+        | "mmhmm"
         | "mm hm"
         | "mm hmm"
         | "uh huh" => original.to_owned(),
@@ -603,6 +648,27 @@ fn board_controls_do_not_become_messages_after_opening_a_chat() {
     assert!(!board_command("Start a chat. About another issue."));
     assert!(!board_command("“Start a chat about tests”"));
     assert!(!board_command("Explain what is running."));
+    for text in ["Stop working", "Cancel that", "Stop, please", "Please stop working"] {
+        assert!(mind::stops_work(&normalized(text)));
+        assert!(!board_command(text));
+    }
+    for line in ["Stop after this file", "Stop running tests", "Stop the animation", "Stop when it passes"] {
+        assert!(!board_command(line));
+    }
+    assert!(board_command("Stop Launch"));
+    for answer in [
+        "Uh, yeah go for it",
+        "Which computer?",
+        "Sure, go ahead",
+        "Uh, wait",
+        "Mm-hm",
+        "Mm hmm",
+        "Mmhm",
+        "Mmhmm",
+        "Uh huh",
+    ] {
+        assert_eq!(board_request(Some("Try again"), answer, &[]), "Try again");
+    }
 }
 
 // Keep these expressions in step with TalkBoard in TalkAudio.swift.
@@ -620,18 +686,43 @@ fn board_status(request: &str) -> bool {
     static STATUS: std::sync::LazyLock<regex::RegexSet> = std::sync::LazyLock::new(|| {
         regex::RegexSet::new([
             r"^(?:what|who)(?: is|'s) (?:(?:still )?(?:working|running)|busy|active|going on(?: with my chats)?|happening)$",
-            r"^(?:which chats are (?:working|busy|running)|what are my chats doing|anything running)$",
-            r"^(?:(?:which|what|any) chats? (?:need|needs|are waiting for|waiting for) me|what needs (?:me|(?:my )?attention)|who needs me|what(?: is|'s) waiting|(?:which|what) computers are online)$",
-            r"^(?:who(?: is|'s) waiting (?:on|for) me|(?:is )?anything waiting (?:on|for) me|does anyone need me|(?:are there )?any questions|what needs an answer)$",
+            r"^(?:which chats are (?:working|busy|running)|what are my chats doing|(?:is )?anything running|what are we working on)$",
+            r"^(?:(?:which|what|any) chats? (?:need|needs|are waiting for|waiting for) me|what needs (?:me|(?:my )?attention)|who needs me|what(?: is|'s) waiting(?: for me)?|(?:which|what) computers are online)$",
+            r"^(?:who(?: is|'s) waiting (?:on|for) me|(?:is )?anything waiting (?:on|for) me|does (?:anyone|anything) need me|anybody waiting on me|did anyone ask me anything|(?:are there )?any questions|what needs an answer)$",
             r"^(?:(?:(?:what|who)(?:'s| is| has| got)?|which chats(?: have| are)?|anything) (?:just )?(?:finished|done|completed)|did anything finish)$",
         ])
         .unwrap()
     });
+    STATUS.is_match(status_query(request))
+}
+
+fn status_query(request: &str) -> &str {
     let query = request.strip_prefix("tell me ").unwrap_or(request);
-    STATUS.is_match(query.strip_suffix(" right now").unwrap_or(query))
+    [" right now", " at the moment", " so far"].iter().find_map(|suffix| query.strip_suffix(*suffix)).unwrap_or(query)
+}
+
+fn board_words(text: &str) -> String {
+    let request = board_request_phrase(text);
+    if !board_status(&request) {
+        return text.to_owned();
+    }
+    match status_query(&request) {
+        "is anything running" | "what are we working on" => "what is running",
+        "does anything need me"
+        | "anybody waiting on me"
+        | "did anyone ask me anything"
+        | "what's waiting for me"
+        | "what is waiting for me" => "who needs me",
+        query => query,
+    }
+    .to_owned()
 }
 
 fn board_command(text: &str) -> bool {
+    // Once focused, a bare stop belongs to the chat, not board navigation.
+    if text.len() <= 120 && mind::stops_work(&normalized(text)) {
+        return false;
+    }
     static COMMAND: std::sync::LazyLock<regex::RegexSet> = std::sync::LazyLock::new(|| {
         regex::RegexSet::new([
             r"^(?:(?:(?:wait|no|sorry|actually|i meant|i mean)[, ]+)*(?:read )?(?:the )?(?:that one|this one|first one|second one|other one|one that asked(?: me)?(?: something)?|last (?:thing|chat) i started)$|(?:where did (?:we|i)|(?:in )?which chat did (?:we|i)|where was (?:that|the) chat|(?:find|show me|look for|search for) (?:my |the |that |a )?(?:chat|conversation)|search (?:my |the )?chats for|(?:which|what|how many) (?:of my |of the |my )?chats|go to (?:the )?chat) )",
@@ -658,6 +749,18 @@ fn board_command(text: &str) -> bool {
         "ask us ",
         "answer me ",
         "stop changing ",
+        "stop after ",
+        "stop when ",
+        "stop if ",
+        "stop before ",
+        "stop making ",
+        "stop running ",
+        "stop printing ",
+        "stop scrolling ",
+        "stop asking ",
+        "stop repeating ",
+        "stop the animation ",
+        "stop the timer ",
         "stop using ",
         "stop trying ",
         "stop editing ",
@@ -685,7 +788,31 @@ fn board_command(text: &str) -> bool {
 
 #[test]
 fn board_routes_spoken_requests_and_keeps_status_out_of_saved_words() {
+    assert_eq!(board_words("Is anything running?"), "what is running");
+    assert_eq!(board_words("Anybody waiting on me?"), "who needs me");
+    assert_eq!(board_words("What’s done so far?"), "what's done");
+    assert_eq!(board_words("Ask Launch if anything is running."), "Ask Launch if anything is running.");
     for words in [
+        "What's going on right now?",
+        "What's still running?",
+        "Who's working right now?",
+        "Is anything running?",
+        "What are we working on?",
+        "Does anything need me?",
+        "Anybody waiting on me?",
+        "Did anyone ask me anything?",
+        "What needs an answer?",
+        "What's waiting for me?",
+        "What's done?",
+        "Did anything finish?",
+        "What's finished so far?",
+        "What just finished?",
+        "Which chats are done?",
+        "Can you tell me what's running?",
+        "Could you tell me who needs me?",
+        "Hey, what's running?",
+        "Um, what needs my attention?",
+        "What's running at the moment?",
         "Um, what’s going on?",
         "What is still working?",
         "Which chats have finished?",
@@ -712,6 +839,10 @@ fn board_routes_spoken_requests_and_keeps_status_out_of_saved_words() {
         assert!(board_command(words), "{words}");
     }
     for words in [
+        "Stop working",
+        "Cancel that",
+        "Please stop",
+        "Stop, please",
         "Please tell me how to stop it",
         "Can you explain what finished?",
         "Start a chat application",
@@ -902,6 +1033,43 @@ impl Call {
         });
     }
 
+    #[cfg(not(target_os = "macos"))]
+    fn playback_event(&mut self, event: &str, time: f64) -> bool {
+        match event {
+            "J" => {
+                health::log("headset-output", "");
+                self.gate.headset = true;
+            }
+            "C" => {
+                health::log("echo-input", "");
+                self.gate.aec = true;
+            }
+            "G" => {
+                health::log("echo-output", "");
+                self.gate.matched = true;
+            }
+            "V" | "Y" | "N" => {
+                if self.speaking.is_empty() {
+                    return event == "N";
+                }
+                self.gate.level(event == "Y", time);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn end_playback(&mut self, audio: &mut Audio) {
+        if self.mic && self.gate.live() {
+            self.gate.ended(&self.speaking, self.clock.elapsed().as_secs_f64());
+        }
+        // Retire a possibly contaminated decoder, including pending finals.
+        if !self.gate.live() && self.mic {
+            self.stop_mic(audio);
+        }
+    }
+
     fn cut(&mut self, audio: &mut Audio) {
         if self.speaking.is_empty() && !self.queue.is_empty() {
             self.mind.cut_between_sentences();
@@ -912,6 +1080,8 @@ impl Call {
             return;
         }
         audio.hush();
+        #[cfg(not(target_os = "macos"))]
+        self.end_playback(audio);
         self.mind.interrupted(&self.played, self.progress);
         self.mind.echo = tail(&self.played, 120);
         self.mind.until = self.clock.elapsed().as_secs_f64() + 0.65;
@@ -936,6 +1106,10 @@ impl Call {
         health::log("opening-default-input", "");
         self.input.open(time);
         self.monitored = true;
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.gate.new_input();
+        }
         audio.start(None)?;
         self.mic = true;
         self.ready = false;
@@ -973,8 +1147,10 @@ impl Call {
 
     fn finished_speaking(&mut self, audio: &mut Audio, time: f64) {
         if !cfg!(target_os = "macos") {
-            audio.stop();
+            audio.hush();
         }
+        #[cfg(not(target_os = "macos"))]
+        self.end_playback(audio);
         self.mind.echo = tail(&self.speaking, 120);
         self.mind.until = time + 0.65;
         if !self.progress {
@@ -996,12 +1172,20 @@ impl Call {
             let time = self.clock.elapsed().as_secs_f64();
             for _ in 0..256 {
                 let Some(event) = audio.poll() else { return true };
-                if event == "V" {
+                #[cfg(not(target_os = "macos"))]
+                if self.playback_event(&event, time) {
+                    continue;
+                }
+                if event == "V" || event == "Y" {
                     self.active_until = time + 0.3;
                     self.mind.activity(time);
                 } else if event == "B" {
                     self.mind.seal();
                 } else if let Some(text) = event.strip_prefix('R') {
+                    #[cfg(not(target_os = "macos"))]
+                    if self.gate.decide(text, &self.speaking, time) != barge::Decision::Listen {
+                        continue;
+                    }
                     if self.recognize(text, time) {
                         self.dirty = true;
                     }
@@ -1013,7 +1197,7 @@ impl Call {
                     self.played = prefix.into();
                 } else if event == "D" {
                     self.finished_speaking(audio, time);
-                } else if event.starts_with(['E', 'T']) {
+                } else if event == "U" || event.starts_with(['E', 'T']) {
                     self.finish_requested = false;
                     self.mind.hold();
                     return false;
@@ -1304,6 +1488,8 @@ impl Voice {
             feed: Feed::default(),
             queue: VecDeque::new(),
             last_reply: String::new(),
+            #[cfg(not(target_os = "macos"))]
+            gate: barge::Gate::default(),
             speaking: String::new(),
             played: String::new(),
             output_started: false,
@@ -1470,12 +1656,32 @@ impl Voice {
                 health::log("input-hz-channels-kind", format);
                 continue;
             }
+            if event == "U" {
+                fault = true;
+                break;
+            }
             if let Some(code) = event.strip_prefix('T') {
                 health::log("input-error", code);
                 fault = true;
                 break;
             }
-            redraw |= event != "V" && event != "A";
+            #[cfg(not(target_os = "macos"))]
+            if c.playback_event(&event, time) {
+                continue;
+            }
+            #[cfg(not(target_os = "macos"))]
+            if let Some(text) = event.strip_prefix('Q') {
+                let decision = c.gate.preview(text, &c.speaking, time);
+                if decision != barge::Decision::Ignore {
+                    c.cut(&mut self.audio);
+                    if decision == barge::Decision::Interrupt {
+                        self.note = "I stopped speaking. Please say that again.".into();
+                    }
+                    redraw = true;
+                }
+                continue;
+            }
+            redraw |= !matches!(event.as_str(), "V" | "Y" | "A");
             if let Some(why) = event.strip_prefix('E') {
                 health::log("audio-unavailable", "");
                 self.pause(why, cx);
@@ -1496,7 +1702,7 @@ impl Voice {
                     c.started = true;
                 }
                 c.ready = true;
-            } else if event == "V" {
+            } else if event == "V" || event == "Y" {
                 if c.looking {
                     c.cancel_lookup(cx);
                 }
@@ -1521,8 +1727,25 @@ impl Voice {
             } else if event == "F" {
                 c.stop_mic(&mut self.audio);
             } else if let Some(text) = event.strip_prefix('R') {
+                #[cfg(not(target_os = "macos"))]
+                match c.gate.decide(text, &c.speaking, time) {
+                    barge::Decision::Ignore => continue,
+                    barge::Decision::Interrupt => {
+                        c.cut(&mut self.audio);
+                        self.note = "I stopped speaking. Please say that again.".into();
+                        continue;
+                    }
+                    barge::Decision::Listen => {}
+                }
                 let accepted = c.recognize(text, time);
                 if accepted {
+                    #[cfg(not(target_os = "macos"))]
+                    if c.looking {
+                        c.cancel_lookup(cx);
+                    }
+                    if self.note == "I stopped speaking. Please say that again." {
+                        self.note.clear();
+                    }
                     c.cut(&mut self.audio);
                     c.dirty = true;
                 }
@@ -1553,7 +1776,19 @@ impl Voice {
             fault = true;
         }
         if fault {
-            if !c.mic || !c.recover_input(&mut self.audio, time) {
+            #[cfg(not(target_os = "macos"))]
+            if c.gate.aec || self.audio.using_fallback() {
+                self.audio.fallback();
+                self.note = "Echo cancellation stopped. I’ll use the default microphone.".into();
+            }
+            if !cfg!(target_os = "macos") && !c.speaking.is_empty() && c.mic {
+                c.stop_mic(&mut self.audio);
+                #[cfg(not(target_os = "macos"))]
+                {
+                    c.gate.failed = true;
+                }
+                self.note = "I can’t listen during replies. Use Interrupt.".into();
+            } else if !c.mic || !c.recover_input(&mut self.audio, time) {
                 self.pause("Can’t hear the microphone. Check access and the default input, then press Resume.", cx);
                 return;
             }
@@ -1597,7 +1832,19 @@ impl Voice {
             self.note = "Speech timed out. Check the saved words before sending.".into();
             redraw = true;
         }
+        if cfg!(target_os = "macos")
+            && !c.speaking.is_empty()
+            && !c.mind.muted
+            && time >= c.active_until
+            && waiting_for_audio(c.output_started, time, &mut c.pulse)
+        {
+            self.audio.cue(WORK);
+        }
         if board && (c.sending || (c.polling && !c.mind.words.is_empty())) {
+            if c.sending && time >= c.pulse && time >= c.active_until && c.speaking.is_empty() && !c.mind.muted {
+                self.audio.cue(WORK);
+                c.pulse = time + 2.;
+            }
             if redraw {
                 cx.notify();
             }
@@ -1664,7 +1911,7 @@ impl Voice {
             } else if c.work_since.is_none() {
                 c.work_since = Some(time);
                 c.progress_at = time + 12.;
-                c.pulse = time + 1.5;
+                c.pulse = time + 0.9;
             }
             if !c.failed
                 && time >= c.active_until
@@ -1703,11 +1950,17 @@ impl Voice {
                     }
                 }
                 if !c.speaking.is_empty() {
-                    if !cfg!(target_os = "macos") {
-                        c.stop_mic(&mut self.audio);
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        c.gate.start();
+                        // Keep explicit turn-taking and unheard board prompts closed.
+                        if !c.gate.monitor(c.monitored, c.manual, board && c.ticket.is_some() && !c.watching) {
+                            c.stop_mic(&mut self.audio);
+                        }
                     }
                     c.output_started = false;
                     c.spoken_at = time;
+                    c.pulse = time + 0.9;
                     if let Err(why) = self.audio.start(Some(&c.speaking)) {
                         self.pause(why, cx);
                         return;
@@ -1870,7 +2123,7 @@ impl Voice {
         let lookup_poll = (poll && c.looking).then(|| c.ticket.clone());
         let last_voice = c.active_until;
         let body = json!({"op":"board","helper":self.app.read(cx).settings.voice_helper,"session":c.board_id,"defaults":defaults,"ticket":c.ticket,
-                          "heard":c.heard_prompt,"text":if poll { "" } else { c.mind.words.as_str() }});
+                          "heard":c.heard_prompt,"text":if poll { String::new() } else { board_words(&c.mind.words) }});
         // Send the answer, but recover the actual request if the call ends before the reply.
         if !poll {
             if !c.watching
@@ -1889,6 +2142,7 @@ impl Voice {
         c.polling = poll;
         c.sending = !poll;
         if !poll {
+            c.pulse = c.clock.elapsed().as_secs_f64() + 0.9;
             self.audio.cue(HEARD);
         }
         cx.spawn(async move |this, cx| {
@@ -2079,7 +2333,7 @@ impl Voice {
             return;
         }
         match normalized(&c.mind.words).as_str() {
-            "hold on" | "i'm done" | "okay go ahead" => {
+            phrase if mind::holds_floor(phrase) || matches!(phrase, "i'm done" | "okay go ahead") => {
                 c.mind.clear();
                 c.mind.suppressed = false;
                 self.audio.cue(YOURS);

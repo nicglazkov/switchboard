@@ -39,8 +39,8 @@ class History:
         self.recent = OrderedDict()
         self.entries = 0
 
-    def remember(self, raw, previous=None):
-        key = hashlib.sha256(raw).hexdigest()
+    def remember(self, raw, previous=None, key=None):
+        key = key or hashlib.sha256(raw).hexdigest()
         index, parts = {}, []
         literal = bytearray()
         for pos, chunk in chunks(raw):
@@ -93,9 +93,13 @@ class History:
         return self._frame(board['v'], encode(board), since)
 
     def _frame(self, version, raw, since):
+        key = hashlib.sha256(raw).hexdigest()
         with self.lock:
             previous = self.recent.get(since)
-        key, parts = self.remember(raw, previous)
+            if previous and key == since:
+                self.recent.move_to_end(key)
+                return dict(changes=1, v=version, base=key, id=key, size=len(raw), parts=[[0, len(raw)]])
+        _, parts = self.remember(raw, previous, key)
         if not previous:
             parts = [raw.decode('ascii')]
         return dict(changes=1, v=version, base=since if previous else '',

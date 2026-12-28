@@ -557,10 +557,14 @@ class AnnouncementTest(unittest.TestCase):
         lines = [p.stdout.readline(), p.stdout.readline()]
         p.kill()
         p.wait()
-        time.sleep(2)
         pid = lines[1].strip()
         self.assertTrue(pid.isdigit(), lines)
-        left = subprocess.run(['tasklist', '/FI', f'PID eq {pid}', '/NH'], capture_output=True, text=True).stdout
+        end = time.monotonic() + 10
+        while True:
+            left = subprocess.run(['tasklist', '/FI', f'PID eq {pid}', '/NH'], check=True, capture_output=True, text=True).stdout
+            if f' {pid} ' not in left or time.monotonic() >= end:
+                break
+            time.sleep(0.05)
         self.assertNotIn(f' {pid} ', left)
 
     def test_a_child_that_ignores_being_asked_is_killed(self):

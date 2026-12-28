@@ -517,7 +517,14 @@
           ]
         }
       },
-      "observed": false
+      "observed": false,
+      "optional_response_fields": {
+        "job.plan_pending": "bool",
+        "job.combined_pr": "bool",
+        "job.plan_token": "str",
+        "job.job_pr": "str",
+        "job.workers[].agent_reason": "str"
+      }
     },
     "GET /api/models": {
       "version": 1,
@@ -1490,7 +1497,9 @@
         "folder": "str",
         "machine": "str",
         "request_id": "str",
-        "base_branch": "str"
+        "base_branch": "str",
+        "review_plan": "bool",
+        "combined_pr": "bool"
       },
       "response": {
         "ok": "bool",
@@ -1528,6 +1537,11 @@
       },
       "observed": false,
       "optional_response_fields": {
+        "job.plan_pending": "bool",
+        "job.combined_pr": "bool",
+        "job.plan_token": "str",
+        "job.job_pr": "str",
+        "job.workers[].agent_reason": "str",
         "job.merge_queue[].copies": "str"
       }
     },

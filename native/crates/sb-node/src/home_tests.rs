@@ -203,8 +203,22 @@ struct Three {
     binds: (SocketAddr, SocketAddr),
 }
 
+// Each fixture starts several link endpoints. On macOS keep different homes from
+// overlapping in the same process, including the previous runtime's teardown.
+// Called on the test thread only. Workers within a test still run in parallel.
+#[cfg(target_os = "macos")]
+fn reserve_home_runtime() {
+    static HOME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    thread_local! {
+        static HELD: std::sync::MutexGuard<'static, ()> = HOME.lock().unwrap_or_else(|e| e.into_inner());
+    }
+    HELD.with(|_| {});
+}
+
 /// A home computer with something to lose, a tower that could take over, and a laptop that only watches.
 async fn three() -> Three {
+    #[cfg(target_os = "macos")]
+    reserve_home_runtime();
     let (_fake, hub) = fake_hub().await;
     let server = fake_server("hello from home").await;
     let (hd, td, ld) = (scratch("home"), scratch("tower"), scratch("laptop"));
@@ -597,7 +611,7 @@ async fn a_helper_that_was_stopped_in_a_move_finishes_it_or_calls_it_off_when_it
 }
 
 /// Never finishes starting, or stopping, the server: for a helper that is stopped while it waits for that.
-struct Never(&'static str);
+struct Never(&'static str, Arc<AtomicBool>);
 
 impl Parts for Never {
     fn present(&self) -> bool {
@@ -606,6 +620,7 @@ impl Parts for Never {
     fn run<'a>(&'a self, verb: &'a str) -> Fut<'a, Result<(), String>> {
         Box::pin(async move {
             if verb == self.0 {
+                self.1.store(true, std::sync::atomic::Ordering::SeqCst);
                 std::future::pending::<()>().await;
             }
             Ok(())
@@ -618,7 +633,8 @@ async fn an_undo_that_is_cut_off_while_the_server_starts_is_finished_and_the_key
     let t = three().await;
     t.home.shutdown().await;
     let folders = Folders { config: t.hd.clone(), state: t.hd.clone() };
-    let kit = Kit::with(folders, Arc::new(FakeMover::default()), Arc::new(Never("start")));
+    let entered = Arc::new(AtomicBool::new(false));
+    let kit = Kit::with(folders, Arc::new(FakeMover::default()), Arc::new(Never("start", entered.clone())));
     let one = computer_at(&t.hd, t.hub, t.server, t.binds.0).await.with_kit(kit);
     looking("home", &[&one, &t.tower], || is_home(&one) && reaches_home(&t.tower)).await;
     *one.kit.stop_at.lock().unwrap() = Some("stepped_down");
@@ -627,8 +643,9 @@ async fn an_undo_that_is_cut_off_while_the_server_starts_is_finished_and_the_key
     let k = one.clone();
     let undo = tokio::spawn(async move { k.home_move(home::MoveAsk::Undo).await });
     until("the note is gone", || note_why(&t.hd).is_none()).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    until("starting", || entered.load(std::sync::atomic::Ordering::SeqCst)).await;
     undo.abort();
+    assert!(undo.await.unwrap_err().is_cancelled());
     one.shutdown().await;
     // (the lock of a process that ended is gone with it)
     std::fs::remove_file(t.hd.join("home-change.lock")).unwrap();
@@ -794,6 +811,8 @@ async fn a_helper_that_starts_with_the_other_computer_gone_is_the_home_computer_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_backup_goes_on_without_its_command_and_its_recovery_code_is_not_lost() {
+    #[cfg(target_os = "macos")]
+    reserve_home_runtime();
     let (_hub, hub) = fake_hub().await;
     let server = fake_server("home").await;
     let hd = scratch("home");
@@ -914,11 +933,13 @@ async fn a_server_that_was_still_to_be_stopped_is_stopped_after_a_restart() {
     let newer = a_newer_list(&t.home, &t.hd);
     t.home.shutdown().await;
     let folders = Folders { config: t.hd.clone(), state: t.hd.clone() };
-    let kit = Kit::with(folders, Arc::new(FakeMover::default()), Arc::new(Never("stop")));
+    let entered = Arc::new(AtomicBool::new(false));
+    let kit = Kit::with(folders, Arc::new(FakeMover::default()), Arc::new(Never("stop", entered.clone())));
     let one = computer_at(&t.hd, t.hub, t.server, t.binds.0).await.with_kit(kit);
     looking("home", &[&one], || is_home(&one)).await;
     answers_as_home(&one, &newer);
     assert_eq!(note_why(&t.hd).as_deref(), Some("superseded"));
+    until("stopping", || entered.load(std::sync::atomic::Ordering::SeqCst)).await;
     one.shutdown().await;
     // the next one stops it, and the one after that has nothing to stop
     for said in [vec!["stop"], vec![]] {
@@ -1736,6 +1757,8 @@ async fn backup_and_removal(t: &Three) -> (PathBuf, String, Arc<Roster>) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_code_asked_for_before_a_restored_home_has_signed_does_not_put_off_its_look_for_the_old_one() {
+    #[cfg(target_os = "macos")]
+    reserve_home_runtime();
     let (_fake, hub) = fake_hub().await;
     let server = fake_server("hello from home").await;
     let (hd, nd, at) = (scratch("home"), scratch("new"), free_port().await);

@@ -75,7 +75,7 @@ class StoppedInstallTest(scripts.Installs):
             parts = self.parts(home)
             files = {line: home / f'run/ignores-{pid}' for pid, (parent, line) in parts.items() if parent not in parts}
             said = {line: f.read_text() if f.exists() else '' for line, f in files.items()}
-            if all(said.values()) or time.time() > end:
+            if (len(files) == len(self.WHAT) and all(said.values())) or time.time() > end:
                 return said
             time.sleep(0.1)
 
@@ -163,7 +163,6 @@ class StoppedInstallTest(scripts.Installs):
             if left:
                 wrong.append(f'{left} left')
             if mode == 'plain':
-                time.sleep(0.3)  # (a part just started says so itself)
                 said = self.ignored(home)
                 ran, parts = (run / 'server').read_text(), self.parts(home)
                 lines = [line for parent, line in parts.values() if parent not in parts]
@@ -221,9 +220,14 @@ class StoppedInstallTest(scripts.Installs):
                 f.seek(0)
                 return p.returncode, f.read()
 
-        def up():
+        def up(started=False):
             if mode == 'plain':
-                time.sleep(0.3)
+                if started:
+                    self.ignored(home)
+                else:
+                    end = time.monotonic() + 10
+                    while self.parts(home) and time.monotonic() < end:
+                        time.sleep(0.05)
             return [line for _, line in self.parts(home).values()] + [n for n in names if (run / n).read_text().startswith('up')]
         install = ('bash', '-c', 'echo $$ > "$FAKE_RUN/pid"; exec bash "$@"', 'x', str(self.kits[NEW] / 'scripts/install/install-server.sh'),
                    '--yes', '--no-setup', '--plain', '--service', '--hub-binary', str(self.fake / f'hub-{NEW}'))
@@ -248,7 +252,7 @@ class StoppedInstallTest(scripts.Installs):
                 wrong.append('pre-existing downloads address was changed')
             if after == 'again':
                 code, out = runs(*install, STOP_AT='')
-                if code or (share / 'app/VERSION').read_text().split()[0] != NEW or len(up()) < 3:
+                if code or (share / 'app/VERSION').read_text().split()[0] != NEW or len(up(started=True)) < 3:
                     wrong.append(f'again: {code}, {up()}, {out[-300:]}')
             return steps, wrong
         finally:

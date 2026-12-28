@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import traceback
+import weakref
 from pathlib import Path
 
 GUARD_CTX = 150_000
@@ -81,6 +82,8 @@ def log_once(key, msg, every=3600):
         if isinstance(last, (int, float)) and 0 <= now - last < every:
             return
         d = {k: v for k, v in d.items() if isinstance(v, (int, float)) and now - v < 7 * 86400}
+        if len(d) >= 2048:
+            d = dict(sorted(d.items(), key=lambda pair: pair[1])[-2047:])
         d[key] = now
         p.parent.mkdir(parents=True, exist_ok=True)
         _jput(p, d)
@@ -2198,14 +2201,14 @@ def _tool_line(name, inp):
     return f'{name}()'
 
 
-def waiting_tail(path, mtime=None):
+def waiting_tail(path, mtime=None, sample=None):
     """The end of what a chat waiting on the user shows: Claude's last words and the tool call it wants to run, as
     at most TAIL_LINES lines of TAIL_WIDTH characters. Read from the end of the transcript only, and remembered
     until the transcript changes."""
     key = str(path)
     if mtime is not None and _tail_cache.get(key, (None,))[0] == mtime:
         return _tail_cache[key][1]
-    raw, lines = _tail_lines(path, TAIL_READ)
+    raw, lines = sample if sample is not None else _tail_lines(path, TAIL_READ)
     if not raw:
         return []  # a temporary read failure must not hide the question until another write
     blocks = []
@@ -2236,8 +2239,8 @@ def waiting_tail(path, mtime=None):
             out.append('⏺ ' + _tool_line(str(b.get('name') or 'Tool'), b.get('input')))
     out = [x if len(x) <= TAIL_WIDTH else x[:TAIL_WIDTH - 1] + '\u2026' for x in out[-TAIL_LINES:]]
     if mtime is not None:
-        if len(_tail_cache) > 64:
-            _tail_cache.clear()
+        if key not in _tail_cache and len(_tail_cache) >= 64:
+            _tail_cache.pop(next(iter(_tail_cache)), None)
         _tail_cache[key] = (mtime, out)
     return out
 
@@ -5878,7 +5881,7 @@ def rpc_gate(verb, req, now, get_agents):
     if acp_need(sid):
         a = {'kind': 'background', 'status': 'busy' if acp_busy(sid) else 'idle'}
     else:
-        a = _agent_for(sid, sure_agents(get_agents())) or {}
+        a = _agent_for(sid, sure_agents(get_agents(), sid)) or {}
     opens = gate_opens(now, sid, busy)
     if verb == 'asks' and busy and not opens and a.get('status') in ('busy', 'waiting'):
         raise RpcError(GATE_BUSY)
@@ -5899,7 +5902,7 @@ def rpc_gate(verb, req, now, get_agents):
         try:
             gate_answer(opens[0], {'sid': sid, 'id': opens[0]['id'], 'choice': 'interrupt', 'by': req.get('by')}, now, get_agents)
             end = time.time() + GATE_SURE
-            while (_agent_for(sid, sure_agents(get_agents())) or {}).get('status') in ('busy', 'waiting'):
+            while (_agent_for(sid, sure_agents(get_agents(), sid)) or {}).get('status') in ('busy', 'waiting'):
                 if time.time() >= end:
                     raise RpcError('It still runs.')
                 time.sleep(GATE_TICK)
@@ -5932,7 +5935,7 @@ class CfgChanged(RpcError, OSError):
         super().__init__(f'Claude Code was changing {Path(p).name} at the same moment, so nothing was written. Try again.')
 
 
-_cfg_seen = {}  # (file, thread): how the file looked when that thread read it
+_cfg_seen = threading.local()  # release unread signatures when the request thread exits
 
 
 def _cfg_sig(p):
@@ -5958,7 +5961,7 @@ def cfg_read(p):
         text = _read_busy(p) if sig is not None else None
         if _cfg_sig(p) == sig:
             break
-    _cfg_seen[str(p), threading.get_ident()] = sig
+    _cfg_seen.__dict__[str(p)] = sig
     return json.loads(text) if text is not None else {}
 
 
@@ -5979,7 +5982,7 @@ def cfg_write(p, data):
             _to_disk(f)  # Claude Code's own settings: never left as zeros by a power cut
         if not IS_WIN:
             os.chmod(tmp, mode)
-        seen = _cfg_seen.pop((str(p), threading.get_ident()), _cfg_seen)  # this thread's own reading, taken once
+        seen = _cfg_seen.__dict__.pop(str(p), _cfg_seen)  # this thread's own reading, taken once
         if seen is not _cfg_seen and _cfg_sig(p) != seen:  # as late as it can be asked
             raise CfgChanged(p)
         _swap(tmp, real)
@@ -7363,7 +7366,7 @@ def end_bg(bg_id):
     except Exception:
         ags = claude_agents()
         a = next((a for a in ags if a.get('id') == bg_id), None)
-        if not agents_known(ags) or (a and a.get('status') != 'stopped'):
+        if (not a and not agents_known(ags)) or (a and a.get('status') != 'stopped'):
             raise RpcError('Claude Code could not confirm it stopped.') from None
 
 
@@ -7413,18 +7416,48 @@ def _sched_live(c):
     return c.get('made', 0) > c.get('gone', 0)
 
 
-def _sched_keep(p, key, new):
-    """Write one transcript's counts down. What a check wrote meanwhile (done, checked) is kept."""
+def _sched_keep(p, updates, live=()):
+    """Merge all changed counts under one claim. Keep checks made by another reader."""
     def change(d):
         d = {k: v for k, v in d.items() if isinstance(v, dict)}
+        for key, new in updates.items():
+            row = d.pop(key, {})
+            row.pop('stamp', None)
+            row.update({k: new[k] for k in ('made', 'gone', 'at', 'mark', 'stamp', 'settled') if k in new})
+            d[key] = row
         if len(d) > SCHED_KEEP:
-            d = {k: v for k, v in d.items() if os.path.exists(k)}
-        d[key] = dict(d.get(key) or {}, **{k: new[k] for k in ('made', 'gone', 'at', 'mark') if k in new})
+            # An evicted scan starts from byte zero. Keep the daily check receipts.
+            now = time.time()
+            spare = [k for k, v in d.items() if k not in live and (
+                not isinstance(v.get('checked'), dict) or not isinstance(v['checked'].get('at'), (int, float))
+                or not 0 <= now - v['checked']['at'] < CHECK_KEEP)]
+            for key in spare[:len(d) - SCHED_KEEP]:
+                del d[key]
         return d
     try:
         locked_update(p, change)
     except OSError:
         pass
+
+
+def _file_stamp(st):
+    return [st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size]
+
+
+def _live_stamp(path, st):
+    stamp = _file_stamp(st)
+    if os.name == 'nt':
+        # st_ctime on Windows is creation time. FILE_BASIC_INFO also has a change time.
+        import ctypes
+        import msvcrt
+        info = (ctypes.c_longlong * 5)()
+        with open(path, 'rb') as f:
+            handle = ctypes.c_void_p(msvcrt.get_osfhandle(f.fileno()))
+            query = ctypes.windll.kernel32.GetFileInformationByHandleEx
+            if not query(handle, 0, ctypes.byref(info), ctypes.sizeof(info)) or not info[3]:
+                return None
+        stamp[2] = info[3]
+    return stamp
 
 
 def has_schedule(path, cache=None):
@@ -7438,13 +7471,29 @@ def has_schedule(path, cache=None):
     key = str(path)
     old = kept.get(key)
     try:
-        new = _sched_scan(path, old)
+        # Only a board poll may reuse a scan. A stop always checks the bytes again.
+        stamp = _live_stamp(path, Path(path).stat())
+        prev = old.get('stamp') if isinstance(old, dict) else None
+        same = stamp is not None and prev == stamp
+        if cache is not None and same and old.get('settled') is True and old.get('at') == stamp[-1]:
+            return _sched_live(old)
+        # A replacement can share the last line with its predecessor. Only resume
+        # a growing file of the same identity during a board poll.
+        grew = (stamp is not None and isinstance(prev, list) and len(prev) == len(stamp) and prev[:2] == stamp[:2]
+                and isinstance(prev[-1], int) and prev[-1] < stamp[-1])
+        new = _sched_scan(path, old if cache is not None and grew else None)
+        if _live_stamp(path, Path(path).stat()) != stamp:
+            return True  # do not publish a cursor across a concurrent rewrite
+        new['stamp'] = stamp
+        # Two quick writes can carry the same time. Trust a stamp only once the file has been left alone.
+        # (abs: a date in the future comes from a clock that was off, and the next write gets another one.)
+        new['settled'] = abs(time.time() - Path(path).stat().st_mtime) > 2
     except OSError:
         return True
     if new != old:
         kept[key] = new
         if cache is None:
-            _sched_keep(p, key, new)
+            _sched_keep(p, {key: new})
     return _sched_live(new)
 
 
@@ -8861,11 +8910,11 @@ def cancel_card(req):
     return {'ok': True}
 
 
-def session_ask(sid, f, mtime, short, needs, now, busy=False):
+def session_ask(sid, f, mtime, short, needs, now, busy=False, sample=None):
     """The ask card for a blocked or waiting chat's row, without waiting on anything slow: an open AskUserQuestion,
     else the cached Haiku card for its last message, else the `needs` card now while a Haiku pass starts in the background.
     A busy chat, or one written in the last ASK_QUIET seconds, starts no pass; a card shows only for the message it was made for."""
-    _, lines = _tail_lines(f, TAIL_READ)
+    _, lines = sample if sample is not None else _tail_lines(f, TAIL_READ)
     ask = question_tool_ask(lines, mtime, needs)
     if ask:
         return ask
@@ -8913,8 +8962,7 @@ def norm_agents(agents):
 
 class _NoAgents(list):
     """What claude_agents() gives when Claude Code could not be asked: empty, and not the same as "nothing runs".
-    With several accounts it holds what the accounts that did answer said, so the list still shows them; nothing
-    is stopped or cleaned up on it, since the account that did not answer may have chats running."""
+    A partial list can confirm a named chat, never the absence of a chat or process."""
 
 
 AGENTS_UNKNOWN = "Couldn't ask Claude Code on that computer what is running, so nothing was changed. Try again in a moment."
@@ -8924,10 +8972,12 @@ def agents_known(agents):
     return not isinstance(agents, _NoAgents)
 
 
-def sure_agents(agents):
+def sure_agents(agents, sid=None):
     """The list for a step that stops, hides or starts something: never a guess."""
     if not agents_known(agents):
-        raise RpcError(AGENTS_UNKNOWN)
+        rows = [a for a in agents if sid and a.get('sessionId') == sid]
+        if len(rows) != 1 or rows[0].get('status') not in ('idle', 'busy', 'waiting', 'stopped'):
+            raise RpcError(AGENTS_UNKNOWN)
     return agents
 
 
@@ -8940,11 +8990,23 @@ def _account_agents(aid):
         if rc and rc[0] != 0:
             raise ValueError(f'claude agents exited {rc[0]}')
         d = json.loads(out)  # a machine with nothing running prints []: no output at all is no answer
-        if not isinstance(d, list) or not all(isinstance(a, dict) for a in d):
+        if not isinstance(d, list):
             raise ValueError('not a list of sessions')
+        good = []
         for a in d:
+            if not isinstance(a, dict):
+                continue
+            if a.get('status') in ('idle', 'busy', 'waiting', 'stopped') and not isinstance(a.get('state'), str):
+                a.pop('state', None)
+            if not all(isinstance(a.get(k), (str, type(None))) for k in ('id', 'sessionId', 'status', 'kind', 'state')):
+                continue
+            if not (a.get('sessionId') or a.get('id')):
+                continue
             a['account'] = aid
-        return norm_agents(d)
+            good.append(a)
+        if len(good) != len(d):
+            return _NoAgents(norm_agents(good))
+        return norm_agents(good)
     except Exception as e:
         log_once('agents' if aid == ACCOUNT_DEFAULT else f'agents:{aid}', f'claude agents failed ({aid}): {e!r}'[:300], 600)
         return _NoAgents()
@@ -8995,20 +9057,35 @@ def projects_dirs():
     return [d / 'projects' for _, d, _ in account_folders()]
 
 
-def _transcripts(now, running=()):
+def _transcripts(now, running=(), stamps=None):
     """(mtime, size, path) of each transcript in the history window, newest first. A chat in `running` (chat ids) is
     there however long ago it was written to (its newest file, when only old ones are left)."""
     out, old = [], {}
-    for f in (f for d in projects_dirs() for f in d.glob('*/*.jsonl')):
-        try:
-            st = f.stat()
-        except OSError:
-            continue
-        x = (st.st_mtime, st.st_size, f)
-        if now - st.st_mtime <= LIST_DAYS * 86400:
-            out.append(x)
-        elif f.stem in running and (f.stem not in old or x[0] > old[f.stem][0]):
-            old[f.stem] = x
+    for root in projects_dirs():
+        for folder in root.glob('*'):
+            try:
+                with os.scandir(folder) as entries:
+                    for entry in entries:
+                        name = entry.name
+                        if not (name.endswith('.jsonl') or IS_WIN and name.lower().endswith('.jsonl')):
+                            continue
+                        try:
+                            st = os.stat(entry.path) if IS_WIN else entry.stat()
+                        except OSError:
+                            continue
+                        recent = now - st.st_mtime <= LIST_DAYS * 86400
+                        if not recent and name[:-6] not in running:
+                            continue
+                        f = Path(entry.path)
+                        if stamps is not None:
+                            stamps[str(f)] = _file_stamp(st)
+                        x = (st.st_mtime, st.st_size, f)
+                        if recent:
+                            out.append(x)
+                        elif f.stem not in old or x[0] > old[f.stem][0]:
+                            old[f.stem] = x
+            except OSError:
+                continue
     if old:
         recent = {f.stem for _, _, f in out}
         out += [x for sid, x in old.items() if sid not in recent]
@@ -9595,7 +9672,9 @@ def default_effort(model_id, base):
         if isinstance(v, dict) and isinstance(v.get('effortLevel'), str) and k and k in (model_id or ''):
             return v['effortLevel']
     try:
-        got = catalog_default_effort(model_id)
+        if '_catalog' in base and base['_catalog'] is None:
+            base['_catalog'] = model_catalog() or {}
+        got = catalog_default_effort(model_id, base.get('_catalog'))
     except Exception:
         got = None
     if got:
@@ -9687,17 +9766,17 @@ def spend_weight(u):
 
 
 def _spend_files(now):
-    """Every transcript written to inside the window, as (mtime, size, path, chat id): each chat's own and, under
+    """Every transcript written to inside the window, as (mtime, size, path, chat id, stamp): each chat's own and, under
     <chat id>/subagents (workflows included), its subagents'."""
     out, old = [], now - SPEND_KEEP
 
     def take(e, sid):
         try:
-            st = e.stat()
+            st = os.stat(e.path) if IS_WIN else e.stat()
         except FileNotFoundError:
             return
         if st.st_mtime >= old:
-            out.append((st.st_mtime, st.st_size, e.path, sid))
+            out.append((st.st_mtime, st.st_size, e.path, sid, _file_stamp(st)))
 
     def under(d, sid, depth):
         try:
@@ -9712,7 +9791,8 @@ def _spend_files(now):
     projects = []
     for d in projects_dirs():
         try:
-            projects += [e.path for e in os.scandir(d) if e.is_dir(follow_symlinks=False)]
+            with os.scandir(d) as it:
+                projects.extend(e.path for e in it if e.is_dir(follow_symlinks=False))
         except FileNotFoundError:
             continue
     if not projects:
@@ -9751,7 +9831,7 @@ def _spend_ids(path, first_day):
     return set(keep)
 
 
-def _spend_line(line, buckets, ids, fresh, first):
+def _spend_line(line, buckets, ids, fresh, first, path, off):
     """One transcript line that may be a reply: its weighted tokens into its bucket, unless it was counted already."""
     import hashlib
     try:
@@ -9767,12 +9847,14 @@ def _spend_line(line, buckets, ids, fresh, first):
     if w <= 0:
         return
     mid = m.get('id') or d.get('uuid')
-    if isinstance(mid, str) and mid:
-        rec = (int(ts // 86400) & 0xFFFF).to_bytes(2, 'big') + hashlib.blake2b(mid.encode('utf-8', 'replace'), digest_size=6).digest()
-        if rec in ids:
-            return  # the same reply again: its next line, or a copy in a resumed chat's file
-        ids.add(rec)
-        fresh.append(rec)
+    if not isinstance(mid, str) or not mid:
+        # Keep two identical lines distinct, but do not recount either after a touch.
+        mid = f'{path}\0{off}\0{hashlib.sha256(line).hexdigest()}'
+    rec = (int(ts // 86400) & 0xFFFF).to_bytes(2, 'big') + hashlib.blake2b(mid.encode('utf-8', 'replace'), digest_size=6).digest()
+    if rec in ids:
+        return  # the same reply again: its next line, or a copy in a resumed chat's file
+    ids.add(rec)
+    fresh.append(rec)
     b = str(int(ts // SPEND_BUCKET))
     buckets[b] = buckets.get(b, 0) + w
 
@@ -9807,7 +9889,7 @@ def _spend_read(path, off, buckets, ids, fresh, first, stop, buf=None):
                         break
                     # tool output and the person's messages are most of the file, and are never parsed
                     if buf.find(b'"usage"', a, b) >= 0 and buf.find(b'"assistant"', a, b) >= 0:
-                        _spend_line(bytes(mv[a:b]), buckets, ids, fresh, first)
+                        _spend_line(bytes(mv[a:b]), buckets, ids, fresh, first, path, off)
                     off, a = off + b + 1 - a, b + 1
                 if a == 0 and end == len(buf):
                     off, have, skipping = off + end, 0, True
@@ -9838,13 +9920,19 @@ def spend_scan(now, budget=SPEND_POLL_S, clock=time.time):
         if not ok:  # nothing kept, or kept by another version: the ids go with it, or every reply would look counted
             c = {'v': SPEND_V, 'files': {}, 'chats': {}}
             ids_file.unlink(missing_ok=True)
-        was = json.dumps(c, sort_keys=True)
+        was = c
+        c = dict(c)
         first = int((now - SPEND_KEEP) // SPEND_BUCKET)
         found = _spend_files(now)
         seen = lambda path: c['files'].get(path) if isinstance(c['files'].get(path), list) and len(c['files'][path]) == 2 else [0, 0]
-        todo = sorted(x for x in found if seen(x[2])[0] != x[1])  # oldest first: a reply belongs to the chat that made it
+        stamps = was.get('stamps') if isinstance(was.get('stamps'), dict) else {}
+        todo = sorted(x for x in found if seen(x[2])[0] != x[1] or stamps.get(x[2], x[4]) != x[4])
+        c['stamps'] = {x[2]: stamps.get(x[2], x[4]) for x in found}
         done, fresh = True, []
         if todo:
+            # Only a changed file needs a writable cursor and a copy of its chat's buckets.
+            c['files'] = dict(was['files'])
+            c['chats'] = dict(was['chats'])
             first_day = int((now - SPEND_KEEP) // 86400)
             ids, t0, buf = _spend_ids(ids_file, first_day), clock(), bytearray(SPEND_BUF)
             # The previous pass may have stopped after saving its numbers but before appending its IDs.
@@ -9855,18 +9943,25 @@ def spend_scan(now, budget=SPEND_POLL_S, clock=time.time):
                     ids.add(rec)
                     fresh.append(rec)
             stop = lambda: clock() - t0 >= budget
-            for i, (_, size, path, sid) in enumerate(todo):
+            for i, (_, size, path, sid, stamp) in enumerate(todo):
                 if i and stop():  # a pass always reads something, however little time it has
                     done = False
                     break
+                prev = stamps.get(path)
                 off = seen(path)[1]
+                if isinstance(prev, list) and len(prev) == len(stamp) and prev != stamp:
+                    if prev[:2] != stamp[:2] or not isinstance(prev[-1], int) or size <= prev[-1]:
+                        off = 0  # replaced or rewritten. Reply IDs survive a reread.
                 off = off if isinstance(off, int) and 0 <= off <= size else 0  # shorter than it was: read again (ids keep it honest)
-                buckets = c['chats'].setdefault(sid, {})
+                if c['chats'].get(sid) is was['chats'].get(sid):
+                    c['chats'][sid] = dict(was['chats'].get(sid) or {})
+                buckets = c['chats'][sid]
                 try:
                     off, cut = _spend_read(path, off, buckets, ids, fresh, first, stop, buf)
                 except OSError:
                     done = False
                     continue  # gone or unreadable this instant: the next pass tries again
+                c['stamps'][path] = stamp
                 c['files'][path] = [-1 if cut else size, off]
                 if cut:
                     done = False
@@ -9882,7 +9977,7 @@ def spend_scan(now, budget=SPEND_POLL_S, clock=time.time):
         c['chats'] = chats
         if fresh:
             c['pending_ids'] = b''.join(fresh).hex()
-        if json.dumps(c, sort_keys=True) != was:
+        if c != was:
             try:
                 _jput(file, c)
                 if fresh:
@@ -10062,6 +10157,23 @@ def _list_readable(now, agents, replaced_out, procs):
         return out
 
 
+def _board_turn(path, meta):
+    """Only the board hint is reusable. A failed read or a concurrent write gets another look next time."""
+    try:
+        st = path.stat()
+        stamp = _live_stamp(path, st)
+        if stamp and meta.get('turn_stamp') == stamp and 'board_turn' in meta:
+            return meta['board_turn']
+    except OSError:
+        stamp = None
+    raw, lines = _tail_lines(path, TAIL_READ)
+    result = _turn_open(lines, None, board=True)
+    if (raw and stamp and meta.get('mtime') == st.st_mtime and meta.get('size') == st.st_size
+            and len(raw) == min(st.st_size, TAIL_READ)):
+        meta.update(turn_stamp=stamp, board_turn=result)
+    return result
+
+
 def _list_sessions(now, agents, replaced_out, procs, skip, at):
     root = look_root()
     state_dir = paths()['state']
@@ -10079,7 +10191,8 @@ def _list_sessions(now, agents, replaced_out, procs, skip, at):
     pending_names = _jdict(state_dir / 'names_pending.json')
     by_sid = {a.get('sessionId'): a for a in agents if a.get('sessionId')}
     running = _running_sids(agents, state_dir, now)
-    files = _transcripts(now, running)
+    stamps = {}
+    files = _transcripts(now, running, stamps)
     unwritten = _unwritten(agents, running, {f.stem for _, _, f in files}, now)
     bare = {str(f) for _, _, f in unwritten}
     new_idx, rows = {}, []
@@ -10093,11 +10206,12 @@ def _list_sessions(now, agents, replaced_out, procs, skip, at):
         c = idx.get(key)
         if key in bare:
             c = {'cwd': by_sid[sid].get('cwd'), 'first_ts': mtime}
-        elif not isinstance(c, dict) or c.get('mtime') != mtime or c.get('size') != size or c.get('v') != META_V:
+        elif not isinstance(c, dict) or c.get('stamp') != stamps[key] or c.get('v') != META_V:
             if sid in skip and skip[sid]:  # its head or tail could not be read: left out until the file changes
                 c = {'bad': True, 'mtime': mtime, 'size': size, 'v': META_V}
             else:
                 c = dict(session_meta(f), mtime=mtime, size=size, v=META_V)
+            c['stamp'] = stamps[key]
         at['meta'] = False
         if key not in bare:
             new_idx[key] = c
@@ -10136,6 +10250,15 @@ def _list_sessions(now, agents, replaced_out, procs, skip, at):
     show, gone = supersede(rows, marks)
     over = {id(r) for r in [r for r in show if not r['running']][LIST_MAX:]}
     show = [r for r in show if id(r) not in over]
+    for r in show:
+        if r['a'].get('status') == 'busy' or r['a'].get('state') == 'running':
+            at['sid'] = r['sid']
+            # Keep the old index intact for the comparison below.
+            meta = dict(r['c'])
+            r['turn_open'] = _board_turn(r['f'], meta)
+            if str(r['f']) not in bare:
+                new_idx[str(r['f'])] = meta
+    at['sid'] = None
     try:
         if new_idx != idx:
             _jput(state_dir / 'index.json', new_idx)
@@ -10160,6 +10283,7 @@ def _list_sessions(now, agents, replaced_out, procs, skip, at):
     except Exception:
         log(f'flags failed: {traceback.format_exc(limit=2)}')
         launched, base = {}, {'effort': 'high', 'model': 'opus', 'perm': 'default'}
+    base = dict(base, _catalog=None)  # one catalog lookup per account for this pass
     condensed = _jdict(state_dir / 'condensed.json')
     cond_before = dict(condensed)
     cond_spent = 0.0  # after an update every row is uncounted at once: a poll counts for a few seconds, the next go on
@@ -10174,21 +10298,19 @@ def _list_sessions(now, agents, replaced_out, procs, skip, at):
         if aid not in per_acct:
             with as_account(aid):
                 try:
-                    b = machine_defaults()
+                    b = dict(machine_defaults(), _catalog=None)
                 except Exception:
                     b = base
                 per_acct[aid] = (b, _jdict(claude_json_path(aid)) if cu_cj is not None else None)
         return per_acct[aid]
     sched = _jdict(state_dir / SCHED_FILE)  # scheduled tasks counted per transcript, read on from where it ended
-    sched_before, sched_spent = dict(sched), 0.0
+    sched_before, sched_spent, sched_live = dict(sched), 0.0, set()
     for r in show:
         sid, f, c, a, active = r['sid'], r['f'], r['c'], r['a'], r['active']
         if sid in getattr(_job_poll, 'wanted', ()):
             _job_poll.files[sid] = f
         at['sid'] = sid
-        turn_open = None  # only read where Claude Code's own word is in doubt: the server trusts status otherwise
-        if a.get('status') == 'busy' or a.get('state') == 'running':
-            turn_open = _turn_open(_tail_lines(f, TAIL_READ)[1], None, board=True)
+        turn_open = r.get('turn_open')
         if a.get('kind') == 'interactive' and a.get('status') == 'busy' and turn_open is False:
             # Claude Code says busy while a terminal chat's background shells run, though its turn is over (kept for
             # servers that read status alone; newer ones decide from turn_open)
@@ -10254,17 +10376,22 @@ def _list_sessions(now, agents, replaced_out, procs, skip, at):
             proc = (procs or {}).get(a.get('pid')) if isinstance(a.get('pid'), int) else None
             if proc:
                 s['mb'] = codex_mb(a['pid'], procs) or int(proc['mb'])  # what stopping it gives back: its tool servers go with it
-            if str(f) not in bare and (str(f) in sched or sched_spent < SCHED_POLL_S):  # a transcript never read before is read whole, once
+            sched_live.add(str(f))
+            cold = str(f) not in sched
+            if str(f) not in bare and (not cold or sched_spent < SCHED_POLL_S):
                 t_sched = time.time()
                 try:
                     if has_schedule(f, sched):
                         s['sched'] = True  # it is left running for its task, and looked at once a day (sched_check)
                 except Exception:
                     log(f'sched failed: {traceback.format_exc(limit=2)}')
-                sched_spent += time.time() - t_sched
+                if cold:
+                    sched_spent += time.time() - t_sched
+        sample = None
         if a.get('status') == 'waiting':  # what it is waiting on, for a glance without opening the terminal
             try:
-                s['tail'] = waiting_tail(f, r['mtime']) or None
+                sample = _tail_lines(f, TAIL_READ)
+                s['tail'] = waiting_tail(f, sample=sample) or None
             except Exception:
                 log(f'tail failed: {traceback.format_exc(limit=2)}')
         if a.get('state') == 'blocked' or a.get('status') == 'waiting':
@@ -10274,7 +10401,8 @@ def _list_sessions(now, agents, replaced_out, procs, skip, at):
             except Exception:
                 log(f'asks failed: {traceback.format_exc(limit=2)}')
             try:
-                s['ask'] = session_ask(sid, f, r['mtime'], a.get('id'), s.get('needs'), now, busy=a.get('status') == 'busy')
+                s['ask'] = session_ask(sid, f, r['mtime'], a.get('id'), s.get('needs'), now,
+                                       busy=a.get('status') == 'busy', sample=sample if sample and sample[0] else None)
             except Exception:
                 log(f'ask failed: {traceback.format_exc(limit=2)}')
         if r.get('repeats'):
@@ -10287,8 +10415,9 @@ def _list_sessions(now, agents, replaced_out, procs, skip, at):
             _jput(state_dir / TTL_FILE, {k: v for k, v in ttls.items() if k in keep})
         except OSError:
             pass
-    for k in [k for k, v in sched.items() if v != sched_before.get(k)]:
-        _sched_keep(state_dir / SCHED_FILE, k, sched[k])
+    scans = {k: v for k, v in sched.items() if v != sched_before.get(k)}
+    if scans:
+        _sched_keep(state_dir / SCHED_FILE, scans, sched_live)
     if condensed != cond_before:
         try:
             keep = {str(r['f']) for r in show}
@@ -11262,7 +11391,8 @@ def _place(kind, name, path, folder, icon=None):
         if not p.is_dir():
             st = 'missing'
         else:
-            next(iter(os.scandir(p)), None)
+            with os.scandir(p) as it:
+                next(it, None)
     except PermissionError:
         st = 'privacy'
     except OSError:
@@ -11822,19 +11952,28 @@ def rpc(req, now, agents=None):
             known = agents_known(ags)
             failures = []
             requested = req.get('master_counters')
+            up = _list_field('uptime', uptime_s)
             files = {}
             _job_poll.files = files
             _job_poll.wanted = {k for k in requested if isinstance(k, str)} if isinstance(requested, list) else set()
             try:
-                sessions = agent_rows(now, ags, replaced, procs, uptime_s(), include_acp=True, prune=True, failures=failures)
+                sessions = agent_rows(now, ags, replaced, procs, up, include_acp=True, prune=True, failures=failures)
             finally:
                 del _job_poll.files, _job_poll.wanted
             known = known and not failures
+            if failures and not sessions:
+                # A failed poll keeps the last readable list on the server.
+                return {'ok': False, 'error': 'Could not read the chat list. Showing the last known chats.'}
             try:
                 handover_rows(sessions + replaced)
             except Exception:
                 log(f'handover links failed: {traceback.format_exc(limit=2)}')
+            count = len(sessions)
             sessions, replaced = _only_sendable(sessions), _only_sendable(replaced)
+            if len(sessions) != count:
+                known = False
+                if not sessions:
+                    return {'ok': False, 'error': 'Could not read the chat list. Showing the last known chats.'}
             try:
                 _job_usage(files, sessions + replaced)
             except Exception:
@@ -11875,7 +12014,7 @@ def rpc(req, now, agents=None):
                     **_list_changes(sessions, req.get('known_sessions')), 'setup': setup,
                     'replaced': replaced, 'limits': _list_field('limits', lambda: latest_limits(now)),
                     'account': _list_field('account', account_view), 'now': now,
-                    'agents_ok': known,  # False: Claude Code could not be asked, so no row says what runs
+                    'agents_ok': known,  # A partial inventory cannot confirm that a chat stopped.
                     'clock': now + (time.time() - t0),  # as it answers: the server converts this machine's times with it
                     'launcher': {'alive': None} if IS_WIN else _list_field('launcher', lambda: launcher_status(now), {'alive': None}),
                     'mem': _list_field('mem', lambda: with_free(mem_or_none(ags, procs), sessions)) if known else None,
@@ -11886,7 +12025,7 @@ def rpc(req, now, agents=None):
                                  'codex': _list_field('codex_version', codex_version)},
                     'models': models_or_none(), 'root_suggest': root_suggest() if root_set is False else None,
                     **acp_or_nothing(now), **setup_or_nothing(now, claude_now),
-                    'compact': compact_or_none(), 'spend': spend, 'up': _list_field('uptime', uptime_s),
+                    'compact': compact_or_none(), 'spend': spend, 'up': up,
                     'accounts': _list_field('accounts', lambda: accounts_wire(now), []),
                     **({'awake_state': awake} if awake else {})}
         if verb == 'folders':
@@ -11997,7 +12136,7 @@ def rpc(req, now, agents=None):
             return dict(b, ok=True, **word)
         if verb in ('stop', 'dismiss'):
             sid = _need_sid(req)
-            agents = sure_agents(get_agents())  # not known: nothing is hidden or stopped on a guess
+            agents = sure_agents(get_agents(), sid)  # not known: nothing is hidden or stopped on a guess
             a = _agent_for(sid, agents)
             note = None
             if verb == 'stop' and req.get('if_idle'):  # nobody asked for this stop: it happens only if it costs nothing
@@ -12014,7 +12153,7 @@ def rpc(req, now, agents=None):
                     err.retry_s = plan.get('retry_s')  # a check that is made once a day: not to be asked again sooner
                     raise err
                 # the checks took a moment: the list is read once more, so a message that came in meanwhile is not cut off
-                a = _agent_for(sid, sure_agents(get_agents()))
+                a = _agent_for(sid, sure_agents(get_agents(), sid))
                 if not (a and a.get('kind') == 'background' and run_state(a) == was):
                     raise RpcError('It is not idle.')
                 why = stop_moved(sid, a, wrote, now)
@@ -12664,7 +12803,7 @@ def rpc_jobs(verb, req, now, get_agents):
             model, effort = req.get('model') or None, req.get('effort') or None
             if not model_ok(model, account_of_path(tp)) or (effort not in (None, 'ultracode') and not effort_ok(effort)):
                 raise ValueError('unknown model or effort')
-            a = _agent_for(sid, sure_agents(get_agents())) or {}
+            a = _agent_for(sid, sure_agents(get_agents(), sid)) or {}
             if a.get('kind') == 'interactive' and a.get('status') not in (None, 'stopped'):
                 raise ValueError('This chat is open in a terminal. Close it there first, then relaunch.')
             flags = check_flags(req.get('flags'), None, claude_flags() if req.get('flags') else None,
@@ -12706,7 +12845,7 @@ def rpc_jobs(verb, req, now, get_agents):
         elif verb == 'resume' and req.get('fork') is True:  # a copy of the chat to try another way; it stays as it was
             job.update(fork=True, in_place=False, name=compose_name(topic, 'fork', name_stamp(now)))
         elif verb == 'resume':
-            a = _agent_for(sid, sure_agents(get_agents())) or {}
+            a = _agent_for(sid, sure_agents(get_agents(), sid)) or {}
             job['in_place'] = a.get('kind') == 'background' and a.get('status') == 'stopped'
         if verb == 'fresh':
             with as_account(job['account']):
@@ -13548,7 +13687,7 @@ def chat_scope(kind, run=None):
 
 
 def scoped_launch(kind, argv):
-    if sys.platform != 'linux' or not Path('/run/user', str(os.getuid()), 'bus').exists():
+    if sys.platform != 'linux' or os.environ.get('SWITCHBOARD_NO_SCOPE') or not Path('/run/user', str(os.getuid()), 'bus').exists():
         return argv
     return [sys.executable, str(Path(__file__).resolve()), 'scope-exec', kind] + argv
 
@@ -13641,22 +13780,27 @@ def _seed(text, held_hint, now):
     return sid, hp
 
 
-def wait_live(bg_id, wait=25, sleep=time.sleep, unsure=60):
+def wait_live(bg_id, wait=25, sleep=time.sleep, unsure=60, ready=None):
     """'ready' once the background worker has a pid. Claude's cold-start path (no warm spare yet) can leave a
     worker registered but never started; the daemon kills it about two minutes later. 'stuck' only when the last list
     could be read. While it can't be, this waits `unsure` seconds more (one slow answer takes 20), then 'unknown'."""
     deadline = time.time() + wait
+    first = True
     while True:
         ags = claude_agents()
         a = next((a for a in ags if a.get('id') == bg_id), None)
         if a and (a.get('pid') or a.get('status') in ('idle', 'busy')):
+            if ready is not None:
+                ready.update(a)
             return 'ready'
         if a and a.get('state') == 'failed':
             return 'failed'
         known = agents_known(ags) or a is not None  # its row is there: its own account did answer
         if time.time() >= deadline + (0 if known else unsure):
             return 'stuck' if known else 'unknown'
-        sleep(1)
+        # A registered worker can get its pid just after the first list.
+        sleep(0.1 if first and a else 1)
+        first = False
 
 
 class _Turn:
@@ -13763,7 +13907,7 @@ def _do_job(job, runner, find_url, make_handoff, now, live, progress, turn, slot
         # `claude --bg --resume` on a running chat starts a copy every time.
         turn.take()  # include the check in the same turn as the launch
         ags = claude_agents()
-        if not agents_known(ags):  # it may be running: a second copy is worse than trying again
+        if not agents_known(ags) and not _agent_for(job['sid'], ags):  # it may be running: a second copy is worse than trying again
             return {'state': 'error', 'error': AGENTS_UNKNOWN}
         a = _agent_for(job['sid'], ags)
         if a and a.get('kind') == 'background' and a.get('id') and a.get('status') not in (None, 'stopped'):
@@ -13798,7 +13942,7 @@ def _do_job(job, runner, find_url, make_handoff, now, live, progress, turn, slot
     if verb == 'handoff':
         if job.get('close'):
             ags = claude_agents()
-            if not agents_known(ags):
+            if not agents_known(ags) and not _agent_for(job['sid'], ags):
                 return {'state': 'error', 'handoff': True, 'error': 'The summary is written, but the chat was not closed: '
                         "couldn't ask Claude Code what is running. Stop it from the list."}
             a = _agent_for(job['sid'], ags)
@@ -13825,7 +13969,7 @@ def _do_job(job, runner, find_url, make_handoff, now, live, progress, turn, slot
         carried = soft_flags(c.get('flags'))
         launch.update({k: c[k] for k in CARRY_KEYS if k in c}, flags=list(carried))
     if job.get('message'):  # looked at again right before: it may have started or asked something since
-        message_ok(_agent_for(job['sid'], sure_agents(claude_agents())) or {}, job.get('cut'), job.get('wait_awake'))
+        message_ok(_agent_for(job['sid'], sure_agents(claude_agents(), job['sid'])) or {}, job.get('cut'), job.get('wait_awake'))
         still_at_limit(job['transcript'], job.get('still'))
     if job.get('relaunch') and job.get('stop'):  # the running copy ends first, so the chat is never open twice
         try:
@@ -13943,7 +14087,9 @@ def _do_job(job, runner, find_url, make_handoff, now, live, progress, turn, slot
             if 'not trusted' in msg and _is_home(cwd):
                 msg = 'Claude only reopens a home-folder chat in a terminal. Start fresh carries it into a new chat instead.'
             return {'state': 'error', 'error': msg}
-        health = live(bg)
+        # The readiness check already lists every account. Reuse only this attempt's matching row.
+        ready = {}
+        health = wait_live(bg, ready=ready) if live is wait_live else live(bg)
         if health == 'ready':
             break
         log(f'job {job.get("id")}: {bg} {health} on attempt {attempt}')
@@ -13963,7 +14109,7 @@ def _do_job(job, runner, find_url, make_handoff, now, live, progress, turn, slot
             seed_put_back(m.group(1))
     else:
         return {'state': 'error', 'error': 'Claude started the chat, but it never came up. Try again in a minute.'}
-    new_sid = bg_session_id(bg)
+    new_sid = ready.get('sessionId') or bg_session_id(bg)
     if progress:
         try:
             progress({'bg_id': bg, 'sid': new_sid, 'account': job.get('account'), 'cwd': cwd})
@@ -13986,7 +14132,7 @@ def _do_job(job, runner, find_url, make_handoff, now, live, progress, turn, slot
         held_clear(job['sid'])
         pending_discard_session(job['sid'])
         try:  # an idle background original is stopped, so it cannot be picked by mistake in the Claude app
-            a = _agent_for(job['sid'], sure_agents(claude_agents()))
+            a = _agent_for(job['sid'], sure_agents(claude_agents(), job['sid']))
             if a and a.get('kind') == 'background' and a.get('status') == 'idle' and a.get('id'):
                 end_bg(a['id'])
         except Exception as e:
@@ -14944,6 +15090,8 @@ def find_orphans(agents, procs=None, roster=None, cmdlines=None, envs=None, loos
         if not IS_WIN and p.get('tty') not in ('??', '?', '-', ''):
             continue  # still has a terminal
         cands.append(pid)
+    if not cands:
+        return []
     kids = {}
     for pid, p in procs.items():
         kids.setdefault(p['ppid'], []).append(pid)
@@ -14956,8 +15104,6 @@ def find_orphans(agents, procs=None, roster=None, cmdlines=None, envs=None, loos
                 cands.append(k)
                 top[k] = top[up]
                 stack.append(k)
-    if not cands:
-        return []
     loose = set(loose or ())
     args = cmdlines(cands) if cmdlines else _cmdlines(cands, loose)
 
@@ -14996,7 +15142,7 @@ def claude_mem(agents, procs=None):
     """What the list reply says about memory: claude's total, its process count, and its orphans."""
     procs = procs if procs is not None else claude_procs()
     mine = [p for p in procs.values() if is_claude_cli(p['name'])]
-    orphans = find_orphans(agents, procs)
+    orphans = find_orphans(agents, procs) if mine else []
     return {'claude_mb': int(sum(p['mb'] for p in mine)), 'procs': len(mine),
             'orphans': [{k: o[k] for k in ('pid', 'mb', 'age_h', 'by', 'cmd')} for o in orphans]}
 
@@ -15556,7 +15702,8 @@ def search_files():
     out, had = {}, set()
     for d in projects_dirs():
         try:
-            folders = [e.path for e in os.scandir(d) if e.is_dir()]
+            with os.scandir(d) as it:
+                folders = [e.path for e in it if e.is_dir()]
         except OSError:
             continue
         for sub in folders:
@@ -17844,7 +17991,7 @@ def _chrome_bg_issue(sessions, current=None):
     """The newest background chat launched with Claude in Chrome decides: did Claude Code connect it? Only a chat
     signed in with a plan counts (Claude Code offers Chrome to no other), and only one this Claude Code ran: a
     miss under an older version says nothing about the one installed now."""
-    tried = [s for s in sessions if s.get('kind') == 'background' and (s.get('chrome_missing') or s.get('chrome_ok'))
+    tried = [s for s in sessions if s.get('agent') != 'codex' and s.get('kind') == 'background' and (s.get('chrome_missing') or s.get('chrome_ok'))
              and (s.get('chrome_ok') or s.get('signin') in (None, 'login'))]
     if not tried:
         return None
@@ -18197,7 +18344,7 @@ def agents_and_styles():
 AGENT_FEATURES = ('list_changes', 'keep_awake', 'places', 'setup', 'flags', 'ping', 'cleanup', 'browse', 'rename', 'summary', 'files', 'upload', 'busy', 'relaunch', 'tail', 'compact', 'mcp', 'root_dirs',
                   'library', 'budget_stop', 'tools_auto', 'computer_use', 'stop_if_idle', 'wake_check',
                   'account_usage', 'compact_at', 'projects', 'spend', 'transcript', 'subagents',
-                  'stop_notes', 'proc_by', 'sched_check', 'accounts', 'codex', 'settings_flags', 'fork', 'codex_fork', 'endpoints',
+                  'stop_notes', 'proc_by', 'sched_check', 'accounts', 'codex', 'settings_flags', 'fork', 'codex_fork', 'codex_restart_approval', 'endpoints',
                    'answer', 'any_name', 'codex_history', 'codex_fresh', 'start_id', 'search', 'changes', 'chat_evidence', 'workspace_snap', 'remote_run', 'project_prep', 'prep_copy', 'prep_accounts', 'wait_awake', 'acp_wait_awake', 'antigravity', 'agent_setup', 'options_part', 'acp_report', 'handover', 'model_once', 'move_whole', 'chat_rules', 'sub_chats', 'sleep_check', 'user_todo', 'voice_mode', 'voice_turn', 'voice_playback', 'voice_interrupt', 'master_pinned', 'master_checks', 'worker_followup', CLAUDE_ANSWERS, 'agy_answers', 'agy_asks', AGY_FREE, SUB_FREE, 'sign_in_far', 'transcript_find', 'codex_default', 'shared_files', 'share_prefs', 'prep_names', 'project_notes', 'worker_cleanup', 'voice_lookup', 'carry_guard',
                   *(('codex_windows',) if IS_WIN else ('agy_pick', AGENT_OC, AGENT_COP)))  # the server checks before it uses one. (agy_pick: a model for an Antigravity chat)
 
@@ -18316,6 +18463,21 @@ def _ver(text, pat=r'(\d+\.\d+(?:\.\d+)?)'):
     return m.group(1) if m else None
 
 
+def _mac_memory_bytes():
+    """Read the same counter as sysctl -n hw.memsize, without a child on every active poll."""
+    try:
+        import ctypes
+        count = ctypes.c_uint64()
+        size = ctypes.c_size_t(ctypes.sizeof(count))
+        if (ctypes.CDLL(None).sysctlbyname(b'hw.memsize', ctypes.byref(count), ctypes.byref(size),
+                                          None, ctypes.c_size_t(0)) == 0
+                and size.value == ctypes.sizeof(count) and count.value):
+            return count.value
+    except (OSError, AttributeError):
+        pass
+    return int(_out(['/usr/sbin/sysctl', '-n', 'hw.memsize']).strip())
+
+
 def _ram():
     """(total GB, available GB): available counts memory the system would hand out without swapping."""
     try:
@@ -18331,7 +18493,7 @@ def _ram():
             ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
             return round(m.total / 2 ** 30), round(m.avail / 2 ** 30, 1)
         if sys.platform == 'darwin':
-            total = int(_out(['/usr/sbin/sysctl', '-n', 'hw.memsize']).strip()) / 2 ** 30
+            total = _mac_memory_bytes() / 2 ** 30
             vm = _out(['/usr/bin/vm_stat'])
             page = int(_ver(vm, r'page size of (\d+)') or 4096)
             pages = sum(int(_ver(vm, rf'Pages {k}:\s+(\d+)') or 0) for k in ('free', 'inactive', 'speculative', 'purgeable'))
@@ -19040,6 +19202,14 @@ def rpc_ask(req, now, ask=None, sleep=time.sleep, mac=None, lookup=None):
                 pass
 
 
+def _pending_asks(d):
+    try:
+        names = sorted(n for n in os.listdir(d) if n.endswith(('.voice', '.json')) and not n.endswith('.result.json'))
+    except OSError:
+        return []
+    return [d / n for suffix in ('.voice', '.json') for n in names if n.endswith(suffix)]
+
+
 def ask_worker(stop, ask=None, wait=None, busy=None):
     """In the Mac launcher: answer questions as they come, a few at a time."""
     d = _asks_dir()
@@ -19080,8 +19250,8 @@ def ask_worker(stop, ask=None, wait=None, busy=None):
             busy.discard(f.stem)  # also when the answer could not be written: three of those ended all answering
 
     while not stop.is_set():
-        for f in sorted(d.glob('*.voice')) + sorted(d.glob('*.json')):
-            if f.name.endswith('.result.json') or f.stem in busy or len(busy) >= ASK_MAX:
+        for f in _pending_asks(d) if len(busy) < ASK_MAX else ():
+            if f.stem in busy or len(busy) >= ASK_MAX:
                 continue
             q = _jget(f)
             if not isinstance(q, dict) or not isinstance(q.get('created'), (int, float)):
@@ -19580,8 +19750,9 @@ def mcp_workers(args, call, me, mine, sleep=time.sleep, clock=time.time):
         end = clock() + wait
         while True:
             r = call('POST', '/api/master/tool', body)
-            st = (r.get('worker') or {}).get('state')
-            if st in ('asked', 'done', 'merged', 'conflict', 'failed', 'stopped') or clock() >= end:
+            worker = r.get('worker') or {}
+            st = worker.get('state')
+            if worker.get('error') or st in ('asked', 'done', 'merged', 'conflict', 'failed', 'stopped') or clock() >= end:
                 return r, False
             sleep(min(CHECK_EVERY, max(0.5, end - clock())))
     try:
@@ -24848,6 +25019,7 @@ def _win_codex_host(run):
     rec = codex_run_get(run)
     if not rec or rec.get('ended') or rec.get('win_ready'):
         return 2
+    launched = False
     try:
         if not _win_note_all(_win_codex_job(run)):
             if _win_codex_active(run):
@@ -24859,6 +25031,7 @@ def _win_codex_host(run):
         key = os.urandom(32)
         listener = Listener(_win_codex_pipe(run), family='AF_PIPE', authkey=key)
         reader, writer, resize, wait = _win_codex_console([sys.executable, str(Path(__file__).resolve()), 'codex-run', run])
+        launched = True
         screen = _WinCodexScreen()
         writing = threading.Lock()
 
@@ -24890,7 +25063,10 @@ def _win_codex_host(run):
         codex_run_update(run, {'ended': time.time(), 'status': 'stopped', 'win_pipe': None, 'rc': rc})
         return rc
     except Exception:
-        codex_run_update(run, {'ended': time.time(), 'status': 'stopped', 'error': WIN_CODEX_FAILED})
+        failed = {'ended': time.time(), 'status': 'stopped', 'error': WIN_CODEX_FAILED}
+        if isinstance(rec.get('previous_opts'), dict) and not launched:
+            failed.update(opts=rec['previous_opts'], previous_opts=None)
+        codex_run_update(run, failed)
         return 2
 
 
@@ -25300,10 +25476,7 @@ def codex_signed_out(aid, now):
     return signed_in_now(aid, now) is False
 
 
-def codex_launch(rec, now, runner=None, wait_sid=10.0, jid=None):
-    """Start a run (rec: account, cwd, name, prompt, opts, and resume: the chat's id for a resume) and answer its job:
-    nothing waits in a queue, so the job file says running before the start and done after it."""
-    check_picture_paths(rec.get('prompt'), rec.get('cwd'))
+def _codex_launch_check(rec, now):
     a = any_account(rec.get('account')) or {}
     _ready_account(a)
     if IS_WIN:
@@ -25321,6 +25494,13 @@ def codex_launch(rec, now, runner=None, wait_sid=10.0, jid=None):
     if a.get('auth') != 'api_key' and codex_signed_out(rec.get('account'), now):  # resume and fork too
         raise ValueError(CODEX_SIGNED_OUT.format(name=a.get('name') or rec.get('account')))
     codex_flags(rec.get('opts') or {})  # options that don't go together are refused here
+
+
+def codex_launch(rec, now, runner=None, wait_sid=10.0, jid=None):
+    """Start a run (rec: account, cwd, name, prompt, opts, and resume: the chat's id for a resume) and answer its job:
+    nothing waits in a queue, so the job file says running before the start and done after it."""
+    check_picture_paths(rec.get('prompt'), rec.get('cwd'))
+    _codex_launch_check(rec, now)
     if came_before(jid):
         return {'ok': True, 'job': jid}
     run = os.urandom(10).hex()
@@ -25368,7 +25548,10 @@ def codex_launch(rec, now, runner=None, wait_sid=10.0, jid=None):
             _jput(rp, {'state': 'error', 'unclear': True, 'finished': now,
                        'error': 'Codex may have started. Check the chat list before trying again.'})
             return {'ok': True, 'job': jid}
-        codex_run_update(run, {'status': 'stopped', 'ended': now, 'error': str(e)[:160]})
+        failed = {'status': 'stopped', 'ended': now, 'error': str(e)[:160]}
+        if isinstance(rec.get('previous_opts'), dict):
+            failed.update(opts=rec['previous_opts'], previous_opts=None)
+        codex_run_update(run, failed)
         log(f'codex: start failed: {e}')
         _jput(rp, {'state': 'error', 'unstarted': True, 'error': "Couldn't start Codex on this computer.", 'finished': now})
         raise RpcError("Couldn't start Codex on this computer.")
@@ -25472,7 +25655,10 @@ def codex_run_main(run, out=None, run_proc=None):
     elif a.get('auth') == 'api_key' and not account_key_get(a['id']):
         msg = 'This account has no API key yet. Save it in Accounts, then start the chat again.'
     if msg:
-        codex_run_update(run, {'status': 'stopped', 'ended': time.time(), 'error': msg})
+        failed = {'status': 'stopped', 'ended': time.time(), 'error': msg}
+        if isinstance(rec.get('previous_opts'), dict):
+            failed.update(opts=rec['previous_opts'], previous_opts=None)
+        codex_run_update(run, failed)
         if IS_WIN:
             return 1
         out.write(f'Switchboard: {msg}\r\nPress Enter to close.\r\n')
@@ -25510,14 +25696,18 @@ def codex_run_main(run, out=None, run_proc=None):
     if not run_proc:
         threading.Thread(target=codex_watch_up, args=(run, ended), daemon=True).start()
     try:
-        rc = (run_proc or subprocess.run)(codex_argv(rec, exe, extra), env=env, cwd=rec['cwd']).returncode
+        argv = codex_argv(rec, exe, extra)
+        if (rec.get('opts') or {}).get('chrome') and not rec.get('master_job'):
+            if not any(arg.startswith(f'mcp_servers.{CODEX_CHROME}.command=') for arg in argv):
+                codex_run_update(run, {'chrome_missing': True})
+        rc = (run_proc or subprocess.run)(argv, env=env, cwd=rec['cwd']).returncode
         took, was = time.time() - begun, codex_run_get(run) or {}
         late_start = (rec.get('resume') or rec.get('fork')) and not was.get('up') and not was.get('first_sid')
         if rc in (1, 2) and (late_start or took < (CODEX_REFUSES_S if was.get('up') else CODEX_SLOW_S)) and not was.get('codex_pid'):
             no = {'refused': 'Codex stopped during startup. Run codex in PowerShell to check its settings.' if IS_WIN else codex_refusal(run)}
-            # A model-only restart with no message. The first process has exited before
+            # A settings-only restart with no message. The first process has exited before
             # opening the terminal. Restore settings in this pane, never replay a prompt.
-            if (rc == 2 and rec.get('resume') and not rec.get('prompt') and not was.get('up')
+            if (late_start and not rec.get('prompt') and was.get('run') == run
                     and isinstance(rec.get('previous_opts'), dict)):
                 previous = rec['previous_opts']
                 reason = no['refused'] + ' Switchboard is reopening the chat with its previous settings.'
@@ -25526,6 +25716,8 @@ def codex_run_main(run, out=None, run_proc=None):
                 rc = (run_proc or subprocess.run)(codex_argv(old, exe, extra), env=env, cwd=rec['cwd']).returncode
     except OSError as e:
         no = {'error': f"Couldn't start Codex here ({e.strerror or e})."}
+        if isinstance(rec.get('previous_opts'), dict):
+            no.update(opts=rec['previous_opts'], previous_opts=None)
         out.write(f"Switchboard: couldn't start Codex here ({e.strerror or e}).\r\n")
     finally:
         ended.set()
@@ -25809,7 +26001,7 @@ def codex_tail_info(tp, tail_size=CODEX_TAIL):
     for raw in head.split(b'\n')[:200]:
         try:
             d = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if not isinstance(d, dict):
             continue
@@ -25828,7 +26020,7 @@ def codex_tail_info(tp, tail_size=CODEX_TAIL):
     for raw in lines:
         try:
             d = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if not isinstance(d, dict):
             continue
@@ -33214,6 +33406,8 @@ def codex_rows(now, alive=None, procs=None, up=None):
             s['tokens'] = info['tokens']
         if info.get('turn_error') and status not in ('busy', 'waiting'):
             s.update(state='failed', turn_error=info['turn_error'])
+        if r.get('chrome_missing'):
+            s['chrome_missing'] = True
         if r.get('tools_missing'):
             s['codex_tools_missing'] = True
         if asks:
@@ -33398,19 +33592,44 @@ def rpc_codex(verb, req, now, rec, alive=None, runner=None):
         if not rec.get('cwd') or not Path(rec['cwd']).is_dir():
             raise ValueError('session folder unknown')
         opts = dict(rec.get('opts') or {})
+        new = {}
         if req.get('relaunch'):
             new = codex_opts(req.get('codex'), account=a['id']) if req.get('codex') is not None else {}
             new.update(codex_opts({k: req[k] for k in ('model', 'effort') if req.get(k)}, account=a['id']))
             models = codex_models(a['id']) if 'model' in new or 'effort' in new else []
             selected = new.get('model') or opts.get('model')
             row = next((m for m in models if m.get('id') == selected), None)
-            if models and 'model' in new and not row:
+            if models and selected and not row:
                 raise ValueError('This Codex account no longer lists that model. Reload the model list.')
             if row and row.get('efforts'):
                 if 'effort' in new and new['effort'] not in row['efforts']:
                     raise ValueError('That effort is not available for this Codex model.')
                 if opts.get('effort') not in row['efforts']:
                     opts.pop('effort', None)
+            if 'approval' in new and (rec.get('master_job') or req.get('master_job')):
+                raise ValueError('The master keeps its read-only settings.')
+            if 'approval' in new and opts.get('bypass'):
+                raise ValueError('This chat bypasses approvals. Start a new chat to choose approvals.')
+            if 'approval' in new and running and codex_status_now(rec) != 'idle':
+                raise ValueError('Codex is no longer idle. Finish the reply or question before changing approvals.')
+            if 'approval' in new:
+                if req.get('prompt') or set(new) != {'approval'}:
+                    raise ValueError('Change Codex approvals separately.')
+                if rec.get('ext') or not rec.get('run'):
+                    raise ValueError('Use /permissions in the Codex terminal.')
+                if opts.get('approval') == 'auto':
+                    opts.setdefault('sandbox', 'workspace-write')
+                info = codex_tail_info(rec.get('transcript'))
+                opts.update(codex_opts({k: info[k] for k in ('model', 'effort') if info.get(k)}, account=a['id']))
+                if info.get('sandbox') in CODEX_SANDBOXES and (not opts.get('sandbox') or info['sandbox'] == 'read-only'):
+                    opts['sandbox'] = info['sandbox']
+                if new['approval'] == 'auto' and info.get('sandbox') not in (None, 'workspace-write'):
+                    raise ValueError(CODEX_AUTO_BOX)
+                previous = dict(opts)
+                if previous.get('approval') == 'auto' and previous.get('sandbox') != 'workspace-write':
+                    previous.pop('approval')
+                if info.get('approval') in CODEX_APPROVALS and previous.get('approval') != 'auto':
+                    previous['approval'] = info['approval']
             opts.update(new)
         prompt = req.get('prompt')
         if prompt is not None and (not isinstance(prompt, str) or len(prompt) > 20_000):
@@ -33426,11 +33645,21 @@ def rpc_codex(verb, req, now, rec, alive=None, runner=None):
                 codex_tmux()
             need_signed_in(a['id'], now, sure=True)
             codex_flags(opts)
+        approval_edit = 'approval' in new
+        if approval_edit:
+            _codex_launch_check(dict(rec, opts=opts), now)
+            if running:
+                current = codex_find(sid)
+                if not current or current.get('run') != rec['run'] or codex_status_now(current) != 'idle':
+                    raise ValueError('Codex is no longer idle. Finish the reply or question before changing approvals.')
         if running and not codex_stop_run(rec['run'], runner):  # (or what a stop left of it: never two on one chat)
             raise RpcError(CODEX_NOT_STOPPED)
         rollback = {}
-        if running and req.get('relaunch') and not prompt and not req.get('codex') and (req.get('model') or req.get('effort')):
-            rollback['previous_opts'] = dict(rec.get('opts') or {})
+        if approval_edit and rec.get('transcript'):
+            rollback['transcript'] = rec['transcript']
+        if running and req.get('relaunch') and not prompt and (approval_edit or
+                (not req.get('codex') and (req.get('model') or req.get('effort')))):
+            rollback['previous_opts'] = previous if approval_edit else dict(rec.get('opts') or {})
         return codex_launch({'account': a['id'], 'cwd': rec['cwd'], 'name': rec.get('name'), 'opts': opts, 'resume': sid,
                              'prompt': prompt or '', **({'voice_mid': req['voice_mid']} if _talk_mid(req.get('voice_mid')) else {}),
                              **rollback, **{k: rec[k] for k in ('master_job', 'sub') if rec.get(k)}},
@@ -33858,13 +34087,15 @@ def agent_rows(now, ags, replaced, procs, up, include_acp=True, prune=True, fail
         try:
             sessions.extend(adapter.rows(now, ags=ags, replaced=replaced, procs=procs, up=up, prune=prune))
         except Exception as e:
-            if failures is not None and isinstance(adapter, ClaudeAdapter):
+            if failures is not None:
                 failures.append(name)
             log(f'{name} rows failed: {type(e).__name__}')
     if include_acp:
         try:
             sessions += acp_rows(now)
         except Exception:
+            if failures is not None:
+                failures.append('acp')
             log(f'acp rows failed: {traceback.format_exc(limit=2)}')
     return sessions
 
@@ -34153,7 +34384,7 @@ def _handover_works(sid, now, agents=None):
     if rec and rec.get('run') and not rec.get('ended'):
         sure_codex(codex_alive())
     if not acp_need(sid) and not rec:
-        sure_agents(norm_agents(agents) if agents is not None else claude_agents())
+        sure_agents(norm_agents(agents) if agents is not None else claude_agents(), sid)
         if b.get('status') == 'stopped':
             return None  # Claude Code says it doesn't run. Its files can look busy for minutes after a reply was cut off
     if b.get('replying') or b.get('subagents') or b.get('pending') or b.get('status') in ('busy', 'waiting'):
@@ -35713,6 +35944,8 @@ def _switch_reply_failed(to, info):
         rec = (codex_run_get(info.get('run')) if isinstance((info or {}).get('run'), str) else None) or codex_find(to) or {}
         if not rec or rec.get('sid') != to or rec.get('error') or rec.get('refused'):
             return True
+        if rec.get('transcript') and codex_tail_info(rec['transcript']).get('turn_error'):
+            return True
     elif acp_known(agent):
         rec = acp_get(to) or {}
         if rec.get('agent') != agent or rec.get('status') != 'idle':
@@ -35988,8 +36221,13 @@ def _first_reply(state, line, codex):
     msg = d.get('payload' if codex else 'message')
     if not isinstance(msg, dict):
         return state
-    if codex and d.get('type') == 'event_msg' and msg.get('type') in ('agent_message', 'error'):
+    if codex and d.get('type') == 'event_msg' and msg.get('type') in ('agent_message', 'error', 'turn_failed'):
         text = msg.get('message')
+        if msg.get('type') != 'agent_message':
+            if msg.get('will_retry'):
+                return state
+            if turn_failure(msg.get('codex_error_info'), text or msg.get('error')) == 'Sign in again.':
+                return 1
     else:
         if codex:
             if d.get('type') != 'response_item':
@@ -36053,6 +36291,14 @@ def _handover_first_reply_unauth(r, runs_by_sid=None, db=None):
     if not isinstance(r, dict) or not isinstance(r.get('sid'), str):
         return False
     agent = r.get('agent') or AGENT_CLAUDE
+    if agent in ACP_AGENTS:
+        if r.get('turn_error') != 'Sign in again.':
+            return False
+        try:
+            rec = acp_get(r['sid'])
+            return bool(rec and not rec.get('used') and rec.get('turn_error') == r['turn_error'])
+        except (ValueError, OSError):
+            return False
     codex = agent == AGENT_CODEX
     if codex:
         for k in ('error', 'refused'):
@@ -36069,11 +36315,12 @@ def _handover_first_reply_unauth(r, runs_by_sid=None, db=None):
     if not tp:
         return False
     cached = _indexed_reply(tp, db)
-    if cached is not None:
+    if cached is not None and not (cached == 0 and codex and r.get('turn_error') == 'Sign in again.'):
         return cached == 1
     try:
         with (codex_open(tp) if codex else open(tp, 'rb')) as f:
-            raw = f.read(16384)
+            # A Codex rollout can start with instructions much larger than 16 KB.
+            raw = f.read(CODEX_HEAD if r.get('turn_error') == 'Sign in again.' else 16384)
     except (OSError, ValueError):
         return False
     state = 0
@@ -40232,7 +40479,7 @@ WT_SEG_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')
 WT_BRANCH_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._/-]{0,119}')
 WT_BUNDLE_MAX = 20 * 1024 * 1024
 _WT_LOCK = threading.Lock()
-_WT_REPO_LOCKS = {}
+_WT_REPO_LOCKS = weakref.WeakValueDictionary()
 
 
 def _wt_repo_lock(repo):
@@ -40397,7 +40644,12 @@ def wt_create(req):
     jid = _wt_seg_ok(req.get('job_id'), 'job_id')
     wid = _wt_seg_ok(req.get('worker_id'), 'worker_id')
     branch = _wt_branch_ok(req.get('branch'))
-    account = resolve_account(req.get('account'), str(repo), req.get('agent')) if req.get('agent') else None
+    asked = req.get('account')
+    if 'auto_exclude' in req and req.get('agent'):
+        asked = account_for_folder(str(repo), req['agent']) or asked
+        if asked in req['auto_exclude']:
+            raise RpcError('The folder account is unavailable for automatic selection. Choose a worker account.')
+    account = resolve_account(asked, str(repo), req.get('agent')) if req.get('agent') else None
     wt_path = _wt_dir(jid, wid)
     if repo in wt_path.parents or outside_root(str(wt_path)) or outside_root(str(repo)):
         raise RpcError('Choose a trusted repository inside the shared folder, not the shared folder itself.')
@@ -40736,24 +40988,41 @@ def wt_issues(req):
 
 def wt_pr(req):
     until = time.monotonic() + GH_S
-    repo = _issue_repo(req, until)['name']
-    branch, base = _wt_branch_ok(req['branch']), _wt_branch_ok(req['base_branch'])
-    number = req['number']
-    if type(number) is not int or number < 1 or not branch.startswith('sb/') or base.lower() == 'main':
-        raise RpcError('Choose a worker branch and an integration branch.')
+    info = _issue_repo(req, until)
+    repo = info['name']
+    branch = _wt_branch_ok(req['branch'])
+    combined = req.get('combined') is True
+    if combined:
+        base = info.get('base')
+        if not base or branch.lower() == 'main' or branch == base or req.get('base_branch', base) != base:
+            raise RpcError('Check the integration branch and the default branch on GitHub.')
+        local = wt_base(dict(folder=req.get('folder'), base_branch=branch))
+        if local['head'] != req['head']:
+            raise RpcError('Check the reviewed integration commit.')
+        title, description = 'Review the combined changes', 'Combined changes from the reviewed integration branch.'
+    else:
+        base = _wt_branch_ok(req['base_branch'])
+        number = req['number']
+        if type(number) is not int or number < 1 or not branch.startswith('sb/') or base.lower() == 'main':
+            raise RpcError('Choose a worker branch and an integration branch.')
+        title, description = f'Work for #{number}', f'Refs #{number}'
     if _gh_on(repo, branch, until) != req['head'] or _gh_on(repo, base, until) != req['base_head']:
+        if combined:
+            raise RpcError('Push the reviewed integration branch and check that the default branch still matches the starting commit.')
         raise RpcError('Push the reviewed branches to GitHub first.')
     if req.get('preview') is True:
+        if combined:
+            return dict(ok=True, account=_gh_account(until), repo_id=info['id'], base_branch=base)
         return dict(ok=True, account=_gh_account(until))
     if _gh_account(until) != req.get('account'):
         raise RpcError('The GitHub account changed. Check the repository.')
     path = 'repos/' + repo
     pr = _gh(['api', '--hostname=github.com', path + '/pulls', '--input=-'], until,
-             dict(title=f'Work for #{number}', body=f'Refs #{number}', head=branch, base=base, draft=True))
+             dict(title=title, body=description, head=branch, base=base, draft=True))
     if (type(pr.get('number')) is not int or pr.get('head', {}).get('sha') != req['head']
             or pr.get('base', {}).get('sha') != req['base_head']):
         raise RpcError('Check the pull request on GitHub.')
-    if req.get('comment') is True:
+    if not combined and req.get('comment') is True:
         _gh(['api', '--hostname=github.com', f'{path}/issues/{number}/comments', '--input=-'], until,
             {'body': f"Ready for review in #{pr['number']}."})
     return dict(ok=True, number=pr['number'])

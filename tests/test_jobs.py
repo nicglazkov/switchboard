@@ -3,7 +3,7 @@ from pathlib import Path
 from unittest import mock
 if not (Path(__file__).resolve().parents[1] / 'agent' / 'sb.py').is_file():
     raise unittest.SkipTest('Helper source is missing')
-from tests.test_rpc import RpcBase, NOW, SID_A
+from tests.test_rpc import RpcBase, NOW, SID_A, SID_B
 from tests.helpers import write_transcript, user, assistant
 
 
@@ -661,10 +661,23 @@ class LaunchHealthTest(JobBase):
         self.assertIn('never came up', r['error'])
         self.assertIn(['stop', '22222222'], self.calls)
 
+    def test_launch_reuses_only_a_ready_session_id(self):
+        for sid in (SID_A, None):
+            jid = self.job({'verb': 'start', 'folder': 'proj', 'prompt': 'hello'})
+            rows = [{'id': 'other', 'pid': 2, 'sessionId': SID_B},
+                    {'id': '3022c163', 'pid': 9, 'sessionId': sid}]
+            with mock.patch.object(self.sb, 'claude_agents', return_value=rows), \
+                    mock.patch.object(self.sb, 'bg_session_id', return_value=SID_B) as lookup:
+                self.drain(live=self.sb.wait_live)
+            self.assertEqual(lookup.call_count, int(sid is None))
+            self.assertEqual(self.sb._jget(self.sb.paths_q()['queue'] / f'{jid}.result.json')['sid'], sid or SID_B)
+
     def test_wait_live_reads_the_agent_pid(self):
         seen = iter([[{'id': 'abcd1234', 'state': 'blocked'}], [{'id': 'abcd1234', 'pid': 9, 'status': 'idle'}]])
+        delays = []
         with mock.patch.object(self.sb, 'claude_agents', lambda: next(seen)):
-            self.assertEqual(self.sb.wait_live('abcd1234', wait=5, sleep=lambda _: None), 'ready')
+            self.assertEqual(self.sb.wait_live('abcd1234', wait=5, sleep=delays.append), 'ready')
+        self.assertEqual(delays, [0.1])
         with mock.patch.object(self.sb, 'claude_agents', lambda: [{'id': 'abcd1234', 'state': 'blocked'}]):
             self.assertEqual(self.sb.wait_live('abcd1234', wait=0, sleep=lambda _: None), 'stuck')
 

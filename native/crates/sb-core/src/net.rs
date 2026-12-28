@@ -235,6 +235,7 @@ pub type Discover = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
 /// Finds the server and remembers it for `ttl`. With no candidates it asks `discover`, when it has one.
 pub struct Resolver {
+    probing: Mutex<(u64, std::sync::Weak<std::sync::OnceLock<Option<String>>>)>,
     candidates: Mutex<Vec<String>>,
     ttl: Duration,
     grace: Duration,
@@ -257,6 +258,7 @@ const OUTCOMES_MAX: usize = 64;
 impl Resolver {
     pub fn new(candidates: Vec<String>, ttl: Duration, probe: Probe) -> Resolver {
         Resolver {
+            probing: Mutex::new((0, std::sync::Weak::new())),
             candidates: Mutex::new(candidates),
             ttl,
             grace: Duration::from_millis(400),
@@ -276,7 +278,9 @@ impl Resolver {
 
     /// Whether a lookup with no saved address searches the local network itself.
     pub fn set_discovery(&self, on: bool) {
-        self.discover_on.store(on, Ordering::SeqCst);
+        if self.discover_on.swap(on, Ordering::SeqCst) != on && self.candidates().is_empty() {
+            self.invalidate();
+        }
     }
 
     /// The saved addresses, in order of preference.
@@ -287,14 +291,16 @@ impl Resolver {
     /// New saved addresses, or the same ones in a new order. The next call looks again, unless the server in use is
     /// still one of them (a reorder after a connect, or a learned address added, keeps the connection).
     pub fn set_candidates(&self, candidates: Vec<String>) {
-        let keep = self.current().is_some_and(|u| candidates.contains(&u));
-        if let Ok(mut c) = self.candidates.lock() {
-            *c = candidates;
+        let Ok(mut addresses) = self.candidates.lock() else { return };
+        if *addresses == candidates {
+            return;
         }
+        let Ok(mut cached) = self.cached.lock() else { return };
+        if cached.as_ref().is_some_and(|(u, _)| !candidates.contains(u)) {
+            *cached = None;
+        }
+        *addresses = candidates;
         self.generation.fetch_add(1, Ordering::SeqCst);
-        if !keep {
-            self.invalidate();
-        }
     }
 
     /// What the probes found since the last call: (address, answered), oldest first.
@@ -302,13 +308,51 @@ impl Resolver {
         self.outcomes.lock().map(|mut o| std::mem::take(&mut *o)).unwrap_or_default()
     }
 
+    fn fresh(&self) -> Option<String> {
+        self.cached.lock().ok()?.as_ref().filter(|(_, at)| at.elapsed() < self.ttl).map(|(url, _)| url.clone())
+    }
+
     pub fn resolve(&self) -> Option<String> {
-        if let Some((url, at)) = self.cached.lock().ok()?.as_ref()
-            && at.elapsed() < self.ttl
-        {
-            return Some(url.clone());
+        // Share only overlapping probes. A later tap can retry immediately,
+        // and a new address generation never waits for the previous one.
+        for _ in 0..2 {
+            let generation = self.generation.load(Ordering::SeqCst);
+            if let Some(url) = self.fresh() {
+                return Some(url);
+            }
+            let flight = {
+                let mut active = self.probing.lock().ok()?;
+                if active.0 == generation
+                    && let Some(existing) = active.1.upgrade()
+                {
+                    existing
+                } else {
+                    let flight = Arc::new(std::sync::OnceLock::new());
+                    *active = (generation, Arc::downgrade(&flight));
+                    flight
+                }
+            };
+            let found = flight.get_or_init(|| self.fresh().or_else(|| self.probe_addresses())).clone();
+            let mut cached = self.cached.lock().ok()?;
+            if self.generation.load(Ordering::SeqCst) != generation {
+                continue;
+            }
+            if let Some(url) = found {
+                *cached = Some((url.clone(), Instant::now()));
+                return Some(url);
+            }
+            if let Some((url, at)) = cached.as_ref()
+                && at.elapsed() < self.ttl
+            {
+                return Some(url.clone());
+            }
+            *cached = None;
+            return None;
         }
-        let generation = self.generation.load(Ordering::SeqCst);
+        self.fresh()
+    }
+
+    fn probe_addresses(&self) -> Option<String> {
         let mut candidates = self.candidates();
         if candidates.is_empty()
             && self.discover_on.load(Ordering::SeqCst)
@@ -326,13 +370,7 @@ impl Resolver {
             }
             ok
         });
-        let found = first_preferred(&candidates, self.grace, noted);
-        if let Ok(mut c) = self.cached.lock()
-            && self.generation.load(Ordering::SeqCst) == generation
-        {
-            *c = found.clone().map(|u| (u, Instant::now()));
-        }
-        found
+        first_preferred(&candidates, self.grace, noted)
     }
 
     /// The last answer, without probing.
@@ -765,11 +803,15 @@ impl Client {
     }
 
     fn get_bytes(&self, base: &str, path: &str) -> Result<Vec<u8>, CoreError> {
+        self.read_bytes(base, path, self.patience(path))
+    }
+
+    fn read_bytes(&self, base: &str, path: &str, wait: Duration) -> Result<Vec<u8>, CoreError> {
         let mut r = self
             .agent
             .get(&format!("{base}{path}"))
             .config()
-            .timeout_global(Some(self.patience(path)))
+            .timeout_global(Some(wait))
             .build()
             .header("X-Switchboard", "1")
             .header("Accept-Encoding", "gzip")
@@ -836,12 +878,24 @@ impl Client {
     }
 
     pub(crate) fn sessions_at(&self, path: &str) -> Result<(ApiSessions, Vec<u8>, String), CoreError> {
-        self.with_base(|base| {
-            let raw = self.get_bytes(base, path)?;
+        // Only an ordinary board GET can take this shortcut. A cached route
+        // may have stopped answering while another address is still good.
+        let cached = self.resolver.fresh().filter(|_| self.resolver.candidates().len() > 1);
+        let read = |base: &str, wait| {
+            let raw = self.read_bytes(base, path, wait)?;
             let parsed: ApiSessions =
                 serde_json::from_slice(&raw).map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))?;
             Ok((parsed, raw, base.to_string()))
-        })
+        };
+        if let Some(base) = cached.filter(|_| matches!(path, "/api/sessions" | "/api/sessions?changes=1")) {
+            match read(&base, self.quick.min(Duration::from_millis(1200))) {
+                Err(CoreError::Timeout | CoreError::Unreachable) => self.resolver.invalidate(),
+                result => return result,
+            }
+            let next = self.resolver.resolve().ok_or(CoreError::Unreachable)?;
+            return read(&next, self.patience(path));
+        }
+        self.with_base(|base| read(base, self.patience(path)))
     }
 
     pub fn summary(&self) -> Result<ApiSummary, CoreError> {
@@ -2838,9 +2892,20 @@ mod tests {
 
     #[test]
     fn tailscale_wins_when_lan_hangs() {
-        let p = probe(vec![("lan", 3000, true), ("ts", 20, true)]);
-        let t = Instant::now();
+        let (release, held) = mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        let (started, ready) = mpsc::channel();
+        let p: Probe = Arc::new(move |base| {
+            if base == "lan" {
+                let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(10));
+            } else {
+                started.send(Instant::now()).unwrap();
+            }
+            true
+        });
         assert_eq!(first_preferred(&c(&["lan", "ts"]), Duration::from_millis(200), p).as_deref(), Some("ts"));
+        release.send(()).unwrap();
+        let t = ready.try_recv().unwrap();
         assert!(t.elapsed() < Duration::from_millis(1500), "waited for the hanging LAN probe: {:?}", t.elapsed());
     }
 
@@ -2872,6 +2937,51 @@ mod tests {
         }
         page.resolver().set_candidates(Vec::new());
         assert!(page.resolver().resolve().is_none());
+    }
+
+    #[test]
+    fn repeated_address_changes_bound_retries_and_do_not_cache_failure() {
+        let slot = Arc::new(std::sync::OnceLock::<std::sync::Weak<Resolver>>::new());
+        let hook = slot.clone();
+        let r = Arc::new(Resolver::new(
+            c(&["a"]),
+            Duration::from_secs(60),
+            Arc::new(move |base| {
+                let resolver = hook.get().unwrap().upgrade().unwrap();
+                resolver.set_candidates(c(&[if base == "a" { "b" } else { "c" }]));
+                true
+            }),
+        ));
+        assert!(slot.set(Arc::downgrade(&r)).is_ok());
+        assert_eq!(r.resolve(), None);
+        assert_eq!(r.take_outcomes().len(), 2);
+        assert_eq!(r.resolve().as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn a_late_probe_cannot_select_a_removed_address() {
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let blocked = gate.clone();
+        let r = Arc::new(Resolver::new(
+            c(&["old"]),
+            Duration::from_secs(60),
+            Arc::new(move |base: &str| {
+                if base != "old" {
+                    return true;
+                }
+                blocked.wait();
+                blocked.wait();
+                true
+            }),
+        ));
+        let lookup = r.clone();
+        let task = thread::spawn(move || lookup.resolve());
+        gate.wait();
+        r.set_candidates(c(&["new"]));
+        assert_eq!(r.resolve().as_deref(), Some("new"));
+        gate.wait();
+        assert_eq!(task.join().unwrap().as_deref(), Some("new"));
+        assert_eq!(r.current().as_deref(), Some("new"));
     }
 
     #[test]
@@ -2941,38 +3051,30 @@ mod tests {
     }
 
     #[test]
-    fn a_lookup_that_finishes_late_keeps_the_newer_answer() {
-        let p: Probe = Arc::new(|b: &str| {
-            if b == "old" {
-                thread::sleep(Duration::from_millis(300));
-            }
-            true
-        });
-        let r = Arc::new(Resolver::new(c(&["old"]), Duration::from_secs(60), p));
-        let r2 = r.clone();
-        let slow = thread::spawn(move || r2.resolve());
-        thread::sleep(Duration::from_millis(50));
-        r.set_candidates(c(&["new"]));
-        assert_eq!(r.resolve().as_deref(), Some("new"));
-        assert_eq!(slow.join().unwrap().as_deref(), Some("old"), "its own caller still hears it");
-        assert_eq!(r.current().as_deref(), Some("new"), "the older lookup did not replace the newer answer");
-    }
-
-    #[test]
     fn two_lookups_of_the_same_addresses_both_cache() {
-        let p: Probe = Arc::new(|_: &str| {
-            thread::sleep(Duration::from_millis(300));
-            true
+        let (entered, calls) = mpsc::channel();
+        let wait = Duration::from_secs(10);
+        let p: Probe = Arc::new(move |_: &str| {
+            let (release, held) = mpsc::channel::<()>();
+            entered.send(release).unwrap();
+            held.recv_timeout(wait).is_ok()
         });
         let r = Arc::new(Resolver::new(c(&["a"]), Duration::from_secs(60), p));
         let (r1, r2) = (r.clone(), r.clone());
         let first = thread::spawn(move || r1.resolve());
-        thread::sleep(Duration::from_millis(150));
+        let release_first = calls.recv_timeout(wait).unwrap();
         let second = thread::spawn(move || r2.resolve());
+        let deadline = Instant::now() + wait;
+        while r.probing.lock().unwrap().1.strong_count() < 2 {
+            assert!(Instant::now() < deadline, "the second lookup never joined the first");
+            thread::sleep(Duration::from_millis(1));
+        }
+        release_first.send(()).unwrap();
         assert_eq!(first.join().unwrap().as_deref(), Some("a"));
         assert_eq!(r.current().as_deref(), Some("a"), "the first one cached, though another had started since");
         assert_eq!(second.join().unwrap().as_deref(), Some("a"));
         assert_eq!(r.current().as_deref(), Some("a"));
+        assert_eq!(r.take_outcomes().len(), 1, "overlapping callers share one probe");
     }
 
     /// A server that reads each request and hangs up without an answer. Counts the requests.

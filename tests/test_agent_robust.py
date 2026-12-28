@@ -119,6 +119,31 @@ class AgentsUnknownTest(RpcBase):
     def rpc(self, req):
         return self.sb.rpc(req, NOW)
 
+    def test_a_failed_reader_cannot_publish_an_empty_board(self):
+        def failed(*args, **kwargs):
+            kwargs['failures'].append('codex')
+            return []
+        self.sb.agent_rows = failed
+        self.assertFalse(self.rpc({'verb': 'list'})['ok'])
+
+    def test_changed_agent_rows_keep_good_rows_but_cannot_confirm_absence(self):
+        self.sb.run_claude_cmd = lambda *a, **k: json.dumps([{'sessionId': SID_A}, None, {'sessionId': {}}])
+        rows = self.sb._account_agents(self.sb.ACCOUNT_DEFAULT)
+        self.assertFalse(self.sb.agents_known(rows))
+        self.assertEqual([r['sessionId'] for r in rows], [SID_A])
+        with self.assertRaises(self.sb.RpcError):
+            self.sb.sure_agents(rows, SID_B)
+
+    def test_a_good_background_row_can_stop_beside_an_unreadable_one(self):
+        row = dict(sessionId=SID_A, id='abcd1234', kind='background', status='idle', pid=99)
+        self.sb.run_claude_cmd = lambda *a, **k: json.dumps([row, None])
+        with unittest.mock.patch.object(self.sb, 'stop_bg') as stop:
+            result = self.rpc({'verb': 'stop', 'sid': SID_A})
+            self.assertTrue(result['ok'], result)
+            stop.assert_called_once()
+        self.sb.run_claude_cmd = lambda *a, **k: json.dumps([dict(row, state={})])
+        self.assertTrue(self.sb.agents_known(self.sb._account_agents(self.sb.ACCOUNT_DEFAULT)))
+
     def test_the_list_says_so_and_changes_nothing(self):
         st = self.sb.paths()['state']
         (st / 'dismissed.json').write_text(json.dumps({SID_A: {'at': NOW - 5}}))  # dismissed while it worked
@@ -306,14 +331,19 @@ class ClaimTest(unittest.TestCase):
     def test_a_waiter_that_was_paused_looks_again_before_it_goes_ahead(self):
         p, take, looks = self.tmp / 'x.json', self.sb.lock_take, []
 
+        clock = unittest.mock.Mock(wraps=time)
+        clock.monotonic.side_effect = lambda: time.monotonic() + (1.2 if looks else 0)
+
         def paused(lock, *a):
             looks.append(1)
             if len(looks) > 1:
                 return take(lock, *a)
-            time.sleep(1.2)  # it saw the claim held, and was paused while the holder finished
+            # The next clock reading includes the pause while the holder finished.
             return False
-        with unittest.mock.patch.object(self.sb, 'lock_take', paused), self.sb.held(p) as h:
+        with unittest.mock.patch.object(self.sb, 'time', clock), \
+                unittest.mock.patch.object(self.sb, 'lock_take', paused), self.sb.held(p) as h:
             self.assertTrue(h.got)
+            self.assertEqual(len(looks), 2)
 
     @unittest.skipIf(os.name == 'nt', 'needs a file size limit')
     def test_a_full_disk_leaves_no_claim_and_no_long_wait(self):

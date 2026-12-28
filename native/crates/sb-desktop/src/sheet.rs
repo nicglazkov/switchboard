@@ -1098,6 +1098,7 @@ impl NewSheet {
                     .px(px(14.))
                     .pb(px(12.))
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(12.))
                     .border_b_1()
@@ -1113,7 +1114,7 @@ impl NewSheet {
                             ),
                     )
                     .when(!self.folder.is_empty(), |d| {
-                        d.child(Self::link(t, "nw-claude", "Use the Claude folder").on_click(cx.listener(
+                        d.child(Self::link(t, "nw-claude", "Use the Claude folder").max_w_full().on_click(cx.listener(
                             |this, _: &ClickEvent, _, cx| {
                                 this.pick_folder(String::new(), cx);
                                 this.preview(cx);
@@ -1961,7 +1962,7 @@ impl NewSheet {
         ui::check_chip(t, id, on, false, ic, label)
     }
 
-    /// The setups in the header: the one used last, the saved presets, and Save.
+    /// The setups above the form: the one used last, the saved presets, and Save.
     fn setups(&self, t: &Theme, focused: bool, cx: &Context<Self>) -> AnyElement {
         let Some(p) = &self.prefs else { return div().into_any_element() };
         let cur = self.current_setup(None);
@@ -1984,7 +1985,8 @@ impl NewSheet {
                 .when(on, |d| d.bg(accent.alpha(if t.dark { 0.16 } else { 0.08 })).text_color(t.ink))
                 .when(!on, |d| d.text_color(t.ink2).hover(move |s| s.bg(hover)))
                 .text_size(ui::font(12.))
-                .child(label)
+                .max_w_full()
+                .child(ui::line(label))
         };
         // Every saved setup shows (the server keeps up to 12): the row wraps onto more lines.
         let mut row = div().flex_none().pt(px(2.)).flex().flex_wrap().items_center().gap(px(6.));
@@ -3136,6 +3138,23 @@ impl NewSheet {
     }
 }
 
+fn folder_column(width: f32, scale: f32) -> f32 {
+    // Reserve space for the five provider buttons before growing the folder list.
+    (width * 0.96 - 560.).clamp(220. + 120. * (scale - 1.), 300.)
+}
+
+#[test]
+fn new_chat_gives_the_message_room_at_board_width() {
+    assert!(820. * 0.96 - 68. - folder_column(820., 1.) >= 490.);
+    assert_eq!(folder_column(1280., 1.), 300.);
+    assert_eq!(folder_column(720., 1.), 220.);
+    for scale in [1.25, 1.5] {
+        let folder = folder_column(820., scale);
+        assert!(folder >= 200. * scale - 20.);
+        assert!(820. * 0.96 - 68. - folder >= 430.);
+    }
+}
+
 impl Render for NewSheet {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::get(cx);
@@ -3376,7 +3395,7 @@ impl Render for NewSheet {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(14.))
+            .gap(px(if h <= 740. { 9. } else { 14. }))
             .children(self.agent_row(&t, cx).map(|row| Self::field(&t, "Agent", row)))
             .when(show_computers, |d| {
                 d.child(
@@ -3478,7 +3497,7 @@ impl Render for NewSheet {
                             .text_size(ui::font(11.5))
                             .text_color(t.ink2)
                             .child(if auto { ui::icon("auto", 14., t.accent) } else { ui::icon("folder", 14., t.dim) })
-                            .child(ui::wrap(path).flex_1())
+                            .child(ui::line(path.clone()).flex_1().id("nw-path").tooltip(ui::tip_text(path)))
                     })
                     .child(if auto {
                         self.auto_note(&t).into_any_element()
@@ -3527,13 +3546,17 @@ impl Render for NewSheet {
                         .child("Use letters, numbers, spaces, dots, dashes or underscores."),
                 )
             });
-        let right_w = if f32::from(window.viewport_size().width) < 820. { 250. } else { 300. };
+        let right_w = folder_column(
+            f32::from(window.viewport_size().width),
+            ui::text_scale(self.app.read(cx).settings.ui_text_scale),
+        );
         let right = div().relative().w(px(right_w)).flex_none().min_h(px(300.)).child(right);
 
         let reset = if !self.quick && matches!(self.timing, "five" | "week") { self.reset_choice(cx) } else { None };
         self.shown_reset = reset.as_ref().map(|(a, at)| (self.timing, a.id.clone(), *at));
         let shown = self.shown_reset.clone();
         let start = ui::primary_btn(&t, "nw-go", 32.)
+            .aria_label(if self.timing == "now" { "Start" } else { "Schedule chat" })
             .px(px(12.))
             .child(ui::icon("send", 15., t.on_accent))
             .child(if self.sending {
@@ -3617,7 +3640,6 @@ impl Render for NewSheet {
                                 "Runs in the background on that computer, with a link to open it anywhere."
                             })),
                     )
-                    .when(!agy, |d| d.child(self.setups(&t, preset_focused, cx)))
                     .child(
                         ui::icon_btn(&t, "nw-close", "x", 26.)
                             .aria_label("Close New chat")
@@ -3638,9 +3660,38 @@ impl Render for NewSheet {
                             .min_h_0()
                             .overflow_y_scroll()
                             .track_scroll(&self.body_scroll)
+                            .when(!agy, |d| d.child(div().px(px(22.)).child(self.setups(&t, preset_focused, cx))))
                             .child(
                                 div().flex().gap(px(22.)).pt(px(10.)).px(px(22.)).pb(px(14.)).child(left).child(right),
                             )
+                            .when(!self.quick, |d| d.children({
+                                let id = if self.on_codex(cx) { self.codex_account(cx).map(|a| a.id) }
+                                    else if agy { None } else { self.shown_account(&self.all_accounts(cx), cx).map(|a| a.id).or_else(|| Some("default".into())) };
+                                let forecast = {
+                                    let snap = &self.app.read(cx).snap;
+                                    let ref_now = crate::usage::forecast_now(snap, crate::state::AppState::now());
+                                    let provider = if self.on_codex(cx) { "codex" } else { "claude" };
+                                    snap.forecasts
+                                        .iter()
+                                        .find(|f| id.as_deref().is_some_and(|a| f.applies(a, provider, true, ref_now)))
+                                        .cloned()
+                                };
+                                forecast.map(|f| {
+                                    let kind = if f.window == "five" { "five" } else { "week" };
+                                    let line = crate::usage::forecast_line(&f);
+                                    let period = crate::usage::forecast_period(&f);
+                                    div().flex().flex_wrap().items_center().gap(px(6.)).px(px(22.)).py(px(6.))
+                                        .child(ui::wrap(format!("{} · {line}", f.account)))
+                                        .child(ui::seg_btn(&t, "after-reset", self.timing == kind, self.sending).aria_label("After reset")
+                                            .child("After reset").on_click(cx.listener(move |s, _, _, cx| {
+                                                if !s.sending { s.timing = kind; cx.notify(); }
+                                            })))
+                                        .child(ui::line_btn(&t, "forecast-period", 32.).aria_label("How is this estimated?").child("How is this estimated?")
+                                            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                                                s.app.update(cx, |app, cx| app.toast(period.clone(), None, false, cx));
+                                            })))
+                                })
+                            }))
                             .when(!self.quick && matches!(self.timing, "five" | "week"), |d| {
                                 let words = match reset.as_ref() {
                                     Some((account, at)) => format!("Earliest start {} · {} · {}\n{}",
@@ -3661,34 +3712,8 @@ impl Render for NewSheet {
                     .child(div().absolute().inset_0().child(gpui_base::Scrollbar::vertical(&self.body_scroll))),
             )
             .when(!self.quick, |d| d.child(
-                div().flex().flex_wrap().items_center().gap(px(6.)).px(px(18.)).py(px(6.))
-                    .children({
-                        let id = if self.on_codex(cx) { self.codex_account(cx).map(|a| a.id) }
-                            else if agy { None } else { self.shown_account(&self.all_accounts(cx), cx).map(|a| a.id).or_else(|| Some("default".into())) };
-                        let forecast = {
-                            let snap = &self.app.read(cx).snap;
-                            let ref_now = crate::usage::forecast_now(snap, crate::state::AppState::now());
-                            let provider = if self.on_codex(cx) { "codex" } else { "claude" };
-                            snap.forecasts
-                                .iter()
-                                .find(|f| id.as_deref().is_some_and(|a| f.applies(a, provider, true, ref_now)))
-                                .cloned()
-                        };
-                        forecast.map(|f| {
-                            let kind = if f.window == "five" { "five" } else { "week" };
-                            let line = crate::usage::forecast_line(&f);
-                            let period = crate::usage::forecast_period(&f);
-                            div().flex().flex_col().min_w_0().child(ui::wrap(format!("{} · {line}", f.account)))
-                                .child(ui::seg_btn(&t, "after-reset", self.timing == kind, self.sending)
-                                    .child("After reset").on_click(cx.listener(move |s, _, _, cx| {
-                                        if !s.sending { s.timing = kind; cx.notify(); }
-                                    })))
-                                .child(ui::line_btn(&t, "forecast-period", 32.).child("How is this estimated?")
-                                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                                        s.app.update(cx, |app, cx| app.toast(period.clone(), None, false, cx));
-                                    })))
-                        })
-                    })
+                div().flex_none().flex().flex_wrap().items_center().gap(px(6.)).px(px(18.)).py(px(6.))
+                    .border_t_1().border_color(t.rule)
                     .children([("now", "Now"), ("on", "When online"), ("at", "At a time"),
                         ("five", "5-hour reset"), ("week", "Weekly reset")].into_iter().map(|(kind, title)| {
                         ui::seg_btn(&t, kind, self.timing == kind, self.sending).aria_label(title).child(title)

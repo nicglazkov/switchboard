@@ -573,7 +573,7 @@ impl BoardView {
                             .child("Couldn't sign in after the switch"),
                     )
                     .child(
-                        ui::wrap("This chat couldn't sign in, so it couldn't answer. The original chat still works.")
+                        ui::wrap("Open the original chat to continue there.")
                             .text_size(crate::ui::font(12.))
                             .text_color(t.ink2),
                     )
@@ -582,6 +582,7 @@ impl BoardView {
                             ui::line_btn(&t, SharedString::from(format!("handover-orig-{}", s.sid)), 26.)
                                 .px(px(10.))
                                 .text_size(crate::ui::font(12.))
+                                .aria_label("Open original chat")
                                 .child("Open original chat")
                                 .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     cx.stop_propagation();
@@ -1181,7 +1182,7 @@ impl BoardView {
                             .child("Flags"),
                     )
                     // Codex chats have no Claude Code flags to change
-                    .when(!s.is_codex(), |d| {
+                    .when(s.is_claude() && c.app.snap.agent_has(s, "relaunch") != Some(false), |d| {
                         d.child(
                             ui::ghost(&t, "ins-flags", Some("Change"), Some("flag"))
                                 .h(crate::ui::font(26.))
@@ -1206,6 +1207,36 @@ impl BoardView {
                             .filter(|ch| !(s.is_codex() && ch.long.eq_ignore_ascii_case(&s.model)))
                             .map(|ch| ui::tag(&t, &ch.long)),
                     ),
+            )
+            .when(
+                s.is_codex()
+                    && s.background()
+                    && s.flags.perm.as_deref() != Some("bypassPermissions")
+                    && !c.app.snap.master_jobs.iter().any(|j| j.master.matches(&s.key))
+                    && c.app.snap.agent_has(s, "relaunch") != Some(false)
+                    && c.app.snap.machine(&s.machine).is_some_and(|m| m.features.iter().any(|f| f == "codex_approval")),
+                |d| {
+                    let mut buttons = div().flex().flex_wrap().gap(px(6.));
+                    for (mode, label) in [
+                        ("default", "Ask first"),
+                        ("dontAsk", "Skip actions needing approval"),
+                        ("auto", "Codex reviews (workspace only)"),
+                    ] {
+                        let key = s.key.clone();
+                        buttons = buttons.child(
+                            ui::line_btn(&t, SharedString::from(format!("ins-approval-{mode}")), 28.)
+                                .aria_label(format!("Restart Codex with approvals set to {label}"))
+                                .px(px(8.))
+                                .child(label)
+                                .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    let body = serde_json::json!({"edit": {"perm": [mode]}});
+                                    this.app.update(cx, |app, cx| app.relaunch(&key, body, Some("idle"), cx));
+                                })),
+                        );
+                    }
+                    d.child(ui::wrap("Restart after this reply with these approvals").text_size(ui::font(12.)))
+                        .child(buttons)
+                },
             )
             .into_any_element()
     }
@@ -1721,7 +1752,9 @@ impl BoardView {
                             .items_start()
                             .gap(px(6.))
                             .child(ui::icon("warn", 13., t.need).mt(px(2.)))
-                            .child(ui::wrap("Claude in Chrome isn't connected. Claude Code started this chat without it, so it can't use your browser. Start it in a terminal with claude --chrome to connect it.").flex_1().text_size(crate::ui::font(12.)).line_height(relative(1.45)).text_color(t.ink2)),
+                            .child(ui::wrap(if s.is_codex() {
+                                "Codex started without the Chrome bridge. Check Claude Code on this computer."
+                            } else { "Claude in Chrome isn't connected. Claude Code started this chat without it, so it can't use your browser. Start it in a terminal with claude --chrome to connect it." }).flex_1().text_size(crate::ui::font(12.)).line_height(relative(1.45)).text_color(t.ink2)),
                     )
                 })
                 .child(keys)

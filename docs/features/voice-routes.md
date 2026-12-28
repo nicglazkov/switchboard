@@ -12,7 +12,7 @@ Choose **Talk** on the desktop board or tap **Talk** in Chats on iPhone. Wait fo
 - “What’s waiting?” and “Which computers are online?” also work while you’re deciding whether to send a request. Answer the pending question when you’re ready.
 - Say “Start a new chat,” then “With Codex,” then give the task. If asked which computer to use, “Whatever’s free” asks Auto to choose an available computer. The agent can still use your plan or credits.
 - “Read the last reply from Work” reads suitable text aloud. Open the chat for anything skipped. Other people nearby can hear the reply.
-- “Stop Work” asks to stop that chat. Listen for its name and say “Yes.” Switchboard checks that the same chat is still working.
+- “Stop Work” asks to stop that chat. Listen for its name and say “Yes”, “Sure” or “Go ahead”. Switchboard checks that the same chat is still working.
 
 Try “Where did we fix the login bug?” Switchboard checks chat titles and available first and last messages. When it offers two chats, say “The second one” or “No, the other one.” Check the name before agreeing.
 
@@ -26,11 +26,13 @@ Claude Haiku can receive your question, the previous exchange, titles and states
 
 Listen to the whole question. Say “Sure, go ahead” or “Not now,” or use the **Yes** or **No** button. The Yes button names the action. If Switchboard asks which chat you mean, say its name or choose a chat on screen.
 
-On iPhone, “Mm-hm” can mean yes after Switchboard asks you to confirm a proposal. To confirm a named stop, say “Yes.” Agent permissions still need a tap.
+On iPhone, “Mm-hm” can mean yes after Switchboard asks you to confirm a proposal. For a named stop, give a clear yes on its own. If you add instructions, Switchboard asks again. Agent permissions still need a tap.
 
-“Maybe” asks Switchboard to repeat the question. You can add details before agreeing. Saying “Yes, and check the cost” can send the request with those extra words right away.
+“Maybe” asks Switchboard to repeat the question. If you are sending a message, “Yes, and check the cost” can send it with those extra words.
 
 “Never mind” cancels a proposal. If Switchboard is already checking for a reply, it stops checking. Work already sent can continue. To stop work, open the intended chat and say “Stop” on its own. Switchboard won’t guess which chat you mean by “the other one.”
+
+In a voice chat, say “Give me a second” if you need a pause. A longer instruction such as “Stop changing the theme” goes to the chat as a message. Say “Stop” by itself to request a stop.
 
 ### Answer an agent
 
@@ -47,7 +49,7 @@ The first time you start, allow microphone and speech access. Wait for **Listeni
 - **Take your time** keeps your words together through long pauses. You can also say “Let me talk” or “Wait until I ask you to respond.” Say “I’m done” or “Okay, go ahead” to send, or choose **Finish and send**.
 - **Mute** stops the microphone. You can still hear the answer. If you had started talking, check your words before sending. **Clear words** removes the current draft.
 - **Press each turn** leaves the microphone off between turns. On Mac, hold the shortcut while talking and release it to finish. You can also click **Talk**.
-- On Mac, speak during an answer to interrupt it. You can also click **Interrupt** or press the shortcut. Say “Hold on” to interrupt speech only. “Stop”, “Stop working” and “Cancel that” ask the agent to stop its work. If the helper cannot check for open questions, stop work in the chat.
+- On Mac, or with supported audio on Windows and Linux, speak during an answer to interrupt it. You can also click **Interrupt** or press the shortcut. Say “Hold on” to interrupt speech only. “Stop”, “Stop working” and “Cancel that” ask the agent to stop its work. If the helper cannot check for open questions, stop work in the chat.
 - Answer questions and approve actions by clicking in the chat. Your microphone setting stays the same. Voice holds your words for review until you answer. A sleeping chat needs **Wake and send**.
 - **Close voice** ends the conversation. Changing chats or leaving the window also stops voice. Work already sent continues.
 
@@ -57,7 +59,14 @@ If the chat disconnects, voice keeps trying to reconnect. Check your words befor
 
 Speech recognition and playback use installed software. Switchboard asks for microphone access only after you start. It never saves or uploads microphone audio. The short sounds bundled with the app are the same as on iPhone.
 
-The Mac uses Apple's on-device English speech recognition and an English system voice. Headphones help prevent echo. Check the output before starting again after a device change. Windows uses System.Speech with an installed English recognizer. Linux uses PocketSphinx and eSpeak, with aplay for cues. On Windows and Linux the microphone turns off during playback. Use the shortcut to interrupt. If a required part is missing, type in the chat.
+The Mac uses Apple's on-device English speech recognition and an English system voice. Check your output before starting again after a device change.
+
+On Windows and Linux, try headphones. When Switchboard recognizes the headphone output or can use echo cancellation, it keeps listening during spoken replies. It ignores “mm-hm” and words that match the reply. A nearby voice can still interrupt.
+
+- Windows uses System.Speech with an installed English recognizer. It tries the microphone’s call mode when Windows reports echo cancellation. It can interrupt on the first few words.
+- Linux uses PocketSphinx and eSpeak, with aplay for cues. With parecord and pactl, it can use a supported echo cancellation pair already selected in PulseAudio or PipeWire. Otherwise it uses arecord. PocketSphinx may need a pause to recognize a phrase.
+
+On other speakers, speak clearly and loudly to interrupt. If the voice stops and asks you to repeat, wait for **Listening** and say the whole request again. The first words only interrupt. You can always press the shortcut or click **Interrupt**. Use these controls with older PocketSphinx, when you press to talk each turn, or while the board reads a confirmation. Switchboard leaves your sound settings alone.
 
 If the desktop detects that the microphone stopped responding, it tries to reconnect. If voice pauses after repeated trouble or after sleep, check your default microphone and choose **Resume**. The local `voice.log` records events and numbers such as the sample rate. It leaves out speech and chat text.
 

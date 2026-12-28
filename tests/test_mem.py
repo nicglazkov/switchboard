@@ -326,6 +326,7 @@ class RealProcessTest(unittest.TestCase):
             time.sleep(0.1)
         hangs, service = (int((tmp / n).read_text()) for n in ('hangs', 'service'))
         self.addCleanup(lambda: subprocess.run(['kill', str(service)]))
+        until(lambda: os.getsid(service) == service, 'it has its own session')
         p.kill()  # as the node does with a request that takes too long
         p.wait()
         self.assertTrue(self._alive(hangs), 'nobody waits for it now')

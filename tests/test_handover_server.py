@@ -1,6 +1,6 @@
 """POST /api/handover (server/server.py handover, #628): a chat goes on with another model, or another agent takes over.
 The computer is a scripted stand-in."""
-import subprocess, time, unittest
+import json, subprocess, time, unittest
 from tests import test_server_jobs as jobs
 from tests.test_server import sess
 from tests.test_server_jobs import Machine, SID, server
@@ -155,6 +155,70 @@ class HandoverServerTest(unittest.TestCase):
         self.wait(app, self.ask(app, model='gpt-6-codex', when='once')['job'])  # the same chat: it goes back after one reply
         sw, = app.feat.switches.items.values()
         self.assertEqual((sw['once'], sw['state'], sw['to_model']), (True, 'waiting_reply', 'gpt-6-codex'))
+
+    def test_codex_approval_edit_needs_both_ends_and_keeps_the_chat(self):
+        app = self.app(agent='codex', account='cx')
+        body = dict(machine='desk', sid=SID, verb='relaunch', flags={'perm': ['dontAsk']}, when='idle')
+        with self.assertRaises(server.HttpError):
+            app.post('/api/action', body, 'SwitchboardDesktop/1')
+        self.m.features.extend(['codex_restart_approval', 'wait_awake'])
+        app.fleet.poll()
+        self.assertIn('codex_approval', app._features('desk', self.m.features))
+        for flags in ({'perm': ['plan']}, {'perm': ['auto'], 'model': ['gpt-6']}):
+            with self.assertRaises(server.HttpError):
+                app.post('/api/action', dict(body, flags=flags), 'SwitchboardApp/1')
+        for sender, agent in [(body, ''), (body, 'Python-urllib'), (dict(body, by='chat'), 'SwitchboardApp/1'),
+                              (dict(body, **{'from': {}}), 'SwitchboardDesktop/1')]:
+            with self.assertRaises(server.HttpError) as denied:
+                app.post('/api/action', sender, agent)
+            self.assertEqual(denied.exception.code, 403)
+        self.wait(app, app.post('/api/action', body, 'SwitchboardDesktop/1')['job'])
+        req, = self.m.got('resume')
+        self.assertEqual((req['sid'], req['codex']), (SID, {'approval': 'never'}))
+        self.assertTrue(req['wait_awake'])
+        self.assertNotIn('prompt', req)
+
+    def test_message_keeps_its_receipt_and_wake_rule_behind_approval(self):
+        app = self.app(agent='codex', account='cx')
+        req = dict(verb='resume', sid=SID, relaunch=True)
+        approval = dict(req=dict(req, codex={'approval': 'never'}), wait_idle=True)
+        app.jobs['prior'] = dict(kind='relaunch', machine='desk', plan=approval, state='queued')
+        plan = dict(req=dict(req, prompt='hello'), wait_idle=True, wait_awake=True, said=[dict(id='one', text='hello')])
+        self.assertIsNone(app._one_job('message', 'desk', plan, 'chat'))
+        self.assertEqual(plan['after_approval'], 'prior')
+        self.assertTrue(plan['wait_awake'])
+        self.assertNotIn('codex', plan['req'])
+        self.assertNotIn('prompt', approval['req'])
+
+    def test_approval_waits_resume_only_on_a_home_that_knows_the_order(self):
+        app = self.app(agent='codex', account='cx')
+        now = app.clock()
+        req = dict(verb='resume', sid=SID, relaunch=True)
+        for jid, plan in [('prior', dict(req=dict(req, codex={'approval': 'never'}))),
+                          ('next', dict(req=req, after_approval='prior'))]:
+            app.jobs[jid] = dict(kind='message' if jid == 'next' else 'relaunch', machine='desk',
+                                 plan=dict(plan, wait_idle=True), state='queued', wait_from=now,
+                                 created=now, out=None, title='chat')
+        with app.jobs_lock:
+            self.assertTrue(app._jobs_save())
+            saved = json.loads((app.state_dir / 'jobs.json').read_text())
+            for jid in ('prior', 'next'):
+                self.assertNotIsInstance(saved[jid]['wait_from'], (float, int))
+            app._take_jobs(saved, None)
+            for jid in ('prior', 'next'):
+                self.assertIn((app._drive, jid), app._resume)
+                self.assertEqual(app.jobs[jid]['wait_from'], now)
+
+    def test_immediate_message_checks_the_approval_result_before_delivery(self):
+        app = self.app(agent='codex', account='cx')
+        app.jobs['prior'] = dict(state='error', maybe_sent=True)
+        plan = dict(req=dict(verb='resume', sid=SID, prompt='hello', message=True),
+                    wait_idle=False, after_approval='prior', said=[dict(id='one', text='hello')])
+        app.jobs['next'] = dict(kind='message', machine='desk', plan=plan, state='queued',
+                                created=app.clock(), watched=app.clock(), out=None, title='chat')
+        app._drive('next')
+        self.assertIn('Check Codex approvals', app.jobs['next']['error'])
+        self.assertFalse(self.m.got('resume'))
 
     def test_a_codex_chat_changes_its_model_the_same_way(self):
         app = self.app(agent='codex', account='cx')

@@ -83,6 +83,18 @@ class FleetTest(unittest.TestCase):
         self.f.poll()
         self.assertEqual(self.f.snapshot()['machines'][0]['launcher'], {'alive': False, 'beat': None})
 
+    def test_changed_list_format_keeps_last_board_until_a_real_empty_list(self):
+        self.f.poll()
+        for bad in ({'items': []}, [None], [{'unknown': 1}]):
+            self.t.replies['desk']['sessions'] = bad
+            self.f.poll()
+            self.assertEqual(len(self.f.state['desk']['sessions']), 1)
+            self.assertTrue(self.f.state['desk']['online'], 'it answered')
+            self.assertTrue(self.f.state['desk']['slow'])
+        self.t.replies['desk']['sessions'] = []
+        self.f.poll()
+        self.assertEqual(self.f.state['desk']['sessions'], [])
+
     def test_offline_keeps_last_data(self):
         self.f.poll()
         self.t.down.add('desk')

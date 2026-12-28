@@ -5,7 +5,7 @@
 use crate::keys::Shared;
 use crate::lanes::Lanes;
 use crate::{NodeConfig, Own, VERSION};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use sb_hub::link_proto::{self, CLOSE_REPLACED, CLOSE_UNPAIRED, FromNode, ToNode};
 use sb_hub::pty::{self, Term};
 use serde_json::{Value, json};
@@ -21,7 +21,10 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{self, Message};
 
-const PING_EVERY: Duration = Duration::from_secs(20);
+const PING_EVERY: Duration = Duration::from_secs(5);
+/// Pings without a word before the link counts as gone: 30 s. One big message over a slow connection hides the
+/// answers behind it, and must not drop the link again and again.
+const QUIET_PINGS: u32 = 6;
 const RATE: u64 = 2 * 1024 * 1024;
 /// Messages waiting to go out to the hub; past it, terminal output waits (the PTY pushes back on the process).
 const LINK_BACKLOG: usize = 256;
@@ -167,7 +170,12 @@ pub async fn run(cfg: NodeConfig, own: Option<&Own>, lock: &Path, again: bool, k
                 if cfg.hub.is_empty() { "through the home computer".to_string() } else { format!("at {}", cfg.hub) };
             let began = Instant::now();
             match link_once(&cfg, lock, keys).await {
-                Ok(why) => log(format!("link closed: {why}")),
+                Ok(why) => {
+                    log(format!("link closed: {why}"));
+                    if began.elapsed() >= PING_EVERY {
+                        wait = 1;
+                    }
+                }
                 Err(Ok(Stop::Unpaired { why, linked })) => return End::Unpaired { why, linked },
                 Err(Ok(Stop::Replaced)) => {
                     // On Windows an update cannot stop or replace the node that is running, only move its file
@@ -180,10 +188,18 @@ pub async fn run(cfg: NodeConfig, own: Option<&Own>, lock: &Path, again: bool, k
                 }
                 Err(Err(e)) => log(format!("cannot reach the hub {at} ({e}); trying again in {wait} s")),
             }
-            if began.elapsed() > Duration::from_secs(60) {
-                wait = 1;
+            let pause = tokio::time::sleep(Duration::from_secs(wait));
+            if let Some(tunnel) = keys.and_then(|k| k.tunnel()).filter(|t| !t.status().connected) {
+                tokio::select! {
+                    _ = tunnel.wait_connected() => {
+                        wait = 1;
+                        continue;
+                    }
+                    _ = pause => {}
+                }
+            } else {
+                pause.await;
             }
-            tokio::time::sleep(Duration::from_secs(wait)).await;
             wait = (wait * 2).min(30);
         }
     };
@@ -343,7 +359,9 @@ async fn link_for(
     log(if matches!(dialer, Dialer::Iroh(_)) { "linked through the home computer" } else { "linked" });
     let mut holding = Holding { path: lock.to_path_buf(), file: None };
     holding.take();
-    let (mut sink, mut stream) = ws.split();
+    let (mut sink, stream) = ws.split();
+    let stream = stream.peekable();
+    tokio::pin!(stream);
     let (tx, mut rx) = mpsc::channel::<Message>(LINK_BACKLOG); // bounded: output waits for the hub, never piles up
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<u32>();
     let label = crate::hostname_label();
@@ -372,6 +390,8 @@ async fn link_for(
     let mut rpcs = tokio::task::JoinSet::new();
     let lanes = Arc::new(Lanes::here());
     let mut ping = tokio::time::interval(PING_EVERY);
+    // A wake from sleep needs one heartbeat, even after missing several.
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     ping.tick().await;
     let mut heard = Instant::now();
     let end = loop {
@@ -467,7 +487,12 @@ async fn link_for(
                 break Ok("the hub stopped taking messages".into());
             }
             _ = ping.tick() => {
-                if heard.elapsed() > PING_EVERY * 3 {
+                if heard.elapsed() >= PING_EVERY * QUIET_PINGS {
+                    // After a scheduler stall both branches can be ready.
+                    // Leave a queued frame for normal dispatch, including RPCs.
+                    if let Some(Some(_)) = stream.as_mut().peek().now_or_never() {
+                        continue;
+                    }
                     break Ok("the hub went quiet".into());
                 }
                 let _ = tx.try_send(Message::Ping(Vec::new().into()));
@@ -1023,6 +1048,16 @@ async fn open_term(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silent_link_is_retired_soon() {
+        assert!(PING_EVERY * (QUIET_PINGS + 1) <= Duration::from_secs(35));
+        let stream = futures_util::stream::iter([1]).peekable();
+        tokio::pin!(stream);
+        assert_eq!(stream.as_mut().peek().now_or_never(), Some(Some(&1)));
+        assert_eq!(stream.next().now_or_never(), Some(Some(1)));
+        assert_eq!(stream.as_mut().peek().now_or_never(), Some(None));
+    }
 
     /// A node whose "sb.py" is the shell script at `sb` (run with /bin/sh in place of Python).
     fn lab_cfg(hub: &str, sb: Option<&std::path::Path>) -> NodeConfig {

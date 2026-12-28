@@ -7,7 +7,7 @@ from tests.test_voice import SPOKEN
 
 
 class BoardDialogues(unittest.TestCase):
-    def play(self, turns, expected=(), prepare=None, helper=False):
+    def play(self, turns, expected=(), prepare=None, helper=False, tap_only=None):
         board = setup()
         if prepare:
             prepare(board)
@@ -16,6 +16,8 @@ class BoardDialogues(unittest.TestCase):
         for words, fragment in turns:
             heard = not words.startswith('~')
             request = dict(session='a'*24, text=words.lstrip('~'), op='board', ticket=ticket, heard=heard, helper=helper)
+            if tap_only is not None:
+                request['tap_only'] = tap_only
             result = board.voice.turn(request, 'desktop', 'local', 'app')
             line = result['say']
             self.assertIn(fragment, line, words)
@@ -30,6 +32,86 @@ class BoardDialogues(unittest.TestCase):
             else:
                 actual.append((sent['sid'], sent.get('text', sent.get('when'))))
         self.assertEqual(actual, list(expected))
+
+    def test_walking_agreement_after_a_question_back(self):
+        for question in ('Which computer?', 'Are you sure?', 'Where will it run?', 'What did I ask?',
+                         'Yes, and how long will that take?', 'Sure, and what computer will it run on?',
+                         'Yes, if the tests pass'):
+            with self.subTest(question=question):
+                self.play([('Start a chat on Laptop to run lint', 'Laptop'), (question, 'Laptop'),
+                           ('~sure', 'Laptop'), ('Uh, yeah go for it', 'On it')],
+                          [('laptop', None, 'run lint')])
+
+    def test_pause_and_blank_input_keep_both_buttons(self):
+        for pause in ('Please hold on', 'Hold on, please', 'Just a second', 'Wait', 'Give me a second', 'One second', 'One moment', 'Uh, hold on'):
+            board = setup()
+            offer = board.board('Tell Launch to retry')
+            again = board.board(pause, offer['ticket'])
+            self.assertIn('Take your time', again['say'])
+            for line in ('', 'sure'):
+                again = board.board(line, again['ticket'], heard=False)
+                self.assertTrue(again['confirm'])
+                self.assertIn('Send', again['say'])
+                self.assertEqual([c['say'] for c in again['choices']], ['yes', 'no'])
+            self.assertIn('Cancelled', board.board('Stop working, please', again['ticket'])['say'])
+            self.assertFalse(board.sent)
+
+    def test_long_board_titles_leave_room_for_the_question(self):
+        def prepare(board):
+            board.rows[-1].update(title='Is it ready? It passed. ' + 'Read ' * 20, status='busy')
+        self.play([('Tell Launch to retry', 'Send'), ('Who is working?', 'Working'),
+                   ('Say that again', 'Send'), ('Nah', 'Cancelled')], prepare=prepare)
+        board = setup()
+        board.rows[0]['title'] = 'Ready? Run. Again'
+        offer = board.board('Open Ready? Run. Again')
+        self.assertEqual(offer['say'].count('?'), 1)
+        self.assertIn('Talk to Ready Run Again', offer['say'])
+
+    def test_walk_status_during_a_pending_message(self):
+        for index, (words, expected) in enumerate(WALK):
+            with self.subTest(words=words):
+                status = words, expected
+                if index < 4:
+                    self.play([('Tell Launch to retry', 'Send'), status,
+                               ('Say that again', 'Send'), ('Yes', 'On it')], [('a', 'retry')])
+                elif index < 8:
+                    self.play([('New chat', 'work on'), status, ('On the laptop', 'work on'),
+                               ('Compare the two layouts', 'Laptop'), ('Cancel', 'Cancelled')])
+                elif index < 12:
+                    self.play([('Open Launch', 'Talk'), ('Yes', 'Talking'), status,
+                               ('Show the results', 'On it')], [('a', 'Show the results')])
+                elif index < 16:
+                    self.play([('Ask Launch to retry', 'Send'), status, ('~with logging', 'Added'),
+                               ('Yes', 'On it')], [('a', 'retry\nwith logging')])
+                else:
+                    self.play([('Open Launch', 'Talk'), status, ('Actually, open Max', 'Talk to Max'),
+                               ('Yes', 'Talking'), ('Go back', 'board')])
+
+    def test_pause_before_the_topic_and_correct_before_starting(self):
+        self.play([('Start a Codex chat', 'work on'), ('Uh, wait', 'Take your time'),
+                   ('Run lint', 'Codex'), ('Give me a moment', 'Take your time'),
+                   ('Actually, open Launch', 'Talk'), ('yes', 'Talking'),
+                   ('Stop changing the theme', 'On it')], [('a', 'Stop changing the theme')])
+        self.play([('Go back', 'board'), ('Are you still there?', 'here'), ('Start a chat on Laptop to check prices', 'Laptop'),
+                   ('Actually, start a chat on Laptop to run lint', 'Laptop'), ('Yes', 'On it')],
+                  [('laptop', None, 'run lint')])
+
+    def test_pause_before_the_question_finishes_cannot_replace_it(self):
+        self.play([('Tell Launch to retry', 'Send'), ('~Uh, wait', 'Send'),
+                   ('Stop, please', 'Cancelled'), ('Yes', 'Nothing pending')])
+
+    def test_sensitive_questions_do_not_take_a_spoken_yes(self):
+        for kind, line in [('permission', 'Read a file?'), ('question', 'Buy the plan?'),
+                           ('question', 'Delete the folder?'), ('plan', 'Leave plan mode?')]:
+            with self.subTest(kind=kind, line=line):
+                def prepare(board):
+                    board.q.update(kind=kind, line=line)
+                    if kind == 'question':
+                        board.q.update(title='Claude has a question', choices=['answer'], detail=[],
+                                       questions=[dict(question=line, options=[dict(label='Yes'), dict(label='No')])])
+                self.play([('Who needs me?', 'Colors'), ('What is Colors asking?', 'Tap'),
+                           ('Answer Colors with yes', 'Tap'), ('Yes', 'Nothing pending')],
+                          prepare=prepare, tap_only=False)
 
     def test_follow_up_needs_a_name(self):
         self.play([('What needs attention?', 'Colors'), ('The first one', 'Talk to Colors'),
@@ -84,7 +166,8 @@ class BoardDialogues(unittest.TestCase):
                    ('On the office', 'work on'), ('Run tests', 'Which computer'), ('Cancel', 'Cancelled')])
 
     def test_messages_that_sound_like_controls(self):
-        for text in ('Stop the spinner when it fails', 'Stop calling that function',
+        for text in ('Stop after this file', 'Stop running tests', 'Stop the animation', 'Stop when it passes',
+                     'Stop the spinner when it fails', 'Stop calling that function',
                      'Switch to dark mode', 'Please stop showing the alert'):
             self.play([('Open Launch', 'Talk'), ('yes', 'Talking'),
                        ('Which computers are online?', 'Laptop'), (text, 'On it')], [('a', text)])
@@ -177,8 +260,19 @@ class BoardDialogues(unittest.TestCase):
         self.assertIn('Cancelled', board.board('No, thanks.', follow['ticket'])['say'])
         self.assertFalse(board.sent)
 
+    def test_any_clear_yes_stops_the_named_chat(self):
+        for line in ('sure', 'Uh, yes.', 'yeah go ahead', 'absolutely'):
+            board = setup()
+            proposal = board.board('Stop Launch')
+            self.assertIn('Stop requested', board.board(line, proposal['ticket'])['say'], line)
+        board = setup()
+        proposal = board.board('Stop Launch')
+        again = board.board('sure, if it is done', proposal['ticket'])
+        self.assertNotIn('Stop requested', again['say'])
+        self.assertEqual(again['choices'], proposal['choices'])
+
     def test_stop(self):
-        for uncertain in ['Sure', 'Maybe', 'Yes but wait', 'Go ahead', 'Okay']:
+        for uncertain in ['Maybe', 'Yes but wait', 'Not sure']:
             with self.subTest(uncertain=uncertain):
                 self.play([('Stop Launch', 'Stop work'), (uncertain, 'Stop work'), ('~yes', 'Stop work'),
                            ('What is running?', 'Launch'), ('yes', 'Stop requested'), ('yes', 'Nothing pending')],
@@ -513,3 +607,50 @@ class BoardGuide(unittest.TestCase):
                 self.b.voice.guide.release()
                 self.assertNotIn('focus', self.ask('', ticket=ticket))
         self.assertFalse(self.b.sent)
+
+
+# 01-20. From a walk. A tilde means the person spoke over Switchboard.
+WALK = [
+    ("What's going on right now?", "Launch"),
+    ("What's still running?", "Launch"),
+    ("Who's working right now?", "Launch"),
+    ("Is anything running?", "Launch"),
+    ("What are we working on?", "Launch"),
+    ("Does anything need me?", "Colors"),
+    ("Anybody waiting on me?", "Colors"),
+    ("Did anyone ask me anything?", "Colors"),
+    ("What needs an answer?", "Colors"),
+    ("What's waiting for me?", "Colors"),
+    ("What's done?", "Garden"),
+    ("Did anything finish?", "Garden"),
+    ("What's finished so far?", "Garden"),
+    ("What just finished?", "Garden"),
+    ("Which chats are done?", "Garden"),
+    ("Can you tell me what's running?", "Launch"),
+    ("Could you tell me who needs me?", "Colors"),
+    ("Hey, what's running?", "Launch"),
+    ("Um, what needs my attention?", "Colors"),
+    ("What's running at the moment?", "Launch"),
+]
+
+# 21-40. Device scripts. The Swift and Rust turn tests drive the audio events.
+# 21 Talk to Launch / yes / start with the tests / reply begins / uh, wait / use the small suite.
+# 22 Reply begins / mm-hm / reply continues / stop / work stops once.
+# 23 Reply begins / a door slams / no words / volume returns.
+# 24 Reply begins / hold on / pause / I meant the other branch.
+# 25 Working / are you still there / hear status / keep listening.
+# 26 Working / stop working / repeated final recognition / one stop.
+# 27 Working / stop changing the theme / preserve the entire instruction.
+# 28 Dictate for ten minutes / short pauses / finish / one message.
+# 29 Take your time / dictate for twenty minutes / long pauses / send once.
+# 30 Use red, no, I mean blue / keep the correction with the request.
+# 31 First fix the tests and / pause / then show me the diff.
+# 32 Wait while I think / pause / actually use the existing file.
+# 33 A question arrives mid-dictation / finish speaking / keep the answer.
+# 34 A permission arrives / yes / wait for a tap.
+# 35 A purchase comes up / go ahead / wait for a tap.
+# 36 A deletion comes up / yes / wait for a tap.
+# 37 Leave plan mode / sure / wait for a tap.
+# 38 Lock the phone during dictation / unlock / finish the same thought.
+# 39 Call interrupts a sentence / resume / keep the first half.
+# 40 Return to the board / start a chat / correct the task / confirm once.

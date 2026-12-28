@@ -424,7 +424,9 @@
       "folder": "example",
       "machine": "studio",
       "request_id": "example-start",
-      "base_branch": "stage"
+      "base_branch": "stage",
+      "review_plan": true,
+      "combined_pr": false
     },
     "master/<mid>/limits": {
       "limits": {

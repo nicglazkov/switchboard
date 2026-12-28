@@ -662,7 +662,8 @@ class Reaper:
         subs = s.get('subs') if isinstance(s.get('subs'), dict) else {}
         if subs.get('working') or subs.get('asking'):
             return 'a chat under it is still working'
-        if not m.get('online') or m.get('agents_ok') is False:
+        if not m.get('online') or (m.get('agents_ok') is False and not (
+                s.get('kind') == 'background' and s.get('bg_id') and s.get('status') == 'idle')):
             return 'its computer has not said what is running'
         if 'stop_if_idle' not in feats:
             return 'its computer cannot check a stop itself yet'
@@ -2281,17 +2282,17 @@ class Auto:
             c = (self.data.get(name) or {}).get('caps')
         return c if isinstance(c, dict) else None
 
-    def caps(self, name):
-        st = self.settings().get(name)
+    def caps(self, name, settings=None):
+        st = (self.settings() if settings is None else settings).get(name)
         if not st or not st['on']:
             return None
         return apply_setting(self.detected(name), st)
 
-    def view(self, name, fetch=False):
+    def view(self, name, fetch=False, settings=None):
         """Settings' Capabilities for one machine: Auto on or off, what was found (each with a switch), the user's lines."""
         if fetch:
             self.fetch(name, timeout=20)
-        st = self.settings().get(name) or cap_setting(None)
+        st = (self.settings() if settings is None else settings).get(name) or cap_setting(None)
         c = self.detected(name)
         with self.lock:
             rec = self.data.get(name) or {}
@@ -2301,7 +2302,8 @@ class Auto:
                 'measured': rec.get('at'), 'error': rec.get('error') if not c else None, 'can': can_line(apply_setting(c, st)) if c else None}
 
     def all(self):
-        return {n: self.caps(n) for n in self.app.fleet.machines}
+        settings = self.settings()
+        return {n: self.caps(n, settings) for n in self.app.fleet.machines}
 
     def fetch(self, name, timeout=20):
         try:
@@ -2348,8 +2350,9 @@ class Auto:
             t.join(max(0, end - time.time()))
 
     def decorate(self, snap):
+        settings = self.settings()
         for m in snap['machines']:
-            c = self.caps(m['name'])
+            c = self.caps(m['name'], settings)
             m['caps'], m['can'] = c, can_line(c)
             m['chrome'] = self.chrome(m['name'])
             m['chrome_pref'] = False  # no machine is everyone's Chrome machine: each chat picks its own (chrome_machine)
@@ -3489,9 +3492,10 @@ class Dispatch:
         if m is None or rec.get('switched'):  # (the person uses that one)
             rec['stopped'] = 0
             return
-        if not m.get('online') or m.get('agents_ok') is False:
-            return  # nobody knows what runs there now: look again after the next poll
         row = next((s for s in m.get('sessions') or [] if s.get('sid') == sid), None)
+        if not m.get('online') or (m.get('agents_ok') is False and not (
+                row and row.get('bg_id') and row.get('status') == 'idle')):
+            return
         k = ck(name, sid)
         with self.lock:
             mine = bool((self.o.get(k) or {}).get('mine'))
@@ -4988,7 +4992,7 @@ class Features:
             body = dict(body)
             return self.budget_for(self.account_arg(body.pop('account', None))).op(body)
         if path.startswith('/api/master') and path not in ('/api/master/tool', '/api/master/estimate'):
-            self.app._by_person(origin)
+            self.app._by_person('chat' if self.app._non_person_sender(body, origin, ua) else origin)
         if path == '/api/master/estimate':
             return self.master.estimate(body)
         if path == '/api/master':

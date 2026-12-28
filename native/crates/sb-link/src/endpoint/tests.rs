@@ -335,7 +335,8 @@ async fn the_tunnel_comes_back_after_home_restarts() {
     // and comes back with the same key on the same port: the member finds it again by itself
     let (api, _) = http_server("second").await;
     let second = home_on(home_key, paired, Targets { api: Some(api), hub: None }, port).await;
-    until("the member is back", || m.tunnel.status().connected).await;
+    timeout(LONG, m.tunnel.wait_connected()).await.expect("the member is back");
+    assert!(m.tunnel.status().connected);
     assert!(get(m.port).await.unwrap().ends_with("second"));
     assert_eq!(second.ep.peers().len(), 1);
 }

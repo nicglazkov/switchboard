@@ -102,11 +102,17 @@ A new Codex chat can set the model, reasoning effort, approvals (asks first, nev
 requests), the sandbox, bypass (no approvals and no sandbox), web search, Claude in Chrome, a Codex profile, extra
 folders and a new Git worktree.
 
+## Changing approvals
+
+After the first message, open the desktop inspector or tap **Change approvals** in chat details on iPhone. Choose **Ask first**, **Skip actions needing approval** or **Codex reviews (workspace only)**. Switchboard waits until Codex is idle, then restarts the same chat. The last choice requires a compatible workspace sandbox.
+
+Answer any current question in Terminal first. If you started the chat with bypass, start a new chat to choose approvals. For a chat running in your own terminal, use `/permissions` there.
+
 ## Claude in Chrome
 
 Turn on **Claude in Chrome** to request Claude Code's browser tools for this Codex run. Switchboard uses
 `claude --claude-in-chrome-mcp` on the chat computer and leaves the account's `config.toml` alone. If Claude Code
-is missing or blocked by the OS, the chat can start without the tools.
+is missing or blocked by the OS, Switchboard warns you when Codex starts without the requested bridge.
 
 Open Chrome on that computer, enable the Claude extension and sign it in to the same Claude account as Claude Code.
 Check the profile and site grants before giving the chat a task. A running connector cannot confirm sign-in.
@@ -139,9 +145,7 @@ Stop ends Codex in that chat, and says so only once Codex has really ended. Hidi
 Switchboard can't confirm that it stopped, the chat stays on the board and you're told. A hidden
 chat comes back when you use it again.
 
-A stopped chat stays on the board and resumes with `codex resume`, in the same folder and with the same options. Codex
-chats aren't stopped on their own when idle, even once their cache is cold. Leaving the terminal leaves the chat
-running.
+A stopped chat stays on the board and resumes with `codex resume`, in the same folder and with the same options. Leaving the terminal keeps the chat running. If you turned on **Stop idle chats**, Switchboard checks that a managed chat is idle before stopping it.
 
 Typing `/new` in a chat starts a second one in the same terminal. Both stay on the board, and the first shows as
 stopped and can be resumed.
@@ -175,18 +179,15 @@ A chat you open yourself in a terminal doesn't get the connection.
 Choose Model on the board or the model name in the chat. The computer lists models and
 effort levels for your account. Choosing a different model restarts Codex with the same history.
 Switchboard waits for the reply unless you choose to stop it. The chat shows model changes
-as Codex records new turns. You can also pick a model and effort when starting a chat.
+as Codex records new turns. If your account no longer lists the model, refresh the list and choose again.
+If the new chat cannot sign in after a switch, choose **Open original chat**. Check the last message before sending it again.
 
 ## Limitations
 
 - The terminal runs on macOS, Linux and supported Windows computers. Switchboard can attach only to terminals it started.
   A paired device that only asks for Claude's own sessions won't see the separate Codex list.
-- Use Stop or Hide to tidy up. Start fresh and Compact rely on Claude's history and summary
-  format. Switchboard has no Codex command that safely replaces a running chat or compacts
-  its whole history. You can start a separate chat with `/new`.
-- Codex controls approvals and sandbox changes inside its terminal. Switchboard applies
-  launch settings on restart. It can't restore a model after exactly one message typed
-  directly in that terminal.
+- **Start fresh** and **Compact** use a summary to start another chat. Resume the existing chat to keep the same transcript.
+- Switchboard can't restore a model after exactly one message typed directly in the terminal.
 - Plan usage and hard limits are available. Codex doesn't report a price for each chat or
   a guaranteed cache lifetime, so Switchboard can't give a spending total or protect a warm cache.
 - Switchboard's computer control uses Claude Code's permission system. A Codex tool can't enable it.

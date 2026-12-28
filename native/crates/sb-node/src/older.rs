@@ -72,12 +72,14 @@ pub async fn watch(installed: PathBuf, works: impl Fn() -> bool) {
     let mut said = std::collections::HashSet::new();
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-        steady = if works() { steady + 1 } else { 0 };
+        steady = if works() { (steady + 1).min(2) } else { 0 };
         if steady < 2 {
             continue;
         }
         let at = installed.clone();
-        for (pid, done) in tokio::task::spawn_blocking(move || win::stop_older(&at)).await.unwrap_or_default() {
+        let found = tokio::task::spawn_blocking(move || win::stop_older(&at)).await.unwrap_or_default();
+        keep_current(&mut said, &found);
+        for (pid, done) in found {
             if said.insert((pid, done)) {
                 crate::link::log(match done {
                     Done::Stopped => format!("stopped an older switchboard-node that an update had left ({pid})"),
@@ -91,7 +93,12 @@ pub async fn watch(installed: PathBuf, works: impl Fn() -> bool) {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
+fn keep_current(said: &mut std::collections::HashSet<(u32, Done)>, found: &[(u32, Done)]) {
+    said.retain(|entry| found.contains(entry));
+}
+
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Done {
     Stopped,
@@ -223,6 +230,15 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finished_updates_leave_no_log_keys() {
+        let mut said = std::collections::HashSet::from([(1, Done::Stopped), (2, Done::Busy), (3, Done::Failed)]);
+        keep_current(&mut said, &[(2, Done::Busy)]);
+        assert_eq!(said, std::collections::HashSet::from([(2, Done::Busy)]));
+        keep_current(&mut said, &[]);
+        assert!(said.is_empty());
+    }
 
     #[test]
     fn only_a_node_an_update_left_counts() {

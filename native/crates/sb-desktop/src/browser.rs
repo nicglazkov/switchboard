@@ -1015,7 +1015,7 @@ impl BrowserView {
             .child(
                 div()
                     .flex_none()
-                    .w(px(54.))
+                    .w(ui::font(54.))
                     .flex()
                     .justify_end()
                     .font_family(NUM)
@@ -1031,7 +1031,7 @@ impl BrowserView {
             .flex()
             .gap(px(10.))
             .text_size(crate::ui::font(12.5))
-            .child(div().flex_none().w(px(76.)).text_color(t.faint).child(label.to_string()))
+            .child(div().flex_none().w(ui::font(76.)).text_color(t.faint).child(label.to_string()))
             .child(ui::wrap(value).flex_1().min_w_0().text_color(t.ink2))
             .into_any_element()
     }
@@ -1089,7 +1089,7 @@ impl BrowserView {
                     .gap(px(6.))
                     .text_size(crate::ui::font(12.))
                     .line_height(relative(1.45))
-                    .child(div().flex_none().w(px(34.)).text_color(t.faint).child(label.to_string()))
+                    .child(div().flex_none().w(ui::font(34.)).text_color(t.faint).child(label.to_string()))
                     .child(ui::wrap(line.to_string()).flex_1().text_color(t.dim))
             })
         };
@@ -1656,6 +1656,17 @@ impl BrowserView {
     }
 }
 
+fn history_segments(width: f32, scale: f32, choices: &[(String, String)]) -> bool {
+    // Leave room for the icon, gap and padding even with long computer labels.
+    choices.len() <= 4
+        && choices.iter().map(|(_, label)| 48. + label.chars().count() as f32 * 12.5 * scale).sum::<f32>()
+            <= width - 32.
+}
+
+fn history_detail_width(width: f32, embedded: bool) -> f32 {
+    if embedded { (width * 0.46).clamp(350., 460.) } else { 400. }
+}
+
 impl Render for BrowserView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = self.body(window, cx);
@@ -1696,7 +1707,8 @@ impl BrowserView {
         // The machine filter: segmented buttons for up to four choices, a dropdown past that.
         let mut mchoices = vec![(String::new(), "All computers".to_string())];
         mchoices.extend(machines);
-        let mseg = if mchoices.len() <= 4 {
+        let scale = ui::text_scale(self.app.read(cx).settings.ui_text_scale);
+        let mseg = if history_segments(f32::from(window.viewport_size().width), scale, &mchoices) {
             let mut seg = ui::seg_box(&t);
             for (name, label) in mchoices {
                 let on = self.machine == name;
@@ -1834,8 +1846,8 @@ impl BrowserView {
 
         let search = div()
             .flex_1()
-            .min_w(px(220.))
-            .max_w(px(420.))
+            .min_w(ui::font(300.))
+            .max_w(ui::font(420.))
             .h(crate::ui::font(34.))
             .px(px(11.))
             .flex()
@@ -2015,6 +2027,7 @@ impl BrowserView {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(12.))
                             .child(
@@ -2026,10 +2039,12 @@ impl BrowserView {
                             )
                             .child(what)
                             .child(search)
-                            .child(div().flex_1())
-                            .child(div().flex_none().text_size(crate::ui::font(12.5)).text_color(t.faint).child(count))
+                            .child(
+                                div().ml_auto().flex_none().text_size(ui::font(12.5)).text_color(t.faint).child(count),
+                            )
                             .child(
                                 ui::ghost(&t, "br-reload", Some("Refresh"), Some("update"))
+                                    .aria_label("Refresh")
                                     .h(crate::ui::font(28.))
                                     .px(px(8.))
                                     .text_size(crate::ui::font(12.5))
@@ -2057,7 +2072,7 @@ impl BrowserView {
                 div().flex_1().min_h_0().flex().child(div().flex_1().min_w_0().flex().flex_col().child(list)).child(
                     div()
                         .flex_none()
-                        .w(px(if self.embedded { 460. } else { 400. }))
+                        .w(px(history_detail_width(f32::from(window.viewport_size().width), self.embedded)))
                         .h_full()
                         .min_h_0()
                         .border_l_1()
@@ -2090,6 +2105,22 @@ mod tests {
 
     fn row(sid: &str, last: f64, state: &str) -> ApiBrowseRow {
         ApiBrowseRow { sid: sid.into(), last: Some(last), state: Some(state.into()), ..Default::default() }
+    }
+
+    #[test]
+    fn long_computer_filters_use_the_existing_menu() {
+        let choices = vec![(String::new(), "All computers".to_string()); 4];
+        for scale in [1.25, 1.5] {
+            assert!(!super::history_segments(820., scale, &choices));
+            assert!(super::history_segments(820., scale, &choices[..2]));
+        }
+    }
+
+    #[test]
+    fn history_keeps_room_for_results_on_a_narrow_board() {
+        assert!(820. - super::history_detail_width(820., true) >= 440.);
+        assert_eq!(super::history_detail_width(1280., true), 460.);
+        assert_eq!(super::history_detail_width(820., false), 400.);
     }
 
     #[test]

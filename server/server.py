@@ -1080,7 +1080,9 @@ class App:
     def _features(self, name, said, prefs=None, os_name=None):
         """What a computer's helper can do, as the apps get it."""
         own = [a['feature'] for a in fleet_mod.ACP.values()]
-        base = [f for f in said or [] if f not in ('agy_pick', *own)]
+        base = [f for f in said or [] if f not in ('agy_pick', 'codex_approval', 'codex_restart_approval', *own)]
+        if 'codex_restart_approval' in (said or ()) and 'relaunch' in base:
+            base.append('codex_approval')
         if os_name == 'windows':
             return [f for f in base if f not in fleet_mod.NOT_WINDOWS]
         return base + [a['feature'] for k, a in fleet_mod.ACP.items() if self._acp_model(name, k, prefs=prefs)]
@@ -2128,7 +2130,7 @@ class App:
         # a pinned model stays pinned
         return flags, flags_mod.launch_model(s), now.get('effort')
 
-    def relaunch_edit(self, body, message=None, queue=None, track=True):
+    def relaunch_edit(self, body, message=None, queue=None, track=True, *, origin='web', ua=''):
         """POST /api/action {verb: "relaunch", machine, sid, flags: {perm|agent|model|effort|chrome|dirs: [values],
         remove: [keys]}, when?}: the iPhone app sends what changes, not the whole set. The change is applied to what
         the chat was launched with, then it goes through relaunch like everyone else's. Without "when" it waits for the
@@ -2159,6 +2161,25 @@ class App:
             if keys - {'model', 'effort'}:
                 raise HttpError(400, f"Only the model and the effort of a chat with {fleet_mod.ACP[s['agent']]['name']} can be changed.")
             return self._acp_switch(name, sid, *((vals.get(k) or [None])[0] for k in ('model', 'effort')), when=body.get('when'))
+        if s.get('agent') == 'codex' and keys - {'model', 'effort'}:
+            self._by_person(origin)
+            if self._non_person_sender(body, origin, ua):
+                raise HttpError(403, 'Only a person can change approvals in the Switchboard app.')
+            self._check_chat_action(name, sid, 'relaunch')
+            features = self.fleet.state[name].get('features') or []
+            if 'codex_restart_approval' not in features or 'relaunch' not in features:
+                raise HttpError(409, 'Update Switchboard on the chat computer to change Codex approvals.')
+            approval = {'default': 'on-request', 'dontAsk': 'never', 'auto': 'auto'}.get((vals.get('perm') or [''])[0])
+            if keys != {'perm'} or remove or not approval or body.get('when') not in (None, 'idle', 'ask') or message or queue:
+                raise HttpError(400, 'Change Codex approvals separately, after the current reply.')
+            if s.get('kind') == 'interactive':
+                raise HttpError(409, 'Use /permissions in the open Codex terminal.')
+            if s.get('status') == 'waiting' or self.busy(name, sid).get('status') == 'waiting':
+                raise HttpError(409, 'Answer the current question in the Codex terminal first.')
+            req = {'verb': 'resume', 'sid': sid, 'relaunch': True, 'codex': {'approval': approval}}
+            if s.get('status') in ('busy', 'idle') and 'wait_awake' in features:
+                req['wait_awake'] = True
+            return self._submit('relaunch', name, {'req': req, 'wait_idle': True}, self._title(name, sid))
         flags, *current = self._runs_with(s, keys, remove)
         for k, flag in self.EDIT_FLAGS.items():
             if k not in vals or k in remove:
@@ -2712,10 +2733,20 @@ class App:
             start = self.jobs.get(jid, {}).get('wait_from') or begun  # a newer request in its place starts it over
             if self.jobs.get(jid, {}).get('cancel'):  # first: a called-off job never goes ahead
                 raise HttpError(409, 'Cancelled. Nothing was changed.')
-            if self.jobs.get(jid, {}).get('go'):  # asked for again, this time "now"
-                return self._go(jid)
             guarded = (self.jobs.get(jid, {}).get('plan') or {}).get('wait_awake')
             hold = self._message_hold(name, sid) if guarded else None
+            prior = (self.jobs.get(jid, {}).get('plan') or {}).get('after_approval')
+            waiting_approval = False
+            if prior:
+                change = self.jobs.get(prior, {})
+                if change and change.get('state') not in ('done', 'error'):
+                    waiting_approval = True
+                    hold = 'Waiting for the approval change.'
+                elif not change or change.get('unclear') or change.get('maybe_sent'):
+                    raise HttpError(409, 'Check Codex approvals before sending. Nothing was sent.')
+            job = self.jobs.get(jid, {})
+            if not hold and (job.get('go') or (prior and not job['plan'].get('wait_idle'))):
+                return self._go(jid)
             if hold:
                 b = dict(live=True, replying=True, summary=hold, subagents=[], commands=[], pending=[])
             else:
@@ -2765,13 +2796,13 @@ class App:
             else:
                 ends = 'It waits up to 4 hours.'
             self._set(jid, state='queued', step='waiting', note=f"{b['summary']} {ends}".strip(), wait_to=start + limit, wait_cmds=cmds)
-            self._wait_on(jid, name, sid, asked, ended, was)
+            self._wait_on(jid, name, sid, asked, ended, was, prior if waiting_approval else None)
 
     def _row_status(self, name, sid):
         rows = (self.fleet.state.get(name) or {}).get('sessions') or []
         return next((s.get('status') for s in rows if s.get('sid') == sid), None)
 
-    def _wait_on(self, jid, name, sid, asked, ended, was):
+    def _wait_on(self, jid, name, sid, asked, ended, was, prior=None):
         """Until the next check is worth making. Looking here every second costs its computer nothing: at a Cancel or
         a Now, at the chat's own word that a reply ended (ping), and at the list every action and the normal poll
         share. Then it asks a few times in a row, since the word can come a moment before Claude is done. Without
@@ -2780,6 +2811,8 @@ class App:
         while True:
             self.sleep(min(self.poll_every, QUICK_POLL))
             j, now, key = self.jobs.get(jid, {}), self.clock(), (name, sid)
+            if prior and self.jobs.get(prior, {}).get('state') in (None, 'done', 'error'):
+                return
             if j.get('cancel') or j.get('go'):
                 return
             if self._ended.get(key) != ended or (was == 'busy' and self._row_status(name, sid) != 'busy'):
@@ -2792,6 +2825,7 @@ class App:
             now, last = self.clock(), ((self.fleet.state.get(name) or {}).get('asked') or 0, self._list_asks.get(name) or 0)
             mine = not any(0 <= now - at < slow for at in last)
             if mine:
+                self._list_asks = {n: t for n, t in self._list_asks.items() if 0 <= now - t < slow}
                 self._list_asks[name] = now
         if mine:
             self.fleet.poll_one(name)  # nobody has asked for the list lately
@@ -3209,6 +3243,9 @@ class App:
     def machines_view(self):
         self.fleet_open()
         snap = {m['name']: m for m in self.fleet._machine_snap()}
+        prefs = self.prefs()
+        auto = self.feat.auto
+        settings = auto.settings()
         out = []
         for m in self.fleet.config():
             s = snap.get(m['name']) or {}
@@ -3222,9 +3259,9 @@ class App:
                         # answer_file: the file answer.on is there, which allows answers whatever the setting says
                         **{k: m.get(k) is True for k in fleet_mod.GRANTS}, 'sub_max': m.get('sub_max'), 'answer_file': s.get('answer_file') is True,
                         'needs_root': not m.get('root') and s.get('root_set') is False, 'root_suggest': s.get('root_suggest'),
-                        'versions': s.get('versions'), 'features': self._features(m['name'], s.get('features'), os_name=m.get('os')), 'updated': s.get('updated'),
+                        'versions': s.get('versions'), 'features': self._features(m['name'], s.get('features'), prefs=prefs, os_name=m.get('os')), 'updated': s.get('updated'),
                         'compact': s.get('compact'),  # its own compact window, as its Claude Code settings hold it
-                        'auto': self.feat.auto.settings().get(m['name'], {}).get('on', False), 'can': self.feat.auto.view(m['name'])['can']})
+                        'auto': settings.get(m['name'], {}).get('on', False), 'can': auto.view(m['name'], settings=settings)['can']})
         return {'ok': True, 'machines': out, 'max': fleet_mod.MACHINES_MAX}
 
     @staticmethod
@@ -3872,7 +3909,17 @@ class App:
                     and not (j.get('kind') == 'continue' and j.get('unclear') and j.get('want'))]:
             del self.jobs[jid]
         try:
-            self.jobs_mem.save(self.jobs)
+            # Older homes resume only numeric wait_from values. Keep the same
+            # key so restoring a backup still strips permission to resume.
+            saved = self.jobs.copy()
+            for jid, j in self.jobs.items():
+                if isinstance(j.get('wait_from'), (float, int)) and not j.get('started') and j.get('state') == 'queued':
+                    plan = j.get('plan') or {}
+                    req = plan.get('req')
+                    codex = req.get('codex') if isinstance(req, dict) else None
+                    if plan.get('after_approval') or (isinstance(codex, dict) and codex.get('approval')):
+                        saved[jid] = dict(j, wait_from={'approval': j['wait_from']})
+            self.jobs_mem.save(saved)
             self._jobs_unsaved = self._jobs_uncertain = False
             return True
         except OSError as exc:
@@ -4059,6 +4106,8 @@ class App:
                     and 0 <= now - num(j.get('created')) < ONCE_KEEP):
                 self._resume.append((self._drive, jid))
                 continue
+            if isinstance(j.get('wait_from'), dict) and 'approval' in j['wait_from']:
+                j['wait_from'] = j['wait_from']['approval']
             # wait_from is only there when the server that wrote it also wrote down `started` (_go)
             waited = (j.get('plan') or {}).get('wait_idle') and num(j.get('wait_from')) and not j.get('started') and not j.get('inner')
             if waited and not j.get('cancel') and now <= (num(j.get('wait_to')) or num(j['wait_from']) + CHILD_WAIT):
@@ -4271,6 +4320,11 @@ class App:
             if j.get('kind') not in ONE_JOB or j.get('state') in ('done', 'error') or j.get('cancel') \
                     or self._chat_of(j['kind'], j['machine'], j.get('plan')) != chat:
                 continue
+            pending_approval = ((j['plan'].get('req') or {}).get('codex') or {}).get('approval')
+            if pending_approval and kind == 'message' and plan.get('said'):
+                # Separate receipts. The message keeps its own wake and delivery rules.
+                plan['after_approval'] = jid
+                continue
             if (plan or {}).get('wait_awake') or (j.get('plan') or {}).get('wait_awake'):
                 raise HttpError(409, 'A request is waiting for this chat. Cancel it or let it finish first.')
             if (plan or {}).get('in_turn') and (j.get('plan') or {}).get('in_turn') and j['plan']['req']['verb'] == 'say':
@@ -4315,6 +4369,10 @@ class App:
         new. Each job keeps the changes asked for in their order (`changes`) and the messages (`said`), so the newest
         value wins for one setting and every other one stays. A move takes both along to the new chat."""
         old = json.loads(json.dumps(j['plan']))
+        if any(((p.get('req') or {}).get('codex') or {}).get('approval') for p in (old, plan)):
+            if old == plan:
+                return None
+            raise HttpError(409, 'Let the pending change finish before changing Codex approvals or sending a message.')
         if (old.get('req') or {}).get('model_once') or (plan.get('req') or {}).get('model_once'):
             if old == plan:
                 return None
@@ -4405,6 +4463,11 @@ class App:
             mark = {'want': kept or os.urandom(6).hex(), 'machine': name}
             req = dict(req, job=mark['want'])
         for wait in (*self.retry_waits, None):
+            if req.get('verb') == 'resume' and (req.get('codex') or {}).get('approval'):
+                state = self.fleet.state.get(name) or {}
+                if ('codex_restart_approval' not in (state.get('features') or [])
+                        or not fleet_mod.allows_control(state, 'codex', 'relaunch')):
+                    raise HttpError(409, 'Codex approvals are no longer available on this computer.')
             if req.get('wait_awake'):
                 features = (self.fleet.state.get(name) or {}).get('features') or []
                 if 'wait_awake' not in features or (req.get('verb') == 'say' and 'acp_wait_awake' not in features):
@@ -4436,7 +4499,7 @@ class App:
                 self._set(jid, step='retrying', note=str(e))
                 self.sleep(wait)
 
-    def _watch(self, jid, name, inner, step=None):
+    def _watch(self, jid, name, inner, step=None, voice=False):
         began = self.clock()
         deadline = began + WATCH_FOR
         while True:
@@ -4454,7 +4517,9 @@ class App:
             if self.clock() > deadline:
                 return {'state': 'error', 'error': f'This is taking too long. Check {self._label(name)} in the list in a minute.',
                         'unclear': True}
-            self.sleep(min(self.poll_every, QUICK_POLL) if self.clock() - began < QUICK_FOR else self.poll_every)
+            elapsed = self.clock() - began
+            interval = 0.16 if voice and elapsed < 1 else QUICK_POLL
+            self.sleep(min(self.poll_every, interval) if elapsed < QUICK_FOR else self.poll_every)
 
     def _drive(self, jid):
         with self.jobs_lock:
@@ -4462,7 +4527,7 @@ class App:
         try:
             if j['machine'] == 'auto':
                 j = self.feat.resolve_auto(jid, j)
-            if j['plan'].get('wait_idle'):
+            if j['plan'].get('wait_idle') or j['plan'].get('after_approval'):
                 self._wait_idle(jid, *self._chat_of(j['kind'], j['machine'], j['plan']), lasting_ok=j['kind'] in ('fresh', 'handover'))
                 with self.jobs_lock:
                     j = json.loads(json.dumps(self.jobs[jid]))  # a newer request may have taken its place (_one_job)
@@ -4473,6 +4538,7 @@ class App:
                 raise HttpError(409, 'The chat changed before delivery. Nothing was sent.')
             if plan.get('said'):
                 self.feat.subs.still(name, plan)  # one from a chat: it may have waited since it was allowed
+            spoken = False
             if j['kind'] == 'continue':
                 name, inner = self._continue_steps(jid, plan)
             elif j['kind'] == 'compact':
@@ -4481,6 +4547,7 @@ class App:
                 req = dict(plan['req'])
                 turns = plan.get('said') or []
                 if len(turns) == 1 and turns[0].get('voice') and req.get('verb') in ('resume', 'say'):
+                    spoken = True
                     req['voice_mid'] = turns[0]['id']
                 master = getattr(self.feat, 'master', None)
                 if master and req.get('verb') == 'resume' and master.job_of_master(f"{name}/{req.get('sid')}"):
@@ -4495,7 +4562,10 @@ class App:
                 res = {'state': 'done'}
             else:
                 self._set(jid, inner=inner, inner_at=self.clock(), machine=name, state='queued', step='queued')
-                res = self._watch(jid, name, inner)
+                if spoken:
+                    res = self._watch(jid, name, inner, voice=True)
+                else:
+                    res = self._watch(jid, name, inner)
             if j['kind'] == 'continue' and res.get('state') == 'done':
                 self._superseded(plan, name, res)
                 res = self._continued_done(plan, name, res)
@@ -5549,7 +5619,7 @@ class App:
                     raise HttpError(400, 'bad session id')
                 return self._call(name, {'verb': verb, 'sid': sid, 'ticket': body.get('ticket')})
             if verb == 'relaunch':  # the iPhone app's form of POST /api/relaunch
-                return self.relaunch_edit(body)
+                return self.relaunch_edit(body, origin=origin, ua=ua)
             if not isinstance(verb, str) or verb not in ACTION_VERBS:
                 raise HttpError(400, 'unknown action')
             sid = body.get('sid')
@@ -5919,16 +5989,13 @@ def make_handler(app):
                 changes = query.get('changes') == ['1']
                 since = query.get('since', [''])[0]
 
-                def tell(event, changed=False):
+                def tell(event):
                     nonlocal since
                     # Capture before taking the snapshot. A bump during it must wake us again.
                     version = app.version
                     data = {'v': version}
                     if changes:
-                        if changed:
-                            data = app.boards.change(version, lambda: app.get('/api/sessions'), since)
-                        else:
-                            data = app.boards.frame(app.get('/api/sessions'), since)
+                        data = app.boards.change(version, lambda: app.get('/api/sessions'), since)
                         since = data['id']
                     self.wfile.write(f'event: {event}\ndata: {json.dumps(data)}\n\n'.encode())
                     return version
@@ -5936,18 +6003,18 @@ def make_handler(app):
                 self.wfile.write(b'retry: 2000\n')
                 v = tell('hello')
                 self.wfile.flush()
-                end = time.time() + STREAM_FOR
-                told = time.time()
-                while time.time() < end:
+                end = time.monotonic() + STREAM_FOR
+                told = time.monotonic()
+                while time.monotonic() < end:
                     nv = app.wait_change(v, STREAM_BEAT)
-                    if nv == v and time.time() - told < STREAM_IDLE:
+                    if nv == v and time.monotonic() - told < STREAM_IDLE:
                         self.wfile.write(b': beat\n\n')
                     else:
                         # Also when nothing changed for a while: the phone loads the list only on a change, and
                         # on a quiet fleet its copy grew old enough to grey every chat as "as of 2m ago".
                         if nv != v:
                             time.sleep(0.12)  # a burst of changes goes out as one
-                        v, told = tell('change', nv != v), time.time()
+                        v, told = tell('change'), time.monotonic()
                     self.wfile.flush()
             except OSError:
                 pass

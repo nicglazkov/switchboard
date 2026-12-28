@@ -504,6 +504,28 @@ class ClaudeTest(Old, Chats):
         scan.assert_called_once_with()
         self.assertEqual([row.get('handover_login_failed') for row in rows], [None, None, 'old'])
 
+    def test_codex_structured_refusal_after_large_instructions_without_an_index(self):
+        p = self.root / 'rollout.jsonl'
+        failed = dict(type='event_msg', payload=dict(type='turn_failed', codex_error_info='unauthorized'))
+        p.write_text(json.dumps({'instructions': 'a' * 32000}) + '\n' + json.dumps(failed))
+        row = dict(sid=NEW, agent='codex', turn_error='Sign in again.')
+        with mock.patch.object(self.sb, 'codex_find', return_value={'transcript': p}):
+            self.assertTrue(self.sb._handover_first_reply_unauth(row))
+            with mock.patch.object(self.sb, '_indexed_reply', return_value=0):
+                self.assertTrue(self.sb._handover_first_reply_unauth(row))
+            failed['payload']['will_retry'] = True
+            p.write_text(json.dumps(failed))
+            self.assertFalse(self.sb._handover_first_reply_unauth(row))
+
+    def test_acp_first_login_failure_offers_original_only_before_a_completed_turn(self):
+        for agent in self.sb.ACP_AGENTS:
+            row = {'sid': NEW, 'agent': agent, 'turn_error': 'Sign in again.'}
+            with mock.patch.object(self.sb, 'acp_get', return_value=dict(row)) as read:
+                self.assertTrue(self.sb._handover_first_reply_unauth(row))
+                read.return_value['used'] = True
+                self.assertFalse(self.sb._handover_first_reply_unauth(row))
+                self.assertFalse(self.sb._handover_first_reply_unauth(dict(row, turn_error=None)))
+
     def test_first_reply_not_logged_in_offers_original_chat(self):
         p = self.claude_chat()
         self.write(self.items_chat())

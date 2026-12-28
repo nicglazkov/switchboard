@@ -55,6 +55,8 @@ def hub_call(method, path, body=None, timeout=10, hub=None):
             msg.endswith(" isn't linked to the hub right now.")
             or msg == "Can't tell which computers are linked to the hub right now. Nothing was sent."
             or msg == "Your home computer can't read its list of linked computers right now.")
+        if refused and msg.endswith(" isn't linked to the hub right now."):
+            raise fleet_mod.LinkDown(msg)
         midway = e.code >= 500 and not refused
         raise (fleet_mod.MaybeDelivered if midway else OSError)(msg)
     except urllib.error.URLError as e:  # the request never left: nothing listens there
@@ -126,10 +128,18 @@ def sync(fleet, hub=None, *, poll_new=True):
         if not isinstance(nodes, list):
             fleet.node_offline = {}
             return None
-        return _sync_locked(fleet, nodes, poll_new, started)
+        pending = []
+        changed = _sync_locked(fleet, nodes, pending if poll_new else None, started)
+    # A busy helper must not hold up newer hub observations.
+    for name, row in pending:
+        try:
+            fleet.poll_one(name, expected=row)
+        except Exception:
+            continue
+    return changed
 
 
-def _sync_locked(fleet, nodes, poll_new, started):
+def _sync_locked(fleet, nodes, pending, started):
     want = {n['name']: n for n in nodes if isinstance(n, dict) and isinstance(n.get('name'), str)
             and fleet_mod.NAME_RE.fullmatch(n['name'])}
     changed = False
@@ -162,10 +172,14 @@ def _sync_locked(fleet, nodes, poll_new, started):
             if (fleet.machines.get(name) or {}).get('target') != m['target']:
                 continue
             if n.get('online') is True and (name not in seen or seen[name] != n.get('since')):
-                seen[name] = n.get('since')
-                if poll_new and n.get('since') is not None:  # older links are polled in the regular round
-                    fleet.poll_one(name)
-            elif n.get('online') is False and name in seen:
+                with fleet.lock:
+                    if not added and name in fleet.state:
+                        fleet.state[name] = dict(fleet.state[name])  # retire reads from the previous connection
+                    seen[name] = n.get('since')
+                    if pending is not None and n.get('since') is not None:
+                        pending.append((name, fleet.state[name]))
+            elif n.get('online') is False and (name in seen or (fleet.state.get(name) or {}).get('online') is not False
+                                                or (fleet.state.get(name) or {}).get('slow')):
                 seen.pop(name, None)
                 fleet.store(name, {'online': False, 'slow': False, 'error': 'its link to the hub dropped'}, link_down=True)  # offline now, not at the next poll
         except Exception:

@@ -7,6 +7,7 @@ yet is dated today.
     scripts/changelog.py            # rewrite CHANGELOG.md
     scripts/changelog.py --check    # exit 1 when CHANGELOG.md is out of date or the notes break a rule
 """
+from pathlib import Path
 import datetime, json, os, re, subprocess, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -21,7 +22,7 @@ TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|\b(?:%s)\(' % '|'.join(GROUPS))
 
 def releases(path=None):
     """[(version, [(group, [note, ...]), ...])], newest first, read from the Rust source."""
-    s = open(path or ABOUT, encoding='utf-8').read()
+    s = Path(path or ABOUT).read_text(encoding='utf-8')
     body = s[s.index('pub const RELEASES'):]
     body = body[:body.index('\n];')]
     out = []
@@ -99,11 +100,11 @@ if __name__ == '__main__':
         print(line, file=sys.stderr)
     text = render()
     if '--check' in sys.argv:
-        cur = open(OUT, encoding='utf-8').read() if os.path.exists(OUT) else ''
+        cur = Path(OUT).read_text(encoding='utf-8') if os.path.exists(OUT) else ''
         if cur != text:
             print('CHANGELOG.md is out of date: run scripts/changelog.py', file=sys.stderr)
         sys.exit(0 if cur == text and not bad else 1)
     if bad:
         sys.exit(1)
-    open(OUT, 'w', encoding='utf-8').write(text)
+    Path(OUT).write_text(text, encoding='utf-8')
     print(f'wrote {OUT} ({len(releases())} versions, {sum(len(n) for _, gs in releases() for _, n in gs)} notes)')

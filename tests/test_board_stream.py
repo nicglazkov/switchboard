@@ -78,6 +78,16 @@ class Replay(unittest.TestCase):
         with self.assertRaises(ValueError):
             fleet._expand_sessions({'session_changes': [-1]}, base)
 
+    def test_identical_snapshot_needs_no_chunk_scan(self):
+        from unittest.mock import patch
+        history = board_stream.History()
+        board = dict(v=7, sessions=[dict(title='First'), dict(title='Second')])
+        raw = replay(b'', history.frame(board, ''))
+        with patch.object(board_stream, 'chunks', side_effect=AssertionError('scanned twice')):
+            same = history.frame(board, digest(raw))
+        self.assertEqual(same['parts'], [[0, len(raw)]])
+        self.assertEqual(replay(raw, same), raw)
+
     def test_design_examples(self):
         raw = b''
         activities = set()

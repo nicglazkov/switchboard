@@ -14,6 +14,14 @@ See [platform support](../platforms.md) and [Codex parity](codex-parity.md). The
 
 When an adapter changes, update its row and run tests.test_adapters_173. Record live evidence separately from advertised support.
 
+## If a switch fails
+
+If a new chat reports a sign-in failure on its first turn, look for **Open original chat** on desktop or iPhone. This works with Claude Code, Codex, Antigravity, OpenCode and Copilot when the computer can identify the failure. Check both chats before sending anything again.
+
+## Codex approvals on restart
+
+On a managed Codex chat the server advertises `codex_approval` in the computer's features when its helper has both `codex_restart_approval` and `relaunch`. The agent must allow relaunch. The existing `/api/action` relaunch edit takes one `perm` choice at a time. The values `default`, `dontAsk` and `auto` mean ask first, skip actions that need approval and let Codex review within the workspace. An approval restart carries no message. Answer a pending question in the terminal first. The setting cannot answer a question.
+
 ## Workflow audit for 0.9.41
 
 Read on 2026-12-27 against 8eb8d9fe and this working tree. The rows below describe Switchboard code paths. All are conditional on the selected computer. Installed versions, model limits, subscriptions, enterprise restrictions and live results remain unknown.

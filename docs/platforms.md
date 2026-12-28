@@ -1,6 +1,6 @@
 # Platform support
 
-This table describes the 0.9.46 source tree. It does not promise a download or a release date.
+This table describes the 0.9.47 source tree. It does not promise a download or a release date.
 See [The apps](apps.md) for availability. Phone clients control chats running on computers.
 
 **Done** means the main action is implemented. **Partial** means controls or coverage differ.
@@ -14,7 +14,7 @@ Include all five platforms in the pull request's Platform support section for co
 | Chat and Terminal switch | Done | Done | Done | N/A | N/A | Code | Desktop Claude Code and Codex tabs require both controls. Phone apps use separate views. |
 | Independent folder checks | Partial | Partial | Partial | Partial | Planned | Code | Desktop and iPhone run enabled Git checks from Review and pictures. Tests and untracked files are outside the check. |
 | Review imported pictures | Done | Done | Done | Done | Planned | Code | Import PNG files for a job report. Desktop compares side by side. |
-| Quick chat | Done | Done | Done | Partial | Planned | Code | Press Command or Control with Shift and J on desktop. On iPhone use Command with Shift and J. With Auto, desktop asks where to upload after you choose files. On iPhone pick a computer before attaching files. |
+| Quick chat | Done | Done | Done | Done | Planned | Code | Press Command or Control with Shift and J on desktop. On iPhone use Command with Shift and J. With Auto, desktop and iPhone let you select files before choosing the destination computer. |
 | Board by state | Done | Done | Done | Partial | Partial | Code | Phones group chats in a list. |
 | Chat states | Done | Done | Done | Done | Partial | Code | Android shows fewer agent details. |
 | Chats sent by agents | Done | Done | Done | Done | Done | Code | Expand a group to see its chats. |
@@ -79,9 +79,10 @@ Include all five platforms in the pull request's Platform support section for co
 | Undo desktop setup | Done | Done | Done | N/A | N/A | Code | Undo individual changes or the listed group. Only selected pairings lose access. The home server stays. |
 | Review app removal | Done | Done | Done | N/A | N/A | Code | Supported Mac and Linux installs move the app to the Trash. Use the package manager for packaged Linux installs and the uninstaller on Windows. |
 | App updates | Done | Partial | Done | Planned | Planned | Code | Windows uses an installer. Phone distribution is separate. |
-| Codex details | Done | Done | Done | Done | Partial | Code | The available controls differ from Claude Code. |
+| Page timings | N/A | N/A | N/A | Done | N/A | Code | Settings shows the latest time to display content, including saved results. Readings clear when you quit. |
+| Codex details | Done | Done | Done | Done | Partial | Code | Desktop and iPhone can change approvals on restart for managed chats. Answer pending Codex questions in Terminal. |
 | Silk Compute accounts | Done | Done | Done | Done | Planned | Code | Account setup requires a supported client. |
-| Voice and dictation | Done | Done | Done | Done | Partial | Code | Desktop and iPhone have Talk on the board and in chats. Desktop uses local speech and offers F6, F7 or F8. Optional Board helper uses Claude Haiku on desktop and iPhone. Android has dictation. |
+| Voice and dictation | Done | Done | Done | Done | Partial | Code | Desktop and iPhone have Talk on the board and in chats. Desktop uses local speech and offers F6, F7 or F8. On Windows and Linux, speaking over a reply depends on the headset, echo cancellation and recognizer. You may need to repeat your words. Optional Board helper uses Claude Haiku on desktop and iPhone. Android has dictation. |
 | App links | Planned | Planned | Planned | Done | Partial | Code | Phone link handling varies by destination. |
 | Accessibility | Partial | Partial | Partial | Partial | Partial | Code | Full screen reader coverage still needs device checks. |
 | Keyboard shortcuts | Done | Partial | Partial | Partial | Partial | Code | On iPhone use Command with Shift and a bracket to step through Chats and open tabs. Terminal modifiers differ. |
@@ -91,7 +92,7 @@ Include all five platforms in the pull request's Platform support section for co
 | Prepare a project | Done | Done | Done | Done | Planned | Code | Review commands, missing tools, key names and account checks before running setup. |
 | Carry on after sleep | Done | Done | Done | Done | Planned | Code | Save after replies, mark work safe to repeat and choose which copy can push through Switchboard. [Direct Git pushes have limits](features/working-together.md#carry-on-when-a-computer-sleeps). |
 | Projects | Done | Done | Done | Done | Planned | Code | Desktop and iPhone default to projects. Join projects, undo a join, split folders, set the Auto copy and compare notes. Grouping doesn’t save files. Desktop and iPhone show conflicting versions side by side. Choose one to save for the project without changing the original files. |
-| Master jobs | Done | Done | Done | Done | Partial | Code | Desktop and iPhone can estimate and start jobs and show both copies after a merge conflict. Android can open existing jobs, inspect workers, pause, resume and stop. |
+| Master jobs | Done | Done | Done | Done | Partial | Code | Desktop and iPhone can start jobs, wait for plan approval, show both copies after a conflict and open one draft for a group of issues. Android can open existing jobs, inspect workers, pause, resume and stop. |
 | Connections | Done | Done | Done | Done | Planned | Code | Inspect the route to a paired computer. |
 | Change model and effort | Done | Done | Done | Done | Planned | Code | Only supported choices are offered. |
 | Antigravity | Done | Done | Done | Done | Planned | Code | Windows computers need the node. |

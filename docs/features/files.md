@@ -125,6 +125,8 @@ don't show. On a Mac, a folder you haven't given permission for can also look em
 
 ## Files on iPhone
 
-In Quick chat with **Auto** selected, choose a computer when you attach files. Choosing the computer keeps your message and folder. Check both before starting the chat.
+In Quick chat with **Auto** selected, tap **Attach files**. Pick **Photos and videos** or **Files**, then choose an online computer for the upload. You can also tap **Choose computer** first. Your message and folder stay in place. Check both before starting the chat.
+
+When you return to Files, you may see a saved folder list while it refreshes. If the refresh fails, **Showing saved folder** means the contents may have changed on the computer.
 
 With a keyboard, move between tabs with **Command+Shift+[** and **Command+Shift+]**. Press **Command+Shift+F** to open Files. From a chat, it uses the chat’s folder when known. From Chats, it uses the current computer filter. You can also search for “current folder” when the chat has a known folder.

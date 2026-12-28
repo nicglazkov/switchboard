@@ -566,6 +566,7 @@ pub struct BoardView {
     pub group_drop: Option<(String, usize)>,
     /// The once-a-second redraw that moves the live state (a warm countdown) along while a terminal tab shows.
     live_ticking: bool,
+    offscreen: bool,
     /// The window's width at the last frame: how much room the terminal tabs have.
     pub win_w: f32,
     pub win_h: f32,
@@ -701,7 +702,9 @@ impl BoardView {
                 if this.shot_offline {
                     this.apply_offline_shot(cx);
                 }
-                this.watch_frames();
+                if !this.offscreen {
+                    this.watch_frames();
+                }
                 if this.restore_due && app.read(cx).live {
                     this.restore_due = false;
                     this.restore_tabs(cx);
@@ -742,7 +745,9 @@ impl BoardView {
                     this.sub_list = None;
                     this.cont_open = None;
                 }
-                cx.notify()
+                if !this.offscreen {
+                    cx.notify();
+                }
             }),
             cx.subscribe_in(&app, window, |this, _, ev: &AppEvent, window, cx| match ev {
                 AppEvent::Select(key) => {
@@ -963,9 +968,13 @@ impl BoardView {
             }),
             // Back on screen (or in front again): make sure frames are flowing, no corner drag needed.
             crate::wake::watch(window),
+            cx.observe_window_visibility(window, |this: &mut BoardView, _, window, cx| {
+                this.follow_visibility(window, cx);
+            }),
             // In front again: frames flowing. The terminals need no nudge: the hub keeps their screens (Redraw, Cmd+Shift+R,
             // sends one again by hand).
             cx.observe_window_activation(window, |this: &mut BoardView, window, cx| {
+                this.follow_visibility(window, cx);
                 if !window.is_window_active() {
                     this.voice.update(cx, |voice, cx| voice.close(cx));
                 }
@@ -1133,6 +1142,7 @@ impl BoardView {
             drop_group: None,
             group_drop: None,
             live_ticking: false,
+            offscreen: !crate::wake::drawing(window),
             win_w: 1440.,
             win_h: 900.,
             how_open: false,
@@ -1917,7 +1927,9 @@ impl BoardView {
         let sub = cx.subscribe(tab, |this, tab, ev: &TermEvent, cx| match ev {
             TermEvent::Changed => {
                 this.remember_tabs(cx); // a job's tab learns its chat once the job is done
-                cx.notify()
+                if !this.offscreen {
+                    cx.notify();
+                }
             }
             TermEvent::Flags(k) => this.open_flags(k.clone(), cx),
             TermEvent::Close if this.float.as_ref() == Some(&tab) => this.force_close_float(cx),
@@ -2135,6 +2147,23 @@ impl BoardView {
                 s.save_settings();
             }
         });
+    }
+
+    fn follow_visibility(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let offscreen = !crate::wake::drawing(window);
+        if self.offscreen == offscreen {
+            return;
+        }
+        self.offscreen = offscreen;
+        self.frame_wanted = None;
+        self.frame_active = false;
+        let shown = self.tab.checked_sub(1).and_then(|i| self.tabs.get(i));
+        for tab in shown.into_iter().chain(self.float.iter()) {
+            tab.update(cx, |t, cx| t.window_visibility(!offscreen, cx));
+        }
+        if !offscreen {
+            cx.notify();
+        }
     }
 
     /// The board changed and a frame is due: notes it, and says in the log when the window has not drawn one for a
@@ -3692,6 +3721,7 @@ impl BoardView {
 
 impl Render for BoardView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.follow_visibility(window, cx);
         window.set_rem_size(px(16. * ui::text_scale(self.app.read(cx).settings.ui_text_scale)));
         let had = window.focused(cx);
         self.frame_drawn(window.is_window_active());
@@ -3793,7 +3823,7 @@ impl Render for BoardView {
         // The tab that shows is never hidden in a folded group (its chat joined one elsewhere, or the tab beside it
         // closed): the group opens.
         self.unfold_shown(cx);
-        if !self.tabs.is_empty() && !self.live_ticking {
+        if !self.offscreen && self.tab > 0 && !self.live_ticking {
             self.live_ticking = true;
             cx.spawn(async move |this, cx| {
                 loop {
@@ -3802,13 +3832,12 @@ impl Render for BoardView {
                     // not its text: telling the tab itself would have `GridView` build every row again (#267).
                     let go = this
                         .update(cx, |v, cx| {
-                            if v.tabs.is_empty() {
+                            if v.offscreen || v.tab == 0 || v.tab > v.tabs.len() {
                                 v.live_ticking = false;
                                 return false;
                             }
                             // (while the board counts seconds itself, that redraws this too)
-                            let shows = v.tab.checked_sub(1).is_some_and(|i| i < v.tabs.len());
-                            if shows && !v.app.read(cx).counts_seconds(AppState::now()) {
+                            if !v.app.read(cx).counts_seconds(AppState::now()) {
                                 cx.notify();
                             }
                             true

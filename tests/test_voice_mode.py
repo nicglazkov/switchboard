@@ -359,6 +359,14 @@ class Server(unittest.TestCase):
     def ask(self, **kw):
         return voice.mode(self, dict({'machine': 'desk', 'sid': SID, 'id': TALK}, **kw), HttpError)
 
+    def test_only_spoken_jobs_check_early_then_back_off(self):
+        for spoken in (False, True):
+            app = mock.Mock(poll_every=5)
+            app.clock.side_effect = [0, 0, 0, 2, 2, 21, 21]
+            app._call.side_effect = [{'state': 'running'}] * 3 + [{'state': 'done'}]
+            server_mod.App._watch(app, 'job', 'desk', 'inner', voice=spoken)
+            self.assertEqual(app.sleep.call_args_list, [mock.call(0.16 if spoken else 1), mock.call(1), mock.call(5)])
+
     def test_voice_preparation_needs_no_board_scan(self):
         app = mock.Mock()
         app._machine.return_value = 'desk'

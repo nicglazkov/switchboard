@@ -1159,7 +1159,8 @@ impl BoardView {
     pub fn scene_screen(&self, c: &Ctx, s: Strip, held: Held) -> AnyElement {
         let t = c.t;
         // Allow a full column each for the heading, instructions and actions.
-        let tall = stack_strip(self.win_w, s.wide);
+        let tall = stack_strip(self.win_w / ui::text_scale(c.app.settings.ui_text_scale), s.wide);
+        let heading_width = (self.win_w - 800.).clamp(340., 390.);
         // The strip takes at most this much, and scrolls inside: its buttons stay in sight.
         let most = ((self.win_h - ui::header()) * 0.64).max(200.);
         let icon = cue(self.setup.as_ref().map(|setup| setup.page));
@@ -1171,8 +1172,8 @@ impl BoardView {
         );
         let head = div()
             .flex_none()
-            .when(!tall, |d| d.w(px(340.)))
-            .max_w(px(if tall { 760. } else { 340. }))
+            .when(!tall, |d| d.w(px(heading_width)))
+            .max_w(px(if tall { 760. } else { heading_width }))
             .flex()
             .flex_col()
             .gap(px(6.))
@@ -1272,6 +1273,8 @@ mod tests {
         assert!(stack_strip(900., false));
         assert!(stack_strip(1024., false));
         assert!(stack_strip(1280., true));
+        assert!(stack_strip(1280. / 1.25, false));
+        assert!(stack_strip(1280. / 1.5, false));
         assert!(!stack_strip(1280., false));
     }
 

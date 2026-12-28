@@ -51,6 +51,11 @@ objc = "=0.2.7"
 raw-window-handle = "=0.6.2"
 
 [target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = [
+    "Media_Capture", "Media_Devices", "Media_Effects",
+    "Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant", "Win32_System_WinRT",
+] }
 # Reads HKCR\claude: is the Claude desktop app installed (see src/claude_app.rs).
 windows-registry = "=0.6.1"
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Threading"] }

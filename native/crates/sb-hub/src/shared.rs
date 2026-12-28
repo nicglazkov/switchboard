@@ -334,11 +334,16 @@ impl Shared {
         st.out_bytes += b.len() as u64;
         let first = !st.opened;
         st.opened = true;
-        for v in st.viewers.iter_mut() {
+        let mut viewers = st.viewers.iter_mut().peekable();
+        while let Some(v) = viewers.next() {
             if first {
                 v.push(Out::Open);
             }
             if !v.behind.load(Ordering::Relaxed) {
+                if viewers.peek().is_none() {
+                    v.push(Out::Bytes(b));
+                    break;
+                }
                 v.push(Out::Bytes(b.clone()));
             }
         }
@@ -554,6 +559,16 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join(" ")
+    }
+
+    #[test]
+    fn one_viewer_takes_the_original_buffer() {
+        let (sh, _rx, _io) = lab();
+        let mut seat = sh.join(hello(80, 24));
+        let bytes = b"line".to_vec();
+        let ptr = bytes.as_ptr();
+        sh.output(bytes);
+        assert!(drain(&mut seat).iter().any(|o| matches!(o, Out::Bytes(b) if b.as_ptr() == ptr)));
     }
 
     #[test]

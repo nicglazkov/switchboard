@@ -99,9 +99,12 @@ class Failover:
     def _take(self, raw, _status):
         base = _blank_store()
         if isinstance(raw, dict):
-            for k in base:
-                if isinstance(raw.get(k), dict):
-                    base[k] = dict(raw[k])
+            # Older servers may update their own maps without erasing newer sections.
+            for k, value in raw.items():
+                if k not in base:
+                    base[k] = value
+                elif isinstance(value, dict):
+                    base[k] = dict(value)
         self.data = base
 
     def _save(self):

@@ -519,7 +519,7 @@ EXAMPLES = {
     'alerts': CHAT,
     'schedules': dict(op='create', machine='studio', folder='example', prompt='Check the preview',
                       rule=dict(kind='daily', time='09:00', tz='local'), missed='skip'),
-    'master/estimate': GOAL, 'master': dict(GOAL, request_id='example-start', base_branch='stage'),
+    'master/estimate': GOAL, 'master': dict(GOAL, request_id='example-start', base_branch='stage', review_plan=True, combined_pr=False),
     'master/<mid>/limits': dict(limits=dict(max_workers=3)),
     'master/<mid>/replace_master': dict(expected_job='0123456789ab', machine='studio'),
     'library/import': dict(machine='studio', kind='skill', source='example'),
@@ -608,11 +608,14 @@ def operations(routes, responses):
                'files/<id>': dict(folder='str', name='str'), 'folders/<id>': dict(parent='str'),
                'sessions': dict(all='int', changes='int'), 'chats': dict(q='str', exclude='str'),
                'usage': dict(account='str'), 'budget': dict(account='str')}
+    job_fields = {'job.plan_pending': 'bool', 'job.combined_pr': 'bool', 'job.plan_token': 'str',
+                  'job.job_pr': 'str', 'job.workers[].agent_reason': 'str'}
     optional = {
+        'GET /api/master/<mid>': job_fields,
         'GET /api/project_notes': {'notes[].conflicts': [dict(note_id='str', text='str', label='str', saved='bool')]},
         'GET /api/schedules': {'schedules[].hold_reason': 'str'},
         'GET /api/schedules/<sch>': {'schedule.hold_reason': 'str'},
-        'POST /api/master/<mid>/checks': {'job.merge_queue[].copies': 'str'},
+        'POST /api/master/<mid>/checks': {**job_fields, 'job.merge_queue[].copies': 'str'},
     }
     for key in keys:
         method, path = key.split()

@@ -155,6 +155,11 @@ def evidence(folder, build, peaks=None, *, baseline=False, notes=None):
         return sorted(set(failures))
     limits = {**POLICY['synthetic'], **POLICY['systems']['linux']['synthetic']}
     measured = report['measured']
+    if baseline:
+        # Older releases predate the warm-list counters. Compare only what they recorded.
+        for key in ('helper_20_transcript_reopens', 'helper_20_child_starts'):
+            if key not in measured:
+                limits.pop(key, None)
     if notes is not None:
         for key in limits:
             value = measured.get(key)
@@ -300,6 +305,8 @@ METRIC_LABELS = {
     'helper_rest_rss_mb': 'Helper launcher at rest, memory (MB)',
     'helper_rest_cpu_pct': 'Helper launcher at rest, idle CPU (%)',
     'helper_rest_list_ms': 'Helper at rest, list_sessions warm median (ms)',
+    'helper_20_transcript_reopens': 'Warm list with 20 unchanged chats, transcript opens',
+    'helper_20_child_starts': 'Warm list with 20 unchanged chats, child processes',
     'helper_300_rss_mb': 'Helper with 300 chats, peak memory (MB)',
     'helper_300_list_ms': 'Helper with 300 chats, list_sessions warm median (ms)',
     'node_rest_rss_mb': 'Link program at rest, memory (MB)',
@@ -636,8 +643,11 @@ def measure_helper_list_child(home, env, num_chats):
     proj = home / '.claude' / 'projects' / '-tmp-repo-0'
     proj.mkdir(parents=True, exist_ok=True)
     now = time.time()
+    agents = []
     for i in range(num_chats):
         sid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f'hlp-budget-{i}'))
+        if num_chats == 20:
+            agents.append(dict(sessionId=sid, kind='background', id=sid[:8], status='busy'))
         p = proj / f'{sid}.jsonl'
         folder_idx = i % 10
         lines = [
@@ -666,7 +676,7 @@ def measure_helper_list_child(home, env, num_chats):
             }),
         ]
         p.write_text('\n'.join(lines) + '\n', encoding='utf-8')
-        ts = now - i * 120
+        ts = now - 60 - i * 120  # (a file written just now is read again on purpose)
         os.utime(p, (ts, ts))
 
     probe = '\n'.join([
@@ -674,18 +684,33 @@ def measure_helper_list_child(home, env, num_chats):
         f'sys.path.insert(0, {str(ROOT / "agent")!r})',
         'import sb',
         'now = time.time()',
-        'sb.list_sessions(now, [], procs={})',
+        f'agents = {agents!r}',
+        'if agents: sb._task_roots = lambda: ([], [])',
+        # A slow first pass may normally defer some cold schedule scans. Finish
+        # warming the fixture before measuring, then restore the production limit.
+        'limit = sb.SCHED_POLL_S',
+        'if agents: sb.SCHED_POLL_S = float("inf")',
+        'sb.list_sessions(now, agents, procs={})',
+        'sb.SCHED_POLL_S = limit',
+        'counts = dict(opens=0, starts=0)',
+        'def audit(event, args):',
+        '    if event == "open" and str(args[0]).endswith(".jsonl"): counts["opens"] += 1',
+        '    if event == "subprocess.Popen": counts["starts"] += 1',
+        'if agents: sys.addaudithook(audit)',
         'samples = []',
         'for _ in range(7):',
         '    t0 = time.perf_counter()',
-        '    sb.list_sessions(now, [], procs={})',
+        '    rows = sb.list_sessions(now, agents, procs={})',
+        '    if agents and {r["sid"] for r in rows} != {a["sessionId"] for a in agents}: raise RuntimeError("Incomplete warm list")',
         '    samples.append((time.perf_counter() - t0) * 1000.0)',
         'ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss',
         'rss_mb = (ru / (1024.0 * 1024.0)) if sys.platform == "darwin" else (ru / 1024.0)',
-        'print(json.dumps({"list_ms": round(statistics.median(samples), 2), "rss_mb": round(rss_mb, 2)}))',
+        'print(json.dumps({"list_ms": round(statistics.median(samples), 2), "rss_mb": round(rss_mb, 2), **counts}))',
     ])
     out = subprocess.check_output([sys.executable, '-c', probe], env=env, text=True).strip()
     res = json.loads(out)
+    if agents:
+        return res['opens'], res['starts']
     return res['list_ms'], res['rss_mb']
 
 
@@ -780,6 +805,12 @@ def run_all(node_bin=None, skip_node=False, idle_s=3.0, soak_seconds=0):
     measured['helper_rest_rss_mb'] = h0_rss
     measured['helper_rest_cpu_pct'] = h0_cpu
     measured['helper_rest_list_ms'] = h0_ms
+
+    with tempfile.TemporaryDirectory(prefix='sb-budget-hlp20-') as td:
+        home = Path(td)
+        opens, starts = measure_helper_list_child(home, isolated_env(home), num_chats=20)
+        measured['helper_20_transcript_reopens'] = opens
+        measured['helper_20_child_starts'] = starts
 
     h3_ms, h3_rss = measure_helper_300()
     measured['helper_300_rss_mb'] = h3_rss

@@ -260,8 +260,10 @@ class OlderHelperNameTest(unittest.TestCase):
 
         # Even after 60s elapse, _deliver_name must not retry the refused name while helper lacks any_name.
         app._name_tries[f'studio/{SID_A}'] = time.time() - 120
-        app._deliver_name(fleet.state['studio'], f'studio/{SID_A}', 'Починить вход')
-        time.sleep(0.05)
+        from unittest import mock
+        with mock.patch.object(srv.threading.Thread, 'start') as start:
+            app._deliver_name(fleet.state['studio'], f'studio/{SID_A}', 'Починить вход')
+            start.assert_not_called()
         self.assertEqual(len(fleet.calls), 1, 'refused name must not be resent every minute')
 
         # Once the helper updates (any_name appears), _name_refused clears and delivery retries.

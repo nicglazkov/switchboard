@@ -19,7 +19,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use futures_util::{Sink, SinkExt, StreamExt};
+use futures_util::{FutureExt, Sink, SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
@@ -27,7 +27,20 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The hub pings each link this often, and drops one it has not heard from in three times as long.
-const PING_EVERY: Duration = Duration::from_secs(20);
+const PING_EVERY: Duration = Duration::from_secs(5);
+/// Pings without a word before the link counts as gone: 30 s. One big message over a slow connection hides the
+/// answers behind it, and must not drop the link again and again.
+const QUIET_PINGS: u32 = 6;
+
+#[test]
+fn silent_node_expires_soon() {
+    assert!(PING_EVERY * (QUIET_PINGS + 1) <= Duration::from_secs(35));
+    let stream = futures_util::stream::iter([1]).peekable();
+    tokio::pin!(stream);
+    assert_eq!(stream.as_mut().peek().now_or_never(), Some(Some(&1)));
+    assert_eq!(stream.next().now_or_never(), Some(Some(1)));
+    assert_eq!(stream.as_mut().peek().now_or_never(), Some(None));
+}
 const RPC_TIMEOUT: u64 = 40;
 /// How the server's machine list writes a linked machine's target (`server/nodes.py`, `PREFIX`).
 const NODE_TARGET: &str = "node:";
@@ -246,7 +259,9 @@ async fn serve_link(hub: Arc<Hub>, ws: WebSocket, name: String) {
     // as `patience`, and done in the loop below it held up everything else on the link for that long: what the
     // node was saying went unread (output, answers, a terminal's exit), and so did the check that it still says
     // anything.
-    let (mut sink, mut stream) = ws.split();
+    let (mut sink, stream) = ws.split();
+    let stream = stream.peekable();
+    tokio::pin!(stream);
     // Pings and the closing message, which go ahead of whatever is waiting on the link.
     let (first_tx, mut first_rx) = tokio::sync::mpsc::channel::<Message>(2);
     let out = link.clone();
@@ -270,6 +285,8 @@ async fn serve_link(hub: Arc<Hub>, ws: WebSocket, name: String) {
         }
     });
     let mut ping = tokio::time::interval(PING_EVERY);
+    // A wake from sleep needs one heartbeat, even after missing several.
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     ping.tick().await;
     let mut heard = Instant::now();
     let why = loop {
@@ -285,7 +302,12 @@ async fn serve_link(hub: Arc<Hub>, ws: WebSocket, name: String) {
                 }
             }
             _ = ping.tick() => {
-                if heard.elapsed() > PING_EVERY * 3 {
+                if heard.elapsed() >= PING_EVERY * QUIET_PINGS {
+                    // After a scheduler stall both branches can be ready.
+                    // Leave a queued frame for normal dispatch, including RPCs.
+                    if let Some(Some(_)) = stream.as_mut().peek().now_or_never() {
+                        continue;
+                    }
                     break "went quiet";
                 }
                 // (no room: the last ping has not gone out yet, and a second one behind it would add nothing)

@@ -1,5 +1,5 @@
 """Talks to the machines: one forced-command SSH call per request, JSON in and out."""
-import hashlib, json, os, re, subprocess, sys, threading, time, traceback
+import hashlib, json, os, re, subprocess, sys, threading, time, traceback, weakref
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time as dtime, timedelta, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -71,6 +71,7 @@ class FleetError(Exception):
 
 
 SLOW_POLLS = 3  # polls in a row that reach a machine and get no answer before it is called offline, or slow while its link is up
+ODD_LISTS = 3   # polls in a row with an unreadable row in the list before that row is just left out
 LINK_FRESH = 60  # how long the hub's word on who is linked counts (nodes.sync asks every 2 s)
 
 
@@ -78,6 +79,10 @@ class MaybeDelivered(OSError):
     """A call that left this server but got no answer: the machine may have acted on it (a hub link that timed out
     or dropped mid-call, an ssh session that hung). Never sent again by itself: a second copy of a launch is a
     second chat."""
+
+
+class LinkDown(OSError):
+    """The hub explicitly reported this computer disconnected."""
 
 
 class Busy(OSError):
@@ -599,7 +604,7 @@ class Fleet:
         self.forecast = Forecast()
         self._poll_serial = 0
         self._published = {}
-        self._publish_locks = {}
+        self._publish_locks = weakref.WeakValueDictionary()
         self.account_epochs = {}
         self.selection_epochs = {}
         self.selection_serial = 0
@@ -630,8 +635,9 @@ class Fleet:
         self.compact_at = None  # ... and the compact window that goes with setup_compact_window
         self._digest = {}
         self._full_list_due = {}
+        self._odd_lists = {}  # machine -> consecutive partial polls missing each chat
         self._late = {}  # machine: polls in a row that reached it and got no answer in time (_slow)
-        self._looks, self._looked = {}, {}  # look: a lock for each machine, and when its last one began
+        self._looks, self._looked = weakref.WeakValueDictionary(), {}  # look: a lock for each machine, and when its last one began
         # What each chat used this week ("Most used this week"): the week's start as the last poll knew it, each
         # machine's last answer (kept for the week, so a machine that is offline still counts), and what was asked.
         self._since, self.spend, self._spend_asked, self.spend_mem = None, {}, {}, None
@@ -701,6 +707,9 @@ class Fleet:
             self.order = [m['name'] for m in rows]
             self.state = {n: self.state.get(n) or self._blank() for n in self.order}
             self._digest = {n: d for n, d in self._digest.items() if n in self.machines}
+            for cache in (self._full_list_due, self._odd_lists, self._held, self._published, self._late, self._looked):
+                for name in cache.copy().keys() - self.machines.keys():
+                    cache.pop(name, None)
 
     def _saved(self, by_user=True):
         if self.on_save:
@@ -741,8 +750,8 @@ class Fleet:
             self.state.pop(name, None)
             self.account_epochs[name] = self.account_epochs.get(name, 0) + 1
             self.selection_epochs.pop(name, None)
-            self._full_list_due.pop(name, None)
-            self._digest.pop(name, None)
+            for cache in (self._full_list_due, self._odd_lists, self._held, self._published, self._late, self._looked, self._digest):
+                cache.pop(name, None)
             self.unlinked.discard(name)
         if save:
             self._saved()
@@ -1064,10 +1073,12 @@ class Fleet:
             return {'since': week, 'reports': reports, 'able': len(set(can) | set(reports)), 'machines': len(self.order),
                     'pending': len(pending)}
 
-    def _poll_one(self, name, timeout, count=True):
+    def _poll_one(self, name, timeout, count=True, expected=None):
         with self.lock:
             m = self.machines.get(name)
             row = self.state.get(name)
+            if expected is not None and row is not expected:
+                return
             self._poll_serial += 1
             serial = self._poll_serial
             gate = self._publish_locks.setdefault(name, threading.Lock())
@@ -1091,6 +1102,19 @@ class Fleet:
                 raise OSError(r.get('error') or 'list failed')
             try:
                 r = _expand_sessions(r, base)
+                got_rows = r.get('sessions')
+                if not isinstance(got_rows, list):
+                    if prior.get('sessions'):
+                        raise ValueError('Incomplete chat list.')
+                    got_rows = []
+                valid = [x for x in got_rows if isinstance(x, dict)
+                         and isinstance(x.get('sid'), str) and x['sid']]
+                partial = len(valid) != len(got_rows)
+                if partial:
+                    if not valid:
+                        raise ValueError('The computer sent an unreadable chat list.')
+                    invalid_delta = True
+                    r = dict(r, sessions=valid)
             except ValueError:
                 invalid_delta = True
                 raise
@@ -1098,7 +1122,7 @@ class Fleet:
             sent = _num(r.get('clock')) or _num(r.get('now'))  # the machine's own clock as it answered
             # only rows and limits of the right shape: one machine's odd answer never breaks the list for the others
             rows = lambda k: [clean_row(s) for s in r[k] if isinstance(s, dict)] if isinstance(r.get(k), list) else []
-            upd = {'online': True, 'slow': False, 'error': None, 'sessions': rows('sessions'), 'replaced': rows('replaced'),
+            upd = {'online': True, 'slow': partial, 'error': None, 'sessions': rows('sessions'), 'replaced': rows('replaced'),
                    'limits': r.get('limits') if isinstance(r.get('limits'), dict) else None,
                    'account': clean_account(r.get('account')),
                    'updated': time.time(), 'as_of': got, 'skew': round(got - sent, 3) if sent else 0.0, 'root': r.get('root'), 'home_work': r.get('home_work'), 'launcher': r.get('launcher'), 'mem': r.get('mem'),
@@ -1130,14 +1154,36 @@ class Fleet:
                         or (self.machines.get(name) or {}).get('target') != m['target']):
                     return
                 self._published[name] = serial
+                if r is not None:
+                    misses = {}
+                    if partial:
+                        ids = {x['sid'] for x in valid}
+                        previous = self._odd_lists.get(name, {})
+                        for item in row.get('sessions') or []:
+                            sid = item.get('sid') if isinstance(item, dict) else None
+                            if not isinstance(sid, str) or not sid or sid in ids:
+                                continue
+                            n = previous.get(sid, 0) + int(count)
+                            if n <= ODD_LISTS:
+                                misses[sid] = n
+                                upd['sessions'].append(item)
+                        partial = upd['slow'] = bool(misses)
+                    self._odd_lists[name] = misses
                 if invalid_delta:
                     self._full_list_due.pop(name, None)
             if r is None:
+                linked = m['target'].startswith('node:') and self._linked(name)
+                late = isinstance(failure, (MaybeDelivered, Busy, subprocess.TimeoutExpired))
+                if invalid_delta or (linked and not isinstance(failure, LinkDown) and (not late or not row.get('online'))):
+                    # A bad list or a missed read through a live link is not an empty or offline computer.
+                    uncertain = {'online': None, 'error': None} if linked and not row.get('online') else {}
+                    self.store(name, dict(uncertain, slow=True), poll_row=row)
+                    return
                 if self._slow(name, failure, count):
                     if self._late.get(name, 0) >= SLOW_POLLS:
-                        self.store(name, {'slow': True})
+                        self.store(name, {'slow': True}, poll_row=row)
                     elif isinstance(failure, Busy) and row.get('slow'):
-                        self.store(name, {'slow': False})
+                        self.store(name, {'slow': False}, poll_row=row)
                     return
                 upd = {'online': False, 'slow': False, 'error': _short(failure), 'asked': asked}
             else:
@@ -1147,11 +1193,12 @@ class Fleet:
                     self._spend_got(name, r.get('spend'), upd['as_of'])
             self.store(name, upd, poll_row=row)
             if r is not None:
-                if 'session_changes' not in r:
+                if not invalid_delta and 'session_changes' not in r:
                     with self.lock:
                         if self.state.get(name) is row:
                             self._full_list_due[name] = asked + 300
-                self._keep_known(name, upd)
+                if not partial:
+                    self._keep_known(name, upd)
 
     def _slow(self, name, e, count=True):
         """True when a failed poll says the machine is slow, not gone: the request reached it and no answer came
@@ -1194,6 +1241,13 @@ class Fleet:
     def store(self, name, upd, poll_row=None, *, link_down=False):
         """Keep what a machine said; tell the server when it differs from last time (not just its timestamps)."""
         said = {k: v for k, v in upd.items() if k not in ('updated', 'asked', 'as_of', 'skew')}
+        # Heartbeats and ticking seconds are still stored. The apps already count from the expiry.
+        if isinstance(said.get('launcher'), dict) and 'beat' in said['launcher']:
+            said['launcher'] = {k: v for k, v in said['launcher'].items() if k != 'beat'}
+        for group in ('sessions', 'replaced'):
+            if isinstance(said.get(group), list):
+                said[group] = [dict(row, cache_left=0) if 'cache_left' in row and _num(row.get('cache_expires_at'))
+                               else row for row in said[group]]
         with self.lock:
             if name not in self.state:
                 return
@@ -1209,7 +1263,8 @@ class Fleet:
                 shown = self._hold(name, lim, self.clock())
                 said['limits'] = [shown.get(k) for k in ('seven_day', 'seven_day_reset', 'five_hour', 'five_hour_reset')] \
                     + [(_num(shown.get('updated')) or 0) // LIMITS_STEP]
-            digest = json.dumps(said, sort_keys=True, default=str)
+            digest = hashlib.sha256(json.dumps(said, sort_keys=True, default=str,
+                                               separators=(',', ':')).encode()).digest()
             old = self.state[name]
             if 'accounts' in upd:
                 def identities(rows):
@@ -1283,7 +1338,9 @@ class Fleet:
             if self.known_mem:
                 self.known_mem.open()  # what a computer that is off can do, also when nothing else asks
         order = self.order
-        if order:
+        if len(order) == 1:
+            self._poll_one(order[0], timeout)
+        elif order:
             with ThreadPoolExecutor(len(order)) as ex:
                 list(ex.map(lambda n: self._poll_one(n, timeout), order))
         self.record_week()
@@ -1357,15 +1414,17 @@ class Fleet:
                 except Exception:
                     log(f'usage history failed ({aid}): ' + traceback.format_exc())
 
-    def poll_one(self, name, timeout=15):
+    def poll_one(self, name, timeout=15, *, expected=None):
         if name in self.machines:
-            self._poll_one(name, timeout)
+            self._poll_one(name, timeout, expected=expected)
 
     def look(self, name, timeout=8):
         """One more list from a machine, for a chat somebody asked for that isn't on the last one. Those who ask while
         one is on its way share the next: that one may have been made before their chat started."""
         came = time.perf_counter()
-        with self._looks.setdefault(name, threading.Lock()):
+        with self.lock:
+            gate = self._looks.setdefault(name, threading.Lock())
+        with gate:
             if self._looked.get(name, 0) < came and name in self.machines:
                 self._looked[name] = time.perf_counter()
                 self._poll_one(name, timeout, count=False)
@@ -1735,7 +1794,8 @@ class Fleet:
         return out
 
     def call(self, name, req, timeout=40):
-        m = self.machines.get(name)
+        with self.lock:
+            m, row = self.machines.get(name), self.state.get(name)
         if not m:
             raise FleetError('unknown computer')
         try:
@@ -1746,7 +1806,8 @@ class Fleet:
             # an OSError says that it never left; anything a transport didn't expect may have come after it did
             err.maybe_delivered = isinstance(e, MaybeDelivered) or not isinstance(e, OSError)
             if not err.maybe_delivered and not busy:  # it could not be reached at all: announced now, not at the next poll
-                self.store(name, {'online': False, 'slow': False, 'error': _short(e)})
+                if isinstance(e, LinkDown) or not (m['target'].startswith('node:') and self._linked(name)):
+                    self.store(name, {'online': False, 'slow': False, 'error': _short(e)}, poll_row=row)
             # A call that went out and got no answer says nothing of the machine: one slow verb is not offline.
             raise err
 

@@ -1024,6 +1024,58 @@ class ChatsTest(CodexBase):
                 self.assertEqual(self.sb.codex_run_get(run)['opts'], {'model': 'earlier'})
                 self.assertEqual(proc.call_args.args[0][-1], SID_X)
 
+    def test_chrome_requested_but_bridge_missing_is_reported(self):
+        self.add()
+        self.start(codex={'chrome': True})
+        run = self.sb.codex_runs()[0]['run']
+        with mock.patch.object(self.sb, 'codex_chrome_flags', return_value=[]):
+            self.sb.codex_run_main(run, io.StringIO(), mock.Mock(return_value=mock.Mock(returncode=0)))
+        self.assertTrue(self.sb.codex_run_get(run)['chrome_missing'])
+
+    def test_a_changed_model_or_conflicting_approval_leaves_codex_running(self):
+        run, _, _ = self.chat(bypass=True)
+        rec = self.sb.codex_find(SID_X)
+        self.sb.codex_models_put('personal', [{'id': 'gpt-6', 'efforts': ['low']}])
+        rec['opts'] = {'model': 'removed', 'bypass': True}
+        for opts, why in [({'effort': 'low'}, 'model'), ({'approval': 'on-request'}, 'bypasses')]:
+            with self.assertRaisesRegex(ValueError, why):
+                self.sb.rpc_codex('resume', {'relaunch': True, 'codex': opts}, NOW, rec, runner=self.run)
+            self.assertEqual(self.run.alive, {run})
+
+    def test_approval_restart_keeps_the_last_turn_and_restores_on_refusal(self):
+        run, _, write = self.chat(chrome=True, approval='on-request')
+        write(2, 'turn_context', model='gpt-6', effort='medium', sandbox_policy={'type': 'read-only'})
+        rec = self.sb.codex_find(SID_X)
+        with mock.patch.object(self.sb, 'codex_status_now', return_value='idle'), \
+                mock.patch.object(self.sb, 'need_signed_in'), mock.patch.object(self.sb, 'codex_stop_run', return_value=True) as stop, \
+                mock.patch.object(self.sb, 'codex_launch') as launch:
+            with self.assertRaisesRegex(ValueError, 'workspace-write'):
+                self.sb.rpc_codex('resume', {'relaunch': True, 'codex': {'approval': 'auto'}}, NOW, rec, runner=self.run)
+            stop.assert_not_called()
+            self.sb.rpc_codex('resume', {'relaunch': True, 'codex': {'approval': 'never'}}, NOW, rec, runner=self.run)
+            restart = launch.call_args.args[0]
+        self.assertEqual((restart['resume'], restart['cwd'], restart['account'], restart['prompt']),
+                         (SID_X, rec['cwd'], rec['account'], ''))
+        self.assertEqual(restart['transcript'], rec['transcript'])
+        expected = dict(model='gpt-6', effort='medium', sandbox='read-only', chrome=True)
+        self.assertEqual(restart['opts'], dict(expected, approval='never'))
+        self.assertEqual(restart['previous_opts'], dict(expected, approval='on-request'))
+        self.sb.codex_run_update(run, dict(restart, up=False, first_sid=None, codex_pid=None))
+        proc = mock.Mock(side_effect=[mock.Mock(returncode=1), mock.Mock(returncode=0)])
+        with mock.patch.object(self.sb, 'codex_accepts_tools', return_value=True), mock.patch.object(self.sb, 'codex_refusal', return_value='No.'):
+            self.sb.codex_run_main(run, io.StringIO(), proc)
+        self.assertEqual(proc.call_count, 2)
+        self.assertEqual(proc.call_args.args[0][-1], SID_X)
+        self.assertIn('on-request', proc.call_args.args[0])
+
+    def test_a_late_question_prevents_an_approval_restart(self):
+        run, _, _ = self.chat()
+        rec = self.sb.codex_find(SID_X)
+        with mock.patch.object(self.sb, 'codex_status_now', return_value='waiting'):
+            with self.assertRaisesRegex(ValueError, 'no longer idle'):
+                self.sb.rpc_codex('resume', {'relaunch': True, 'codex': {'approval': 'never'}}, NOW, rec, runner=self.run)
+        self.assertEqual(self.run.alive, {run})
+
     def test_a_missing_effort_does_not_stop_codex(self):
         run, _, _ = self.chat()
         self.sb.codex_models_put('personal', [{'id': 'gpt-6', 'efforts': ['low']}])

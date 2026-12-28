@@ -1402,8 +1402,9 @@ mod tests {
         // read again, the copy is not written again
         std::fs::remove_file(&bad).unwrap();
         std::fs::write(&bad, cut).unwrap();
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        std::fs::File::options().write(true).open(&bad).unwrap().set_modified(old).unwrap();
         let first = std::fs::metadata(&bad).unwrap().modified().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(30));
         assert_eq!(load_state(&path), UpdState::default());
         assert_eq!(std::fs::metadata(&bad).unwrap().modified().unwrap(), first);
         // and a good file after it reads as it always did, with the copy still there

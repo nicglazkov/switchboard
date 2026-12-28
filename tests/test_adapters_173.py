@@ -160,7 +160,9 @@ class AgentAdapters173Tests(unittest.TestCase):
              mock.patch.object(sb, 'codex_rows', side_effect=RuntimeError('boom')), \
              mock.patch.object(sb, 'acp_rows', return_value=[{'sid': 'a1'}]), \
              mock.patch.object(sb, 'log'):
-            rows = sb.agent_rows(100.0, {}, [], {}, 50.0, include_acp=True, prune=True)
+            failures = []
+            rows = sb.agent_rows(100.0, {}, [], {}, 50.0, include_acp=True, prune=True, failures=failures)
+            self.assertEqual(failures, ['codex'])
             self.assertEqual([r['sid'] for r in rows], ['c1', 'a1'])
 
     def test_rpc_routes_folder_check_usage_budget_stop_and_report_through_adapters(self):

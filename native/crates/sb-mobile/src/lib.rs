@@ -618,7 +618,10 @@ impl HomeLink {
         let _turn = self.turn.lock().await;
         let Some((home, carrier, cache, old)) = ({
             let mut inner = lock(&self.inner);
-            let running = inner.running.as_mut().filter(|r| !only_gone || gone(r));
+            let running = inner
+                .running
+                .as_mut()
+                .filter(|r| (!only_gone || gone(r)) && !r.link.as_ref().is_some_and(|(_, t, _)| t.status().refused));
             running.map(|r| (r.home.clone(), r.carrier.clone(), r.cache.clone(), r.link.take()))
         }) else {
             return;
@@ -658,10 +661,14 @@ impl HomeLink {
     /// Stops everything that is running. The caller holds `turn`.
     async fn halt(&self) {
         let Some(mut r) = lock(&self.inner).running.take() else { return };
-        for t in r.tasks.drain(..) {
+        for t in &r.tasks {
             t.abort();
         }
         r.carrier.set(None);
+        // Cancellation is asynchronous. Drop both listeners before start can bind again.
+        for t in r.tasks.drain(..) {
+            let _ = t.await;
+        }
         close(r.link.take()).await;
     }
 
@@ -776,6 +783,7 @@ async fn watch(
     let mut again = None::<std::time::Instant>;
     let mut kept: Option<SocketAddr> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // The list of devices is asked for each time the home computer is reached, and once a minute after that.
     let (mut was_up, mut asked) = (false, None::<std::time::Instant>);
     let mut shown = None::<std::time::Instant>;

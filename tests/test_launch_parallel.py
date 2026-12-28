@@ -1,7 +1,7 @@
 """Several chats started at once: their summaries are written side by side, and no chat waits behind another's.
 
 Six Start fresh clicks in a row once took five minutes for the last, each summary waiting for the one before it."""
-import threading, time, unittest
+import threading, unittest
 from unittest import mock
 from tests.test_jobs import JobBase
 from tests.test_rpc import NOW, SID_A, SID_B
@@ -35,17 +35,29 @@ class ParallelLaunchTest(JobBase):
 
     def test_chats_are_still_launched_one_at_a_time(self):
         at_once, seen, guard = [0], [], threading.Lock()
+        contenders = threading.Barrier(3, timeout=WAIT)
+        take = self.sb._Turn.take
+        gates = []
+
+        def together(turn):
+            with guard:
+                gates.append(turn.gate)
+            contenders.wait()
+            take(turn)
+            self.assertTrue(turn.held and turn.gate.locked())
 
         def run(argv, cwd, env):
             with guard:
                 at_once[0] += 1
                 seen.append(at_once[0])
-            time.sleep(0.05)
+            self.assertEqual(len(gates), 3)
+            self.assertTrue(all(g is gates[0] and g.locked() for g in gates))
             with guard:
                 at_once[0] -= 1
             return 0, '  claude stop 3022c163    stop this session\n'
         jids = [self.job({'verb': 'fresh', 'sid': s}) for s in (SID_A, SID_B, SID_C)]
-        self.drain(runner=run, make_handoff=lambda tp, sid: self.write(sid))
+        with mock.patch.object(self.sb._Turn, 'take', together):
+            self.drain(runner=run, make_handoff=lambda tp, sid: self.write(sid))
         self.assertEqual([self.state(j)['state'] for j in jids], ['done'] * 3)
         self.assertEqual(seen, [1, 1, 1])
 
@@ -71,6 +83,17 @@ class ParallelLaunchTest(JobBase):
 
     def test_no_more_summaries_at_once_than_the_limit(self):
         at_once, most, guard, two = [0], [0], threading.Lock(), threading.Event()
+        attempts = threading.Barrier(3, timeout=WAIT)
+
+        class Slots(threading.BoundedSemaphore):
+            def __init__(self, limit):
+                if limit != 2:
+                    raise AssertionError(limit)
+                super().__init__(limit)
+
+            def __enter__(self):
+                attempts.wait()
+                return super().__enter__()
 
         def make(tp, sid):
             with guard:
@@ -78,12 +101,11 @@ class ParallelLaunchTest(JobBase):
                 most[0] = max(most[0], at_once[0])
                 if at_once[0] == 2:
                     two.set()
-            two.wait(WAIT)
-            time.sleep(0.1)
+            self.assertTrue(two.wait(WAIT))
             with guard:
                 at_once[0] -= 1
             self.write(sid)
-        with mock.patch.object(self.sb, 'SUMMARY_PARALLEL', 2):
+        with mock.patch.object(self.sb, 'SUMMARY_PARALLEL', 2), mock.patch.object(threading, 'BoundedSemaphore', Slots):
             jids = [self.job({'verb': 'fresh', 'sid': s}) for s in (SID_A, SID_B, SID_C)]
             self.drain(make_handoff=make)
         self.assertEqual([self.state(j)['state'] for j in jids], ['done'] * 3)

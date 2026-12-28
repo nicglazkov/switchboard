@@ -78,6 +78,40 @@ class WorktreeGitTest(unittest.TestCase):
             with self.assertRaises(sb_mod.RpcError):
                 sb_mod.wt_check(req)
 
+    def test_auto_worker_respects_the_folder_account(self):
+        req = dict(folder='app', job_id='job', worker_id='one', branch='sb/job/one',
+                   agent='claude', account='default', auto_exclude=['work'])
+        with mock.patch.object(sb_mod, '_wt_repo', return_value=self.tmp), mock.patch.object(
+                sb_mod, 'account_for_folder', return_value='work'), mock.patch.object(
+                sb_mod, 'resolve_account', side_effect=sb_mod.RpcError('Resolved')) as choose:
+            with self.assertRaisesRegex(sb_mod.RpcError, 'folder account'):
+                sb_mod.wt_create(req)
+            choose.assert_not_called()
+            with self.assertRaisesRegex(sb_mod.RpcError, 'Resolved'):
+                sb_mod.wt_create(dict(req, auto_exclude=[]))
+            choose.assert_called_once_with('work', str(self.tmp), 'claude')
+
+    def test_combined_draft_pins_both_branches_and_never_merges(self):
+        req = dict(github='work/project', branch='integration', combined=True, head='a'*40, base_head='b'*40)
+        info = dict(name=req['github'], id='project', base='main')
+        with mock.patch.object(sb_mod, '_gh_repo', return_value=info), mock.patch.object(
+                sb_mod, 'wt_base', return_value=dict(head=req['head'])), mock.patch.object(
+                sb_mod, '_gh_on', side_effect=lambda repo,b,until: req['head' if b == 'integration' else 'base_head']), mock.patch.object(
+                sb_mod, '_gh_account', return_value='work'), mock.patch.object(sb_mod, '_gh') as gh:
+            preview = sb_mod.wt_pr(dict(req, preview=True))
+            for changed in (dict(account='other'), dict(repo_id='other'), dict(base_branch='other')):
+                with self.assertRaises(sb_mod.RpcError):
+                    sb_mod.wt_pr({**req, **preview, **changed})
+            with self.assertRaises(sb_mod.RpcError):
+                sb_mod.wt_pr(dict(req, **preview, base_head='c'*40))
+            gh.assert_not_called()
+            gh.return_value = dict(number=11, head=dict(sha=req['head']), base=dict(sha=req['base_head']))
+            sb_mod.wt_pr(dict(req, **preview))
+            self.assertEqual(gh.call_count, 1)
+            self.assertEqual(gh.call_args.args[0][2], 'repos/work/project/pulls')
+            self.assertTrue(gh.call_args.args[2]['draft'])
+            self.assertEqual(gh.call_args.args[2]['base'], 'main')
+
     def test_issue_pr_links_only_the_selected_issue(self):
         req = dict(github='work/project', repo_id='project', branch='sb/job/one', base_branch='integration',
                    head='a'*40, base_head='b'*40, number=7, account='work')
@@ -436,7 +470,7 @@ class FleetStub:
             if v == 'wt_check':
                 return dict(ok=True, passed=True, reason='Exit code 0.')
             if v == 'wt_pr':
-                return dict(ok=True, account='work') if req.get('preview') else dict(ok=True, number=12)
+                return dict(ok=True, account='work', repo_id='project', base_branch='main') if req.get('preview') else dict(ok=True, number=12)
             if v == 'wt_base':
                 return dict(ok=True, repo='/tmp/repo', base_branch=req.get('base_branch') or 'integration', head='b' * 40)
             if v == 'wt_grant':
@@ -714,6 +748,127 @@ class MasterAgentServerTest(unittest.TestCase):
             app.post('/api/master/tool', dict(start, machine='laptop'))
         self.assertEqual(app.post('/api/master/tool', start)['worker']['machine'], 'studio')
 
+    def test_plan_gate_survives_restart_and_uses_the_approved_text(self):
+        app = self.make()
+        args = dict(goal='Review', machine='studio', folder='repo', review_plan=True)
+        with self.assertRaises(server.HttpError):
+            app.post('/api/master', dict(args, tasks=['Premature']))
+        j = app.post('/api/master', args)['job']
+        jid = j['id']
+        path = '/api/master/' + jid + '/checks'
+        auth = {'from': dict(machine='studio', sid=j['master']['sid'])}
+        app.post('/api/master/tool', dict(auth, do='tasks', tasks=['First']))
+        app = self.make(stub=self.stub, state=self.state)
+        jobs = app.feat.master
+        token = jobs.get_job(jid)['job']['plan_token']
+        title = 'Check A | B\nKeep both'
+        approve = dict(action='approve_plan', plan_token=token, tasks=[title])
+        with self.assertRaises(server.HttpError) as denied:
+            app.post(path, dict(approve, **auth))
+        self.assertEqual(denied.exception.code, 403)
+        app.post(path, approve)
+        with self.assertRaises(server.HttpError):
+            app.post(path, dict(approve, tasks=['Second device']))
+        app = self.make(stub=self.stub, state=self.state)
+        jobs = app.feat.master
+        jobs.get_job(jid)
+        saved = jobs.jobs[jid]
+        self.assertEqual(json.loads(jobs.file.read_text())[jid]['modes'], {})
+        self.assertIn('t1', saved['modes'])
+        with mock.patch.object(app, 'message', return_value={'ok': True}) as send:
+            saved['master']['status'] = 'done'
+            self.assertIn('Resume', jobs.get_job(jid)['job']['master']['error'])
+            jobs._deliver_event(saved)
+            saved['master']['status'] = 'stopped'
+            jobs._deliver_event(saved)
+            send.assert_not_called()
+            saved['master']['status'] = 'idle'
+            self.assertIn('Update', jobs.get_job(jid)['job']['master']['error'])
+            jobs._deliver_event(saved)
+            jobs._deliver_event(saved)
+            send.assert_called_once()
+            self.assertFalse(send.call_args.args[0]['wake'])
+            self.assertIn('Plan approved', send.call_args.args[0]['text'])
+        app.post('/api/master/tool', dict(auth, do='start', task_id='t1', task='First', machine='studio'))
+        self.assertTrue(self.stub.calls_of('start')[-1]['prompt'].endswith(title))
+
+    def test_auto_account_skips_signed_out_but_preserves_unknown(self):
+        app = self.make()
+        j = app.post('/api/master', dict(goal='Work', machine='studio', folder='repo'))['job']
+        state = app.fleet.state['studio']
+        state['accounts'] = [dict(agent='claude', id='default', signed_in=False),
+                             dict(agent='codex', id='other', signed_in=None)]
+        start = {'from': dict(machine='studio', sid=j['master']['sid']), 'do': 'start', 'machine': 'studio'}
+        w = app.post('/api/master/tool', dict(start, task='Review'))['worker']
+        self.assertEqual(w['agent'], 'codex')
+        state['accounts'].append(dict(agent='claude', id='work', signed_in=True))
+        app.post('/api/master/tool', dict(start, task='Write docs'))
+        self.assertEqual(self.stub.calls_of('wt_create')[-1]['account'], 'work')
+        self.assertEqual(self.stub.calls_of('start')[-1]['account'], 'work')
+        state['accounts'][1]['signed_in'] = False
+        moved = app.post('/api/master/tool', dict(start, do='replace', worker=w['id']))['worker']
+        self.assertEqual((moved['agent'], moved['account']), ('claude', 'work'))
+        for row in state['accounts']:
+            row['signed_in'] = False
+        count = len(self.stub.calls_of('start'))
+        with self.assertRaises(server.HttpError):
+            app.post('/api/master/tool', dict(start, task='Test'))
+        self.assertEqual(len(self.stub.calls_of('start')), count)
+
+    def test_proposed_plan_requires_current_approval_and_routes_work(self):
+        app = self.make()
+        j = app.post('/api/master', dict(goal='Improve search', machine='studio', folder='repo', review_plan=True))['job']
+        master = app.feat.master
+        jid = j['id']
+        path = '/api/master/' + jid + '/checks'
+        auth = {'from': dict(machine='studio', sid=j['master']['sid'])}
+        start = dict(auth, do='start', task='Implement code', task_id='t1', machine='studio', call_id='first')
+        with self.assertRaises(server.HttpError):
+            app.post('/api/master/tool', start)
+        for title in ('Original', 'Revised'):
+            app.post('/api/master/tool', dict(auth, do='tasks', tasks=[title]))
+            current = master.get_job(jid)['job']['plan_token']
+            if title == 'Original':
+                old = current
+        stored = master.jobs[jid]
+        self.assertTrue(stored['fixed_plan'])
+        self.assertEqual(stored['modes'], {})
+        approve = dict(action='approve_plan', plan_token=old, tasks=['Implement code', 'Write docs'])
+        with self.assertRaises(server.HttpError):
+            app.post(path, approve)
+        approved = app.post(path, dict(approve, plan_token=current))['job']
+        self.assertFalse(approved['plan_pending'])
+        self.assertEqual([t['title'] for t in approved['tasks']], approve['tasks'])
+        with self.assertRaises(server.HttpError):
+            app.post('/api/master/tool', dict(auth, do='tasks', tasks=['Other']))
+        app.fleet.state['studio']['accounts'] = [dict(agent=a, id=a, signed_in=True) for a in ('claude', 'codex')]
+        w = app.post('/api/master/tool', start)['worker']
+        self.assertEqual(w['agent'], 'codex')
+        self.assertIn('tests', w['agent_reason'])
+        self.assertTrue(app.post('/api/master/tool', start)['again'])
+        docs = app.post('/api/master/tool', dict(start, task_id='t2', task='Write docs', call_id='second'))['worker']
+        self.assertEqual(docs['agent'], 'claude')
+        self.assertIn('wording', docs['agent_reason'])
+        row = dict(sid=w['sid'], status='idle', limit_hit=dict(at=1))
+        snap = {'studio': dict(online=True, sessions=[row])}
+        for bad in (dict(online=False), dict(agents_ok=False), dict(error='Offline')):
+            master._poll_worker(jid, w['id'], {'studio': dict(snap['studio'], **bad)})
+            self.assertNotIn('turn_problem', master.jobs[jid]['workers'][w['id']])
+        for _ in range(2):
+            master._poll_worker(jid, w['id'], snap)
+        job = master.get_job(jid)['job']
+        self.assertEqual(sum(e['kind'] == 'worker_failed' for e in job['events']), 1)
+        worker = next(v for v in job['workers'] if v['id'] == w['id'])
+        self.assertIn('Plan limit', worker['error'])
+        self.assertNotEqual(worker['state'], 'done')
+        row.pop('limit_hit')
+        row.update(turn_error='Failed')
+        master._poll_worker(jid, w['id'], snap)
+        self.assertIn('turn failed', master.jobs[jid]['workers'][w['id']]['turn_problem'])
+        row.update(status='busy')
+        master._poll_worker(jid, w['id'], snap)
+        self.assertFalse(master.jobs[jid]['workers'][w['id']].get('turn_problem'))
+
     def test_fixed_list_rejects_an_unplanned_launch(self):
         app = self.make()
         j = app.post('/api/master', dict(goal='Check', machine='studio', folder='repo',
@@ -781,6 +936,16 @@ class MasterAgentServerTest(unittest.TestCase):
             self.assertEqual(master['status'], 'dead')
         self.assertIsNone(jobs._budget_reason(jobs.jobs[jid]))
 
+    def test_master_ticket_recovery_clears_launch_warning(self):
+        app = self.make()
+        j = app.post('/api/master', dict(goal='Work', machine='studio', folder='repo'))['job']
+        master = app.feat.master.jobs[j['id']]['master']
+        master.update(sid=None, error='Launch unconfirmed.', status='starting')
+        app.fleet.poll()
+        app.feat.master.after_poll()
+        self.assertTrue(master.get('sid'))
+        self.assertFalse(master.get('error'))
+
     def test_only_confirmed_launch_failure_releases_worker_and_notifies_master(self):
         app = self.make()
         jobs = app.feat.master
@@ -834,6 +999,26 @@ class MasterAgentServerTest(unittest.TestCase):
             self.assertEqual(send.call_args.args[1]['sid'], worker['sid'])
         self.assertNotIn('check', w)
         self.assertEqual(w['state'], 'working')
+
+    def test_shared_answer_reaches_each_report_once(self):
+        app = self.make()
+        job = app.post('/api/master', dict(goal='Search', folder='repo', machine='studio'))['job']
+        auth = {'from': dict(machine='studio', sid=job['master']['sid'])}
+        for task in ('Index', 'Filter'):
+            worker = app.post('/api/master/tool', dict(auth, do='start', task=task, machine='studio'))['worker']
+            self.stub.sessions['studio'][-1]['status'] = 'idle'
+            self.stub.reports[worker['sid']] = 'Include archived books?'
+        app.fleet.poll()
+        app.feat.master.after_poll()
+        app.fleet.state['studio']['features'].append('worker_followup')
+        workers = app.post('/api/master/tool', dict(auth, do='list'))['workers']
+        self.assertEqual(len(workers), 2)
+        for worker in workers:
+            self.assertTrue(worker['question']['from_report'])
+            for _ in range(2):
+                app.post('/api/master/tool', dict(auth, do='message', worker=worker['id'],
+                                                  text='Include archived books', call_id='archive-' + worker['id']))
+        self.assertEqual(len(self.stub.calls_of('resume')), 2)
 
     def test_answer_report_once_at_capacity_and_never_type_into_a_prompt(self):
         app = self.make()
@@ -1531,6 +1716,65 @@ class MasterAgentServerTest(unittest.TestCase):
             app.post(path, dict(args, head='d'*40))
         app.post(path, args)
         self.assertEqual(w['state'], 'merged')
+
+    def test_one_job_draft_requires_current_final_review_and_records_attempt(self):
+        app = self.make()
+        j = app.post('/api/master', dict(goal='Issues', machine='studio', folder='repo',
+                                         github='work/project', label='todo', combined_pr=True))['job']
+        start = {'do':'start', 'from':dict(machine='studio', sid=j['master']['sid']),
+                 'task':'Work', 'task_id':'issue-7', 'machine':'studio'}
+        w = app.post('/api/master/tool', start)['worker']
+        path = '/api/master/' + j['id'] + '/checks'
+        draft = dict(action='job_pr', head='b'*40)
+        with self.assertRaises(server.HttpError):
+            app.post(path, draft)
+        stored = app.feat.master.jobs[j['id']]
+        self.stub.sessions['studio'][-1]['status'] = 'idle'
+        app.fleet.poll()
+        app.feat.master.after_poll()
+        self.passed(app, j['id'], w['id'])
+        app.post('/api/master/tool', {'do':'merge', 'from':start['from'], 'worker':w['id']})
+        self.assertEqual(stored['tasks'][0]['status'], 'done')
+        stored.update(initial='a'*40, final=dict(status='passed', head=draft['head']))
+        with self.assertRaises(server.HttpError):
+            app.post(path, dict(draft, head='c'*40))
+        self.assertFalse(self.stub.calls_of('wt_pr'))
+        with mock.patch.object(app, '_call', return_value=dict(ok=True, account='work')):
+            with self.assertRaises(server.HttpError):
+                app.post(path, draft)
+        self.assertFalse(stored.get('job_pr'))
+        with mock.patch.object(app.feat.master.mem, 'save', side_effect=OSError()):
+            with self.assertRaises(server.HttpError):
+                app.post(path, draft)
+        self.assertFalse(stored.get('job_pr'))
+        receipt = app.post(path, draft)['job']['job_pr']
+        self.assertIn('#12', receipt)
+        with self.assertRaises(server.HttpError):
+            app.post(path, draft)
+        sent = [r for r in self.stub.calls_of('wt_pr') if not r.get('preview')]
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(sent[0]['combined'])
+
+    def test_job_draft_lost_reply_is_not_repeated(self):
+        app, j, w, src = self.finished()
+        self.passed(app, j['id'], w['id'])
+        app.post('/api/master/tool', {'do':'merge', 'from':src, 'worker':w['id']})
+        j.update(initial='a'*40, final=dict(status='passed', head='b'*40))
+        path = '/api/master/' + j['id'] + '/checks'
+        draft = dict(action='job_pr', github='work/project', head='b'*40)
+        call = app._call
+        def lost(machine, req, **kwargs):
+            result = call(machine, req, **kwargs)
+            if req['verb'] == 'wt_pr' and not req.get('preview'):
+                raise server.HttpError(502, 'Lost reply')
+            return result
+        with mock.patch.object(app, '_call', side_effect=lost):
+            with self.assertRaisesRegex(server.HttpError, 'Lost reply'):
+                app.post(path, draft)
+        self.assertIn('unconfirmed', j['job_pr'])
+        with self.assertRaises(server.HttpError):
+            app.post(path, draft)
+        self.assertEqual(len(self.stub.calls_of('wt_pr')), 2)
 
     def test_issue_claims_quotes_and_pr(self):
         app = self.make()
