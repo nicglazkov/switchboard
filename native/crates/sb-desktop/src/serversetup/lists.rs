@@ -608,7 +608,7 @@ impl BoardView {
         }
         Strip {
             title: "How should your devices connect?".into(),
-            sub: "Turn on device keys in Settings > Devices to use this choice. Choose later keeps your current settings. Change them in Settings > Connections.".into(),
+            sub: "This choice needs device keys. Check them in Settings > Devices. Choose later keeps your current settings.".into(),
             body: Some(body.into_any_element()),
             buttons,
             ..Default::default()

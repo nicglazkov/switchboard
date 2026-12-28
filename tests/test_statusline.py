@@ -87,6 +87,12 @@ class StatusTest(unittest.TestCase):
         'fresh': (dict(new=True), {'SB_HANDOFF': '1'}, r'fresh', False),
     }
 
+    def test_narrow_window_does_not_wrap(self):
+        for cols in (24, 35, 44):
+            for kw, env, _, _ in self.MODES.values():
+                for row in self.render(cols, env=env, **kw).splitlines():
+                    self.assertLessEqual(len(strip(row)), cols - 4)
+
     def test_same_segments_in_every_state(self):
         self.seen_limits()
         cwd = self.git_folder()

@@ -161,6 +161,9 @@ class CarryOn:
         s, _ = self.row(name, chat['sid'])
         if s is None or st.get('agents_ok') is False:
             return f'Waiting for {label} to list this chat.'
+        latest = self._plan_stop(name, s)
+        if latest and latest['at'] > now:
+            return 'Waiting for the updated reset time.'
         if s.get('status') == 'waiting':
             return "Waiting for your answer: this chat is asking something."
         if s.get('status') == 'busy' or s.get('state') == 'running':

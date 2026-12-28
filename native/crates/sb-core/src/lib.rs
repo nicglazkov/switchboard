@@ -455,7 +455,24 @@ impl Core {
 
     /// Starts a sleeping chat: the job, or None when it is up already.
     pub fn start_asleep(&self, machine: &str, sid: &str, way: asleep::Way) -> Result<Option<String>, CoreError> {
-        let r = self.client.wake(machine, sid, Some(way.how()))?;
+        self.start_asleep_as(machine, sid, way, true, &talk::new_id())
+    }
+
+    pub fn start_asleep_as(
+        &self,
+        machine: &str,
+        sid: &str,
+        way: asleep::Way,
+        told: bool,
+        id: &str,
+    ) -> Result<Option<String>, CoreError> {
+        if !told {
+            let verb = if matches!(way, asleep::Way::Summary) { "fresh" } else { "resume" };
+            return self.client.wake_legacy(machine, sid, verb, id)?.job.map(Some).ok_or_else(|| {
+                CoreError::Bad("Check the board before starting this chat again. The server returned no job ID.".into())
+            });
+        }
+        let r = self.client.wake_as(machine, sid, Some(way.how()), Some(id))?;
         match r.job {
             None if r.asleep != Some(false) => Err(CoreError::Bad(
                 "The server started the task but didn't return its ID. Check the board before starting it again."
@@ -569,6 +586,9 @@ impl Core {
         when: Option<&str>,
     ) -> Result<api::ApiRelaunch, CoreError> {
         let mut b = serde_json::json!({"machine": machine, "sid": sid});
+        if let Some(id) = body.get("_request_id") {
+            b["_request_id"] = id.clone();
+        }
         // {"edit": {...}}: only what changes (POST /api/action relaunch, the server keeps the rest of its flags)
         if let Some(edit) = body.get("edit").filter(|e| e.is_object()) {
             b["verb"] = serde_json::json!("relaunch");
@@ -654,6 +674,10 @@ impl Core {
 
     pub fn schedules_op(&self, body: &serde_json::Value) -> Result<Vec<later::Schedule>, CoreError> {
         self.client.schedules_op(body)
+    }
+
+    pub fn schedules_receipt(&self, body: &serde_json::Value, id: &str) -> Result<later::ApiSchedules, CoreError> {
+        self.client.schedules_receipt(body, id)
     }
 
     pub fn schedule_item(&self, id: &str) -> Result<later::Schedule, CoreError> {
@@ -925,6 +949,28 @@ impl Core {
         self.client.pair()
     }
 
+    pub fn pending_updates(&self) -> Result<update::PendingList, CoreError> {
+        self.client.pending_updates()
+    }
+
+    pub fn defer_update(&self, item: &update::ComputerUpdate) -> Result<(), CoreError> {
+        self.client.defer_update(item)
+    }
+
+    pub fn subagents(&self, machine: &str, sid: &str) -> Result<talk::Subagents, CoreError> {
+        self.client.subagents(machine, sid)
+    }
+
+    pub fn subagent_text(
+        &self,
+        machine: &str,
+        sid: &str,
+        id: &str,
+        before: Option<u64>,
+    ) -> Result<talk::ApiTranscript, CoreError> {
+        self.client.subagent_text(machine, sid, id, before)
+    }
+
     /// A chat's messages: what was written after `after`, what is before `before`, or (neither) the newest.
     pub fn transcript(
         &self,
@@ -1059,8 +1105,8 @@ impl Core {
         self.client.prep_plan(machine, folder, project)
     }
 
-    pub fn prep_run(&self, req: &prep::PrepRunRequest) -> Result<prep::PrepRunResult, CoreError> {
-        self.client.prep_run(req)
+    pub fn prep_run(&self, req: &prep::PrepRunRequest, id: &str) -> Result<prep::PrepRunResult, CoreError> {
+        self.client.prep_run(req, id)
     }
 
     pub fn failover_set_machine(&self, machine: &str, enabled: bool) -> Result<(), CoreError> {

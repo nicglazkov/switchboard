@@ -203,7 +203,10 @@ impl Render for TermWindow {
         let body = div()
             .key_context(keys)
             .on_action(cx.listener(|this, _: &crate::view::ToggleVoice, _, cx| {
-                this.voice.update(cx, |voice, cx| voice.toggle(cx));
+                this.voice.update(cx, |voice, cx| voice.press(cx));
+            }))
+            .on_key_up(cx.listener(|this, ev: &gpui::KeyUpEvent, _, cx| {
+                this.voice.update(cx, |voice, _| voice.release(&ev.keystroke.key));
             }))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
                 if !this.ask_before_close(cx) {

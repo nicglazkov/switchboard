@@ -623,15 +623,20 @@ impl ForYou {
         self.app.read(cx).snap.session(key).is_some_and(|s| !s.alive && !s.is_acp())
     }
 
-    /// Sends what was ticked and answered. A message starts a sleeping chat, so that one asks first; of several the
-    /// first, and the others stay ready to send.
+    /// Open each sleeping chat with its own question. Leave missing chats alone.
     pub(crate) fn send(&mut self, keys: &[String], window: &mut Window, cx: &mut Context<Self>) {
-        let (asleep, up): (Vec<&String>, Vec<&String>) = keys.iter().partition(|k| self.is_asleep(k, cx));
+        let mut seen = std::collections::HashSet::new();
+        let (asleep, up): (Vec<&String>, Vec<&String>) = keys
+            .iter()
+            .filter(|k| seen.insert(k.to_string()) && self.app.read(cx).snap.session(k).is_some())
+            .partition(|k| self.is_asleep(k, cx));
         self.todos.update(cx, |t, cx| up.into_iter().for_each(|k| t.send(k, cx)));
-        if let Some(k) = asleep.first() {
+        if !asleep.is_empty() {
             self.leave_line(window, cx);
             self.close(window, cx);
-            cx.emit(SendAsleep(k.to_string()));
+            for k in asleep.into_iter().rev() {
+                cx.emit(SendAsleep(k.clone()));
+            }
         }
     }
 

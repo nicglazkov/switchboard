@@ -111,8 +111,8 @@ class Later:
     def _save(self):  # caller holds lock; an OSError is the caller's: nothing starts on a write that failed
         now = self.app.clock()
         over = [it for it in self.items if it['state'] not in LIVE]
-        over.sort(key=lambda it: -(it.get('over') or 0))
-        gone = {it['id'] for i, it in enumerate(over) if i >= KEEP_MAX or now - (it.get('over') or 0) > KEEP}
+        over.sort(key=lambda it: -(it.get('over') or it.get('created') or 0))
+        gone = {it['id'] for i, it in enumerate(over) if i >= KEEP_MAX or now - (it.get('over') or it.get('created') or 0) > KEEP}
         self.items = [it for it in self.items if it['id'] not in gone]
         self.seen = {k: v for k, v in self.seen.items() if now - v < carryon.SEEN_KEEP}
         self.mem.save({'items': self.items, **({'seen': self.seen} if self.seen else {})})
@@ -343,7 +343,8 @@ class Later:
                         new.append((name, s, w))
         new = [x for x in new if who(f'{x[0]}/{x[1]["sid"]}', x[1], keep=False) == 'you']
         if new:
-            self._change(lambda: [self._put_chat(n, s, w, 'auto', now) for n, s, w in new if not self._full() and not self._of_chat(n, s['sid'])])
+            self._change(lambda: [self._put_chat(n, s, w, 'auto', now) for n, s, w in new if not self._full()
+                                  and not self._of_chat(n, s['sid']) and self.seen.get(f'{n}/{s["sid"]}') != w['hit']])
 
     def _settle_chats(self, now, lost):  # caller holds lock
         """Chats that went on some other way leave the queue. True when anything changed."""

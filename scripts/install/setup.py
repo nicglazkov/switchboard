@@ -330,7 +330,7 @@ def step_address(api, ask, given=None):
     ask.out('Your phone, your browser and your other computers reach Switchboard at this address.')
     found = candidates()
     try:  # the address picked last time comes first
-        before = json.loads((CFG / 'setup.json').read_text()).get('address')
+        before = json.loads((CFG / 'setup.json').read_text(encoding='utf-8')).get('address')
     except (OSError, ValueError, AttributeError):
         before = None
     if before:
@@ -419,7 +419,7 @@ def ssh_key():
                            capture_output=True, text=True)
         if r.returncode != 0:
             raise RuntimeError(f'could not make an ssh key: {r.stderr.strip()}')
-    return pub.read_text().strip()
+    return pub.read_text(encoding='utf-8').strip()
 
 
 def ssh_lines(address, pub):
@@ -706,7 +706,7 @@ def main(argv=None):
         print(f'setup: {e}. Start it with: switchboard start', file=sys.stderr)
         return 1
     try:
-        saved = json.loads((CFG / 'setup.json').read_text()).get('address')
+        saved = json.loads((CFG / 'setup.json').read_text(encoding='utf-8')).get('address')
     except (OSError, ValueError, AttributeError):
         saved = None
     if a.ssh_key:

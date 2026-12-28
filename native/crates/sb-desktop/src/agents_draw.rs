@@ -578,7 +578,10 @@ impl AgentsView {
                 sign.push(m.label.as_str());
             }
         }
-        go_word(&install, &sign, self.free())
+        let word = go_word(&install, &sign, self.free());
+        let update = chosen.iter().any(|(_, h)| matches!(h, Has::Install(sb_core::setup::Op::Update, _)));
+        let fresh = chosen.iter().any(|(_, h)| matches!(h, Has::Install(sb_core::setup::Op::Install, _)));
+        install_action(word, update, fresh)
     }
 
     fn foot(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
@@ -663,6 +666,10 @@ impl AgentsView {
 
 /// The most of a computer's name that goes on the button.
 const NAME_MAX: usize = 20;
+
+pub(super) fn install_action(word: String, update: bool, fresh: bool) -> String {
+    if update { word.replacen("Install", if fresh { "Install or update" } else { "Update" }, 1) } else { word }
+}
 
 /// The button under the computers: what it does, and where. One computer goes by its name, more by their number.
 /// `free`: the agent works without a sign-in, which only adds a provider.

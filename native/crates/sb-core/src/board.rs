@@ -797,6 +797,9 @@ pub fn build_by_project(snap: &Snapshot, now: f64, hidden: &HashSet<String>) -> 
                 if !entry.machines.contains(&s.machine) {
                     entry.machines.push(s.machine.clone());
                 }
+                if !entry.machines.contains(&chat.machine) {
+                    entry.machines.push(chat.machine.clone());
+                }
                 if col_idx == lane.cells.len() {
                     entry.sent.push(k.clone());
                 } else {
@@ -1456,6 +1459,8 @@ mod tests {
         let pb = build_by_project(&s, NOW, &HashSet::new());
         let b = pb.navigation(&s, NOW);
         assert_eq!(pb.lanes.len(), 1);
+        assert_eq!(pb.lanes[0].machines, ["studio", "laptop"]);
+        assert_eq!(pb.lanes[0].only_on, None);
         assert_eq!(b.locate("studio:boss").unwrap().0, b.locate("laptop:q").unwrap().0);
         assert_eq!(b.under("studio:boss"), ["laptop:q"]);
     }

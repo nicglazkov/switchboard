@@ -406,14 +406,12 @@ impl BoardView {
             (Some(_), Some(k)) => Some(("Reply now", k)),
             _ => None,
         };
-        div()
-            .flex_none()
-            .h(px(52.))
-            .px(px(g.pad))
-            .py(px(10.))
+        let left = div()
+            .flex_1()
+            .min_w(px(220.))
             .flex()
             .items_center()
-            .gap(px(14.))
+            .gap(px(10.))
             .child(div().flex_none().size(px(8.)).rounded_full().bg(dot))
             .child(
                 div()
@@ -429,6 +427,7 @@ impl BoardView {
             )
             .children(act.map(|(label, k)| {
                 ui::line_btn(&t, "note-act", 30.)
+                    .flex_none()
                     .px(px(12.))
                     .text_size(px(13.))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -437,7 +436,14 @@ impl BoardView {
                         this.open_terminal(k.clone(), false, cx);
                     }))
                     .into_any_element()
-            }))
+            }));
+        let controls = div()
+            .ml_auto()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_end()
+            .gap(px(8.))
             .child(
                 ui::line_btn(&t, "quick-chat", 30.)
                     .aria_label("Quick chat")
@@ -457,7 +463,19 @@ impl BoardView {
             )))
             .child(self.foryou.clone())
             .children(self.group_switch(c))
-            .children(self.view_switch(c))
+            .children(self.view_switch(c));
+        div()
+            .flex_none()
+            .min_h(px(52.))
+            .px(px(g.pad))
+            .py(px(10.))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(12.))
+            .gap_y(px(8.))
+            .child(left)
+            .child(controls)
             .into_any_element()
     }
 
@@ -615,6 +633,7 @@ impl BoardView {
                     .border_b_1()
                     .border_color(t.line)
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(12.))
@@ -1254,10 +1273,26 @@ impl BoardView {
                 );
             }
         } else {
-            for k in keys {
+            let fold = col == Column::Cold && keys.len() > board::QUIET_KEEP;
+            let expanded = self.expanded_cold.contains(machine);
+            let count = visible_rows(col, keys.len(), expanded);
+            for k in &keys[..count] {
                 if let Some(s) = c.app.snap.session(k) {
                     cell = cell.child(self.lane_tree(c, b, s, self.card(c, s, col)));
                 }
+            }
+            if fold {
+                let id = SharedString::from(format!("cold-more-{machine}"));
+                let key = machine.to_owned();
+                let label = if expanded { "Show fewer" } else { "Show all" };
+                cell = cell.child(ui::ghost(&t, id, Some(label), None).on_click(c.cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        if !this.expanded_cold.remove(&key) {
+                            this.expanded_cold.insert(key.clone());
+                        }
+                        cx.notify();
+                    },
+                )));
             }
             if col == Column::Need {
                 cell = cell.children(lane.more.iter().filter_map(|(p, n)| self.asks_more(c, machine, p, *n)));
@@ -1806,12 +1841,29 @@ impl BoardView {
                 .child(ui::icon(ic, 13., t.faint))
                 .child(label)
         };
+        let compact = statusbar_compact(w);
+        let slot = |el: Option<AnyElement>, fixed_w: f32| -> Option<AnyElement> {
+            if compact { el } else { Some(div().flex_none().w(px(fixed_w)).children(el).into_any_element()) }
+        };
+        let jobs = (!c.app.snap.master_jobs.is_empty()).then(|| {
+            link("sb-master", "list", "Jobs".into())
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_master(String::new(), window, cx)))
+                .into_any_element()
+        });
+        let replaced = (rep > 0).then(|| {
+            link("sb-rep", "swap", format!("Replaced {rep}"))
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.open_archive(crate::archive::ArcTab::Replaced, None, window, cx)
+                }))
+                .into_any_element()
+        });
+        let notices = self.notices_link(c);
         div()
             .flex_none()
             .h(px(ui::FOOTER))
             .flex()
             .items_center()
-            .gap(px(16.))
+            .gap(px(if compact { 10. } else { 16. }))
             .pl(px(ui::lead()))
             .pr(px(10.))
             .bg(t.bg2)
@@ -1826,11 +1878,7 @@ impl BoardView {
                 d.child(hint(&["J", "K"], "chats")).child(hint(&["H", "L"], "columns")).child(hint(&["F"], "fresh"))
             })
             .child(ui::spacer())
-            .child(div().flex_none().w(px(82.)).children((!c.app.snap.master_jobs.is_empty()).then(|| {
-                link("sb-master", "list", "Jobs".into()).on_click(
-                    cx.listener(|this, _: &ClickEvent, window, cx| this.open_master(String::new(), window, cx)),
-                )
-            })))
+            .children(slot(jobs, 82.))
             .child(
                 link("sb-files", "folder", "Files".into())
                     .when_some(c.app.away_reason(), |d, why| d.opacity(ui::OFF).tooltip(ui::tip_text(why)))
@@ -1841,15 +1889,14 @@ impl BoardView {
                     .when_some(c.app.away_reason(), |d, why| d.opacity(ui::OFF).tooltip(ui::tip_text(why)))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.view_history(cx))),
             )
-            .child(div().flex_none().w(px(150.)).children((rep > 0).then(|| {
-                link("sb-rep", "swap", format!("Replaced {rep}")).on_click(cx.listener(
-                    |this, _: &ClickEvent, window, cx| {
-                        this.open_archive(crate::archive::ArcTab::Replaced, None, window, cx)
-                    },
-                ))
-            })))
-            .child(div().flex_none().w(px(136.)).children(self.notices_link(c)))
+            .children(slot(replaced, 150.))
+            .children(slot(notices, 136.))
     }
+}
+
+/// Below 1160 px, drop fixed-width placeholder boxes in the status bar so narrow windows (760-900 px) never clip.
+pub(crate) fn statusbar_compact(w: f32) -> bool {
+    w < 1160.
 }
 
 /// A Quiet row's tooltip: when it was last active. A chat that asked something and went cold has only its name and
@@ -1891,6 +1938,18 @@ fn check_text(text: &str) -> String {
 
 /// How wide the fade is at an edge the board scrolls past.
 const X_FADE: f32 = 36.;
+
+fn visible_rows(col: Column, total: usize, expanded: bool) -> usize {
+    if col == Column::Cold && !expanded { total.min(board::QUIET_KEEP) } else { total }
+}
+
+#[test]
+fn only_cold_cards_fold_and_can_expand_again() {
+    let all = board::QUIET_KEEP + 2;
+    assert_eq!(visible_rows(Column::Cold, all, false), board::QUIET_KEEP);
+    assert_eq!(visible_rows(Column::Cold, all, true), all);
+    assert_eq!(visible_rows(Column::Need, all, false), all);
+}
 
 /// Which edges of a sideways-scrolling board fade out: (left, right). `grid` is the grid's width, `view` the width
 /// that shows, `offset` how far it is scrolled (zero at the start, negative further along).
@@ -2184,5 +2243,13 @@ mod tests {
         assert_eq!(x_fades(1220., 872., -348.), (true, false));
         // A grid that fits has neither.
         assert_eq!(x_fades(1000., 1200., 0.), (false, false));
+    }
+
+    #[test]
+    fn narrow_widths_use_compact_statusbar() {
+        assert!(super::statusbar_compact(760.));
+        assert!(super::statusbar_compact(820.));
+        assert!(super::statusbar_compact(900.));
+        assert!(!super::statusbar_compact(1280.));
     }
 }

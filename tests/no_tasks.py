@@ -32,14 +32,18 @@ import ntpath
 import os
 import pathlib
 import shutil
+import stat
 import subprocess
 import sys
+
+_LSTAT = os.lstat
+_READLINK = os.readlink
 
 KEY = 'SB_TESTS_NO_TASKS'  # the folder with the stand-ins, for the programs a test starts
 TOOLS = ('schtasks', 'wscript', 'launchctl', 'systemctl', 'systemd-run', 'loginctl', 'crontab', 'security', 'secret-tool',
          'open', 'dns-sd', 'avahi-publish-service', 'uv', 'winget', 'brew')
 ONLY_ASKED = ('tailscale',)  # a test may ask these
-AGENTS = ('claude', 'codex', 'agy')
+AGENTS = ('claude', 'codex', 'agy', 'opencode', 'copilot')
 ASKED = 'asked.txt'
 KILL = 'os.kill'  # in there for a signal to the whole console (kill_there)
 SH = '#!/bin/sh\necho "{0} $*" >> "$(dirname "$0")/' + ASKED + '"\ncase "$*" in */[Qq]uery*) exit 1 ;; esac\n'
@@ -78,10 +82,50 @@ def _agent(name):
     return name in AGENTS and end in ('', '.exe', '.cmd', '.bat', '.ps1')
 
 
+def _real_safe(path):
+    """Resolve symlinks with the saved real os.lstat/os.readlink when a test has mocked os.lstat."""
+    cur = os.path.abspath(path)
+    if os.name == 'nt':
+        return cur
+    seen = set()
+    for _ in range(40):
+        parts = cur.split(os.sep)
+        built = os.sep
+        followed = False
+        for i, part in enumerate(parts[1:], 1):
+            if not part or part == '.':
+                continue
+            cand = os.path.join(built, part)
+            try:
+                st = _LSTAT(cand)
+            except OSError:
+                built = os.path.join(built, *parts[i:])
+                break
+            if stat.S_ISLNK(st.st_mode):
+                if cand in seen:
+                    return cur
+                seen.add(cand)
+                try:
+                    target = _READLINK(cand)
+                except OSError:
+                    return cur
+                rest = parts[i + 1:]
+                base = target if os.path.isabs(target) else os.path.join(built, target)
+                cur = os.path.normpath(os.path.join(base, *rest))
+                followed = True
+                break
+            built = cand
+        if not followed:
+            return built
+    return cur
+
+
 def _real(path):
     """Where that really is. Over ssh, Windows may refuse to follow somebody's folder link (WinError 448): then its own place."""
     try:
         return os.path.realpath(path)
+    except TypeError:
+        return _real_safe(path)
     except OSError:
         return os.path.abspath(path)
 

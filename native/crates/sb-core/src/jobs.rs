@@ -195,6 +195,8 @@ pub struct Job {
     pub state: JobState,
     pub step: Option<String>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub need: Option<String>,
     pub url: Option<String>,
     /// The new chat, when the server reports it.
     pub new_sid: Option<String>,
@@ -247,6 +249,7 @@ impl Job {
             state: JobState::Queued,
             step: Some("sent".into()),
             error: None,
+            need: None,
             url: None,
             new_sid: None,
             new_machine: None,
@@ -312,6 +315,7 @@ impl Job {
             }
         }
         if self.state == JobState::Error {
+            self.need = j.need.clone();
             self.error = Some(j.error.clone().unwrap_or_else(|| {
                 "The task didn't finish. Check its computer and open the task details before trying again.".into()
             }));
@@ -517,9 +521,9 @@ mod tests {
         j.update(&done, 1001.0);
         assert_eq!(j.detail(1001.0), "Still open in a terminal.");
         let mut j = job();
-        let v =
-            serde_json::json!({"state": "error", "error": "It broke.", "stopped": {"machine": "studio", "sid": "a1"}});
+        let v = serde_json::json!({"state": "error", "error": "It broke.", "need": "trust", "stopped": {"machine": "studio", "sid": "a1"}});
         j.update(&serde_json::from_value(v).unwrap(), 1001.0);
+        assert_eq!(j.need.as_deref(), Some("trust"));
         assert_eq!((j.detail(1001.0).as_str(), j.stopped.as_deref()), ("It broke.", Some("studio:a1")));
     }
 

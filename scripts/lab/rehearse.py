@@ -17,7 +17,7 @@ def container(image):
             '--tmpfs=/tmp:rw,exec,nosuid,nodev,size=6g,mode=1777', '--workdir=/tmp',
             '-e', 'USER=fixture', '-e', 'HOME=/tmp/home', '-e', 'SWITCHBOARD_HUB_URL=http://127.0.0.1:1',
             '-e', 'SWITCHBOARD_NODE_CONTROL=http://127.0.0.1:1',
-            '--entrypoint=python3', image, '-c', Path(__file__).read_text(), 'inside']
+            '--entrypoint=python3', image, '-c', Path(__file__).read_text(encoding='utf-8'), 'inside']
 
 
 def check_versions(expected, found):
@@ -41,11 +41,11 @@ def restore(home, saved):
 
 def verify(home, kit):
     app = home / '.local/share/switchboard/app'
-    version = (kit / 'VERSION').read_text().splitlines()[0]
+    version = (kit / 'VERSION').read_text(encoding='utf-8').splitlines()[0]
     found = {}
     for part, path in [('server', 'server/server.py'), ('helper', 'agent/sb.py')]:
         if (app / path).read_bytes() == (kit / path).read_bytes():
-            found[part] = (app / 'VERSION').read_text().splitlines()[0]
+            found[part] = (app / 'VERSION').read_text(encoding='utf-8').splitlines()[0]
     downloads = app.parent / 'downloads/node'
     if (downloads / 'sb.py').read_bytes() != (kit / 'agent/sb.py').read_bytes():
         found.pop('helper', None)
@@ -82,7 +82,7 @@ def inside():
         for part in ('hub', 'node'):
             if not (kit / 'native/dist' / ('switchboard-' + part + '-linux')).is_file():
                 raise ValueError('Use a kit with prebuilt Linux programs.')
-    versions = [(kit / 'VERSION').read_text().splitlines()[0] for kit in (old, new)]
+    versions = [(kit / 'VERSION').read_text(encoding='utf-8').splitlines()[0] for kit in (old, new)]
     if tuple(map(int, versions[0].split('.'))) >= tuple(map(int, versions[1].split('.'))):
         raise ValueError('Expected an upgrade.')
     ctl = home / '.local/bin/switchboard'
@@ -94,7 +94,7 @@ def inside():
     run(ctl, 'stop')
     marker = home / '.config/switchboard/rehearsal.txt'
     marker.parent.mkdir(exist_ok=True, parents=True)
-    marker.write_text('before')
+    marker.write_text('before', encoding='utf-8')
     saved.mkdir()
     shutil.copytree(home, saved / 'home', symlinks=True)
     (saved / 'ready').touch()
@@ -107,15 +107,15 @@ def inside():
                 size = Path('progress').stat().st_size
                 if action == 'update':
                     install(new)
-                    if marker.read_text() != 'before':
+                    if marker.read_text(encoding='utf-8') != 'before':
                         raise ValueError('Update lost saved data.')
-                    marker.write_text('after')
+                    marker.write_text('after', encoding='utf-8')
                 else:
                     run(ctl, 'stop')
                     restore(home, saved)
                     run(ctl, 'start')
                     verify(home, old)
-                    if marker.read_text() != 'before':
+                    if marker.read_text(encoding='utf-8') != 'before':
                         raise ValueError('Restore lost saved data.')
                 if worker.poll() is not None or Path('progress').stat().st_size <= size:
                     raise ValueError('Background work stopped during ' + action)

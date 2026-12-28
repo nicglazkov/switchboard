@@ -2,6 +2,7 @@
 # Linux verification frames: builds the `shots` variant on the Linux host (SB_LINUX_HOST) and runs it on a private Xvfb display with
 # lavapipe (software Vulkan), so nothing shows on any screen. Frames come back to <out-dir> on this machine.
 #   native/scripts/linux-shots.sh <out-dir> <name>:<SB_SHOT state>:<theme> ...      one frame per argument
+#   native/scripts/linux-shots.sh <out-dir> --all [theme]                           full standard desktop state set
 #   SB_DRIVE_FILE=script.txt native/scripts/linux-shots.sh <out-dir> <name>::<theme>  drives the app ($O = frames dir)
 # SB_AS_WINDOWS=1 draws the Windows header; SB_AS_MAC=1 puts the Mac's words on the find, join and setup screens; SB_SHOT_SCROLL=<px> scrolls a Settings page down; SB_SHOT_HIST=<row> picks a History row. SB_SIZE=1280x800 takes the frames at another window size. The app reads SWITCHBOARD_URL, else SB_SHOTS_URL from hosts.sh; point it at a
 # fake server before driving any action, only GETs may reach the live one.
@@ -13,6 +14,40 @@ sb_hosts SB_LINUX_HOST
 H=$SB_LINUX_HOST
 REMOTE=${SB_REMOTE:-switchboard-native-shots}
 OUT=${1:?out dir}; shift
+if [ "$#" -eq 0 ] || [ "${1:-}" = "--all" ]; then
+  if [ "${1:-}" = "--all" ]; then shift; fi
+  THEME=${1:-light}
+  set -- \
+    "board::${THEME}" \
+    "inspector:inspector:${THEME}" \
+    "new:new:${THEME}" \
+    "palette:palette:${THEME}" \
+    "archive:archive:${THEME}" \
+    "plan:plan:${THEME}" \
+    "history:history:${THEME}" \
+    "changes:changes:${THEME}" \
+    "confirm:confirm:${THEME}" \
+    "continue:continue:${THEME}" \
+    "foryou:foryou:${THEME}" \
+    "model:model:${THEME}" \
+    "subs-list:subs-list:${THEME}" \
+    "switcher:switcher:${THEME}" \
+    "quick:quick:${THEME}" \
+    "chatpage:chatpage:${THEME}" \
+    "job:job:${THEME}" \
+    "prep:prep:${THEME}" \
+    "activity:activity:${THEME}" \
+    "shared:shared:${THEME}" \
+    "schedules:schedules:${THEME}" \
+    "sent:sent:${THEME}" \
+    "limit-switch:limit-switch:${THEME}" \
+    "subs:subs:${THEME}" \
+    "projects:projects:${THEME}" \
+    "offline:offline:${THEME}" \
+    "update:update:${THEME}" \
+    "update-open:update=open:${THEME}" \
+    "agents:agents=pick:${THEME}"
+fi
 URL=${SWITCHBOARD_URL:-}
 [ -n "$URL" ] || { sb_hosts SB_SHOTS_URL; URL=$SB_SHOTS_URL; }
 mkdir -p "$OUT"

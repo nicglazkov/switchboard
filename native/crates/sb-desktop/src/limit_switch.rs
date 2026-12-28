@@ -33,6 +33,8 @@ pub struct LimitSwitch {
     scroll: ScrollHandle,
     focus: FocusHandle,
     _sub: Subscription,
+    #[cfg(feature = "shots")]
+    shot_pick_first: bool,
     #[cfg(test)]
     pub(crate) confirm_sent: Vec<serde_json::Value>,
 }
@@ -56,6 +58,8 @@ impl LimitSwitch {
             scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             _sub: sub,
+            #[cfg(feature = "shots")]
+            shot_pick_first: false,
             #[cfg(test)]
             confirm_sent: Vec::new(),
         }
@@ -103,6 +107,13 @@ impl LimitSwitch {
                     }
                     if let Ok(opts) = res {
                         this.apply_refreshed_candidates(opts.candidates);
+                        #[cfg(feature = "shots")]
+                        if this.shot_pick_first {
+                            this.shot_pick_first = false;
+                            if let Some(i) = this.candidates.iter().position(|c| c.available) {
+                                this.pick(i, cx);
+                            }
+                        }
                         cx.notify();
                     }
                 });
@@ -129,7 +140,17 @@ impl LimitSwitch {
         self.sending = false;
         self.loading_preview = false;
         self.error = None;
+        #[cfg(feature = "shots")]
+        {
+            self.shot_pick_first = false;
+        }
         cx.notify();
+    }
+
+    #[cfg(feature = "shots")]
+    pub fn shot_show(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.shot_pick_first = true;
+        self.show(key, window, cx);
     }
 
     fn pick(&mut self, idx: usize, cx: &mut Context<Self>) {
@@ -444,6 +465,7 @@ impl Render for LimitSwitch {
             .id("ls-card")
             .track_focus(&self.focus)
             .w(px(460.))
+            .max_w(relative(0.94))
             .rounded(px(ui::R_POP))
             .border_1()
             .border_color(t.line2)
@@ -468,6 +490,8 @@ impl Render for LimitSwitch {
                     .justify_between()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(2.))

@@ -935,23 +935,28 @@ impl BoardView {
             } else {
                 "Open its terminal"
             }))
-            .child(div().flex().gap(px(6.)).children([Place::Tab, Place::Window, Place::Float].into_iter().map(|p| {
-                let k = s.key.clone();
-                let label = match p {
-                    Place::Tab => "In a tab",
-                    Place::Window => "In a window",
-                    Place::Float => "As a sheet",
-                };
-                ui::line_btn(&t, SharedString::from(format!("ins-place-{p:?}")), 30.)
-                    .flex_1()
-                    .px(px(8.))
-                    .justify_center()
-                    .text_size(px(12.5))
-                    .child(ui::icon(p.icon(), 13., t.dim))
-                    .child(label)
-                    .child(div().text_size(px(11.)).text_color(t.faint).child(p.keys()))
-                    .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| this.open_terminal_in(k.clone(), p, cx)))
-            })))
+            .child(div().w_full().min_w_0().flex().flex_wrap().gap(px(6.)).children(
+                [Place::Tab, Place::Window, Place::Float].into_iter().map(|p| {
+                    let k = s.key.clone();
+                    let label = match p {
+                        Place::Tab => "In a tab",
+                        Place::Window => "In a window",
+                        Place::Float => "As a sheet",
+                    };
+                    ui::line_btn(&t, SharedString::from(format!("ins-place-{p:?}")), 30.)
+                        .flex_1()
+                        .min_w(px(110.))
+                        .px(px(8.))
+                        .justify_center()
+                        .text_size(px(12.5))
+                        .child(ui::icon(p.icon(), 13., t.dim))
+                        .child(label)
+                        .child(div().text_size(px(11.)).text_color(t.faint).child(p.keys()))
+                        .on_click(
+                            c.cx.listener(move |this, _: &ClickEvent, _, cx| this.open_terminal_in(k.clone(), p, cx)),
+                        )
+                }),
+            ))
             .into_any_element()
     }
 
@@ -1185,6 +1190,7 @@ impl BoardView {
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap(px(8.))

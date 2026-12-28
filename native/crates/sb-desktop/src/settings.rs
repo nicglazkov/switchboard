@@ -2406,11 +2406,14 @@ impl SettingsView {
 
     /// "Allow remote commands" (#225): off by default until a person turns it on for this computer.
     fn remote_run_group(&self, t: &Theme, m: &ApiMachineRow, cx: &Context<Self>) -> Option<AnyElement> {
-        let on = m.remote_run?;
-        let knows = m.has("remote_run");
-        if !knows && !on {
-            return None;
+        if !m.has("remote_run") && m.remote_run != Some(true) {
+            let why = ui::wrap("Update Switchboard on this computer to run remote commands here.")
+                .text_size(px(13.))
+                .text_color(t.dim)
+                .into_any_element();
+            return Some(Self::group(t, "Remote commands", None, vec![why]));
         }
+        let on = m.remote_run?;
         let name = m.name.clone();
         let row = ui::option_row(
             t,

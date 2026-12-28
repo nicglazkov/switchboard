@@ -1132,6 +1132,21 @@ class BusyServerTest(unittest.TestCase):
         self.assertEqual(self.wait(r['job'])['state'], 'done')
         self.assertEqual(len(self.verbs('resume')), 1)
 
+    def test_a_question_that_arrives_while_waiting_blocks_the_switch(self):
+        from unittest.mock import Mock
+        app = self.app
+        app._row_status = lambda *a: 'waiting'
+        app._go = Mock()
+        app._set = Mock()
+        app._wait_on = Mock(side_effect=StopIteration)
+        for kind in ('relaunch', 'handover', 'message'):
+            app.jobs['queued'] = {'kind': kind, 'plan': {'req': {'relaunch': True}}}
+            app._waiting_busy = lambda *a: {'live': True, 'commands': ['watch'], 'lasting': ['watch']}
+            with self.subTest(kind=kind), self.assertRaises(StopIteration):
+                app._wait_idle('queued', 'studio', SID, lasting_ok=True)
+            app._go.assert_not_called()
+            self.assertIn('Answer it first', app._set.call_args.kwargs['note'])
+
     def test_a_queued_relaunch_can_be_cancelled(self):
         self.working()
         r = self.relaunch(when='idle')

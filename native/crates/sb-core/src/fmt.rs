@@ -99,6 +99,13 @@ pub fn model(raw: &str) -> String {
     // Any family: "claude-<family>-<major>[-<minor>]" wherever it sits in the id ("us.anthropic.claude-lyric-1").
     // Without "claude-", only the aliases Claude Code has long had ("opus-5-5"): another provider's ids
     // ("glm-5.3") keep their own spelling, and Codex's are written as Codex writes them ("GPT-6.3-Astra").
+    if let Some(rest) = raw.strip_prefix("gemini-").filter(|r| r.starts_with(|c: char| c.is_ascii_digit())) {
+        let words = rest.split('-').filter(|w| !w.is_empty()).map(|w| {
+            let mut chars = w.chars();
+            chars.next().unwrap().to_uppercase().to_string() + chars.as_str()
+        });
+        return format!("Gemini {}", words.collect::<Vec<_>>().join(" "));
+    }
     if let Some(rest) = raw.strip_prefix("gpt-").filter(|r| r.starts_with(|c: char| c.is_ascii_digit())) {
         let up = |w: &str| w[..1].to_ascii_uppercase() + &w[1..];
         let words = rest.split('-').map(|w| if w.is_ascii() && !w.is_empty() { up(w) } else { w.to_string() });
@@ -504,6 +511,8 @@ mod tests {
     #[test]
     fn a_count_reads_as_a_person_writes_it() {
         assert_eq!(count("2500.0000000000"), "2,500");
+        assert_eq!(model("gemini-4-neon"), "Gemini 4 Neon");
+        assert_eq!(count("10000"), "10,000");
         assert_eq!(count("120"), "120");
         assert_eq!(count("12.50"), "12.5");
         assert_eq!(count("1234567.891"), "1,234,567.89");

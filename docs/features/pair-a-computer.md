@@ -7,7 +7,7 @@ description: How to pair a computer with your home computer by its device key, u
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
 !!! note ""
-    Device keys are off until you turn them on.
+    The server installer turns on device keys after a fresh home computer links itself. Updates keep your choice.
 
 This page is for connecting a computer to your home computer, the one of your computers that runs Switchboard
 itself, without an address or a VPN. You make a code on the home computer and enter it on the other computer.

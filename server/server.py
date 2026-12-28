@@ -18,6 +18,7 @@ import alerts as alerts_mod  # noqa: E402
 import phones as phones_mod  # noqa: E402
 import voice as voice_mod  # noqa: E402
 import features as features_mod  # noqa: E402
+import workspace as workspace_mod  # noqa: E402
 import flags as flags_mod  # noqa: E402
 import subchats as subchats_mod  # noqa: E402
 import models as models_mod  # noqa: E402
@@ -173,7 +174,7 @@ REQUEST_RE = re.compile(r'[0-9a-f]{32}')  # X-Request-Id (App.once)
 # What a repeat must not do twice, also after a restart. Only these answers are written down: others can hold a pairing code,
 # a sign-in or a file's text.
 ONCE_SAVED = {f'/api/{n}' for n in ('new', 'message', 'action', 'relaunch', 'handover', 'compact', 'continue', 'model_switch', 'limit-switch',
-                                    'remote_run', 'failover', 'schedules', 'move')}
+                                    'remote_run', 'failover', 'schedules', 'move', 'wake')}
 ONCE_SIZE = 4096
 ONCE_KEEP, ONCE_WAIT = 900, 60  # how long a request's answer is kept for a repeat, and how long the repeat waits for it
 TOKEN_RE = re.compile(r'[0-9a-f]{64,200}')
@@ -800,11 +801,15 @@ class App:
                     aid = a['id']
                     if not account or aid == account:
                         unique[aid] = None if aid in unique else a
+                m = f.machines[name]
+                mlabel = m.get('label') or name
                 for aid, item in sorted(unique.items()):
                     if not item or (name, aid) <= tuple(after.split('/', 1)):
                         continue
+                    if search and search not in ' '.join((name, mlabel, aid, item.get('name') or aid)).casefold():
+                        continue
                     row = self._destination(name, aid, item)
-                    if row and search in ' '.join((name, row['label'], aid, row['name'])).casefold():
+                    if row:
                         if len(rows) == int(size):
                             return dict(ok=True, rows=rows, after=rows[-1]['machine'] + '/' + rows[-1]['account'])
                         rows.append(row)
@@ -1018,17 +1023,22 @@ class App:
             raise HttpError(409, f'{word} chats run on macOS and Linux for now.' if agent in fleet_mod.NOT_WINDOWS and self._os(name) == 'windows' else
                             f'Update Switchboard on {self._label(name)} to use {word} there.')
 
-    def _features(self, name, said, prefs=None):
+    def _features(self, name, said, prefs=None, os_name=None):
         """What a computer's helper can do, as the apps get it."""
         own = [a['feature'] for a in fleet_mod.ACP.values()]
-        return [f for f in said or [] if f not in ('agy_pick', *own)] + [a['feature'] for k, a in fleet_mod.ACP.items() if self._acp_model(name, k, prefs=prefs)]
+        base = [f for f in said or [] if f not in ('agy_pick', *own)]
+        if os_name == 'windows':
+            return [f for f in base if f not in fleet_mod.NOT_WINDOWS]
+        return base + [a['feature'] for k, a in fleet_mod.ACP.items() if self._acp_model(name, k, prefs=prefs)]
 
     def _acp_model(self, name, agent, prefs=None):
         """The feature `agy_model`, `opencode_model` or `copilot_model`: this computer's helper takes a model for a chat of that agent (its own word for
         that is in fleet.ACP), and its list of them is known. Never passed on from the helper, so no app offers what can't be done."""
         st = self.fleet.state.get(name) or {}
         p = self.prefs() if prefs is None else prefs
-        return p[agent] and fleet_mod.ACP[agent]['need'] in (st.get('features') or []) and bool((st.get(agent) or {}).get('models'))
+        report = st.get(agent) or {}
+        return (p[agent] and fleet_mod.ACP[agent]['need'] in (st.get('features') or [])
+                and not report.get('models_why') and bool(report.get('models')))
 
     def _acp_pick(self, name, agent, model, effort):
         """{} or {'model', 'effort'?} for the helper, checked against that computer's own list. The one check for every request."""
@@ -1154,10 +1164,11 @@ class App:
     def _new_session(self, body, origin, go=None):
         auto = body.get('machine') == 'auto'  # v2: Claude picks the machine when the job runs (features.Auto)
         name = 'auto' if auto else self._machine(body)
-        if 'destination_version' in body:
+        if body.get('destination_version') is not None:
             with self.fleet.lock:
                 row = self._destination(name, body.get('account'))
-            if (not row or not row['online'] or row['destination_version'] != body['destination_version']
+            need_online = not body.get('when')
+            if (not row or (need_online and not row['online']) or row['destination_version'] != body['destination_version']
                     or body.get('agent') != row['agent']):
                 raise HttpError(409, 'The computer or account changed. Choose it again.')
         asked, body = body, self.feat.subs.under(name, body)  # a chat under another one (#627)
@@ -1434,7 +1445,9 @@ class App:
                 there = m.pop(a, None)
                 if there and prefs[a]:
                     m[a] = fleet_mod.acp_view(there, m.get('os'), a, skew=m.get('skew') or 0.0)
-            m['features'] = self._features(m['name'], m.get('features'), prefs=prefs)
+            m['features'] = self._features(m['name'], m.get('features'), prefs=prefs, os_name=m.get('os'))
+            if 'agent_features' in m:
+                m['agent_features'] = fleet_mod.agent_controls(m['agent_features'], m['features'], prefs, m.get('os'))
             m['agent_setup'] = fleet_mod.setup_view(m.get('agent_setup'), m.get('os'))
             root_shown = self._root_shown(self.fleet.machines.get(m['name']) or {}, self.fleet.state.get(m['name']) or {})
             if root_shown:
@@ -1448,7 +1461,9 @@ class App:
         if self.addresses:
             snap['summary']['addresses'] = self.addresses.get()
         snap['v'] = self.version
-        snap['alerts'] = self.alerts.listed()
+        alerts = self.alerts.listed()
+        if self.alerts.mem.loaded:
+            snap['alerts'] = alerts
         snap['prefs'] = dict({'chrome_machine': prefs.get('chrome_machine'), 'appearance': prefs['appearance'],
                               'summary_model': prefs['summary_model'], 'auto_stop_h': prefs['auto_stop_h'],
                               'cmd_stop_h': prefs['cmd_stop_h'], 'show_claude_procs': prefs['show_claude_procs'],
@@ -1885,21 +1900,24 @@ class App:
             done_ans, extra_out = self._answer_waiting(name, sid, s, text.strip(), self._who(body, origin, peer), as_parent=(origin == 'chat'))
             if done_ans is not None:
                 return done_ans
+        said = {'text': text, 'id': mid, 'by': self._who(body, origin, peer)}
+        if mid and body.get('voice') is True and origin in features_mod.APP_ORIGINS:
+            said['voice'] = True
         if s.get('agent') in fleet_mod.ACP:  # nothing is resumed there: that computer takes it, and it waits its turn
             r = self._submit('message', name, {'req': {'verb': 'say', 'sid': sid, 'text': text, **({'cut': True} if when == 'now' else {}), **(agreed or {})},
                                                # the same message always goes under the same id there, and is taken once
                                                'in_turn': True, 'want': mid and hashlib.sha256(f'{sid}/{mid}'.encode()).hexdigest()[:12],
-                                               'said': [{'text': text, 'id': mid, 'by': self._who(body, origin, peer)}]}, self._title(name, sid), **ids)
+                                               'said': [said]}, self._title(name, sid), **ids)
             return dict(r, **extra_out) if extra_out else r
         if s.get('agent') == 'codex':  # asleep or waiting: it starts with the message as its next prompt
             r = self._submit('message', name, {'req': {'verb': 'resume', 'sid': sid, 'relaunch': True, 'prompt': text}, 'wait_idle': True,
-                                               'said': [{'text': text, 'id': mid, 'by': self._who(body, origin, peer)}]}, self._title(name, sid), **ids)
+                                               'said': [said]}, self._title(name, sid), **ids)
             return dict(r, **extra_out) if extra_out else r
         need = self.busy_need(name, sid, when, BUSY_THEN['message'])
         if need:
             return need
         r = self.relaunch_edit({'machine': name, 'sid': sid, 'flags': {}, 'when': when or 'idle'},
-                               {'text': text, 'id': mid, 'by': self._who(body, origin, peer)}, queue)
+                               said, queue)
         return dict(r, **extra_out) if extra_out else r
 
     def _sent_before(self, name, sid, mid, text):  # caller holds jobs_lock
@@ -2166,7 +2184,8 @@ class App:
     def _continued(plan):
         """What a cross-computer move was asked to do, to tell the same one asked twice from another one."""
         p = plan or {}
-        return [p.get(k) for k in ('src', 'sid', 'dst', 'folder', 'account', 'src_agent', 'dst_agent', 'model', 'mode')]
+        return ([p.get(k) for k in ('src', 'sid', 'dst', 'folder', 'account', 'src_agent', 'dst_agent', 'model', 'mode')]
+                + [bool(p.get('carry_work')), p.get('allow_ignored') or []])
 
     def _chat_agent(self, machine, sid):
         s = next((x for x in (self.fleet.state.get(machine) or {}).get('sessions') or [] if x.get('sid') == sid), None)
@@ -2193,10 +2212,10 @@ class App:
         src_st, dst_st = self.fleet.state.get(src) or {}, self.fleet.state.get(dst) or {}
         src_feats, dst_feats = src_st.get('features') or [], dst_st.get('features') or []
         model = body.get('model') or None
-        allow_ignored = body.get('allow_ignored')
-        if allow_ignored is not None:
-            if not isinstance(allow_ignored, list) or len(allow_ignored) > 100 or not all(isinstance(x, str) and x.strip() and len(x) <= 500 for x in allow_ignored):
-                raise HttpError(400, 'allow_ignored must be a list of file paths')
+        try:
+            allow_ignored = workspace_mod._clean_allow_ignored(body.get('allow_ignored'))
+        except ValueError as e:
+            raise HttpError(400, str(e)) from e
         carry_work = body.get('carry_work') is True
         folder = body.get('folder') or ''
         if not isinstance(folder, str):
@@ -2260,7 +2279,7 @@ class App:
         plan = {'src': src, 'sid': sid, 'dst': dst, 'folder': folder, 'src_folder': was,
                 'account': acct, 'create': bool(body.get('create')), 'model': model, 'topic': title,
                 'trust': trust, 'wait_idle': body.get('when') == 'idle',
-                'carry_work': carry_work, 'allow_ignored': [x.strip() for x in (allow_ignored or [])],
+                'carry_work': carry_work, 'allow_ignored': allow_ignored,
                 'mode': mode or 'summary', 'src_agent': src_agent, 'dst_agent': dst_agent, 'by': by,
                 **({'request_id': rid} if rid else {})}
         plan['want'] = os.urandom(6).hex()
@@ -2533,9 +2552,13 @@ class App:
                 b = {'live': True, 'unknown': True, 'summary': f"{self._label(name)} hasn't answered yet."}
             else:
                 b = self.feat.wakes.starting(name, sid, jid) or self._waiting_busy(name, sid, jid, ended, was)
-            if self.jobs.get(jid, {}).get('kind') == 'relaunch' and not b['live'] and (
+            job = self.jobs.get(jid, {})
+            switch = job.get('kind') in ('relaunch', 'handover') or ((job.get('plan') or {}).get('req') or {}).get('relaunch')
+            if switch and (
                     b.get('status') == 'waiting' or self._row_status(name, sid) == 'waiting'):
-                b = dict(b, live=True, summary='This chat is asking something. Answer it first.')
+                b = dict({'subagents': [], 'commands': [], 'pending': []}, **b)
+                cmds = None
+                b = dict(b, live=True, lasting=[], replying=True, summary='This chat is asking something. Answer it first.')
             if not b['live'] or (lasting_ok and self._stays_up(b)):
                 return self._go(jid)
             if b.get('unknown'):
@@ -2993,7 +3016,7 @@ class App:
                         # answer_file: the file answer.on is there, which allows answers whatever the setting says
                         **{k: m.get(k) is True for k in fleet_mod.GRANTS}, 'sub_max': m.get('sub_max'), 'answer_file': s.get('answer_file') is True,
                         'needs_root': not m.get('root') and s.get('root_set') is False, 'root_suggest': s.get('root_suggest'),
-                        'versions': s.get('versions'), 'features': self._features(m['name'], s.get('features')), 'updated': s.get('updated'),
+                        'versions': s.get('versions'), 'features': self._features(m['name'], s.get('features'), os_name=m.get('os')), 'updated': s.get('updated'),
                         'compact': s.get('compact'),  # its own compact window, as its Claude Code settings hold it
                         'auto': self.feat.auto.settings().get(m['name'], {}).get('on', False), 'can': self.feat.auto.view(m['name'])['can']})
         return {'ok': True, 'machines': out, 'max': fleet_mod.MACHINES_MAX}
@@ -3969,7 +3992,7 @@ class App:
                 same_target = p.get('dst_agent') == old.get('dst_agent') and p.get('account') == old.get('account')
                 if not p.get('model') and same_target:
                     p['model'] = old.get('model')
-                where = ('dst', 'folder', 'account', 'create', 'trust', 'dst_agent', 'mode')
+                where = ('dst', 'folder', 'account', 'create', 'trust', 'dst_agent', 'mode', 'carry_work', 'allow_ignored')
                 if all(p.get(k) == old.get(k) for k in (*where, 'model')):
                     return None
                 if any(p.get(k) != old.get(k) for k in where):
@@ -4102,6 +4125,9 @@ class App:
                 name, inner = self._compact_steps(jid, plan)
             else:
                 req = dict(plan['req'])
+                turns = plan.get('said') or []
+                if len(turns) == 1 and turns[0].get('voice') and req.get('verb') in ('resume', 'say'):
+                    req['voice_mid'] = turns[0]['id']
                 master = getattr(self.feat, 'master', None)
                 if master and req.get('verb') == 'resume' and master.job_of_master(f"{name}/{req.get('sid')}"):
                     req['master_job'] = True
@@ -4866,7 +4892,11 @@ class App:
             raw_err = rec.get('err')
             if isinstance(raw_err, dict) and isinstance(raw_err.get('code'), int) and isinstance(raw_err.get('msg'), str):
                 err = HttpError(raw_err['code'], raw_err['msg'])
-            loaded[rid] = {'save': True, 'done': ev, 'at': at, 'out': rec.get('out'), 'err': err}
+                err.maybe_delivered = raw_err.get('uncertain') is True
+            elif 'out' not in rec or raw_err is not None:
+                err = HttpError(504, 'This request may have arrived. Check before trying again.')
+                err.maybe_delivered = True
+            loaded[rid] = {'save': True, 'path': rec.get('path'), 'digest': rec.get('digest'), 'done': ev, 'at': at, 'out': rec.get('out'), 'err': err}
         # Merge instead of replacing so in-flight or non-saved request ids are kept if onces.json opens late
         for rid, entry in loaded.items():
             self.onces.setdefault(rid, entry)
@@ -4881,15 +4911,24 @@ class App:
         for index, (rid, o) in enumerate(recent):
             if not o.get('save') or (o['done'].is_set() and now - o['at'] > ONCE_KEEP):
                 continue
-            payload[rid] = {'at': now if not o['done'].is_set() else o['at'],
-                            'err': {'code': 504, 'msg': 'This request may have arrived. Check before trying again.'}}
-            if index >= 500 or not o['done'].is_set():
+            rec = {'at': now if not o['done'].is_set() else o['at'], 'path': o.get('path'), 'digest': o.get('digest')}
+            payload[rid] = dict(rec, err={'code': 504, 'uncertain': True,
+                                          'msg': 'This request may have arrived. Check before trying again.'})
+            if not o['done'].is_set() or o.get('path') == '/api/prep':
                 continue
-            rec = {'at': o['at']}
+            # A small server job ticket is enough to recover a start after full replies age out.
+            out = o['out']
+            if (isinstance(out, dict) and out.get('ok') is True and out.get('machine') == 'server'
+                    and isinstance(out.get('job'), str) and JOB_RE.fullmatch(out['job'])):
+                payload[rid] = dict(rec, out={'ok': True, 'machine': 'server', 'job': out['job']})
+            if index >= 500:
+                continue
             if o['err'] is not None:
                 if not isinstance(o['err'], HttpError):
                     continue
-                rec['err'] = {'code': o['err'].code, 'msg': str(o['err'])}
+                if len(str(o['err'])) > ONCE_SIZE:
+                    continue
+                rec['err'] = {'code': o['err'].code, 'msg': str(o['err']), 'uncertain': o['err'].maybe_delivered}
             else:
                 try:
                     if len(json.dumps(o['out'])) > ONCE_SIZE:
@@ -4909,11 +4948,15 @@ class App:
             return False
         return True
 
-    def once(self, rid, run, path=None):
+    def once(self, rid, run, path=None, body=None):
         """Run a request, unless one with the same id came before: then this is a repeat (the helper asks at the
         server's next address when no answer came), and it gets the first one's result, waited for if need be."""
         if not isinstance(rid, str) or not REQUEST_RE.fullmatch(rid):
             return run()
+        save = path == 'voice-turn' or path in ONCE_SAVED or (path == '/api/prep' and isinstance(body, dict) and body.get('op') == 'run')
+        digest = None
+        if save and body is not None:
+            digest = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
         now = self.clock()
         with self.once_lock:
             loaded = self.once_mem.open()
@@ -4921,8 +4964,12 @@ class App:
             for k in expired:
                 del self.onces[k]
             first = self.onces.get(rid)
+            if first and ((path and first.get('path') and path != first['path'])
+                          or (digest and first.get('digest') and digest != first['digest'])):
+                raise HttpError(409, 'That request ID was used for a different action. Check the original action first.')
             if not first:
-                mine = self.onces[rid] = {'done': threading.Event(), 'at': now, 'out': None, 'err': None, 'save': path in ONCE_SAVED}
+                mine = self.onces[rid] = {'done': threading.Event(), 'at': now, 'out': None, 'err': None,
+                                         'save': save, 'path': path, 'digest': digest}
                 if mine['save'] and (not loaded or not self._save_onces(now)):
                     del self.onces[rid]
                     raise HttpError(503, 'Could not save the request ID. Check the home computer and try again.')
@@ -4955,6 +5002,10 @@ class App:
                   else 'desktop' if 'SwitchboardDesktop' in ua else 'web')
         if path == '/api/voice':
             return self.voice.post(body, origin, peer, ua)
+        if path == '/api/voice_mode':  # a spoken conversation with one chat (#181)
+            if origin not in features_mod.APP_ORIGINS or self._non_person_sender(body, origin, ua):
+                raise HttpError(403, 'Open this in the Switchboard app.')
+            return voice_mod.mode(self, body, HttpError)
         if path == '/api/term':
             return self.term_ticket(body, host, ua)
         if path == '/api/accounts':  # the Accounts window: add, change, remove, sign in or out, an API key
@@ -5511,7 +5562,7 @@ def make_handler(app):
                 if self.headers.get('X-Switchboard') != '1' or 'application/json' not in (self.headers.get('Content-Type') or ''):
                     raise HttpError(403, 'missing X-Switchboard header')
                 n = self._length()
-                if n > 1_000_000:
+                if n > (5_000_000 if path == '/api/voice_mode' else 1_000_000):
                     raise HttpError(413, 'too large')
                 try:
                     body = json.loads(self._body(n) or b'{}')
@@ -5519,9 +5570,17 @@ def make_handler(app):
                     raise HttpError(400, 'bad json')
                 if not isinstance(body, dict):
                     raise HttpError(400, 'bad json')
+                # Voice checks the sender before consulting its own message receipt. Never cache
+                # spoken text in the generic HTTP reply cache or reuse a lease renewal.
+                if path == '/api/voice_mode':
+                    rid = self.headers.get('X-Request-Id')
+                    if body.get('op') == 'next' and 'message_id' not in body and rid and REQUEST_RE.fullmatch(rid):
+                        body['message_id'] = rid
+                    return app.post(path, body, self.headers.get('User-Agent') or '', self.headers.get('Host') or '',
+                                    self.client_address[0] if self.client_address else '')
                 return app.once(self.headers.get('X-Request-Id'), lambda: app.post(
                     path, body, self.headers.get('User-Agent') or '', self.headers.get('Host') or '',
-                    self.client_address[0] if self.client_address else ''), path)
+                    self.client_address[0] if self.client_address else ''), path, body)
             self._guarded(run)
     return H
 

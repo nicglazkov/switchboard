@@ -503,6 +503,10 @@ class DefaultCodexTest(CodexBase):
         self.assertEqual(self.sb.codex_install_home(home, sb_path='/x/sb.py', python='/x/python3'), {'hooks': 1})
         self.assertEqual(FakeServer.calls[-1][2]['edits'][0]['value'], {'a': {'trusted_hash': 'sha256:0'}})
 
+    def test_an_older_python_does_not_guess_at_multiline_toml(self):
+        with mock.patch.dict(sys.modules, {'tomllib': None}), self.assertRaises(ValueError):
+            self.sb._codex_config_folders(b'other = ' + b'"' * 6)
+
     @unittest.skipIf(os.name == 'nt', 'Codex chats run on macOS and Linux')
     def test_a_folder_the_person_said_something_about_gets_no_trust(self):
         self.used()
@@ -1344,10 +1348,16 @@ class ChatsTest(CodexBase):
                 self.hook('PermissionRequest', run, at=2, transcript_path=tp, tool_name='Bash', tool_input={'command': 'npm test'})
                 if given:
                     write(3, 'response_item', type='function_call_output', call_id='c1', output='ok')
-                write(4, 'compacted', message='')
+                write(4, 'compacted', message='x' * 600000)
                 self.hook('SessionStart', run, at=5, source='compact', transcript_path=tp)
                 row = self.row(run, 6)
                 self.assertEqual((row['status'], row.get('needs')), ('busy', None) if given else ('waiting', 'OK to run npm test'))
+
+    def test_an_old_stop_cannot_hide_a_permission(self):
+        run, tp, write = self.chat()
+        self.hook('PermissionRequest', run, at=4, transcript_path=tp, tool_name='Bash', tool_input={'command': 'ls'})
+        self.hook('Stop', run, at=2, transcript_path=tp)
+        self.assertEqual(self.row(run, 5)['status'], 'waiting')
 
     def test_a_chat_that_waits_says_when_its_turn_began(self):  # (#938)
         run, tp, write = self.chat()
@@ -2157,7 +2167,7 @@ class ChatsTest(CodexBase):
 
     def test_the_server_keeps_no_history_of_a_stand_in(self):
         t = features.Threads.__new__(features.Threads)
-        t.lock, t.chats, t._version, t._dirty, t.mem = threading.RLock(), {}, 0, False, type('M', (), {'open': lambda self: True})()
+        t.lock, t.chats, t._version, t._row_version, t._dirty, t.mem = threading.RLock(), {}, 0, 0, False, type('M', (), {'open': lambda self: True})()
         t.app = type('A', (), {'clock': staticmethod(lambda: NOW)})()
         row = {'sid': SID_X, 'title': 'New Codex chat', 'active': NOW, 'started': NOW}
         t.observe([{'name': 'desk', 'sessions': [dict(row, unsent=True), dict(row, sid=SID_Y)]}], save=False)

@@ -7,7 +7,7 @@ description: How to pair an iPhone or an Android phone with your home computer b
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
 !!! note ""
-    Device keys are off until you turn them on. The iPhone and Android apps that pair are not released yet.
+    The server installer turns on device keys after a fresh home computer links itself. Updates keep your choice. The iPhone and Android apps that pair are not released yet.
 
 This page is for connecting the Switchboard app on a phone to your home computer, the one of your computers that
 runs Switchboard itself. You scan a code on the home computer's screen once. The phone then finds the home

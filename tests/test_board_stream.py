@@ -62,6 +62,22 @@ def replay(old, frame):
 
 
 class Replay(unittest.TestCase):
+    def test_helper_diff_roundtrip_reorder_delete_and_periodic_full(self):
+        import fleet
+        from agent import sb
+        rows = [{'sid': str(i), 'text': 'x' * 500} for i in range(100)]
+        state = dict(online=True, sessions=rows, features=['list_changes'], _full_list_due=300)
+        base = fleet._session_base(state, 10)
+        current = rows[1:][::-1] + [{'sid': '0', 'text': 'edited'}]
+        full = sb._list_changes(current, None)
+        diff = sb._list_changes(current, list(base))
+        self.assertLess(len(json.dumps(diff)) + len(json.dumps(list(base))), len(json.dumps(full)) // 4)
+        self.assertEqual(fleet._expand_sessions(diff, base)['sessions'], current)
+        self.assertEqual(fleet._session_base(state, 300), {})
+        self.assertEqual(fleet._session_base(dict(state, online=False), 1), {})
+        with self.assertRaises(ValueError):
+            fleet._expand_sessions({'session_changes': [-1]}, base)
+
     def test_design_examples(self):
         raw = b''
         activities = set()

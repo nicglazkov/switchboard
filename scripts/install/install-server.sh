@@ -30,7 +30,9 @@
 #                       --no-setup. Once it is the home computer, run the installer again without --standby so
 #                       that it also starts with the computer.
 #   --no-setup          don't run first-run setup at the end
+#   --no-keys          skip automatic device keys on a fresh home computer
 #   --no-link           don't link this computer to its own server (see below)
+#   --no-keys           skip automatic device keys on a fresh home computer
 #   --keys              turn keys on, and print a code and a link for the next computer (see below). "Keys only"
 #                       stays as it is: this never opens the ports again
 #   --set SETTING=on    turn an optional setting on (or =off), again for each one. They're all off on a new install,
@@ -51,7 +53,7 @@
 #
 # With --keys this computer becomes a home computer that others join with a key: after the link, it runs
 # `switchboard keys on` and `switchboard code`, and prints the code and the link. On the next computer that is
-# `install-agent.sh --pair <code or link>`, with no address to type. Without --keys nothing about keys changes.
+# `install-agent.sh --pair <code or link>`, with no address to type. A fresh self-link turns keys on without an offer unless you pass --no-keys.
 #
 # On a terminal it checks the computer first, shows each step with a spinner and its time, keeps command output in
 # ~/.local/share/switchboard/logs/install.log, and ends with the addresses to use. Piped, with --plain, with
@@ -84,6 +86,7 @@ while [ $# -gt 0 ]; do
     --no-setup) NO_SETUP=1 ;;
     --no-link) NO_LINK=1 ;;
     --keys) KEYS=1 ;;
+    --no-keys) KEYS=skip ;;
     --set)
       case "${2:-}" in *=on|*=off) SETS="$SETS${SETS:+,}$2" ;;
         *) echo "install-server.sh: --set takes setting=on or setting=off" >&2; exit 2 ;; esac
@@ -688,6 +691,13 @@ LOGS_WAS=0; [ -e "$SHARE/logs" ] && LOGS_WAS=1
 LA_LOGS_WAS=0; [ -e "$HOME/Library/Logs/Switchboard" ] && LA_LOGS_WAS=1
 CFG_WAS=0; [ -d "$CFG" ] && CFG_WAS=1
 PORTS_JSON_WAS=0; [ -e "$CFG/ports.json" ] && PORTS_JSON_WAS=1
+# Only a first self-link can enable keys automatically. Keep existing choices.
+NEW_KEYS=0
+if [ "$KEYS" = 0 ] && [ -z "${SWITCHBOARD_CONFIG_DIR:-}${SWITCHBOARD_NODE_CONFIG:-}" ] &&
+   [ -f "$REPO/server/keys.py" ] && [ ! -e "$CFG/server.json" ] && [ ! -L "$CFG/server.json" ] &&
+   [ ! -e "$CFG/server.json.bak" ] && [ ! -e "$CFG/node.json" ] && [ ! -e "$CFG/device.key" ]; then
+  NEW_KEYS=1
+fi
 NODE_WAS=0; [ -e "${SWITCHBOARD_NODE_CONFIG:-$CFG/node.json}" ] && NODE_WAS=1
 SVC_WAS=""
 for _f in $SVC_FILES; do
@@ -1553,7 +1563,8 @@ s_link() {
   local said rc=0
   said=$("$BIN/switchboard" link --first 2>&1 9>&- 4>&-) || rc=$?
   case "$rc" in
-    0) say "This computer is linked to its own server, so its chats show on the board."
+    0) if [ "$HERE_BEFORE" = 0 ] && [ "$NEW_KEYS" = 1 ]; then KEYS=auto; if [ "$FANCY" = 1 ]; then STEP_TOTAL=$((STEP_TOTAL + 1)); fi; fi
+       say "This computer is linked to its own server, so its chats show on the board."
        detail "Linked to its own server, so its chats show on the board" ;;
     3) say "This server has other computers already, so this one was not linked. To link it too, run: switchboard link"
        detail "Not linked: this server has other computers already"
@@ -1570,7 +1581,7 @@ s_link() {
 # Turns keys on (`switchboard keys on`: the mode in server.json, a restart, and a wait for the node here), then
 # takes a code and a link for the next computer from the node. It never fails the install: the server runs either
 # way, and what did not work is said with the line to run.
-keys_maybe() { [ "$KEYS" = 1 ] && [ "$NO_START" = 0 ]; }
+keys_maybe() { { [ "$KEYS" = 1 ] || [ "$KEYS" = auto ]; } && [ "$NO_START" = 0 ]; }
 KEYS_CODE=""
 KEYS_READY=0
 s_keys() {
@@ -1595,7 +1606,8 @@ s_keys() {
   fi
   [ -z "$said" ] || say "Keys are on: use a pairing link, or a short code if a relay is set."
   [ -z "$said" ] || detail "Keys are on: computers can use a pairing link"
-  KEYS_READY=1
+  # Only --keys asks for a new pairing offer.
+  if [ "$KEYS" = 1 ]; then KEYS_READY=1; fi
 }
 # Only mint the offer once setup has finished choosing a relay.
 make_offer() {

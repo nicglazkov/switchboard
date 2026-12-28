@@ -1502,14 +1502,15 @@ class Threads:
         self.app = app
         self.path, self.chats_path = app.state_dir / 'threads.json', app.state_dir / 'chats.json'
         self.lock = threading.Lock()
-        self._cached_graph, self._version, self._dirty, self._fresh = None, 0, False, False
+        self._cached_graph, self._cached_links = None, None
+        self._version, self._row_version, self._dirty, self._fresh = 0, 0, False, False
         self.subs = None  # subchats.SubChats (Features)
         self.chats, self.mem = {}, durable.Memory(self.chats_path, self._take)
         self.mem.open()
 
     def _take(self, d, status):
         d = {k: v for k, v in (d or {}).items() if isinstance(v, dict)}
-        self.chats, self._version = d, self._version + 1
+        self.chats, self._version, self._row_version = d, self._version + 1, self._row_version + 1
         if self.mem.late and self.mem.loaded and not self.app.options().get(OWN_CODEX):  # turned off while the file would not open
             self.chats = {k: v for k, v in d.items() if not v.get('own_codex')}
             self._dirty = self._fresh = len(self.chats) != len(d)
@@ -1582,13 +1583,20 @@ class Threads:
                                                 floor is not None and (row['ended'] or 0) <= floor):
                         continue
                     if self.chats.get(k) != row:
-                        old = self.chats.get(k) or {}
+                        old = self.chats.get(k)
                         self.chats[k] = row
                         changed = True
-                        self._version += 1  # The graph also caches exact times and chat rows.
+                        self._row_version += 1
+                        if (old is None
+                                or any(old.get(f) != row.get(f) for f in ('title', 'cwd', 'started', 'handoff_of', 'handover_of', 'by', 'rhow', 'warm'))
+                                or self._crossed_overlap(old, row)):
+                            self._version += 1  # something a link depends on: work the threads out again
             if changed:
+                before_n = len(self.chats)
                 keep = sorted(self.chats.items(), key=lambda kv: -(kv[1].get('ended') or 0))
                 self.chats = {k: v for k, v in keep[:CHATS_KEEP] if now - (v.get('ended') or now) < CHATS_DAYS * 86400}
+                if len(self.chats) != before_n:
+                    self._version += 1
                 self._dirty = True
             if save and self._dirty:
                 try:
@@ -1604,9 +1612,17 @@ class Threads:
             if len(keep) != len(self.chats):
                 self.chats, self._dirty, self._fresh = keep, True, True
                 self._version += 1
+                self._row_version += 1
                 self._save_chats()
 
     # ---- the graph
+    def _crossed_overlap(self, old, row):
+        if row.get('warm') or old.get('ended') == row.get('ended'):
+            return False
+        lo, hi = sorted((old.get('ended') or 0, row.get('ended') or 0))
+        return any(c['machine'] == row['machine'] and (c.get('started') or 0) > (row.get('started') or 0)
+                   and lo <= (c.get('started') or 0) + OVERLAP < hi for c in self.chats.values())
+
     def parents(self, chats=None):
         """{child key: (parent key, how)}."""
         chats = chats if chats is not None else self.chats
@@ -1733,10 +1749,17 @@ class Threads:
             modified = self.path.stat().st_mtime_ns
         except FileNotFoundError:
             modified = 0
-        sig = (self._version, modified)
-        cached = self._cached_graph
-        if cached is None or cached[0] != sig:
+        with self.lock:
+            link_sig = (self._version, modified)
+            sig = (link_sig, self._row_version)
+            cached = self._cached_graph
+            if cached is not None and cached[0] == sig:
+                return cached
             chats = dict(self.chats)
+            cached_links = self._cached_links
+        if cached_links is not None and cached_links[0] == link_sig:
+            _, (parents, roots, members), (follow, links) = cached_links
+        else:
             parents = self.parents(chats)
             roots, members = {}, {}
             for k in chats:
@@ -1745,9 +1768,15 @@ class Threads:
             follow = {}
             for c, (p, how) in sorted(parents.items(), key=lambda kv: chats.get(kv[0], {}).get('started') or 0):
                 follow.setdefault(p, how)
-            used = self.used(chats, parents)
             links = self.handovers(chats, parents)
-            cached = self._cached_graph = (sig, (chats, parents, roots, members), (follow, used, links))
+            cached_links = (link_sig, (parents, roots, members), (follow, links))
+        used = self.used(chats, parents)
+        cached = (sig, (chats, parents, roots, members), (follow, used, links))
+        with self.lock:
+            if (self._version, modified) == link_sig:
+                self._cached_links = cached_links
+                if self._row_version == sig[1]:
+                    self._cached_graph = cached
         return cached
 
     @staticmethod
@@ -1755,9 +1784,11 @@ class Threads:
         """{chat: when it was last used}, to tell which one of a thread is shown. A switch stops the old chat after the new one is there,
         which looks like a use of it: so close together, the old one counts as no later than the one that took over."""
         out = {k: c.get('ended') or 0 for k, c in chats.items()}
-        for k, (p, how) in sorted(parents.items(), key=lambda kv: -(chats[kv[0]].get('started') or 0)):
-            if how == 'handover' and out[k] < out[p] <= out[k] + SWITCH_SLACK:
-                out[p] = out[k]
+        handovers = [(k, p) for k, (p, how) in parents.items() if how == 'handover']
+        if handovers:
+            for k, p in sorted(handovers, key=lambda kp: -(chats[kp[0]].get('started') or 0)):
+                if out[k] < out[p] <= out[k] + SWITCH_SLACK:
+                    out[p] = out[k]
         return out
 
     def decorate(self, snap):
@@ -2324,6 +2355,20 @@ class Auto:
             return self.candidates()
         return self.candidates(account, agent=ag)
 
+    def unavailable(self, snap, agent, account, allowed):
+        enabled = self.enabled()
+        eligible = [m for m in snap['machines'] if enabled.get(m['name'])
+                    and (allowed is None or m['name'] in allowed)]
+        away = [m for m in eligible if not m.get('online') and self.caps(m['name'])
+                and self._agent_ok(m, agent, account)]
+        if away:
+            labels = ', '.join(m.get('label') or m['name'] for m in away)
+            return self.HttpError(400, f'Offline: {labels}. Wait for a connection and try again.',
+                                  {'offline': [m['name'] for m in away]})
+        if agent == 'claude' and any(m.get('online') for m in eligible):
+            return self.HttpError(400, 'No available computer has this agent and account ready. Check sign-in and Auto settings.')
+        return self.HttpError(400, self.none_reason(agent))
+
     def none_reason(self, agent=None):
         if not self.enabled():
             return 'Auto is off: no computer shares what it can do yet.'
@@ -2373,14 +2418,14 @@ class Auto:
             with_chrome = [x for x in cands if (self.chrome(x[0]) or {}).get('connector')]
             cands = with_chrome or cands
         if not cands:
-            raise self.HttpError(400, self.none_reason(ag))
+            raise self.unavailable(snap, ag, account, allowed)
         if not rules_only and not fresh:
             self.refresh([m for m in snap['machines'] if self.enabled().get(m['name']) and (allowed is None or m['name'] in allowed)], force=True, wait=CAPS_FRESH_S)
             keep = {n for n, _, _ in cands}
             cands, snap = self._cands(account, ag)
             cands = [x for x in cands if x[0] in keep] or ([x for x in cands if x[0] in allowed] if allowed is not None else cands)
             if not cands:
-                raise self.HttpError(400, self.none_reason(ag))
+                raise self.unavailable(snap, ag, account, allowed)
         by = {m['name']: m for m in snap['machines']}
         busy = {n: sum(1 for s in (by.get(n) or {}).get('sessions') or [] if s.get('status') == 'busy' and not s.get('stalled'))
                 for n, _, _ in cands}
@@ -3107,6 +3152,8 @@ class Dispatch:
                         if t.get('state') in ('failed', 'stopped'):
                             out['failed'] = True  # either way it ended without a report
                         if t.get('state') == 'asked':
+                            if t.get('blocked'):
+                                out['blocked'] = True
                             out.update(asked_at=t.get('asked_at'), question='' if t.get('blocked') else t.get('question') or '')
                     s['sent'] = out
 
@@ -3120,6 +3167,11 @@ class Dispatch:
         for m in machines if asked else ():
             for s in m.get('sessions') or []:
                 r = asked.get(ck(m['name'], s.get('sid')))
+                if r and r.get('sub') and r.get('blocked'):
+                    if (s.get('status') == 'idle' and s.get('state') == 'blocked' and last_use(s) <= r.get('seen_use', 0)
+                            and not any(s.get(k) for k in ('held', 'asks', 'ask', 'needs'))):
+                        s['activity'] = 'quiet'
+                    continue
                 if (r and s.get('status') == 'idle' and not s.get('held') and last_use(s) <= r.get('seen_use', 0)
                         and self._persons(r, machines, now)):
                     late = now - (r.get('asked_at') or now) > fleet_mod.PARKED
@@ -3872,7 +3924,9 @@ class Browse:
         if by not in ('', 'claude', 'you'):
             raise ValueError('by is claude or you')
         if agent and agent not in ('claude', 'codex', *fleet_mod.ACP):
-            raise ValueError('unknown agent')
+            known_rows = {str(r.get('agent') or '').lower() for r in rows if r.get('agent')}
+            if not (re.fullmatch(r'[a-z0-9_-]{1,32}', agent) and agent in known_rows):
+                raise ValueError('unknown agent')
 
         def keep(r):
             if machine and r['machine'] != machine:

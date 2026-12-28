@@ -313,11 +313,13 @@ class Sent:
 
     def _ended(self, did, rec):
         """It runs no more. What it wrote last is its report; one that had finished its turn by itself is done."""
-        now, r = self.app.clock(), {}
+        now, r = self.app.clock(), None
         try:
             r = self.app._call(rec['machine'], {'verb': 'report', 'sid': rec['sid']}, timeout=20)
         except self.HttpError as e:
             self.log(f'report of stopped task {did}: {str(e)[:160]}')
+        unread = r is None
+        r = r or {}
         text, old = r.get('text') or '', rec.get('old') or {}
         if old and text == old.get('text') and (r.get('at') or 0) <= (old.get('at') or 0):
             text = ''  # what it said before the message it was sent since
@@ -332,7 +334,10 @@ class Sent:
             if stop_by:
                 cur['stop_by'] = stop_by
             if not done:
-                cur['note'] = 'It was stopped before it finished. ' + ('The report is the last thing it wrote.' if text else "What it wrote last couldn't be read.")
+                note = "What it wrote last couldn't be read." if unread else 'There was no new reply.'
+                if text:
+                    note = 'The report is the last thing it wrote.'
+                cur['note'] = 'It was stopped before it finished. ' + note
         self._put(did, rec, over)
         self.log(f"sent task {ck(rec['machine'], rec['sid'])}: stopped")
 

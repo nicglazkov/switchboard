@@ -588,6 +588,7 @@ class AppStoresTest(StoreBase):
 
         def meanwhile(app):
             self.assertIsNotNone(app.alerts.check(), 'it looks again soon')
+            self.assertNotIn('alerts', app.sessions())
         app = self.start(alerts={'asked': {}, 'open': {}}, inside=meanwhile)
         self.make('alerts.json', rows)
         with app.alerts.lock:
@@ -680,8 +681,16 @@ class HelperTest(HelperBase):
         self.assertEqual(prev.read_bytes(), b'{"type": "comm')
 
     def test_a_persons_own_codex_hooks_stay(self):
+        self.assertFalse(self.sb._is_sb_codex_hook('python3 my-sb.py codex-hook'))
+        self.assertFalse(self.sb._is_sb_codex_hook('python3 sb.py codex-hook --extra'))
+        self.assertTrue(self.sb._is_sb_codex_hook('python3 "/bin/sb.py" codex-hook'))
         home = self.tmp / 'codex'
         mine = {'hooks': {'Stop': [{'hooks': [{'type': 'command', 'command': 'my-hook'}]}]}}
+        old = self.sb.codex_hooks_doc(mine, 'python3 sb.py codex-hook')
+        old['hooks']['Stop'].append({'hooks': [{'command': 'last'}]})
+        new = self.sb.codex_hooks_doc(old, 'python sb.py codex-hook')
+        self.assertEqual([g['hooks'][0]['command'] for g in new['hooks']['Stop']],
+                         ['my-hook', 'python sb.py codex-hook', 'last'])
         p = self.put(home / 'hooks.json', mine)
         with shut(p), self.assertRaises(OSError):
             self.sb.codex_write_hooks(home, 'python3 sb.py codex-hook')

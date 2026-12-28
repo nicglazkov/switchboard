@@ -107,6 +107,13 @@ pub enum PageEvent {
 
 impl gpui::EventEmitter<PageEvent> for ChatPage {}
 
+enum AgentPanel {
+    Loading,
+    Error(String),
+    List(talk::Subagents),
+    Text(String, talk::ApiTranscript),
+}
+
 pub struct ChatPage {
     /// It shows a sleeping chat.
     pub rest: Option<Rest>,
@@ -139,6 +146,8 @@ pub struct ChatPage {
     /// Why the last message, or Stop, didn't go.
     error: Option<String>,
     read_error: Option<String>,
+    agent_panel: Option<AgentPanel>,
+    agent_request: u64,
     reading: bool,
     reading_older: bool,
     stopping: bool,
@@ -226,6 +235,8 @@ impl ChatPage {
             put: None,
             error: None,
             read_error: None,
+            agent_panel: None,
+            agent_request: 0,
             reading: false,
             reading_older: false,
             stopping: false,
@@ -443,6 +454,95 @@ impl ChatPage {
         if moving || self.looks >= SLOW_LOOKS {
             self.read(cx);
         }
+    }
+
+    fn read_agents(&mut self, target: Option<(String, Option<u64>)>, cx: &mut Context<Self>) {
+        self.agent_request += 1;
+        let request = self.agent_request;
+        self.agent_panel = Some(AgentPanel::Loading);
+        cx.notify();
+        let core = self.app.read(cx).core.clone();
+        let (machine, sid) = (self.machine.clone(), self.sid.clone());
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match target {
+                        None => core.subagents(&machine, &sid).map(AgentPanel::List),
+                        Some((id, before)) => {
+                            core.subagent_text(&machine, &sid, &id, before).map(|page| AgentPanel::Text(id, page))
+                        }
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |p, cx| {
+                if request == p.agent_request && p.agent_panel.is_some() {
+                    p.agent_panel = Some(result.unwrap_or_else(|e| AgentPanel::Error(e.to_string())));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn agent_view(&self, t: &Theme, panel: &AgentPanel, cx: &Context<Self>) -> Div {
+        let mut body = div().id("agent-list").overflow_y_scroll().flex_1().min_h_0();
+        match panel {
+            AgentPanel::Loading => body = body.child("Loading subagents…"),
+            AgentPanel::Error(e) => body = body.child(ui::wrap(e.clone())),
+            AgentPanel::List(list) => {
+                if list.agents.is_empty() {
+                    body = body.child("No subagents yet.");
+                }
+                for (depth, a) in list.tree() {
+                    let id = a.id.clone();
+                    let link =
+                        ui::link(t, SharedString::from(format!("sub-{id}")), format!("{} ({})", a.name, a.state))
+                            .on_click(
+                                cx.listener(move |p, _: &ClickEvent, _, cx| {
+                                    p.read_agents(Some((id.clone(), None)), cx)
+                                }),
+                            );
+                    let mut row = div().pl(px(depth.min(6) as f32 * 12.)).child(link);
+                    if let Some(note) = a.result.as_ref().or(a.error.as_ref()) {
+                        row = row.child(ui::wrap(note.clone()));
+                    }
+                    body = body.child(row);
+                }
+                if list.more > 0 {
+                    body = body.child(format!("{} older subagents are missing from this list.", list.more));
+                }
+            }
+            AgentPanel::Text(id, page) => {
+                if page.more {
+                    let (id, at) = (id.clone(), page.start);
+                    body = body.child(ui::link(t, "sub-older", "Older messages").on_click(
+                        cx.listener(move |p, _: &ClickEvent, _, cx| p.read_agents(Some((id.clone(), Some(at))), cx)),
+                    ));
+                }
+                for item in &page.items {
+                    if let Some(text) =
+                        item.text.as_ref().or(item.out.as_ref()).or(item.cmd.as_ref()).or(item.name.as_ref())
+                    {
+                        body = body.child(ui::wrap(text.clone()));
+                    }
+                }
+            }
+        }
+        div()
+            .h(px(200.))
+            .flex()
+            .flex_col()
+            .p(px(8.))
+            .child(
+                ui::link(
+                    t,
+                    "sub-refresh",
+                    if matches!(panel, AgentPanel::Text(..)) { "Back to subagents" } else { "Refresh" },
+                )
+                .on_click(cx.listener(|p, _: &ClickEvent, _, cx| p.read_agents(None, cx))),
+            )
+            .child(body)
     }
 
     fn read(&mut self, cx: &mut Context<Self>) {
@@ -1036,6 +1136,21 @@ impl ChatPage {
                 d.child(div().flex_none().text_size(px(12.5)).text_color(ink).child(word))
             })
             .when((work || ask) && !(self.terminal.is_some() && ask), |d| {
+                // The answer endpoint cannot interrupt Codex. Keep the same live session.
+                if interrupt_in_terminal(self.whose(cx)) {
+                    let Some(tab) = self.terminal.clone() else { return d };
+                    let key = self.chat();
+                    return d.child(
+                        ui::line_btn(t, "chat-interrupt-terminal", 28.)
+                            .role(gpui::Role::Button)
+                            .aria_label("Open Terminal to interrupt Codex")
+                            .tooltip(ui::tip_text("Open Terminal to interrupt Codex"))
+                            .child(if tight { "Terminal" } else { "Stop in Terminal" })
+                            .on_click(move |_: &ClickEvent, window, cx| {
+                                let _ = tab.update(cx, |tab, cx| tab.choose_view(&key, false, window, cx));
+                            }),
+                    );
+                }
                 let word = if self.stopping {
                     "Stopping"
                 } else if self.terminal.is_some() {
@@ -1055,6 +1170,30 @@ impl ChatPage {
                     b.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.stop(cx)))
                 })
             })
+            .when(
+                self.session(cx).is_some_and(|session| {
+                    let snap = &self.app.read(cx).snap;
+                    snap.agent_has(session, "subagents").unwrap_or_else(|| {
+                        self.whose(cx) == Agent::Claude
+                            && snap.machine(&self.machine).is_some_and(|m| m.features.iter().any(|f| f == "subagents"))
+                    })
+                }),
+                |d| {
+                    d.child(
+                        ui::link(
+                            t,
+                            "chat-agents",
+                            if self.agent_panel.is_some() { "Hide subagents" } else { "Subagents" },
+                        )
+                        .on_click(cx.listener(|p, _: &ClickEvent, _, cx| {
+                            if p.agent_panel.take().is_none() {
+                                p.read_agents(None, cx);
+                            }
+                            cx.notify();
+                        })),
+                    )
+                },
+            )
             .child(self.foryou.clone())
             .child(self.switch.clone())
     }
@@ -1152,11 +1291,14 @@ impl ChatPage {
             d.child(
                 code(t)
                     .ml(px(28.))
+                    .when_some(*cmd, |d, c| d.child(copy_part(t, n, "command", "Copy command", c)))
                     .when_some(*cmd, |d, c| {
                         // (the same words as the line above are marked there)
                         d.child(div().min_w_0().text_color(t.ink).child(self.marked(t, part + CMD, c)))
                     })
                     .when_some(*out, |d, o| {
+                        let label = if *has_diff { "Copy diff" } else { "Copy output" };
+                        let d = d.child(copy_part(t, n, "output", label, o));
                         if *has_diff {
                             let mut diff_box = div().min_w_0().flex().flex_col();
                             for dl in o.lines() {
@@ -1245,9 +1387,7 @@ impl ChatPage {
         if let Some(r) = request {
             self.prepare_form(r.clone(), window, cx);
             self.asks.push(r);
-        } else {
-            self.request = None;
-        }
+        } // A refresh can temporarily omit the request. Only reuse a form with the same ID.
     }
 
     fn live_answers(&self, t: &Theme, r: &ApiRequest, cx: &Context<Self>) -> Div {
@@ -1293,6 +1433,14 @@ impl ChatPage {
             let seen = r.clone();
             row = row.child(if let Some(reply) = reply.filter(|a| r.fits(a) && !self.away(cx)) {
                 b.on_click(cx.listener(move |p, ev: &ClickEvent, _, cx| {
+                    if !p
+                        .request
+                        .as_ref()
+                        .is_some_and(|f| f.id == seen.id && reply.matches_note(&f.say.read(cx).value()))
+                    {
+                        cx.notify();
+                        return;
+                    }
                     let key = p.chat();
                     p.app.update(cx, |app, cx| {
                         if app.request_click(ev) && app.request_text(&seen.id) == Some(&seen) {
@@ -1459,6 +1607,7 @@ impl ChatPage {
                 Row::You(text) | Row::Pasted { text, .. } => col.child(self.you(t, self.marked(t, part, text))),
                 Row::Said(text) => {
                     let copy = text.to_string();
+                    let blocks = fenced_blocks(text);
                     col.child(
                         div()
                             .w_full()
@@ -1476,11 +1625,15 @@ impl ChatPage {
                             )
                             .child(
                                 ui::icon_btn(t, SharedString::from(format!("chat-copy-{n}")), "copy", 24.)
-                                    .aria_label("Copy")
-                                    .tooltip(ui::tip_text("Copy"))
+                                    .aria_label("Copy reply")
+                                    .tooltip(ui::tip_text("Copy reply"))
                                     .on_click(move |_: &ClickEvent, _, cx| crate::state::copy_text(cx, copy.clone())),
                             ),
                     )
+                    .children(blocks.iter().enumerate().map(|(i, body)| {
+                        let label = if blocks.len() == 1 { "Copy code".into() } else { format!("Copy code {}", i + 1) };
+                        copy_part(t, n, &format!("code-{i}"), &label, body)
+                    }))
                 }
                 Row::Thought(text) => col.child(
                     div()
@@ -1751,6 +1904,48 @@ fn small(t: &Theme, text: impl Into<SharedString>) -> Div {
     ui::wrap(text).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.dim)
 }
 
+fn interrupt_in_terminal(agent: Agent) -> bool {
+    agent == Agent::Codex
+}
+
+fn copy_part(t: &Theme, row: usize, part: &str, label: &str, text: &str) -> gpui::Stateful<Div> {
+    let value = text.to_owned();
+    ui::ghost(t, SharedString::from(format!("copy-{row}-{part}")), Some(label), Some("copy"))
+        .role(gpui::Role::Button)
+        .aria_label(label.to_owned())
+        .on_click(move |_: &ClickEvent, _, cx| crate::state::copy_text(cx, value.clone()))
+}
+
+/// Only closed Markdown fences. Keep indentation and line endings from the reply.
+fn fenced_blocks(text: &str) -> Vec<&str> {
+    let mut blocks = Vec::new();
+    let mut open: Option<(char, usize, usize)> = None;
+    let mut pos = 0;
+    for line in text.split_inclusive('\n') {
+        let start = pos;
+        pos += line.len();
+        let trim = line.trim_start_matches(' ');
+        if line.len() - trim.len() > 3 {
+            continue;
+        }
+        let Some(mark @ ('`' | '~')) = trim.chars().next() else { continue };
+        let rest = trim.trim_start_matches(mark);
+        let len = trim.len() - rest.len();
+        if let Some((ch, min, from)) = open {
+            if ch == mark && len >= min && rest.trim().is_empty() {
+                let body = &text[from..start];
+                if !body.trim().is_empty() {
+                    blocks.push(body);
+                }
+                open = None;
+            }
+        } else if len >= 3 && (mark != '`' || !rest.contains(mark)) {
+            open = Some((mark, len, pos));
+        }
+    }
+    blocks
+}
+
 /// Commands and what they printed, wrapped as they are.
 fn code(t: &Theme) -> Div {
     div()
@@ -1864,7 +2059,10 @@ impl Render for ChatPage {
             // (a sleeping chat's tab draws its own list and line)
             .when(rest.is_none(), |d| {
                 let tight = window.viewport_size().width <= px(crate::foryou::TIGHT);
-                d.child(self.head(&t, tight, cx)).child(self.foryou_line.clone()).children(self.changes.clone())
+                d.child(self.head(&t, tight, cx))
+                    .children(self.agent_panel.as_ref().map(|a| self.agent_view(&t, a, cx)))
+                    .child(self.foryou_line.clone())
+                    .children(self.changes.clone())
             })
             .child(
                 div()
@@ -1898,6 +2096,21 @@ impl Render for ChatPage {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+
+    #[test]
+    fn only_codex_needs_the_terminal_to_interrupt() {
+        assert!(interrupt_in_terminal(Agent::Codex));
+        for agent in [Agent::Claude, Agent::Antigravity, Agent::OpenCode, Agent::Copilot] {
+            assert!(!interrupt_in_terminal(agent));
+        }
+    }
+
+    #[test]
+    fn copy_code_preserves_text_and_skips_incomplete_fences() {
+        let reply = "Intro\n````rust\n  café\r\n```\n````\n~~~\nsecond\n~~~\n```\npartial";
+        assert_eq!(fenced_blocks(reply), ["  café\r\n```\n", "second\n"]);
+        assert!(fenced_blocks("inline ```x```\n    ~~~\nbody\n~~~").is_empty());
+    }
 
     /// The page of a chat on Studio, over a board that says this of the computer and the chat. No server answers.
     fn page(online: bool, status: &str, cx: &mut TestAppContext) -> Entity<ChatPage> {

@@ -26,12 +26,27 @@ def _repos_match(src_repo, dst_repo):
     return True
 
 
+def reviewed_files(probe):
+    files = probe.get('included_ignored') or []
+    if isinstance(files, list) and len(files) > 100:
+        raise ValueError('Reduce .worktreeinclude to at most 100 ignored files and preview again.')
+    if isinstance(files, list):
+        for path in files:
+            if isinstance(path, str) and len(path) > 500:
+                raise ValueError(f'Shorten this ignored path to 500 characters or remove it from .worktreeinclude: {path!r}')
+    return _clean_allow_ignored(files)
+
+
 def _clean_allow_ignored(val):
     if val is None:
         return []
     if not isinstance(val, list) or len(val) > 100 or not all(isinstance(x, str) and x.strip() and len(x) <= 500 for x in val):
         raise ValueError('allow_ignored must be a list of file paths')
-    return [x.strip() for x in val]
+    for path in val:
+        if ('\\' in path or '\x00' in path or re.match(r'^[A-Za-z]:', path)
+                or any(part.lower() in ('', '.', '..', '.git') for part in path.split('/'))):
+            raise ValueError('Invalid ignored file path. Review the files again.')
+    return list(val)
 
 
 class Workspace:
@@ -42,6 +57,7 @@ class Workspace:
         self._runs_lock = threading.Lock()
         self._runs = {}
         self._starting = set()
+        self._tidy_after = 0
         self._dropping = set()
         self._runs_mem = durable.Memory(Path(state_dir) / 'remote_runs.json', self._take_runs, bak=False) if state_dir else None
         if self._runs_mem:
@@ -66,6 +82,51 @@ class Workspace:
                     rec['done'] = True
                     self._save_runs()
 
+    def _compact_finished(self):
+        # Keep the retry barrier indefinitely, in at most 256 small indexes.
+        now = time.time()
+        if now < self._tidy_after:
+            return
+        self._tidy_after = now + 86400
+        directory = Path(self.state_dir) / 'finished-runs'
+        if directory.is_symlink() or not directory.is_dir():
+            return
+        buckets = {}
+        for p in directory.iterdir():
+            if (RUN_ID_RE.fullmatch(p.name) and not p.is_symlink() and p.is_file()
+                    and p.stat().st_size == 0 and p.stat().st_mtime < now - 30 * 86400):
+                buckets.setdefault(p.name[2:4], []).append(p)
+        for prefix, paths in buckets.items():
+            index = directory / (prefix + '.ids')
+            if index.is_symlink():
+                continue
+            with index.open('ab') as stream:
+                for p in paths:
+                    stream.write((p.name + '\n').encode('ascii'))
+                stream.flush()
+                os.fsync(stream.fileno())
+            if os.name != 'nt':
+                fd = os.open(directory, os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            for p in paths:
+                p.unlink()
+
+    def _finished(self, rid):
+        directory = Path(self.state_dir) / 'finished-runs'
+        try:
+            (directory / rid).stat()
+            return True
+        except FileNotFoundError:
+            pass
+        try:
+            with (directory / (rid[2:4] + '.ids')).open('rb') as stream:
+                return any(rid.encode('ascii') in line for line in stream)
+        except FileNotFoundError:
+            return False
+
     def _save_runs(self, required=False):
         if not self._runs_mem:
             return
@@ -85,6 +146,10 @@ class Workspace:
                 (directory / rid).touch(mode=0o600)
             self._runs_mem.save(keep)
             self._runs = keep
+            try:
+                self._compact_finished()
+            except OSError:
+                pass  # the command record is durable even if housekeeping failed
             if os.name != 'nt':
                 try:
                     os.chmod(self._runs_mem.path, 0o600)
@@ -181,6 +246,10 @@ class Workspace:
             return {'ok': True, 'supported': True, 'can_carry': False,
                     'reason': probe.get('reason') or 'Uncommitted work cannot be copied from this folder.',
                     'why': probe.get('why')}
+        try:
+            included = reviewed_files(probe)
+        except ValueError as e:
+            return {'ok': True, 'supported': True, 'can_carry': False, 'reason': str(e)}
         dst_repo = None
         if not body.get('create'):
             try:
@@ -200,7 +269,7 @@ class Workspace:
             'counts': {'staged': probe.get('staged', 0), 'unstaged': probe.get('unstaged', 0), 'untracked': probe.get('untracked', 0)},
             'excluded_secrets': probe.get('excluded_secrets') or [],
             'ignored_files': probe.get('ignored_files') or [],
-            'included_ignored': probe.get('included_ignored') or [],
+            'included_ignored': included,
             'worktree_include': probe.get('worktree_include') or [],
         }
 
@@ -216,7 +285,14 @@ class Workspace:
         have_r = {} if standalone else self._call(jid, dst, {'verb': 'ws_have', 'folder': dst_folder}, timeout=30)
         snap_req = {'verb': 'ws_snapshot', **src_req, 'have': have_r.get('have') or [],
                     'allow_ignored': allow_ignored, 'target_os': self._target_os(dst)}
+        if jid is not None:
+            snap_req['review_ignored'] = True
         snap_r = self._call(jid, src, snap_req, timeout=60)
+        included = snap_r.get('included_ignored', [])
+        if snap_req.get('review_ignored') and (
+                not isinstance(included, list) or (snap_r.get('ignored_b64') and not included)
+                or any(path not in allow_ignored for path in included)):
+            raise self.HttpError(409, 'The ignored files changed. Review the copy again before continuing.')
         apply_req = {
             'verb': 'ws_apply', 'folder': dst_folder, 'standalone': standalone, 'snap_id': snap_r['snap_id'],
             'bundle_b64': snap_r['bundle_b64'], 'ignored_b64': snap_r.get('ignored_b64') or '',
@@ -310,12 +386,10 @@ class Workspace:
             existing = self._runs.get(run_id)
             if not existing and self.state_dir and body.get('reattach') is not True:
                 try:
-                    (Path(self.state_dir) / 'finished-runs' / run_id).stat()
-                except FileNotFoundError:
-                    pass
+                    finished = self._finished(run_id)
                 except OSError:
                     raise self.HttpError(503, 'Cannot check past commands. Nothing started.')
-                else:
+                if finished:
                     raise self.HttpError(409, 'This command already finished. Nothing started.')
         if existing or body.get('reattach') is True:
             if existing and existing['dst'] != dst:
@@ -332,6 +406,8 @@ class Workspace:
                 'ok': True, 'run_id': run_id, 'again': True, 'machine': existing['dst'],
                 'state': poll.get('state', 'running'), 'done': bool(poll.get('done')),
                 'exit_code': poll.get('exit_code'), 'snap_id': existing.get('snap_id'),
+                'folder': existing.get('folder'),
+                'included_ignored': existing.get('included_ignored') or [],
                 'excluded_secrets': existing.get('excluded_secrets') or [],
                 'ignored_files': existing.get('ignored_files') or [],
             }
@@ -410,14 +486,20 @@ class Workspace:
             'included_ignored': rec['included_ignored'], 'ignored_files': rec['ignored_files'],
         }
 
+    def _lookup_run(self, run_id):
+        with self._runs_lock:
+            if self._runs_mem and not self._runs_mem.open():
+                raise self.HttpError(503, 'The command history could not be read. Try again shortly.')
+            rec = self._runs.get(run_id)
+        if not rec:
+            raise self.HttpError(404, 'No such remote command run.')
+        return rec
+
     def poll_remote_run(self, run_id, query=None):
         """GET /api/remote_run/<run_id>?offset=0&wait_s=0: stream incremental output."""
         if not RUN_ID_RE.fullmatch(run_id):
             raise self.HttpError(400, 'bad run_id')
-        with self._runs_lock:
-            rec = self._runs.get(run_id)
-        if not rec:
-            raise self.HttpError(404, 'No such remote command run.')
+        rec = self._lookup_run(run_id)
         self._require_ready(rec['dst'], 'remote_run', 'checking remote commands')
         query = query or {}
         try:
@@ -430,19 +512,26 @@ class Workspace:
             r = self.app._call(rec['dst'], {'verb': 'cmd_poll', 'run_id': run_id, 'offset': offset}, timeout=20)
             if r.get('done'):
                 self._completed(run_id, r)
-                dropped = not r.get('keep_work') and self._finish_pending_drop(run_id)
+                dropped = self._finish_pending_drop(run_id, r)
                 out = dict(r, machine=rec['dst'], excluded_secrets=rec.get('excluded_secrets') or [])
-                if dropped:
+                if dropped or rec.get('dropped'):
                     out['dropped'] = True
+                elif rec.get('drop_pending'):
+                    out['drop_pending'] = True
                 return out
             if r.get('output') or time.monotonic() >= deadline:
                 return dict(r, machine=rec['dst'], excluded_secrets=rec.get('excluded_secrets') or [])
             time.sleep(min(0.25, max(0.05, deadline - time.monotonic())))
 
-    def _finish_pending_drop(self, run_id):
+    def _finish_pending_drop(self, run_id, reply):
+        # An older helper cannot tell us whether a child may still be writing.
+        if reply.get('done') is not True or reply.get('keep_work') is not False:
+            return False
         with self._runs_lock:
             rec = self._runs.get(run_id)
             if not rec or not rec.get('drop_pending') or not rec.get('snap_id') or run_id in self._dropping:
+                return False
+            if reply.get('run_id') != run_id or reply.get('snap_id') != rec['snap_id']:
                 return False
             self._dropping.add(run_id)
             dst, snap_id = rec['dst'], rec['snap_id']
@@ -465,10 +554,7 @@ class Workspace:
         """GET /api/remote_run/<run_id>/file?path=<rel>: bring one named non-secret artifact back."""
         if not RUN_ID_RE.fullmatch(run_id):
             raise self.HttpError(400, 'bad run_id')
-        with self._runs_lock:
-            rec = self._runs.get(run_id)
-        if not rec:
-            raise self.HttpError(404, 'No such remote command run.')
+        rec = self._lookup_run(run_id)
         self._require_ready(rec['dst'], 'remote_run', 'fetching files from remote commands')
         path = ((query or {}).get('path') or [''])[0]
         if not path:
@@ -484,10 +570,7 @@ class Workspace:
         """POST /api/remote_run/<run_id>/stop: stop the command and optionally drop its snapshot worktree."""
         if not RUN_ID_RE.fullmatch(run_id):
             raise self.HttpError(400, 'bad run_id')
-        with self._runs_lock:
-            rec = self._runs.get(run_id)
-        if not rec:
-            raise self.HttpError(404, 'No such remote command run.')
+        rec = self._lookup_run(run_id)
         self._require_ready(rec['dst'], 'remote_run', 'stopping remote commands')
         want_drop = isinstance(body, dict) and body.get('drop') is True
         if want_drop and rec.get('snap_id') and not rec.get('dropped'):
@@ -498,10 +581,10 @@ class Workspace:
                     self._save_runs()
         r = self.app._call(rec['dst'], {'verb': 'cmd_stop', 'run_id': run_id}, timeout=20)
         self._completed(run_id, r)
-        dropped = self._finish_pending_drop(run_id) if r.get('done') and not r.get('keep_work') else False
+        dropped = self._finish_pending_drop(run_id, r)
         out = dict(r, machine=rec['dst'])
-        if dropped:
+        if dropped or rec.get('dropped'):
             out['dropped'] = True
-        elif want_drop and rec.get('snap_id') and not r.get('done'):
+        elif rec.get('drop_pending'):
             out['drop_pending'] = True
         return out

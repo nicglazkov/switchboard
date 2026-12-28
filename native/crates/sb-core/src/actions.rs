@@ -104,34 +104,43 @@ fn can_move_any(s: &Session, snap: &Snapshot) -> bool {
     snap.machine(&s.machine).is_some_and(has_feat) && snap.other_machines(&s.machine).into_iter().any(has_feat)
 }
 
-/// An Antigravity or OpenCode chat has no terminal, cache or saved notes, and nobody sees it start or stop: it opens as a page
-/// with its messages (`Terminal` is the one way in, whether it runs or not), and Stop ends only its answer.
+/// An ACP or chat-page agent has no terminal, cache or saved notes, and nobody sees it start or stop: it opens as a
+/// page with its messages (`Terminal` is the one way in, whether it runs or not), and Stop ends only its answer.
+/// When the helper sends per-agent `agent_features` (#173, #170), each optional control follows that list.
 fn for_acp(s: &Session, snap: &Snapshot, now: f64) -> Vec<Action> {
     let mut open = a(ActionId::Terminal, "Open chat", "Read it and write to it here", "reply");
     open.primary = true;
     open.key = Some("Enter".into());
     let mut items = vec![open];
-    if can_move_any(s, snap) {
+    if can_move_any(s, snap) && snap.agent_has(s, "continue").unwrap_or(true) {
         let mut cont =
             a(ActionId::Continue, "Continue on another computer", "Choose a summary or the whole chat", "cont");
         cont.key = Some("C".into());
         items.push(cont);
     }
-    if matches!(s.lamp(now), Lamp::Run | Lamp::Stall | Lamp::Wait) {
+    if matches!(s.lamp(now), Lamp::Run | Lamp::Stall | Lamp::Wait) && snap.agent_has(s, "stop").unwrap_or(true) {
         let mut stop = a(ActionId::Stop, "Stop", "Ends its answer. You can write to it again right away.", "stop");
         stop.danger = true;
         items.push(stop);
     }
-    let can_rename = snap.can_rename(&s.machine);
-    let mut rename = a(
-        ActionId::Rename,
-        "Rename chat",
-        if can_rename { "Shows on every device" } else { "Update Switchboard on that computer to rename its chats" },
-        "pencil",
-    );
-    rename.disabled = !can_rename;
-    items.push(rename);
-    items.push(a(ActionId::Dismiss, "Dismiss", "Hides it until it's used again", "dismiss"));
+    if snap.agent_has(s, "rename").unwrap_or(true) {
+        let can_rename = snap.agent_has(s, "rename").unwrap_or_else(|| snap.can_rename(&s.machine));
+        let mut rename = a(
+            ActionId::Rename,
+            "Rename chat",
+            if can_rename {
+                "Shows on every device"
+            } else {
+                "Update Switchboard on that computer to rename its chats"
+            },
+            "pencil",
+        );
+        rename.disabled = !can_rename;
+        items.push(rename);
+    }
+    if snap.agent_has(s, "dismiss").unwrap_or(true) {
+        items.push(a(ActionId::Dismiss, "Dismiss", "Hides it until it's used again", "dismiss"));
+    }
     if snap.away.is_some() {
         away(&mut items);
     }
@@ -139,7 +148,7 @@ fn for_acp(s: &Session, snap: &Snapshot, now: f64) -> Vec<Action> {
 }
 
 pub fn for_session(s: &Session, snap: &Snapshot, now: f64) -> Vec<Action> {
-    if s.is_acp() {
+    if s.is_acp() || (!s.is_claude() && !s.is_codex() && snap.agent_has(s, "terminal") == Some(false)) {
         return for_acp(s, snap, now);
     }
     let l = s.lamp(now);
@@ -802,5 +811,48 @@ mod live_models {
         // Adapter does NOT advertise remote_link or keep -> hidden cleanly
         assert!(!ids.contains(&ActionId::Open));
         assert!(!ids.contains(&ActionId::Keep));
+    }
+
+    #[test]
+    fn new_unknown_agent_follows_agent_features_without_special_cases() {
+        let raw: crate::api::ApiSessions = serde_json::from_value(serde_json::json!({
+            "now": 1000.0,
+            "machines": [{
+                "name": "studio",
+                "label": "Studio",
+                "online": true,
+                "features": ["move_whole"],
+                "agent_features": {
+                    "quill": ["start", "resume", "stop", "dismiss", "rename", "transcript"]
+                },
+                "sessions": [{
+                    "sid": "11111111-2222-3333-4444-555555555556",
+                    "agent": "quill",
+                    "kind": "background",
+                    "status": "busy",
+                    "title": "Quill task",
+                    "folder": "app",
+                    "active": 995.0
+                }]
+            }, {
+                "name": "laptop",
+                "label": "Laptop",
+                "online": true,
+                "features": ["move_whole"],
+                "sessions": []
+            }]
+        }))
+        .unwrap();
+        let snap = crate::model::normalize(&raw, 1000.0);
+        let s = snap.sessions()[0];
+        let acts = for_session(s, &snap, 1000.0);
+        let ids: Vec<ActionId> = acts.iter().map(|a| a.id).collect();
+        assert_eq!(acts[0].title, "Open chat", "new non-terminal agent opens as chat page");
+        assert!(ids.contains(&ActionId::Stop));
+        assert!(ids.contains(&ActionId::Rename));
+        assert!(ids.contains(&ActionId::Dismiss));
+        assert!(!ids.contains(&ActionId::Continue), "quill did not advertise continue");
+        assert!(!ids.contains(&ActionId::Fresh));
+        assert!(!ids.contains(&ActionId::Handoff));
     }
 }

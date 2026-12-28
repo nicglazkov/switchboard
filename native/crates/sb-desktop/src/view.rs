@@ -411,6 +411,7 @@ pub enum Go {
 }
 
 pub struct BoardView {
+    pub expanded_cold: std::collections::HashSet<String>,
     pub app: Entity<AppState>,
     pub main: Main,
     /// Machines whose "Sent by Claude" line is open. Shut on every start: the line is there to stay out of the way.
@@ -627,6 +628,7 @@ pub struct BoardView {
     /// The tray row whose Ignore asks for its confirm ("all" for Clear all).
     pub ignore_armed: Option<String>,
     shot: Option<String>,
+    shot_offline: bool,
     /// Each terminal tab's events (tabs in the row and the floating sheet), dropped when it closes or leaves.
     tab_subs: HashMap<gpui::EntityId, Subscription>,
     /// The New or "This continues..." sheet's events, for the one open now.
@@ -670,6 +672,9 @@ impl BoardView {
                 window.set_window_title(&title);
             }),
             cx.observe(&app, |this, app, cx| {
+                if this.shot_offline {
+                    this.apply_offline_shot(cx);
+                }
                 this.watch_frames();
                 if this.restore_due && app.read(cx).live {
                     this.restore_due = false;
@@ -1023,6 +1028,7 @@ impl BoardView {
         }));
         let kept_harbor = app.read(cx).settings.harbor;
         let mut v = BoardView {
+            expanded_cold: Default::default(),
             app,
             main: Main::Board,
             pier: crate::harbor::Pier { on: kept_harbor, ..Default::default() },
@@ -1148,6 +1154,7 @@ impl BoardView {
             notices_open: false,
             ignore_armed: None,
             shot,
+            shot_offline: false,
             tab_subs: HashMap::new(),
             sheet_sub: None,
             _subs: subs,
@@ -1811,8 +1818,10 @@ impl BoardView {
     fn send_asleep(&mut self, key: String, cx: &mut Context<Self>) {
         // (a floating sheet would lie over the question, which has the keyboard)
         self.float_to_tab(cx);
-        self.open_terminal(key, true, cx);
-        if let Some(tb) = self.tab.checked_sub(1).and_then(|i| self.tabs.get(i)) {
+        self.open_terminal(key.clone(), true, cx);
+        if let Some(tb) = self.tab.checked_sub(1).and_then(|i| self.tabs.get(i))
+            && tb.read(cx).key.as_deref() == Some(key.as_str())
+        {
             tb.clone().update(cx, |t, cx| t.send_answers(cx));
         }
     }
@@ -2566,6 +2575,38 @@ impl BoardView {
         kc
     }
 
+    fn apply_offline_shot(&self, cx: &mut Context<Self>) {
+        let needs = {
+            let snap = &self.app.read(cx).snap;
+            snap.machines
+                .iter()
+                .any(|m| (m.name == "tower" && m.online != Some(false)) || (m.name == "laptop" && m.slow != Some(true)))
+        };
+        if !needs {
+            return;
+        }
+        self.app.update(cx, |s, _| {
+            for m in &mut s.snap.machines {
+                if m.name == "tower" {
+                    m.online = Some(false);
+                    m.error = Some("Tower can't be reached right now.".into());
+                } else if m.name == "laptop" {
+                    m.slow = Some(true);
+                }
+            }
+        });
+    }
+
+    fn ensure_new_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<NewSheet>> {
+        if !matches!(&self.overlay, Overlay::New(_)) {
+            self.open_new(None, window, cx);
+        }
+        match &self.overlay {
+            Overlay::New(s) => Some(s.clone()),
+            _ => None,
+        }
+    }
+
     fn apply_shot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(shot) = self.shot.clone() else { return };
         if self.app.read(cx).snap.machines.is_empty() {
@@ -2590,11 +2631,91 @@ impl BoardView {
                     }
                 }
                 "new" => self.open_new(None, window, cx),
-                // The page of a chat over ACP ("chat=<machine>/<sid>"), and the sheet on that agent.
-                "chat" => self.open_terminal(arg.replacen('/', ":", 1), false, cx),
+                "quick" => {
+                    self.open_quick(window, cx);
+                    if arg != "empty"
+                        && let Some((q, _)) = &self.pier.quick
+                    {
+                        let text =
+                            if arg.is_empty() { "Check the photo export tests and list what still fails" } else { arg };
+                        q.update(cx, |q, cx| q.set_message(text, window, cx));
+                    }
+                }
+                // The page of a chat over ACP ("chat=<machine>/<sid>" or "chatpage"), with messages and tool activity.
+                "chat" | "chatpage" => {
+                    let key = if arg.is_empty() {
+                        let app = self.app.read(cx);
+                        app.snap
+                            .sessions()
+                            .into_iter()
+                            .find(|s| s.is_acp())
+                            .map(|s| s.key.clone())
+                            .or_else(|| self.order(cx).into_iter().next())
+                    } else {
+                        Some(arg.replacen('/', ":", 1))
+                    };
+                    if let Some(k) = key {
+                        self.open_terminal(k, false, cx);
+                    }
+                }
+                "job" => {
+                    let id = if arg.is_empty() {
+                        self.app.read(cx).snap.master_jobs.first().map(|j| j.id.clone()).unwrap_or_default()
+                    } else {
+                        arg.to_string()
+                    };
+                    self.open_master(id, window, cx);
+                }
+                "prep" => {
+                    let (machine, folder, project) = {
+                        let snap = &self.app.read(cx).snap;
+                        snap.projects
+                            .first()
+                            .and_then(|p| {
+                                p.copies.first().map(|c| (c.machine.clone(), c.folder.clone(), Some(p.id.clone())))
+                            })
+                            .unwrap_or_else(|| ("studio".into(), "switchboard".into(), Some("proj-switchboard".into())))
+                    };
+                    self.open_prep(machine, folder, project, window, cx);
+                }
+                "activity" => {
+                    self.notices_open = true;
+                }
+                "shared" => {
+                    cx.defer(|cx| crate::settings::open_at(crate::settings::Section::SharedFiles, cx));
+                }
+                "schedules" | "waiting" => self.waiting.update(cx, |w, cx| w.show(window, cx)),
+                "limit-switch" => {
+                    let key = if arg.is_empty() {
+                        let app = self.app.read(cx);
+                        app.snap
+                            .sessions()
+                            .into_iter()
+                            .find(|s| s.at_limit.is_some())
+                            .map(|s| s.key.clone())
+                            .or_else(|| self.order(cx).into_iter().next())
+                    } else {
+                        Some(arg.replacen('/', ":", 1))
+                    };
+                    if let Some(k) = key {
+                        self.limit_switch.update(cx, |ls, cx| {
+                            #[cfg(feature = "shots")]
+                            ls.shot_show(k, window, cx);
+                            #[cfg(not(feature = "shots"))]
+                            ls.show(k, window, cx);
+                        });
+                    }
+                }
+                "projects" | "by-project" => {
+                    self.app.update(cx, |s, _| s.settings.group_by_project = true);
+                }
+                "offline" => {
+                    self.shot_offline = true;
+                    self.apply_offline_shot(cx);
+                }
                 "antigravity" | "opencode" | "copilot" => {
                     let agent = sb_core::accounts::Agent::parse(Some(what));
-                    if let Overlay::New(s) = &self.overlay {
+                    if let Some(s) = self.ensure_new_sheet(window, cx) {
                         s.update(cx, |s, cx| {
                             s.pick_agent(agent, cx);
                             let mut arg = arg.split('/');
@@ -2608,26 +2729,26 @@ impl BoardView {
                     }
                 }
                 "ultra" => {
-                    if let Overlay::New(s) = &self.overlay {
+                    if let Some(s) = self.ensure_new_sheet(window, cx) {
                         s.update(cx, |s, cx| s.set_mode("ultracode", cx));
                     }
                 }
                 "switcher" => {
                     // The New sheet's account switcher open, "switcher=<folder>" on that folder.
-                    if let Overlay::New(s) = &self.overlay {
+                    if let Some(s) = self.ensure_new_sheet(window, cx) {
                         s.update(cx, |s, cx| s.shot_switcher(arg, cx));
                     }
                 }
                 // more: the New sheet's More options open with some set; more=codex/<account>, a Codex chat's options.
                 "more" => {
-                    if let Overlay::New(s) = &self.overlay {
+                    if let Some(s) = self.ensure_new_sheet(window, cx) {
                         let acct = arg.strip_prefix("codex/").map(str::to_string);
                         s.update(cx, |s, cx| s.shot_more(acct, window, cx));
                     }
                 }
                 "model" => {
                     // The New sheet's model menu open, "model=more" with its older versions shown.
-                    if let Overlay::New(s) = &self.overlay {
+                    if let Some(s) = self.ensure_new_sheet(window, cx) {
                         s.update(cx, |s, cx| s.shot_model_menu(arg == "more", cx));
                     }
                 }
@@ -2636,7 +2757,21 @@ impl BoardView {
                 }
                 "plan" => self.open_plan(cx),
                 "confirm" => {
-                    if let Some(k) = self.sel.clone() {
+                    let key = if !arg.is_empty() {
+                        Some(arg.replacen('/', ":", 1))
+                    } else {
+                        self.sel.clone().or_else(|| {
+                            let order = self.order(cx);
+                            let app = self.app.read(cx);
+                            order
+                                .iter()
+                                .find(|k| app.fresh_confirm(k).is_some())
+                                .cloned()
+                                .or_else(|| order.into_iter().next())
+                        })
+                    };
+                    if let Some(k) = key {
+                        self.select(Some(k.clone()), cx);
                         self.run_action(ActionId::Fresh, k, cx);
                     }
                 }
@@ -2660,14 +2795,24 @@ impl BoardView {
                     });
                 }
                 "continue" => {
-                    if let Some(k) = self.sel.clone() {
+                    let key = if !arg.is_empty() {
+                        Some(arg.replacen('/', ":", 1))
+                    } else {
+                        self.sel.clone().or_else(|| self.order(cx).into_iter().next())
+                    };
+                    if let Some(k) = key {
+                        self.select(Some(k.clone()), cx);
                         self.cont_open = Some(k);
                     }
                 }
                 // term=<machine:sid>: open that chat's terminal; term without a key, the selected chat's.
                 "term" => {
                     // (machine/sid also works: the shots script splits its arguments on ':')
-                    if let Some(k) = if arg.is_empty() { self.sel.clone() } else { Some(arg.replacen('/', ":", 1)) } {
+                    if let Some(k) = if arg.is_empty() {
+                        self.sel.clone().or_else(|| self.order(cx).into_iter().next())
+                    } else {
+                        Some(arg.replacen('/', ":", 1))
+                    } {
                         self.open_terminal(k, false, cx);
                     }
                 }
@@ -2697,12 +2842,20 @@ impl BoardView {
                 "foryou" => {
                     let tb = self.tab.checked_sub(1).and_then(|i| self.tabs.get(i));
                     let list = tb.map_or_else(|| self.foryou.clone(), |tb| tb.read(cx).for_you(cx));
-                    list.update(cx, |l, cx| l.open_soon(cx));
+                    list.update(cx, |l, cx| l.show(window, cx));
                 }
-                // waiting: what starts later.
-                "waiting" => self.waiting.update(cx, |w, cx| w.show(window, cx)),
-                // changes: the shown chat's code changes.
+                // changes: the shown chat's code changes (opens a chat tab first if on the board).
                 "changes" => {
+                    if self.tab == 0 || !arg.is_empty() {
+                        let key = if !arg.is_empty() {
+                            Some(arg.replacen('/', ":", 1))
+                        } else {
+                            self.sel.clone().or_else(|| self.order(cx).into_iter().next())
+                        };
+                        if let Some(k) = key {
+                            self.open_terminal(k, false, cx);
+                        }
+                    }
                     if let Some(tb) = self.tab.checked_sub(1).and_then(|i| self.tabs.get(i)).cloned() {
                         tb.update(cx, |tb, cx| tb.view_changes(cx));
                     }
@@ -2785,20 +2938,33 @@ impl BoardView {
                         self.sent_open.insert(arg.to_string());
                     }
                 }
-                // subs: every group open; subs=auto: as they are; subs=fold: every group folded; subs=list: the list of
-                // the chat that has the most.
-                "subs" => {
+                // subs: every group open; subs=auto: as they are; subs=fold: every group folded; subs=list or
+                // subs-list: the list of the chat that has the most.
+                "subs" | "subs-list" => {
                     let b = self.board(cx);
                     let parents: Vec<String> = b.subs.keys().cloned().collect();
-                    match arg {
-                        "auto" => {}
-                        "fold" => self.app.update(cx, |s, _| s.settings.folded_subs = parents),
-                        "list" => {
-                            if let Some(k) = parents.iter().max_by_key(|k| b.under(k).len()) {
-                                self.open_subs(k, false, Default::default(), cx);
-                            }
+                    let list_mode = what == "subs-list" || arg == "list";
+                    if list_mode {
+                        let target = parents
+                            .iter()
+                            .max_by_key(|k| b.under(k).len())
+                            .cloned()
+                            .or_else(|| self.order(cx).into_iter().next());
+                        if let Some(k) = target {
+                            self.open_subs(&k, false, Default::default(), cx);
                         }
-                        _ => self.app.update(cx, |s, _| s.settings.open_subs = parents),
+                    } else {
+                        match arg {
+                            "auto" => {}
+                            "fold" => self.app.update(cx, |s, _| {
+                                s.settings.open_subs.clear();
+                                s.settings.folded_subs = parents;
+                            }),
+                            _ => self.app.update(cx, |s, _| {
+                                s.settings.folded_subs.clear();
+                                s.settings.open_subs = parents;
+                            }),
+                        }
                     }
                 }
                 "add" => self.add_open = true,
@@ -2839,13 +3005,14 @@ impl BoardView {
                                 when: None,
                                 mode: None,
                                 carry_work: false,
+                                allow_ignored: Vec::new(),
                                 request_id: "req1".into(),
                             },
                         });
                         cx.notify();
                     });
                 }
-                "update" => {
+                "update" | "update-open" => {
                     self.app.update(cx, |s, _| {
                         s.update = Some(sb_core::update::Offer {
                             from: sb_core::version().into(),
@@ -2859,7 +3026,7 @@ impl BoardView {
                             page: String::new(),
                         })
                     });
-                    self.update_open = arg == "open";
+                    self.update_open = what == "update-open" || arg == "open";
                 }
                 // settings=machine/<name> opens a machine's page; settings=pick/<name>/<path> its folder picker there.
                 "settings" if arg.starts_with("machine/") || arg.starts_with("pick/") => {
@@ -2881,13 +3048,16 @@ impl BoardView {
                 "settings" => {
                     let sec = match arg {
                         "new" => crate::settings::Section::NewSessions,
+                        "projects" => crate::settings::Section::Projects,
                         "context" => crate::settings::Section::Context,
                         "terminal" => crate::settings::Section::Terminal,
                         "machines" => crate::settings::Section::Machines,
+                        "connections" => crate::settings::Section::Connections,
                         "devices" => crate::settings::Section::Devices,
                         "notifications" => crate::settings::Section::Notifications,
                         "chrome" => crate::settings::Section::Chrome,
                         "library" => crate::settings::Section::Library,
+                        "shared" => crate::settings::Section::SharedFiles,
                         "budget" => crate::settings::Section::Budget,
                         "updates" => crate::settings::Section::Updates,
                         "server" => crate::settings::Section::Server,
@@ -2939,13 +3109,13 @@ impl BoardView {
                 }
                 // choose: the New sheet's folder chooser; choose=add, adding an extra folder.
                 "choose" => {
-                    if let Overlay::New(s) = &self.overlay {
+                    if let Some(s) = self.ensure_new_sheet(window, cx) {
                         s.update(cx, |s, cx| s.open_chooser(arg == "add", window, cx));
                     }
                 }
                 // pick: the New sheet's tools on Pick.
                 "pick" => {
-                    if let Overlay::New(s) = &self.overlay {
+                    if let Some(s) = self.ensure_new_sheet(window, cx) {
                         s.update(cx, |s, cx| s.shot_pick(cx));
                     }
                 }
@@ -2964,18 +3134,18 @@ impl BoardView {
                     }
                 }
                 "auto" => {
-                    if let Overlay::New(s) = &self.overlay {
+                    if let Some(s) = self.ensure_new_sheet(window, cx) {
                         s.update(cx, |s, cx| s.pick_auto(cx));
                     }
                 }
                 "msg" => {
-                    if let Overlay::New(s) = &self.overlay {
+                    if let Some(s) = self.ensure_new_sheet(window, cx) {
                         s.update(cx, |s, cx| s.set_message(arg, window, cx));
                     }
                 }
                 // chrome: Claude in Chrome on; chrome=set also opens the list of machines to prefer for it.
                 "chrome" => {
-                    if let Overlay::New(s) = &self.overlay {
+                    if let Some(s) = self.ensure_new_sheet(window, cx) {
                         s.update(cx, |s, cx| s.shot_chrome(arg == "set", cx));
                     }
                 }
@@ -3632,7 +3802,10 @@ impl Render for BoardView {
             }))
             .on_action(cx.listener(|this, _: &crate::find::FindInChat, window, cx| this.find_in_front(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleVoice, _, cx| {
-                this.voice.update(cx, |voice, cx| voice.toggle(cx));
+                this.voice.update(cx, |voice, cx| voice.press(cx));
+            }))
+            .on_key_up(cx.listener(|this, ev: &gpui::KeyUpEvent, _, cx| {
+                this.voice.update(cx, |voice, _| voice.release(&ev.keystroke.key));
             }))
             .on_action(cx.listener(|this, _: &WhatForMe, window, cx| {
                 let list = match this.tab.checked_sub(1).and_then(|i| this.tabs.get(i)) {
@@ -3823,7 +3996,7 @@ impl Render for BoardView {
         root = root.children(self.add_menu(&c, w));
         root = root.children(self.all_tabs_menu(&c, w, h));
         root = root.children(self.app_menu(&c, decorations));
-        root = root.children(self.update_pop(&c));
+        root = root.children(self.update_pop(&c, w));
         root = root.children(self.flags_layer(&c, w, h));
         match &self.overlay {
             Overlay::None => {}
@@ -4169,6 +4342,9 @@ impl BoardView {
                                 ask.dst_label,
                                 w.counts_line()
                             );
+                            if !w.included_ignored.is_empty() {
+                                sub.push_str(&format!(" Ignored files included when copying: {:?}.", w.included_ignored));
+                            }
                             if !w.excluded_secrets.is_empty() {
                                 sub.push_str(&format!(
                                     " Kept on {} (secrets): {}.",
@@ -4226,6 +4402,19 @@ impl BoardView {
                                 .text_color(t.dim)
                                 .into_any_element()
                         }
+                    }))
+                    .children(p.work.as_ref().filter(|w| ask.carry_work && w.can_carry && !w.ignored_files.is_empty()).map(|w| {
+                        div().id("move-ignored").max_h(px(150.)).overflow_y_scroll().flex().flex_col()
+                            .when(w.ignored_files.len() + w.included_ignored.len() > 100, |d| d.child("Up to 100 ignored files, including automatic copies."))
+                            .children(w.ignored_files.iter().filter(|p| !p.ends_with('/')).enumerate().map(|(i, path)| {
+                                let file = path.clone();
+                                let checked = ask.allow_ignored.contains(path);
+                                let label = format!("Include ignored file {path:?}");
+                                ui::check_line(&t, SharedString::from(format!("ignored-{i}")), checked, &label)
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.app.update(cx, |s, cx| s.toggle_ignored(&file, cx));
+                                    }))
+                            }))
                     }))
                     .children((!ask.carry_work).then(|| p.lost.first()).flatten().map(|note| {
                         ui::wrap(note.clone())

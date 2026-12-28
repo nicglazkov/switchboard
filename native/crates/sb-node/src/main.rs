@@ -972,6 +972,9 @@ fn taken_for_good(times: u32, hub: &str) -> String {
     )
 }
 
+#[cfg(test)]
+static PARKED_LINKS: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
 /// `run`: link with the token in node.json. With no token it waits for `pair` to write one instead of exiting,
 /// since the user service (KeepAlive, Restart=always) would only start it again at once, over and over.
 ///
@@ -1127,6 +1130,8 @@ async fn run_link(
                     let stop = replaced && times >= slow.replaced_most;
                     if stop {
                         link::log(taken_for_good(times, &c.hub));
+                        #[cfg(test)]
+                        PARKED_LINKS.lock().unwrap().push(path.to_path_buf());
                     } else if linked || before.is_none_or(|p| p.replaced != replaced) {
                         let (next, most) = (minutes(wait), minutes(slow.max));
                         link::log(if replaced {
@@ -1892,7 +1897,13 @@ mod tests {
         });
         // (waits of 100 and 200 ms, then it stops after 3 replacements)
         assert_eq!(wait_for_tries(&tries, 3, Duration::from_secs(10)).await, 3, "three tries before parking");
-        tokio::time::sleep(Duration::from_millis(700)).await;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !super::PARKED_LINKS.lock().unwrap().contains(&path) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the node parks after the third replacement");
         assert_eq!(tries.load(SeqCst), 3, "the two computers would trade the link for ever");
         assert!(!node.is_finished(), "it stays up, waiting to be paired again");
         // pairing this computer again gives it a token of its own, and it links at once

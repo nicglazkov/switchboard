@@ -67,6 +67,15 @@ class SecondAgentTest(Base):
         self.assertEqual(self.sb.acp_get(sid)['account'], 'quill')
         self.assertTrue(all('_meta' not in d['params'] for d in self.got('session/new') + self.got('session/resume')), "Antigravity's way to add words is not tried on it")
         self.assertFalse(self.sb._agy_signed_file().exists(), "it says nothing about Antigravity's sign-in")
+        # Start to History (#170): appears in browse with its own agent id, even after dismiss
+        self.ok('rename', sid=sid, name='Quill history test')
+        self.ok('dismiss', sid=sid)
+        self.assertIsNone(self.row(sid))
+        br = self.ok('browse', since=0)
+        self.assertIn(sid, br['all'])
+        hit = next(r for r in br['rows'] if r['sid'] == sid)
+        self.assertEqual((hit['agent'], hit['account'], hit['title'], hit['first_prompt'], hit['last_prompt']),
+                         ('quill', 'quill', 'Quill history test', 'hello', 'again'))
 
     def test_its_name_in_every_text(self):
         sid = self.begin('')
@@ -184,6 +193,10 @@ class AntigravityTest(chats.ChatBase):
             self.quiet(sid)
             self.assertEqual(self.lines(sid)[-2:], ['user: hello', 'text: You wrote: hello'])
         self.assertEqual(self.got('session/new'), [])
+        br = self.ok('browse', since=0)
+        self.assertIn(self.sids[-1], br['all'])
+        hit = next(r for r in br['rows'] if r['sid'] == self.sids[-1])
+        self.assertEqual((hit['agent'], hit['title'], hit['last_prompt']), ('antigravity', 'hi', 'hello'))
 
     def test_what_is_written_down_for_a_new_chat(self):
         sid = self.start('')

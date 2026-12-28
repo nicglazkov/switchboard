@@ -1,5 +1,5 @@
 """Talks to the machines: one forced-command SSH call per request, JSON in and out."""
-import json, os, re, subprocess, threading, time, traceback
+import hashlib, json, os, re, subprocess, threading, time, traceback
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time as dtime, timedelta, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -364,6 +364,38 @@ def clean_ask(ask):
     return ask
 
 
+def _session_base(state, now):
+    # Full list every five minutes, on reconnect and after any invalid reply.
+    if (not state.get('online') or 'list_changes' not in (state.get('features') or [])
+            or now >= state.get('_full_list_due', 0)):
+        return {}
+    base = {}
+    for row in (state.get('sessions') or [])[:512]:
+        encoded = json.dumps(row, sort_keys=True, separators=(',', ':')).encode()
+        base[hashlib.sha256(encoded).hexdigest()[:32]] = encoded
+    return base
+
+
+def _expand_sessions(reply, base):
+    if 'session_changes' not in reply:
+        return reply
+    changes = reply['session_changes']
+    if not base or not isinstance(changes, list):
+        raise ValueError('Expected a full chat list.')
+    old = list(base.values())
+    rows = []
+    used = set()
+    for item in changes:
+        if isinstance(item, dict):
+            rows.append(item)
+        elif type(item) is int and 0 <= item < len(old) and item not in used:
+            used.add(item)
+            rows.append(json.loads(old[item]))
+        else:
+            raise ValueError('Invalid chat list reference.')
+    return dict(reply, sessions=rows)
+
+
 def clean_row(s):
     s = clean_times(s)
     return dict(s, ask=clean_ask(s['ask'])) if s.get('ask') is not None else s
@@ -514,6 +546,7 @@ class Fleet:
         self.hider = None  # set by the server: makes hide(key, row), true for a chat the lists leave out (features.Started)
         self.compact_at = None  # ... and the compact window that goes with setup_compact_window
         self._digest = {}
+        self._full_list_due = {}
         self._late = {}  # machine: polls in a row that reached it and got no answer in time (_slow)
         self._looks, self._looked = {}, {}  # look: a lock for each machine, and when its last one began
         # What each chat used this week ("Most used this week"): the week's start as the last poll knew it, each
@@ -623,6 +656,7 @@ class Fleet:
             self.order = [n for n in self.order if n != name]
             self.machines = {k: v for k, v in self.machines.items() if k != name}
             self.state.pop(name, None)
+            self._full_list_due.pop(name, None)
             self._digest.pop(name, None)
             self.unlinked.discard(name)
         if save:
@@ -952,11 +986,22 @@ class Fleet:
         r = None
         try:
             req = self._list_req(m)
+            with self.lock:
+                prior = dict(self.state.get(name) or {}, _full_list_due=self._full_list_due.get(name, 0))
+            base = _session_base(prior, asked)
+            if base:
+                req['known_sessions'] = list(base)
             r = self.transport(m['target'], req, timeout)
             if not isinstance(r, dict):
                 raise OSError('its answer could not be read')
             if not r.get('ok'):
                 raise OSError(r.get('error') or 'list failed')
+            try:
+                r = _expand_sessions(r, base)
+            except ValueError:
+                with self.lock:
+                    self._full_list_due.pop(name, None)
+                raise
             got = self.clock()
             sent = _num(r.get('clock')) or _num(r.get('now'))  # the machine's own clock as it answered
             # only rows and limits of the right shape: one machine's odd answer never breaks the list for the others
@@ -1000,6 +1045,10 @@ class Fleet:
                 self._spend_got(name, r.get('spend'), upd['as_of'])
         self.store(name, upd)
         if r is not None:
+            if 'session_changes' not in r:
+                with self.lock:
+                    if name in self.state:
+                        self._full_list_due[name] = asked + 300
             self._keep_known(name, upd)
 
     def _slow(self, name, e, count=True):
@@ -1698,6 +1747,33 @@ ACP = {AGY: {'name': 'Antigravity', 'cmd': 'agy', 'page': 'https://antigravity.g
        COPILOT: {'name': 'GitHub Copilot', 'cmd': 'copilot', 'page': 'https://docs.github.com/copilot/how-tos/copilot-cli', 'update': 'copilot update',
                  'feature': 'copilot_model', 'need': COPILOT, 'answers': 'copilot_answers', 'can_answer': COPILOT}}
 NOT_WINDOWS = (OPENCODE, COPILOT)  # their chats run on macOS and Linux for now
+
+
+def agent_controls(raw, features, prefs, os_name):
+    """Narrow older helpers' claims. Never turn an absent action on."""
+    out = {}
+    for agent, actions in Fleet._clean_agent_features(raw).items():
+        exclude = set()
+        if agent in ACP:
+            # Keep an explicit empty row so clients do not fall back to machine flags.
+            if not prefs.get(agent) or agent not in features or (os_name == 'windows' and agent in NOT_WINDOWS):
+                out[agent] = []
+                continue
+            exclude.update(('terminal', 'summary', 'compact', 'fresh', 'handoff', 'fork'))
+            if ACP[agent]['feature'] not in features or os_name == 'windows':
+                exclude.update(('model_once', 'relaunch'))
+            if 'model_once' not in features:
+                exclude.add('model_once')
+        elif agent == 'codex':
+            exclude.update(('answer', 'interrupt'))
+            if 'codex_fresh' not in features:
+                exclude.update(('fresh', 'compact', 'handoff'))
+            if 'fork' not in features or 'codex_fork' not in features:
+                exclude.add('fork')
+        out[agent] = [f for f in actions if f not in exclude]
+    return out
+
+
 # The switch for answering each agent's questions from Switchboard, and what the computer's helper has to know for it
 CAN_ANSWER = {'claude_answers': 'claude_answers', **{a['answers']: a['can_answer'] for a in ACP.values()}}
 ANSWERS = tuple(CAN_ANSWER)

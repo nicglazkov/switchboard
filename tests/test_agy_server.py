@@ -169,6 +169,22 @@ class AgyServerTest(unittest.TestCase):
         self.assertEqual(seen(), [])
         self.assertEqual(self.m.got('start'), [])
 
+    def test_session_controls_follow_model_availability_without_mutating_helper_state(self):
+        app = self.pickable()
+        desk = app.fleet.state['desk']
+        desk['agent_features'] = {ME: ['summary', 'relaunch', 'model_once', 'transcript']}
+        def controls():
+            return next(m for m in app.sessions()['machines'] if m['name'] == 'desk')['agent_features'][ME]
+        self.assertEqual(controls(), ['relaunch', 'transcript'])
+        desk['features'] = [*desk['features'], 'model_once']
+        self.assertEqual(controls(), ['relaunch', 'model_once', 'transcript'])
+        stale = desk['features'] + ['agy_model', 'opencode', 'copilot']
+        windows = app._features('desk', stale, os_name='windows')
+        self.assertFalse({'agy_model', 'agy_pick', 'opencode', 'copilot'} & set(windows))
+        desk[ME]['models_why'] = 'prompt'
+        self.assertEqual(controls(), ['transcript'])
+        self.assertIn('summary', desk['agent_features'][ME])
+
     def test_another_model_for_a_chat(self):
         app = self.pickable()
         self.m.row.update(status='busy', flags={'model': 'gemini-4-neon', 'effort': 'high'}, model='gemini-4-neon')

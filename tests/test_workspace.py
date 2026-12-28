@@ -1,6 +1,8 @@
 """Tests for safe workspace snapshot and worktree apply (#224)."""
 import base64
 import hashlib
+import json
+from types import SimpleNamespace
 import os
 import shutil
 import stat
@@ -120,6 +122,50 @@ class WorkspaceSnapshotTests(unittest.TestCase):
         (root / 's-123456789abc').symlink_to(target, target_is_directory=True)
         self.assertFalse(self._rpc('ws_drop', snap_id='s-123456789abc')['ok'])
         self.assertTrue(target.is_dir())
+
+    def test_old_command_checkout_must_be_clean_and_pushed(self):
+        src, dst, _ = self._make_pair('aged')
+        snap = self._rpc('ws_snapshot', folder=src.name)
+        applied = self._rpc('ws_apply', folder=dst.name, **{k: snap[k] for k in (
+            'snap_id', 'bundle_b64', 'ignored_b64', 'repo', 'branch', 'head', 'detached', 'unborn', 'manifest')})
+        self.assertTrue(applied['ok'], applied)
+        wt = Path(applied['path'])
+        run = sb._runs_root() / 'r-000000000001'
+        run.mkdir(parents=True)
+        (run / 'meta.json').write_text(json.dumps(dict(snap_id=snap['snap_id'], done=True, ended_at=1, cwd=str(wt))))
+        repo = SimpleNamespace(top=dst, gdir=dst / '.git', exe=sb._git_exe())
+        later = sb.time.time() + 31 * 86400
+        sb._tidy_snapshots(repo, later)
+        self.assertTrue(wt.exists(), 'old records cannot confirm that writers exited')
+        (run / 'meta.json').write_text(json.dumps(dict(snap_id=snap['snap_id'], done=True, keep_work=False,
+                                                        ended_at=1, cwd=str(wt))))
+        for name in ('new', 'private.cache'):
+            (wt / name).write_text('keep')
+            sb._tidy_snapshots(repo, later)
+            self.assertTrue((wt / name).exists())
+            (wt / name).unlink()
+        sb._tidy_snapshots(repo, later)
+        self.assertFalse(wt.exists())
+
+    def test_old_unpushed_command_checkout_stays(self):
+        src, dst, _ = self._make_pair('aged')
+        snap = self._rpc('ws_snapshot', folder=src.name)
+        applied = self._rpc('ws_apply', folder=dst.name, **{k: snap[k] for k in (
+            'snap_id', 'bundle_b64', 'ignored_b64', 'repo', 'branch', 'head', 'detached', 'unborn', 'manifest')})
+        self.assertTrue(applied['ok'], applied)
+        wt = Path(applied['path'])
+        run = sb._runs_root() / 'r-000000000001'
+        run.mkdir(parents=True)
+        repo = SimpleNamespace(top=dst, gdir=dst / '.git', exe=sb._git_exe())
+        later = sb.time.time() + 31 * 86400
+        (run / 'meta.json').write_text(json.dumps(dict(snap_id=snap['snap_id'], done=True, keep_work=False,
+                                                        ended_at=1, cwd=str(wt))))
+        _git(wt, 'commit', '--allow-empty', '-m', 'local')
+        sb._tidy_snapshots(repo, later)
+        self.assertTrue(wt.exists())
+        _git(wt, 'checkout', '--detach', snap['head'])
+        sb._tidy_snapshots(repo, later)
+        self.assertTrue(wt.exists())
 
     def test_prepare_first_copy_preserves_head_and_checks_portable_plan(self):
         src, _, _ = self._make_pair('prepare')
@@ -246,6 +292,21 @@ class WorkspaceSnapshotTests(unittest.TestCase):
         refs = _git(dst, 'for-each-ref', 'refs/switchboard/snap/')
         self.assertEqual(refs.strip(), '')
 
+    def test_ignored_paths_are_literal(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
+        import workspace
+        src, _, _ = self._make_pair('literal')
+        for path in ('.notes.cache', 'notes.cache', ' notes.cache'):
+            (src / path).write_text('plain')
+        chosen = ['.notes.cache', ' notes.cache']
+        self.assertEqual(workspace._clean_allow_ignored(chosen), chosen)
+        probe = self._rpc('ws_probe', folder=src.name, allow_ignored=chosen)
+        self.assertCountEqual(probe['included_ignored'], chosen)
+        for bad in ('../notes.cache', '/notes.cache', 'a\\notes.cache', 'build/', 'a//b'):
+            with self.assertRaises(ValueError):
+                workspace._clean_allow_ignored([bad])
+            self.assertFalse(self._rpc('ws_probe', folder=src.name, allow_ignored=[bad])['ok'])
+
     def test_secrets_excluded_and_named_and_ignored_opt_in(self):
         src, dst, _ = self._make_pair('secrets')
         # Secrets: ignored .env, untracked key file, staged key, file with secret content
@@ -274,6 +335,10 @@ class WorkspaceSnapshotTests(unittest.TestCase):
         self.assertIn('auto.cache', probe['included_ignored'])
 
         have = self._rpc('ws_have', folder='secrets-dst')
+        changed = self._rpc('ws_snapshot', folder='secrets-src', have=have['have'], review_ignored=True,
+                            allow_ignored=['local.cache'])
+        self.assertFalse(changed['ok'])
+        self.assertIn('Review the copy', changed['error'])
         snap = self._rpc('ws_snapshot', folder='secrets-src', have=have['have'], allow_ignored=['local.cache', '.env'])
         self.assertTrue(snap['ok'], snap)
         for sec in ('.env', 'deploy.key', 'config_notes.txt', 'id_rsa'):

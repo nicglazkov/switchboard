@@ -96,7 +96,7 @@ class Wakes:
         if how is None:
             return self.ask(name, sid)
         with self.lock:
-            now = self.ask(name, sid)
+            now = self.ask(name, sid, how)
             if now.get('job'):
                 return {'ok': True, 'job': now['job'], 'machine': now['job_machine']}
             if not now['asleep']:
@@ -105,9 +105,9 @@ class Wakes:
                 raise self.HttpError(409, "This chat can't start from a summary. Choose Resume instead." if now['offers'] else now['why'])
             return self.app.post('/api/action', {'machine': name, 'sid': sid, 'verb': 'resume' if how == 'whole' else 'fresh'})
 
-    def ask(self, name, sid):
+    def ask(self, name, sid, how=None):
         m, s = self.app._session(name, sid, look=True)
-        job = self.job(name, sid)
+        job = self.job(name, sid, how)
         if job or s.get('status') not in (None, 'stopped') and m.get('agents_ok') is not False:
             return dict({'ok': True, 'asleep': False, 'offers': []}, **({'job': job, 'job_machine': 'server'} if job else {}))
         agent, ways = s.get('agent') or 'claude', []
@@ -127,21 +127,30 @@ class Wakes:
                 # (while nobody can say what runs there, a message is held too: it could start a second copy)
                 'message_wakes': bool(m.get('online')) and m.get('agents_ok') is not False and not s.get('unsent')}
 
-    def job(self, name, sid):
+    def job(self, name, sid, how=None):
         """The job that is starting this chat, or did a moment ago and its list doesn't show it yet. None: nothing is."""
         self.app.need_jobs()
         now, slept = self.app.clock(), self.app.fleet.stopped_at(name, sid)
         with self.app.jobs_lock:
+            recent, checked = None, False
             for jid, j in reversed(list(self.app.jobs.items())):
                 if j.get('kind') not in JOBS or j.get('cancel') or self.app._chat_of(j['kind'], j.get('machine'), j.get('plan')) != (name, sid):
                     continue
                 if ((j.get('plan') or {}).get('req') or {}).get('fork'):
                     continue  # a copy: this chat stays asleep
                 done = _n(j.get('finished')) or 0
-                if j.get('state') not in ('done', 'error') or (j['state'] == 'done' and j['kind'] != 'handoff'
-                                                               and now - done < JUST and (slept or 0) <= done):
+                if j.get('state') not in ('done', 'error'):
                     return jid
-        return None
+                if checked:
+                    continue
+                checked = True  # never replay an older completion, but still look for active work
+                if j['state'] != 'done' or j['kind'] == 'handoff' or (slept or 0) > done:
+                    continue
+                if how and j['kind'] != ('fresh' if how == 'summary' else 'resume'):
+                    continue
+                if now - done < (900 if how == 'summary' else JUST):
+                    recent = jid
+        return recent
 
     def starting(self, name, sid, jid):
         """What busy() would say of a chat that another job is starting: a message waits for that, or there would be two

@@ -1,4 +1,5 @@
 """Short lived voice turns. Speech stays on the device. Never log inputs or exceptions."""
+import hashlib
 import re
 import secrets
 import threading
@@ -282,3 +283,54 @@ class Voice:
                     return reply(line)
             break
         return reply('', watch=True, ticket=token)
+
+
+LONG = 19_000       # a message is at most 20,000 characters, so a longer one goes as a file
+LONGEST = 400_000   # hours of talking
+
+
+def mode(app, body, HttpError):
+    """POST /api/voice_mode {machine, sid, id, op: on | off | next, text?, heard?, cut?, more?, message_id?, typed?}: a spoken conversation with a chat.
+    `on` holds for 90 seconds and is renewed while it's open. `next` comes right before each spoken message and gives back `send`,
+    the text to send: the same words, or the start of a very long message with the whole of it in a file on that computer.
+    hidden: false: that computer can't tell the agent, so the chat goes on without the short spoken answers."""
+    name, sid = app._answerable(body, asleep_ok=True)
+    op, text = body.get('op'), body.get('text')
+    if op not in ('on', 'off', 'next') or not re.fullmatch(r'[0-9a-f]{32}', str(body.get('id'))):
+        raise HttpError(400, 'bad conversation')
+    heard = body.get('heard') or ''
+    if not isinstance(heard, str):
+        raise HttpError(400, 'bad heard text')
+    mid = body.get('message_id')
+    if mid is not None and (op != 'next' or not isinstance(mid, str) or not re.fullmatch(r'[A-Za-z0-9_-]{8,64}', mid)):
+        raise HttpError(400, 'bad message id')
+    if op == 'next' and (not isinstance(text, str) or not text.strip() or len(text) > LONGEST):
+        raise HttpError(400, 'That is too long for one message.' if isinstance(text, str) and text.strip() else 'Say something first.')
+
+    def prompt(path):
+        if not path:
+            return text
+        start = text[:1500].rsplit(' ', 1)[0]
+        return (f'I talked for a long time, so all of my words are in this file: {path}\n'
+                f'Read the whole file before you answer. It is {len(text.split())} words and starts like this:\n\n{start}')
+
+    def prepare():
+        path = None
+        if op == 'next' and len(text) > LONG:
+            path = app.upload({'machine': [name], 'name': ['spoken-message.txt']}, text.encode())['path']
+        known = 'voice_turn' in ((app.fleet.state.get(name) or {}).get('features') or [])
+        if known:
+            req = {'verb': 'voice_mode', 'sid': sid, 'id': body['id'], 'op': op}
+            if op == 'next':
+                req.update(message_id=mid, typed=body.get('typed') is True, text=prompt(path), heard=heard[-2000:],
+                           cut=body.get('cut') is True, more=body.get('more') is True)
+            app._call(name, req, timeout=10)
+        return {'path': path, 'hidden': known}
+
+    # Keep the upload path and a digest, never the transcript. A retry must not re-arm a used note.
+    if mid:
+        rid = hashlib.sha256(f'voice:{name}:{sid}:{mid}'.encode()).hexdigest()[:32]
+        prepared = app.once(rid, prepare, 'voice-turn', body)
+    else:
+        prepared = prepare()
+    return dict(ok=True, hidden=prepared['hidden'], **({'send': prompt(prepared['path'])} if op == 'next' else {}))

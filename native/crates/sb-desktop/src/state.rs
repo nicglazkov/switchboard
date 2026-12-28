@@ -414,6 +414,8 @@ pub struct Settings {
     #[serde(default)]
     pub background_alerts: bool,
     #[serde(default)]
+    pub deferred_build: Option<String>,
+    #[serde(default)]
     pub pending_queue: Option<String>,
     /// Local view choice, indexed by the full chat key. Absence opens Terminal.
     #[serde(default)]
@@ -497,6 +499,9 @@ pub struct Settings {
     pub inspector_w: Option<f32>,
     #[serde(default)]
     pub voice_key: Option<String>,
+    /// Keep the microphone off between spoken turns until Talk is pressed.
+    #[serde(default)]
+    pub voice_press: bool,
     /// The board window's terminal tabs (chat keys, in order) and which one showed (0: the board), reopened on launch.
     #[serde(default)]
     pub tabs: Vec<String>,
@@ -832,6 +837,7 @@ pub enum BusyRetry {
         to: String,
         mode: Option<String>,
         carry_work: bool,
+        allow_ignored: Vec<String>,
         request_id: String,
     },
     /// v2, the flags drawer: relaunch with this body (the plan's {model, effort, flags}).
@@ -860,6 +866,7 @@ pub enum TrustRetry {
         when: Option<&'static str>,
         mode: Option<String>,
         carry_work: bool,
+        allow_ignored: Vec<String>,
         request_id: String,
     },
 }
@@ -875,6 +882,7 @@ pub struct MoveAsk {
     pub preview: Option<Result<sb_core::handover::Preview, String>>,
     pub mode: String,
     pub carry_work: bool,
+    pub allow_ignored: Vec<String>,
     pub request_id: String,
 }
 
@@ -920,6 +928,7 @@ pub struct AppState {
     pub settings: Settings,
     /// Actions in flight, "key:verb", so their buttons can say so.
     pub busy: HashSet<String>,
+    retry_ids: HashMap<String, (serde_json::Value, String, std::time::Instant)>,
     /// Answers to the server's questions about sub-chats, by the question's id (startask.rs), the ones with every rule
     /// showing, and the ones folded over their chat's page.
     pub start_sent: HashMap<String, sb_core::startask::Sent>,
@@ -933,6 +942,7 @@ pub struct AppState {
     pub later_took: HashSet<String>,
     /// Schedules whose create/update the server just accepted ("new" or schedule id).
     pub schedules_took: HashSet<String>,
+    pub created_schedule: Option<String>,
     /// What chats ask themselves, and the answers given here (requests.rs).
     pub requests: crate::requests::Requests,
     /// Chats whose Start fresh was clicked in their own terminal: that tab opens the new chat when it is ready.
@@ -1081,6 +1091,7 @@ pub struct AppState {
     pub update_fails: u32,
     pub update_started: f64,
     pub update_busy: bool,
+    pub pending_updates: Vec<sb_core::update::ComputerUpdate>,
     /// Jobs whose new chat has a page (Antigravity, OpenCode), and what is under way for an agent by computer.
     talk_jobs: HashMap<String, Agent>,
     pub(crate) agy_busy: HashSet<String>,
@@ -1264,6 +1275,7 @@ impl AppState {
                 toast_hover: None,
                 settings,
                 busy: HashSet::new(),
+                retry_ids: HashMap::new(),
                 start_sent: HashMap::new(),
                 start_all: HashSet::new(),
                 start_quiet: Default::default(),
@@ -1271,6 +1283,7 @@ impl AppState {
                 limit_quiet: Default::default(),
                 later_took: HashSet::new(),
                 schedules_took: HashSet::new(),
+                created_schedule: None,
                 requests: Default::default(),
                 fresh_here: HashSet::new(),
                 stop_off: HashSet::new(),
@@ -1355,6 +1368,7 @@ impl AppState {
                 update_fails: 0,
                 update_started: AppState::now(),
                 update_busy: false,
+                pending_updates: Vec::new(),
                 talk_jobs: HashMap::new(),
                 agy_busy: HashSet::new(),
                 setup_tabs: HashSet::new(),
@@ -2354,8 +2368,15 @@ impl AppState {
 
     // ---------- notifications ----------
 
-    /// Posts what the server says is news (#158), once for each alert, and takes it back when it leaves the list: it was
-    /// answered or dismissed, here or on any other device.
+    fn notification_text(&self, text: &str, hidden: &str) -> String {
+        if self.prefs.as_ref().is_none_or(|p| p.hide_alert_text == Some(true)) {
+            hidden.to_owned()
+        } else {
+            text.to_owned()
+        }
+    }
+
+    /// Post new alerts once and withdraw them when answered or dismissed on any device.
     fn notify_alerts(&mut self, cx: &mut Context<Self>) {
         // With its switch for questions off, the server leaves them out. That switch is about the phones: this computer has its
         // own, so the app then goes on seeing questions for itself.
@@ -2402,8 +2423,8 @@ impl AppState {
             self.alerts.posted(a);
             cx.show_system_notification(SystemNotification {
                 tag: a.key().into(),
-                title: a.title.clone().into(),
-                body: format!("{} · {}", a.text, a.on).into(),
+                title: self.notification_text(&a.title, "Switchboard").into(),
+                body: self.notification_text(&format!("{} · {}", a.text, a.on), "Check the board.").into(),
                 actions: vec![],
             });
         }
@@ -2460,8 +2481,8 @@ impl AppState {
             };
             cx.show_system_notification(SystemNotification {
                 tag: key.clone().into(),
-                title: title.into(),
-                body: body.into(),
+                title: self.notification_text(&title, "Switchboard").into(),
+                body: self.notification_text(&body, "A chat needs you.").into(),
                 actions: vec![],
             });
         }
@@ -2564,8 +2585,8 @@ impl AppState {
         let Some(w) = when else { return };
         match ask.retry {
             BusyRetry::Act { id, key } => self.act_when(id, &key, Some(w), cx),
-            BusyRetry::Continue { key, to, mode, carry_work, request_id } => {
-                self.continue_when(&key, &to, Some(w), mode, carry_work, request_id, cx)
+            BusyRetry::Continue { key, to, mode, carry_work, allow_ignored, request_id } => {
+                self.continue_when(&key, &to, Some(w), mode, carry_work, allow_ignored, request_id, cx)
             }
             BusyRetry::Relaunch { key, body } => self.relaunch(&key, body, Some(w), cx),
         }
@@ -4333,17 +4354,31 @@ impl AppState {
             return;
         }
         self.schedules_took.remove(&key);
+        let Some(id) = self.retry_id(&busy, body.clone()) else {
+            self.busy.remove(&busy);
+            self.toast("The previous change may have arrived. Check the schedule before retrying.", None, true, cx);
+            self.refresh(cx);
+            cx.notify();
+            return;
+        };
+        let receipt = id.clone();
         #[cfg(test)]
         self.later_sent.push(body.clone());
         cx.notify();
         self.call(
             cx,
-            move |core| core.schedules_op(&body),
+            move |core| core.schedules_receipt(&body, &id),
             move |st, res, cx| {
                 st.busy.remove(&busy);
+                if !matches!(talk::outcome(&res), talk::Outcome::Unsure) {
+                    st.finish_retry(&busy, &receipt);
+                }
                 match res {
-                    Ok(schedules) => {
-                        st.snap.schedules = schedules;
+                    Ok(receipt) => {
+                        if key == "new" {
+                            st.created_schedule = receipt.schedule.map(|s| s.id).filter(|id| !id.is_empty());
+                        }
+                        st.snap.schedules = receipt.schedules;
                         st.schedules_took.insert(key);
                         st.edits += 1;
                     }
@@ -4685,6 +4720,7 @@ impl AppState {
             preview: None,
             mode: "summary".to_string(),
             carry_work: false,
+            allow_ignored: Vec::new(),
             request_id: preview_id.clone(),
         });
         let req = ContinueRequest {
@@ -4698,6 +4734,7 @@ impl AppState {
             mode: None,
             preview: true,
             carry_work: false,
+            allow_ignored: Vec::new(),
             request_id: None,
         };
         let key_s = key.to_string();
@@ -4739,9 +4776,32 @@ impl AppState {
             });
             if allowed {
                 ask.carry_work = !ask.carry_work;
+                ask.allow_ignored.clear();
+                if ask.carry_work
+                    && let Some(Ok(p)) = &ask.preview
+                    && let Some(work) = &p.work
+                {
+                    ask.allow_ignored.clone_from(&work.included_ignored);
+                }
                 cx.notify();
             }
         }
+    }
+
+    pub fn toggle_ignored(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(ask) = &mut self.move_ask else { return };
+        let Some(work) = ask.preview.as_ref().and_then(|p| p.as_ref().ok()).and_then(|p| p.work.as_ref()) else {
+            return;
+        };
+        if path.ends_with('/') || !ask.carry_work || !work.can_carry || !work.ignored_files.iter().any(|p| p == path) {
+            return;
+        }
+        if let Some(i) = ask.allow_ignored.iter().position(|p| p == path) {
+            ask.allow_ignored.remove(i);
+        } else if ask.allow_ignored.len() < 100 {
+            ask.allow_ignored.push(path.to_owned());
+        }
+        cx.notify();
     }
 
     pub fn cancel_move(&mut self, cx: &mut Context<Self>) {
@@ -4756,7 +4816,7 @@ impl AppState {
             return;
         }
         let mode = Some(ask.mode);
-        self.continue_with(&ask.key, &ask.to, None, false, mode, ask.carry_work, ask.request_id, cx);
+        self.continue_with(&ask.key, &ask.to, None, false, mode, ask.carry_work, ask.allow_ignored, ask.request_id, cx);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4767,10 +4827,11 @@ impl AppState {
         when: Option<&'static str>,
         mode: Option<String>,
         carry_work: bool,
+        allow_ignored: Vec<String>,
         request_id: String,
         cx: &mut Context<Self>,
     ) {
-        self.continue_with(key, to, when, false, mode, carry_work, request_id, cx)
+        self.continue_with(key, to, when, false, mode, carry_work, allow_ignored, request_id, cx)
     }
 
     /// The user's answer to a need "trust": yes sends the move again with `trust: true`; no (None) drops it.
@@ -4781,8 +4842,8 @@ impl AppState {
             return;
         }
         match ask.retry {
-            TrustRetry::Continue { key, to, when, mode, carry_work, request_id } => {
-                self.continue_with(&key, &to, when, true, mode, carry_work, request_id, cx)
+            TrustRetry::Continue { key, to, when, mode, carry_work, allow_ignored, request_id } => {
+                self.continue_with(&key, &to, when, true, mode, carry_work, allow_ignored, request_id, cx)
             }
         }
     }
@@ -4796,6 +4857,7 @@ impl AppState {
         trust: bool,
         mode: Option<String>,
         carry_work: bool,
+        allow_ignored: Vec<String>,
         request_id: String,
         cx: &mut Context<Self>,
     ) {
@@ -4815,6 +4877,7 @@ impl AppState {
             mode: mode.clone(),
             preview: false,
             carry_work,
+            allow_ignored: allow_ignored.clone(),
             request_id: Some(request_id.clone()),
         };
         let to_s = to.to_string();
@@ -4839,7 +4902,7 @@ impl AppState {
                         "Move it",
                         message,
                         busy,
-                        BusyRetry::Continue { key, to: to_s, mode, carry_work, request_id },
+                        BusyRetry::Continue { key, to: to_s, mode, carry_work, allow_ignored, request_id },
                         cx,
                     ),
                     Err(CoreError::Trust { folder_shown, declined, .. }) => {
@@ -4847,7 +4910,15 @@ impl AppState {
                             shown: folder_shown,
                             declined,
                             on: dst,
-                            retry: TrustRetry::Continue { key, to: to_s, when, mode, carry_work, request_id },
+                            retry: TrustRetry::Continue {
+                                key,
+                                to: to_s,
+                                when,
+                                mode,
+                                carry_work,
+                                allow_ignored,
+                                request_id,
+                            },
                         });
                     }
                     Err(e) => st.toast(e.to_string(), None, true, cx),
@@ -4855,6 +4926,24 @@ impl AppState {
                 cx.notify();
             },
         );
+    }
+
+    pub(crate) fn finish_retry(&mut self, key: &str, id: &str) {
+        if self.retry_ids.get(key).is_some_and(|entry| entry.1 == id) {
+            self.retry_ids.remove(key);
+        }
+    }
+
+    pub(crate) fn retry_id(&mut self, key: &str, choice: serde_json::Value) -> Option<String> {
+        let saved = self
+            .retry_ids
+            .entry(key.to_string())
+            .or_insert_with(|| (choice.clone(), talk::new_id(), std::time::Instant::now()));
+        if saved.0 != choice || saved.2.elapsed().as_secs() >= 14 * 60 {
+            self.retry_ids.remove(key);
+            return None;
+        }
+        Some(saved.1.clone())
     }
 
     /// v2: restarts a chat with new launch flags, after the same "busy" ask as stop and move when its own work is
@@ -4867,13 +4956,28 @@ impl AppState {
         }
         let (m, sid, label, title) = (s.machine.clone(), s.sid.clone(), s.machine_label.clone(), s.title.clone());
         let key = key.to_string();
-        let b2 = body.clone();
+        let mut b2 = body.clone();
+        let choice = serde_json::json!([body, when]);
+        let Some(id) = self.retry_id(&key, choice) else {
+            self.busy.remove(&busy);
+            let error = "The earlier change may have arrived. Check the chat before trying again.".to_string();
+            cx.emit(AppEvent::ModelRefused { key, error: error.clone(), uncertain: true });
+            self.toast(error, None, true, cx);
+            return;
+        };
+        b2["_request_id"] = id.into();
         cx.notify();
         self.call(
             cx,
             move |core| core.relaunch(&m, &sid, &b2, when),
             move |st, res, cx| {
                 st.busy.remove(&busy);
+                if match &res {
+                    Ok(r) => r.job.is_some() || r.need.as_deref() == Some("terminal"),
+                    Err(e) => !matches!(talk::outcome::<()>(&Err(e.clone())), talk::Outcome::Unsure),
+                } {
+                    st.retry_ids.remove(&key);
+                }
                 match res {
                     Ok(r) if r.need.as_deref() == Some("terminal") => cx.emit(AppEvent::RelaunchCmd {
                         key,
@@ -5056,23 +5160,25 @@ impl AppState {
             Way::Summary => ("fresh", JobKind::Fresh, names::fresh(&topic, names::fresh_n(tag.as_deref()))),
         };
         let busy = format!("{key}:{verb}");
-        self.busy.insert(busy.clone());
+        let receipt = format!("wake:{key}");
+        if !self.busy.insert(busy.clone()) {
+            cx.defer(move |cx| done(Err("This chat is already starting.".into()), cx));
+            return;
+        }
+        let Some(id) = self.retry_id(&receipt, serde_json::json!([verb, told])) else {
+            self.busy.remove(&busy);
+            cx.defer(move |cx| done(Err("The chat may have started. Check the board before trying again.".into()), cx));
+            return;
+        };
         cx.notify();
         self.call(
             cx,
-            move |core| {
-                if told {
-                    return core.start_asleep(&machine, &sid, way);
-                }
-                match core.act(&machine, verb, &sid, None)? {
-                    None => Err(CoreError::Bad(
-                        "The server started the task but didn't return its ID. Check the board before starting it again.".into(),
-                    )),
-                    job => Ok(job),
-                }
-            },
+            move |core| core.start_asleep_as(&machine, &sid, way, told, &id),
             move |st, res, cx| {
                 st.busy.remove(&busy);
+                if !matches!(talk::outcome(&res), talk::Outcome::Unsure) {
+                    st.retry_ids.remove(&receipt);
+                }
                 if let Ok(Some(jid)) = &res {
                     st.start_job(jid, kind, Some(key), &label, &label, Some(title), Some(name), cx);
                 }
@@ -5255,8 +5361,8 @@ impl AppState {
         {
             cx.show_system_notification(SystemNotification {
                 tag: format!("job:{jid}").into(),
-                title: head.into(),
-                body: body.into(),
+                title: self.notification_text(&head, "Switchboard").into(),
+                body: self.notification_text(&body, "Check the task on the board.").into(),
                 actions: vec![],
             });
         }
@@ -5704,6 +5810,38 @@ mod list_tests {
     }
 
     #[gpui::test]
+    fn only_the_same_relaunch_can_reuse_the_receipt(cx: &mut TestAppContext) {
+        let app = cx.update(init_for_test);
+        app.update(cx, |s, _| {
+            let id = s.retry_id("a", serde_json::json!("one")).unwrap();
+            assert_eq!(s.retry_id("a", serde_json::json!("one")).unwrap(), id);
+            assert!(s.retry_id("a", serde_json::json!("two")).is_none());
+            assert_ne!(s.retry_id("a", serde_json::json!("two")).unwrap(), id);
+            let choice = serde_json::json!(["fresh", true]);
+            let prep = s.retry_id("prep:desk", choice.clone()).unwrap();
+            s.finish_retry("prep:desk", "stale");
+            assert_eq!(s.retry_id("prep:desk", choice.clone()).unwrap(), prep);
+            s.finish_retry("prep:desk", &prep);
+            assert_ne!(s.retry_id("prep:desk", choice.clone()).unwrap(), prep);
+            let wake = s.retry_id("wake:a", choice.clone()).unwrap();
+            assert_eq!(s.retry_id("wake:a", choice.clone()).unwrap(), wake);
+            s.retry_ids.get_mut("wake:a").unwrap().2 -= std::time::Duration::from_secs(900);
+            assert!(s.retry_id("wake:a", choice).is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn hidden_notifications_never_use_chat_text(cx: &mut TestAppContext) {
+        let app = cx.update(init_for_test);
+        app.update(cx, |s, _| {
+            for hide in [true, false] {
+                s.prefs = Some(sb_core::api::ApiPrefs { hide_alert_text: Some(hide), ..Default::default() });
+                assert_eq!(s.notification_text("draft", "hidden"), if hide { "hidden" } else { "draft" });
+            }
+        });
+    }
+
+    #[gpui::test]
     fn questions_come_from_the_server_only_while_it_lists_them(cx: &mut TestAppContext) {
         let app = cx.update(init_for_test);
         app.update(cx, |s, cx| {
@@ -5789,6 +5927,7 @@ mod list_tests {
                 preview: None,
                 mode: "summary".into(),
                 carry_work: false,
+                allow_ignored: Vec::new(),
                 request_id: "move-req-1234".into(),
             };
             assert!(!ask.accepts("earlier-dialog"));
@@ -5816,13 +5955,17 @@ mod list_tests {
                     {"mode": "summary", "title": "Send a summary", "detail": "x", "available": true},
                     {"mode": "whole", "title": "Send the whole chat", "detail": "x", "available": true}
                 ],
-                "work": {"supported": true, "can_carry": true, "dirty": true, "counts": {"staged": 1, "unstaged": 1, "untracked": 0}}
+                "work": {"supported": true, "can_carry": true, "dirty": true, "included_ignored": ["auto.cache"], "ignored_files": ["local.cache"], "counts": {"staged": 1, "unstaged": 1, "untracked": 0}}
             })).unwrap();
             s.move_ask.as_mut().unwrap().preview = Some(Ok(ready));
             assert!(s.move_ask.as_ref().unwrap().can_send());
             s.toggle_move_work(cx);
             assert!(s.move_ask.as_ref().unwrap().carry_work, "carry_work toggles on when preview allows it");
+            s.toggle_ignored("other", cx);
+            s.toggle_ignored("local.cache", cx);
+            assert_eq!(s.move_ask.as_ref().unwrap().allow_ignored, ["auto.cache", "local.cache"]);
             s.toggle_move_work(cx);
+            assert!(s.move_ask.as_ref().unwrap().allow_ignored.is_empty());
             assert!(!s.move_ask.as_ref().unwrap().carry_work);
             s.move_ask.as_mut().unwrap().preview = Some(Err("older server".into()));
             assert!(s.move_ask.as_ref().unwrap().can_send());

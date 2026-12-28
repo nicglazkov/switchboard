@@ -1179,7 +1179,7 @@ impl BoardView {
 
     /// The account the focused chat runs on: the shown terminal's chat, else the selected one. None on the board
     /// with nothing selected (the default account stands in).
-    pub fn focus_account(&self, c: &Ctx) -> Option<String> {
+    pub fn focus_account(&self, c: &Ctx, groups: &[sb_core::accounts::UsageGroup]) -> Option<String> {
         let key = self
             .tab
             .checked_sub(1)
@@ -1193,6 +1193,12 @@ impl BoardView {
             None if s.agent.as_deref() == Some("codex") && s.account.is_some() => {
                 format!("{}:{}", sb_core::accounts::account_of(s), s.machine)
             }
+            None if sb_core::accounts::account_of(s) == sb_core::accounts::DEFAULT_ID => {
+                let group = groups.iter().find(|g| {
+                    g.row.id == sb_core::accounts::DEFAULT_ID && g.row.machines.iter().any(|m| m.machine == s.machine)
+                })?;
+                sb_core::accounts::usage_key(&group.row)
+            }
             None => sb_core::accounts::account_of(s).to_string(),
         })
     }
@@ -1203,8 +1209,9 @@ impl BoardView {
         use crate::acct_ui as au;
         use sb_core::accounts::{self as ac, ChipBody, WinKind};
         let t = c.t;
-        let focus = self.focus_account(c);
-        let accts = ac::usage_list(&c.app.usage_groups(), focus.as_deref());
+        let groups = c.app.usage_groups();
+        let focus = self.focus_account(c, &groups);
+        let accts = ac::usage_list(&groups, focus.as_deref());
         let multiple = |agent| accts.iter().filter(|a| a.agent == agent).count() > 1;
         let Some(chip) = ac::chip(&accts, focus.as_deref(), c.now) else { return div().into_any_element() };
         let w = self.win_w;

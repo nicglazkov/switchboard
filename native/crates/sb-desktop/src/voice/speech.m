@@ -148,6 +148,12 @@ static SBLocalVoice *delegate;
     [speaker speakUtterance:line];
 }
 
+- (void)speechSynthesizer:(AVSpeechSynthesizer *)s didCancelSpeechUtterance:(AVSpeechUtterance *)u {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (s == speaker) [SBLocalVoice finish:@"EPlayback stopped. Press Talk to start again."];
+    });
+}
+
 - (void)speechSynthesizer:(AVSpeechSynthesizer *)s didFinishSpeechUtterance:(AVSpeechUtterance *)u {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (s == speaker) [SBLocalVoice finish:@"D"];

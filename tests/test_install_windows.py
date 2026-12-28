@@ -11,7 +11,14 @@ ROOT = Path(__file__).resolve().parents[1]
 INSTALL = ROOT / 'scripts' / 'install'
 PWSH = os.environ.get('SB_TEST_PWSH') or shutil.which('pwsh')
 
-SERVER = '''import http.server, os, socket
+SERVER = '''import http.server, os, socket, runpy, threading
+alive = runpy.run_path(%r)['_pid_alive']
+owner = %d
+def watch_owner():
+    while alive(owner):
+        threading.Event().wait(1)
+    os._exit(0)
+threading.Thread(target=watch_owner, daemon=True).start()
 socket.getfqdn = lambda *a: ""  # (http.server looks up a name before it listens, which can take long)
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -21,7 +28,7 @@ class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 http.server.HTTPServer(('127.0.0.1', int(os.environ['SWITCHBOARD_PORT'])), H).serve_forever()
-'''
+''' % (str(ROOT / 'agent' / 'sb.py'), os.getpid())
 BAD = 'raise SystemExit(3)\n'
 
 # `powershell -NoProfile -ExecutionPolicy Bypass -File <switchboard.ps1> <verb>`
@@ -177,10 +184,10 @@ class Windows(unittest.TestCase):
             (d / 'python' / 'SHA256SUMS').write_text(f'{hashlib.sha256(arc.read_bytes()).hexdigest()}  {arc.name}\n')
         return d
 
-    def install(self, kit, *args, **env):
+    def install(self, kit, *args, link=False, **env):
         for f in (self.log, Path(f'{self.log}.once')):
             f.unlink(missing_ok=True)
-        r = subprocess.run([PWSH, '-NoProfile', '-File', str(kit / 'scripts/install/install-server.ps1'), '-NoSetup', '-NoLink', *args],
+        r = subprocess.run([PWSH, '-NoProfile', '-File', str(kit / 'scripts/install/install-server.ps1'), '-NoSetup', *([] if link else ['-NoLink']), *args],
                            env={k: v for k, v in dict(self.env, **env).items() if v is not None}, cwd=str(self.tmp),
                            stdin=subprocess.DEVNULL, capture_output=True, timeout=180)
         return r.returncode, re.sub(r'\x1b\[[0-9;]*m', '', (r.stdout + r.stderr).decode('utf-8', 'replace'))
@@ -527,6 +534,15 @@ class Again(Windows):
         self.assertEqual(code, 0, out)
         self.assertEqual(self.answer(), '2.0.0')
         self.assertIn(f'SWITCHBOARD_HUB_LISTEN=0.0.0.0:{was[2]}', (self.base / 'SwitchboardHub.vbs').read_text('utf-16'))
+
+    def test_new_home_enables_keys_once_without_an_offer(self):
+        for version in ('1.0.0', '2.0.0'):
+            kit = self.kit(version)
+            (kit / 'server' / 'keys.py').write_text("print('off')\n")
+            code, out = self.install(kit, link=True)
+            self.assertEqual(code, 0, out)
+            self.assertEqual('ctl keys' in self.calls(), version == '1.0.0')
+            self.assertNotIn('ctl code', self.calls())
 
     def test_keys_only_is_not_opened(self):
         kit = self.kit('1.0.0')

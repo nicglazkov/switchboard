@@ -295,6 +295,11 @@ class GuardTest(Base):
 class FolderTest(Base):
     def asked(self, folder='proj', **kw):
         r = self.rpc('start', agent=ME, folder=folder, prompt='x', **kw)
+        if r.get('job'):
+            sid = self.ok('job', id=r['job'])['sid']
+            self.sids.append(sid)
+            until(lambda: 'text: You wrote: x' in self.lines(sid), 'the folder check chat replies', 30)
+            self.quiet(sid)
         return r.get('need') and (r['need'], r.get('own'))
 
     def test_it_asks_first_and_again_after_a_change(self):
@@ -304,6 +309,7 @@ class FolderTest(Base):
         self.assertIn(self.sb.COP_RUNS, r['error'])
         self.assertEqual(self.got('initialize'), [])
         sid = self.begin(trust=True)
+        until(lambda: 'text: You wrote: hello' in self.lines(sid), 'the first reply', 30)
         self.quiet(sid)
         self.assertEqual(self.lines(sid)[-1], 'text: You wrote: hello')
         self.assertIsNone(self.asked())

@@ -12,6 +12,7 @@ import re
 import threading
 
 import durable
+import workspace
 
 PLAN_HASH_RE = re.compile(r'[0-9a-f]{64}')
 PREP_FEATURE = 'project_prep'
@@ -71,9 +72,13 @@ class Prep:
         here = next((c for c in copies if c['machine'] == machine), None)
         if here:
             return here['folder'], None
-        for c in copies:
-            if self._has_feature(c['machine']):
+        available = [c for c in copies if self._has_feature(c['machine'])]
+        for c in available:
+            if all({'workspace_snap', 'prep_copy'}.issubset(self._state(name).get('features') or ())
+                   for name in (machine, c['machine'])):
                 return '', {'machine': c['machine'], 'label': self._label(c['machine']), 'folder': c['folder']}
+        if available:
+            raise self.HttpError(409, 'Update Switchboard on both computers before copying this project.')
         return '', None
 
     def get(self, query):
@@ -143,10 +148,16 @@ class Prep:
         if not isinstance(res, dict) or not res.get('ok'):
             raise self.HttpError(502, (res or {}).get('error') or f'Could not inspect {inspect_folder} on {label}.')
 
+        if copy_src:
+            probe = self.app._call(inspect_machine, {'verb': 'ws_probe', 'folder': inspect_folder}, timeout=30)
+            try:
+                copy_src['included_ignored'] = workspace.reviewed_files(probe)
+            except ValueError as e:
+                raise self.HttpError(409, str(e)) from e
         plan_hash = res.get('plan_hash') or ''
         ready = bool(res.get('ready')) if not copy_src else False
         ready_at = res.get('ready_at') if not copy_src else None
-        if not copy_src and plan_hash:
+        if not copy_src and plan_hash and 'ready' not in res:
             with self.lock:
                 self.mem.open()
                 kept = self.ready_map.get(self._ready_key(machine, inspect_folder))
@@ -170,7 +181,7 @@ class Prep:
             'plan_hash': plan_hash,
             'ready': ready,
             'ready_at': ready_at,
-            'needs_approval': (not ready) and bool(steps),
+            'needs_approval': bool(copy_src) or (not ready and bool(steps) and res.get('needs_approval', True)),
             'needs_copy_from': copy_src,
             'scope': 'project',
             'note': 'These commands can run project scripts and change files outside this folder.',
@@ -236,7 +247,7 @@ class Prep:
             if not isinstance(src_f, str) or not src_f.strip():
                 raise self.HttpError(400, 'copy_from.folder is required')
             for name in (src_m, machine):
-                if 'prep_copy' not in (self._state(name).get('features') or ()):
+                if not {'workspace_snap', 'prep_copy'}.issubset(self._state(name).get('features') or ()):
                     raise self.HttpError(409, f'Update Switchboard on {self._label(name)} before copying and preparing.')
             ws = getattr(getattr(self.app, 'feat', None), 'workspace', None)
             if ws is None:
@@ -253,7 +264,8 @@ class Prep:
         try:
             if src_copy is not None:
                 ws, src_m, src_f = src_copy
-                work = ws.transfer(None, src_m, machine, {'folder': src_f}, None)
+                work = ws.transfer(None, src_m, machine, {'folder': src_f, 'review_ignored': True}, None,
+                                   allow_ignored=copy_from.get('included_ignored'))
                 run_folder = work['folder']
             req = {
                 'verb': 'project_prep_run',
@@ -281,7 +293,7 @@ class Prep:
             with self.lock:
                 self._running.discard(rkey)
 
-        if not isinstance(res, dict):
+        if not isinstance(res, dict) or type(res.get('ok')) is not bool:
             if work is not None and src_copy is not None:
                 raise self._kept_folder_error(label, run_folder, work.get('snap_id'))
             raise self.HttpError(502, f'Unexpected reply from {label}.')
@@ -292,31 +304,27 @@ class Prep:
                 'need': 'replan', 'plan': res.get('plan'),
             })
         if not res.get('ok'):
-            results = res.get('results') or []
-            timed_out = any(
-                isinstance(r, dict) and r.get('exit_code') is None and 'timed out' in str(r.get('output') or '').lower()
-                for r in results
-            ) or 'timed out' in str(res.get('error') or '').lower()
+            results = res.get('results') if isinstance(res.get('results'), list) else []
             if work is not None and src_copy is not None:
-                if timed_out:
-                    msg = (
-                        f"{res.get('error') or 'Preparation timed out.'} "
-                        f'The copied folder ({run_folder}) was kept so nothing is removed under a running command. '
-                        f'Check {label} before trying again.'
-                    )
-                    extra = {
-                        'results': results, 'plan_hash': plan_hash, 'kept_folder': run_folder,
-                        **({'snap_id': work.get('snap_id')} if work.get('snap_id') else {}),
-                    }
-                    raise self.HttpError(400, msg, extra)
-                src_copy[0].rollback(machine, work.get('snap_id'))
+                # A failed installer may leave background writers even after a nonzero exit.
+                msg = (
+                    f"{res.get('error') or 'Could not confirm that preparation finished.'} "
+                    f'The copied folder ({run_folder}) was kept so nothing is removed under a running command. '
+                    f'Check {label} before trying again.'
+                )
+                extra = {
+                    'results': results, 'plan_hash': plan_hash, 'kept_folder': run_folder,
+                    **({'snap_id': work.get('snap_id')} if work.get('snap_id') else {}),
+                }
+                raise self.HttpError(400, msg, extra)
             raise self.HttpError(400, res.get('error') or 'Preparation failed.', {
                 'results': results, 'plan_hash': plan_hash,
             })
 
-        ready_at = res.get('ready_at') or self.app.clock()
+        ready = res.get('ready') is True and not any(res.get(k) for k in ('missing_keys', 'missing_tools', 'missing_accounts'))
+        ready_at = (res.get('ready_at') or self.app.clock()) if ready else None
         with self.lock:
-            if self.mem.open():
+            if ready and self.mem.open():
                 self.ready_map[self._ready_key(machine, run_folder)] = {
                     'plan_hash': plan_hash,
                     'at': ready_at,
@@ -327,7 +335,7 @@ class Prep:
             'machine': machine,
             'label': label,
             'folder': run_folder,
-            'ready': True,
+            'ready': ready,
             'ready_at': ready_at,
             'plan_hash': plan_hash,
             'results': res.get('results') or [],

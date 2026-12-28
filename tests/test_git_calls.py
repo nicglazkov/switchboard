@@ -80,7 +80,8 @@ class GitCalls(unittest.TestCase):
             '_wt_default_base', '_wt_status_info', '_wt_commit', 'wt_create', 'wt_base',
             'wt_merge', 'wt_remove', 'wt_bundle', 'wt_fetch',
         })
-        self.assertEqual(users(tree, '_Git'), {'_change_open', '_ws_open', '_git_run', 'ws_apply'})
+        self.assertEqual(users(tree, '_Git'), {'_change_open', '_ws_open', '_git_run', 'ws_apply', '_tidy_snapshots'})
+        self.assertEqual(users(tree, '_tidy_snapshots'), {'ws_apply'})
         self.assertEqual(users(tree, '_change_open'), asked)
         self.assertEqual(users(tree, '_ws_open'), ws_asked)
         for name in asked:

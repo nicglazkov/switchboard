@@ -1045,7 +1045,67 @@ class MasterJobs(checks.Checks):
         return {'ok': True, 'again': False, 'worker': view}
 
     def _tool_message(self, jid, body):
-        raise self.HttpError(409, 'Open the worker chat to send a message. Nothing was sent.')
+        wid, key, text = body.get('worker'), body.get('call_id'), body.get('text')
+        if not isinstance(wid, str) or not isinstance(key, str) or not key.strip() or len(key) > 128:
+            raise self.HttpError(400, 'Supply the worker and a stable call_id for this message.')
+        if not isinstance(text, str) or not text.strip() or len(text) > 20000:
+            raise self.HttpError(400, 'Write a message of up to 20,000 characters.')
+        digest = hashlib.sha256(json.dumps([wid, text]).encode()).hexdigest()
+        with self.lock:
+            j = self._need_job(jid)
+            w = self._need_worker(j, wid)
+            old = j.get('followups', {}).get(key)
+            if old:
+                if old['digest'] != digest:
+                    raise self.HttpError(409, 'That call_id was used for another message.')
+                if not old.get('accepted'):
+                    raise self.HttpError(409, 'The message may have arrived. Check the worker chat.')
+                return {'ok': True, 'again': True, 'worker': self._worker_view(w)}
+            if (j['state'] != 'running' or w['state'] != 'done' or not w.get('sid')
+                    or (w.get('check') or {}).get('status') == 'checking'
+                    or any(q['wid'] == wid and q['state'] in ('queued', 'merging', 'uncertain') for q in j['merge_queue'])):
+                raise self.HttpError(409, 'Wait for an idle worker with no pending check or merge.')
+            machine, sid = w['machine'], w['sid']
+            if 'worker_followup' not in self.app.fleet.state.get(machine, {}).get('features', []):
+                raise self.HttpError(409, 'Update the worker computer before sending a follow-up.')
+            self._refresh_usage(j)
+            reason = self._check_hard_limits(j, self.app.clock()) or self._must_queue(j)
+            if reason or not self._machine_room(j, machine, {})[0]:
+                raise self.HttpError(409, reason or 'The worker computer is unavailable.')
+            # Save the reservation and invalidate review before a reply can be lost.
+            receipt = j.setdefault('followups', {})[key] = {'digest': digest}
+            ticket = os.urandom(6).hex()
+            previous = dict(w)
+            for field in ('check', 'pr_head', 'report_parts', 'done_at'):
+                w.pop(field, None)
+            w.update(state='working', started_at=self.app.clock(), retry_ticket=ticket, report=None,
+                     error=None, note='Check the worker chat to confirm delivery.')
+            try:
+                self._save()
+            except Exception:
+                j['followups'].pop(key)
+                w.clear()
+                w.update(previous)
+                raise
+        try:
+            reply = self.app._call(machine, dict(verb='resume', sid=sid, job=ticket, message=True,
+                                                relaunch=True, check_retry=True, prompt=text))
+        except Exception as e:
+            if isinstance(e, self.HttpError) and not e.maybe_delivered:
+                with self.lock:
+                    if w.get('retry_ticket') == ticket:
+                        w.clear()
+                        w.update(previous)
+                        j['followups'].pop(key)
+                        self._save()
+                raise
+            raise self.HttpError(409, 'The message may have arrived. Check the worker chat.') from None
+        with self.lock:
+            if not isinstance(reply, dict) or reply.get('ok') is not True:
+                raise self.HttpError(409, 'Delivery is unconfirmed. Check the worker chat.')
+            receipt['accepted'] = True
+            self._save()
+            return {'ok': True, 'again': False, 'worker': self._worker_view(w)}
 
     def _tool_read(self, jid, body):
         wid = body.get('worker')

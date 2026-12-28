@@ -57,7 +57,7 @@ added over ssh only. Either way it can't update itself from the app. See
 
 Yes, in one of two ways. A device that connects by address needs a VPN (virtual private network), such as
 Tailscale, on the home computer and on the device. A computer or phone paired with a device key reaches the home
-computer from any network with no VPN. Device keys are off until you turn them on. See
+computer from any network with no VPN. The server installer turns on device keys after a fresh home computer links itself. Updates keep your choice. See
 [Install Switchboard](install.md#away-from-home).
 
 ### Do I have to keep the app open?

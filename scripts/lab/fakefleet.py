@@ -37,7 +37,7 @@ sys.path.insert(0, str(ROOT / 'server'))
 import fleet as fleet_mod  # noqa: E402
 import server as srv  # noqa: E402
 
-D = json.loads(LIVE.read_text())
+D = json.loads(LIVE.read_text(encoding='utf-8'))
 SHIFT = time.time() - D['now']
 TK = {'active', 'mtime', 'updated', 'five_hour_reset', 'seven_day_reset', 'recent'}
 
@@ -545,7 +545,7 @@ if not os.environ.get('LAB_HUB'):
 
 def opened():
     try:
-        return {(x['machine'], x['bg']) for x in json.loads((CTRL / 'open.json').read_text())}
+        return {(x['machine'], x['bg']) for x in json.loads((CTRL / 'open.json').read_text(encoding='utf-8'))}
     except (OSError, ValueError, KeyError, TypeError):
         return set()
 

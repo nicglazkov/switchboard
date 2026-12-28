@@ -1,4 +1,5 @@
 """Tests for getting a computer ready for a project by itself (#226)."""
+import json
 import os
 import shutil
 import stat
@@ -88,6 +89,71 @@ class ProjectPrepTests(unittest.TestCase):
         d = self.claude_dir / name
         d.mkdir(parents=True, exist_ok=True)
         return d
+
+    def test_long_automatic_path_blocks_both_copy_previews(self):
+        machines = {'personal': {}, 'work': {}}
+        state = {k: {'online': True, 'features': ['project_prep', 'prep_copy', 'workspace_snap']} for k in machines}
+        path = 'deep/' * 100 + 'cache'
+        app = FakeApp(machines, state, lambda m, req: (
+            {'ok': True, 'can_snapshot': True, 'included_ignored': [path]} if req['verb'] == 'ws_probe'
+            else {'ok': True, 'steps': [], 'plan_hash': 'a' * 64}),
+                      {'p': [{'machine': 'personal', 'folder': 'app'}]})
+        with self.assertRaisesRegex(FakeHttpError, '500 characters'):
+            prep_mod.Prep(app, self.cfg_dir, FakeHttpError).plan({'machine': 'work', 'project': 'p'})
+        ws = prep_mod.workspace.Workspace(app, self.cfg_dir, FakeHttpError)
+        preview = ws.preview_continue({'machine': 'personal', 'to': 'work', 'folder': 'app',
+                                       'sid': 'a1b2c3d4-0000-4000-8000-000000000001'})
+        self.assertFalse(preview['can_carry'])
+        self.assertIn(path, preview['reason'])
+
+    def test_copy_without_install_still_offers_approval(self):
+        machines = {'personal': {}, 'work': {}}
+        state = {k: {'online': True, 'features': ['project_prep', 'prep_copy', 'workspace_snap']} for k in machines}
+        app = FakeApp(machines, state, lambda m, req: (
+            {'ok': True, 'included_ignored': ['auto.cache']} if req['verb'] == 'ws_probe'
+            else {'ok': True, 'steps': [], 'plan_hash': 'a' * 64}),
+                      {'p': [{'machine': 'personal', 'folder': 'app'}]})
+        plan = prep_mod.Prep(app, self.cfg_dir, FakeHttpError).plan({'machine': 'work', 'project': 'p'})
+        self.assertTrue(plan['needs_approval'])
+        self.assertEqual(plan['needs_copy_from']['included_ignored'], ['auto.cache'])
+
+    def test_jsonc_preserves_command_text_with_trailing_comma_in_string(self):
+        raw = '{"postCreateCommand":["echo","value,]", /* comment */],}'
+        self.assertEqual(json.loads(sb._prep_strip_jsonc(raw))['postCreateCommand'], ['echo', 'value,]'])
+
+    @unittest.skipIf(os.name == 'nt', 'requires local symlinks')
+    def test_setup_through_linked_directory_is_not_offered(self):
+        root = self._proj()
+        (root / '.devcontainer').symlink_to(self._proj('other'), target_is_directory=True)
+        with self.assertRaises(sb.RpcError):
+            sb.project_prep_plan({'folder': 'demo'})
+
+    def test_partial_environment_reports_missing_pip(self):
+        root = self._proj()
+        (root / 'requirements.txt').touch()
+        (root / '.venv').mkdir()
+        self.assertIn(sb._prep_venv_pip(), sb.project_prep_plan({'folder': 'demo'})['missing_tools'])
+
+    def test_missing_key_is_not_cured_by_an_install_stamp(self):
+        root = self._proj()
+        (root / '.env.example').write_text('SB_TEST_ABSENT_KEY=value')
+        request = {'folder': 'demo'}
+        plan = sb.project_prep_plan(request)
+        result = sb.project_prep_run(dict(request, plan_hash=plan['plan_hash'], approved_commands=[]))
+        self.assertFalse(result['ready'])
+        self.assertFalse(sb.project_prep_plan(request)['ready'])
+
+    def test_binary_command_output_does_not_hide_success(self):
+        root = self._proj()
+        (root / '.devcontainer').mkdir()
+        (root / '.devcontainer/devcontainer.json').write_text(json.dumps({
+            'postCreateCommand': [sys.executable, '-c', '__import__("os").write(1, bytes([255]))']
+        }))
+        plan = sb.project_prep_plan({'folder': 'demo'})
+        self.assertTrue(plan['steps'])
+        result = sb.project_prep_run({'folder': 'demo', 'plan_hash': plan['plan_hash'],
+                                      'approved_commands': [s['command'] for s in plan['steps']]})
+        self.assertTrue(result['ok'])
 
     def test_detects_lockfiles_and_env_names_without_values(self):
         d = self._proj('web')
@@ -241,6 +307,7 @@ class ProjectPrepTests(unittest.TestCase):
         self.assertFalse((d / 'prepared.txt').exists())
 
         # Fresh plan + exact approved commands succeeds, masks keys in output, writes 0o600 stamp
+        (d / '.env').write_text('NEW_KEY=provided\n', encoding='utf-8')
         plan2 = sb.project_prep_plan({'folder': 'run-ok'})
         res = sb.project_prep_run({
             'folder': 'run-ok',
@@ -296,6 +363,11 @@ class ProjectPrepTests(unittest.TestCase):
         self.assertTrue(old['ok'])
         self.assertFalse(old['supported'])
 
+        with self.assertRaises(FakeHttpError) as old_copy:
+            srv.get({'machine': ['laptop'], 'project': ['proj-1']})
+        self.assertEqual(old_copy.exception.code, 409)
+        for name in ('studio', 'laptop'):
+            state[name]['features'].extend(['workspace_snap', 'prep_copy'])
         # Missing copy on laptop inspects studio read-only and reports needs_copy_from
         remote_plan = srv.get({'machine': ['laptop'], 'project': ['proj-1']})
         self.assertEqual(remote_plan['needs_copy_from']['machine'], 'studio')
@@ -341,6 +413,9 @@ class ProjectPrepTests(unittest.TestCase):
         again = srv.get({'machine': ['studio'], 'folder': ['srv-proj']})
         self.assertTrue(again['ready'])
         self.assertFalse(again['needs_approval'])
+        # A restored checkout may have the same files but no installed dependencies.
+        (self.sb_home / 'prep' / (plan['plan_hash'] + '.json')).unlink()
+        self.assertFalse(srv.get({'machine': ['studio'], 'folder': ['srv-proj']})['ready'])
 
     def test_copy_and_prepare_in_one_go_requires_approval_and_rolls_back_on_replan(self):
         machines = {'studio': {'name': 'studio', 'label': 'Studio'}, 'laptop': {'name': 'laptop', 'label': 'Laptop'}}
@@ -428,6 +503,8 @@ class ProjectPrepTests(unittest.TestCase):
         def fleet_call(machine, req, timeout=360):
             if mode['kind'] == 'timeout':
                 raise FakeFleetError('Laptop timed out after 360s.', maybe_delivered=True)
+            if mode['kind'] == 'partial_reply':
+                return {'results': []}
             if mode['kind'] == 'bad_reply':
                 return 'not-a-dict'
             if mode['kind'] == 'step_timeout':
@@ -483,6 +560,12 @@ class ProjectPrepTests(unittest.TestCase):
         self.assertIn('kept', str(ctx.exception).lower())
         self.assertEqual(rolled_back, [])
 
+        mode['kind'] = 'partial_reply'
+        with self.assertRaises(FakeHttpError) as ctx:
+            srv.post(req_body, origin='desktop')
+        self.assertEqual(ctx.exception.code, 502)
+        self.assertEqual(rolled_back, [])
+
         # 3. Step timed out on helper (child processes may still run): NEVER roll back
         mode['kind'] = 'step_timeout'
         with self.assertRaises(FakeHttpError) as ctx:
@@ -500,14 +583,15 @@ class ProjectPrepTests(unittest.TestCase):
         self.assertEqual(ctx.exception.extra.get('plan'), {'plan_hash': 'b' * 64})
         self.assertEqual(rolled_back, [('laptop', 's-0123456789ab')])
 
-        # 5. Clean non-zero exit (command already finished): rolls back and surfaces results
+        # 5. A failed installer may have left children. Keep the copy and show results.
         rolled_back.clear()
         mode['kind'] = 'clean_fail'
         with self.assertRaises(FakeHttpError) as ctx:
             srv.post(req_body, origin='desktop')
         self.assertEqual(ctx.exception.code, 400)
         self.assertEqual(ctx.exception.extra['results'][0]['exit_code'], 1)
-        self.assertEqual(rolled_back, [('laptop', 's-0123456789ab')])
+        self.assertIn('kept_folder', ctx.exception.extra)
+        self.assertEqual(rolled_back, [])
 
 
 if __name__ == '__main__':

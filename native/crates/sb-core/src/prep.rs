@@ -24,6 +24,8 @@ pub struct PrepSkipped {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PrepCopySource {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub included_ignored: Vec<String>,
     pub machine: String,
     pub label: String,
     pub folder: String,
@@ -124,7 +126,11 @@ pub struct PrepRunResult {
 impl PrepPlan {
     /// True only when there are reviewed project-scoped steps to run on this computer and it is not already ready.
     pub fn can_approve(&self) -> bool {
-        self.supported && !self.ready && self.needs_approval && !self.steps.is_empty() && self.plan_hash.len() == 64
+        self.supported
+            && !self.ready
+            && self.needs_approval
+            && (!self.steps.is_empty() || self.needs_copy_from.is_some())
+            && self.plan_hash.len() == 64
     }
 
     /// Build an explicit person-approved run request from the exact plan shown on screen,
@@ -190,18 +196,37 @@ mod tests {
     }
 
     #[test]
+    fn copying_without_install_commands_still_needs_approval() {
+        let mut plan = sample_plan(false, true);
+        plan.steps.clear();
+        assert!(!plan.can_approve());
+        plan.needs_copy_from = Some(PrepCopySource {
+            machine: "personal".into(),
+            label: "Personal".into(),
+            folder: "app".into(),
+            included_ignored: vec![],
+        });
+        assert!(plan.approval_request().unwrap().approved_commands.is_empty());
+    }
+
+    #[test]
     fn ready_plan_cannot_run_and_copy_plan_carries_copy_from() {
         let ready = sample_plan(true, false);
         assert!(!ready.can_approve());
         assert!(ready.approval_request().is_none());
 
         let mut needs_copy = sample_plan(false, true);
-        needs_copy.needs_copy_from =
-            Some(PrepCopySource { machine: "laptop".into(), label: "Laptop".into(), folder: "web".into() });
+        needs_copy.needs_copy_from = Some(PrepCopySource {
+            machine: "laptop".into(),
+            label: "Laptop".into(),
+            folder: "web".into(),
+            included_ignored: vec!["auto.cache".into()],
+        });
         assert!(needs_copy.can_approve());
         let req = needs_copy.approval_request().expect("copy-and-prepare should build approval request");
         assert!(req.approved);
         assert_eq!(req.copy_from.as_ref().map(|c| c.machine.as_str()), Some("laptop"));
+        assert_eq!(req.copy_from.as_ref().unwrap().included_ignored, ["auto.cache"]);
         needs_copy.machine = "work".into();
         assert_ne!(needs_copy.approval_request().as_ref(), Some(&req));
         let reply: PrepRunResult = serde_json::from_str(r#"{"ok":true,"folder":"snap:s-0123456789ab"}"#).unwrap();

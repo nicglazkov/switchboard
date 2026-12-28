@@ -2301,6 +2301,8 @@ pub struct ApiPostReply {
 /// GET /api/job/server/<id>
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ApiJob {
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub need: Option<String>,
     #[serde(default)]
     pub ok: Option<bool>,
     /// "queued" | "running" | "done" | "error"

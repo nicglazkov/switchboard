@@ -28,7 +28,8 @@ are not isolated from one another's files. Nested delegation through this tool i
 - Poll `list` for workers and events. Ignore event sequence numbers already seen.
   Use `read` to check a report. A waiting worker appears on the board.
   Use `escalate` for a question that needs attention. Answer directly in the
-  worker chat. Automatic messages and forwarded answers are unavailable.
+  worker chat. Use `message` with a stable `call_id` for a finished, idle worker.
+  Check the worker chat if delivery is uncertain. A follow-up requires a fresh review.
 - Use `stop` or `replace` for an individual worker. Review the saved folder
   before removing it. Switchboard keeps branches and worktrees.
 

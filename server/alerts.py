@@ -81,6 +81,8 @@ class Alerts:
         self._out, self._send_lock = deque(), threading.Lock()
 
     def _take(self, d, status):
+        if d is None and not self.mem.loaded:
+            return
         part = lambda k: {c: dict(r) for c, r in (d.get(k) if d and isinstance(d.get(k), dict) else {}).items() if isinstance(r, dict)}  # noqa: E731
         self.asked, self.open = part('asked'), part('open')
 
@@ -312,6 +314,8 @@ class Alerts:
 
     def view(self):
         """GET /api/alerts"""
+        with self.lock:
+            self.mem.need()
         p = self.app.prefs()
         return {'ok': True, 'now': self.app.clock(), 'alerts': self.listed(), 'quiet': options_mod.quiet_now(p['quiet_hours'], self.app.clock()),
                 'settings': {'notify': p['notify'], 'quiet_hours': p['quiet_hours'], 'hide_alert_text': p['hide_alert_text'],

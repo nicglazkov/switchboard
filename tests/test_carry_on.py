@@ -202,6 +202,8 @@ class CarryOnTest(Base):
         self.assertEqual([i['state'] for i in self.items()], ['waiting'])
         row.update(status='idle', limit_hit=dict(hit, at=T0 + 5, reset=hit['reset'] + 30))
         self.poll()
+        self.poll(hit['reset'] + 61 - self.app.clock())
+        self.assertFalse(self.f.resumed())
         self.assertEqual([i['state'] for i in self.items()], ['waiting'])
         self.poll(2 * HOUR)
         self.assertEqual(self.settle()[0]['state'], 'started')
@@ -406,6 +408,22 @@ class AlwaysTest(Base):
         self.assertIs(self.app.sessions()['prefs']['continue_at_reset'], True)
         self.poll()
         self.assertEqual([(i['chat'], i['by']) for i in self.items()], [(SID, 'auto')])
+
+    def test_cancel_while_auto_checks_the_starter(self):
+        self.f.add(SID)
+        self.app.fleet.poll()
+        self.on()
+        later = self.app.feat.later
+        def resolve(*args, **kw):
+            row, now = args[1], self.app.clock()
+            with later.lock:
+                item = later._put_chat('desk', row, later.carry.stop_of('desk', row, now), 'you', now)
+                item['state'] = 'cancelled'
+            return 'you'
+        from unittest.mock import patch
+        with patch.object(self.app.feat.started, 'resolve', side_effect=resolve):
+            later._carry_all()
+        self.assertEqual([i['state'] for i in self.items()], ['cancelled'])
 
     def test_one_that_was_cancelled_stays_cancelled_for_that_stop(self):
         self.f.add(SID)

@@ -203,6 +203,7 @@ pub struct ModelSwitch {
     looks: u64,
     /// Pages that were left, by chat. Nothing typed is lost to Escape, Back or a closed panel.
     drafts: HashMap<(String, Kind), Draft>,
+    pending: HashMap<String, ((String, Kind), Draft)>,
     /// The page a chat's panel was closed on. It opens there again.
     last: HashMap<String, Kind>,
     /// The chat whose own model is being changed from here.
@@ -235,6 +236,22 @@ impl ModelSwitch {
                     && this.on_list()
                 {
                     this.waiting_job = this.app.read(cx).job_for(key).map(|j| j.id.clone());
+                    cx.notify();
+                }
+                if let AppEvent::JobDone { id, .. } = ev {
+                    this.pending.remove(id);
+                }
+                if let AppEvent::JobFailed { id, error } = ev
+                    && let Some((page, mut draft)) = this.pending.remove(id)
+                    && this.app.read(cx).jobs.iter().any(|j| j.id == *id && j.need.is_some())
+                    && !this.drafts.contains_key(&page)
+                    && !(this.open && this.key.as_ref() == Some(&page.0) && this.kind() == Some(page.1))
+                {
+                    // Recheck the question on the next press. Never carry a previous yes or stop.
+                    draft.press = Press::new();
+                    draft.press.error = Some(error.clone());
+                    this.last.insert(page.0.clone(), page.1);
+                    this.drafts.insert(page, draft);
                     cx.notify();
                 }
                 if let AppEvent::JobFailed { id, error } = ev
@@ -304,6 +321,7 @@ impl ModelSwitch {
             press: Press::new(),
             looks: 0,
             drafts: HashMap::new(),
+            pending: HashMap::new(),
             last: HashMap::new(),
             relaunched: None,
             waiting_job: None,
@@ -584,6 +602,11 @@ impl ModelSwitch {
         if self.press.sending {
             return;
         }
+        if g.same && m.id.is_empty() {
+            self.press.error = Some("The model list is unavailable. Reopen this panel to try again.".into());
+            cx.notify();
+            return;
+        }
         if self.session(cx).is_some_and(|s| g.is_on(m, s)) {
             return self.close(window, cx);
         }
@@ -594,10 +617,6 @@ impl ModelSwitch {
         }
         if !g.same {
             return self.hand(g, m, window, cx);
-        }
-        // "Default", because its list didn't come: the chat keeps the model it has
-        if m.id.is_empty() {
-            return self.close(window, cx);
         }
         if !g.agent.is_acp()
             && !self.press.now
@@ -929,6 +948,20 @@ impl ModelSwitch {
                 once,
                 move |res, app, cx| {
                     let went = res.as_ref().map(|_| ()).map_err(|e| e.clone());
+                    if let Ok(Some(job)) = &res {
+                        let _ = me.update(cx, |s, cx| {
+                            let page = (key.clone(), kind);
+                            if s.press.once == id && s.key.as_ref() == Some(&key) && s.kind() == Some(kind) {
+                                s.keep(cx);
+                                s.press.once = id.clone();
+                            }
+                            if s.drafts.get(&page).is_some_and(|d| d.press.once == id)
+                                && let Some(draft) = s.drafts.remove(&page)
+                            {
+                                s.pending.insert(job.clone(), (page, draft));
+                            }
+                        });
+                    }
                     let at = answered(&me, win, (key.clone(), kind), &id, went, cx);
                     app.update(cx, |a, cx| match res {
                         Ok(Some(job)) => a.handed_over(job, key, machine, label, title, talks, at == Landed::Here, cx),
@@ -1631,8 +1664,15 @@ impl ModelSwitch {
         });
         let line = || div().h(px(1.)).mx(px(8.)).bg(t.line);
         let head = div().p(px(8.)).pb_0().flex().flex_col().children(ties).child(current).child(line().mt(px(6.)));
-        let foot = have.is_some() || sub.is_some();
-        let foot = foot.then(|| div().px(px(8.)).pb(px(8.)).child(line().mb(px(8.))).children(have).children(sub));
+        let upgrade = (sub.is_none() && self.session(cx).is_some_and(|s| s.parent.is_none())).then(|| {
+            ui::wrap("Update Switchboard on this computer and at home to start sub-chats.")
+                .text_size(px(12.))
+                .text_color(t.dim)
+        });
+        let foot = have.is_some() || sub.is_some() || upgrade.is_some();
+        let foot = foot.then(|| {
+            div().px(px(8.)).pb(px(8.)).child(line().mb(px(8.))).children(have).children(sub).children(upgrade)
+        });
         (head, rows, foot)
     }
 
@@ -2948,6 +2988,50 @@ mod tests {
     }
 
     #[gpui::test]
+    fn an_unavailable_default_stays_open(cx: &mut gpui::TestAppContext) {
+        let w = open(serde_json::json!({}), cx);
+        w.update(cx, |s, window, cx| {
+            let g = s.groups(cx).into_iter().find(|g| g.same).unwrap();
+            let mut m = g.models[0].clone();
+            m.id.clear();
+            s.pick(&g, &m, window, cx);
+            assert!(s.open && s.press.error.is_some() && !s.press.sending);
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_job_question_brings_back_the_note_without_consent(cx: &mut gpui::TestAppContext) {
+        let w = open(serde_json::json!({}), cx);
+        let app = w
+            .update(cx, |s, window, cx| {
+                to_codex(s, window, cx);
+                typed(s, "Finish the parser", window, cx);
+                s.press.now = true;
+                s.press.trust = Some(("Work".into(), None));
+                let page = (s.key.clone().unwrap(), s.kind().unwrap());
+                s.close(window, cx);
+                let draft = s.drafts.remove(&page).unwrap();
+                s.pending.insert("job".into(), (page, draft));
+                s.app.clone()
+            })
+            .unwrap();
+        app.update(cx, |a, cx| {
+            let mut job = sb_core::Job::new("job", sb_core::JobKind::Switch, None, "", "", None, None, 0.);
+            job.need = Some("trust".into());
+            a.jobs.push(job);
+            cx.emit(AppEvent::JobFailed { id: "job".into(), error: "Check the folder.".into() });
+        });
+        cx.run_until_parked();
+        w.update(cx, |s, window, cx| {
+            s.show(window, cx);
+            assert_eq!(s.said(cx), "Finish the parser");
+            assert!(!s.press.now && s.press.trust.is_none() && !s.press.sending);
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
     fn the_panel_keeps_the_reason_for_a_failed_change(cx: &mut gpui::TestAppContext) {
         let w = open(serde_json::json!({}), cx);
         let app = w
@@ -2997,7 +3081,12 @@ mod tests {
         let w = open(serde_json::json!({}), cx);
         w.update(cx, |s, _, cx| {
             assert!(s.takes_subs(cx));
-            s.app.update(cx, |a, _| a.snap.features.clear());
+            let old = s.app.update(cx, |a, _| std::mem::take(&mut a.snap.machines[0].features));
+            assert!(!s.takes_subs(cx), "an older helper cannot start a sub-chat");
+            s.app.update(cx, |a, _| {
+                a.snap.machines[0].features = old;
+                a.snap.features.clear();
+            });
             assert!(!s.takes_subs(cx), "an older server would start a plain chat");
         })
         .unwrap();

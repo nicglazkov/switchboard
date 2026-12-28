@@ -98,18 +98,30 @@ impl PrepModal {
     }
 
     fn approve_and_run(&mut self, cx: &mut Context<Self>) {
-        if self.running {
+        if self.running || self.error.is_some() {
             return;
         }
         let Some(req) = self.plan.as_ref().and_then(|p| p.approval_request()) else {
             return;
         };
+        let app = self.app.clone();
+        let key = format!("prep:{:?}", (&req.machine, &req.folder));
+        let Some(id) = app.update(cx, |a, _| a.retry_id(&key, serde_json::json!(req))) else {
+            self.error = Some("A previous setup may have run. Check the destination before approving again.".into());
+            cx.notify();
+            return;
+        };
         self.running = true;
+        self.run_result = None;
         self.error = None;
         cx.notify();
         let core = self.app.read(cx).core.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx.background_executor().spawn(async move { core.prep_run(&req) }).await;
+            let receipt = id.clone();
+            let res = cx.background_executor().spawn(async move { core.prep_run(&req, &receipt) }).await;
+            if !matches!(sb_core::talk::outcome(&res), sb_core::talk::Outcome::Unsure) {
+                app.update(cx, |a, _| a.finish_retry(&key, &id));
+            }
             let _ = this.update(cx, |me, cx| {
                 me.running = false;
                 match res {
@@ -121,7 +133,10 @@ impl PrepModal {
                                 p.needs_copy_from = None;
                             }
                             p.ready = out.ready;
-                            p.needs_approval = !out.ready;
+                            p.needs_approval = false;
+                            p.missing_keys = out.missing_keys.clone();
+                            p.missing_tools = out.missing_tools.clone();
+                            p.missing_accounts = out.missing_accounts.clone();
                         }
                         me.run_result = Some(out);
                         me.error = None;
@@ -142,13 +157,28 @@ impl PrepModal {
         if !plan.supported {
             return body.child(ui::wrap(plan.note.clone()).text_size(px(13.)).text_color(t.dim)).into_any_element();
         }
+        let state = prep_state(
+            self.running,
+            plan.needs_copy_from.is_some(),
+            self.error.is_some(),
+            plan.ready,
+            self.run_result.is_some(),
+        );
+        let mut destination = if plan.label.is_empty() { self.machine.clone() } else { plan.label.clone() };
+        if !plan.folder.is_empty() {
+            destination.push_str(&format!(" ({})", plan.folder));
+        }
+        body = body.child(ui::wrap(format!("{state}: {destination}")).text_size(px(13.)).text_color(t.ink));
         if let Some(src) = &plan.needs_copy_from {
             body = body.child(div().p(px(10.)).rounded(px(8.)).bg(well).text_size(px(12.5)).text_color(t.ink).child(
                 format!(
-                    "This project is not on {} yet. Inspected {} ({}) read-only.",
+                    "Copy to {} from {} ({}). The source was checked without changing it.",
                     plan.label, src.label, src.folder
                 ),
             ));
+            if !src.included_ignored.is_empty() {
+                body = body.child(ui::wrap(format!("Ignored files included when copying: {:?}", src.included_ignored)));
+            }
         }
         if plan.ready {
             body = body.child(
@@ -258,19 +288,22 @@ impl PrepModal {
             body = body.child(rbox);
         }
 
-        let can_approve = plan.can_approve() && !self.running;
+        let can_approve = plan.can_approve() && !self.running && self.error.is_none();
         let mut actions = div().pt(px(6.)).flex().flex_wrap().items_center().justify_end().gap(px(8.));
-        actions = actions.child(ui::ghost(t, "prep-refresh", Some("Refresh"), None).on_click(cx.listener(
-            |this, _: &ClickEvent, _, cx| {
-                if !this.running {
-                    this.load(cx);
-                }
-            },
-        )));
-        if plan.can_approve() {
+        actions = actions.child(
+            ui::ghost(t, "prep-refresh", Some(if self.error.is_some() { "Check again" } else { "Refresh" }), None)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if !this.running {
+                        this.load(cx);
+                    }
+                })),
+        );
+        if plan.can_approve() && self.error.is_none() {
             let reviewed = plan.approval_request();
             let approve_label = if self.running {
                 "Preparing..."
+            } else if plan.needs_copy_from.is_some() && plan.steps.is_empty() {
+                "Approve and copy"
             } else if plan.needs_copy_from.is_some() {
                 "Approve, copy, and run"
             } else {
@@ -295,6 +328,42 @@ impl PrepModal {
     }
 }
 
+fn prep_state(running: bool, copy: bool, error: bool, ready: bool, attempted: bool) -> &'static str {
+    if running {
+        if copy { "Copying and preparing" } else { "Preparing" }
+    } else if error {
+        "Could not confirm setup. Check again before retrying"
+    } else if ready {
+        "Ready"
+    } else if attempted {
+        "Setup incomplete"
+    } else {
+        "Review setup"
+    }
+}
+
+#[test]
+fn copy_progress_waits_for_confirmation() {
+    assert_eq!(prep_state(true, true, false, false, false), "Copying and preparing");
+    assert!(prep_state(false, true, true, false, false).contains("Check again"));
+    assert_eq!(prep_state(false, false, false, false, true), "Setup incomplete");
+    assert_eq!(prep_state(false, false, false, true, true), "Ready");
+}
+
+fn prep_supported(features: &[String], first_copy: bool) -> bool {
+    features.iter().any(|f| f == "project_prep")
+        && (!first_copy || ["workspace_snap", "prep_copy"].iter().all(|w| features.iter().any(|f| f == w)))
+}
+
+#[test]
+fn a_first_copy_needs_both_capabilities() {
+    assert!(!prep_supported(&[], false));
+    assert!(prep_supported(&["project_prep".into()], false));
+    assert!(!prep_supported(&["project_prep".into()], true));
+    assert!(!prep_supported(&["project_prep".into(), "workspace_snap".into()], true));
+    assert!(prep_supported(&["project_prep".into(), "workspace_snap".into(), "prep_copy".into()], true));
+}
+
 impl Render for PrepModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::get(cx);
@@ -302,16 +371,11 @@ impl Render for PrepModal {
         let (label, copies, other_targets) = {
             let snap = &self.app.read(cx).snap;
             let copies = snap.project_copies(self.project.as_deref(), &self.machine, &self.folder);
-            let others: Vec<(String, String)> = if self.project.is_some() {
+            let others: Vec<(String, String, bool)> = if self.project.is_some() {
                 snap.machines
                     .iter()
-                    .filter(|m| {
-                        !m.is_offline()
-                            && m.features.iter().any(|f| f == "project_prep")
-                            && m.features.iter().any(|f| f == "workspace_snap")
-                            && !copies.iter().any(|c| c.machine == m.name)
-                    })
-                    .map(|m| (m.name.clone(), m.label.clone()))
+                    .filter(|m| !m.is_offline() && !copies.iter().any(|c| c.machine == m.name))
+                    .map(|m| (m.name.clone(), m.label.clone(), prep_supported(&m.features, true)))
                     .collect()
             } else {
                 Vec::new()
@@ -353,6 +417,18 @@ impl Render for PrepModal {
                 let selected = cp.machine == self.machine && cp.folder == self.folder;
                 let cm = cp.machine.clone();
                 let cf = cp.folder.clone();
+                let state = self.app.read(cx).snap.machine(&cm);
+                let why = match state {
+                    Some(m) if !m.is_offline() && !prep_supported(&m.features, false) => {
+                        Some("Update Switchboard to prepare this copy")
+                    }
+                    Some(m) if !m.is_offline() => None,
+                    _ => Some("Offline"),
+                };
+                if let Some(why) = why {
+                    row = row.child(ui::wrap(format!("{}: {why}", cp.label)).text_size(px(12.)).text_color(t.dim));
+                    continue;
+                }
                 let caption = format!("{}: {}", cp.label, cp.folder);
                 row = row.child(
                     ui::ghost(&t, SharedString::from(format!("prep-copy-{i}")), None, None)
@@ -375,7 +451,15 @@ impl Render for PrepModal {
         }
         if !other_targets.is_empty() {
             let mut row = div().flex().flex_wrap().items_center().gap(px(6.));
-            for (i, (om, olabel)) in other_targets.into_iter().enumerate() {
+            for (i, (om, olabel, supported)) in other_targets.into_iter().enumerate() {
+                if !supported {
+                    row = row.child(
+                        ui::wrap(format!("{olabel}: Update Switchboard to copy here"))
+                            .text_size(px(12.))
+                            .text_color(t.dim),
+                    );
+                    continue;
+                }
                 let selected = om == self.machine && self.folder.is_empty();
                 row = row.child(
                     ui::ghost(&t, SharedString::from(format!("prep-other-{i}")), None, None)

@@ -12,7 +12,7 @@ def server_url():
     if os.environ.get('SB_SERVER_URL'):
         return os.environ['SB_SERVER_URL']
     f = Path(os.environ.get('SWITCHBOARD_BUILD_HOSTS') or Path.home() / '.config/switchboard/build-hosts.env')
-    for line in f.read_text().splitlines() if f.is_file() else []:
+    for line in f.read_text(encoding='utf-8').splitlines() if f.is_file() else []:
         k, _, v = line.strip().partition('=')
         if k == 'SB_SERVER_URL' and v:
             return v.strip('\'"')

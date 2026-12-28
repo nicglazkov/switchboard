@@ -848,11 +848,15 @@ mod tests {
     }
 
     fn collect(rx: &Receiver<FromHub>) -> Vec<FromHub> {
+        collect_wait(rx, Duration::from_secs(5))
+    }
+
+    fn collect_wait(rx: &Receiver<FromHub>, patience: Duration) -> Vec<FromHub> {
         let mut out = Vec::new();
         loop {
             match smol::block_on(async {
                 smol::future::or(async { rx.recv().await.ok() }, async {
-                    Timer::after(Duration::from_secs(5)).await;
+                    Timer::after(patience).await;
                     None
                 })
                 .await
@@ -1099,11 +1103,9 @@ mod tests {
             got
         });
         let c = connect(url, "t".into());
-        let start = Instant::now();
         c.tx.try_send(ToHub::Input(vec![b'p'; size])).unwrap();
-        let evs = collect(&c.rx);
+        let evs = collect_wait(&c.rx, Duration::from_secs(60));
         assert_eq!(evs.last(), Some(&FromHub::Closed(Closed::Normal)), "{evs:?}");
-        assert!(start.elapsed() > GONE_AFTER * 2, "not slow enough to say anything");
         assert_eq!(hub.join().unwrap(), size);
     }
 

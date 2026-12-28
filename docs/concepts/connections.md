@@ -7,7 +7,7 @@ description: With device keys, two computers connect directly when they can and 
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
 !!! note ""
-    Device keys are off until you turn them on.
+    The server installer turns on device keys after a fresh home computer links itself. Updates keep your choice.
 
 This page explains how your computers reach each other once device keys are on, what a relay can see, and the
 setting that decides how devices may connect. A device key is the secret that identifies one device. See

@@ -171,11 +171,18 @@ class KilledInstallerTest(scripts.Scripts):
             version = share / 'app' / 'VERSION'
             here = version.read_text().strip() if version.is_file() else 'no app folder'
             if mode == 'plain':
-                time.sleep(0.3)  # (a part just started says so itself)
-                said = [(run / 'server').read_text()]
-                parts = self.parts(home)  # (a stand-in is a script: what it has just started looks like it for a moment)
-                lines = [line for parent, line in parts.values() if parent not in parts]
-                counts = [sum(w in line for line in lines) for w in self.WHAT]
+                end = time.monotonic() + 10
+                while True:
+                    try:
+                        said = [(run / 'server').read_text(encoding='utf-8')]
+                    except OSError:
+                        said = []
+                    parts = self.parts(home)
+                    lines = [line for parent, line in parts.values() if parent not in parts]
+                    counts = [sum(w in line for line in lines) for w in self.WHAT]
+                    if (counts == [1, 1, 1] and said == ['up ' + here.split()[0]]) or time.monotonic() >= end:
+                        break
+                    time.sleep(0.05)
                 if counts != [1, 1, 1] or said != ['up ' + here.split()[0]]:
                     wrong.append(f'{counts} run, {said}, and the folder has {here}')
             else:

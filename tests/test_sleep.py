@@ -376,6 +376,23 @@ class WakeTest(unittest.TestCase):
         now = self.ask(app)
         self.assertEqual((now['asleep'], now['offers'], now['job']), (False, [], got[0]['job']))
 
+    def test_whole_after_summary_starts_the_requested_chat(self):
+        app = self.asleep()
+        jid = self.ask(app, how='summary')['job']
+        app.jobs[jid].update(state='done', finished=self.now[0])
+        self.now[0] += 90
+        self.assertTrue(self.ask(app)['asleep'])
+        other = self.ask(app, how='whole')['job']
+        self.assertNotEqual(other, jid)
+        self.assertEqual(app.jobs[other]['kind'], 'resume')
+
+    def test_lost_summary_receipt_after_a_minute(self):
+        app = self.asleep()
+        jid = self.ask(app, how='summary')['job']
+        app.jobs[jid].update(state='done', finished=self.now[0])
+        self.now[0] += 90
+        self.assertEqual(self.ask(app, how='summary')['job'], jid)
+
     def test_a_click_just_after_it_started_is_the_same_start(self):
         app = self.asleep()
         jid = self.ask(app, how='whole')['job']

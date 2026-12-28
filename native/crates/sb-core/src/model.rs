@@ -537,7 +537,7 @@ impl Session {
 
     /// A Claude Code chat: the only kind with a cache, its flags, Switchboard's tools, handoffs and fresh starts.
     pub fn is_claude(&self) -> bool {
-        !self.is_codex() && !self.is_acp()
+        matches!(self.agent.as_deref(), None | Some("") | Some("claude"))
     }
 
     /// A Codex chat: no fresh start, handoff, compact, summary or Continue on.
@@ -2323,8 +2323,12 @@ impl Snapshot {
         self.machines.iter().any(|m| m.acp(agent).is_some())
     }
 
-    /// Fork for one chat: Codex chats need the helper to know `codex fork` too.
+    /// Fork for one chat: obeys per-agent `agent_features` (#173), falling back to legacy `fork`/`codex_fork`
+    /// machine features on older helpers.
     pub fn can_fork_chat(&self, s: &Session) -> bool {
+        if let Some(has) = self.agent_has(s, "fork") {
+            return has;
+        }
         self.can_fork(&s.machine)
             && (!s.is_codex() || self.machine(&s.machine).is_some_and(|m| m.features.iter().any(|f| f == "codex_fork")))
     }
@@ -3235,6 +3239,30 @@ mod tests {
         // New helper with agent_features: obeys each agent's own capability list
         assert!(snap.supports_model_once(snap.session("new:s4").unwrap()));
         assert!(!snap.supports_model_once(snap.session("new:s5").unwrap()));
+    }
+
+    #[test]
+    fn can_fork_chat_and_unknown_agent_follow_agent_features() {
+        let raw: ApiSessions = serde_json::from_str(
+            r#"{"machines": [
+                {"name": "new", "online": true, "features": [],
+                 "agent_features": {
+                    "codex": ["start", "resume", "fork", "terminal"],
+                    "quill": ["start", "resume", "stop", "dismiss", "rename", "transcript"]
+                 },
+                 "sessions": [
+                    {"sid": "cx", "agent": "codex", "status": "idle"},
+                    {"sid": "ql", "agent": "quill", "status": "idle"}
+                ]}
+            ]}"#,
+        )
+        .unwrap();
+        let snap = normalize(&raw, NOW);
+        let cx = snap.session("new:cx").unwrap();
+        let ql = snap.session("new:ql").unwrap();
+        assert!(snap.can_fork_chat(cx), "agent_features advertises fork without legacy codex_fork");
+        assert!(!snap.can_fork_chat(ql), "quill does not advertise fork");
+        assert!(!ql.is_claude(), "unknown agent must not be misclassified as Claude Code");
     }
 
     #[test]

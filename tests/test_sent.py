@@ -799,6 +799,15 @@ class Asked(SentBase):
                 c = self.check()
                 self.assertEqual((c['state'], c['report'], c.get('blocked'), c.get('note')), ('done', 'All done.', None, None))
 
+    def test_blocked_sub_chat_is_not_a_question(self):
+        dispatch = self.app.feat.dispatch
+        dispatch.d[self.id].update(sid=CHILD, sub=True, state='asked', blocked=True, seen_use=self.now[0])
+        r = dispatch.d[self.id]
+        row = {'sid': r['sid'], 'status': 'idle', 'state': 'blocked', 'activity': 'needs'}
+        dispatch.surface([{'name': r['machine'], 'sessions': [row]}])
+        self.assertEqual(row['activity'], 'quiet')
+        self.assertNotIn('needs', row)
+
     def test_a_blocked_one_that_is_passed_on(self):
         """The person is told that it stopped, not that its last paragraph is a question."""
         self.f.report = 'Did one of two.\n\n**Left:** the other one.'
@@ -959,6 +968,16 @@ class Note(unittest.TestCase):
     def pick(self, *rows):
         m = {'name': 'desk', 'label': 'Desk', 'online': True, 'sessions': [dict({'stale': False, 'active': 10}, **r) for r in rows]}
         return notes.pick([m], {}, now=100.0)
+
+    def test_no_reply_is_not_a_read_error(self):
+        import senttasks
+        for reply, expected in [({}, 'no new reply'), (ValueError(), "couldn't be read")]:
+            task = mock.Mock(HttpError=ValueError)
+            task.app._call.side_effect = [reply]
+            task._put.side_effect = lambda did, rec, change: change(rec)
+            rec = dict(machine='work', sid=MINE, state='working')
+            senttasks.Sent._ended(task, 'task', rec)
+            self.assertIn(expected, rec['note'])
 
     def test_a_question_in_its_report_is_not_the_persons(self):
         sent = {'sent': {'machine': 'tower'}, 'title': 'Verify the build', 'sid': 'a'}

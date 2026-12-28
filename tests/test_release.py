@@ -42,7 +42,7 @@ PY
 '''
 STUBS = {
     'native/scripts/build-linux.sh': NOTE + r'''
-for f in Switchboard-linux-x86_64 switchboard-node-linux switchboard-hub-linux; do echo "$f ${LEAK:-}" > dist/$f; done
+for f in Switchboard-linux-x86_64 Switchboard-linux-x86_64.deb switchboard-node-linux switchboard-hub-linux; do echo "$f ${LEAK:-}" > dist/$f; done
 printf %s "$SB_BUILD" > dist/Switchboard-linux-x86_64.build
 set -- dist/Switchboard-linux-x86_64.tar.gz x''' + KIT_TAR,
     'native/scripts/build-mac.sh': NOTE + r'''
@@ -417,7 +417,7 @@ class ReleaseTest(unittest.TestCase):
         calls = [c for c in self.called() if not c.startswith(('gh list', 'gh view'))]
         # The page is last, when everything it names is out.
         self.assertEqual([c.split(' build=')[0] for c in calls],
-                         ['pack-server-kit.sh', 'gh create', *['gh upload'] * 17, 'gh publish', 'publish.sh'])
+                         ['pack-server-kit.sh', 'gh create', *['gh upload'] * 18, 'gh publish', 'publish.sh'])
         self.assertEqual(self.pushed(), 2)
         self.assertIn('publish=yes', calls[-1])
         self.assertIn(' win= ', calls[-1])
@@ -611,7 +611,7 @@ class ReleaseTest(unittest.TestCase):
         self.fail.unlink()
         self.release('--real')
         [out] = self.on_github()
-        self.assertEqual((out['draft'], len(out['assets'])), (False, 17))
+        self.assertEqual((out['draft'], len(out['assets'])), (False, 18))
 
     def test_a_late_answer_does_not_hide_a_whole_release(self):
         self.real_settings()
@@ -635,7 +635,7 @@ class ReleaseTest(unittest.TestCase):
         rows[0]['draft'] = True  # what that command does
         (self.tmp / 'gh.json').write_text(json.dumps(rows))
         self.release('--real')
-        self.assertEqual([(r['draft'], len(r['assets'])) for r in self.on_github()], [(False, 17)])
+        self.assertEqual([(r['draft'], len(r['assets'])) for r in self.on_github()], [(False, 18)])
 
     def test_no_answer_and_an_odd_one_from_github_are_said_in_words(self):
         self.real_settings()
@@ -706,8 +706,12 @@ class ReleaseTest(unittest.TestCase):
         self.fail.write_text('wait ' + waits_at)
         waits = self.tmp / 'waits'
         waits.unlink(missing_ok=True)
-        p = subprocess.Popen(self.cmd(*args), env=self.env, cwd=self.tmp, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                             text=True, start_new_session=True)
+        was_hup = signal.signal(signal.SIGHUP, signal.SIG_DFL)
+        try:
+            p = subprocess.Popen(self.cmd(*args), env=self.env, cwd=self.tmp, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                 text=True, start_new_session=True)
+        finally:
+            signal.signal(signal.SIGHUP, was_hup)
         self.addCleanup(lambda: (self.end(p), p.wait(), p.stderr.close()))
         until = time.time() + 90
         while not (waits.exists() and waits.read_text().endswith('\n')):
@@ -870,6 +874,21 @@ class ReleaseTest(unittest.TestCase):
                     mod.verify_mac_zip_signature(str(zp))
             with mock.patch.object(mod.subprocess, 'run', fake_run('Authority=Developer ID Application: Example\nTeamIdentifier=ABCDE12345\n')):
                 mod.verify_mac_zip_signature(str(zp))
+
+
+class PackageGrowthTest(unittest.TestCase):
+    def test_compares_previous_release_and_marks_new_files(self):
+        spec = importlib.util.spec_from_file_location('release_sizes', SCRIPTS / 'release.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work) / 'old-release' / 'out'
+            folder.mkdir(parents=True)
+            (folder / 'parts.json').write_text(json.dumps(dict(version='1.9.0', build='1', practice=False,
+                                                         files=[dict(file='app', size=20)])))
+            rows = mod.package_growth(dict(version='1.10.0', files=[dict(file='app', size=22),
+                                                                   dict(file='kit', size=15)]), work)
+            self.assertEqual(rows[1:], ['app: 22 bytes (+2)', 'kit: 15 bytes (new)'])
 
 
 class KnownLeaksTest(unittest.TestCase):

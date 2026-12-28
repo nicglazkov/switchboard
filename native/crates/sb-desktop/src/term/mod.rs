@@ -2637,6 +2637,10 @@ impl TermTab {
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &ev.keystroke;
         let m = &k.modifiers;
+        // The window owns this key. Never forward it to the agent or hold it for reconnect.
+        if !m.modified() && k.key == crate::voice::shortcut(self.app.read(cx).settings.voice_key.as_deref()).1 {
+            return;
+        }
         if self.colors_open && k.key == "escape" {
             // the scheme under the pointer was only shown: put back the chosen one
             colors::set_preview(None, cx);
@@ -3968,6 +3972,27 @@ impl TermTab {
         }
     }
 
+    pub(crate) fn choose_view(&mut self, key: &str, show: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.key.as_deref() != Some(key) || self.view_choice.as_ref().is_none_or(|(k, _)| k != key) {
+            return;
+        }
+        self.close_colors(cx);
+        if let Some(page) = &self.conversation {
+            page.update(cx, |p, _| p.hide());
+        }
+        self.view_choice = Some((key.to_owned(), show));
+        self.app.update(cx, |a, _| {
+            if show {
+                a.settings.chat_views.insert(key.to_owned());
+            } else {
+                a.settings.chat_views.remove(key);
+            }
+            a.save_settings();
+        });
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
     fn view_buttons(&self, t: &Theme, cx: &Context<Self>) -> Option<AnyElement> {
         let (key, chat) = self.view_choice.as_ref()?;
         if Some(key) != self.key.as_ref() || self.page.is_some() {
@@ -3984,21 +4009,7 @@ impl TermTab {
                     if this.key.as_ref() != Some(&key) || selected {
                         return;
                     }
-                    this.close_colors(cx);
-                    if let Some(page) = &this.conversation {
-                        page.update(cx, |p, _| p.hide());
-                    }
-                    this.view_choice = Some((key.clone(), show));
-                    this.app.update(cx, |a, _| {
-                        if show {
-                            a.settings.chat_views.insert(key.clone());
-                        } else {
-                            a.settings.chat_views.remove(&key);
-                        }
-                        a.save_settings();
-                    });
-                    this.focus.focus(window, cx);
-                    cx.notify();
+                    this.choose_view(&key, show, window, cx);
                 }))
         };
         Some(

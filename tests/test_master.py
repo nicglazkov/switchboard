@@ -448,6 +448,27 @@ class MasterAgentServerTest(unittest.TestCase):
         app.post = post
         return app
 
+    def test_followup_requires_idle_worker_and_never_repeats_on_lost_reply(self):
+        app = self.make()
+        job = app.post('/api/master', {'goal': 'Review', 'folder': 'repo', 'machine': 'studio'})['job']
+        src = {'machine': 'studio', 'sid': job['master']['sid']}
+        worker = app.post('/api/master/tool', {'do': 'start', 'from': src, 'task': 'Review', 'machine': 'studio'})['worker']
+        body = {'do': 'message', 'from': src, 'worker': worker['id'], 'call_id': 'next', 'text': 'Review again'}
+        app.fleet.state['studio']['features'].append('worker_followup')
+        with self.assertRaises(server.HttpError):
+            app.post('/api/master/tool', body)
+        w = app.feat.master.jobs[job['id']]['workers'][worker['id']]
+        w.update(state='done', check={'status': 'passed'})
+        with mock.patch.object(app, '_call', side_effect=TimeoutError()) as send:
+            for _ in range(2):
+                with self.assertRaises(server.HttpError):
+                    app.post('/api/master/tool', body)
+            send.assert_called_once()
+            self.assertTrue(send.call_args.args[1]['check_retry'])
+            self.assertEqual(send.call_args.args[1]['sid'], worker['sid'])
+        self.assertNotIn('check', w)
+        self.assertEqual(w['state'], 'working')
+
     def test_late_run_id_and_ordinary_tools(self):
         sid = '12345678-1111-4222-8333-444444444444'
         ticket = dict(agent='codex', bg_id='a' * 20, state='done')
@@ -692,9 +713,9 @@ class MasterAgentServerTest(unittest.TestCase):
 
         with self.assertRaises(server.HttpError):
             app.post('/api/master', {'goal': 'Nested', 'folder': 'repo', 'machine': 'studio', 'allow_nested': True})
-        with self.assertRaisesRegex(server.HttpError, 'Nothing was sent'):
+        with self.assertRaisesRegex(server.HttpError, 'Wait for an idle worker'):
             app.post('/api/master/tool', {'do': 'message', 'from': {'machine': 'studio', 'sid': msid},
-                                          'worker': w1['worker']['id'], 'text': 'Also handle pagination.'})
+                                          'worker': w1['worker']['id'], 'call_id': 'more-1', 'text': 'Also handle pagination.'})
         for s in self.stub.sessions['studio']:
             if s['sid'] == w1['worker']['sid']:
                 s['status'] = 'idle'

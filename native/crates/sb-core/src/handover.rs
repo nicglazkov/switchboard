@@ -116,6 +116,8 @@ pub struct WorkPreview {
     pub excluded_secrets: Vec<String>,
     #[serde(default, deserialize_with = "lenient_strings")]
     pub ignored_files: Vec<String>,
+    #[serde(default)]
+    pub included_ignored: Vec<String>,
 }
 
 impl WorkPreview {

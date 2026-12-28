@@ -430,6 +430,7 @@ class ChangeDiffTest(ChangesBase):
         (self.top / 'sub' / 'x.txt').write_text('inside\n')
         listed = [f for f in self.ask()['files'] if f['path'] == 'sub']
         self.assertEqual(len(listed), 1)
+        self.assertTrue(listed[0]['project'])
         # An untracked nested git repo at its own path answers project=True instead of "no changes"
         (self.top / 'nested').mkdir()
         self.git('init', '-q', str(self.top / 'nested'))

@@ -253,7 +253,7 @@ impl BoardView {
             })
         };
         let Some(r) = req else {
-            if self.request.take().is_some() {
+            if self.request.is_some() {
                 self.ask_focus = false;
             }
             return;
@@ -290,6 +290,12 @@ impl BoardView {
             .on_click(c.cx.listener(move |this, ev: &ClickEvent, _, cx| {
                 cx.stop_propagation();
                 let Some(reply) = reply.clone() else { return };
+                if let Some(form) = this.request.as_ref().filter(|f| f.id == seen.id)
+                    && !reply.matches_note(&form.say.read(cx).value())
+                {
+                    cx.notify();
+                    return;
+                }
                 this.app.update(cx, |st, cx| {
                     if !st.requests.quiet.dead(Some(ev)) {
                         st.answer_request(&key, &seen, reply, cx);
@@ -316,6 +322,7 @@ impl BoardView {
         btn(&c.t, SharedString::from(format!("req-term-{at}-{}", s.key)), false, false)
             .when(at == "b", |d| d.min_h(px(28.)).py(px(3.)).text_size(px(12.5)))
             .role(Role::Button)
+            .aria_label("Open the terminal")
             .child(label("Open the terminal"))
             .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
                 cx.stop_propagation();

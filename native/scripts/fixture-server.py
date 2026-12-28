@@ -71,7 +71,7 @@ CODEX_MODELS = {'agent': 'codex', 'models': [
 
 # What a model is good and bad at (#629), from the server's own file, for the newest version of each alias.
 try:
-    NOTES = json.loads((ROOT / 'server/model_notes.json').read_text())['models']
+    NOTES = json.loads((ROOT / 'server/model_notes.json').read_text(encoding='utf-8'))['models']
 except OSError:
     NOTES = {}
 
@@ -158,10 +158,12 @@ GROUPS.path.parent.mkdir(parents=True, exist_ok=True)
 GROUPS.path.write_text(json.dumps(SEED_GROUPS if os.environ.get('SB_FIXTURE_GROUPS') else []))
 
 # SB_FIXTURE_CHANGES=pr,shared: code changes and a pull request on every chat (the words are in fixtures/code_changes.py).
+# Default is pr,shared so SB_SHOT=changes works out of the box; set SB_FIXTURE_CHANGES=off to disable.
 sys.path.insert(0, str(ROOT / 'native/scripts/fixtures'))
 import code_changes  # noqa: E402
-CHANGES = code_changes.Changes(os.environ['SB_FIXTURE_CHANGES']) if os.environ.get('SB_FIXTURE_CHANGES') else None
-FIX = json.loads((ROOT / 'native/scripts/fixtures/fixture.json').read_text())
+_CHANGES_ENV = os.environ.get('SB_FIXTURE_CHANGES')
+CHANGES = None if _CHANGES_ENV in ('0', 'off') else code_changes.Changes(_CHANGES_ENV or 'pr,shared')
+FIX = json.loads((ROOT / 'native/scripts/fixtures/fixture.json').read_text(encoding='utf-8'))
 START = time.time()
 # SB_FIXTURE_AUTOSTOP=off: Stop idle chats set to Never, so every idle chat shows on the cleanup card. On (the
 # default), the chats that stop by themselves are marked `auto` and the card leaves them off; the last one is held
@@ -291,7 +293,28 @@ def library():
 
 # SB_FIXTURE_SENT=1: tasks that chats sent with run_on, in every state: working, stopped at a prompt, finished with
 # the report read or not, and stopped without one. They carry `sent` as the server's Dispatch.mark writes it.
-SENT = os.environ.get('SB_FIXTURE_SENT')
+# On by default so SB_SHOT=sent shows real entries; set SB_FIXTURE_SENT=0 to disable.
+SENT = os.environ.get('SB_FIXTURE_SENT', '1') not in ('0', 'off', 'false')
+
+
+def dispatch_list(d):
+    """GET /api/dispatch: sent tasks shown in the Scheduled work popover."""
+    boss = next((s for s in d['machines'][0]['sessions'] if s.get('kind') == 'interactive'), d['machines'][0]['sessions'][0])
+    sender = {'title': boss.get('title'), 'label': d['machines'][0].get('label') or 'Studio', 'sid': boss['sid']}
+    return {'ok': True, 'tasks': [
+        {'id': 'd-000000000001', 'state': 'working', 'name': 'Run the maps API test suite',
+         'task': 'Run the full maps API test suite on Tower and report any flaky tests.',
+         'machine': 'tower', 'label': 'Tower', 'from': sender, 'note': 'Running 42 integration tests.',
+         'error': None, 'stopping': False, 'later': None, 'can': ['stop']},
+        {'id': 'd-000000000002', 'state': 'asked', 'name': 'Install the test tools for the parser',
+         'task': 'Install parser test fixtures on Laptop.',
+         'machine': 'laptop', 'label': 'Laptop', 'from': sender, 'note': 'Waiting for permission to run npm install.',
+         'error': None, 'stopping': False, 'later': None, 'can': ['stop']},
+        {'id': 'd-000000000003', 'state': 'queued', 'name': 'Check the Windows build of the tile cache',
+         'task': 'Verify the Windows release build for the tile cache.',
+         'machine': 'tower', 'label': 'Tower', 'from': sender, 'note': 'Waiting for a free slot on Tower.',
+         'error': None, 'stopping': False, 'later': None, 'can': ['stop']},
+    ]}
 
 
 def sent_tasks(d):
@@ -329,10 +352,12 @@ def sent_tasks(d):
 
 # SB_FIXTURE_LATER=1: work that starts later, in every state (server/later.py writes the real list), and chats that
 # stopped at a plan limit: one that waits for the reset, two that don't yet. Continue, Cancel, Clear, Retry and Move work.
-LATER_MODE = bool(os.environ.get('SB_FIXTURE_LATER'))
+# On by default so schedules, waiting and limit-switch work out of the box; set SB_FIXTURE_LATER=0 to disable.
+LATER_MODE = os.environ.get('SB_FIXTURE_LATER', '1') not in ('0', 'off', 'false')
 LATER_CAN = {'waiting': ['cancel', 'move', 'change'], 'starting': [], 'started': ['clear']}
 LATER = []
 LATER_AT = {}
+SCHEDULES = []
 
 
 def later_item(n, state, machine, name, **more):
@@ -347,13 +372,87 @@ def later_wait(it):
                 if it['chat'] else f'Waiting for {it["label"]} to come online.')
 
 
+def default_schedules(d):
+    now = d['now']
+    studio_sids = [s['sid'] for s in d['machines'][0]['sessions']]
+    first_sid = studio_sids[0] if studio_sids else None
+    if not SCHEDULES:
+        SCHEDULES.extend([
+            {'id': 'sch-0123456789ab', 'name': 'Daily build check',
+             'prompt': 'Run the smoke tests and report any new warnings in one short list.',
+             'prompt_cut': False, 'machine': 'studio', 'label': 'Studio', 'folder': 'switchboard',
+             'agent': 'claude', 'model': 'sonnet', 'account': 'work',
+             'rule': {'kind': 'daily', 'time': '09:00'}, 'summary': 'Every day at 09:00',
+             'missed': 'skip', 'enabled': True, 'running': False, 'blocked': False,
+             'next_at': now + 14 * 3600, 'last_run': now - 10 * 3600,
+             'history': [
+                 {'id': 'run-1', 'at': now - 10 * 3600, 'scheduled_for': now - 10 * 3600, 'state': 'started',
+                  'late': False, 'reason': None, 'error': None, 'machine': 'studio', 'sid': first_sid},
+                 {'id': 'run-2', 'at': now - 34 * 3600, 'scheduled_for': now - 34 * 3600, 'state': 'started',
+                  'late': True, 'reason': 'Studio came online 12 minutes later', 'error': None,
+                  'machine': 'studio', 'sid': first_sid},
+             ]},
+            {'id': 'sch-1234567890cd', 'name': 'Weekly dependency audit',
+             'prompt': 'Check outdated dependencies and list any security fixes.',
+             'prompt_cut': False, 'machine': 'laptop', 'label': 'Laptop', 'folder': 'parser',
+             'agent': 'codex', 'model': 'gpt-5.5-codex', 'account': 'codex',
+             'rule': {'kind': 'weekly', 'days': [0, 3], 'time': '08:30'}, 'summary': 'Mon, Thu at 08:30',
+             'missed': 'run', 'enabled': True, 'running': False, 'blocked': False,
+             'next_at': now + 38 * 3600, 'last_run': now - 4 * 86400,
+             'history': []},
+            {'id': 'sch-2345678901ef', 'name': 'Nightly archive backup check',
+             'prompt': 'Check that last night backup finished without errors.',
+             'prompt_cut': False, 'machine': 'tower', 'label': 'Tower', 'folder': 'home',
+             'agent': 'claude', 'model': 'haiku', 'account': 'default',
+             'rule': {'kind': 'daily', 'time': '02:00'}, 'summary': 'Every day at 02:00',
+             'missed': 'run', 'enabled': False, 'running': False, 'blocked': False,
+             'next_at': None, 'last_run': now - 2 * 86400,
+             'history': []},
+        ])
+    return SCHEDULES
+
+
+def schedules_post(body):
+    op = body.get('op')
+    sid = body.get('id')
+    sc = next((x for x in SCHEDULES if x['id'] == sid), None)
+    if op == 'pause' and sc:
+        sc['enabled'] = False
+    elif op == 'resume' and sc:
+        sc['enabled'] = True
+    elif op == 'delete' and sc:
+        SCHEDULES.remove(sc)
+    elif op == 'create':
+        SCHEDULES.insert(0, {
+            'id': f'sch-{len(SCHEDULES) + 1:012x}', 'name': body.get('name') or 'New schedule',
+            'prompt': body.get('prompt') or '', 'prompt_cut': False,
+            'machine': body.get('machine') or 'studio', 'label': (body.get('machine') or 'studio').title(),
+            'folder': body.get('folder') or '', 'agent': body.get('agent') or 'claude',
+            'model': body.get('model'), 'account': body.get('account'),
+            'rule': body.get('rule') or {'kind': 'daily', 'time': '09:00'},
+            'summary': 'Every day at 09:00', 'missed': body.get('missed') or 'skip',
+            'enabled': True, 'running': False, 'blocked': False,
+            'next_at': time.time() + 3600, 'last_run': None, 'history': [],
+        })
+    elif op == 'update' and sc:
+        for k in ('name', 'prompt', 'machine', 'folder', 'agent', 'model', 'account', 'rule', 'missed'):
+            if k in body:
+                sc[k] = body[k]
+    return {'ok': True, 'schedules': SCHEDULES}
+
+
 def later_chats(d):
-    rows = {s.get('title'): s for s in d['machines'][0]['sessions'] if s.get('kind') == 'interactive'}
+    studio = d['machines'][0]['sessions']
+    rows = {s.get('title'): s for s in studio if s.get('kind') == 'interactive'}
+    fallback = [s for s in studio if not s.get('parent') and not s.get('sent')]
+    pick = lambda title, idx: rows.get(title) or (fallback[idx] if idx < len(fallback) else studio[0])
+    s0, s1, s2 = pick('Tax summary', 0), pick('Garden planner', 1), pick('Fix login bug', 2)
     if not LATER_AT:
-        LATER_AT.update({'Tax summary': ('week', 'weekly', d['now'] + 26 * 3600), 'Garden planner': ('week', 'weekly', d['now'] + 26 * 3600),
-                         'Fix login bug': ('day', 'daily', d['now'] + 5 * 3600)})
+        LATER_AT.update({s0['sid']: ('week', 'weekly', d['now'] + 26 * 3600),
+                         s1['sid']: ('week', 'weekly', d['now'] + 26 * 3600),
+                         s2['sid']: ('day', 'daily', d['now'] + 5 * 3600)})
         LATER.extend([
-            later_wait(later_item(1, 'waiting', 'studio', 'Garden planner', chat=rows['Garden planner']['sid'], can=['cancel', 'move'])),
+            later_wait(later_item(1, 'waiting', 'studio', s1.get('title') or 'Garden planner', chat=s1['sid'], can=['cancel', 'move'])),
             later_item(2, 'waiting', 'tower', 'Check the Windows build of the tile cache', folder='~/code/maps', by='claude',
                        waiting='Waiting for Tower to come online.'),
             later_item(3, 'waiting', 'laptop', 'Sort the course notes by week', folder='~/Documents/course-notes',
@@ -362,12 +461,14 @@ def later_chats(d):
                        error="Tower went offline while this was starting. Switchboard can't tell whether it started."),
             later_item(5, 'failed', 'laptop', 'Try the new parser', folder='~/code/parser', need='trust',
                        error='Claude has not worked in ~/code/parser on this machine yet.'),
-            later_item(6, 'started', 'studio', 'Write the release notes', folder='~/code/site', sid=rows['Tax summary']['sid'])])
-    for title, (window, limit, at) in LATER_AT.items():
-        if title in rows:
+            later_item(6, 'started', 'studio', 'Write the release notes', folder='~/code/site', sid=s0['sid'])])
+    by_sid = {s['sid']: s for s in studio}
+    for sid, (window, limit, at) in LATER_AT.items():
+        if sid in by_sid:
             # asleep: a chat that is open in a terminal is not offered it
-            rows[title].update(kind='background', status='stopped', at_limit={'window': window, 'limit': limit, 'at': at})
+            by_sid[sid].update(kind='background', status='stopped', at_limit={'window': window, 'limit': limit, 'at': at})
     d['later'] = LATER
+    d['schedules'] = default_schedules(d)
 
 
 def later_post(b):
@@ -391,7 +492,12 @@ def later_post(b):
 # SB_FIXTURE_SUBS=1,3,9: sub-chats under the first chats that can have them (working first, then the others), that many
 # each, of all three agents and in every state; some with long names, some on another computer. 0 leaves one without.
 # "9d": nine that are all done. "20a": twenty that all ask.
-SUBS = [(int(n.strip('ad ')), n.strip()[-1]) for n in (os.environ.get('SB_FIXTURE_SUBS') or '').split(',') if n.strip('ad ').isdigit()]
+# Defaults to 4,2 so SB_SHOT=subs and SB_SHOT=subs-list work out of the box; set SB_FIXTURE_SUBS=0 to disable.
+_SUBS_ENV = os.environ.get('SB_FIXTURE_SUBS')
+if _SUBS_ENV is None:
+    SUBS = [(4, '4'), (2, '2')]
+else:
+    SUBS = [(int(n.strip('ad ')), n.strip()[-1]) for n in _SUBS_ENV.split(',') if n.strip('ad ').isdigit() and int(n.strip('ad ')) > 0]
 SUB_NAMES = ['Check the importer against last year\'s files', 'Write the tests', 'Find every place that still reads the old settings file and list them with line numbers',
              'Compare three date libraries', 'Draw the empty states', 'Read the crash logs', 'Look for slow queries',
              'Translate the new strings', 'Tidy the release notes']
@@ -557,7 +663,8 @@ def shifted():
     items = []
     for m in d['machines']:
         m['features'] = ['files', 'upload', 'flags', 'summary', 'rename', 'browse', 'mcp', 'settings_flags', 'fork',
-                         'computer_use'] + (['places'] if PLACES and m['name'] in ROAM else []) + (['handover', 'codex', 'sub_chats'] + (['agy_model'] if AGY else []) if HANDOVER else [])
+                         'computer_use', 'handover', 'codex', 'sub_chats', 'project_prep', 'workspace_snap'] + (
+                             ['places'] if PLACES and m['name'] in ROAM else []) + (['agy_model'] if AGY else [])
         if CHANGES:
             m['features'].append('changes')
             for s in m['sessions']:
@@ -872,7 +979,7 @@ ACCT_ADDED = []
 
 def acct_rows(machine):
     """The account rows one computer reports (agent accounts_wire), [] for the default only."""
-    if ACCT_MODE in ('', 'one'):
+    if ACCT_MODE == 'one':
         return []
     now = time.time()
     sm = FIX['summary']
@@ -895,26 +1002,27 @@ def acct_rows(machine):
     if ACCT_MODE == 'error':
         work['error'] = "Claude Code didn't answer the sign-in check"
     extra = []
-    if ACCT_MODE == 'codex':
+    if ACCT_MODE in ('', 'codex'):
         # Codex (#94): a Plus account with no 5-hour window and credits, and an API-key one with no key yet.
         extra = [dict(id='codex', name='Codex', color='#2E7D4F', agent='codex', auth='plan', default=False, folders=[],
                       home='/Users/you/.codex-codex', signed_in=True, method='chatgpt', installed=True, no_five_hour=True,
                       limits={'seven_day': 22, 'seven_day_reset': now + 4 * 86400, 'updated': now - 60, 'no_five_hour': True},
                       usage={'plan': 'plus', 'at': now - 60, 'no_session': True,
                              'limits': [{'kind': 'weekly_all', 'pct': 22, 'reset': now + 4 * 86400}],
-                             'credits': {'has': True, 'unlimited': False, 'balance': '2500.0000000000'}}),
-                 dict(id='codex-api', name='Codex API', color='#3A6EA5', agent='codex', auth='api_key', default=False,
-                      folders=[], home='/Users/you/.codex-codex-api', signed_in=False, has_key=False, installed=True),
-                 # Silk Compute (#96): a Claude Code account on Silk's API, paid by credit, with that API's models.
-                 dict(id='silk', name='Silk', color='#9A4FB0', agent='claude', auth='api_key', default=False, folders=[],
-                      home='/Users/you/.claude-silk', signed_in=True, has_key=True, method='api_key', metered=True,
-                      no_five_hour=True, endpoint={'preset': 'silk', 'base_url': 'https://api.example.com', 'models': {}},
-                      models=[{'id': 'kimi-k3', 'label': 'Kimi K3'}, {'id': 'glm-5.4', 'label': 'GLM 5.4'},
-                              {'id': 'qwen-4-coder', 'label': 'Qwen 4 Coder'}],
-                      models_note='GLM 5.3 is no longer offered, so chats that used it now start on GLM 5.4.',
-                      usage={'at': now - 90, 'plan': 'Silk Compute', 'available': True, 'metered': True, 'no_session': True,
-                             'limits': [], 'balance': 42.5, 'currency': 'USD', 'plan_active': True, 'plan_remaining': 3.75,
-                             'plan_allowance': None, 'plan_used_pct': None, 'resets_at': now + 3 * 86400 + 7200})]
+                             'credits': {'has': True, 'unlimited': False, 'balance': '2500.0000000000'}})]
+    if ACCT_MODE == 'codex':
+        extra += [dict(id='codex-api', name='Codex API', color='#3A6EA5', agent='codex', auth='api_key', default=False,
+                       folders=[], home='/Users/you/.codex-codex-api', signed_in=False, has_key=False, installed=True),
+                  # Silk Compute (#96): a Claude Code account on Silk's API, paid by credit, with that API's models.
+                  dict(id='silk', name='Silk', color='#9A4FB0', agent='claude', auth='api_key', default=False, folders=[],
+                       home='/Users/you/.claude-silk', signed_in=True, has_key=True, method='api_key', metered=True,
+                       no_five_hour=True, endpoint={'preset': 'silk', 'base_url': 'https://api.example.com', 'models': {}},
+                       models=[{'id': 'kimi-k3', 'label': 'Kimi K3'}, {'id': 'glm-5.4', 'label': 'GLM 5.4'},
+                               {'id': 'qwen-4-coder', 'label': 'Qwen 4 Coder'}],
+                       models_note='GLM 5.3 is no longer offered, so chats that used it now start on GLM 5.4.',
+                       usage={'at': now - 90, 'plan': 'Silk Compute', 'available': True, 'metered': True, 'no_session': True,
+                              'limits': [], 'balance': 42.5, 'currency': 'USD', 'plan_active': True, 'plan_remaining': 3.75,
+                              'plan_allowance': None, 'plan_used_pct': None, 'resets_at': now + 3 * 86400 + 7200})]
         if HANDOVER:  # two Codex plans, one of them used up
             side = copy.deepcopy(extra[0])
             side.update(id='codex-2', name='Side projects', color='#7A5C1E', home='/Users/you/.codex-codex-2')
@@ -932,10 +1040,10 @@ def acct_decorate(d):
         if ACCT_MODE == 'codex' and m['name'] == 'studio':
             m['features'] = list(m.get('features') or []) + ['codex', 'codex_fork']
         for i, x in enumerate(m['sessions']):
-            if x.get('parent'):  # a sub-chat says which agent it runs
+            if x.get('parent') or x.get('agent') in ('antigravity', 'opencode', 'copilot'):
                 continue
             x['agent'] = 'claude'
-            x['account'] = 'work' if (m['name'] == 'studio' and ACCT_MODE not in ('', 'one') and i in (0, 1, 3)) else 'default'
+            x['account'] = 'work' if (m['name'] == 'studio' and ACCT_MODE != 'one' and i in (0, 1, 3)) else 'default'
             if ACCT_MODE == 'codex' and m['name'] == 'studio' and i == 4:
                 x.update(account='silk', model='kimi-k3')
             if ACCT_MODE == 'codex' and m['name'] == 'studio' and i == 2:
@@ -1544,8 +1652,10 @@ JOIN_ERRORS = {  # the node's own sentences (sb-link pairing.rs, sb-node keys.rs
 
 # SB_FIXTURE_ANTIGRAVITY=1: Antigravity (#95), with its setting on (=off: off). Studio can start it, Laptop is signed out, Tower doesn't have it. Studio
 # has three such chats: one asking, one working, one done. A message to the done one is answered a moment later.
+# On by default so chatpage and Install & sign in get agent status; set SB_FIXTURE_ANTIGRAVITY=off to disable.
 # With SB_FIXTURE_HANDOVER=1 their model can be picked. SB_FIXTURE_AGY_MODELS=fail: the list can't be read; =windows: Tower (Windows) has Antigravity too.
-AGY = bool(os.environ.get('SB_FIXTURE_ANTIGRAVITY'))
+_AGY_ENV = os.environ.get('SB_FIXTURE_ANTIGRAVITY')
+AGY = _AGY_ENV != '0'
 AGY_ON = {
     'studio': {'state': 'ok', 'signed_in': True, 'version': '1.5.30', 'need': '1.5.28'},
     'laptop': {'state': 'signed_out', 'signed_in': False, 'version': '1.5.30', 'need': '1.5.28'},
@@ -1556,9 +1666,13 @@ AGY_CHATS = {
     'a3': ('Sort the receipts folder by month', 'idle', 9_200)}
 AGY_SAID = {
     'a1': [{'k': 'user', 'text': 'The export script writes every photo twice. Find out why and fix it.'},
-           {'k': 'text', 'text': 'I will read the script first, then run its tests.'},
+           {'k': 'text', 'text': 'I will read the script first, check the diff, then run its tests.'},
            {'k': 'tool', 'id': '1', 'verb': 'Read', 'arg': 'export.py'}, {'k': 'result', 'id': '1', 'out': '148 lines'},
-           {'k': 'text', 'text': 'The loop over albums also walks the "All photos" album, so each photo is written once for its album and once more there. I would like to run the tests to see that nothing else depends on it.'}],
+           {'k': 'tool', 'id': '2', 'verb': 'Edited', 'arg': 'export.py'},
+           {'k': 'result', 'id': '2', 'out': 'export.py: skipped "All photos" virtual album in loop'},
+           {'k': 'tool', 'id': '3', 'verb': 'Ran', 'arg': 'Check the diff', 'cmd': 'git diff --stat export.py'},
+           {'k': 'result', 'id': '3', 'out': ' export.py | 12 +++---\n 1 file changed, 6 insertions(+), 6 deletions(-)'},
+           {'k': 'text', 'text': 'The loop over albums also walked the "All photos" album, so each photo was written twice. I fixed the loop and would like to run the tests to verify nothing else depends on it.'}],
     'a2': [{'k': 'user', 'text': 'Go through docs/handbook and tell me which links no longer work.'},
            {'k': 'tool', 'id': '1', 'verb': 'Ran', 'arg': 'List the pages', 'cmd': 'ls docs/handbook'},
            {'k': 'result', 'id': '1', 'out': 'start.md\nmoney.md\nholidays.md'},
@@ -1573,11 +1687,9 @@ AGY_ASK = {'id': 'q1', 'kind': 'permission', 'title': 'Antigravity wants to run 
            'choices': ['allow', 'deny']}
 AGY_IDS, AGY_JOBS = set(), {}
 if AGY:
-    PREFS['antigravity'] = os.environ['SB_FIXTURE_ANTIGRAVITY'] != 'off'
+    PREFS['antigravity'] = _AGY_ENV != 'off'
 # SB_FIXTURE_OPENCODE=1: OpenCode (#715), with its setting on (=off: off, =missing: on, and Studio doesn't have it, =refuse: on, and a new chat
-# is refused as it starts). Studio can start it, Laptop doesn't have it, and Tower runs Windows. Studio has two such chats, one asking.
-# The rows and the question are made by the server's and the helper's own code. Every folder but the Claude folder itself asks first if
-# OpenCode may work there: one in it brings settings of its own, one in ~/ has new ones since the yes, and ~/Documents was never used.
+# is refused as it starts). Status is reported by default so Install & sign in always sees agent status.
 OC_MODE = os.environ.get('SB_FIXTURE_OPENCODE') or ''
 OC_MODELS = [{'id': i, 'label': n} for i, n in (
     ('opencode/north-3-free', 'OpenCode Zen: North 3 Free'), ('opencode/pebble-free', 'OpenCode Zen: Pebble Free'),
@@ -1588,11 +1700,14 @@ if OC_MODE == 'missing':
     OC_ON['studio'] = OC_ON['laptop']
 # SB_FIXTURE_COPILOT=1: GitHub Copilot (#716) the same way, with one chat, which asks (=missing: Studio doesn't have it, =off: its setting is off).
 COP_MODE = os.environ.get('SB_FIXTURE_COPILOT') or ''
-COP_ON = {'studio': {'state': 'ok', 'version': '1.0.129', 'need': '1.0.129', 'models': [{'id': 'auto', 'label': 'Auto'}, {'id': 'house-large', 'label': 'House Large'}]},
+COP_ON = {'studio': {'state': 'ok', 'version': '1.0.129', 'need': '1.0.129', 'signed_in': True,
+                     'models': [{'id': 'auto', 'label': 'Auto'}, {'id': 'house-large', 'label': 'House Large'}]},
           'laptop': {'state': 'missing', 'need': '1.0.129'}}
 if COP_MODE == 'missing':
     COP_ON['studio'] = COP_ON['laptop']
 ACP = bool(AGY or OC_MODE or COP_MODE)
+PREFS.setdefault('opencode', OC_MODE != 'off')
+PREFS.setdefault('copilot', COP_MODE != 'off')
 OC_CHATS = {'o1': ('Sort the seed list', 'waiting', 12_400), 'o2': ('Shorten the welcome page', 'idle', 8_100)}
 if OC_MODE:
     AGY_CHATS.update(OC_CHATS)
@@ -1630,9 +1745,8 @@ def oc_ask():
     return dict(sb.acp_card(call, opts, '/Users/you/code/garden', sb.acp_who('opencode')), id='q2')
 
 
-# SB_FIXTURE_SETUP=1: Install and Update of Claude Code and Codex. Studio has both and chats of Claude Code run there,
-# Laptop has no Codex, no sign-in starts, and Tower has a Claude Code that is slow to answer and a Codex that only its
-# own instructions can update. No installer runs: the tab of one says at once that its link is gone.
+# SB_FIXTURE_SETUP=1: Install and Update of Claude Code and Codex. Agent setup status is always populated so the
+# Install & sign in window gets real status from the fixture; SB_FIXTURE_SETUP=1 also simulates Tower slow/login errors.
 SETUP = bool(os.environ.get('SB_FIXTURE_SETUP'))
 SETUP_PAGE = {'claude': 'https://code.claude.com/docs/en/setup', 'codex': 'https://learn.chatgpt.com/docs/codex/cli'}
 SETUP_ON = {
@@ -1643,13 +1757,368 @@ SETUP_ON = {
 
 def setup_view(name):
     return {a: dict({'version': v, 'action': act, 'command': cmd, 'page': SETUP_PAGE[a]},
-                    **({'state': 'unknown'} if (name, a) == ('tower', 'claude') else {}))
+                    **({'state': 'unknown'} if SETUP and (name, a) == ('tower', 'claude') else {}))
             for a, (v, act, cmd) in SETUP_ON.get(name, {}).items()}
 
 
 def setup_decorate(d):
     for m in d['machines']:
         m['agent_setup'] = setup_view(m['name'])
+
+
+# Default rich state data for For You, Jobs, Projects/Prep, Activity, Shared Files, Limit Switch, and Offline.
+OFFLINE_MODE = bool(os.environ.get('SB_FIXTURE_OFFLINE'))
+MASTER_ID = 'm-0123456789ab'
+TODO_ITEMS = {}
+ACTIVITY_READ = set()
+SHARED_MODES = {'claude-md': 'shared', 'claude-style': 'shared', 'codex-agents': 'only_here'}
+
+
+def todo_decorate(d):
+    """Put 'For you' item counts on two Studio chats so the For you list opens with real entries."""
+    now = d['now']
+    studio = next((m for m in d['machines'] if m['name'] == 'studio'), None)
+    if not studio:
+        return
+    picked = [s for s in studio['sessions'] if not s.get('parent') and not s.get('sent')][:2]
+    for i, s in enumerate(picked):
+        sid = s['sid']
+        if sid not in TODO_ITEMS:
+            if i == 0:
+                TODO_ITEMS[sid] = [
+                    {'id': 'td-1', 'text': 'Check the migration status before deploying the schema change.',
+                     'command': 'npx prisma migrate status', 'blocks': True, 'at': now - 900,
+                     'state': 'open', 'sent': False, 'rev': 1},
+                    {'id': 'td-2', 'text': 'Should the export keep the old column names?',
+                     'answer': 'yesno', 'blocks': False, 'at': now - 420,
+                     'state': 'open', 'sent': False, 'rev': 1},
+                    {'id': 'td-3', 'text': 'Add the staging API key to .env.local',
+                     'blocks': False, 'at': now - 1800, 'state': 'done', 'sent': False, 'rev': 1},
+                ]
+            else:
+                TODO_ITEMS[sid] = [
+                    {'id': 'td-4', 'text': 'Confirm the release notes link before tagging 0.9.39.',
+                     'link': 'https://example.com/releases/0.9.39', 'blocks': False, 'at': now - 600,
+                     'state': 'open', 'sent': False, 'rev': 1},
+                ]
+        items = TODO_ITEMS[sid]
+        s['todo'] = {
+            'open': sum(1 for it in items if it.get('state') == 'open'),
+            'blocking': sum(1 for it in items if it.get('state') == 'open' and it.get('blocks')),
+            'unsent': sum(1 for it in items if it.get('state') != 'open' and not it.get('sent')),
+            'rev': 1,
+        }
+
+
+def todo_get(machine, sid):
+    items = TODO_ITEMS.get(sid)
+    if items is None:
+        now = time.time()
+        items = [{'id': 'td-default-1', 'text': 'Review the updated test fixtures before merging.',
+                  'blocks': True, 'at': now - 300, 'state': 'open', 'sent': False, 'rev': 1}]
+    return {'ok': True, 'items': items}
+
+
+def todo_post(body):
+    sid, tid, op = body.get('sid'), body.get('id'), body.get('op')
+    for items in ([TODO_ITEMS[sid]] if sid in TODO_ITEMS else TODO_ITEMS.values()):
+        for it in items:
+            if it['id'] == tid:
+                if op in ('done', 'answer', 'dismiss', 'open'):
+                    it['state'] = 'answered' if op == 'answer' else op
+                    if body.get('said'):
+                        it['said'] = body['said']
+                    it['sent'] = False
+                return {'ok': True, 'item': it}
+    return {'ok': True, 'item': None}
+
+
+def projects_decorate(d):
+    """Canonical projects and session tags for Board by project and Prepare a project."""
+    d['projects'] = [
+        {'id': 'proj-switchboard', 'name': 'Switchboard', 'copies': [
+            {'machine': 'studio', 'label': 'Studio', 'folder': 'switchboard'},
+            {'machine': 'laptop', 'label': 'Laptop', 'folder': 'switchboard'},
+        ]},
+        {'id': 'proj-parser', 'name': 'Parser', 'copies': [
+            {'machine': 'laptop', 'label': 'Laptop', 'folder': 'parser'},
+            {'machine': 'tower', 'label': 'Tower', 'folder': 'parser'},
+        ]},
+        {'id': 'proj-photos', 'name': 'Photo export', 'copies': [
+            {'machine': 'studio', 'label': 'Studio', 'folder': 'photos'},
+        ]},
+        {'id': 'proj-home', 'name': 'Home notes', 'copies': [
+            {'machine': 'studio', 'label': 'Studio', 'folder': 'home'},
+            {'machine': 'tower', 'label': 'Tower', 'folder': 'home'},
+        ]},
+    ]
+    by_machine = {'studio': ['proj-switchboard', 'proj-photos', 'proj-home'],
+                  'laptop': ['proj-parser', 'proj-switchboard'],
+                  'tower': ['proj-parser', 'proj-home']}
+    for m in d['machines']:
+        choices = by_machine.get(m['name'], ['proj-switchboard'])
+        for i, s in enumerate(m['sessions']):
+            if s.get('sid') in ('a1', 'a2', 'a3'):
+                s['project'] = 'proj-photos'
+            else:
+                s.setdefault('project', choices[i % len(choices)])
+
+
+def prep_plan(machine, folder, copy_from=None):
+    label = machine.title() if machine else 'Studio'
+    folder = folder or 'switchboard'
+    plan = {
+        'ok': True, 'supported': True, 'machine': machine or 'studio', 'label': label, 'folder': folder,
+        'setup_files': ['package.json', 'Makefile', '.env.example'],
+        'steps': [
+            {'id': 'step-1', 'label': 'Install Node dependencies', 'file': 'package.json',
+             'command': ['npm', 'ci'], 'display': 'npm ci'},
+            {'id': 'step-2', 'label': 'Build local verification helpers', 'file': 'Makefile',
+             'command': ['make', 'check-tools'], 'display': 'make check-tools'},
+        ],
+        'skipped_commands': [
+            {'file': 'Makefile', 'display': 'sudo apt-get install ffmpeg',
+             'reason': 'Requires administrator permission; run by hand if needed.'},
+        ],
+        'missing_tools': ['jq'],
+        'missing_keys': ['STRIPE_TEST_KEY'],
+        'missing_accounts': [],
+        'plan_hash': 'a' * 64,
+        'ready': False, 'ready_at': None, 'needs_approval': True, 'needs_copy_from': None,
+        'scope': 'project',
+        'note': 'Read-only inspection. Nothing runs on this computer until you approve these exact commands.',
+    }
+    if not folder or copy_from or machine == 'tower':
+        plan['needs_copy_from'] = {'machine': 'studio', 'label': 'Studio', 'folder': 'switchboard'}
+    return plan
+
+
+def prep_post(body):
+    op = body.get('op') or 'plan'
+    if op == 'run':
+        return {'ok': True, 'folder': body.get('folder') or 'switchboard', 'ready': True, 'ready_at': time.time(),
+                'plan_hash': body.get('plan_hash') or ('a' * 64),
+                'results': [
+                    {'id': 'step-1', 'display': 'npm ci', 'exit_code': 0, 'ok': True, 'output': 'added 142 packages'},
+                    {'id': 'step-2', 'display': 'make check-tools', 'exit_code': 0, 'ok': True, 'output': 'tools ok'},
+                ],
+                'missing_keys': ['STRIPE_TEST_KEY'], 'missing_tools': ['jq']}
+    return prep_plan(body.get('machine') or 'studio', body.get('folder') or 'switchboard', body.get('copy_from'))
+
+
+def master_decorate(d):
+    studio = next((m for m in d['machines'] if m['name'] == 'studio'), d['machines'][0])
+    master_sid = studio['sessions'][0]['sid'] if studio['sessions'] else '00000000-0000-4000-8000-000000000001'
+    d['master_jobs'] = [{
+        'id': MASTER_ID,
+        'title': 'Desktop states and layout polish',
+        'state': 'running',
+        'workers_total': 5,
+        'workers_done': 2,
+        'master': {'machine': 'studio', 'sid': master_sid},
+    }]
+
+
+def master_get(job_id):
+    d = shifted()
+    studio = next((m for m in d['machines'] if m['name'] == 'studio'), d['machines'][0])
+    sids = [s['sid'] for s in studio['sessions']]
+    pick = lambda i: sids[i] if i < len(sids) else f'00000000-0000-4000-8000-00000000000{i}'
+    return {
+        'ok': True,
+        'id': job_id,
+        'title': 'Desktop states and layout polish',
+        'goal': 'Ensure every desktop screenshot state opens its real screen and fix narrow-width layout clipping.',
+        'state': 'running',
+        'tasks_done': 2,
+        'workers_total': 5,
+        'workers_done': 2,
+        'merge_queue_len': 1,
+        'retries': 2,
+        'master': {'machine': 'studio', 'sid': pick(0), 'status': 'working'},
+        'limits': {'max_workers': 4},
+        'usage': {'master_tokens': 48200, 'workers_tokens': 192400, 'review_tokens': 31800,
+                  'total_tokens': 272400, 'total_weighted': 1420000},
+        'check_summary': {'checked': ['w-1', 'w-2'], 'failed': [], 'not checked': ['w-3'], 'needs a person': ['w-4']},
+        'tasks': [
+            {'status': 'done', 'check': 'passed', 'title': 'Audit broken screenshot states', 'note': '7 states fixed'},
+            {'status': 'done', 'check': 'passed', 'title': 'Populate fixture server data', 'note': 'all endpoints ready'},
+            {'status': 'in_progress', 'check': 'checking', 'title': 'Verify narrow widths at 760 and 900 px', 'note': 'header & inspector'},
+            {'status': 'blocked', 'check': 'needs a person', 'title': 'Approve new wording on limit switch', 'note': 'waiting on reply'},
+            {'status': 'todo', 'check': 'not checked', 'title': 'Update linux-shots.sh list', 'note': ''},
+        ],
+        'workers': [
+            {'id': 'w-4', 'name': 'Limit switch wording', 'state': 'asked', 'machine': 'studio', 'sid': pick(1),
+             'question': {'text': 'Should the confirmation card show weekly usage first or 5-hour usage first?'}},
+            {'id': 'w-3', 'name': 'Narrow layout audit', 'state': 'working', 'machine': 'studio', 'sid': pick(2),
+             'note': 'Testing board note bar at 760 px and 820 px.'},
+            {'id': 'w-5', 'name': 'Fixture endpoints', 'state': 'merging', 'machine': 'laptop', 'sid': pick(3),
+             'branch': 'feat/fixture-endpoints', 'note': 'Merging into integration branch.'},
+            {'id': 'w-6', 'name': 'Linux shot script', 'state': 'queued', 'machine': 'tower', 'sid': None,
+             'note': 'Waiting for a worker slot on Tower.'},
+            {'id': 'w-1', 'name': 'Broken SB_SHOT states', 'state': 'done', 'machine': 'studio', 'sid': pick(4),
+             'check': {'status': 'passed', 'reason': 'All targeted tests passed.'}},
+        ],
+    }
+
+
+def activity_decorate(d):
+    now = d['now']
+    by = {m['name']: m for m in d['machines']}
+    s_studio = by['studio']['sessions'][0]['sid'] if 'studio' in by and by['studio']['sessions'] else None
+    s_laptop = by['laptop']['sessions'][0]['sid'] if 'laptop' in by and by['laptop']['sessions'] else None
+    s_tower = by['tower']['sessions'][0]['sid'] if 'tower' in by and by['tower']['sessions'] else None
+    items = [
+        {'id': 'act-000000000001', 'kind': 'ask', 'tone': 'info', 'title': 'Tidy the photo export script',
+         'text': 'Asked permission to run python3 -m unittest tests.test_export.',
+         'machine': 'studio', 'label': 'Studio', 'sid': 'a1', 'at': now - 180, 'read': 'act-000000000001' in ACTIVITY_READ},
+        {'id': 'act-000000000002', 'kind': 'limit', 'tone': 'bad', 'title': 'Work account reached 5-hour limit',
+         'text': 'One chat paused on Studio. Pick another account or wait for the reset.',
+         'machine': 'studio', 'label': 'Studio', 'sid': s_studio, 'at': now - 900, 'read': 'act-000000000002' in ACTIVITY_READ},
+        {'id': 'act-000000000003', 'kind': 'finished', 'tone': 'ok', 'title': 'Phase 2 parser.cpp security review',
+         'text': 'Finished review: 41 checks passed, 2 minor bounds notes left in the report.',
+         'machine': 'laptop', 'label': 'Laptop', 'sid': s_laptop, 'at': now - 2400, 'read': True},
+        {'id': 'act-000000000004', 'kind': 'sent', 'tone': 'info', 'title': 'Run the maps API test suite',
+         'text': 'Sent to Tower from Studio. Running integration tests now.',
+         'machine': 'tower', 'label': 'Tower', 'sid': s_tower, 'at': now - 3600, 'read': True},
+        {'id': 'act-000000000005', 'kind': 'failed', 'tone': 'bad', 'title': 'List the fonts the installer ships',
+         'text': 'Stopped on Tower before finishing: font cache command timed out.',
+         'machine': 'tower', 'label': 'Tower', 'sid': s_tower, 'at': now - 7200, 'read': True},
+    ]
+    d['activity'] = {'unread': sum(1 for it in items if not it['read']), 'keep_days': 14, 'items': items}
+
+
+def activity_post(body):
+    op = body.get('op')
+    d = shifted()
+    activity_decorate(d)
+    if op == 'read_all':
+        ACTIVITY_READ.update(it['id'] for it in d['activity']['items'])
+    elif op == 'read' and body.get('id'):
+        ACTIVITY_READ.add(body['id'])
+    elif op == 'unread' and body.get('id'):
+        ACTIVITY_READ.discard(body['id'])
+    activity_decorate(d)
+    return dict(d['activity'], ok=True)
+
+
+def shared_files_get():
+    now = time.time()
+    return {
+        'ok': True,
+        'machines': [
+            {'name': 'studio', 'label': 'Studio', 'online': True, 'supported': True, 'error': None},
+            {'name': 'laptop', 'label': 'Laptop', 'online': True, 'supported': True, 'error': None},
+            {'name': 'tower', 'label': 'Tower', 'online': True, 'supported': True, 'error': None},
+        ],
+        'files': [
+            {'id': 'claude-md', 'path_shown': '~/.claude/CLAUDE.md', 'agent': 'claude', 'group': 'instructions',
+             'mode': SHARED_MODES['claude-md'], 'source': 'studio', 'status': 'different', 'refused': [],
+             'can_undo': True,
+             'last_apply': {'batch_id': 'b-1', 'at': now - 86400, 'source': 'studio', 'targets': ['laptop', 'tower']},
+             'copies': [
+                 {'machine': 'studio', 'label': 'Studio', 'online': True, 'supported': True, 'exists': True,
+                  'sha256': '1111aaaa', 'size': 2840, 'mtime': now - 600, 'refused': None, 'error': None},
+                 {'machine': 'laptop', 'label': 'Laptop', 'online': True, 'supported': True, 'exists': True,
+                  'sha256': '2222bbbb', 'size': 2610, 'mtime': now - 86400, 'refused': None, 'error': None},
+                 {'machine': 'tower', 'label': 'Tower', 'online': True, 'supported': True, 'exists': True,
+                  'sha256': '1111aaaa', 'size': 2840, 'mtime': now - 3600, 'refused': None, 'error': None},
+             ]},
+            {'id': 'claude-style', 'path_shown': '~/.claude/rules/code-style.md', 'agent': 'claude', 'group': 'rules',
+             'mode': SHARED_MODES['claude-style'], 'source': 'studio', 'status': 'same', 'refused': [],
+             'can_undo': False, 'last_apply': None,
+             'copies': [
+                 {'machine': 'studio', 'label': 'Studio', 'online': True, 'supported': True, 'exists': True,
+                  'sha256': '3333cccc', 'size': 1120, 'mtime': now - 7200, 'refused': None, 'error': None},
+                 {'machine': 'laptop', 'label': 'Laptop', 'online': True, 'supported': True, 'exists': True,
+                  'sha256': '3333cccc', 'size': 1120, 'mtime': now - 7200, 'refused': None, 'error': None},
+                 {'machine': 'tower', 'label': 'Tower', 'online': True, 'supported': True, 'exists': True,
+                  'sha256': '3333cccc', 'size': 1120, 'mtime': now - 7200, 'refused': None, 'error': None},
+             ]},
+            {'id': 'codex-agents', 'path_shown': '~/.codex/AGENTS.md', 'agent': 'codex', 'group': 'instructions',
+             'mode': SHARED_MODES['codex-agents'], 'source': None, 'status': 'only_on_one', 'refused': [],
+             'can_undo': False, 'last_apply': None,
+             'copies': [
+                 {'machine': 'studio', 'label': 'Studio', 'online': True, 'supported': True, 'exists': True,
+                  'sha256': '4444dddd', 'size': 940, 'mtime': now - 14400, 'refused': None, 'error': None},
+                 {'machine': 'laptop', 'label': 'Laptop', 'online': True, 'supported': True, 'exists': False,
+                  'sha256': None, 'size': 0, 'mtime': None, 'refused': None, 'error': None},
+                 {'machine': 'tower', 'label': 'Tower', 'online': True, 'supported': True, 'exists': False,
+                  'sha256': None, 'size': 0, 'mtime': None, 'refused': None, 'error': None},
+             ]},
+        ],
+    }
+
+
+def shared_files_post(op, body):
+    fid = body.get('id') or 'claude-md'
+    if op == 'mode':
+        if fid in SHARED_MODES and body.get('mode') in ('shared', 'only_here'):
+            SHARED_MODES[fid] = body['mode']
+        return {'ok': True}
+    if op == 'diff':
+        return {'ok': True, 'id': fid, 'path_shown': '~/.claude/CLAUDE.md', 'source': 'studio',
+                'source_label': 'Studio', 'source_sha256': '1111aaaa',
+                'diffs': [{'machine': 'laptop', 'label': 'Laptop', 'changed': True, 'target_exists': True,
+                           'changed_since_share': False, 'target_sha256': '2222bbbb', 'refused': None,
+                           'diff': '@@ -12,2 +12,4 @@\n Always run targeted tests first.\n+Keep commit messages short and plain.\n+Avoid em dashes in UI copy.\n'}],
+                'skipped_offline': []}
+    if op == 'apply':
+        return {'ok': True, 'id': fid, 'path_shown': '~/.claude/CLAUDE.md', 'batch_id': 'b-2',
+                'written': ['laptop'], 'unchanged': ['tower'], 'refused': [], 'offline': []}
+    if op == 'undo':
+        return {'ok': True, 'id': fid, 'path_shown': '~/.claude/CLAUDE.md', 'restored': ['laptop'], 'offline': []}
+    return {'ok': True}
+
+
+def limit_switch_get(machine, sid):
+    now = time.time()
+    return {
+        'ok': True,
+        'machine': machine or 'studio',
+        'label': (machine or 'studio').title(),
+        'sid': sid or '',
+        'current_agent': 'claude',
+        'current_account': 'work',
+        'can_switch': True,
+        'at_limit': True,
+        'candidates': [
+            {'id': 'default', 'name': 'Personal', 'agent': 'claude', 'auth': 'plan', 'same_provider': True,
+             'metered': False, 'five_pct': 18.0, 'five_reset': now + 3 * 3600, 'week_pct': 42.0,
+             'week_reset': now + 4 * 86400, 'credits': None, 'at_limit': False, 'available': True, 'why': None,
+             'cost_note': 'Same provider. Carries over the summary and folder.'},
+            {'id': 'codex', 'name': 'Codex', 'agent': 'codex', 'auth': 'plan', 'same_provider': False,
+             'metered': False, 'five_pct': None, 'five_reset': None, 'week_pct': 22.0,
+             'week_reset': now + 4 * 86400, 'credits': 2500.0, 'at_limit': False, 'available': True, 'why': None,
+             'cost_note': 'Hands off a compact summary to Codex on this computer.'},
+            {'id': 'client', 'name': 'Client', 'agent': 'claude', 'auth': 'plan', 'same_provider': True,
+             'metered': False, 'five_pct': 100.0, 'five_reset': now + 2 * 3600, 'week_pct': 88.0,
+             'week_reset': now + 86400, 'credits': None, 'at_limit': True, 'available': False,
+             'why': 'This account is also at its limit right now.', 'cost_note': ''},
+        ],
+    }
+
+
+def limit_switch_post(body):
+    op = body.get('op')
+    if op == 'preview':
+        return HANDOVER_VIEW
+    if op == 'confirm':
+        if body.get('confirmed') is not True:
+            return {'ok': False, 'error': 'Explicit confirmation is required before switching accounts.'}, 400
+        return {'ok': True, 'job': 'ls-1'}, 200
+    return {'ok': False, 'error': 'Unknown op'}, 400
+
+
+def offline_decorate(d):
+    if not OFFLINE_MODE:
+        return
+    for m in d['machines']:
+        if m['name'] == 'tower':
+            m['online'] = False
+            m['error'] = "Tower can't be reached right now."
+        elif m['name'] == 'laptop':
+            m['slow'] = True
 
 
 def setup_post(body):
@@ -1726,13 +2195,13 @@ def agy_decorate(d):
             if m['name'] == 'tower' and os.environ.get('SB_FIXTURE_AGY_MODELS') == 'windows':
                 m['antigravity'] = AGY_ON['studio']
                 m['features'] = [f for f in m['features'] if f != 'agy_model']
-        if OC_MODE and m['name'] in OC_ON:
-            m['features'] = m['features'] + ['opencode', 'opencode_model']
+        if m['name'] in OC_ON and OC_MODE != 'off':
+            m['features'] = list(m.get('features') or []) + ['opencode', 'opencode_model']
             m['opencode_answers'] = m['name'] == 'studio'
             if PREFS.get('opencode'):
                 m['opencode'] = fleet_mod.acp_view(fleet_mod.clean_acp(OC_ON[m['name']], 'opencode'), m.get('os'), 'opencode')
-        if COP_MODE and m['name'] in COP_ON:
-            m['features'] = m['features'] + ['copilot', 'copilot_model']
+        if m['name'] in COP_ON and COP_MODE != 'off':
+            m['features'] = list(m.get('features') or []) + ['copilot', 'copilot_model']
             m['copilot_answers'] = m['name'] == 'studio'
             if PREFS.get('copilot'):
                 m['copilot'] = fleet_mod.acp_view(fleet_mod.clean_acp(COP_ON[m['name']], 'copilot'), m.get('os'), 'copilot')
@@ -1754,7 +2223,11 @@ def agy_decorate(d):
 def agy_get(p):
     sid = p.rsplit('/', 1)[-1]
     if p.startswith('/api/asks/'):
+        if sid not in AGY_CHATS:
+            return {'ok': True, 'asks': []}
         return {'ok': True, 'asks': [oc_ask() if sid in OC_CHATS else cop_ask() if sid == 'p1' else AGY_ASK] if AGY_CHATS[sid][1] == 'waiting' else []}
+    if sid not in AGY_SAID:
+        return said_slice()
     items = AGY_SAID[sid]
     return {'ok': True, 'items': items, 'start': 0, 'end': len(items), 'more': False, 'reset': True, 'agent': acp_name(sid),
             'working': AGY_CHATS[sid][1] == 'busy'}
@@ -1815,12 +2288,42 @@ class H(BaseHTTPRequestHandler):
             acct_decorate(d)
             if ACP:
                 agy_decorate(d)
-                d['summary']['note'] = notes.pick(d['machines'], d['summary'], d['now'])  # its chats count in the top line too
-            if SETUP:
-                setup_decorate(d)
+            setup_decorate(d)
+            todo_decorate(d)
+            projects_decorate(d)
+            master_decorate(d)
+            activity_decorate(d)
+            offline_decorate(d)
+            d['summary']['note'] = notes.pick(d['machines'], d['summary'], d['now'])
             if ASLEEP:
                 asleep_decorate(d)
             return self._json(d)
+        if p.startswith('/api/todo/'):
+            parts = p.split('/')
+            return self._json(todo_get(parts[3] if len(parts) > 3 else 'studio', parts[4] if len(parts) > 4 else ''))
+        if p.startswith('/api/master/'):
+            return self._json(master_get(p.split('/')[3]))
+        if p == '/api/projects':
+            d = shifted()
+            projects_decorate(d)
+            return self._json({'ok': True, 'projects': d['projects']})
+        if p == '/api/prep':
+            return self._json(prep_plan((q.get('machine') or ['studio'])[0], (q.get('folder') or ['switchboard'])[0]))
+        if p == '/api/activity':
+            d = shifted()
+            activity_decorate(d)
+            return self._json(dict(d['activity'], ok=True))
+        if p == '/api/shared_files':
+            return self._json(shared_files_get())
+        if p == '/api/dispatch':
+            return self._json(dispatch_list(shifted()))
+        if p.startswith('/api/schedules/'):
+            sid = p.split('/')[3]
+            d = shifted()
+            sc = next((x for x in default_schedules(d) if x['id'] == sid), default_schedules(d)[0])
+            return self._json({'ok': True, 'schedule': sc})
+        if p == '/api/limit-switch':
+            return self._json(limit_switch_get((q.get('machine') or ['studio'])[0], (q.get('sid') or [''])[0]))
         if ASLEEP and (p == '/api/job/server/s-asleep' or p.startswith('/api/transcript/') and p.endswith(ASLEEP_SID)):
             return self._json(asleep_get(p))
         if REQUESTS and p.startswith('/api/asks/'):
@@ -1992,6 +2495,27 @@ class H(BaseHTTPRequestHandler):
                 return self._json(accounts_post(body))
             except HttpError as e:
                 return self._json({'ok': False, 'error': e.msg}, e.code)
+        if p == '/api/todo':
+            return self._json(todo_post(body))
+        if p == '/api/todo/send':
+            return self._json({'ok': True, 'state': 'next', 'job': None})
+        if p.startswith('/api/master/'):
+            return self._json(master_get(p.split('/')[3]))
+        if p == '/api/prep':
+            return self._json(prep_post(body))
+        if p == '/api/activity':
+            return self._json(activity_post(body))
+        if p.startswith('/api/shared_files/'):
+            return self._json(shared_files_post(p.split('/')[3], body))
+        if p == '/api/schedules':
+            return self._json(schedules_post(body))
+        if p.startswith('/api/dispatch/') and p.endswith('/stop'):
+            return self._json({'ok': True, 'state': 'stopped', 'stopping': False, 'note': 'Stopped.'})
+        if p == '/api/limit-switch':
+            res = limit_switch_post(body)
+            if isinstance(res, tuple):
+                return self._json(*res)
+            return self._json(res)
         if LATER_MODE and p == '/api/later':
             return self._json(later_post(body))
         if p == '/api/upload':

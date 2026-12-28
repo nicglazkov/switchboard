@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 #[derive(PartialEq, Clone, Copy)]
 enum Phase {
     Closed,
+    Ready,
     Listening,
     Thinking,
     Speaking,
@@ -53,11 +54,58 @@ fn a_second_window_cannot_consume_another_windows_voice_answer() {
     assert!(Turn::claim(&BUSY).is_some());
 }
 
+// Advance only after local playback finished. Polling never needs a microphone.
+fn after_reply(watch: bool, more: bool, press: bool) -> Phase {
+    match (watch, more, press) {
+        (true, _, _) => Phase::Waiting,
+        (_, false, _) => Phase::Paused,
+        (_, _, true) => Phase::Ready,
+        _ => Phase::Listening,
+    }
+}
+
+#[test]
+fn only_hands_free_reopens_the_microphone() {
+    for press in [true, false] {
+        assert!(after_reply(true, true, press) == Phase::Waiting);
+        assert!(after_reply(false, false, press) == Phase::Paused);
+    }
+    assert!(after_reply(false, true, true) == Phase::Ready);
+    assert!(after_reply(false, true, false) == Phase::Listening);
+}
+
+pub(crate) fn shortcut(saved: Option<&str>) -> (&'static str, &'static str) {
+    match saved {
+        Some("F7") => ("voice7", "f7"),
+        Some("F8") => ("voice8", "f8"),
+        _ => ("voice6", "f6"),
+    }
+}
+
+#[test]
+fn the_terminal_reserves_only_the_selected_voice_key() {
+    assert_eq!(shortcut(None), ("voice6", "f6"));
+    assert_eq!(shortcut(Some("F7")), ("voice7", "f7"));
+    assert_eq!(shortcut(Some("F8")), ("voice8", "f8"));
+    assert_eq!(shortcut(Some("other")), shortcut(None));
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn cancelled_playback_never_reports_success() {
+    let source = include_str!("speech.m");
+    let (_, rest) = source.split_once("didCancelSpeechUtterance:").unwrap();
+    let (cancel, _) = rest.split_once("didFinishSpeechUtterance:").unwrap();
+    assert!(cancel.contains("s == speaker") && cancel.contains(r#"finish:@"E"#));
+    assert!(!cancel.contains(r#"finish:@"D"#));
+}
+
 pub struct Voice {
     turn: Option<Turn>,
     app: Entity<AppState>,
     audio: Audio,
     active: bool,
+    key_down: bool,
     phase: Phase,
     epoch: u64,
     session: String,
@@ -83,6 +131,7 @@ impl Voice {
             turn: None,
             audio: Audio::default(),
             active: false,
+            key_down: false,
             phase: Phase::Closed,
             epoch: 0,
             session: String::new(),
@@ -95,11 +144,7 @@ impl Voice {
     }
 
     pub fn key(&self, cx: &gpui::App) -> &'static str {
-        match self.app.read(cx).settings.voice_key.as_deref() {
-            Some("F7") => "voice7",
-            Some("F8") => "voice8",
-            _ => "voice6",
-        }
+        shortcut(self.app.read(cx).settings.voice_key.as_deref()).0
     }
 
     fn quiet(&mut self) {
@@ -122,6 +167,7 @@ impl Voice {
     }
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
+        self.key_down = false;
         if self.phase != Phase::Closed {
             self.pause("", cx);
             self.phase = Phase::Closed;
@@ -130,8 +176,24 @@ impl Voice {
         }
     }
 
+    pub fn press(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::replace(&mut self.key_down, true) {
+            self.toggle(cx);
+        }
+    }
+
+    pub fn release(&mut self, key: &str) {
+        if matches!(key, "f6" | "f7" | "f8") {
+            self.key_down = false;
+        }
+    }
+
     pub fn toggle(&mut self, cx: &mut Context<Self>) {
         match self.phase {
+            Phase::Ready => {
+                self.epoch += 1;
+                self.begin(false, cx);
+            }
             Phase::Closed | Phase::Paused => {
                 static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 self.turn = Turn::claim(&BUSY);
@@ -141,7 +203,7 @@ impl Voice {
                 }
                 self.session = sb_core::talk::new_id();
                 self.words.clear();
-                self.line = "Try “Which chats need me?” or “Check CI for Atlas.”".into();
+                self.line = "Try “Which chats need me?” or “What needs my attention?”".into();
                 self.begin(false, cx);
             }
             Phase::Waiting | Phase::Thinking => self.pause("Paused. Check the chat for any work already sent.", cx),
@@ -182,14 +244,30 @@ impl Voice {
                     if let Some(reason) = event.strip_prefix('E') {
                         s.pause(reason, cx);
                     } else if speaking && event == "D" {
-                        if s.watch {
-                            s.send("", cx);
-                        } else if s.ticket.is_some() || s.listen_again {
-                            s.begin(false, cx);
-                        } else {
-                            s.turn = None;
-                            s.phase = Phase::Paused;
-                            cx.notify();
+                        let press = s.app.read(cx).settings.voice_press;
+                        let next = after_reply(s.watch, s.ticket.is_some() || s.listen_again, press);
+                        match next {
+                            Phase::Waiting => s.send("", cx),
+                            Phase::Listening => s.begin(false, cx),
+                            Phase::Ready => {
+                                s.phase = next;
+                                cx.notify();
+                                // Do not keep the other windows locked out if the person walks away.
+                                cx.spawn(async move |this, cx| {
+                                    cx.background_executor().timer(Duration::from_secs(45)).await;
+                                    let _ = this.update(cx, |s, cx| {
+                                        if s.epoch == epoch && s.phase == Phase::Ready {
+                                            s.pause("Time’s up. Press Talk to start again.", cx);
+                                        }
+                                    });
+                                })
+                                .detach();
+                            }
+                            _ => {
+                                s.turn = None;
+                                s.phase = Phase::Paused;
+                                cx.notify();
+                            }
                         }
                     } else if !speaking && event.starts_with('R') && !event[1..].trim().is_empty() {
                         let text = event[1..].trim();
@@ -261,8 +339,9 @@ impl Render for Voice {
             return div().absolute();
         }
         let t = Theme::get(cx);
-        let key = self.app.read(cx).settings.voice_key.clone().unwrap_or_else(|| "F6".into());
+        let key = shortcut(self.app.read(cx).settings.voice_key.as_deref()).1.to_ascii_uppercase();
         let status = match self.phase {
+            Phase::Ready => "Your turn",
             Phase::Listening => "Listening",
             Phase::Speaking => "Speaking",
             Phase::Thinking => "Thinking",
@@ -270,9 +349,26 @@ impl Render for Voice {
             _ => "Paused",
         };
         let mic = self.phase == Phase::Listening;
-        let mut keys = div().flex().items_center().gap(px(4.)).child("Talk or pause");
+        let talk = matches!(self.phase, Phase::Ready | Phase::Paused);
+        let action = if talk { "Talk" } else { "Pause" };
+        let press = self.app.read(cx).settings.voice_press;
+        let mut turns = div().flex().flex_wrap().gap(px(4.));
+        for (label, manual) in [("Hands-free", false), ("Press each turn", true)] {
+            turns =
+                turns.child(ui::seg_btn(&t, label, manual == press, false).aria_label(label).child(label).on_click(
+                    cx.listener(move |s, _: &ClickEvent, _, cx| {
+                        s.app.update(cx, |app, cx| {
+                            app.settings.voice_press = manual;
+                            app.save_settings();
+                            cx.notify();
+                        });
+                        cx.notify();
+                    }),
+                ));
+        }
+        let mut keys = div().flex().flex_wrap().items_center().gap(px(4.)).child("Talk or pause");
         for k in ["F6", "F7", "F8"] {
-            keys = keys.child(ui::seg_btn(&t, k, key == k, false).child(k).on_click(cx.listener(
+            keys = keys.child(ui::seg_btn(&t, k, key == k, false).aria_label(k).child(k).on_click(cx.listener(
                 move |s, _: &ClickEvent, _, cx| {
                     s.app.update(cx, |app, cx| {
                         app.settings.voice_key = Some(k.into());
@@ -296,6 +392,9 @@ impl Render for Voice {
             content = content.child(ui::wrap(self.words.clone()).flex_none().text_color(t.ink2));
         }
         content = content.child(ui::wrap(self.line.clone()).flex_none().text_color(t.ink));
+        if self.phase == Phase::Ready {
+            content = content.child(ui::wrap(format!("Press {key} or Talk to reply.")).text_color(t.ink2));
+        }
         let panel = div()
             .id("voice-panel")
             .occlude()
@@ -335,17 +434,22 @@ impl Render for Voice {
                     .gap(px(8.))
                     .child(
                         ui::primary_btn(&t, "voice-toggle", 36.)
-                            .child(if self.phase == Phase::Paused { "Talk" } else { "Pause" })
+                            .role(gpui::Role::Button)
+                            .aria_label(action)
+                            .child(action)
                             .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.toggle(cx))),
                     )
                     .child(
                         ui::line_btn(&t, "voice-close", 36.)
+                            .role(gpui::Role::Button)
+                            .aria_label("Close voice")
                             .child("Close voice")
                             .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.close(cx))),
                     ),
             )
+            .child(turns)
             .child(keys)
-            .child(ui::wrap("Use headphones for privacy. Only text goes to Switchboard."));
+            .child(ui::wrap("Use headphones to avoid echo. Only text goes to Switchboard."));
         div().absolute().inset_0().flex().items_center().justify_center().p(px(8.)).child(panel)
     }
 }

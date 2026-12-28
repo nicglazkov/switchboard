@@ -337,7 +337,7 @@ The helper on your other computers and the app stay until you remove them there.
 A device reaches your home computer from another network in one of two ways: over a VPN (virtual private
 network), or by device key. Never forward the ports to the internet.
 
-Device keys are off until you turn them on. They identify your devices and encrypt the connection.
+Device keys identify your devices and encrypt the connection.
 You also need a way to reach the home computer. Choose one in **Settings > Connections**.
 
 - **My own Tailscale** uses your existing network. Set up Tailscale on both devices.
@@ -361,7 +361,7 @@ leaves home, pick the Tailscale name in `switchboard setup` before you add it.
 ## With device keys
 
 !!! note ""
-    Device keys are off until you turn them on.
+    The server installer turns on device keys after a fresh home computer links itself. Updates keep your choice. To skip this step, use `--no-keys` or `-NoKeys` on Windows.
 
 A device key is a key that a computer or phone makes for itself. With device keys, a computer joins your home
 computer with a pairing link. Without a relay, also enter the home IP address and port shown in **Settings > Devices**.
@@ -371,7 +371,7 @@ later, from the desktop app or with `switchboard keys on`. See
 
 ### Install a home computer with keys on
 
-Add `--keys` to the installer's flags, or `-Keys` on Windows:
+To also get a pairing offer, add `--keys` or `-Keys` on Windows.
 
 === "macOS"
 

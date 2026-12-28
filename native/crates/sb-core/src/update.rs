@@ -989,6 +989,66 @@ pub fn restore_if_stranded(kind: Kind, running: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Informational only. App installs still require a verified Offer.
+#[derive(Clone, Deserialize)]
+pub struct ComputerUpdate {
+    pub id: String,
+    pub target: String,
+    pub kind: String,
+    pub label: String,
+    pub want: Option<String>,
+    pub error: Option<String>,
+    pub notes: Option<String>,
+    pub restarts: Vec<String>,
+    pub chats: usize,
+    pub later: bool,
+    pub state: String,
+}
+
+#[derive(Deserialize)]
+pub struct PendingList {
+    pub updates: Vec<ComputerUpdate>,
+}
+
+impl ComputerUpdate {
+    pub fn description(&self) -> String {
+        let what = if self.kind == "server" { "Home server" } else { "Helper" };
+        let mut text = format!("{what} on {}", self.label);
+        if let Some(version) = &self.want {
+            text.push_str(&format!(" to {version}"));
+        }
+        if self.state == "off" {
+            text.push_str(". Offline. Reconnect before updating");
+        } else if self.state == "running" {
+            text.push_str(". Updating");
+        } else if self.state == "failed" {
+            text.push_str(". Update failed");
+        } else if self.kind == "server" {
+            text.push_str(". See server settings");
+        } else {
+            text.push_str(". Update on that computer");
+        }
+        if !self.restarts.is_empty() {
+            text.push_str(&format!(". Restarts {}", self.restarts.join(", ")));
+        }
+        if self.chats > 0 {
+            text.push_str(&format!(". Running chats stay open ({})", self.chats));
+        }
+        text
+    }
+}
+
+#[test]
+fn helper_notice_keeps_the_target_and_names_the_restart() {
+    let item: ComputerUpdate = serde_json::from_str(
+        r#"{"id":"helper:work","target":"2+3","kind":"helper",
+        "label":"Work","want":"2","state":"off","restarts":["link"],"chats":2,"later":false}"#,
+    )
+    .unwrap();
+    let text = item.description();
+    assert!(text.contains("Work") && text.contains("Offline") && text.contains("link") && text.contains("(2)"));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

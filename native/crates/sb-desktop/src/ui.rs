@@ -507,6 +507,7 @@ pub fn icon_btn(t: &Theme, id: impl Into<gpui::ElementId>, ic: &str, size: f32) 
         .role(gpui::Role::Button)
         .flex_none()
         .size(px(size))
+        .aria_label(ic.replace('-', " "))
         .flex()
         .items_center()
         .justify_center()
@@ -533,6 +534,14 @@ pub fn caption_btn(
         .id(id)
         .flex_none()
         .w(px(46.))
+        .role(gpui::Role::Button)
+        .aria_label(if close {
+            "Close"
+        } else if ic.contains("min") {
+            "Minimize"
+        } else {
+            "Maximize or restore"
+        })
         .h_full()
         .flex()
         .items_center()
@@ -1012,12 +1021,14 @@ pub fn dropdown(
     label: impl Into<SharedString>,
     open: bool,
 ) -> gpui::Stateful<Div> {
+    let label: SharedString = label.into();
     line_btn(t, id, 28.)
+        .aria_label(label.to_string())
         .px(px(10.))
         .max_w(px(280.))
         .when(open, |d| d.bg(t.press))
         .when_some(ic, |d, i| d.child(icon(i, 13., t.dim)))
-        .child(line(label.into()).text_size(px(12.5)))
+        .child(line(label).text_size(px(12.5)))
         .child(icon("down", 11., t.faint))
 }
 
@@ -1272,6 +1283,8 @@ pub fn drop_menu(
         let (about, name) = (it.about, it.label.clone());
         let row = div()
             .id(SharedString::from(format!("{id}-{i}")))
+            .role(gpui::Role::Button)
+            .aria_label(name.to_string())
             .flex_none() // a long menu scrolls; its rows keep their height
             .min_h(px(30.))
             .px(px(8.))

@@ -689,6 +689,7 @@ class ServerAccountsTest(unittest.TestCase):
 
     def test_menu_without_chat_reads_and_stale_destinations(self):
         path = '/api/accounts/destinations'
+        orig_snap = self.f.snapshot
         self.f.snapshot = lambda: self.fail('menu read the chat list')
         self.f._record_week()
         self.assertEqual(self.f.usage('work')['week']['pct'], 70.0)
@@ -720,6 +721,22 @@ class ServerAccountsTest(unittest.TestCase):
         self.assertTrue(self.app.get(path, peer='two')['ok'])
         self.clock[0] += 60
         self.assertTrue(self.app.get(path, peer='one')['ok'])
+
+        # Non-matching search skips _destination hashing under fleet.lock.
+        with mock.patch.object(self.app, '_destination', side_effect=AssertionError('should not hash non-matching row')):
+            self.assertEqual(self.app.get(path, {'q': ['nomatch-zzz']}, peer='three')['rows'], [])
+
+        # An explicit null destination_version is ignored, and an offline destination allows scheduling for when online.
+        self.f.snapshot = orig_snap
+        self.f.unlinked.discard('desk')
+        self.f.state['desk']['accounts'] = [a for a in self.f.state['desk']['accounts'] if a.get('name')]
+        self.f.store('desk', {'online': False})
+        off_row = self.app.get(path, {'machine': ['desk'], 'account': ['work']}, peer='four')['rows'][0]
+        self.assertFalse(off_row['online'])
+        sched = self.app.post('/api/new', dict(off_row, prompt='Hello', when={'kind': 'on'}))
+        self.assertTrue(sched.get('ok'), sched)
+        null_ver = self.app.post('/api/new', {'machine': 'desk', 'account': 'work', 'destination_version': None, 'prompt': 'Hi', 'when': {'kind': 'on'}})
+        self.assertTrue(null_ver.get('ok'), null_ver)
 
     def test_each_account_has_its_own_limits_and_week(self):
         self.assertEqual(self.f.account_ids(), ['default', 'work'])

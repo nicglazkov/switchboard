@@ -297,6 +297,34 @@ class ServerSharedFilesTest(unittest.TestCase):
         self.assertIsNone(lap['exists'])
         self.assertEqual(lap['error'], 'Offline')
 
+    def test_only_retired_unchanged_backup_pairs_are_removed(self):
+        files = self.app.feat.syncfiles
+        for n in (1, 2):
+            batch = f'sb-{n:012x}'
+            files._save_server_backup(batch, 'work', 'file', True, 'Original')
+            path = files.backup_dir / f'{batch}_work_file.bak'
+            if n == 2:
+                path.write_text('Edited')
+            files._retire_backup(batch, 'work', 'file')
+            self.assertEqual(path.exists(), n == 2)
+            self.assertEqual(path.with_suffix('.json').exists(), n == 2)
+
+    def test_local_section_stays_on_one_computer_and_undo_preserves_it(self):
+        source, target = [self.homes[n] / '.claude' / 'CLAUDE.md' for n in ('studio', 'laptop')]
+        for path in (source, target):
+            path.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text('First\n')
+        self._apply_preview()
+        extra = '<!-- switchboard:local -->\nLocal instructions\n'
+        target.write_text('First\n' + extra)
+        source.write_text('Second\n')
+        self.assertEqual(self._apply_preview()['written'], ['laptop'])
+        self.assertEqual(target.read_text(), 'Second\n' + extra)
+        with self.assertRaises(server.HttpError):
+            self.app.post('/api/shared_files/diff', {'source': 'laptop', 'id': 'claude:CLAUDE.md'}, ua='SwitchboardDesktop/1.0')
+        self.app.post('/api/shared_files/undo', {'id': 'claude:CLAUDE.md'}, ua='SwitchboardDesktop/1.0')
+        self.assertEqual(target.read_text(), 'First\n' + extra)
+
     def test_never_overwrites_file_changed_on_target_since_last_share(self):
         (self.homes['studio'] / '.claude').mkdir(parents=True)
         (self.homes['laptop'] / '.claude').mkdir(parents=True)

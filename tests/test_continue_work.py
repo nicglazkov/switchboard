@@ -192,6 +192,24 @@ class ContinueWithWorkTests(unittest.TestCase):
         }
         return _FakeApp(states, lambda m, req: self._run_on_machine(m, req, fail_start=fail_start))
 
+    def test_move_checks_an_older_helpers_actual_ignored_list_before_apply(self):
+        app = self._make_app()
+        calls = []
+
+        def dispatch(machine, req):
+            calls.append(req['verb'])
+            if req['verb'] == 'ws_have':
+                return {'ok': True}
+            if req['verb'] == 'ws_snapshot':
+                return {'ok': True, 'snap_id': 's-000000000001', 'bundle_b64': 'bundle',
+                        'included_ignored': ['extra.cache']}
+            self.fail('unreviewed snapshot reached destination')
+
+        app.dispatch_rpc = dispatch
+        with self.assertRaisesRegex(srv.HttpError, 'Review the copy'):
+            app.workspace.transfer('job', 'laptop', 'studio', {'sid': self.SID}, 'demo', ['approved.cache'])
+        self.assertEqual(calls, ['ws_have', 'ws_snapshot'])
+
     def test_preview_lists_secrets_ignored_and_detects_wrong_repo_or_offline(self):
         (self.src / 'app.py').write_text('print("v1")\n', encoding='utf-8')
         (self.src / 'new.py').write_text('x = 1\n', encoding='utf-8')

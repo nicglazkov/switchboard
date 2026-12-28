@@ -12,7 +12,14 @@ from tests.helpers import free_port
 ROOT = Path(__file__).resolve().parents[1]
 INSTALL = ROOT / 'scripts' / 'install'
 
-GOOD_SERVER = '''import http.server, os, socket
+GOOD_SERVER = '''import http.server, os, socket, runpy, threading
+alive = runpy.run_path(%r)['_pid_alive']
+owner = %d
+def watch_owner():
+    while alive(owner):
+        threading.Event().wait(1)
+    os._exit(0)
+threading.Thread(target=watch_owner, daemon=True).start()
 socket.getfqdn = lambda *a: ""  # (http.server looks up a name before it listens, which can take long)
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -24,7 +31,7 @@ class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 http.server.HTTPServer(('127.0.0.1', int(os.environ['SB_TEST_PORT'])), H).serve_forever()
-'''
+''' % (str(ROOT / 'agent' / 'sb.py'), os.getpid())
 BAD_SERVER = 'import sys\nsys.exit(3)\n'
 
 # python3 as the scripts find it. The downloads part (server/downloads.py, or python3 -m http.server 8131 before
@@ -93,7 +100,8 @@ class Scripts(unittest.TestCase):
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix='sb-install-')).resolve() / self.FOLDER
-        self.addCleanup(self.cleanup)
+        ports = [free_port(lease=self.addCleanup) for _ in range(4)]
+        self.addCleanup(self.cleanup)  # stop children before releasing the port leases
         self.home = self.tmp / 'home'
         self.fake = self.tmp / 'bin'
         self.home.mkdir(parents=True)
@@ -104,16 +112,16 @@ class Scripts(unittest.TestCase):
             self.shim(t, SERVICE % self.services)
         for real, rc in (('security', 44), ('secret-tool', 1), ('loginctl', 1)):  # (nothing is kept there)
             self.shim(real, SERVICE.replace('\nexit 0', f'\nexit {rc}') % self.services)
-        self.port = free_port()
+        self.port = ports[0]
         self.url = f'http://127.0.0.1:{self.port}/'
         self.share = self.home / '.local' / 'share' / 'switchboard'
         self.bin = self.home / '.local' / 'bin'
         self.env = dict(HOME=str(self.home), PATH=f'{self.fake}:/usr/bin:/bin:/usr/sbin:/sbin', TZ='UTC', NO_COLOR='1',
                         LANG='C', DBUS_SESSION_BUS_ADDRESS='unix:path=/nowhere', SWITCHBOARD_CGROUP='/dev/null', SWITCHBOARD_APPLICATIONS=str(self.tmp / 'Applications'), SB_TEST_PORT=str(self.port), SWITCHBOARD_INSTALL_CHECK_URL=self.url,
-                        SWITCHBOARD_PORT=str(self.port), SWITCHBOARD_DOWNLOADS_PORT=str(free_port()), SWITCHBOARD_HUB_PORT=str(free_port()),
+                        SWITCHBOARD_PORT=str(self.port), SWITCHBOARD_DOWNLOADS_PORT=str(ports[1]), SWITCHBOARD_HUB_PORT=str(ports[2]),
                         SWITCHBOARD_RETRY_SLEEP='0.01', FAKE_LOG=str(self.tmp / 'calls.log'),
                         # no test reaches a hub that really runs on this computer: nothing listens on this port
-                        SWITCHBOARD_HUB_URL=f'http://127.0.0.1:{free_port()}', SWITCHBOARD_HUB_WAIT='1',
+                        SWITCHBOARD_HUB_URL=f'http://127.0.0.1:{ports[3]}', SWITCHBOARD_HUB_WAIT='1',
                         **{k: v for k, v in ((temproot.MARK, os.environ.get(temproot.MARK)), (temproot.BOX, str(self.tmp.parent))) if v})
 
     def cleanup(self):
@@ -139,7 +147,8 @@ class Scripts(unittest.TestCase):
             p = subprocess.run(['bash', str(script), *args], stdin=subprocess.DEVNULL, stdout=f,
                                stderr=subprocess.STDOUT, env=dict(self.env, **env), cwd=str(self.tmp), timeout=180)
         said = out.read_text(errors='replace')
-        if p.returncode and 'did not start' in said and env.get('SWITCHBOARD_INSTALL_WAIT') == '20':
+        if p.returncode and env.get('SWITCHBOARD_INSTALL_WAIT') == '20' and (
+                'did not start' in said or 'in use' in said or 'already taken' in said):
             try:
                 said += self.why()
             except Exception as e:  # what the installer said is never lost to this
@@ -192,6 +201,16 @@ class Scripts(unittest.TestCase):
 
     def installed_version(self):
         return (self.share / 'app' / 'VERSION').read_text().split()[0]
+
+
+class PortLease(unittest.TestCase):
+    def test_installer_keeps_its_port_across_other_allocations(self):
+        port = free_port(lease=self.addCleanup)
+        for _ in range(45):
+            self.assertNotEqual(free_port(), port)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as other:
+            with self.assertRaises(OSError):
+                other.bind(('127.0.0.1', port))
 
 
 class Installs(Scripts):
@@ -957,6 +976,17 @@ class SelfLink(Installs):
     def node_calls(self):
         log = Path(self.env['FAKE_LOG'])
         return [l[5:] for l in log.read_text().splitlines() if l.startswith('node ')] if log.exists() else []
+
+    def test_fresh_link_turns_on_keys_without_minting_an_offer(self):
+        for version in ('1.0.0', '2.0.0'):
+            script = self.kit(version)
+            (script.parents[2] / 'server' / 'keys.py').write_text(
+                "import sys\nif 'on' in sys.argv: print('enabled')\nelse: print('off')\n")
+            code, out = self.run_script(script, '--yes', '--no-setup', '--plain', '--no-service',
+                                        '--hub-binary', self.hub('A'), SWITCHBOARD_INSTALL_WAIT='20')
+            self.assertEqual(code, 0, out)
+            self.assertEqual('== Keys' in out, version == '1.0.0')
+            self.assertEqual(self.fakehub.codes, 1)
 
     def test_a_first_install_links_this_computer_and_an_update_does_not_link_it_again(self):
         out = self.go()

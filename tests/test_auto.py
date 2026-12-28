@@ -239,6 +239,14 @@ class AutoServer(unittest.TestCase):
         r = app.post('/api/route', {'prompt': 'notes'})
         self.assertEqual((r['folder'], r['create']), ('', False))  # only a repo that machine listed
 
+    def test_offline_hint_respects_allowed_computers_and_account(self):
+        auto = self.make().feat.auto
+        snap = {'machines': [dict(name=n, online=False, accounts=[{'id': 'default', 'signed_in': True}])
+                             for n in ('desk', 'tower')]}
+        with mock.patch.object(auto, 'caps', return_value={'os': 'mac'}):
+            self.assertEqual(auto.unavailable(snap, 'claude', None, {'desk'}).extra['offline'], ['desk'])
+            self.assertNotIn('offline', auto.unavailable(snap, 'claude', 'missing', None).extra)
+
     def test_offline_machines_are_not_picked(self):
         app = self.make()
         self.f.down.add('tower')
@@ -300,7 +308,7 @@ class AutoServer(unittest.TestCase):
         r = app.post('/api/new', {'machine': 'auto', 'prompt': 'x'})
         j = self.wait(r['job'])
         self.assertEqual((j['state'], j['machine']), ('error', 'auto'))
-        self.assertEqual(j['error'], 'No computer Auto can use is online right now.')
+        self.assertEqual(j['error'], 'No available computer has this agent and account ready. Check sign-in and Auto settings.')
         self.assertEqual(self.f.verbs('start'), [])
 
 

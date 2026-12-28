@@ -132,6 +132,11 @@ fn opencode_and_copilot_say_what_they_need() {
 
 #[test]
 fn the_button_and_the_line_say_what_happens_on_each_computer() {
+    assert_eq!(super::draw::install_action("Install on Work".into(), true, false), "Update on Work");
+    assert_eq!(
+        super::draw::install_action("Install on 2 computers".into(), true, true),
+        "Install or update on 2 computers"
+    );
     let (s, l, t) = ("Studio", "Laptop", "Tower");
     let free = |install: &[&str], sign: &[&str]| draw::go_word(install, sign, true);
     let word = |install: &[&str], sign: &[&str]| draw::go_word(install, sign, false);

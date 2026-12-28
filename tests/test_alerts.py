@@ -57,6 +57,13 @@ class Base(unittest.TestCase):
 
 
 class QuestionTest(Base):
+    def test_unreadable_alerts_keep_the_last_list(self):
+        alerts = self.app.alerts
+        alerts.open['chat'] = {'at': 1}
+        alerts.mem.loaded = False
+        alerts._take(None, 'unreadable')
+        self.assertIn('chat', alerts.open)
+
     def test_one_alert_that_says_which_chat_and_what_it_wants(self):
         row = asks()
         self.look(0, row)

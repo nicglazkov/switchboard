@@ -162,8 +162,13 @@ def parse_rule(spec, default_tz, now, bad):
         raise bad('Pick a valid time zone.')
     tz_name = tz_name.strip()
     zone = _get_zone(tz_name)
-    if zone is None:
-        raise bad(f'Unknown time zone: {tz_name}.')
+    if zone is None and tz_name != 'local':
+        if _get_zone('UTC') is None and not spec.get('tz'):
+            tz_name = 'local'
+        elif _get_zone('UTC') is None:
+            raise bad("Time zone data is missing. Choose local time on the home computer.")
+        else:
+            raise bad(f'Unknown time zone: {tz_name}.')
 
     if kind == 'once':
         if num(spec.get('at')):
@@ -828,7 +833,7 @@ class Schedules:
             'model': self._model_of(sc),
             'account': req.get('account'),
             'rule': dict(sc['rule']),
-            'summary': describe_rule(sc['rule']),
+            'summary': describe_rule(sc['rule']) + (' (home computer time)' if sc['rule'].get('tz') == 'local' else ''),
             'missed': sc['missed'],
             'enabled': bool(sc.get('enabled')),
             'next_at': sc.get('next_at'),

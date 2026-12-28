@@ -447,8 +447,13 @@ class InstallWithKeys(scripts.Installs):
         self.assertEqual(self.started(self.node_calls()), [f'pair {self.fakehub.addr} CODE1', 'install', 'code'])
         self.assertEqual((self.home / 'starts.log').read_text().split(), ['off', 'both'], 'one restart, after the mode')
 
-    def test_without_the_option_nothing_about_keys_changes(self):
+    def test_a_fresh_home_computer_turns_keys_on_by_itself(self):
         out = self.go('1.0.0')
+        self.assertIn('Keys are on', out)
+        self.assertEqual(self.mode(), 'both')
+
+    def test_with_no_keys_nothing_about_keys_changes(self):
+        out = self.go('1.0.0', '--no-keys')
         self.assertNotIn('Keys', out)
         self.assertIsNone(self.mode())
         self.assertNotIn('code', self.node_calls())

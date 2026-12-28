@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime};
 
 use gpui::{
     AnyElement, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px, relative,
+    StatefulInteractiveElement, Styled, div, prelude::*, px, relative,
 };
 use sb_core::update::{self as up, Offer};
 
@@ -137,15 +137,40 @@ impl AppState {
     pub fn check_update(&mut self, cx: &mut Context<Self>) {
         let now = AppState::now();
         if up::check_due(now, self.update_started, self.update_at, self.update_fails, self.update_busy) {
-            self.look_for_update(cx);
+            self.check_offers(cx);
         }
     }
 
     /// Looks now (Settings > Updates, Check now), unless a look is already under way.
     pub fn look_for_update(&mut self, cx: &mut Context<Self>) {
+        if self.settings.deferred_build.take().is_some() {
+            self.save_settings();
+        }
+        self.check_offers(cx);
+    }
+
+    fn check_offers(&mut self, cx: &mut Context<Self>) {
         if up::off_reason().is_some() || self.update_busy {
             return;
         }
+        let source = self.core.clone();
+        let client = source.clone();
+        cx.spawn(async move |this, cx| {
+            let pending = cx.background_executor().spawn(async move { client.pending_updates() }).await;
+            let _ = this.update(cx, |app, cx| {
+                if Arc::ptr_eq(&source, &app.core)
+                    && let Ok(list) = pending
+                {
+                    app.pending_updates = list
+                        .updates
+                        .into_iter()
+                        .filter(|i| !i.later && matches!(i.kind.as_str(), "helper" | "server"))
+                        .collect();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         self.update_at = Some(AppState::now());
         self.update_busy = true;
         cx.notify();
@@ -585,14 +610,18 @@ pub fn offer_title(o: &Offer) -> String {
 impl BoardView {
     /// The header's "Update ready" pill, when there is a newer build.
     pub fn update_chip(&self, c: &Ctx) -> Option<AnyElement> {
-        c.app.update.as_ref()?;
+        if c.app.pending_updates.is_empty() && !show_offer(c.app) {
+            return None;
+        }
         let t = c.t;
         let failed = matches!(c.app.upd, Upd::Failed(_));
-        let label = chip_label(&c.app.upd);
+        let label = if !show_offer(c.app) { "Computer updates".into() } else { chip_label(&c.app.upd) };
         let tint = if failed { t.bad } else { t.accent };
         Some(
             div()
                 .id("update-chip")
+                .role(gpui::Role::Button)
+                .aria_label(label.clone())
                 .flex_none()
                 .h(px(28.))
                 .px(px(10.))
@@ -618,96 +647,159 @@ impl BoardView {
     }
 
     /// What the update is, with Restart to update and Install on quit (or how the download is going).
-    pub fn update_pop(&self, c: &Ctx) -> Option<AnyElement> {
+    pub fn update_pop(&self, c: &Ctx, w: f32) -> Option<AnyElement> {
         if !self.update_open {
             return None;
         }
-        let o: Offer = c.app.update.clone()?;
+        if !show_offer(c.app) && c.app.pending_updates.is_empty() {
+            return None;
+        }
         let t = c.t;
         let cx = c.cx;
-        let built = o.built.map(|b| format!("Built {}. ", sb_core::fmt::md(b))).unwrap_or_default();
-        let queued = matches!(c.app.upd, Upd::OnQuit(_));
-        let note = if queued {
-            format!("{built}The update will install when you quit. Your chats keep running.")
-        } else {
-            format!("{built}Restart Switchboard to install now, or install when you quit. Your chats keep running.")
-        };
-        let btn = |id: &'static str, label: &'static str| {
-            ui::ghost(&t, id, Some(label), None).h(px(32.)).px(px(10.)).text_size(px(13.))
-        };
-        let body = match &c.app.upd {
-            Upd::Getting { got, total, then } => {
-                let (g, n) = (got.load(Ordering::Relaxed), total.load(Ordering::Relaxed));
-                let f = if n > 0 { (g as f32 / n as f32).clamp(0.02, 1.) } else { 0.1 };
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(div().text_size(px(13.)).text_color(t.ink2).child(match (f >= 1., then) {
-                        (false, _) => "Downloading update",
-                        (true, Then::Restart) => "Installing update. Switchboard will reopen.",
-                        (true, Then::OnQuit) => "Verifying update",
-                    }))
-                    .child(
-                        div()
-                            .h(px(4.))
-                            .rounded_full()
-                            .bg(t.track)
-                            .child(div().h_full().w(relative(f)).rounded_full().bg(t.accent)),
-                    )
-                    .into_any_element()
-            }
-            st => div()
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .children(match st {
-                    Upd::Failed(e) => Some(ui::wrap(e.clone()).text_size(px(12.5)).text_color(t.bad)),
-                    _ => None,
-                })
-                .child(
+        let app_offer = c.app.update.as_ref().filter(|_| show_offer(c.app)).map(|o| {
+            let built = o.built.map(|b| format!("Built {}. ", sb_core::fmt::md(b))).unwrap_or_default();
+            let queued = matches!(c.app.upd, Upd::OnQuit(_));
+            let note = if queued {
+                format!("{built}The update will install when you quit. Your chats keep running.")
+            } else {
+                format!("{built}Restart Switchboard to install now, or install when you quit. Your chats keep running.")
+            };
+            let btn = |id: &'static str, label: &'static str| {
+                ui::ghost(&t, id, Some(label), None).h(px(32.)).px(px(10.)).text_size(px(13.))
+            };
+            let body = match &c.app.upd {
+                Upd::Getting { got, total, then } => {
+                    let (g, n) = (got.load(Ordering::Relaxed), total.load(Ordering::Relaxed));
+                    let f = if n > 0 { (g as f32 / n as f32).clamp(0.02, 1.) } else { 0.1 };
                     div()
                         .flex()
-                        .flex_wrap()
-                        .justify_end()
+                        .flex_col()
                         .gap(px(8.))
-                        .when(o.page.starts_with("https://"), |d| {
-                            let page = o.page.clone();
-                            d.child(
-                                btn("upd-news", "What's new")
-                                    .on_click(move |_, _, cx| crate::state::open_link(cx, &page)),
-                            )
-                        })
-                        .child(if queued {
-                            btn("upd-cancel", "Cancel scheduled update").on_click(cx.listener(
-                                |this, _: &ClickEvent, _, cx| this.app.update(cx, |s, cx| s.cancel_on_quit(cx)),
-                            ))
-                        } else {
-                            btn("upd-later", "Close").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.update_open = false;
-                                cx.notify();
-                            }))
-                        })
-                        .when(!queued, |d| {
-                            d.child(btn("upd-quit", "Install on quit").on_click(cx.listener(
-                                |this, _: &ClickEvent, _, cx| {
-                                    this.app.update(cx, |s, cx| s.run_update(Then::OnQuit, cx))
-                                },
-                            )))
-                        })
+                        .child(div().text_size(px(13.)).text_color(t.ink2).child(match (f >= 1., then) {
+                            (false, _) => "Downloading update",
+                            (true, Then::Restart) => "Installing update. Switchboard will reopen.",
+                            (true, Then::OnQuit) => "Verifying update",
+                        }))
                         .child(
-                            ui::primary_btn(&t, "upd-go", 32.)
-                                .px(px(14.))
-                                .text_size(px(13.))
-                                .child(ui::icon("update", 14., t.on_accent))
-                                .child("Update and restart")
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.app.update(cx, |s, cx| s.run_update(Then::Restart, cx))
-                                })),
-                        ),
-                )
-                .into_any_element(),
-        };
+                            div()
+                                .h(px(4.))
+                                .rounded_full()
+                                .bg(t.track)
+                                .child(div().h_full().w(relative(f)).rounded_full().bg(t.accent)),
+                        )
+                        .into_any_element()
+                }
+                st => div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .when(matches!(st, Upd::Idle), |d| {
+                        let build = o.build.clone();
+                        d.child(btn("upd-later", "Later").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.app.update(cx, |s, cx| {
+                                s.settings.deferred_build = Some(build.clone());
+                                s.save_settings();
+                                cx.notify();
+                            });
+                            this.update_open = false;
+                            cx.notify();
+                        })))
+                    })
+                    .children(match st {
+                        Upd::Failed(e) => Some(ui::wrap(e.clone()).text_size(px(12.5)).text_color(t.bad)),
+                        _ => None,
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .justify_end()
+                            .gap(px(8.))
+                            .when(o.page.starts_with("https://"), |d| {
+                                let page = o.page.clone();
+                                d.child(
+                                    btn("upd-news", "What's new")
+                                        .on_click(move |_, _, cx| crate::state::open_link(cx, &page)),
+                                )
+                            })
+                            .child(if queued {
+                                btn("upd-cancel", "Cancel scheduled update").on_click(cx.listener(
+                                    |this, _: &ClickEvent, _, cx| this.app.update(cx, |s, cx| s.cancel_on_quit(cx)),
+                                ))
+                            } else {
+                                btn("upd-close", "Close").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.update_open = false;
+                                    cx.notify();
+                                }))
+                            })
+                            .when(!queued, |d| {
+                                d.child(btn("upd-quit", "Install on quit").on_click(cx.listener(
+                                    |this, _: &ClickEvent, _, cx| {
+                                        this.app.update(cx, |s, cx| s.run_update(Then::OnQuit, cx))
+                                    },
+                                )))
+                            })
+                            .child(
+                                ui::primary_btn(&t, "upd-go", 32.)
+                                    .px(px(14.))
+                                    .text_size(px(13.))
+                                    .child(ui::icon("update", 14., t.on_accent))
+                                    .child("Update and restart")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.app.update(cx, |s, cx| s.run_update(Then::Restart, cx))
+                                    })),
+                            ),
+                    )
+                    .into_any_element(),
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(ui::wrap(offer_title(o)).text_size(px(15.)).font_weight(FontWeight::BOLD).text_color(t.ink))
+                .child(ui::wrap(note).text_size(px(13.)).line_height(relative(1.45)).text_color(t.dim))
+                .child(body)
+        });
+        let computers = c.app.pending_updates.iter().enumerate().map(|(index, item)| {
+            let item = item.clone();
+            let notes = item.notes.clone().filter(|url| url.starts_with("https://github.com/"));
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .text_size(px(13.))
+                .child(ui::wrap(item.description()))
+                .children(notes.map(|url| {
+                    ui::link(&t, ("changes", index), "What's new")
+                        .on_click(move |_, _, cx| crate::state::open_link(cx, &url))
+                }))
+                .child(ui::link(&t, ("defer", index), "Later").on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        let core = this.app.read(cx).core.clone();
+                        let target = item.clone();
+                        let client = core.clone();
+                        let request = target.clone();
+                        this.app.update(cx, |_, cx| {
+                            cx.spawn(async move |app, cx| {
+                                let result =
+                                    cx.background_executor().spawn(async move { client.defer_update(&request) }).await;
+                                let _ = app.update(cx, |s, cx| {
+                                    if Arc::ptr_eq(&core, &s.core) {
+                                        match result {
+                                            Ok(()) => s
+                                                .pending_updates
+                                                .retain(|i| i.id != target.id || i.target != target.target),
+                                            Err(e) => s.update_err = Some(e.to_string()),
+                                        }
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
+                        });
+                    },
+                )))
+        });
         Some(
             div()
                 .absolute()
@@ -725,8 +817,9 @@ impl BoardView {
                         .id("update-pop")
                         .absolute()
                         .top(px(ui::header() + 4.))
-                        .right(px(200. + crate::chrome::app_menu_room()))
+                        .right(px(if w < 820. { 12. } else { 200. + crate::chrome::app_menu_room() }))
                         .w(px(400.))
+                        .max_w(px((w - 24.).max(260.)))
                         .max_h(relative(0.85))
                         .overflow_y_scroll()
                         .p(px(16.))
@@ -740,18 +833,20 @@ impl BoardView {
                         .flex()
                         .flex_col()
                         .gap(px(8.))
-                        .child(
-                            ui::wrap(offer_title(&o))
-                                .text_size(px(15.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(t.ink),
-                        )
-                        .child(ui::wrap(note).text_size(px(13.)).line_height(relative(1.45)).text_color(t.dim))
-                        .child(body),
+                        .children(app_offer)
+                        .children(computers),
                 )
                 .into_any_element(),
         )
     }
+}
+
+fn deferred(build: &str, later: Option<&str>, state: &Upd) -> bool {
+    matches!(state, Upd::Idle) && !build.is_empty() && Some(build) == later
+}
+
+fn show_offer(app: &AppState) -> bool {
+    app.update.as_ref().is_some_and(|o| !deferred(&o.build, app.settings.deferred_build.as_deref(), &app.upd))
 }
 
 /// The header pill's words: where the update stands, also while its popup is closed.
@@ -789,6 +884,9 @@ pub fn status_line(app: &AppState) -> String {
         None => "Switchboard checks shortly after opening.".to_string(),
     };
     let found = match (&app.update, &app.upd) {
+        (Some(o), _) if !show_offer(app) => {
+            format!(" Version {} was put off. Choose Check now to show it again.", o.version)
+        }
         (Some(o), Upd::OnQuit(_)) => format!(" Version {} will install when you quit.", o.version),
         (Some(o), _) => format!(" Version {} is ready. Select Update ready at the top of the window.", o.version),
         (None, _) if app.update_busy => String::new(),
@@ -809,6 +907,13 @@ pub fn status_line(app: &AppState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn later_only_hides_the_same_idle_build() {
+        assert!(deferred("42", Some("42"), &Upd::Idle));
+        assert!(!deferred("43", Some("42"), &Upd::Idle));
+        assert!(!deferred("42", Some("42"), &Upd::Failed("Retry".into())));
+    }
 
     #[test]
     fn the_header_pill_says_where_the_update_stands() {

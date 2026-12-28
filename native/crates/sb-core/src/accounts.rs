@@ -909,6 +909,15 @@ impl Account {
             _ => s.word().into(),
         }
     }
+    /// Keep a folder or login action bound to its displayed computer.
+    pub fn on_computer(&self, m: &OnMachine) -> Self {
+        let mut one = self.clone();
+        one.machines = vec![m.clone()];
+        one.folders = m.folders.clone();
+        one.state = state_across(&one.machines, self.api_key);
+        one
+    }
+
     /// The folders tied to it on one machine.
     pub fn folders_on(&self, machine: &str) -> Vec<String> {
         self.machines.iter().find(|m| m.machine == machine).map(|m| m.folders.clone()).unwrap_or_default()
@@ -1140,6 +1149,27 @@ pub fn build(src: &Sources, now: f64) -> Vec<Account> {
     build_rows(src, now, false).into_iter().map(|(a, _)| a).collect()
 }
 
+/// Two computers' default Claude logins count as one unless their reports contradict each other. Reports are taken at
+/// different times, so only weekly resets that both lie ahead and are clearly apart say it is another account.
+fn compatible_defaults(a: &ApiAccountRow, b: &ApiAccountRow, now: f64) -> bool {
+    const APART: f64 = 15. * 60.;
+    fn evidence(r: &ApiAccountRow) -> (Option<&str>, Option<&str>, Option<f64>) {
+        let u = r.usage.as_ref();
+        let l = r.limits.as_ref();
+        let reset = |kind: &str| -> Option<f64> { u?.limits.iter().find(|x| x.kind == kind)?.reset };
+        (
+            u.and_then(|x| x.usage_id.as_deref()).filter(|x| !x.is_empty()),
+            r.plan.as_deref().or_else(|| u?.plan.as_deref()).filter(|x| !x.is_empty()),
+            l.and_then(|x| x.seven_day_reset).or_else(|| reset("weekly_all")),
+        )
+    }
+    let (id, plan, week) = evidence(a);
+    let (other, tier, weekly) = evidence(b);
+    id.zip(other).is_none_or(|(x, y)| x == y)
+        && plan.zip(tier).is_none_or(|(x, y)| x.eq_ignore_ascii_case(y))
+        && week.zip(weekly).is_none_or(|(x, y)| x <= now || y <= now || (x - y).abs() <= APART)
+}
+
 // Registry IDs route actions. For reading usage, even codex-default may be a
 // different login on each computer. Join the two feeds for that computer first.
 fn build_rows(src: &Sources, now: f64, reading: bool) -> Vec<(Account, Option<String>)> {
@@ -1158,7 +1188,7 @@ fn build_rows(src: &Sources, now: f64, reading: bool) -> Vec<(Account, Option<St
             x.id == id
                 && (!reading
                     || (Agent::known(x.agent.as_deref()) == provider
-                        && (provider != Some(Agent::Codex) || ms[0].machine == machine)))
+                        && ((provider != Some(Agent::Codex) && id != DEFAULT_ID) || ms[0].machine == machine)))
         }) {
             Some((x, ms)) => {
                 merge(x, r);
@@ -1222,6 +1252,38 @@ fn build_rows(src: &Sources, now: f64, reading: bool) -> Vec<(Account, Option<St
             ),
         );
     }
+    // Finish joining both feeds per computer before comparing defaults. A
+    // computer with no report must never bridge two conflicting reports.
+    if reading {
+        let mut defaults: Vec<Vec<(ApiAccountRow, Vec<OnMachine>)>> = Vec::new();
+        let mut rest = Vec::new();
+        for (mut r, ms) in rows {
+            if r.id != DEFAULT_ID || Agent::known(r.agent.as_deref()) != Some(Agent::Claude) {
+                rest.push((r, ms));
+                continue;
+            }
+            if r.usage.is_none() {
+                r.usage =
+                    src.default_usage.filter(|u| ms.iter().any(|m| u.machine.as_ref() == Some(&m.machine))).cloned();
+            }
+            if let Some(group) = defaults.iter_mut().find(|g| g.iter().all(|(x, _)| compatible_defaults(x, &r, now))) {
+                group.push((r, ms));
+            } else {
+                defaults.push(vec![(r, ms)]);
+            }
+        }
+        for group in defaults {
+            let mut iter = group.into_iter();
+            let (mut r, mut ms) = iter.next().unwrap();
+            for (other, machines) in iter {
+                merge(&mut r, &other);
+                ms.extend(machines);
+            }
+            rest.push((r, ms));
+        }
+        rows = rest;
+    }
+    let split = reading && rows.iter().filter(|(r, _)| r.id == DEFAULT_ID).count() > 1;
     let sessions: Vec<&Session> = src.machines.iter().flat_map(|m| m.sessions.iter()).collect();
     let mut out: Vec<_> = rows
         .into_iter()
@@ -1233,7 +1295,13 @@ fn build_rows(src: &Sources, now: f64, reading: bool) -> Vec<(Account, Option<St
             let silk = r.endpoint.as_ref().and_then(|e| e.preset.as_deref()) == Some("silk");
             let agent = if silk { Agent::Silk } else { Agent::parse(r.agent.as_deref()) };
             let api_key = r.auth.as_deref() == Some("api_key");
-            let usage = if default { src.default_usage.or(r.usage.as_ref()) } else { r.usage.as_ref() };
+            let usage = if default && !reading {
+                src.default_usage.or(r.usage.as_ref())
+            } else if r.id == DEFAULT_ID && !split {
+                r.usage.as_ref().or(src.default_usage)
+            } else {
+                r.usage.as_ref()
+            };
             let plan = r
                 .plan
                 .as_deref()
@@ -1246,7 +1314,12 @@ fn build_rows(src: &Sources, now: f64, reading: bool) -> Vec<(Account, Option<St
             // Claude Code on another API that is not Silk's (a custom endpoint): Switchboard reads no usage from it,
             // so it has no windows to wait for, and its report's "no balance" is no failure.
             let quiet = metered && agent != Agent::Silk;
-            let windows = if quiet { Vec::new() } else { windows_of(&r, usage, agent, default, src.plan, now) };
+            let fallback = if reading {
+                r.id == DEFAULT_ID && !split && usage.is_none_or(|u| u.limits.is_empty())
+            } else {
+                default
+            };
+            let windows = if quiet { Vec::new() } else { windows_of(&r, usage, agent, fallback, src.plan, now) };
             let balance = r
                 .balance
                 .as_ref()
@@ -1263,9 +1336,10 @@ fn build_rows(src: &Sources, now: f64, reading: bool) -> Vec<(Account, Option<St
                     (m.id.clone(), label.to_string())
                 })
                 .collect();
-            let mine = sessions
-                .iter()
-                .filter(|s| account_of(s) == r.id && (!reading || agent != Agent::Codex || s.machine == ms[0].machine));
+            let mine = sessions.iter().filter(|s| {
+                account_of(s) == r.id
+                    && (!reading || (agent != Agent::Codex && !split) || ms.iter().any(|m| m.machine == s.machine))
+            });
             let running = mine.clone().filter(|s| s.alive && matches!(s.activity, Activity::Working)).count() as u32;
             let held = mine.filter(|s| s.alive && matches!(s.activity, Activity::Held)).count() as u32;
             let any_hit = windows.iter().any(|w| w.hit(now));
@@ -1548,7 +1622,7 @@ impl UsageGroup {
 }
 
 pub fn usage_key(a: &Account) -> String {
-    if a.agent == Agent::Codex
+    if (a.agent == Agent::Codex || a.id == DEFAULT_ID)
         && let Some(m) = a.machines.first()
     {
         format!("{}:{}", a.id, m.machine)
@@ -2437,6 +2511,10 @@ mod tests {
         let w = a.iter().find(|x| x.id == "w").unwrap();
         assert_eq!(w.folders.len(), 3, "the account shows every computer's ties");
         assert_eq!(w.folders_on("tower"), vec!["/home/you/work".to_string()]);
+        let mut both = w.clone();
+        both.machines[1].folders.push("/Users/you/site".into());
+        let one = both.on_computer(&both.machines[1]);
+        assert_eq!(one.untie_ops("/Users/you/site"), vec![("tower".into(), vec!["/home/you/work".into()])]);
         // Untie one: only the computer that has it hears about it, with its own list.
         assert_eq!(w.untie_ops("/Users/you/site"), vec![("desk".to_string(), vec!["/Users/you/work".to_string()])]);
         assert_eq!(w.untie_ops("/home/you/work"), vec![("tower".to_string(), vec![])]);
@@ -2587,6 +2665,39 @@ mod tests {
         assert_eq!(cx.usage_windows().map(Win::label).collect::<Vec<_>>(), vec!["Week"]);
         assert_eq!(cx.usage_windows().next().unwrap().short_reset(NOW), "");
         assert_eq!(all.iter().find(|a| a.id == "codex-default").unwrap().usage_name(), "C Studio");
+    }
+
+    #[test]
+    fn default_usage_splits_only_on_conflicting_evidence() {
+        let make = |name: &str, tier: &str, reset: f64| {
+            machine(
+                name,
+                json!([{
+                    "id":"default","agent":"claude","signed_in":true,
+                    "usage":{"plan":tier,"limits":[{"kind":"session","reset":reset,"pct":20},{"kind":"weekly_all","reset":reset,"pct":20}]}
+                }]),
+            )
+        };
+        let mut ms = [make("a", "pro", NOW + 1.), make("b", "pro", NOW + 1.), make("c", "pro", NOW + 1.)];
+        let read = |ms: &[Machine]| {
+            usage_groups(&Sources { machines: ms, listed: None, plan: &plan(), default_usage: None }, |_| false, NOW)
+        };
+        assert_eq!(read(&ms)[0].row.machines.len(), 3);
+        ms[0].accounts[0].usage.as_mut().unwrap().usage_id = Some("a".repeat(32));
+        ms[2].accounts[0].usage.as_mut().unwrap().usage_id = Some("b".repeat(32));
+        assert_eq!(read(&ms).len(), 2);
+        ms[2] = make("c", "max", NOW + 1.);
+        assert_eq!(read(&ms).len(), 2);
+        // Without ids: a few minutes apart, or a week that is already over, is the same login read at another time.
+        ms[0].accounts[0].usage.as_mut().unwrap().usage_id = None;
+        ms[2] = make("c", "pro", NOW + 600.);
+        assert_eq!(read(&ms).len(), 1);
+        ms[2] = make("c", "pro", NOW - 7. * 86400.);
+        assert_eq!(read(&ms).len(), 1);
+        ms[2] = make("c", "pro", NOW + 86400.);
+        let groups = read(&ms);
+        assert_eq!(groups.len(), 2);
+        assert_ne!(usage_key(&groups[0].row), usage_key(&groups[1].row));
     }
 
     #[test]

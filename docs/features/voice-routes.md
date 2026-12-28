@@ -10,3 +10,20 @@ Use the usual authenticated JSON POST to `/api/voice`. Never upload audio. Keep 
 * An ordinary response has `ok: true` even when nothing was found or sent. Without a ticket, the next phrase starts fresh and invalidates earlier tickets in that session. With `listen: true`, listen for it after playback. On connection loss, check the chat before trying again.
 
 Try “Which chats need me?”, “Read the question in Launch”, “Tell Launch on desk to run tests”, or “Go check on the CI for Atlas”. Repeat an ambiguous request with “on” and the computer name. If two names still match, choose on screen.
+
+## Desktop controls
+
+Choose Voice on the board or press F6 in the active window. Pick F7 or F8 in
+the panel to change the key. Switchboard reserves the selected key while the
+app has focus. Use another key if you need that one in Terminal.
+
+Hands-free listens after playback when a reply is needed. Press each turn
+keeps the microphone off until you press Talk or the shortcut. In either mode
+you must hear the full question before you can confirm. Pause cancels the
+pending question. Switching windows closes voice. A job already sent keeps
+running. Check the chat if a reply was interrupted.
+
+Use headphones. Speech uses the Mac's on-device English recognizer and voice,
+Windows System.Speech with an installed English recognizer, or PocketSphinx
+and eSpeak on Linux. After changing the default microphone, pause and press
+Talk again. If recognition or playback is unavailable, type in the chat.

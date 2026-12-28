@@ -555,7 +555,7 @@ class Release:
         self.take('linux')
         self.bash('linux', 'native/scripts/build-linux.sh', env=self.env(SB_REMOTE='src/switchboard-release'))
         return self.dist_files('Switchboard-linux-x86_64', 'Switchboard-linux-x86_64.build', 'Switchboard-linux-x86_64.tar.gz',
-                               'switchboard-node-linux', 'switchboard-hub-linux')
+                               'Switchboard-linux-x86_64.deb', 'switchboard-node-linux', 'switchboard-hub-linux')
 
     def do_mac(self):
         self.take('mac')
@@ -700,7 +700,7 @@ class Release:
 
     def whole(self):
         """out/ has every file of a release and no other, each as its step made it."""
-        want = {'Switchboard-linux-x86_64', 'Switchboard-linux-x86_64.tar.gz', 'Switchboard-mac.zip', f'Switchboard-{self.version}.dmg',
+        want = {'Switchboard-linux-x86_64.deb', 'Switchboard-linux-x86_64', 'Switchboard-linux-x86_64.tar.gz', 'Switchboard-mac.zip', f'Switchboard-{self.version}.dmg',
                 'Switchboard-windows.zip', f'Switchboard-Setup-{self.version}.exe', 'switchboard-node-linux', 'switchboard-node-mac',
                 'switchboard-node.exe', 'switchboard-server-kit.tar.gz', 'switchboard-server-kit.tar.gz.sha256', 'get-server.sh',
                 'sb.py', 'parts.json', 'SHA256SUMS', 'latest.json', 'latest.json.sig'}
@@ -753,6 +753,8 @@ class Release:
             'made_from': {'rust_crates': [{'name': n, 'version': v, **({'sha256': c} if c else {})} for n, v, c in crates],
                           'python': [{'file': a, 'sha256': s} for _, s, a in pins]},
         }
+        for line in package_growth(parts, WORK):
+            say(line)
         with open(os.path.join(self.out, 'parts.json'), 'w', encoding='utf-8') as f:
             json.dump(parts, f, indent=1)
             f.write('\n')
@@ -913,6 +915,31 @@ def github_release(repo, number):
     if len(rows) != 1:
         raise Stop("GitHub's answer about the release could not be read")
     return rows[0]
+
+
+def package_growth(parts, work):
+    """Compare like-named downloads with the newest older real build kept here."""
+    version = tuple(map(int, parts['version'].split('.')))
+    candidates = []
+    for path in glob.glob(os.path.join(work, '*-release', 'out', 'parts.json')):
+        try:
+            with open(path, encoding='utf-8') as f:
+                old = json.load(f)
+            key = tuple(map(int, old['version'].split('.')))
+            sizes = {a['file']: int(a['size']) for a in old['files']}
+            if not old['practice'] and key < version:
+                candidates.append((key, str(old['build']), sizes))
+        except (OSError, KeyError, TypeError, ValueError, AttributeError):
+            continue
+    if not candidates:
+        return ['No previous release inventory available for size comparison.']
+    key, _, sizes = max(candidates, key=lambda item: item[:2])
+    lines = ['Package sizes compared with ' + '.'.join(map(str, key))]
+    for item in parts['files']:
+        name, size = item['file'], item['size']
+        change = f'{size - sizes[name]:+d}' if name in sizes else 'new'
+        lines.append(f'{name}: {size} bytes ({change})')
+    return lines
 
 
 def newer_release(rows, version):

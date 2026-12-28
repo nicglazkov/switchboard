@@ -74,7 +74,7 @@ class Home(scripts.Installs):
 
     def files(self):
         return sorted(str(p.relative_to(self.home)) for p in self.home.rglob('*')
-                      if not p.is_dir() or p.is_symlink())
+                      if (not p.is_dir() or p.is_symlink()) and 'com.apple.python' not in p.parts)  # Apple's Python keeps its cache there
 
     def uninstall(self, *args, **env):
         return self.run_script(self.bin / 'switchboard', 'uninstall', *args, **env)

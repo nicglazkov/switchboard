@@ -73,14 +73,30 @@ class ThreadsTest(unittest.TestCase):
         m = next(m for m in snap['machines'] if m['name'] == name)
         return {s['sid']: s for s in m['sessions']}, {s['sid']: s for s in m['replaced']}
 
+    def test_cached_parent_crosses_exact_overlap_in_one_bucket(self):
+        t = self.make().feat.threads
+        start = NOW // 600 * 600 - 540
+        old = chat(1, 'Kitchen lights', 2, 1, active=start + features.OVERLAP)
+        newer = chat(2, 'Kitchen lights', 1, 0, started=start)
+        t.observe([{'name': 'desk', 'sessions': [old, newer]}], save=False)
+        self.assertIn('desk/' + sid(2), t.graph()[1])
+        old['active'] += 1
+        t.observe([{'name': 'desk', 'sessions': [old, newer]}], save=False)
+        self.assertNotIn('desk/' + sid(2), t.graph()[1])
+
     def test_exact_end_changes_inside_one_ten_minute_window(self):
+        from unittest import mock
         t = self.make().feat.threads
         row = chat(1, 'Work', 2, 1)
         row['active'] = NOW // 600 * 600 - 500
-        for _ in range(2):
+        t.observe([{'name': 'desk', 'sessions': [row]}], save=False)
+        self.assertEqual(next(iter(t.graph()[0].values()))['ended'], row['active'])
+        # Ticking active/ctx inside the same 10-minute bucket updates exact ended without recomputing parents().
+        with mock.patch.object(t, 'parents', side_effect=AssertionError('parents should stay cached')):
+            row['active'] += 1
+            row['ctx'] = (row.get('ctx') or 0) + 500
             t.observe([{'name': 'desk', 'sessions': [row]}], save=False)
             self.assertEqual(next(iter(t.graph()[0].values()))['ended'], row['active'])
-            row['active'] += 1
 
     def test_same_topic_same_folder_is_one_thread(self):
         self.make()

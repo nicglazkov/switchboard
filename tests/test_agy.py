@@ -292,6 +292,32 @@ class SetupTest(RpcBase):
         self.put('codex', 'old/codex', '0.127.9')
         self.assertIn("can't update itself", self.ask('agent_update', agent='codex')['error'])
 
+    def test_a_slow_codex_is_preferred_to_a_broken_one(self):
+        sb = self.sb
+        with mock.patch.dict(os.environ, SB_CODEX_EXE=''), mock.patch.object(sb, 'IS_WIN', True), \
+                mock.patch.object(sb, '_codex_candidates', return_value=['bad.exe', 'slow.exe']), \
+                mock.patch.object(sb, '_codex_held', return_value=False), mock.patch.object(sb, '_codex_probe', return_value=None), \
+                mock.patch.dict(sb._CODEX_PROBE, {'slow.exe': (None, 0, 1, True)}, clear=True):
+            self.assertEqual(sb.codex_exe(), 'slow.exe')
+
+    def test_a_broken_listener_cannot_spin(self):
+        listener = mock.Mock()
+        listener.accept.side_effect = [OSError(), EOFError(), StopIteration()]
+        with mock.patch.object(self.sb.time, 'sleep') as sleep, self.assertRaises(StopIteration):
+            self.sb._win_codex_accept(listener, None)
+        self.assertEqual(sleep.call_args_list, [mock.call(0.25), mock.call(0.25)])
+
+    def test_an_unavailable_device_probe_waits_a_minute(self):
+        sb = self.sb
+        with mock.patch.object(sb, 'IS_WIN', True), mock.patch.object(sb, '_jdict', return_value={}), \
+                mock.patch.object(sb, '_jput') as put, mock.patch('ctypes.windll', None, create=True):
+            self.assertIsNone(sb.device_form())
+            record = put.call_args.args[1]
+            self.assertTrue(record['unknown'])
+            sb._jdict.return_value = record
+            self.assertIsNone(sb.device_form())
+            put.assert_called_once()
+
     def test_codex_on_windows_is_found_where_its_installer_puts_it(self):
         d = self.tmp / 'Local' / 'Programs' / 'OpenAI' / 'Codex' / 'bin'
         d.mkdir(parents=True)
@@ -448,6 +474,9 @@ class SetupTest(RpcBase):
                 mock.patch.object(self.sb.os, 'lstat', lambda p, **k: mock.Mock(st_file_attributes=0x10) if p == usual else real(p, **k)):
             self.assertEqual(mine(), [str(own / 'codex.exe'), str(usual / 'codex.exe')])
             self.assertFalse(self.sb._codex_old_standalone((None, None)), 'the installer leaves the usual folder alone')
+            (own / 'rg.exe').write_text('')
+            with mock.patch.object(self.sb.os, 'lstat', return_value=mock.Mock(st_file_attributes=0x10)):
+                self.assertTrue(self.sb._codex_old_standalone((str(own / 'codex.exe'), '0.1')))
             os.environ['CODEX_INSTALL_DIR'] = ' '
             self.assertEqual(mine(), [str(usual / 'codex.exe')])
             self.assertTrue(self.sb._codex_old_standalone((None, None)))
@@ -489,6 +518,8 @@ class SetupTest(RpcBase):
             many.enter_context(mock.patch.object(at, name, look(getattr(at, name))))
         return many
 
+    @unittest.skipIf(any(os.path.exists(f'{d}/{c}') for d in ('/opt/homebrew/bin', '/usr/local/bin') for c in ('codex', 'agy', 'opencode', 'copilot')),
+                     'this computer has one of the agents where every Mac is searched')
     def test_an_agent_behind_a_link_that_windows_refuses_is_not_called_gone(self):
         codex, other, exe = self.tmp / 'Programs' / 'OpenAI' / 'Codex' / 'bin', self.tmp / 'other', self.tmp / 'x' / 'claude.exe'
         there = lambda ver=None: self.sb.setup_or_nothing(time.time(), ver)['agent_setup']
@@ -516,6 +547,8 @@ class SetupTest(RpcBase):
         log = self.sb.paths()['log']
         self.assertNotIn('agent setup', log.read_text() if log.exists() else '')
 
+    @unittest.skipIf(any(os.path.exists(f'{d}/{c}') for d in ('/opt/homebrew/bin', '/usr/local/bin') for c in ('codex', 'agy', 'opencode', 'copilot')),
+                     'this computer has one of the agents where every Mac is searched')
     def test_opencode_and_copilot_in_a_folder_that_cannot_be_looked_at_are_not_called_gone(self):
         with mock.patch.dict(os.environ, PATH=str(self.tmp / 'none')):
             for k in ('SB_OPENCODE_EXE', 'SB_COPILOT_EXE'):

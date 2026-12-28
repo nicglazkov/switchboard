@@ -160,7 +160,7 @@ with its Claude folder.
 ## Add a computer with device keys
 
 !!! note ""
-    Device keys are off until you turn them on.
+    The server installer turns on device keys after a fresh home computer links itself. Updates keep your choice.
 
 A device key is a key that each computer or phone makes for itself. With device keys, a computer joins by a
 short code or a link, not by an address, and then finds the home computer from any network.

@@ -72,3 +72,9 @@ gets about 6,000 characters this way and a Codex chat about 30,000.
 - It applies to chats with Switchboard's hooks: every Claude Code chat on a computer with Switchboard, and Codex
   chats on a Switchboard Codex account. A Codex you run yourself on `~/.codex` doesn't get it.
 - Instructions come from the default Claude Code account (`~/.claude`).
+
+## Keep instructions on one computer
+
+After sharing a Markdown file, append `<!-- switchboard:local -->` to the exact shared text on the receiving computer. Put its own instructions after that marker. Leave everything before it unchanged. Preview the next share before applying it.
+
+Switchboard keeps that section when updating the shared text. It refuses to use a marked file as the source for other computers. The home server still reads the file for comparison and backup. The agent using it can send it to its provider. Keep secrets out of the file.

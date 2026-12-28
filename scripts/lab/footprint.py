@@ -43,9 +43,9 @@ def counters():
         battery = re.search(r"(\d+)%;\s*discharging", read("/usr/bin/pmset", "-g", "batt"))
         return max(map(int, gpu), default=None), int(battery[1]) if battery else None
     if sys.platform.startswith("linux"):
-        gpu = [int(p.read_text()) for p in Path("/sys/class/drm").glob("card*/device/gpu_busy_percent")]
-        battery = [int(p.read_text()) for p in Path("/sys/class/power_supply").glob("BAT*/capacity")
-                   if (p.parent / "status").read_text().strip() == "Discharging"]
+        gpu = [int(p.read_text(encoding='utf-8')) for p in Path("/sys/class/drm").glob("card*/device/gpu_busy_percent")]
+        battery = [int(p.read_text(encoding='utf-8')) for p in Path("/sys/class/power_supply").glob("BAT*/capacity")
+                   if (p.parent / "status").read_text(encoding='utf-8').strip() == "Discharging"]
         return max(gpu, default=None), statistics.mean(battery) if battery else None
     return None, None
 

@@ -30,9 +30,15 @@ fn command(speak: bool) -> Result<Command, &'static str> {
         if (!$info) { [Console]::WriteLine('ENo English speech recognition is installed. You can still type.'); exit }
         $ear = [System.Speech.Recognition.SpeechRecognitionEngine]::new($info)
         $ear.LoadGrammar([System.Speech.Recognition.DictationGrammar]::new())
-        $ear.SetInputToDefaultAudioDevice()
-        $heard = $ear.Recognize([TimeSpan]::FromSeconds(10))
-        $ear.Dispose()
+        try {
+            $ear.SetInputToDefaultAudioDevice()
+            $heard = $ear.Recognize([TimeSpan]::FromSeconds(10))
+        } catch {
+            [Console]::WriteLine('ECheck the default microphone and microphone access, then press Talk.')
+            exit
+        } finally {
+            $ear.Dispose()
+        }
         if ($heard -and $heard.Confidence -ge 0.65) { [Console]::WriteLine('R' + $heard.Text) }
         "#
     };
@@ -72,10 +78,53 @@ fn command(speak: bool) -> Result<Command, &'static str> {
     })
 }
 
+#[cfg(not(windows))]
+fn recognition(value: &str, legacy: bool) -> Option<String> {
+    // Modern PocketSphinx prints JSON. The older binary prints plain text.
+    // Never treat a status line or a broken JSON record as a spoken request.
+    let text = if legacy {
+        if value.contains([':', '{', '}', '[', ']']) || value == "(null)" {
+            return None;
+        }
+        value.to_owned()
+    } else {
+        let json = serde_json::from_str::<serde_json::Value>(value).ok()?;
+        json["t"].as_str().or(json["text"].as_str())?.to_owned()
+    };
+    let text = text.trim();
+    (!text.is_empty() && !text.chars().any(char::is_control)).then(|| format!("R{text}"))
+}
+
+#[cfg(all(test, not(windows)))]
+#[test]
+fn speech_uses_only_recognized_text() {
+    assert_eq!(recognition(r#"{"t":"yes"}"#, false).as_deref(), Some("Ryes"));
+    assert_eq!(recognition("no", true).as_deref(), Some("Rno"));
+    for line in ["yes", "READY...", "{", "{}", r#"{"text":" "}"#] {
+        assert_eq!(recognition(line, false), None);
+    }
+    assert_eq!(recognition("INFO: recording", true), None);
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn speech_uses_the_local_default_input_and_handles_disconnect() {
+    let cmd = command(false).unwrap();
+    let script = cmd.get_args().last().unwrap().to_string_lossy();
+    assert!(script.contains("SetInputToDefaultAudioDevice") && script.contains("ECheck the default microphone"));
+    assert!(script.contains("finally") && script.contains("Dispose()"));
+}
+
 impl Audio {
     pub fn start(&mut self, say: Option<&str>) -> Result<(), &'static str> {
         let mut cmd = command(say.is_some())?;
-        let fail = "Speech is unavailable. Check your microphone or type instead.";
+        #[cfg(not(windows))]
+        let legacy = std::path::Path::new(cmd.get_program()).ends_with("pocketsphinx_continuous");
+        let fail = if say.is_some() {
+            "Playback failed. Check the speakers and try again."
+        } else {
+            "Check the default microphone and press Talk to try again."
+        };
         let child = self.child.insert(
             cmd.stderr(Stdio::null())
                 .stdin(if say.is_some() { Stdio::piped() } else { Stdio::null() })
@@ -98,13 +147,7 @@ impl Audio {
                     #[cfg(windows)]
                     let turn = value.to_owned();
                     #[cfg(not(windows))]
-                    let turn = if value.starts_with('{') {
-                        let Ok(json) = serde_json::from_str::<serde_json::Value>(value) else { continue };
-                        let Some(text) = json["t"].as_str().or(json["text"].as_str()) else { continue };
-                        format!("R{text}")
-                    } else {
-                        format!("R{value}")
-                    };
+                    let Some(turn) = recognition(value, legacy) else { continue };
                     let _ = tx.send(turn);
                     break;
                 }

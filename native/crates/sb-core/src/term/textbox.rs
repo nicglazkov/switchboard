@@ -18,8 +18,13 @@ fn mark(row: &str, m: char) -> bool {
 fn claude_box(rows: &[String], top: usize) -> Option<(usize, usize, bool)> {
     let whole = |r: &str| r.starts_with("────") && r.chars().all(|c| c == '─');
     let (first, next) = (rows[top].trim(), rows.get(top + 1)?.trim());
-    if !first.starts_with("────") && first.ends_with(" ─") && mark(next, '❯') {
+    // A wrapped name can leave the last dash alone on the following row.
+    let wrapped = first == "─" && top > 0 && !rows[top - 1].trim().is_empty();
+    if !first.starts_with("────") && (first.ends_with(" ─") || wrapped) && mark(next, '❯') {
         let end = (top + 2..rows.len()).find(|i| rows[*i].trim().starts_with("────"))?;
+        if wrapped && rows[top - 1].trim_end().chars().count() + 1 < rows[end].trim().chars().count() {
+            return None;
+        }
         return whole(rows[end].trim()).then_some((top + 1, end, true));
     }
     let end = if first.starts_with("────") && mark(next, '❯') {
@@ -118,6 +123,10 @@ mod tests {
         let under = "   warm 60m  Opus med │ ████▏ 244k │ ●●● │…\n   fresh → /clear\n";
         let on = format!("{top}─────────────────────────────────────────────\n{under}");
         assert!(has(&format!("{on}  ⏵⏵ auto mode on · ← 20 agents · PR #272 ·")));
+        let wrapped = on.replace("5) ─", "5) \n─");
+        assert!(has(&format!("{wrapped}  ⏵⏵ auto mode on")));
+        assert!(!has(&wrapped));
+        assert!(!has(&format!("{wrapped} ❯ 1. Yes\n  ⏵⏵ auto mode on")));
         assert!(!has(&on), "without the row with the mode nobody knows");
         assert!(!has(&format!("{on} Allow?\n ❯ 1. Yes\n   2. No\n  ⏵⏵ auto mode on")));
         assert!(!has(&format!("{on}  Enter to confirm\n  ⏵⏵ auto mode on")));

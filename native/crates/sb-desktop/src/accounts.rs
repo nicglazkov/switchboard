@@ -17,6 +17,11 @@ use crate::state::{AppState, SignInState};
 use crate::theme::{NUM, Theme};
 use crate::ui;
 
+// Daily history is indexed by registry ID. Only the extra-usage report names its computer.
+fn usage_scope(a: &Account, split: bool, source: Option<&str>) -> (bool, bool) {
+    (!split, !split || source.is_some_and(|name| a.machines.iter().any(|m| m.machine == name)))
+}
+
 const INSPECTOR_W: f32 = 380.;
 
 // Include both table gutters, row padding and every inter-column gap.
@@ -585,13 +590,21 @@ impl Render for AccountsView {
         let mut accts = app.accounts_told();
         let mut groups = app.usage_groups();
         // Keep setup's fresh sign-in answers and all original action targets.
+        let split = groups.iter().filter(|g| g.row.id == ac::DEFAULT_ID).count() > 1;
         for g in &mut groups {
+            if split && g.row.id == ac::DEFAULT_ID {
+                continue;
+            }
             if g.row.agent == Agent::Claude
                 && let Some(a) = accts.iter().find(|a| a.id == g.row.id)
             {
                 g.row.state = a.state.clone();
                 g.row.machines = a.machines.clone();
             }
+        }
+        if split {
+            accts.retain(|a| a.id != ac::DEFAULT_ID);
+            accts.extend(groups.iter().filter(|g| g.row.id == ac::DEFAULT_ID).map(|g| g.row.clone()));
         }
         accts.retain(|a| a.agent != Agent::Codex);
         accts.extend(groups.iter().filter(|g| g.row.agent == Agent::Codex).flat_map(|g| g.members.clone()));
@@ -741,6 +754,7 @@ impl Render for AccountsView {
                 &t,
                 a,
                 groups.iter().filter(|g| g.row.agent == a.agent).count() > 1,
+                split && a.id == ac::DEFAULT_ID,
                 now,
                 stacked,
                 cx,
@@ -1087,7 +1101,7 @@ impl AccountsView {
         // An account that can't show limits: one line and its one action across the cells.
         if let Some(line) = a.state_line() {
             let action = match a.state {
-                State::SignedOut => a.sign_in_on(|m| self.is_on(m, cx)).map(|_| "Sign in"),
+                State::SignedOut => Some("Choose computer"),
                 State::NoKey | State::KeyRejected if !only_own_codex(self.app.read(cx), a) => Some("Replace key"),
                 State::NotInstalled => Some("Get it"),
                 _ => None,
@@ -1192,12 +1206,7 @@ impl AccountsView {
         match a.state {
             State::NotInstalled => cx.open_url(a.agent.install_url()),
             State::NoKey | State::KeyRejected => self.ask_key(a, window, cx),
-            // (start_sign_in leaves a try that is still waiting alone: no second tab)
-            State::SignedOut => {
-                if let Some(m) = a.sign_in_on(|m| self.is_on(m, cx)) {
-                    self.sign_in(a, m, cx);
-                }
-            }
+            State::SignedOut => self.select(Some(ac::usage_key(a)), cx),
             _ => self.select(Some(a.id.clone()), cx),
         }
     }
@@ -1288,11 +1297,13 @@ fn cell_meter(t: &Theme, id: String, epoch: u64, delay: u64, w: &ac::Win, label:
 // ---------- details ----------
 
 impl AccountsView {
+    #[allow(clippy::too_many_arguments)]
     fn inspector(
         &self,
         t: &Theme,
         a: &Account,
         multiple: bool,
+        split_default: bool,
         now: f64,
         stacked: bool,
         cx: &Context<Self>,
@@ -1415,7 +1426,9 @@ impl AccountsView {
         }
         // Use by day
         let usage = if a.default { app.usage.as_ref() } else { app.acct_usage.get(&a.id) };
-        if let Some(u) = usage {
+        let source = usage.and_then(|u| u.account.as_ref()).and_then(|x| x.machine.as_deref());
+        let (history, extra) = usage_scope(a, split_default, source);
+        if let Some(u) = usage.filter(|_| history) {
             let offset = chrono::Local::now().offset().local_minus_utc();
             let reset = a.windows.iter().find(|w| w.kind == WinKind::Week).and_then(|w| w.reset);
             let days = sb_core::usage::week_days(u, reset, now, offset);
@@ -1425,7 +1438,7 @@ impl AccountsView {
         }
         // This week: budget
         let budget = if a.default { app.snap.budget.clone() } else { app.acct_budget.get(&a.id).cloned() };
-        let mut week = section(t, "This week");
+        let mut week = section(t, if split_default { "Shared default budget" } else { "This week" });
         let mut stats = div().flex().gap(px(12.));
         if let Some(c) = a.week_cost {
             stats = stats.child(stat(t, "Spend", format!("${c:.2}")));
@@ -1470,7 +1483,7 @@ impl AccountsView {
         }
         body = body.child(week);
         // Extra usage, from the account's own usage report
-        if let Some(x) = sb_core::usage::extra_view(usage.and_then(|u| u.account.as_ref())) {
+        if let Some(x) = sb_core::usage::extra_view(usage.filter(|_| extra).and_then(|u| u.account.as_ref())) {
             let mut ex = section(t, "Extra usage").child(
                 div()
                     .text_size(px(12.5))
@@ -1496,6 +1509,7 @@ impl AccountsView {
             .sessions()
             .into_iter()
             .filter(|s| s.alive && ac::account_of(s) == a.id)
+            .filter(|s| !split_default || a.machines.iter().any(|m| m.machine == s.machine))
             .map(|s| (s.topic.clone(), s.machine_label.clone(), s.activity == sb_core::model::Activity::Working))
             .take(6)
             .collect();
@@ -1521,22 +1535,31 @@ impl AccountsView {
         // Computers
         let mut comps = section(t, "Computers");
         for m in &a.machines {
-            comps = comps.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .text_size(px(12.5))
-                    .child(ui::machine_icon(&m.machine, 13., t.dim))
-                    .child(ui::line(m.label.clone()).flex_1().text_color(t.ink2))
-                    .child(
-                        div().flex_none().text_color(if m.state.alarm() { t.bad } else { t.dim }).child(a.word_on(m)),
-                    ),
-            );
+            let acct = a.on_computer(m);
+            let mut line = div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_size(px(12.5))
+                .child(ui::machine_icon(&m.machine, 13., t.dim))
+                .child(ui::line(m.label.clone()).flex_1().text_color(t.ink2))
+                .child(div().flex_none().text_color(if m.state.alarm() { t.bad } else { t.dim }).child(a.word_on(m)));
+            if let Some((word, on)) = self.sign_button(&acct, cx) {
+                let id = SharedString::from(format!("login-action-{on}"));
+                line = line.child(ui::line_btn(t, id, 28.).child(format!("{word} on {}", m.label)).on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if word == "Sign out" {
+                            this.app.update(cx, |s, cx| s.sign_out(on.clone(), &acct, cx));
+                        } else {
+                            this.sign_in(&acct, on.clone(), cx);
+                        }
+                    }),
+                ));
+            }
+            comps = comps.child(line);
         }
         body = body.child(comps);
         // Footer
-        let acct = a.clone();
         let acct2 = a.clone();
         let mut foot = div()
             .flex_none()
@@ -1547,17 +1570,6 @@ impl AccountsView {
             .flex()
             .items_center()
             .gap(px(8.));
-        if let Some((word, on)) = self.sign_button(a, cx) {
-            let out = word == "Sign out";
-            let b = ui::line_btn(t, if out { "ins-signout" } else { "ins-signin" }, 30.).px(px(12.)).child(word);
-            foot = foot.child(b.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                if out {
-                    this.app.update(cx, |s, cx| s.sign_out(on.clone(), &acct, cx));
-                } else {
-                    this.sign_in(&acct, on.clone(), cx);
-                }
-            })));
-        }
         foot = foot.child(ui::spacer());
         if !a.default {
             let bad = t.bad;
@@ -1618,8 +1630,8 @@ impl AccountsView {
             );
         }
         let mut chips = div().flex().flex_wrap().gap(px(6.));
-        for (i, f) in a.folders.iter().enumerate() {
-            let (acct, gone) = (a.clone(), f.clone());
+        for (i, (m, f)) in a.machines.iter().flat_map(|m| m.folders.iter().map(move |f| (m, f))).enumerate() {
+            let (acct, gone) = (a.on_computer(m), f.clone());
             chips = chips.child(
                 div()
                     .h(px(26.))
@@ -1633,10 +1645,10 @@ impl AccountsView {
                     .text_size(px(12.))
                     .text_color(t.ink2)
                     .child(ui::icon("lock", 11., t.dim))
-                    .child(ui::line(sb_core::fmt::last_seg(f)).max_w(px(200.)))
+                    .child(ui::line(format!("{}: {}", m.label, sb_core::fmt::last_seg(f))).max_w(px(200.)))
                     .child(
                         ui::icon_btn(t, SharedString::from(format!("untie-{i}")), "close", 24.)
-                            .aria_label(format!("Untie {f}"))
+                            .aria_label(format!("Untie {f} on {}", m.label))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 // Only the computers that have it, each with its own folders.
                                 this.app.update(cx, |s, cx| s.untie_folder(&acct, &gone, cx));
@@ -1665,17 +1677,21 @@ impl AccountsView {
                             .text_size(px(12.5))
                             .child(gpui_base::Input::new(&self.tie)),
                     )
-                    .child(ui::line_btn(t, "tie-go", 30.).px(px(12.)).child("Tie").on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| {
-                            let f = this.tie.read(cx).value().trim().to_string();
-                            if f.is_empty() {
-                                return;
-                            }
-                            let Some(m) = this.machine_for(&acct, cx) else { return };
-                            this.tying = false;
-                            this.app.update(cx, |s, cx| s.tie_folder(&acct, &m, &f, cx));
-                        },
-                    ))),
+                    .flex_wrap()
+                    .children(a.machines.iter().filter(|m| self.is_on(&m.machine, cx)).map(|m| {
+                        let on = m.machine.clone();
+                        let acct = acct.clone();
+                        ui::line_btn(t, SharedString::from(format!("tie-go-{on}")), 30.)
+                            .child(format!("Tie on {}", m.label))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                let f = this.tie.read(cx).value().trim().to_string();
+                                if f.is_empty() || !this.is_on(&on, cx) {
+                                    return;
+                                }
+                                this.tying = false;
+                                this.app.update(cx, |s, cx| s.tie_folder(&acct, &on, &f, cx));
+                            }))
+                    })),
             );
         } else {
             s = s.child(ui::link(t, "tie-open", "Tie a folder").text_size(px(12.5)).on_click(cx.listener(
@@ -2457,6 +2473,15 @@ mod tests {
     fn account(id: &str) -> Account {
         let on = OnMachine { machine: "studio".into(), label: "Studio".into(), state: State::NoKey, folders: vec![] };
         Account { machines: vec![on], api_key: true, state: State::NoKey, ..blank(id) }
+    }
+
+    #[test]
+    fn split_defaults_hide_shared_history_and_scope_extra_usage() {
+        let a = account(ac::DEFAULT_ID);
+        assert_eq!(usage_scope(&a, true, Some("studio")), (false, true));
+        assert_eq!(usage_scope(&a, true, Some("laptop")), (false, false));
+        assert_eq!(usage_scope(&a, true, None), (false, false));
+        assert_eq!(usage_scope(&a, false, None), (true, true));
     }
 
     fn typed(v: &AccountsView, cx: &App) -> Option<String> {

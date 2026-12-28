@@ -311,6 +311,8 @@ impl Schedule {
 /// The answer of POST /api/schedules.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ApiSchedules {
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub schedule: Option<Schedule>,
     #[serde(default, deserialize_with = "lenient_vec")]
     pub schedules: Vec<Schedule>,
 }

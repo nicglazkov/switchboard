@@ -57,6 +57,11 @@ class DesktopA11yTest(unittest.TestCase):
                 bad.append(f'{name}:{ln}: {snip}')
         self.assertEqual(bad, [], 'Unlabeled ui::icon_btn calls found:\n' + '\n'.join(bad))
 
+    def test_update_chip_has_a_button_role_and_live_label(self):
+        chip = (DESKTOP / 'update.rs').read_text().split('.id("update-chip")')[1].split('.on_click')[0]
+        self.assertIn('Role::Button', chip)
+        self.assertIn('.aria_label(label.clone())', chip)
+
     def test_every_switch_in_core_views_has_aria_label(self):
         bad = []
         for name in AUDITED:

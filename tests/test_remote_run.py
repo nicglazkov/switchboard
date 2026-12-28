@@ -198,8 +198,26 @@ class RemoteCommandTests(unittest.TestCase):
         self.assertEqual((self.dst / 'version.txt').read_text(encoding='utf-8'), 'studio-local\n')
 
         # Cleanup worktree via stop(drop=True)
-        app.workspace.stop_remote_run(run_id, {'drop': True})
-        self.assertEqual(_git(self.dst, 'for-each-ref', 'refs/switchboard/snap/').strip(), '')
+        stopped = app.workspace.stop_remote_run(run_id, {'drop': True})
+        if os.name == 'nt':
+            self.assertTrue(stopped['drop_pending'])
+        else:
+            self.assertEqual(_git(self.dst, 'for-each-ref', 'refs/switchboard/snap/').strip(), '')
+
+    def test_old_id_is_compacted_but_still_blocks_retry(self):
+        service = ws_mod.Workspace(None, self.tmp, RuntimeError)
+        folder = self.tmp / 'finished-runs'
+        folder.mkdir()
+        old = folder / 'r-000000000001'
+        recent = folder / 'r-000000000002'
+        old.touch()
+        recent.touch()
+        os.utime(old, (1, 1))
+        service._compact_finished()
+        self.assertFalse(old.exists())
+        self.assertTrue(recent.exists())
+        self.assertTrue(service._finished(old.name))
+        self.assertFalse(service._finished('r-000000000003'))
 
     def test_lost_connection_idempotency_never_runs_twice(self):
         counter = self.tmp / 'count.log'
@@ -223,6 +241,8 @@ class RemoteCommandTests(unittest.TestCase):
             'command': cmd,
         })
         self.assertTrue(second['ok'] and second['again'], second)
+        self.assertEqual(second['folder'], first['folder'])
+        self.assertEqual(second['included_ignored'], first['included_ignored'])
 
         restarted = self._make_app()
         recovered = restarted.workspace.start_remote_run({
@@ -400,6 +420,17 @@ class RemoteCommandTests(unittest.TestCase):
         self.assertEqual(ws._runs[rid]['dst'], 'work')
         self.assertIn('r-aaaaaaaaaaaa', ws._runs)
 
+    def test_poll_reopens_history_after_temporary_failure(self):
+        app = self._make_app()
+        ws = app.workspace
+        rid = 'r-0123456789ab'
+        def restored():
+            ws._take_runs({rid: {'dst': 'studio'}}, None)
+            return True
+        with mock.patch.object(ws._runs_mem, 'open', side_effect=restored), mock.patch.object(
+                app, '_call', return_value={'ok': True, 'state': 'running'}):
+            self.assertEqual(ws.poll_remote_run(rid)['machine'], 'studio')
+
     def test_remote_run_lookup_survives_server_restart(self):
         app1 = self._make_app(studio_allowed=True)
         started = app1.workspace.start_remote_run({
@@ -425,7 +456,8 @@ class RemoteCommandTests(unittest.TestCase):
             if req['verb'] == 'cmd_stop':
                 return {'ok': True, 'state': 'stopping', 'done': False}
             if req['verb'] == 'cmd_poll':
-                return {'ok': True, 'state': 'stopped' if state['done'] else 'stopping', 'done': state['done'], 'output': ''}
+                return {'ok': True, 'state': 'stopped' if state['done'] else 'stopping', 'done': state['done'],
+                        'run_id': req['run_id'], 'snap_id': work['snap_id'], 'keep_work': False, 'output': ''}
             if req['verb'] == 'ws_drop':
                 return {'ok': True}
             return {'ok': True}
@@ -446,6 +478,11 @@ class RemoteCommandTests(unittest.TestCase):
         with mock.patch.object(app, '_call', return_value={'ok': True, 'done': True, 'keep_work': True}) as ask:
             app.workspace.poll_remote_run(rid)
             self.assertEqual(ask.call_count, 1)
+        for fields in ({'snap_id': work['snap_id']}, {'snap_id': 's-000000000000', 'keep_work': False}):
+            with mock.patch.object(app, '_call', return_value=dict(fields, ok=True, done=True, run_id=rid)) as ask:
+                result = app.workspace.poll_remote_run(rid)
+                self.assertEqual(ask.call_count, 1, fields)
+                self.assertTrue(result['drop_pending'])
         # Once worker finishes, the next poll automatically drops the snapshot worktree
         state['done'] = True
         polled = app.workspace.poll_remote_run(rid, {'offset': ['0'], 'wait_s': ['0']})
@@ -468,6 +505,7 @@ class RemoteCommandTests(unittest.TestCase):
             polled = self._run_on_machine('studio', {'verb': 'cmd_poll', 'run_id': rid, 'offset': 0})
             self.assertTrue(polled['ok'], polled)
             self.assertTrue(polled['done'])
+            self.assertTrue(polled['keep_work'])
             self.assertEqual(polled['state'], 'failed')
             self.assertIn('partial output', polled['output'])
 
@@ -485,6 +523,10 @@ class RemoteCommandTests(unittest.TestCase):
             self.assertTrue(stopped['ok'], stopped)
             self.assertTrue(stopped['done'])
             self.assertTrue(stopped['keep_work'])
+
+        # Old completed records did not establish that the process group was gone.
+        (run_dir2 / 'meta.json').write_text(json.dumps({'run_id': rid2, 'done': True, 'state': 'failed'}))
+        self.assertTrue(self._run_on_machine('studio', {'verb': 'cmd_stop', 'run_id': rid2})['keep_work'])
 
 
 if __name__ == '__main__':

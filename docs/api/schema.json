@@ -207,7 +207,8 @@
       "server.py"
     ],
     "/api/prep": [
-      "features.py"
+      "features.py",
+      "server.py"
     ],
     "/api/privacy_settings": [
       "server.py"
@@ -379,6 +380,9 @@
       "server.py"
     ],
     "/api/voice": [
+      "server.py"
+    ],
+    "/api/voice_mode": [
       "server.py"
     ],
     "/api/wake": [

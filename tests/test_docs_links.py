@@ -37,6 +37,24 @@ class DocsLinksTest(unittest.TestCase):
         left = sorted(p for p in pages - menu if not any(p == o or p.startswith(o + '/') for o in out))
         self.assertEqual(left, [], 'the site is not built with a page that has no place in mkdocs.yml')
 
+    def test_a_public_page_links_only_to_public_pages(self):
+        root = DOCS.parent
+        file = root / 'scripts' / 'public' / 'paths.txt'
+        if not file.is_file():
+            self.skipTest('the public copy has no list')
+        paths = [ln.strip() for ln in file.read_text(encoding='utf-8').splitlines() if ln.startswith('docs/')]
+        public = lambda p: any(p == x or (x.endswith('/') and p.startswith(x)) for x in paths)
+        conf = (root / 'mkdocs.yml').read_text(encoding='utf-8')
+        bad = [f'menu: {m}' for m in re.findall(r'([\w./-]+\.md)\s*$', conf.split('\nnav:')[1], re.M) if not public(f'docs/{m}')]
+        for page in DOCS.rglob('*.md'):
+            if not public(page.relative_to(root).as_posix()):
+                continue
+            for to in re.findall(r'\]\(([^)\s#:]+\.md)', FENCE.sub('', page.read_text(encoding='utf-8'))):
+                there = (page.parent / to).resolve()
+                if DOCS.resolve() in there.parents and not public(there.relative_to(DOCS.resolve().parent).as_posix()):
+                    bad.append(f'{page.relative_to(DOCS)}: {to}')
+        self.assertEqual(sorted(bad), [], 'add them to scripts/public/paths.txt or take the link out')
+
 
 if __name__ == '__main__':
     unittest.main()

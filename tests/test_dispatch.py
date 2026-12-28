@@ -494,6 +494,8 @@ class Report(unittest.TestCase):
             typed[1].update({'turnOrigin': origin} if origin else {})  # Claude answers this one by itself
             for n in (1, 2):
                 tp = write_transcript(tmp, [user('2026-10-12T10:00:00Z', 'go'), last] + typed[:n])
+                if not origin:
+                    self.assertIsNone(sb._turn_open(Path(tp).read_bytes().splitlines(), None, board=True))
                 self.assertIs(sb.rpc_report({'sid': CHILD})['open'], is_open if n == 2 else stop == 'tool_use', (stop, origin, n))
         tp = write_transcript(tmp, [user('2026-10-12T10:00:00Z', 'go'), assistant('2026-10-12T10:01:00Z', 'x' * 30_000 + ' Merge it?')])
         self.assertTrue(sb.rpc_report({'sid': CHILD})['end'].endswith('Merge it?'), 'the end of a long report is kept')

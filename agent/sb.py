@@ -472,7 +472,7 @@ def _mac_held(exe):
     """Whether macOS may ask the person at this Mac before it opens this program: a download with no yes in its mark. Starting it
     could put that window up, and it hangs until somebody answers. True too when nobody can tell: an update of a program that was
     allowed before has no yes either. Nothing is started here, and the mark is never changed."""
-    if not ON_MAC:
+    if not ON_MAC or IS_WIN:
         return False
     try:
         real = os.path.realpath(exe)
@@ -1625,7 +1625,7 @@ def _sl_when(ts, now):
 
 def _sl_cols():
     try:
-        return max(40, int(os.environ.get('COLUMNS') or 80))
+        return max(5, int(os.environ.get('COLUMNS') or 80))
     except ValueError:
         return 80
 
@@ -2116,7 +2116,7 @@ def _tail_lines(path, size=TAIL_LINES_BYTES):
     return raw, lines
 
 
-def _turn_open(lines, unsure=False):
+def _turn_open(lines, unsure=False, board=False):
     """True when the last turn of the main chat has not finished: Claude's last message asked for a tool, or the
     newest entry is a prompt or a tool result Claude has not answered yet. `unsure` when no line says."""
     for line in reversed(lines):
@@ -2134,6 +2134,8 @@ def _turn_open(lines, unsure=False):
             return True  # a tool finished: Claude carries on
         t = _text_of(c).lstrip()
         if t.startswith(('<bash-input>', '<bash-stdout>', '<bash-stderr>')) and not d.get('turnOrigin'):
+            if board:
+                return None  # keep the live status until there is evidence of a new end
             continue  # a ! command the person ran: Claude answers its output only with respondToBashCommands on, and then it has a turnOrigin
         # an interrupted turn, or a slash command Claude Code ran itself (/model, /clear): nobody answers those
         return not t.startswith(('[Request interrupted', '<command-name>', '<local-command', '<command-message>'))
@@ -3136,11 +3138,13 @@ def awake_worker():
 
 
 def device_form():
-    """Cache positive evidence only. An unavailable probe does not rule out a laptop."""
+    """Retry an unavailable probe after a minute."""
     p = paths()['state'] / 'device-v2.json'
     d = _jdict(p)
     if d.get('form') in ('laptop', 'desktop', 'mini', 'server') and time.time() - d.get('at', 0) < 3600:
         return d['form']
+    if d.get('unknown') and 0 <= time.time() - d.get('at', 0) < 60:
+        return None
     form = None
     try:
         if IS_WIN:
@@ -3178,11 +3182,10 @@ def device_form():
                     form = 'server'
     except Exception:
         form = None
-    if form:
-        try:
-            _jput(p, {'form': form, 'at': time.time()})
-        except OSError:
-            pass
+    try:
+        _jput(p, {'form': form, 'unknown': not form, 'at': time.time()})
+    except OSError:
+        pass
     return form
 
 
@@ -3555,6 +3558,8 @@ def handle_hook(inp, now, claude_pid, spawn=None, notify=None, budget=None):
         log(f'asks: {traceback.format_exc(limit=2)}')
     block, b = budget_gate(inp, now, budget)
     if block:
+        if inp.get('hook_event_name') == 'UserPromptSubmit' and not inp.get('agent_id') and not os.environ.get('SB_INTERNAL'):
+            talk_tell(block, inp.get('session_id'), inp.get('prompt'), now=now, claude=True)
         return block
     prev = None
     if inp.get('hook_event_name') == 'SessionStart' and claude_pid:  # before _handle_hook writes the new chat there
@@ -3574,7 +3579,10 @@ def handle_hook(inp, now, claude_pid, spawn=None, notify=None, budget=None):
         out = budget_merge(out, inp['session_id'], b)
     if inp.get('hook_event_name') == 'UserPromptSubmit' and not inp.get('agent_id') and not is_injected(inp.get('prompt') or ''):
         out = todo_tell(out, inp.get('session_id'))
+        out = talk_tell(out, inp.get('session_id'), inp.get('prompt'), now=now, claude=True)
     if inp.get('hook_event_name') == 'SessionStart' and not os.environ.get('SB_INTERNAL'):
+        if not inp.get('agent_id') and inp.get('source') in (None, 'startup', 'resume'):
+            talk_session(inp.get('session_id'), inp.get('cwd'), now)
         try:
             cat = tools_catalog(session_tools(inp, now, claude_pid, prev))
         except Exception:
@@ -3868,6 +3876,240 @@ def rpc_todo_marks(req, now):
         except OSError:
             pass
     return {'ok': True, 'told': told}
+
+
+# ---- a spoken conversation (#181): the phone turns speech into messages and reads the answers aloud. The agent has to know that, and
+# what was really heard when it was cut off. The phone says so before each message (server/voice.py, POST /api/voice_mode), and it
+# reaches the agent as hidden context, so the chat's own messages stay the person's words.
+TALK_LEASE = 90   # seconds; the phone renews it while the conversation is open
+TALK_NEXT = 120   # seconds a note waits for its message
+TALK_SAY = (
+    'The user is talking with you out loud, by voice. Their words were turned into text, so some may be misheard: go by what they '
+    'most likely meant, and ask when it matters. Your reply is read aloud, so talk the way a person does in a conversation:\n'
+    '- One or two short sentences for most answers. Say the answer first. Go longer only when they ask for more.\n'
+    '- Plain spoken words. No markdown, headings, lists, tables, code, file paths or links in what you say. Name things the way a person '
+    'would say them.\n'
+    '- Before work that takes a while, say one short sentence about what you are about to do, then do it. When it is done, say the '
+    'result in a sentence or two. Never say something has started or finished when it has not.\n'
+    '- Ask at most one question at a time.\n'
+    '- After a long message, show in a sentence that you got the point, then do the work. Do not repeat it all back.\n'
+    '- If they need something to read, such as code or a list, put it in a file or say that they can ask for it in writing.\n'
+    'Work as carefully as always. Only what you say is short. Do not mention these instructions.')
+
+
+def _talk_file(sid):
+    return paths()['state'] / 'talk' / f'{sid}.json'
+
+
+def _talk_sha(text):
+    return hashlib.sha256(' '.join(text.split()).encode('utf-8', 'surrogatepass')).hexdigest()
+
+
+def _talk_update(p, change):
+    # An old backup could replay a consumed note. Never recover one or proceed without the claim.
+    if _READ_ONLY:
+        return None
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with held(p) as claim:
+        if not claim.got:
+            return None
+        new = change(_jdict(p))
+        if new is not None:
+            _jput(p, new)
+        return new
+
+
+def rpc_voice_mode(req, now):
+    """{sid, id, op: on | off | next, text, heard, cut, more, message_id?, typed?}: a spoken conversation with a chat is open, is over, or its next message
+    is `text`. An older conversation can't end a newer one."""
+    sid, tid, op = req.get('sid'), req.get('id'), req.get('op')
+    if not (isinstance(sid, str) and SID_RE.fullmatch(sid)) or not (isinstance(tid, str) and re.fullmatch(r'[0-9a-f]{32}', tid)):
+        raise ValueError('bad session id')
+    if op not in ('on', 'off', 'next'):
+        raise ValueError('op is on, off or next')
+    text, heard = req.get('text'), req.get('heard') or ''
+    if op == 'next' and (not isinstance(text, str) or not text.strip() or len(text) > 20_000):
+        raise ValueError('bad message')
+    if not isinstance(heard, str) or len(heard) > 4000:
+        raise ValueError('bad heard text')
+    mid = req.get('message_id')
+    if mid is not None and not _talk_mid(mid):
+        raise ValueError('bad message id')
+    p = _talk_file(sid)
+
+    def put(d):
+        leases = {k: v for k, v in d.get('leases', {}).items() if abs(v) > now}
+        notes = {k: v for k, v in d.get('notes', {}).items() if v['at'] >= now - TALK_NEXT}
+        if op == 'off':
+            leases[tid] = -(now + TALK_NEXT)  # ignore renewals already in flight
+        elif leases.get(tid, 0) >= 0:
+            leases[tid] = now + TALK_LEASE
+            if op == 'next' and mid not in notes:
+                for key, old in notes.items():
+                    if old.get('typed') and old.get('conversation') == tid:
+                        notes[key] = {'at': old['at'], 'used': True}
+            if op == 'next' and mid and mid not in notes and len(notes) < 128:
+                notes[mid] = {'sha': _talk_sha(text), 'at': now, 'heard': heard[-2000:],
+                              'typed': req.get('typed') is True, 'conversation': tid,
+                              'cut': req.get('cut') is True, 'more': req.get('more') is True}
+        return {'leases': leases, 'notes': notes}
+    if _talk_update(p, put) is None:
+        raise RuntimeError('The conversation could not be written down.')
+    for f in p.parent.glob('*.json*'):
+        try:
+            if f != p and f.name.endswith(('.json', '.json.bak')) and f.stat().st_mtime < now - 86400:
+                with held(f) as claim:
+                    if claim.got and f.stat().st_mtime < now - 86400:
+                        f.unlink()
+        except OSError:
+            pass
+    return {'ok': True, 'hidden': True}
+
+
+def _talk_mid(mid):
+    return isinstance(mid, str) and re.fullmatch(r'[A-Za-z0-9_-]{8,64}', mid)
+
+
+def _talk_env(env, sid, mid):
+    # Codex is our own child. Claude's background service need not inherit this environment.
+    env.pop('SB_VOICE_TURN', None)
+    if _talk_mid(mid):
+        env['SB_VOICE_TURN'] = json.dumps([sid, mid])
+
+
+def _talk_wakes(now, change, create=False):
+    """One claim covers all launches, including a check for ambiguous simultaneous matches."""
+    try:
+        path = paths()['state'] / 'talk-wakes.json'
+        if not create and not path.exists():
+            return False
+
+        if _READ_ONLY:
+            return False
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with held(path) as claim:
+            if not claim.got:
+                return False
+            records = _jdict(path)
+            live = {k: r for k, r in records.items() if r['at'] >= now - TALK_NEXT}
+            change(live)
+            if live:
+                _jput(path, live)
+            else:
+                path.unlink(missing_ok=True)
+            return True
+    except Exception:
+        return False  # a missing hint must never prevent a launch or a hook
+
+
+def talk_session(sid, cwd, now):
+    if not cwd or not isinstance(sid, str) or not SID_RE.fullmatch(sid):
+        return
+
+    def register(records):
+        for r in records.values():
+            if (r['at'] <= now and not r.get('in_place') and r.get('target', sid) == sid
+                    and _same_dir(cwd, r['cwd']) and sid not in r['candidates']):
+                r['candidates'].append(sid)
+    _talk_wakes(now, register)
+
+
+def _talk_claim(sid, prompt, now):
+    matches = []
+
+    def claim(records):
+        for key, r in records.items():
+            if sid in r['candidates'] and r['at'] <= now:
+                # Only this chat's first submission can be its launch prompt.
+                r['candidates'].remove(sid)
+                if r['sha'] == _talk_sha(prompt):
+                    matches.append((key, r))
+        for key, _ in matches:
+            del records[key]  # retire ambiguous matches too
+    if _talk_wakes(now, claim) and len(matches) == 1:
+        return matches[0]
+    return None, None
+
+
+def talk_note(sid, prompt, now=None, mid=None, launch=None, claude=False, terminal=True):
+    """A Claude launch is matched by its start and first prompt. Other agents carry the turn id."""
+    now = now or time.time()
+    if not isinstance(prompt, str) or not (isinstance(sid, str) and SID_RE.fullmatch(sid)):
+        return ''
+    local = _jdict(_talk_file(sid))
+    style = TALK_SAY if any(t > now for t in local.get('leases', {}).values()) else ''
+    source, owner = sid, None
+    if claude:
+        owner, wake = _talk_claim(sid, prompt, now)
+        if wake:
+            source, mid = wake['source'], wake['mid']
+            if not SID_RE.fullmatch(source):
+                return style
+            style = TALK_SAY
+    elif launch:
+        source, mid = json.loads(launch)[:2]
+        if source != sid:
+            return style
+    if not _talk_mid(mid) and not (terminal and any(n.get('typed') for n in local.get('notes', {}).values())):
+        return style
+    said, leases = {}, {}
+    sha = _talk_sha(prompt)
+
+    def take(d):
+        if source != sid:
+            leases.update((k, t) for k, t in d.get('leases', {}).items() if t > now)
+        notes = d.get('notes', {})
+        key, note = mid, notes.get(mid)
+        # Codex's launch environment outlives its initial prompt. Once used, it no longer
+        # identifies a turn. Only a terminal send explicitly marked typed can match by words.
+        if terminal and not owner and (mid is None or launch and (not note or note.get('used'))):
+            key, note = max(((k, n) for k, n in notes.items() if n.get('typed') and not n.get('used')
+                             and n.get('sha') == sha and 0 <= now - n['at'] <= TALK_NEXT),
+                            key=lambda item: item[1]['at'], default=(None, None))
+        if not note or note['at'] < now - TALK_NEXT or (note.get('used') and note['used'] != owner):
+            return None
+        if note.get('sha') == sha:
+            said.update(note)
+        if owner and said:
+            note['used'] = owner  # only a retry by this same launcher turn can reclaim it
+        else:
+            notes[key] = {'at': note['at'], 'used': True}
+        return d
+    saved = _talk_update(_talk_file(source), take)
+    if leases:
+        def inherit(d):
+            current = d.setdefault('leases', {})
+            for key, until in leases.items():
+                if current.get(key, 0) >= 0:
+                    current[key] = max(current.get(key, 0), until)
+            return d
+        _talk_update(_talk_file(sid), inherit)
+    if saved is None or not said:
+        return style
+    out = TALK_SAY
+    if said.get('cut'):
+        heard = ' '.join(str(said.get('heard') or '').split())
+        out += ('\n\nThe user interrupted you while your last reply was being read aloud. ' +
+                (f'The last thing they heard was: "{heard[-600:]}" They heard nothing after that.' if heard else 'They heard none of it.') +
+                ' Go by what they say now. Do not start over or repeat what they heard, and bring back the rest only if it still matters.')
+    if said.get('more'):
+        out += '\n\nThis goes on from their message before it: they had not finished talking. Take the two as one, and answer once.'
+    return out
+
+
+def talk_tell(out, sid, prompt, now=None, claude=False):
+    """A hook's answer, with talk_note for the agent. Nothing about it may ever stop a message."""
+    if os.environ.get('SB_INTERNAL'):
+        return out
+    try:
+        note = talk_note(sid, prompt, now=now, claude=claude, launch=os.environ.get('SB_VOICE_TURN'))
+        # A blocked submission still consumes its turn. A later typed prompt cannot inherit it.
+        if isinstance(out, dict) and (out.get('decision') == 'block' or not isinstance(out.get('hookSpecificOutput'), dict)):
+            return out
+    except Exception:
+        log(f'spoken message: {traceback.format_exc(limit=2)}')
+        return out
+    return add_context(out, 'UserPromptSubmit', note) if note else out
 
 
 # ---------------------------------------------------------------- Shared instruction files across computers (#222)
@@ -4966,7 +5208,7 @@ def gate_close(rec, why):
 def _gate_results(tp, digest):
     """The ids of calls just like this one that already have a result in the transcript."""
     ids, done = set(), set()
-    for line in _tail_lines(tp)[1] if tp else ():
+    for line in _tail_lines(tp, TAIL_BYTES)[1] if tp else ():
         if b'tool_use' not in line and b'tool_result' not in line:
             continue
         try:
@@ -9392,7 +9634,7 @@ def _list_sessions(now, agents, replaced_out, procs, skip, at):
         at['sid'] = sid
         turn_open = None  # only read where Claude Code's own word is in doubt: the server trusts status otherwise
         if a.get('status') == 'busy' or a.get('state') == 'running':
-            turn_open = _turn_open(_tail_lines(f, TAIL_READ)[1])
+            turn_open = _turn_open(_tail_lines(f, TAIL_READ)[1], None, board=True)
         if a.get('kind') == 'interactive' and a.get('status') == 'busy' and turn_open is False:
             # Claude Code says busy while a terminal chat's background shells run, though its turn is over (kept for
             # servers that read status alone; newer ones decide from turn_open)
@@ -10881,12 +11123,7 @@ def rpc_own(req, now, get_agents):
             procs = claude_procs()
         except Exception:
             procs = None
-        sessions = list_sessions(now, ags, replaced, procs)
-        try:
-            if codex_accounts():
-                sessions += codex_rows(now, procs=procs, up=uptime_s())
-        except Exception:
-            log(f'own codex rows failed: {traceback.format_exc(limit=2)}')
+        sessions = agent_rows(now, ags, replaced, procs, uptime_s(), include_acp=False, prune=False)
         rows = [own_row(s, now, pings.get(s.get('sid')), known) for s in sessions]
         machine = {'name': machine_name(), 'os': os_name(), 'online': True, 'as_of': now, 'sessions': rows,
                    'replaced': replaced, 'agents_ok': known, 'features': list(AGENT_FEATURES),
@@ -10903,6 +11140,22 @@ def _list_field(label, fn, default=None):
     except Exception:
         log_once(f'list-field:{label}', f'list {label} failed: {traceback.format_exc(limit=2)}')
         return default
+
+
+def _list_changes(rows, known):
+    """Only a home that asked for changes can receive references to previous rows."""
+    if not isinstance(known, list) or not 0 < len(known) <= 512:
+        return {'sessions': rows}
+    import hashlib
+    keys = {key: i for i, key in enumerate(known) if isinstance(key, str)}
+    changes = []
+    for row in rows:
+        try:
+            encoded = json.dumps(row, sort_keys=True, separators=(',', ':')).encode()
+        except (ValueError, TypeError):
+            return {'sessions': rows}
+        changes.append(keys.pop(hashlib.sha256(encoded).hexdigest()[:32], row))
+    return {'session_changes': changes}
 
 
 def rpc(req, now, agents=None):
@@ -10981,17 +11234,7 @@ def rpc(req, now, agents=None):
             except Exception:
                 device = {'os': os_name(), 'form': None}
             known = agents_known(ags)
-            sessions = list_sessions(now, ags, replaced, procs)
-            try:  # Codex chats: their own rows (agent 'codex'), from Switchboard's runs and the hooks
-                if codex_accounts():
-                    sessions += codex_rows(now, procs=procs, up=uptime_s())
-                    codex_prune(now)
-            except Exception:
-                log(f'codex rows failed: {traceback.format_exc(limit=2)}')
-            try:
-                sessions += acp_rows(now)
-            except Exception:
-                log(f'acp rows failed: {traceback.format_exc(limit=2)}')
+            sessions = agent_rows(now, ags, replaced, procs, uptime_s(), include_acp=True, prune=True)
             try:
                 handover_rows(sessions + replaced)
             except Exception:
@@ -11030,7 +11273,7 @@ def rpc(req, now, agents=None):
             return {'ok': True, 'machine': machine_name(), 'os': device['os'], 'device': device, 'root_set': root_set,
                     'roam': _list_field('roam', lambda: None if agent_conf().get('unread') else roam_on()),
                     'answer_file': _list_field('answer_file', gate_on, False), 'root': root, 'home_work': home_work,
-                    'sessions': sessions, 'setup': setup,
+                    **_list_changes(sessions, req.get('known_sessions')), 'setup': setup,
                     'replaced': replaced, 'limits': _list_field('limits', lambda: latest_limits(now)),
                     'account': _list_field('account', account_view), 'now': now,
                     'agents_ok': known,  # False: Claude Code could not be asked, so no row says what runs
@@ -11067,22 +11310,7 @@ def rpc(req, now, agents=None):
             return list_places()
         if verb == 'folder_check' and req.get('agent') is not None:  # per-agent folder approval (Codex, Claude, or ACP)
             ag = req.get('agent')
-            if ag == AGENT_CODEX:
-                p = _job_dir(machine_root(), req.get('folder') or None)
-                acct = resolve_account(req.get('account'), str(p), AGENT_CODEX)
-                outside = outside_root(str(p)) and not _is_home(str(p))
-                st = 'yes' if not outside or _codex_move_trusted(acct, str(p)) else 'ask'
-                return {'ok': True, 'folder': folder_of(str(p)) or '', 'shown': shown_path(p), 'trust': st, 'agent': AGENT_CODEX, 'account': acct}
-            if ag == AGENT_CLAUDE:
-                p = resolve_folder(req.get('folder') or '')
-                acct = resolve_account(req.get('account'), start_dir(p))
-                with as_account(acct):
-                    st = 'yes' if not outside_root(str(p)) else trust_state(p)
-                return {'ok': True, 'folder': folder_of(str(p)) or '', 'shown': shown_path(p), 'trust': st,
-                        'agent': AGENT_CLAUDE, 'account': acct}
-            p = _job_dir(machine_root(), None) if not req.get('folder') else resolve_folder(req['folder'], must_exist=False)
-            acp_folder_ask(acp_who(ag), str(p), None)
-            return {'ok': True, 'agent': ag}
+            return (agent_adapter(ag) or AcpAdapter(ag)).folder_check(req)
         if verb == 'folder_check':  # before New: may Claude work there, or does the user have to say yes first
             p = resolve_folder(req.get('folder') or '')
             st = 'yes' if not outside_root(str(p)) else trust_state(p)
@@ -11214,18 +11442,13 @@ def rpc(req, now, agents=None):
                     raise RpcError('This session is open in a terminal on that computer. Close it there.')
                 return {'ok': True, 'note': 'not running'}
             return {'ok': True}
-        if verb == 'account_usage':  # Refresh on the apps' usage page: ask Claude Code now, and wait for it
+        if verb == 'account_usage':  # Refresh on the apps' usage page: ask the agent now, and wait for it
             aid = req_account(req, any_agent=True)
-            if account_agent(aid) == AGENT_CODEX:
-                return account_now(now, req.get('max_age'), account=aid)
-            with as_account(aid):
-                return account_now(now, req.get('max_age'), account=aid)
-        if verb == 'budget_stop':  # the hard limit: stop the busy background chats here (claude stop; resumable)
+            return agent_adapter(account_agent(aid)).account_usage(aid, req, now)
+        if verb == 'budget_stop':  # the hard limit: stop the busy background chats here (resumable)
             # of one account only: an account over its limit never stops another's chats
             aid = req_account(req, any_agent=True)
-            if account_agent(aid) == AGENT_CODEX:
-                return codex_budget_stop(aid)
-            return budget_stop(sure_agents(get_agents()), account=aid)
+            return agent_adapter(account_agent(aid)).budget_stop(aid, get_agents)
         if verb in CHANGE_VERBS:
             return rpc_changes(verb, req)
         if verb in WORKSPACE_VERBS:
@@ -11242,7 +11465,7 @@ def rpc(req, now, agents=None):
             return rpc_library(verb, req, now, get_agents)
         if verb in MASTER_VERBS:
             return rpc_master(verb, req)
-        r = rpc_jobs(verb, req, now, get_agents)
+        r = AGENT_ADAPTERS[AGENT_CLAUDE].handle(verb, req, now, get_agents)
         if verb == 'job' and req.get('master_ticket') and not r.get('sid') and r.get('bg_id'):
             r = _master_ticket(r)
         return handover_said(req.get('id'), r) if verb == 'job' else r
@@ -11821,6 +12044,8 @@ def rpc_jobs(verb, req, now, get_agents):
                 prompt = (job['carried'] or {}).get('prompt')
             if prompt and prompt.strip():  # sent as it comes back, so the chat carries on (the computer_use tool)
                 job['prompt'] = ' '.join(prompt.split())
+                if _talk_mid(req.get('voice_mid')):
+                    job['voice_mid'] = req['voice_mid']
             if req.get('master_job') is True:
                 job['master_job'] = True
             if req.get('message') is True:  # a message someone sent to the chat (#159)
@@ -12766,8 +12991,34 @@ class _Turn:
 
     def __init__(self, gate):
         self.gate, self.held = gate, False
+        self.wake = None
         self.tools = None  # the list left for the chat this job starts (tools_pending_put)
         self.maybe = False  # a try may have started Claude, so the job's message may have reached a chat
+
+    def start_wake(self, job, cwd, prompt, now):
+        if job['verb'] != 'resume' or job.get('fork') or not _talk_mid(job.get('voice_mid')) or not prompt:
+            return
+        self.wake = self.wake or os.urandom(16).hex()
+        here = bool(job.get('in_place'))
+        rec = {'source': job['sid'], 'mid': job['voice_mid'], 'sha': _talk_sha(prompt),
+               'cwd': str(cwd), 'at': now, 'in_place': here, 'candidates': [job['sid']] if here else []}
+        # Replace all candidates on every attempt, even when the first process started and died.
+        _talk_wakes(now, lambda records: records.update({self.wake: rec}), create=True)
+
+    def finish_wake(self, result):
+        if not self.wake:
+            return
+
+        def finish(records):
+            if self.wake not in records:
+                return
+            if not result or result.get('state') != 'done':
+                del records[self.wake]
+            elif result.get('sid'):
+                r = records[self.wake]
+                r['target'] = result['sid']
+                r['candidates'] = [s for s in r['candidates'] if s == r['target']]
+        _talk_wakes(time.time(), finish)
 
     def drop_tools(self):
         """No chat may take it any more: this job's own has, or it never came up."""
@@ -12801,6 +13052,7 @@ def _run_job(job, runner, find_url, make_handoff, now, live=None, progress=None,
     """One queued job, start to finish. gate: a lock the launch step holds, so chats come up one at a time.
     slots: a limit on the summaries being written at once. Both are the queue's, shared by the jobs it runs."""
     turn = _Turn(gate)
+    res = None
 
     def url(bg):
         turn.give()  # the chat is up: the next one may launch while this one's link is looked up
@@ -12816,6 +13068,7 @@ def _run_job(job, runner, find_url, make_handoff, now, live=None, progress=None,
         e.unstarted = not turn.maybe
         raise
     finally:
+        turn.finish_wake(res)
         turn.drop_tools()  # before the next launch may start: its chat must not find this one's
         turn.give()
 
@@ -12941,12 +13194,14 @@ def _do_job(job, runner, find_url, make_handoff, now, live, progress, turn, slot
         if tools is not None and not launch.get('bare'):  # one for each try: the last one may be taken, or too old
             turn.tools = tools_pending_put(cwd, tools_rec(tools, versions, tmode, skipped, tmeta, cands), max(now, time.time()))
         argv, env, was, began = launch_argv(launch), claude_env(internal=False), turn.maybe, time.monotonic()
+        env.pop('SB_VOICE_TURN', None)
         if job.get('master_job'):
             # Restrict the built-in tools even on a resume that uses bare argv.
             argv[2:2] = ['--tools', 'Read,Glob,Grep']
             env['SB_MASTER_JOB'] = '1'
         else:
             env.pop('SB_MASTER_JOB', None)
+        turn.start_wake(job, cwd, launch.get('prompt') or job.get('prompt'), max(now, time.time()))
         turn.maybe = True  # from here: also when this raises (no answer in time)
         rc, out = runner(argv, cwd, env)
         if rc != 0 and not parse_bg_id(out) and time.monotonic() - began < CARRY_RETRY_S:
@@ -14412,6 +14667,10 @@ def rpc_browse(req, now, budget=BROWSE_BUDGET):
             _jput(cache_p, cache)
         except OSError:
             pass
+    acp_rows_out, acp_seen, acp_partial = acp_browse_rows(since, root, marks)
+    partial = partial or acp_partial
+    rows.extend(acp_rows_out)
+    seen.update(acp_seen)
     return {'ok': True, 'rows': rows, 'all': seen, 'partial': partial, 'now': now}
 
 
@@ -14419,33 +14678,12 @@ SUMMARY_TAIL = 2 * 1024 * 1024
 
 
 def rpc_summary(req):
-    """What a chat was about, without opening it: the first message, the last few, and Claude's last answer."""
+    """What a chat was about, without opening it: the first message, the last few, and the last answer."""
     sid = _need_sid(req)
     tp, codex = find_chat(sid)
     if codex:
-        return codex_summary(sid, codex)
-    users, last_answer = [], ''
-    for raw in _read_tail_lines(tp, SUMMARY_TAIL):
-        try:
-            d = json.loads(raw)
-        except ValueError:
-            continue
-        if not isinstance(d, dict) or d.get('isSidechain'):
-            continue
-        if d.get('type') == 'user' and _is_real_user(d):
-            t = typed_text(_text_of(_msg(d).get('content')))
-            if t:
-                users.append({'ts': _ts(d.get('timestamp')), 'text': t[:600]})
-        elif d.get('type') == 'assistant':
-            t = _text_of(_msg(d).get('content')).strip()
-            if t:
-                last_answer = t
-    head = _head_meta(tp)
-    st = transcript_stats(tp, BROWSE_TAIL)
-    return {'ok': True, 'sid': sid, 'title': given_name(sid) or st.get('custom_title') or st.get('title') or head.get('first_prompt'),
-            'first': {'ts': head.get('first_ts'), 'text': (head.get('first_prompt') or '')[:600]},
-            'recent': users[-4:], 'answer': last_answer[-1500:], 'cwd': st.get('cwd'), 'model': st.get('model'),
-            'ctx': st.get('ctx_tokens') or 0, 'size': Path(tp).stat().st_size, 'last': st.get('last_ts')}
+        return agent_adapter(AGENT_CODEX).summary(req, codex)
+    return agent_adapter(AGENT_CLAUDE).summary(req, tp)
 
 
 def find_any_session(sid):
@@ -16464,7 +16702,7 @@ def rpc_upload(req, now=None):
 
 # ---------------------------------------------------------------- v2 verbs (reaper, threads, caps, ask, dispatch)
 FEAT_VERBS = ('cancel_card', 'reap_orphans', 'caps', 'ask', 'report', 'browse', 'summary', 'transcript', 'subagents', 'rename', 'computer_use', 'sched_check',
-              'asks', 'answer', 'interrupt', 'search', 'search_index', 'projects', 'chat_rules', 'todo_marks',
+              'asks', 'answer', 'interrupt', 'search', 'search_index', 'projects', 'chat_rules', 'todo_marks', 'voice_mode',
               'sync_files_list', 'sync_file_write', 'sync_file_undo', 'project_notes')
 # ---------------------------------------------------------------- The Claude folder, one per machine
 # Every session starts in the machine's Claude folder or a folder under it (machine_root). Clients only ever name a
@@ -16972,11 +17210,11 @@ def agents_and_styles():
     return {'agents': agents, 'styles': styles}
 
 
-AGENT_FEATURES = ('keep_awake', 'places', 'setup', 'flags', 'ping', 'cleanup', 'browse', 'rename', 'summary', 'files', 'upload', 'busy', 'relaunch', 'tail', 'compact', 'mcp', 'root_dirs',
+AGENT_FEATURES = ('list_changes', 'keep_awake', 'places', 'setup', 'flags', 'ping', 'cleanup', 'browse', 'rename', 'summary', 'files', 'upload', 'busy', 'relaunch', 'tail', 'compact', 'mcp', 'root_dirs',
                   'library', 'budget_stop', 'tools_auto', 'computer_use', 'stop_if_idle', 'wake_check',
                   'account_usage', 'compact_at', 'projects', 'spend', 'transcript', 'subagents',
                   'stop_notes', 'proc_by', 'sched_check', 'accounts', 'codex', 'settings_flags', 'fork', 'codex_fork', 'endpoints',
-                   'answer', 'any_name', 'codex_history', 'codex_fresh', 'start_id', 'search', 'changes', 'workspace_snap', 'remote_run', 'project_prep', 'prep_copy', 'antigravity', 'agent_setup', 'options_part', 'acp_report', 'handover', 'model_once', 'move_whole', 'chat_rules', 'sub_chats', 'sleep_check', 'user_todo', 'master_pinned', 'master_checks', CLAUDE_ANSWERS, 'agy_answers', 'agy_asks', AGY_FREE, SUB_FREE, 'sign_in_far', 'transcript_find', 'codex_default', 'shared_files', 'project_notes',
+                   'answer', 'any_name', 'codex_history', 'codex_fresh', 'start_id', 'search', 'changes', 'workspace_snap', 'remote_run', 'project_prep', 'prep_copy', 'antigravity', 'agent_setup', 'options_part', 'acp_report', 'handover', 'model_once', 'move_whole', 'chat_rules', 'sub_chats', 'sleep_check', 'user_todo', 'voice_mode', 'voice_turn', 'master_pinned', 'master_checks', 'worker_followup', CLAUDE_ANSWERS, 'agy_answers', 'agy_asks', AGY_FREE, SUB_FREE, 'sign_in_far', 'transcript_find', 'codex_default', 'shared_files', 'project_notes',
                   *(('codex_windows',) if IS_WIN else ('agy_pick', AGENT_OC, AGENT_COP)))  # the server checks before it uses one. (agy_pick: a model for an Antigravity chat)
 
 
@@ -17011,6 +17249,8 @@ def rpc_feat(verb, req, now, get_agents):
         return rpc_project_notes(req, now)
     if verb == 'chat_rules':
         return chat_rules(req)
+    if verb == 'voice_mode':
+        return rpc_voice_mode(req, now)
     if verb == 'browse':
         return rpc_browse(req, now)
     if verb == 'search':
@@ -17835,27 +18075,8 @@ def last_reply(tp):
 
 def rpc_report(req):
     sid = _need_sid(req)
-    if acp_need(sid):
-        lines = [] if not _acp_file(sid, 'jsonl').exists() else _read_tail_lines(_acp_file(sid, 'jsonl'), SUMMARY_TAIL)
-        said = next((i for i in reversed(acp_items((0, x) for x in lines if x)) if i['k'] == 'text'), {})
-        text = said.get('text') or ''
-        return {'ok': True, 'text': text[:REPORT_MAX], 'at': said.get('ts'), 'cut': len(text) > REPORT_MAX, 'open': acp_busy(sid),
-                **({'end': text[-4000:]} if len(text) > REPORT_MAX else {})}
-    try:
-        tp, codex = find_session(sid)[0], None
-    except ValueError:
-        tp, codex = find_chat(sid)
-    text, at = codex_said(tp) if codex else last_reply(tp)
-    lines = _read_tail_lines(tp)
-    going = codex_working(lines, codex_head(tp)['style']) if codex else None
-    if codex and going is None:  # the end of a turn is the last thing written of it: a part that long without one is inside a turn
-        going = os.path.getsize(tp) > TAIL_BYTES
-    cut = len(text) > REPORT_MAX
-    out = {'ok': True, 'text': (text[:REPORT_MAX] + '\n[...]') if cut else text, 'at': at, 'cut': cut,
-           'open': going if codex else _turn_open(lines)}  # open: its last turn never finished
-    if cut:
-        out['end'] = text[-4000:]  # a question at the end is still seen
-    return out
+    adapter, rec = agent_for_chat(sid)
+    return adapter.report(sid, rec)
 
 
 def seen_put(claude_pid, sid, tp, now):
@@ -18095,17 +18316,17 @@ MCP_TOOLS = [
      'inputSchema': {'type': 'object', 'properties': {}, 'additionalProperties': False},
      'annotations': {'readOnlyHint': True}},
     {'name': 'workers', 'title': 'Master job workers',
-     'description': 'For a master agent running a Switchboard job: start, read, stop, replace, list, merge or '
+     'description': 'For a master agent running a Switchboard job: start, message a finished idle worker, read, stop, replace, list, merge or '
                     'escalate worker chats (Claude or Codex), and save the task list. Each worker gets its own git '
                     'worktree and branch. Repeating the same start call never creates a second worker.',
      'inputSchema': {'type': 'object', 'required': ['do'], 'additionalProperties': False, 'properties': {
-         'do': {'type': 'string', 'enum': ['start', 'read', 'stop', 'replace', 'list', 'merge', 'escalate', 'tasks']},
+         'do': {'type': 'string', 'enum': ['start', 'message', 'read', 'stop', 'replace', 'list', 'merge', 'escalate', 'tasks']},
          'job': {'type': 'string', 'description': 'Master job id (m-...). Optional when this chat is its master.'},
-         'worker': {'type': 'string', 'description': 'Worker id (w-...) for read, stop, replace, merge, escalate.'},
+         'worker': {'type': 'string', 'description': 'Worker id (w-...) for message, read, stop, replace, merge, escalate.'},
          'name': {'type': 'string', 'description': 'Short worker name for start or replace.'},
          'task': {'type': 'string', 'description': 'Self-contained task for start or replace.'},
          'task_id': {'type': 'string', 'description': 'Task id from the job plan.'},
-         'text': {'type': 'string', 'description': 'Question to escalate.'},
+         'text': {'type': 'string', 'description': 'Question to escalate or follow-up for the worker.'},
          'agent': {'type': 'string', 'enum': ['claude', 'codex'], 'description': 'Worker agent (claude or codex).'},
          'model': {'type': 'string', 'description': 'Model id for the worker.'},
          'account': {'type': 'string', 'description': 'Account id for the worker.'},
@@ -18114,7 +18335,7 @@ MCP_TOOLS = [
          'base_branch': {'type': 'string', 'description': 'Base git branch. Optional.'},
          'head': {'type': 'string', 'description': 'Full worker commit reviewed, required for merge.'},
          'base_head': {'type': 'string', 'description': 'Full integration commit reviewed, required for merge.'},
-         'call_id': {'type': 'string', 'description': 'Idempotency key so retries never start a second worker.'},
+         'call_id': {'type': 'string', 'description': 'Required for message. Reuse the same ID on retry.'},
          'reason': {'type': 'string', 'description': 'Why the worker is being replaced.'},
          'wait_s': {'type': 'integer', 'minimum': 0, 'maximum': CHECK_MAX, 'description': 'Seconds to wait in read.'},
          'tasks': {'type': 'array', 'items': {'type': 'object'}, 'description': 'Updated task list for do="tasks".'}}},
@@ -18366,8 +18587,8 @@ def mcp_tool(name, args, call=None, sleep=time.sleep, clock=time.time, me=None, 
             return {'error': 'Could not identify the source chat. No command was started.'}, True
         if mine:
             body.update(machine=me, sid=mine)
-        if isinstance(args.get('allow_ignored'), list):
-            body['allow_ignored'] = [x for x in args['allow_ignored'] if isinstance(x, str)]
+        if 'allow_ignored' in args:
+            body['allow_ignored'] = args['allow_ignored']
         try:
             r = call('POST', '/api/remote_run', body)
         except RpcError as e:
@@ -18488,8 +18709,8 @@ def mcp_tool(name, args, call=None, sleep=time.sleep, clock=time.time, me=None, 
             body['when'] = 'idle'  # the tool call itself is part of the reply
         if args.get('carry_work') is True:
             body['carry_work'] = True
-        if isinstance(args.get('allow_ignored'), list):
-            body['allow_ignored'] = [x for x in args['allow_ignored'] if isinstance(x, str)]
+        if 'allow_ignored' in args:
+            body['allow_ignored'] = args['allow_ignored']
         try:
             r = call('POST', '/api/continue', body)
         except RpcError as e:
@@ -21994,6 +22215,8 @@ def codex_exe():
         for p in found:
             if _codex_probe(p) is not None:
                 return p
+        if IS_WIN:
+            return next((p for p in found if (_CODEX_PROBE.get(p) or (False,))[-1]), found[0])
     return found[0] if found else None
 
 
@@ -22065,9 +22288,9 @@ def _codex_old_standalone(look):
     """An older standalone Codex is what Install or Update would meet: OpenAI's installer replaces it only after a yes, and
     `codex update` doesn't know it. It's a real folder with codex.exe and rg.exe, where a current one is a junction (the
     installer's Test-OldStandaloneBinLayout). look: setup_look's answer; another codex that works is updated its own way."""
-    d = _codex_win_bin(False)
-    if d and os.path.normcase(str(d)) != os.path.normcase(str(_codex_win_bin())):
-        return False  # (it installs somewhere else then, and asks nothing)
+    d = _codex_win_bin() if look[1] else _codex_win_bin(False)
+    if not look[1] and d != _codex_win_bin():
+        return False
     if d and look[1] and os.path.normcase(os.path.dirname(look[0])) != os.path.normcase(str(d)):
         return False
     try:
@@ -22312,7 +22535,7 @@ def _codex_hook_cmd(sb_path=None, python=None):
 
 
 def _is_sb_codex_hook(cmd):
-    return bool(re.search(r'sb\.py"? codex-hook\b', cmd or ''))
+    return bool(re.search(r'''(?:^|[\\/\s"'])sb\.py["']?\s+codex-hook\s*$''', cmd or ''))
 
 
 def codex_hooks_doc(old, cmd=None):
@@ -22320,21 +22543,24 @@ def codex_hooks_doc(old, cmd=None):
     Switchboard's taken out."""
     doc = old if isinstance(old, dict) else {}
     hooks = doc.get('hooks') if isinstance(doc.get('hooks'), dict) else {}
-    new = {}
+    new, positions = {}, {}
     for ev, groups in hooks.items():
         kept = []
         for g in groups if isinstance(groups, list) else []:
             if not isinstance(g, dict):
                 continue
             hs = [h for h in g.get('hooks') or [] if not (isinstance(h, dict) and _is_sb_codex_hook(h.get('command')))]
+            if len(hs) < len(g.get('hooks') or []):
+                positions.setdefault(ev, len(kept))
             if hs:
                 kept.append(dict(g, hooks=hs))
         if kept:
             new[ev] = kept
     if cmd:
         for ev in CODEX_HOOK_EVENTS:
-            new.setdefault(ev, []).append({'hooks': [{'type': 'command', 'command': cmd,
-                                                      'timeout': 3 if ev in CODEX_HOOK_SHORT else 10}]})
+            groups = new.setdefault(ev, [])
+            hook = {'type': 'command', 'command': cmd, 'timeout': 3 if ev in CODEX_HOOK_SHORT else 10}
+            groups.insert(positions.get(ev, len(groups)), {'hooks': [hook]})
     return dict(doc, hooks=new)
 
 
@@ -22548,6 +22774,8 @@ def _codex_config_folders(raw):
         import tomllib
     except ImportError:  # Python before 3.11: only the way Codex writes them is understood, and everything else is unclear
         out = []
+        if '"' * 3 in text or "'" * 3 in text:
+            raise ValueError('Cannot check multiline project settings')
         for ln in text.splitlines():
             m = CODEX_PROJECT_RE.fullmatch(ln.strip())
             if m:
@@ -23128,6 +23356,17 @@ class _WinCodexScreen:
             done.set()
 
 
+def _win_codex_accept(listener, viewer):
+    from multiprocessing import AuthenticationError
+    while True:
+        try:
+            conn = listener.accept()
+        except (OSError, EOFError, AuthenticationError):
+            time.sleep(0.25)
+            continue
+        threading.Thread(target=viewer, args=(conn,), daemon=True).start()
+
+
 def _win_codex_host(run):
     from multiprocessing.connection import Listener
     rec = codex_run_get(run)
@@ -23168,17 +23407,8 @@ def _win_codex_host(run):
                 finally:
                     done.set()
 
-        def accept():
-            from multiprocessing import AuthenticationError
-            while True:
-                try:
-                    conn = listener.accept()
-                except (OSError, AuthenticationError, EOFError):
-                    continue
-                threading.Thread(target=viewer, args=(conn,), daemon=True).start()
-
         threading.Thread(target=drain, daemon=True).start()
-        threading.Thread(target=accept, daemon=True).start()
+        threading.Thread(target=_win_codex_accept, args=(listener, viewer), daemon=True).start()
         codex_run_update(run, {'win_ready': True, 'win_owner': owner, 'win_pipe': key.hex()})
         rc = wait()
         codex_run_update(run, {'ended': time.time(), 'status': 'stopped', 'win_pipe': None, 'rc': rc})
@@ -23739,6 +23969,7 @@ def codex_run_main(run, out=None, run_proc=None):
             pass
         return 1
     env = codex_env(a['id'])
+    _talk_env(env, rec.get('resume'), rec.get('voice_mid'))
     env['SB_CODEX_RUN'] = run
     env.setdefault('TERM', 'xterm-256color')
     me = (_codex_ps() or {}).get(os.getpid()) or {}  # (so that a stop can tell this program from a later one with its number)
@@ -24034,7 +24265,7 @@ def plain_count(v):
     return re.sub(r'\.?0+$', '', v) if isinstance(v, str) and re.fullmatch(r'-?\d+\.\d+', v) else v
 
 
-def codex_tail_info(tp):
+def codex_tail_info(tp, tail_size=CODEX_TAIL):
     """From a rollout's head and tail: model and effort (turn_context), context in use and the model's window
     (token_count), the plan's limits as last seen, whether a turn is open and since when, when it last asked the model
     (req_at: its prompt cache lives from then), its last tool result and the tools still running, the first and last
@@ -24050,7 +24281,7 @@ def codex_tail_info(tp):
             head = f.read(CODEX_HEAD)
             f.seek(0, 2)
             size = f.tell()
-            f.seek(max(0, size - CODEX_TAIL))
+            f.seek(max(0, size - tail_size))
             tail = f.read()
     except (OSError, ValueError):
         return out
@@ -24071,7 +24302,7 @@ def codex_tail_info(tp):
             out['first_prompt'] = ' '.join(_codex_typed(_codex_text(p['item'])).split())[:200] or None
             break
     lines = tail.split(b'\n')
-    if size > CODEX_TAIL:
+    if size > tail_size:
         lines = lines[1:]
     for raw in lines:
         try:
@@ -24918,6 +25149,8 @@ def codex_run_hook(run, ev, sid, fields, now):
     def change(d):
         if d.get('run') != run:
             return None
+        if (d.get('hook_at') or 0) > now:
+            return d
         if d.get('sid') and d['sid'] != sid:
             if ev not in ('SessionStart', 'UserPromptSubmit'):
                 return None  # the one before, still finishing
@@ -24982,20 +25215,25 @@ def codex_hook(inp, now, env=None, ping=None, budget=None):
             log(f'codex: the status of run {rec["run"]} is not followed: which codex is its own could not be told')
         return out if out else done
     if rec:
-        codex_run_hook(rec['run'], ev, sid, dict(fields, ended=None, codex_pid=pid, unclear=None), now)
+        saved = codex_run_hook(rec['run'], ev, sid, dict(fields, ended=None, codex_pid=pid, unclear=None), now)
     else:
         if ev in ('SessionStart', 'UserPromptSubmit'):  # it may be in another terminal than last time
             p = codex_program()
             fields.update(pid=p['pid'], tty=p['tty'], pid_at=now)
-        if locked_update(_codex_ext_path(sid), lambda d: dict(d, account=aid, home=env.get('CODEX_HOME'), **fields), retry=0.5) is None and not _READ_ONLY:
+        saved = locked_update(_codex_ext_path(sid), lambda d: d if (d.get('hook_at') or 0) > now else
+                              dict(d, account=aid, home=env.get('CODEX_HOME'), **fields), retry=0.5)
+        if saved is None and not _READ_ONLY:
             log(f'codex: hook update for {sid} could not be saved')
-        if fields.get('tty'):  # /new there: the chat it held before is not open any more
+        if fields.get('tty') and ((saved or {}).get('hook_at') or 0) <= now:  # /new there: the chat it held before is not open any more
             for p in (codex_state() / 'ext').glob('*.json'):
                 d = _jget(p)
                 if isinstance(d, dict) and d.get('pid') == fields['pid'] and d.get('sid') != sid and d.get('status') != 'stopped':
                     locked_update(p, lambda d: dict(d, status='stopped', stopped_at=now, ended=d.get('hook_at') or now) if d.get('sid') != sid else None)
     if ev == 'UserPromptSubmit' and not env.get('SB_INTERNAL'):
         out = todo_tell(out, sid)
+        out = talk_tell(out, sid, inp.get('prompt'), now=now)
+    if ((saved or {}).get('hook_at') or 0) > now:
+        return out if out else done
     why = CODEX_PING.get(ev)
     if why and not (why == 'prompt' and out and out.get('decision') == 'block'):
         e = {'event': 'ping', 'why': why, 'machine': machine_name(), 'session_id': sid, 'ts': now, 'account': aid,
@@ -27941,6 +28179,7 @@ ACP_GATE_OFF = ('Antigravity asked for permission here, and the answer was no, b
                 'Then send your message again, and the question waits for you.')
 ACP_OFF_LINE = 'Antigravity asked for permission and was told no, because answering is off for this computer.'  # on the list
 ACP_NO_LINES = {  # the same for the other ways a question ends without the person's no. The chat says more
+    'cut': ACP_CUT,
     'no': 'Antigravity asked for permission and was refused without you. The chat says why.',
     'nobody': 'Antigravity asked for permission and nobody answered for a day, so it was stopped.',
     'unasked': 'Antigravity did something without asking first, so Switchboard stopped it.',
@@ -28088,11 +28327,11 @@ def acp_running(sid):
     return f is None
 
 
-def _acp_post(sid, do, text=None):
+def _acp_post(sid, do, text=None, voice_mid=None):
     box = _acp_file(sid, 'in')
     _own_dir(box)
     p = box / f'{time.time_ns():020d}-{os.urandom(4).hex()}.json'
-    _jput(p, {'do': do, 'text': text})
+    _jput(p, {'do': do, 'text': text, **({'voice_mid': voice_mid} if voice_mid else {})})
     return p
 
 
@@ -28913,9 +29152,10 @@ def _acp_settle(sid, items, every=False):
     for m in _gate_glob(f'{sid}.q-*.open'):  # nobody waits for these answers any more
         gate_close({'id': m.name.split('.')[1], 'sid': sid}, 'ended')
     if rec.get('status') == 'busy':
-        acp_set(sid, status='idle')  # first: while this can't be written, nothing is said, or it would be said again each time
+        cut = rec.get('sent') == rec.get('on') or rec.get('on') not in [p.name for p, _ in mail]
+        acp_set(sid, status='idle', off=rec.get('off') or ('cut' if cut else False))  # first: while this can't be written, nothing is said, or it would be said again each time
         # (with the message still in its place, it was never sent, and there is nothing to say about it yet)
-        if rec.get('sent') == rec.get('on') or rec.get('on') not in [p.name for p, _ in mail]:
+        if cut:
             items.cut()
     for p, d in mail:
         if every or _acp_late(p):
@@ -28994,6 +29234,7 @@ class AcpKeeper:
                 self.t.join(5)  # (the agent is gone, so it ends)
             self.items.end()
             if why and self.turning and self.unsent is None and why == 'The agent stopped.':
+                self.off = self.off or 'cut'
                 self.items.cut()
             elif why:
                 self.items.note(why)
@@ -29044,7 +29285,7 @@ class AcpKeeper:
         while True:
             self.look()
             mail = [(p, d) for p, d in _acp_mail(self.sid) if p.name not in self.taken]
-            says = [(p, d['text']) for p, d in mail if d.get('do') == 'say' and isinstance(d.get('text'), str)]
+            says = [(p, d['text'], d.get('voice_mid')) for p, d in mail if d.get('do') == 'say' and isinstance(d.get('text'), str)]
             for p, d in mail:
                 if d.get('do') == 'stop':
                     self.take(p)
@@ -29085,7 +29326,7 @@ class AcpKeeper:
         self.taken.add(p.name)  # also when the file stays: never twice
         return _acp_take(p)
 
-    def send(self, p, text):
+    def send(self, p, text, voice_mid=None):
         """One message. The record names it before it is shown, and it is taken only then: wherever this is ended, the next
         look knows whether it was sent, and it is shown once."""
         try:
@@ -29114,7 +29355,7 @@ class AcpKeeper:
             self.begun.clear()
             self.owes.clear()
             self.unread = False
-        self.go(self.turn, text)
+        self.go(self.turn, text, voice_mid)
 
     def go(self, fn, *args):
         def run():
@@ -29143,6 +29384,8 @@ class AcpKeeper:
                 if c.able('load') and not (past and c.able('resume')):
                     c.load_session(s, cwd)
                     self.items.end()
+                    if self.fill and self.rec.get('local_refusal'):
+                        self.items.note(self.words(ACP_NO_AGAIN))
                 elif c.able('resume'):
                     c.resume_session(s, cwd)
                 else:
@@ -29270,7 +29513,7 @@ class AcpKeeper:
         if text is not None:
             self.items.note(_acp_unsent(self.rec, text))
 
-    def turn(self, text):
+    def turn(self, text, voice_mid=None):
         why = self.who.holds(self.c, text)
         if why:
             self.items.note(why)
@@ -29291,8 +29534,13 @@ class AcpKeeper:
             return self.not_sent()
         start = time.monotonic()
         say = bool(self.c.servers) and not self.c.say and not self.noted('todo_said') and self.who.todo_free(self.rec['cwd'])
+        also = [TODO_SAY_ACP] if say else []
         try:
-            how = self.anyway(self.c.prompt(self.session, text, also=TODO_SAY_ACP if say else None, more=self.record()))
+            also += filter(None, [talk_note(self.sid, text, mid=voice_mid, terminal=False)])
+        except Exception:
+            log(f'spoken message: {traceback.format_exc(limit=2)}')
+        try:
+            how = self.anyway(self.c.prompt(self.session, text, also='\n\n'.join(also) or None, more=self.record()))
         except AcpError as e:  # the chat itself goes on
             return self.items.note(_acp_why(e, self.who))
         finally:
@@ -29462,6 +29710,7 @@ class AcpKeeper:
         self.no(ask, None)
         self.show(ask)
         self.items.put(self.items._note(why))
+        self.note(local_refusal=True)
 
     def show(self, ask):
         """The call it asks about, on the chat page."""
@@ -29477,6 +29726,7 @@ class AcpKeeper:
             self.late = self.late or time.monotonic() + ACP_CANCEL_S
         if say and went:
             self.items.aside(say)
+            self.note(local_refusal=True)
         return went
 
     def open_ask(self, ask, call):
@@ -29760,7 +30010,7 @@ def _acp_bg(sid):
     return sid.replace('-', '')[:20]
 
 
-def acp_say(sid, text, now, limit=ACP_SAY_MAX):
+def acp_say(sid, text, now, limit=ACP_SAY_MAX, voice_mid=None):
     """Hand a message to the chat's keeper, and start one when none is there."""
     rec = acp_need(sid) or {}
     _acp_on(acp_of(rec))
@@ -29772,7 +30022,7 @@ def acp_say(sid, text, now, limit=ACP_SAY_MAX):
         raise RpcError(f'{ACP_WAITING} messages are waiting in this chat already. Wait for the answer first.')
     p = None
     try:
-        p = _acp_post(sid, 'say', text)
+        p = _acp_post(sid, 'say', text, voice_mid) if voice_mid else _acp_post(sid, 'say', text)
         if not acp_running(sid):
             acp_spawn(sid)
         acp_set(sid, prompt_at=now)
@@ -29856,6 +30106,68 @@ def acp_stop(rec):
     return False
 
 
+def acp_browse_rows(since, root, marks):
+    """History rows for ACP chats (Antigravity, OpenCode, Copilot, or any registered AcpAgent)."""
+    rows, seen, partial = [], {}, False
+    opts = agent_conf().get('options') or {}
+    for f in _acp_all():
+        sid = f.stem
+        try:
+            r = _acp_read(sid)
+        except OSError:
+            seen[sid] = 0  # keep the previous row until the record opens again
+            partial = True
+            continue
+        if not r or not isinstance(r.get('account', AGENT_AGY), str) or not acp_known(r.get('account', AGENT_AGY)):
+            continue
+        who = acp_of(r)
+        if who.key != ACP_KEY and who.key not in opts:
+            continue
+        chat = _acp_file(sid, 'jsonl')
+        try:
+            st = chat.stat()
+            written, size = st.st_mtime, st.st_size
+        except FileNotFoundError:
+            written, size = None, 0
+        except OSError:
+            seen[sid] = 0
+            partial = True
+            continue
+        title = r.get('name') or r.get('title') or r.get('first')
+        if not title:
+            continue
+        mtime = max(x for x in (written, r.get('prompt_at'), r.get('created'), 0) if isinstance(x, (int, float)))
+        seen[sid] = mtime
+        if mtime <= since:
+            continue
+        first_prompt = ' '.join(str(r.get('first') or '').split())
+        last_prompt = first_prompt
+        if written and size:
+            try:
+                lines = _read_tail_lines(chat, BROWSE_TAIL)
+                typed = [i['text'] for i in acp_items((0, x) for x in lines if x) if i['k'] == 'user' and isinstance(i.get('text'), str)]
+                if typed:
+                    last_prompt = ' '.join(typed[-1].split())[:300]
+            except OSError:
+                partial = True
+                continue
+        m = marks.get(sid) or {}
+        runs = r['runs'] if isinstance(r.get('runs'), dict) else {}
+        cwd = r.get('cwd') if isinstance(r.get('cwd'), str) else None
+        rows.append({
+            'sid': sid, 'title': str(title)[:200], 'first_prompt': first_prompt[:600],
+            'last_prompt': last_prompt[:300], 'cwd': cwd,
+            'folder': folder_of(cwd, root) if cwd else None,
+            'model': runs.get('model'), 'ctx': r.get('ctx') or 0, 'size': size,
+            'mtime': mtime, 'started': r.get('created'), 'last': mtime,
+            'archived': None, 'url': None,
+            'replaced': (m.get('how') or 'fresh') if m and mtime <= (m.get('ts') or 0) + 1 else None,
+            'by': m.get('by') if m else None, 'handoff': False,
+            'agent': who.id, 'account': who.id,
+        })
+    return rows, seen, partial
+
+
 def acp_rows(now):
     """Rows for `list`, in the shape of the others. One that fails is left out, and the others are there. It waits for claims and
     leaves changes to the next list as list_sessions does."""
@@ -29887,6 +30199,7 @@ def _acp_row(sid, now, hidden):
         if hold:
             try:
                 _acp_settle(sid, AcpItems(chat, who))
+                r = _acp_read(sid) or r
             except OSError:
                 pass  # the next look tries again
             finally:
@@ -29908,7 +30221,8 @@ def _acp_row(sid, now, hidden):
     if isinstance(mark, (int, float)) and max(r.get('created') or 0, r.get('prompt_at') or 0) <= mark:
         return None
     if not running and now - last > CODEX_KEEP_S:
-        if written and (r.get('can') or {}).get('load'):  # the agent gives it back when the chat goes on
+        # A provider reload does not replay local permission notes.
+        if written and (r.get('can') or {}).get('load') and not r.get('local_refusal'):
             try:
                 chat.unlink()
             except OSError:
@@ -29953,7 +30267,7 @@ def rpc_acp(verb, req, now, rec):
                     acp_set(sid, lifts=req['lifts'])
                 except OSError:
                     raise RpcError(ACP_SHUT) from None
-            acp_say(sid, text, now)
+            acp_say(sid, text, now, **({'voice_mid': req['voice_mid']} if _talk_mid(req.get('voice_mid')) else {}))
         except Exception:
             if jid:  # it was not taken, so the same id may come again
                 (paths_q()['queue'] / f'{jid}.start').unlink(missing_ok=True)
@@ -30874,6 +31188,12 @@ def codex_status_now(r, mtime=None, info=None):
     if mtime <= (r.get('hook_at') or 0):
         return status
     info = codex_tail_info(r['transcript']) if info is None else info
+    if status == 'waiting' and not info['tool_at'] and info['turn_open'] is None:
+        try:
+            if os.path.getsize(r['transcript']) > CODEX_TAIL:
+                info = codex_tail_info(r['transcript'], CODEX_LAST)
+        except OSError:
+            return status
     if info['turn_open'] is False:
         return 'idle'
     if status == 'idle':  # with no start or end of a turn in a file read whole, or in one from before Codex wrote them, Stop stands
@@ -31426,7 +31746,8 @@ def rpc_codex(verb, req, now, rec, alive=None, runner=None):
         if running and req.get('relaunch') and not prompt and not req.get('codex') and (req.get('model') or req.get('effort')):
             rollback['previous_opts'] = dict(rec.get('opts') or {})
         return codex_launch({'account': a['id'], 'cwd': rec['cwd'], 'name': rec.get('name'), 'opts': opts, 'resume': sid,
-                             'prompt': prompt or '', **rollback, **{k: rec[k] for k in ('master_job', 'sub') if rec.get(k)}},
+                             'prompt': prompt or '', **({'voice_mid': req['voice_mid']} if _talk_mid(req.get('voice_mid')) else {}),
+                             **rollback, **{k: rec[k] for k in ('master_job', 'sub') if rec.get(k)}},
                             now, runner, wait_sid=0 if runner else CODEX_REFUSES_S)
     if verb == 'rename':
         name = req.get('name') or None  # '' clears it, as for a Claude chat
@@ -31599,21 +31920,107 @@ class AgentAdapter:
     def owns(self, sid, now):
         return None
 
+    def rows(self, now, ags=None, replaced=None, procs=None, up=None, prune=True):
+        return []
+
     def start(self, req, now):
         raise ValueError(f'{self.name} cannot start chats here.')
 
     def handle(self, verb, req, now, rec):
         raise ValueError(f'{self.name} does not support {verb!r}.')
 
+    def report(self, sid, rec=None):
+        raise ValueError(f'{self.name} does not support report.')
+
+    def summary(self, req, rec=None):
+        raise ValueError(f'{self.name} does not support summary.')
+
+    def folder_check(self, req):
+        raise ValueError(f'{self.name} does not support folder_check.')
+
+    def account_usage(self, aid, req, now):
+        raise ValueError(f'{self.name} does not support account_usage.')
+
+    def budget_stop(self, aid, get_agents):
+        raise ValueError(f'{self.name} does not support budget_stop.')
+
 
 class ClaudeAdapter(AgentAdapter):
+    def start(self, req, now):
+        return rpc_jobs('start', req, now, None)
+
+    def handle(self, verb, req, now, rec):
+        # Preserve the lazy agent lookup. Only Claude job operations reach this fallback.
+        return rpc_jobs(verb, req, now, rec)
+
     name = AGENT_CLAUDE
     capabilities = (
         'start', 'resume', 'fork', 'fresh', 'handoff', 'compact', 'stop', 'idle_stop',
         'dismiss', 'rename', 'busy', 'transcript', 'summary', 'browse', 'search',
         'relaunch', 'model_once', 'terminal', 'attach', 'keep', 'remote_link',
-        'continue', 'subagents', 'library', 'computer_use', 'chrome', 'cost', 'answer',
+        'continue', 'subagents', 'library', 'computer_use', 'chrome', 'cost', 'answer', 'interrupt',
     )
+
+    def owns(self, sid, now):
+        try:
+            return find_session(sid)
+        except ValueError:
+            return None
+
+    def rows(self, now, ags=None, replaced=None, procs=None, up=None, prune=True):
+        return list_sessions(now, ags, replaced, procs)
+
+    def report(self, sid, rec=None):
+        tp = rec if isinstance(rec, str) else find_session(sid)[0]
+        text, at = last_reply(tp)
+        lines = _read_tail_lines(tp)
+        cut = len(text) > REPORT_MAX
+        out = {'ok': True, 'text': (text[:REPORT_MAX] + '\n[...]') if cut else text, 'at': at, 'cut': cut,
+               'open': _turn_open(lines)}  # open: its last turn never finished
+        if cut:
+            out['end'] = text[-4000:]  # a question at the end is still seen
+        return out
+
+    def summary(self, req, rec=None):
+        sid = _need_sid(req)
+        tp = rec if isinstance(rec, str) else find_any_session(sid)[0]
+        users, last_answer = [], ''
+        for raw in _read_tail_lines(tp, SUMMARY_TAIL):
+            try:
+                d = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(d, dict) or d.get('isSidechain'):
+                continue
+            if d.get('type') == 'user' and _is_real_user(d):
+                t = typed_text(_text_of(_msg(d).get('content')))
+                if t:
+                    users.append({'ts': _ts(d.get('timestamp')), 'text': t[:600]})
+            elif d.get('type') == 'assistant':
+                t = _text_of(_msg(d).get('content')).strip()
+                if t:
+                    last_answer = t
+        head = _head_meta(tp)
+        st = transcript_stats(tp, BROWSE_TAIL)
+        return {'ok': True, 'sid': sid, 'title': given_name(sid) or st.get('custom_title') or st.get('title') or head.get('first_prompt'),
+                'first': {'ts': head.get('first_ts'), 'text': (head.get('first_prompt') or '')[:600]},
+                'recent': users[-4:], 'answer': last_answer[-1500:], 'cwd': st.get('cwd'), 'model': st.get('model'),
+                'ctx': st.get('ctx_tokens') or 0, 'size': Path(tp).stat().st_size, 'last': st.get('last_ts')}
+
+    def folder_check(self, req):
+        p = resolve_folder(req.get('folder') or '')
+        acct = resolve_account(req.get('account'), start_dir(p))
+        with as_account(acct):
+            st = 'yes' if not outside_root(str(p)) else trust_state(p)
+        return {'ok': True, 'folder': folder_of(str(p)) or '', 'shown': shown_path(p), 'trust': st,
+                'agent': AGENT_CLAUDE, 'account': acct}
+
+    def account_usage(self, aid, req, now):
+        with as_account(aid):
+            return account_now(now, req.get('max_age'), account=aid)
+
+    def budget_stop(self, aid, get_agents):
+        return budget_stop(sure_agents(get_agents()), account=aid)
 
 
 class CodexAdapter(AgentAdapter):
@@ -31628,34 +32035,97 @@ class CodexAdapter(AgentAdapter):
     def owns(self, sid, now):
         return codex_find(sid, now) or codex_file_rec(sid)
 
+    def rows(self, now, ags=None, replaced=None, procs=None, up=None, prune=True):
+        if not codex_accounts():
+            return []
+        out = codex_rows(now, procs=procs, up=up)
+        if prune:
+            codex_prune(now)
+        return out
+
     def start(self, req, now):
         return codex_start(req, now)
 
     def handle(self, verb, req, now, rec):
         return rpc_codex(verb, req, now, rec)
 
+    def report(self, sid, rec=None):
+        tp = rec[0] if isinstance(rec, tuple) else rec['path'] if isinstance(rec, dict) else find_chat(sid)[0]
+        text, at = codex_said(tp)
+        lines = _read_tail_lines(tp)
+        going = codex_working(lines, codex_head(tp)['style'])
+        if going is None:  # the end of a turn is the last thing written of it: a part that long without one is inside a turn
+            going = os.path.getsize(tp) > TAIL_BYTES
+        cut = len(text) > REPORT_MAX
+        out = {'ok': True, 'text': (text[:REPORT_MAX] + '\n[...]') if cut else text, 'at': at, 'cut': cut, 'open': going}
+        if cut:
+            out['end'] = text[-4000:]  # a question at the end is still seen
+        return out
+
+    def summary(self, req, rec=None):
+        sid = _need_sid(req)
+        return codex_summary(sid, rec if isinstance(rec, dict) else find_chat(sid)[1])
+
+    def folder_check(self, req):
+        p = _job_dir(machine_root(), req.get('folder') or None)
+        acct = resolve_account(req.get('account'), str(p), AGENT_CODEX)
+        outside = outside_root(str(p)) and not _is_home(str(p))
+        st = 'yes' if not outside or _codex_move_trusted(acct, str(p)) else 'ask'
+        return {'ok': True, 'folder': folder_of(str(p)) or '', 'shown': shown_path(p), 'trust': st,
+                'agent': AGENT_CODEX, 'account': acct}
+
+    def account_usage(self, aid, req, now):
+        return account_now(now, req.get('max_age'), account=aid)
+
+    def budget_stop(self, aid, get_agents):
+        return codex_budget_stop(aid)
+
 
 class AcpAdapter(AgentAdapter):
     verbs = ACP_VERBS
     capabilities = (
         'start', 'resume', 'stop', 'dismiss', 'rename', 'busy',
-        'transcript', 'summary', 'relaunch', 'model_once', 'answer',
+        'transcript', 'browse', 'relaunch', 'continue', 'model_once', 'answer', 'say', 'interrupt',
     )
 
     def __init__(self, agent_name):
         self.name = agent_name
 
+    def features(self):
+        who = ACP_AGENTS.get(self.name)
+        caps = ['start', 'resume', 'stop', 'dismiss', 'rename', 'busy', 'transcript', 'browse', 'relaunch', 'continue', 'say', 'interrupt']
+        if who is None or type(who).pick is not AcpAgent.pick:
+            caps.append('model_once')
+        if who is None or bool(who.answers):
+            caps.append('answer')
+        return tuple(caps)
+
     def owns(self, sid, now):
         rec = acp_need(sid)
-        if rec and rec.get('agent') == self.name:
+        if rec and rec.get('account', AGENT_AGY) == self.name:
             return rec
         return None
+
+    def rows(self, now, ags=None, replaced=None, procs=None, up=None, prune=True):
+        return [r for r in acp_rows(now) if r.get('agent') == self.name]
 
     def start(self, req, now):
         return acp_start(req, now)
 
     def handle(self, verb, req, now, rec):
         return rpc_acp(verb, req, now, rec)
+
+    def report(self, sid, rec=None):
+        lines = [] if not _acp_file(sid, 'jsonl').exists() else _read_tail_lines(_acp_file(sid, 'jsonl'), SUMMARY_TAIL)
+        said = next((i for i in reversed(acp_items((0, x) for x in lines if x)) if i['k'] == 'text'), {})
+        text = said.get('text') or ''
+        return {'ok': True, 'text': text[:REPORT_MAX], 'at': said.get('ts'), 'cut': len(text) > REPORT_MAX, 'open': acp_busy(sid),
+                **({'end': text[-4000:]} if len(text) > REPORT_MAX else {})}
+
+    def folder_check(self, req):
+        p = _job_dir(machine_root(), None) if not req.get('folder') else resolve_folder(req['folder'], must_exist=False)
+        acp_folder_ask(acp_who(self.name), str(p), None)
+        return {'ok': True, 'agent': self.name}
 
 
 AGENT_ADAPTERS = {
@@ -31665,23 +32135,69 @@ AGENT_ADAPTERS = {
 }
 
 
+def agent_adapters():
+    """All active adapters, staying in sync when ACP agents are registered or removed (#173)."""
+    out = {AGENT_CLAUDE: AGENT_ADAPTERS[AGENT_CLAUDE], AGENT_CODEX: AGENT_ADAPTERS[AGENT_CODEX]}
+    for ag in ACP_AGENTS:
+        out[ag] = AGENT_ADAPTERS.setdefault(ag, AcpAdapter(ag))
+    return out
+
+
 def agent_adapter(name):
-    return AGENT_ADAPTERS.get(name or AGENT_CLAUDE)
+    return agent_adapters().get(name or AGENT_CLAUDE)
 
 
 def agent_features_map():
     """Per-agent capability list advertised on `list` and `own` (#173)."""
-    return {name: list(adapter.features()) for name, adapter in AGENT_ADAPTERS.items()}
+    out = {}
+    for name, adapter in agent_adapters().items():
+        if name in ACP_AGENTS and name not in AGENT_FEATURES:
+            continue
+        caps = list(adapter.features())
+        if name == AGENT_AGY and 'agy_pick' not in AGENT_FEATURES:
+            caps = [c for c in caps if c not in ('model_once', 'relaunch')]
+        out[name] = caps
+    return out
+
+
+def agent_rows(now, ags, replaced, procs, up, include_acp=True, prune=True):
+    """Collect board rows across every adapter without letting one agent's failure hide the rest."""
+    sessions = list(agent_adapter(AGENT_CLAUDE).rows(now, ags=ags, replaced=replaced, procs=procs, up=up, prune=prune))
+    try:
+        sessions += agent_adapter(AGENT_CODEX).rows(now, ags=ags, replaced=replaced, procs=procs, up=up, prune=prune)
+    except Exception:
+        log(f'{"own " if not prune else ""}codex rows failed: {traceback.format_exc(limit=2)}')
+    if include_acp:
+        try:
+            sessions += acp_rows(now)
+        except Exception:
+            log(f'acp rows failed: {traceback.format_exc(limit=2)}')
+    return sessions
+
+
+def agent_for_chat(sid):
+    """Find the owning (adapter, rec) for a chat id across ACP, Claude and Codex."""
+    arec = acp_need(sid)
+    if arec:
+        ag = arec.get('account', AGENT_AGY)
+        return agent_adapter(ag) or AcpAdapter(ag), arec
+    try:
+        return agent_adapter(AGENT_CLAUDE), find_session(sid)[0]
+    except ValueError:
+        tp, codex = find_chat(sid)
+        if codex:
+            return agent_adapter(AGENT_CODEX), (tp, codex)
+        return agent_adapter(AGENT_CLAUDE), tp
 
 
 def agent_dispatch(verb, req, now):
-    """Dispatch non-Claude agent verbs and starts through AGENT_ADAPTERS; returns None to fall through to Claude."""
+    """Dispatch non-Claude agent verbs and starts through agent_adapters(); returns None to fall through to Claude."""
     if verb == 'start':
         ag = req.get('agent')
         if acp_known(ag):
-            return (AGENT_ADAPTERS.get(ag) or AcpAdapter(ag)).start(req, now)
+            return agent_adapter(ag).start(req, now)
         if ag == AGENT_CODEX or account_agent(req.get('account')) == AGENT_CODEX:
-            return AGENT_ADAPTERS[AGENT_CODEX].start(req, now)
+            return agent_adapter(AGENT_CODEX).start(req, now)
         return None
     sid = req.get('sid')
     if not isinstance(sid, str):
@@ -31689,10 +32205,11 @@ def agent_dispatch(verb, req, now):
     if verb in ACP_VERBS:
         arec = acp_need(sid)
         if arec:
-            ad = AGENT_ADAPTERS.get(arec.get('agent')) or AGENT_ADAPTERS[AGENT_AGY]
+            ag = arec.get('account', AGENT_AGY)
+            ad = agent_adapter(ag) or AcpAdapter(ag)
             return ad.handle(verb, req, now, arec)
     if verb in CODEX_VERBS:
-        ad = AGENT_ADAPTERS[AGENT_CODEX]
+        ad = agent_adapter(AGENT_CODEX)
         crec = ad.owns(sid, now)
         if crec:
             return ad.handle(verb, req, now, crec)
@@ -34634,6 +35151,8 @@ def change_list(req, own):
             f['binary'] = True
         if '160000' in r['modes']:
             f['project'] = True  # a git project inside this one (submodule)
+        elif r['letter'] == 'D' and os.path.lexists(os.path.join(top, p, '.git')):  # before git 2.50 it only says that the file is gone
+            f.update(state='changed', project=True)
         if p in dirty or (r['old'] and r['old'] in dirty):
             f['uncommitted'] = True
         files[p] = f
@@ -35448,7 +35967,10 @@ def _ws_ignored_list(g, top, allow_ignored, wt_patterns, until):
         fold = (lambda x, f=fold: f(x).casefold())
     known = {fold(f) for f in g.files}
     dirs = {'/'.join(f.split('/')[:i]) for f in known for i in range(1, f.count('/') + 1)}
-    want_set = {x.replace('\\', '/').lstrip('./') for x in (allow_ignored or ()) if isinstance(x, str) and x.strip()}
+    if not isinstance(allow_ignored, list) or any(
+            not _ws_safe_rel(x) or not x.strip() or re.match(r'^[A-Za-z]:', x) for x in allow_ignored):
+        raise RpcError('Invalid ignored file path. Review the files again.')
+    want_set = set(allow_ignored)
     want_prefixes = {'/'.join(w.split('/')[:i]) for w in want_set for i in range(1, w.count('/') + 1)}
     ignored_shown, included, sec_ignored, todo = [], [], [], ['']
     while todo:
@@ -35684,7 +36206,7 @@ def ws_probe(req, own):
     if g is None:
         return {'ok': True, 'can_snapshot': False, 'why': top, 'reason': mark}
     target_os = req.get('target_os') if isinstance(req.get('target_os'), str) else None
-    allow_ignored = req.get('allow_ignored') if isinstance(req.get('allow_ignored'), list) else []
+    allow_ignored = req.get('allow_ignored', [])
     try:
         head_sha, branch, detached, unborn, untracked = _ws_preflight(g, top, target_os=target_os)
     except RpcError as e:
@@ -35960,7 +36482,7 @@ def ws_snapshot(req, own):
     """Take a non-mutating snapshot of a project's current state without touching .git, index, branch or stash."""
     target_os = req.get('target_os') if isinstance(req.get('target_os'), str) else None
     have_in = req.get('have') if isinstance(req.get('have'), list) else []
-    allow_ignored = req.get('allow_ignored') if isinstance(req.get('allow_ignored'), list) else []
+    allow_ignored = req.get('allow_ignored', [])
     max_bundle = int(req['max_bytes']) if isinstance(req.get('max_bytes'), int) and req['max_bytes'] > 0 else WS_MAX_BUNDLE
     max_file = int(req['max_file_bytes']) if isinstance(req.get('max_file_bytes'), int) and req['max_file_bytes'] > 0 else WS_MAX_FILE
     retries = int(req['retries']) if isinstance(req.get('retries'), int) and 1 <= req['retries'] <= 5 else WS_RETRIES
@@ -35976,8 +36498,69 @@ def ws_snapshot(req, own):
             on_before_check(attempt)
         res = _ws_build_once(g, top, try_own, head_sha, branch, detached, unborn, untracked, have_in, allow_ignored, max_bundle, max_file)
         if res is not None:
+            if req.get('review_ignored') and not set(res['included_ignored']).issubset(allow_ignored):
+                raise RpcError('The ignored files changed. Review the copy again before continuing.')
             return res
     raise RpcError('Files in this folder are changing right now. Try again when builds or saves finish.')
+
+
+def _tidy_snapshots(repo, now):
+    """Reap only our detached, unchanged, pushed command checkouts. Never force removal."""
+    root = _snap_root()
+    if root.is_symlink() or _ws_meta_dir().is_symlink() or repo.gdir != repo.top / '.git':
+        return
+    cutoff = now - 30 * 86400
+    eligible, busy = set(), set()
+    for run in _runs_root().glob('r-*'):
+        record = _run_meta_read(run)
+        if not record or run.is_symlink():
+            return
+        sid = record.get('snap_id')
+        if not isinstance(sid, str) or not SNAP_ID_RE.fullmatch(sid):
+            continue
+        if (record.get('done') is True and record.get('keep_work') is False
+                and 0 < (record.get('ended_at') or 0) < cutoff and record.get('cwd') == str(root / sid)):
+            eligible.add(sid)
+        else:
+            busy.add(sid)
+    for sid in sorted(eligible - busy):
+        marker = _ws_meta_dir() / (sid + '.json')
+        wt = root / sid
+        if not marker.is_file() or marker.is_symlink() or wt.is_symlink() or wt.resolve() != wt:
+            continue
+        m = json.loads(marker.read_text(encoding='utf-8'))
+        if (m.get('snap_id') != sid or m.get('dest_repo') != str(repo.top) or m.get('wt_dir') != str(wt)
+                or m.get('unborn') or not 0 < (m.get('at') or 0) < cutoff):
+            continue
+        got = _checkout(wt)
+        if not got or got[0] != wt or not got[2] or got[1].parent != repo.gdir / 'worktrees':
+            continue
+        head = m.get('head')
+        if not head or _git_file(got[1], 'HEAD', 100).decode('ascii').strip() != head:
+            continue
+        # A reset can hide a local commit from HEAD. Keep its reflog too.
+        history = _git_file(got[1], 'logs/HEAD', 65536)
+        if any(sha not in (head.encode('ascii'), b'0' * len(head))
+               for line in history.splitlines() for sha in line.split(None, 2)[:2]):
+            continue
+        with tempfile.TemporaryDirectory(prefix='sb-git-') as scratch:
+            check = _Git(repo.exe, *got, scratch, seconds=3, master='status')
+            if check.subs or check.common != repo.gdir or check.unsure:
+                continue
+            if not check.text('for-each-ref', '--contains=HEAD', '--format=%(refname)', 'refs/remotes'):
+                continue
+            rc, entries, _ = check.run('ls-files', '-v', '-z')
+            if rc or check.cut or any(not x.startswith(b'H ') for x in entries.split(b'\0') if x):
+                continue
+            rc, dirty, _ = check.run('status', '--porcelain=v2', '-z', '--ignored', '--untracked-files=all')
+            if rc or dirty or check.cut:
+                continue
+            # Use Git's own final dirty/locked check. Keep the snapshot ref as a recovery point.
+            env = dict.fromkeys(('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY'))
+            rc, _, _ = check.run('worktree', 'remove', str(wt), cwd=repo.top, env_extra=env)
+            if not rc and not check.cut and not wt.exists():
+                marker.unlink()
+            return  # one per copy, off the regular status path
 
 
 def ws_apply(req, own):
@@ -36030,6 +36613,11 @@ def ws_apply(req, own):
     _own_dir(snap_root)
     if not IS_WIN:
         os.chmod(snap_root, 0o700)
+    if not standalone:
+        try:
+            _tidy_snapshots(g, time.time())
+        except Exception:
+            pass  # uncertain history or Git state: keep the checkout
     min_free = int(req['min_free_bytes']) if isinstance(req.get('min_free_bytes'), int) and req['min_free_bytes'] > 0 else max(WS_MIN_FREE, 4 * (len(bundle_bytes) + len(ignored_b64)))
     if shutil.disk_usage(snap_root).free < min_free:
         raise RpcError('Not enough free disk space on the destination computer. Nothing was changed.')
@@ -36426,6 +37014,15 @@ def _run_worker(run_id, run_dir, cmd, cwd, timeout_s):
             meta['state'] = state
         meta['exit_code'] = rc
         meta['ended_at'] = time.time()
+        # A reaped shell can leave background writers in its process group.
+        meta['keep_work'] = True
+        if proc is not None and not IS_WIN:
+            try:
+                os.killpg(proc.pid, 0)
+            except ProcessLookupError:
+                meta['keep_work'] = False
+            except OSError:
+                pass
         meta['done'] = True
         _run_meta_write(run_dir, meta)
 
@@ -36514,7 +37111,7 @@ def _run_meta_live(run_dir, meta):
         return fresh
     fresh = dict(fresh)
     # A crash between Popen and saving pid can leave a child using this checkout.
-    fresh['keep_work'] = True
+    fresh['keep_work'] = True  # A dead shell does not prove that every descendant exited.
     fresh['state'] = 'failed'
     fresh['done'] = True
     fresh['ended_at'] = time.time()
@@ -36545,7 +37142,7 @@ def cmd_poll(req):
     next_offset = offset + len(chunk)
     return {
         'ok': True, 'run_id': run_id, 'state': meta.get('state', 'running'),
-        'snap_id': meta.get('snap_id'), 'keep_work': bool(meta.get('keep_work')),
+        'snap_id': meta.get('snap_id'), 'keep_work': meta.get('keep_work') is not False,
         'done': bool(meta.get('done')), 'exit_code': meta.get('exit_code'),
         'offset': offset, 'next_offset': next_offset, 'truncated': next_offset < total,
         'output': mask_keys(chunk.decode('utf-8', 'replace'))[0],
@@ -36604,8 +37201,8 @@ def cmd_stop(req):
         meta = _run_meta_live(run_dir, _run_meta_read(run_dir)) or meta
         if not meta.get('done'):
             meta['state'] = 'stopping'
-    return {'ok': True, 'run_id': run_id, 'state': meta.get('state'), 'done': bool(meta.get('done')),
-            'keep_work': bool(meta.get('keep_work'))}
+    return {'ok': True, 'run_id': run_id, 'snap_id': meta.get('snap_id'), 'state': meta.get('state'), 'done': bool(meta.get('done')),
+            'keep_work': meta.get('keep_work') is not False}
 
 
 def rpc_remote_run(verb, req):
@@ -36665,10 +37262,15 @@ def _prep_strip_jsonc(text):
                 i += 1
             i += 2
         else:
+            if ch in '}]':
+                j = len(out) - 1
+                while j >= 0 and out[j].isspace():
+                    j -= 1
+                if j >= 0 and out[j] == ',':
+                    out[j] = ' '
             out.append(ch)
             i += 1
-    cleaned = ''.join(out)
-    return re.sub(r',\s*([}\]])', r'\1', cleaned)
+    return ''.join(out)
 
 
 def _prep_command_safe(argv):
@@ -36785,7 +37387,9 @@ def project_prep_plan(req):
 
     def _note_file(rel):
         p = cwd / rel
-        if p.is_file() and not p.is_symlink():
+        if p.parent.is_symlink() or p.is_symlink():
+            raise RpcError('A setup file or its folder is a link. Review the project on this computer first.')
+        if p.is_file():
             if rel not in setup_files:
                 setup_files.append(rel)
                 file_hashes[rel] = _prep_file_sha(p)
@@ -36806,8 +37410,6 @@ def project_prep_plan(req):
     # Package managers also read manifests and local settings alongside lockfiles.
     for rel in ('package.json', '.npmrc', '.yarnrc.yml', 'pnpm-workspace.yaml', 'Cargo.toml',
                 '.cargo/config.toml', 'pyproject.toml', 'uv.toml'):
-        if (cwd / rel).is_symlink():
-            raise RpcError('A setup file is a link. Review the project on this computer first.')
         _note_file(rel)
     mise_file = None
     for rel in ('mise.toml', '.mise.toml', '.tool-versions'):
@@ -36841,6 +37443,9 @@ def project_prep_plan(req):
     if _note_file('uv.lock'):
         _add_step('uv-sync', 'Sync Python environment (uv)', 'uv.lock', ['uv', 'sync', '--frozen'])
     elif _note_file('requirements.txt'):
+        pip = cwd / _prep_venv_pip()
+        if any(p.is_symlink() for p in (cwd / '.venv', pip.parent, pip)):
+            raise RpcError('The project environment links to another location. Check it before installing packages.')
         if not (cwd / '.venv').is_dir():
             _add_step('py-venv', 'Create project virtual environment (.venv)', 'requirements.txt', ['python3', '-m', 'venv', '.venv'])
         _add_step('py-pip', 'Install Python packages into .venv', 'requirements.txt', [_prep_venv_pip(), 'install', '-r', 'requirements.txt'])
@@ -36895,10 +37500,12 @@ def project_prep_plan(req):
     missing_keys = sorted(k for k in wanted_keys if k not in present_keys)
 
     # 7. Check required tools on PATH (skip .venv pip when venv is created or present)
-    venv_planned = any(s['id'] == 'py-venv' for s in steps) or (cwd / '.venv').is_dir()
+    venv_planned = any(s['id'] == 'py-venv' for s in steps)
     for s in steps:
         exe = s['command'][0]
-        if exe.replace('\\', '/').startswith('.venv/') and venv_planned:
+        if exe == _prep_venv_pip():
+            if not venv_planned and not (cwd / exe).is_file():
+                seen_tools.add(exe)
             continue
         if not shutil.which(exe):
             seen_tools.add(exe)
@@ -36927,9 +37534,8 @@ def project_prep_plan(req):
         plan_payload.pop('folder')
         plan_hash = hashlib.sha256(json.dumps(plan_payload, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
     stamp = _prep_stamp_read(local_hash, cwd)
-    already_ready = stamp is not None
-    if not steps and not missing_tools and not missing_keys and not missing_accounts:
-        already_ready = True
+    complete = not (missing_tools or missing_keys or missing_accounts)
+    already_ready = complete and (stamp is not None or not steps)
     return {
         'ok': True,
         'folder': folder,
@@ -36942,8 +37548,8 @@ def project_prep_plan(req):
         'missing_accounts': sorted(set(missing_accounts)),
         'plan_hash': plan_hash,
         'ready': already_ready,
-        'ready_at': stamp.get('at') if stamp else None,
-        'needs_approval': (not already_ready) and bool(steps),
+        'ready_at': stamp.get('at') if stamp and already_ready else None,
+        'needs_approval': stamp is None and bool(steps),
         'scope': 'project',
         'note': 'These commands can run project scripts and change files outside this folder.',
     }
@@ -36987,7 +37593,7 @@ def project_prep_run(req):
         try:
             proc = subprocess.run(
                 argv, shell=False, cwd=str(cwd),
-                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace',
                 timeout=timeout_s, **kw,
             )
             combined = ((proc.stdout or '') + ('\n' + proc.stderr if proc.stderr else '')).strip()
@@ -37020,10 +37626,11 @@ def project_prep_run(req):
 
     now = time.time()
     _prep_stamp_write(fresh['local_hash'], cwd, approved, now)
+    ready = not any(fresh.get(k) for k in ('missing_keys', 'missing_accounts', 'missing_tools'))
     return {
         'ok': True,
-        'ready': True,
-        'ready_at': now,
+        'ready': ready,
+        'ready_at': now if ready else None,
         'plan_hash': plan_hash,
         'results': results,
         'missing_keys': fresh.get('missing_keys') or [],

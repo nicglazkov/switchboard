@@ -887,6 +887,64 @@ pub fn computer_away(label: &str) -> String {
     format!("{label} is offline. You can send messages when it reconnects.")
 }
 
+#[derive(Deserialize)]
+pub struct Subagents {
+    pub agents: Vec<Subagent>,
+    pub more: usize,
+}
+
+#[derive(Deserialize)]
+pub struct Subagent {
+    pub id: String,
+    pub name: String,
+    pub state: String,
+    pub parent: Option<String>,
+    pub result: Option<String>,
+    pub error: Option<String>,
+}
+
+impl Subagents {
+    pub fn tree(&self) -> Vec<(usize, &Subagent)> {
+        let mut children = HashMap::<&str, Vec<&Subagent>>::new();
+        let ids: HashSet<_> = self.agents.iter().map(|a| a.id.as_str()).collect();
+        for a in &self.agents {
+            if let Some(parent) = a.parent.as_deref() {
+                children.entry(parent).or_default().push(a);
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let roots = self.agents.iter().filter(|a| a.parent.as_deref().is_none_or(|p| !ids.contains(p)));
+        for root in roots.chain(&self.agents) {
+            let mut stack = vec![(0, root)];
+            while let Some((depth, a)) = stack.pop() {
+                if seen.insert(&a.id) {
+                    out.push((depth, a));
+                    if let Some(kids) = children.get(a.id.as_str()) {
+                        stack.extend(kids.iter().rev().map(|&kid| (depth + 1, kid)));
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+#[test]
+fn subagents_include_orphans_and_cycles_once() {
+    let list: Subagents = serde_json::from_str(
+        r#"{"more":0,"agents":[
+        {"id":"b","name":"B","parent":"a","state":"failed"},
+        {"id":"a","name":"A","parent":"b","state":"running"},
+        {"id":"c","name":"C","parent":"gone","state":"finished","result":"Done"}
+    ]}"#,
+    )
+    .unwrap();
+    let rows = list.tree();
+    assert_eq!(rows.iter().map(|(d, a)| (*d, a.id.as_str())).collect::<Vec<_>>(), [(0, "c"), (0, "b"), (1, "a")]);
+    assert_eq!(rows[0].1.result.as_deref(), Some("Done"));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

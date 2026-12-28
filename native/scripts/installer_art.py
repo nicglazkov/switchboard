@@ -30,7 +30,7 @@ SETUP_SIZES = (16, 24, 32, 48, 64, 128, 256)
 def branding():
     """branding.toml as {section: {key: value}}: strings and integers, which is all it holds."""
     out, cur = {}, None
-    for line in BRANDING.read_text().splitlines():
+    for line in BRANDING.read_text(encoding='utf-8').splitlines():
         line = line.strip()
         if not line or line.startswith('#'):
             continue
@@ -138,7 +138,7 @@ def dmg(b, scale):
 
 def inner_icon():
     """The app icon's drawing, inlined (librsvg will not load a file:// image)."""
-    src = APP_ICON.read_text()
+    src = APP_ICON.read_text(encoding='utf-8')
     body = src[src.index('>', src.index('<svg')) + 1:src.rindex('</svg>')]
     return f'<svg width="1024" height="1024" viewBox="0 0 1024 1024">{body}</svg>'
 
@@ -173,7 +173,7 @@ def setup_ico(b, out, tmp):
 
 def render(svg, out, tmp):
     src = Path(tmp) / (out.stem + '.svg')
-    src.write_text(svg)
+    src.write_text(svg, encoding='utf-8')
     subprocess.run(['rsvg-convert', '-o', str(out), str(src)], check=True)
 
 

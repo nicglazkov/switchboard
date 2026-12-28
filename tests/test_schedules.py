@@ -6,7 +6,6 @@ import sys
 from tempfile import mkdtemp
 import time
 import unittest
-from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
 import fleet  # noqa: E402
@@ -15,13 +14,25 @@ import server  # noqa: E402
 from tests.test_dispatch import Box  # noqa: E402
 from tests.test_server import MACH  # noqa: E402
 
-LA = ZoneInfo('America/Los_Angeles')
+LA = sch_mod._get_zone('America/Los_Angeles')
 
 
 def ts(y, mo, d, h, mi, tz=LA, fold=0):
     return datetime(y, mo, d, h, mi, tzinfo=tz, fold=fold).timestamp()
 
 
+class MissingZoneTest(unittest.TestCase):
+    def test_without_zone_data_uses_local_for_default_only(self):
+        from unittest.mock import patch
+        with patch.object(sch_mod, '_get_zone', return_value=None):
+            rule = sch_mod.parse_rule({'kind': 'daily', 'time': '08:00'}, 'UTC', 0, ValueError)
+            self.assertEqual(rule['tz'], 'local')
+            self.assertEqual(datetime.fromtimestamp(sch_mod.next_run(rule, 1700000000)).hour, 8)
+            with self.assertRaisesRegex(ValueError, 'Time zone data'):
+                sch_mod.parse_rule(dict(rule, tz='Europe/London'), 'UTC', 0, ValueError)
+
+
+@unittest.skipUnless(LA, 'Needs named time zones')
 class TimeMathTest(unittest.TestCase):
     def test_daily_crosses_spring_forward_at_same_wall_time(self):
         # 2026-03-08 is US spring-forward in America/Los_Angeles (02:00 -> 03:00).
@@ -74,6 +85,7 @@ class TimeMathTest(unittest.TestCase):
         self.assertEqual((loc.weekday(), loc.hour, loc.minute), (0, 14, 30))
 
 
+@unittest.skipUnless(LA, 'Needs named time zones')
 class SchedulesServerTest(unittest.TestCase):
     def setUp(self):
         self.now = [ts(2026, 6, 1, 8, 0)]  # Monday 08:00 LA
@@ -228,6 +240,8 @@ class SchedulesServerTest(unittest.TestCase):
         self.assertTrue(r['ok'])
         sc = r['schedule']
         self.assertEqual(sc['name'], 'Monthly tool watch')
+        for tool in ('Claude Code', 'Codex', 'Antigravity', 'Copilot', 'OpenCode'):
+            self.assertIn(tool, sc['prompt'])
         self.assertEqual(sc['rule'], {'kind': 'custom', 'cron': '0 9 1 * *', 'tz': 'UTC'})
         want = datetime(2026, 7, 1, 9, 0, tzinfo=timezone.utc).timestamp()
         self.assertEqual(sc['next_at'], want)

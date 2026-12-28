@@ -35,6 +35,70 @@ class DurableOnceTests(unittest.TestCase):
             poll_every=0,
         )
 
+    def test_voice_upload_reused_after_restart(self):
+        uploads = []
+        body = dict(machine='desk', sid='a' * 36, id='c' * 32, op='next', message_id='message1', text='x' * 20001)
+
+        def prepare():
+            app = self._app()
+            app._answerable = lambda body, asleep_ok: ('desk', body['sid'])
+            app.upload = lambda query, data: uploads.append(len(data)) or {'path': f'/up/{len(uploads)}.txt'}
+            return app.post('/api/voice_mode', body, 'SwitchboardApp')['send']
+
+        first = prepare()
+        self.assertEqual(first, prepare())
+        self.assertEqual(uploads, [20001])
+        body['text'] += 'y'
+        with self.assertRaises(server_mod.HttpError):
+            prepare()
+
+    def test_move_consent_is_part_of_the_request_and_queue(self):
+        app = self._app()
+        old = dict(dst='desk', carry_work=True, allow_ignored=['private.cache'])
+        for newer in (dict(old, allow_ignored=[]), dict(old, carry_work=False, allow_ignored=[])):
+            self.assertNotEqual(app._continued(old), app._continued(newer))
+            _, _, plan, _ = app._add_up({'kind': 'continue', 'plan': old}, 'continue', 'desk', newer)
+            self.assertEqual(plan['allow_ignored'], [])
+            self.assertEqual(plan['carry_work'], newer['carry_work'])
+
+    def test_different_route_does_not_replay_success(self):
+        self._app().once('1' * 32, lambda: {'ok': True}, '/api/new')
+        with self.assertRaises(server_mod.HttpError):
+            self._app().once('1' * 32, lambda: self.fail(), '/api/message')
+
+    def test_changed_target_is_not_the_same_delivery(self):
+        self._app().once('2' * 32, lambda: {'ok': True}, '/api/message', {'sid': 'first'})
+        with self.assertRaises(server_mod.HttpError):
+            self._app().once('2' * 32, lambda: self.fail(), '/api/message', {'sid': 'second'})
+
+    def test_large_start_reply_keeps_only_the_ticket(self):
+        ticket = {'ok': True, 'job': 's-0123456789ab', 'machine': 'server'}
+        self._app().once('3' * 32, lambda: dict(ticket, detail='x' * 5000), '/api/new')
+        self.assertEqual(self._app().once('3' * 32, lambda: self.fail(), '/api/new'), ticket)
+
+    def test_prep_reservation_survives_restart_without_command_output(self):
+        body = {'op': 'run'}
+        self._app().once('4' * 32, lambda: {'results': ['private output']}, '/api/prep', body)
+        with self.assertRaises(server_mod.HttpError):
+            self._app().once('4' * 32, lambda: self.fail(), '/api/prep', body)
+        self.assertNotIn('private output', (self.state_dir / 'onces.json').read_text())
+
+    def test_oversized_error_becomes_a_receipt(self):
+        with self.assertRaises(server_mod.HttpError):
+            self._app().once('5' * 32, lambda: self._failed('x' * 5000), '/api/action')
+        self.assertNotIn('xxxx', (self.state_dir / 'onces.json').read_text())
+
+    def _failed(self, message):
+        error = server_mod.HttpError(502, message)
+        error.maybe_delivered = True
+        raise error
+
+    def test_restart_preserves_delivery_uncertainty(self):
+        for _ in range(2):
+            with self.assertRaises(server_mod.HttpError) as caught:
+                self._app().once('6' * 32, lambda: self._failed('No answer'), '/api/message')
+            self.assertTrue(caught.exception.maybe_delivered)
+
     def test_request_id_replays_result_and_http_error_after_restart(self):
         rid_ok = 'a' * 32
         rid_err = 'b' * 32
@@ -143,7 +207,7 @@ class DurableOnceTests(unittest.TestCase):
             # Retry of rid_inflight must wait for t1 and NOT run a duplicate!
             dup_out = []
             t_dup = threading.Thread(
-                target=lambda: dup_out.append(app.once(rid_inflight, lambda: calls.append('dup') or {'ok': True, 'chat': 'DUP'}, '/api/new'))
+                target=lambda: dup_out.append(app.once(rid_inflight, lambda: calls.append('dup') or {'ok': True, 'chat': 'DUP'}, '/api/unsaved'))
             )
             t_dup.start()
             release.set()

@@ -179,6 +179,13 @@ class NoTasksTest(unittest.TestCase):
             self.assertFalse(no_tasks.hidden(str(self.tmp / 'codex.exe')))
             self.assertFalse(no_tasks.of_a_test(os.path.join(far, 'schtasks.exe'), {}))
 
+    def test_a_replaced_lstat_still_hides_them(self):
+        far = os.path.abspath(os.path.join(os.sep, 'sbt-far'))
+        with mock.patch('os.lstat', lambda path: type('S', (), {'st_mode': 'bad'})()):
+            self.assertTrue(no_tasks.hidden(os.path.join(far, 'codex.exe')))
+            self.assertFalse(no_tasks.hidden(str(self.tmp / 'codex.exe')))
+            self.assertFalse(no_tasks.of_a_test(os.path.join(far, 'schtasks.exe'), {}))
+
     @unittest.skipIf(os.name == 'nt', 'a shell script')
     def test_a_tests_own_stand_in_is_used(self):
         f = self.tmp / 'systemctl'

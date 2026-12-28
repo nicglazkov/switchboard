@@ -483,6 +483,8 @@ pub struct ContinueRequest {
     /// Bring uncommitted git changes and untracked files along into a new isolated worktree (#179).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub carry_work: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_ignored: Vec<String>,
     /// Stable client id for an unresolved move so retries after a lost answer never start a second chat.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
@@ -861,6 +863,21 @@ impl Client {
         self.with_base(|base| parse_reply(&self.post_json(base, "/api/action", &body)?))
     }
 
+    pub(crate) fn wake_legacy(
+        &self,
+        machine: &str,
+        sid: &str,
+        verb: &str,
+        id: &str,
+    ) -> Result<ApiPostReply, CoreError> {
+        let body = serde_json::json!({"machine": machine, "sid": sid, "verb": verb});
+        self.with_base(|base| {
+            let (status, out) = self.post_raw_as(base, "/api/action", &body, Some(id))?;
+            check(status, &out)?;
+            parse_reply(&out)
+        })
+    }
+
     /// Fork: a copy of the chat with the same history (POST /api/action verb resume, fork true).
     pub fn fork(&self, machine: &str, sid: &str, when: Option<&str>) -> Result<ApiPostReply, CoreError> {
         let body = ActionBody {
@@ -1089,13 +1106,24 @@ impl Client {
 
     /// POST /api/wake: what a sleeping chat offers, or with `how` its start. The server's 404 is an older one.
     pub fn wake(&self, machine: &str, sid: &str, how: Option<&str>) -> Result<crate::asleep::ApiWake, CoreError> {
+        self.wake_as(machine, sid, how, None)
+    }
+
+    pub(crate) fn wake_as(
+        &self,
+        machine: &str,
+        sid: &str,
+        how: Option<&str>,
+        id: Option<&str>,
+    ) -> Result<crate::asleep::ApiWake, CoreError> {
         let mut body = serde_json::json!({"machine": machine, "sid": sid});
         if let Some(how) = how {
             body["how"] = how.into();
         }
         self.with_base(|base| {
-            serde_json::from_slice(&self.post_json(base, "/api/wake", &body)?)
-                .map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))
+            let (status, out) = self.post_raw_as(base, "/api/wake", &body, id)?;
+            check(status, &out)?;
+            serde_json::from_slice(&out).map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))
         })
     }
 
@@ -1229,7 +1257,9 @@ impl Client {
     /// The same, at another path: POST /api/action with verb relaunch takes only what changes.
     pub fn relaunch_at(&self, path: &str, body: &serde_json::Value) -> Result<crate::api::ApiRelaunch, CoreError> {
         self.with_base(|base| {
-            let (status, raw) = self.post_raw(base, path, body)?;
+            let mut payload = body.clone();
+            let id = payload.as_object_mut().and_then(|o| o.remove("_request_id"));
+            let (status, raw) = self.post_raw_as(base, path, &payload, id.as_ref().and_then(|v| v.as_str()))?;
             let r: crate::api::ApiRelaunch = serde_json::from_slice(&raw).unwrap_or_default();
             if r.need.as_deref() == Some("terminal") {
                 return Ok(r);
@@ -1371,9 +1401,18 @@ impl Client {
     }
 
     pub fn schedules_op(&self, body: &serde_json::Value) -> Result<Vec<crate::later::Schedule>, CoreError> {
+        self.schedules_receipt(body, &crate::talk::new_id()).map(|r| r.schedules)
+    }
+
+    pub(crate) fn schedules_receipt(
+        &self,
+        body: &serde_json::Value,
+        id: &str,
+    ) -> Result<crate::later::ApiSchedules, CoreError> {
         self.with_base(|base| {
-            serde_json::from_slice::<crate::later::ApiSchedules>(&self.post_json(base, "/api/schedules", body)?)
-                .map(|d| d.schedules)
+            let (status, out) = self.post_raw_as(base, "/api/schedules", body, Some(id))?;
+            check(status, &out)?;
+            serde_json::from_slice::<crate::later::ApiSchedules>(&out)
                 .map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))
         })
     }
@@ -1864,6 +1903,30 @@ impl Client {
         })
     }
 
+    pub fn pending_updates(&self) -> Result<crate::update::PendingList, CoreError> {
+        self.get_json("/api/updates")
+    }
+
+    pub fn defer_update(&self, item: &crate::update::ComputerUpdate) -> Result<(), CoreError> {
+        let body = serde_json::json!({"id": item.id, "target": item.target});
+        self.with_base(|base| self.post_json(base, "/api/updates/later", &body).map(|_| ()))
+    }
+
+    pub fn subagents(&self, machine: &str, sid: &str) -> Result<crate::talk::Subagents, CoreError> {
+        self.get_json(&format!("/api/subagents/{}/{}", enc(machine), enc(sid)))
+    }
+
+    pub fn subagent_text(
+        &self,
+        machine: &str,
+        sid: &str,
+        id: &str,
+        before: Option<u64>,
+    ) -> Result<crate::talk::ApiTranscript, CoreError> {
+        let older = before.map(|n| format!("&before={n}")).unwrap_or_default();
+        self.get_json(&format!("/api/transcript/{}/{}?subagent={}{older}", enc(machine), enc(sid), enc(id)))
+    }
+
     /// GET /api/transcript/<machine>/<sid>
     pub fn transcript(
         &self,
@@ -2080,9 +2143,13 @@ impl Client {
         })
     }
 
-    pub fn prep_run(&self, req: &crate::prep::PrepRunRequest) -> Result<crate::prep::PrepRunResult, CoreError> {
+    pub fn prep_run(
+        &self,
+        req: &crate::prep::PrepRunRequest,
+        id: &str,
+    ) -> Result<crate::prep::PrepRunResult, CoreError> {
         self.with_base(|base| {
-            let (status, out) = self.post_raw_as(base, "/api/prep", req, None)?;
+            let (status, out) = self.post_raw_as(base, "/api/prep", req, Some(id))?;
             check(status, &out)?;
             serde_json::from_slice(&out).map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))
         })
@@ -2626,6 +2693,50 @@ mod tests {
     }
 
     #[test]
+    fn prep_and_schedule_reuse_the_approved_receipt() {
+        use std::io::{BufRead, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = client_at(&format!("http://{}", listener.local_addr().unwrap()));
+        let server = thread::spawn(move || {
+            for stream in listener.incoming().take(4) {
+                let mut stream = stream.unwrap();
+                let mut reader = std::io::BufReader::new(&stream);
+                let headers: Vec<_> = reader
+                    .by_ref()
+                    .lines()
+                    .map(|l| l.unwrap().to_ascii_lowercase())
+                    .take_while(|l| !l.is_empty())
+                    .collect();
+                if let Some(size) = headers.iter().find_map(|l| l.strip_prefix("content-length:")) {
+                    reader.read_exact(&mut vec![0; size.trim().parse().unwrap()]).unwrap();
+                }
+                let expected = if headers[0].starts_with("post /api/prep ") {
+                    "x-request-id: 0123456789abcdef0123456789abcdef"
+                } else {
+                    "x-request-id: fedcba9876543210fedcba9876543210"
+                };
+                assert!(headers.iter().any(|l| l == expected));
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{{\"ok\":true}}")
+                    .unwrap();
+            }
+        });
+        let req = crate::prep::PrepRunRequest {
+            op: "run".into(),
+            machine: "desk".into(),
+            folder: "app".into(),
+            approved: true,
+            plan_hash: "a".repeat(64),
+            approved_commands: vec![],
+            copy_from: None,
+        };
+        for _ in 0..2 {
+            assert!(client.prep_run(&req, "0123456789abcdef0123456789abcdef").unwrap().ok);
+            client.schedules_receipt(&serde_json::json!({"op":"create"}), "fedcba9876543210fedcba9876543210").unwrap();
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
     fn a_post_that_may_have_arrived_is_not_sent_again() {
         let (base, n) = hangs_up();
         let client = client_at(&base);
@@ -3085,6 +3196,8 @@ mod tests {
         c.trust = true;
         c.mode = Some("whole".into());
         c.carry_work = true;
+        c.allow_ignored = vec!["local.txt".into()];
+        assert_eq!(serde_json::to_value(&c).unwrap()["allow_ignored"], serde_json::json!(["local.txt"]));
         c.request_id = Some("move-12345678".into());
         assert_eq!(serde_json::to_value(&c).unwrap()["trust"], serde_json::json!(true));
         assert_eq!(serde_json::to_value(&c).unwrap()["mode"], serde_json::json!("whole"));

@@ -29,6 +29,13 @@ class SharedStates(unittest.TestCase):
             self.assertTrue(any(f"case .{case}: word = {value}" in live
                                 for value in (f'"{row[0]}"', f"ChatStateTokens.{key}")), key)
 
+    def test_phone_state_mapping(self):
+        source = ROOT / "ios/App/V4/V4Theme.swift"
+        if not source.exists():
+            self.skipTest("No phone sources in this checkout")
+        for case, token in (("stalled", "stall"), ("parked", "parked"), ("idle", "idle")):
+            self.assertIn(f"case .{case}: {token}", source.read_text())
+
     def test_state_text_on_all_phone_cards(self):
         def luminance(rgb):
             def linear(x):

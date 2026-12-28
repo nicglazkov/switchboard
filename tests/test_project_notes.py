@@ -109,6 +109,14 @@ class ProjectNotesTest(unittest.TestCase):
         self.assertIsNone(creds['text'])
         self.assertIsNotNone(creds['refused'])
 
+    def test_refused_note_does_not_leak_title_or_text(self):
+        from unittest.mock import patch
+        data = {'notes': [{'name': 'note.md', 'title': 'private heading', 'text': 'private body', 'refused': 'Skipped'}]}
+        with patch.object(self.app, '_call', return_value=data):
+            res = self.app.get('/api/project_notes', {'machine': ['studio'], 'sid': [self.studio_sid]})
+        self.assertTrue(res['notes'])
+        self.assertNotIn('private', str(res))
+
     def test_offline_computer_is_reported_not_treated_as_empty(self):
         self.down.add('tower')
         self.app.fleet.poll()

@@ -3,6 +3,36 @@
 Every user-visible change in each version of Switchboard, newest first. The app shows the same notes in
 About > What's new. Downloads are on the [releases page](https://github.com/nicglazkov/switchboard/releases).
 
+## 0.9.40 (2026-12-27)
+
+### Added
+
+- iPhone: talk with a chat out loud. It listens, answers in short spoken sentences, and stops when you interrupt it. Your words appear as you say them.
+- iPhone: Take your time keeps listening through pauses, so you can talk for 20 minutes and send it all as one message.
+- iPhone: History filters, project notes and shared files are on the phone, and Settings shows each computer's context limit.
+- Copy a message or a code block in the Chat view with one button.
+- Hold a button to dictate on the desktop, and let go when you're done.
+- Subagents show as a tree under their chat, in the app and on the iPhone.
+- Switchboard tells you when the server or a helper on another computer has an update.
+
+### Changed
+
+- A new home computer turns device keys on by itself, so only devices you paired can reach it. Existing setups stay as they are.
+- Each agent shows only the controls that work with it. The docs list what every agent can do.
+- Moving work to another computer shows which ignored files would come along before you agree.
+- History includes Antigravity, OpenCode and Copilot chats from start to end.
+- The board, chat details and pop-ups fit narrow windows.
+
+### Fixed
+
+- Approved setup commands no longer run twice after a restart.
+- A project copy stays while a command still works in it.
+- Setup no longer follows a linked folder out of the project.
+- A chat you wake with its whole history no longer starts from a summary.
+- Large boards refresh with less work for the server.
+- A budget you typed is kept when saving it fails.
+- You can schedule a chat for a computer that's off right now.
+
 ## 0.9.39 (2026-12-27)
 
 ### Added

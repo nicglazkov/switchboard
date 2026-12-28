@@ -408,9 +408,10 @@ impl SettingsView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(10.))
+                    .gap(px(8.))
                     .child(
                         div()
                             .flex()
@@ -443,9 +444,10 @@ impl SettingsView {
     pub(super) fn shared_files_page(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
         let header = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(12.))
+            .gap(px(10.))
             .child(
                 div()
                     .flex()

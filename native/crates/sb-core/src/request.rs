@@ -49,6 +49,10 @@ pub struct Reply {
 }
 
 impl Reply {
+    pub fn matches_note(&self, words: &str) -> bool {
+        self.message.as_deref().unwrap_or("") == words.trim()
+    }
+
     pub fn has_text(&self) -> bool {
         self.message.as_ref().is_some_and(|s| !s.trim().is_empty())
             || self.answers.iter().flatten().any(|a| !a.text.trim().is_empty())
@@ -301,6 +305,9 @@ mod tests {
         let say = |choice, m: &str| Reply { choice, message: Some(m.into()), answers: None };
         assert!(!Reply::just(Choice::Deny).has_text());
         assert!(say(Choice::Deny, "use git").has_text());
+        assert!(say(Choice::Deny, "use git").matches_note(" use git "));
+        assert!(!say(Choice::Deny, "use git").matches_note("use git status"));
+        assert!(!Reply::just(Choice::Allow).matches_note("stop"));
         assert_eq!(r.with_note(Choice::Allow, "use git"), None);
         assert_eq!(r.with_note(Choice::Deny, " use git "), Some(say(Choice::Deny, "use git")));
         assert!(r.fits(&say(Choice::Deny, "use git")) && !r.fits(&say(Choice::Allow, "use git")));

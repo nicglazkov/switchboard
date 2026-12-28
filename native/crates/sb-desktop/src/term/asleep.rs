@@ -787,15 +787,6 @@ impl TermTab {
         cx.notify();
     }
 
-    /// The person looks for something in the conversation: the question goes out of the way, unless a message or a
-    /// start waits for its answer. Start stays beside the box.
-    pub(super) fn asleep_to_read(&mut self, cx: &App) {
-        let waits = self.asleep.send || self.asleep.tried.is_some();
-        if self.sleeping() && !waits && matches!(self.face(cx), Face::Ask(_) | Face::Quiet) {
-            (self.asleep.open, self.asleep.grab, self.asleep.put_away) = (false, false, true);
-        }
-    }
-
     fn face(&self, cx: &App) -> Face {
         let sent = self.asleep.page.as_ref().is_some_and(|(p, _)| p.read(cx).sending(false));
         match &self.phase {
@@ -1326,7 +1317,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn finding_text_puts_the_question_away_and_starts_nothing(cx: &mut TestAppContext) {
+    fn finding_text_keeps_the_question_and_starts_nothing(cx: &mut TestAppContext) {
         for asked_first in [true, false] {
             let (tab, _, cx) = asleep_tab("claude", cx);
             cx.update(|_, cx| crate::find::bind_keys(cx));
@@ -1339,7 +1330,7 @@ mod tests {
             if !asked_first {
                 says(&tab, offers("summary", &["whole", "summary"]), cx);
             }
-            assert_eq!(face(&tab, cx), Face::Quiet, "{asked_first}");
+            assert!(matches!(face(&tab, cx), Face::Ask(_)), "{asked_first}");
             cx.simulate_keystrokes("a b enter shift-enter");
             press_enter(cx);
             tab.update_in(cx, |t, window, cx| {
@@ -1349,9 +1340,9 @@ mod tests {
             });
             cx.simulate_keystrokes("escape");
             cx.run_until_parked();
-            tab.update_in(cx, |t, window, cx| {
+            tab.update_in(cx, |t, _, cx| {
                 assert!(!t.find.read(cx).is_open());
-                assert!(t.asleep_page(cx).read(cx).at_box(window, cx), "the cursor is in the box again");
+                assert!(matches!(t.face(cx), Face::Ask(_)), "the question stays available");
             });
         }
     }
@@ -1638,6 +1629,31 @@ mod tests {
                 assert_eq!(t.asleep.tried, None);
             });
         }
+    }
+
+    #[gpui::test]
+    fn send_now_asks_each_sleeping_chat_once(cx: &mut TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        cx.update(crate::term::bind_keys);
+        app.update(cx, |a, _| {
+            a.live = true;
+            let raw = json!({"machines":[{"name":"work", "label":"Work", "online":true,
+                "sessions":[{"sid":"a","agent":"claude","active":1791782300,"status":"stopped","kind":"background","title":"One"},
+                            {"sid":"b","agent":"claude","active":1791782300,"status":"stopped","kind":"background","title":"Two"}]}]});
+            a.snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), 1791782400.);
+        });
+        let (v, cx) = cx.add_window_view(|window, cx| crate::view::BoardView::new(None, window, cx));
+        cx.run_until_parked();
+        let list = v.read_with(cx, |v, _| v.foryou.clone());
+        list.update_in(cx, |l, window, cx| l.send(&["work:a".into(), "work:b".into(), "work:a".into()], window, cx));
+        cx.run_until_parked();
+        v.read_with(cx, |v, cx| {
+            assert_eq!(v.tabs.len(), 2);
+            for tab in &v.tabs {
+                let t = tab.read(cx);
+                assert!(t.asleep.answers && t.asleep.open && t.asleep.tried.is_none());
+            }
+        });
     }
 
     #[gpui::test]

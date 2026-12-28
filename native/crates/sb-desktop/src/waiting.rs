@@ -77,10 +77,21 @@ struct ScheduleForm {
     kind: SchKind,
     days: [bool; 7],
     missed_run: bool,
-    sent: bool,
+    sent: Option<Vec<String>>,
 }
 
 impl ScheduleForm {
+    fn words(&self, cx: &gpui::App) -> Vec<String> {
+        vec![
+            self.prompt.read(cx).value().to_string(),
+            self.folder.read(cx).value().to_string(),
+            self.time.read(cx).value().to_string(),
+            self.date.read(cx).value().to_string(),
+            self.custom.read(cx).value().to_string(),
+            self.model_input.read(cx).value().to_string(),
+        ]
+    }
+
     fn key(&self) -> &str {
         self.editing_id.as_deref().unwrap_or("new")
     }
@@ -100,8 +111,7 @@ struct Edit {
     timing: Option<&'static str>,
     id: String,
     text: Entity<TextareaState>,
-    /// It is on its way. The box goes once the server took it.
-    sent: bool,
+    sent: Option<String>,
 }
 
 /// A press on something in the list. What came up under the pointer a moment ago takes none.
@@ -408,7 +418,7 @@ impl Waiting {
             kind,
             days,
             missed_run,
-            sent: false,
+            sent: None,
         });
         cx.notify();
     }
@@ -465,7 +475,10 @@ impl Waiting {
         } else if f.editing_id.is_some() {
             body["account"] = serde_json::Value::Null;
         }
-        f.sent = true;
+        if f.sent.is_some() {
+            return;
+        }
+        f.sent = Some(f.words(cx));
         self.sch_act(body, cx);
     }
 
@@ -1121,7 +1134,7 @@ impl Waiting {
             i.set_value(text, window, cx);
             i.focus(window, cx);
         });
-        self.edits.push(Edit { id, text: input, timing: None, sent: false });
+        self.edits.push(Edit { id, text: input, timing: None, sent: None });
         cx.notify();
     }
 
@@ -1137,7 +1150,10 @@ impl Waiting {
             }
             serde_json::json!({"op":"change", "id":e.id, "prompt":text})
         };
-        e.sent = true;
+        if e.sent.is_some() {
+            return;
+        }
+        e.sent = Some(e.text.read(cx).value().to_string());
         self.act(body, cx);
     }
 
@@ -1145,19 +1161,23 @@ impl Waiting {
     fn saved(&mut self, cx: &mut Context<Self>) {
         let app = self.app.read(cx);
         self.edits.retain_mut(|e| {
-            if !e.sent || app.busy.contains(&later_busy(&e.id)) {
+            if e.sent.is_none() || app.busy.contains(&later_busy(&e.id)) {
                 return true;
             }
-            e.sent = false;
-            !app.later_took.contains(&e.id)
+            let current = e.text.read(cx).value().to_string();
+            e.sent.take().as_ref() != Some(&current) || !app.later_took.contains(&e.id)
         });
         if let Some(f) = &mut self.creating
-            && f.sent
+            && f.sent.is_some()
             && !app.busy.contains(&format!("schedule:{}", f.key()))
         {
-            f.sent = false;
+            let unchanged = f.sent.take() == Some(f.words(cx));
             if app.schedules_took.contains(f.key()) {
-                self.creating = None;
+                if unchanged {
+                    self.creating = None;
+                } else if f.editing_id.is_none() {
+                    f.editing_id = app.created_schedule.clone();
+                }
             }
         }
     }
@@ -1242,7 +1262,7 @@ impl Waiting {
                             cx.new(|cx| TextareaState::new(window, cx).placeholder("YYYY-MM-DD HH:MM").auto_grow(1, 1));
                         cx.observe(&text, |_, _, cx| cx.notify()).detach();
                         text.update(cx, |i, cx| i.focus(window, cx));
-                        v.edits.push(Edit { id: key.clone(), text, timing: Some("at"), sent: false });
+                        v.edits.push(Edit { id: key.clone(), text, timing: Some("at"), sent: None });
                         cx.notify();
                     }))
                     .into_any_element(),
@@ -1341,7 +1361,9 @@ impl Waiting {
                         ui::seg_btn(t, id(kind), timing == kind, busy).aria_label(label).child(label).on_click(press(
                             cx,
                             move |v, _, _, cx| {
-                                if let Some(edit) = v.edits.iter_mut().find(|item| item.id == key && !item.sent) {
+                                if let Some(edit) =
+                                    v.edits.iter_mut().find(|item| item.id == key && item.sent.is_none())
+                                {
                                     edit.timing = Some(kind);
                                     cx.notify();
                                 }
@@ -1909,7 +1931,13 @@ mod tests {
         };
         assert_eq!(left(&w, cx), ["Build it and test it"]);
         w.update(cx, |w, cx| {
-            w.edits[0].sent = true;
+            w.edits[0].sent = Some("Build it".into());
+            w.app.update(cx, |a, _| {
+                a.later_took.insert("q-1".into());
+            });
+            w.saved(cx);
+            assert_eq!(w.edits.len(), 1, "typing after Save survives its receipt");
+            w.edits[0].sent = Some("Build it and test it".into());
             w.app.update(cx, |a, cx| {
                 a.later_took.insert("q-1".into());
                 cx.notify();
@@ -2054,13 +2082,23 @@ mod tests {
         assert_eq!(got[0]["prompt"], "Check nightly builds");
         // Failed save (no server in test) keeps form open with typed text intact.
         assert!(w.read_with(cx, |w, _| w.creating.is_some()));
+        // More typing while Create is in flight belongs to the schedule that was created.
+        w.update(cx, |w, cx| {
+            w.creating.as_mut().unwrap().sent = Some(Vec::new());
+            w.app.update(cx, |a, _| {
+                a.created_schedule = Some("saved".into());
+                a.schedules_took.insert("new".into());
+            });
+            w.saved(cx);
+            assert_eq!(w.creating.as_ref().unwrap().key(), "saved");
+        });
         // Once the server accepts it, the form closes cleanly.
         w.update(cx, |w, cx| {
             if let Some(f) = &mut w.creating {
-                f.sent = true;
+                f.sent = Some(f.words(cx));
             }
             w.app.update(cx, |a, cx| {
-                a.schedules_took.insert("new".into());
+                a.schedules_took.insert("saved".into());
                 cx.notify();
             });
         });

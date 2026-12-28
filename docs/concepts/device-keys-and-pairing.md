@@ -7,7 +7,9 @@ description: A device key is a computer's own secret, and the home computer acce
 <p class="sb-meta">Last validated: Nov 24, 2026</p>
 
 !!! note ""
-    Device keys are off until you turn them on.
+    On a new installation, the server installer turns on device keys after it links the home computer.
+    To skip this, use `--no-keys` on Mac or Linux, or `-NoKeys` on Windows. Updates keep your choice.
+    Turning on keys alone does not issue a pairing link.
 
 This page explains device keys and pairing, for anyone who wants to know how Switchboard decides which devices
 may connect. A device key is a secret that one computer makes for itself and never shares. The home computer,

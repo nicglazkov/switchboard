@@ -139,7 +139,7 @@ class RunTest(ChatBase):
         self.sb._acp_end([self.sb.acp_get(sid)['keeper']])
         until(lambda: not self.sb.acp_running(sid), 'it is gone')
         for _ in range(3):
-            self.assertNotEqual(self.row(sid)['status'], 'busy')
+            self.assertEqual(self.row(sid)['needs'], self.sb.ACP_CUT)
         self.assertEqual([x for x in self.lines(sid) if 'cut off' in x], [f'note: {self.sb.ACP_CUT}'])
         self.ok('say', sid=sid, text='hello')
         self.quiet(sid)
@@ -148,6 +148,7 @@ class RunTest(ChatBase):
     def test_the_agent_dies_in_the_middle(self):
         sid = self.start('die')
         self.quiet(sid)
+        self.assertEqual(self.row(sid)['needs'], self.sb.ACP_CUT)
         self.assertEqual(self.lines(sid), ['user: die', 'text: Half an ans', f'note: {self.sb.ACP_CUT}'])
         self.ok('say', sid=sid, text='hello')
         self.quiet(sid)

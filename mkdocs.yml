@@ -27,6 +27,7 @@ exclude_docs: |
   /release-by-hand.md
   /release-readiness.md
   /release-rehearsal.md
+  /workspace-parity.md
   /chat-states.md
   /first-launch.md
   /requirements.txt
@@ -220,6 +221,7 @@ nav:
       - HTTP API: api/README.md
       - Voice requests: features/voice-routes.md
       - Codex and Claude tools compared: features/codex-parity.md
+      - What each agent can do: features/agent-controls.md
       - Building and releasing: building.md
       - Contributing: contributing.md
       - Decisions: decisions.md

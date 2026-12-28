@@ -33,6 +33,7 @@
 #                     ones is kept in ports.json in .config\switchboard, and updates use them too
 #   -Ports A,B,C      use these ports for the server, the downloads and the hub
 #   -NoLink           don't link this PC to its own server
+#   -NoKeys           skip automatic device keys on a fresh home computer
 #   -Keys             turn keys on at the end (switchboard.ps1 keys on) and print a code for the next computer.
 #                     "Keys only" stays as it is: this never opens the ports again
 #   -NoStart          install only
@@ -49,7 +50,7 @@
 #                     env.txt there); the helper for Claude Code and the settings still go under USERPROFILE.
 #   -Uninstall        stop and remove everything this put in place (settings and history are kept)
 param([switch]$NoStart, [switch]$NoSetup, [switch]$Uninstall, [string]$HubBinary = '', [string]$NodeDir = '',
-      [switch]$NoHub, [switch]$NoLink, [switch]$Keys, [switch]$NoTasks, [switch]$Standby, [string[]]$Set = @(),
+      [switch]$NoHub, [switch]$NoLink, [switch]$Keys, [switch]$NoKeys, [switch]$NoTasks, [switch]$Standby, [string[]]$Set = @(),
       [switch]$OtherPorts, [switch]$KeepPython, [switch]$NoLogon, [string[]]$Ports = @())
 if ($Standby) { $NoStart = $true; $NoTasks = $true; $NoLink = $true; $NoSetup = $true }
 $ErrorActionPreference = 'Stop'
@@ -412,6 +413,12 @@ function PortsPy([string[]]$a) {
     return $out
 }
 $HereBefore = Test-Path $App
+$ConfigHome = Split-Path -Parent $PortsFile
+$NewKeys = -not ($HereBefore -or $Keys -or $NoKeys -or $env:SWITCHBOARD_BASE -or $env:SWITCHBOARD_CONFIG_DIR -or $env:SWITCHBOARD_NODE_CONFIG -or (Test-Path $Old))
+foreach ($file in 'server.json', 'server.json.bak', 'node.json', 'device.key') {
+    if (Test-Path -LiteralPath (Join-Path $ConfigHome $file)) { $NewKeys = $false }
+}
+$LinkedHere = $false
 $WasPort = $Port
 $WasPorts = "$Port,$DlPort,$HubPort"
 $NowPorts = if ($Ports.Count) { ($Ports -join ',') -replace '[\s,]+', ',' } else { $WasPorts }
@@ -716,7 +723,7 @@ if ($NewPorts) {
 if ($HasHub -and -not $NoLink) {
     Step 'Linking this PC'
     $said = @(Ctl-Out @('link', '--first'))
-    if ($script:Rc -eq 0) { Say 'This computer is linked to its own server, so its chats show on the board.' }
+    if ($script:Rc -eq 0) { $LinkedHere = $true; Say 'This computer is linked to its own server, so its chats show on the board.' }
     elseif ($script:Rc -eq 3) { Say "This server has other computers already, so this one was not linked. To link it too, run: powershell -File `"$Ctl`" link" }
     else {
         Say 'This computer could not be linked to its own server:'
@@ -730,7 +737,7 @@ if ($HasHub -and -not $NoLink) {
 # takes a code and a link for the next computer from the node. It never fails the install: the server runs either
 # way, and what did not work is said with the line to run.
 $OfferAfterSetup = $false
-if ($Keys) {
+if ($Keys -or ($NewKeys -and $LinkedHere -and (Test-Path (Join-Path $App 'server\keys.py')))) {
     Step 'Keys'
     $script:Rc = 0
     $only = (& $Py (Join-Path $App 'server\keys.py') mode | Select-Object -First 1) -eq 'only'
@@ -745,7 +752,7 @@ if ($Keys) {
             Say 'Keys only is on here and stays on. -Keys would have opened the ports to the network again.'
             Say "To open them, run: powershell -File `"$Ctl`" keys on"
         } else { Say 'Keys are on: use a pairing link, or a short code if a relay is set.' }
-        $OfferAfterSetup = $true
+        $OfferAfterSetup = [bool]$Keys
     }
 }
 # ---------------------------------------------------------------- optional settings (-Set)

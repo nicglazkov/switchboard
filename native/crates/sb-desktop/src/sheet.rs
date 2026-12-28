@@ -541,7 +541,8 @@ impl NewSheet {
 
     /// A screenshot state (SB_SHOT=model): the model menu open, with its older versions or not.
     pub fn shot_model_menu(&mut self, more: bool, cx: &mut Context<Self>) {
-        self.drop.toggle("nw-acct");
+        let id = if self.all_accounts(cx).is_empty() { "nw-model" } else { "nw-acct" };
+        self.drop.toggle(id);
         self.drop.more = more;
         cx.notify();
     }
@@ -1245,6 +1246,10 @@ impl NewSheet {
             && (self.timing != "now" || !self.offline(cx))
             && (self.timing == "now" || self.app.read(cx).snap.machine(&self.machine).is_some())
             && self.target(cx).is_some()
+            && (self.is_auto()
+                || self.app.read(cx).snap.machine(&self.machine).is_some_and(|m| {
+                    can_pick_agent(m.is_offline(), sb_core::setup::start_advice(m, self.selected_agent(cx)).is_some())
+                }))
             && if self.agy_on(cx) {
                 self.is_auto() || (self.agy_why_not(cx).is_none() && !self.agy_model_waits(cx))
             } else {
@@ -2847,6 +2852,7 @@ impl Render for NewSheet {
             let name = m.name.clone();
             let advice = sb_core::setup::start_advice(m, agent);
             let lacks = advice.as_ref().map(|(why, _)| why.clone());
+            let off = off || !can_pick_agent(m.is_offline(), lacks.is_some());
             if let Some((why, fix)) = advice {
                 // The selected agent already has a detailed card with its own controls.
                 let detailed = m.name == self.machine
@@ -3129,7 +3135,8 @@ impl Render for NewSheet {
                         .child("Use letters, numbers, spaces, dots, dashes or underscores."),
                 )
             });
-        let right = div().relative().w(px(300.)).flex_none().min_h(px(300.)).child(right);
+        let right_w = if f32::from(window.viewport_size().width) < 820. { 250. } else { 300. };
+        let right = div().relative().w(px(right_w)).flex_none().min_h(px(300.)).child(right);
 
         let start = ui::primary_btn(&t, "nw-go", 32.)
             .px(px(12.))
@@ -3353,7 +3360,11 @@ impl Render for NewSheet {
     }
 }
 
-/// Why a new chat can't start right now, said where the sheet otherwise says where it would go.
+/// An offline computer is still a choice for a scheduled chat.
+fn can_pick_agent(offline: bool, unavailable: bool) -> bool {
+    offline || !unavailable
+}
+
 fn offline_words(auto: bool, label: &str) -> String {
     if auto {
         "No computer is available for Auto. Connect an eligible computer or choose one yourself.".into()
@@ -3373,6 +3384,9 @@ mod tests {
 
     #[test]
     fn a_start_that_cannot_happen_says_why() {
+        assert!(!can_pick_agent(false, true));
+        assert!(can_pick_agent(false, false));
+        assert!(can_pick_agent(true, true), "an offline computer can still be scheduled");
         assert_eq!(offline_words(false, "Studio"), "Studio is offline");
         assert_eq!(
             offline_words(true, "Auto"),

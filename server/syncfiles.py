@@ -97,6 +97,17 @@ def check_file_id(file_id):
     raise ValueError('Only ~/.claude/CLAUDE.md, ~/.claude/rules/, ~/.claude/agents/, ~/.codex/AGENTS.md, and ~/.gemini/GEMINI.md can be shared.')
 
 
+LOCAL_MARK = '<!-- switchboard:local -->'
+
+
+def _local_tail(text, previous):
+    # Only a new section after the exact last shared bytes is a local addition.
+    prefix, mark, tail = text.partition(LOCAL_MARK)
+    if mark and previous and _sha256(prefix) == previous:
+        return mark + tail
+    return ''
+
+
 def _sha256(text):
     return hashlib.sha256(text.encode('utf-8')).hexdigest()
 
@@ -175,6 +186,29 @@ class SharedFiles:
         except OSError:
             pass
 
+    def _retire_backup(self, batch, machine, fid):
+        """Only expire a tracked pair whose metadata and contents still match."""
+        if not isinstance(batch, str) or not re.fullmatch(r'sb-[0-9a-f]{12}', batch) or self.backup_dir.is_symlink():
+            return
+        safe = re.sub(r'[^A-Za-z0-9._-]+', '_', f'{batch}_{machine}_{fid}')[:180]
+        info = self.backup_dir / f'{safe}.json'
+        data = self.backup_dir / f'{safe}.bak'
+        try:
+            if info.is_symlink() or data.is_symlink() or not info.is_file():
+                return
+            meta = json.loads(info.read_text(encoding='utf-8'))
+            if not isinstance(meta, dict) or (meta.get('batch_id'), meta.get('machine'), meta.get('id')) != (batch, machine, fid):
+                return
+            if meta.get('existed') is True:
+                if not data.is_file() or hashlib.sha256(data.read_bytes()).hexdigest() != meta.get('sha256'):
+                    return
+                data.unlink()
+            elif data.exists() or meta.get('existed') is not False:
+                return
+            info.unlink()
+        except (ValueError, OSError):
+            return
+
     def _fetch_all(self, names=None, meta_only=False, file_id=None):
         """Query online computers for their allowlisted files in parallel. Returns (machines_info, per_machine_files)."""
         snap = self.app.fleet.snapshot()['machines']
@@ -218,8 +252,8 @@ class SharedFiles:
                         text = None
                     if text is not None and not refused:
                         refused = scan_secret(text)
-                        if refused:
-                            text = None
+                    if refused:
+                        text = None
                     by_id[row['id']] = {
                         'id': row['id'],
                         'path_shown': path_shown,
@@ -383,6 +417,8 @@ class SharedFiles:
         src_text = src_row.get('text')
         if not isinstance(src_text, str):
             raise self.HttpError(400, f'Could not read {path_shown} on {self.app._label(source)}.')
+        if LOCAL_MARK in src_text:
+            raise self.HttpError(409, 'This file has local instructions. Choose a source without a local section.')
         secret_why = scan_secret(src_text)
         if secret_why:
             raise self.HttpError(400, f'Refused to share {path_shown}: {secret_why}')
@@ -411,15 +447,17 @@ class SharedFiles:
             t_exists = bool(row and row.get('exists'))
             t_text = (row.get('text') or '') if t_exists else ''
             t_sha = (row.get('sha256') or _sha256(t_text)) if t_exists else None
-            changed = (not t_exists) or (t_sha != src_sha)
             last_sha = synced_map.get(t)
+            local = _local_tail(t_text, last_sha)
+            proposed = src_text + local
+            changed = (not t_exists) or (t_sha != _sha256(proposed))
             # No common revision means an existing different file is local too.
-            changed_since_share = changed and (t_exists if last_sha is None else t_sha != last_sha)
+            changed_since_share = changed and not local and (t_exists if last_sha is None else t_sha != last_sha)
             if changed and changed_since_share:
                 udiff = ('Local copy on ' + t_info['label'] + '\n' + (t_text if t_exists else '(removed)')
                          + '\nShared copy from ' + src_label + '\n' + src_text)
             else:
-                udiff = _unified_diff(t_text if t_exists else '', src_text, path_shown, src_label, t_info['label']) if changed else ''
+                udiff = _unified_diff(t_text if t_exists else '', proposed, path_shown, src_label, t_info['label']) if changed else ''
             diffs.append({'machine': t, 'label': t_info['label'], 'changed': changed, 'target_exists': t_exists,
                           'target_sha256': t_sha, 'changed_since_share': changed_since_share, 'refused': None, 'diff': udiff})
         return {
@@ -444,6 +482,7 @@ class SharedFiles:
             synced_map = dict(self.state['synced'].get(fid) or {})
         batch_id = f'sb-{uuid.uuid4().hex[:12]}'
         written, unchanged, refused, offline, backups = [], [], [], [], {}
+        written_hashes = {}
         for t in targets:
             t_info = by_info.get(t)
             if not t_info or not t_info['online'] or not t_info['supported'] or t_info['error']:
@@ -456,7 +495,9 @@ class SharedFiles:
                 continue
             t_exists = bool(row and row.get('exists'))
             t_sha = row.get('sha256') if t_exists else None
-            if t_exists and t_sha == src_sha:
+            local = _local_tail((row or {}).get('text') or '', synced_map.get(t))
+            proposed = src_text + local
+            if t_exists and t_sha == _sha256(proposed):
                 unchanged.append(t)
                 continue
             # Never overwrite a target file that changed on that computer since the last share.
@@ -465,7 +506,7 @@ class SharedFiles:
                 refused.append({'machine': t, 'label': t_info['label'],
                                 'reason': 'This computer has its own copy. Compare both texts before sharing.'})
                 continue
-            if last_sha is not None and t_sha != last_sha:
+            if last_sha is not None and t_sha != last_sha and not local:
                 refused.append({
                     'machine': t,
                     'label': t_info['label'],
@@ -479,11 +520,12 @@ class SharedFiles:
                 continue
             # Older helpers treat null as permission to overwrite anything.
             exp_sha = t_sha or ''
-            req = {'verb': 'sync_file_write', 'id': fid, 'text': src_text, 'expected_sha256': exp_sha}
+            req = {'verb': 'sync_file_write', 'id': fid, 'text': proposed, 'expected_sha256': exp_sha}
             self._save_server_backup(batch_id, t, fid, t_exists, row.get('text') if t_exists else None)
             try:
                 r = self.app._call(t, req, timeout=20)
                 backups[t] = r.get('backup_id')
+                written_hashes[t] = _sha256(proposed)
                 written.append(t)
             except Exception as e:
                 refused.append({'machine': t, 'label': t_info['label'], 'reason': str(e)[:200]})
@@ -495,12 +537,18 @@ class SharedFiles:
                 smap[source] = src_sha
                 for m in written + unchanged:
                     smap[m] = src_sha
+            retired = []
             if backups:
                 hist = self.state['history'].setdefault(fid, [])
                 hist.append({'batch_id': batch_id, 'at': self.app.clock(), 'source': source, 'backups': backups,
-                             'written_sha256': src_sha})
+                             'written_sha256': src_sha, 'written_hashes': written_hashes})
+                retired = hist[:-BACKUP_KEEP]
                 del hist[:-BACKUP_KEEP]
             self._save()
+        for batch in retired:
+            if isinstance(batch, dict) and isinstance(batch.get('backups'), dict):
+                for computer in batch['backups']:
+                    self._retire_backup(batch.get('batch_id'), computer, fid)
         return {
             'ok': True,
             'id': fid,
@@ -539,7 +587,7 @@ class SharedFiles:
                 remaining[m] = bid
                 continue
             current = (copies.get(m) or {}).get(fid) or {}
-            if not current.get('sha256') or current['sha256'] != entry.get('written_sha256'):
+            if not current.get('sha256') or current['sha256'] != (entry.get('written_hashes') or {}).get(m, entry.get('written_sha256')):
                 errors.append({'machine': m, 'label': self.app._label(m),
                                'reason': 'Could not confirm that the file still matches the shared copy.'})
                 remaining[m] = bid
@@ -621,15 +669,15 @@ class SharedFiles:
                     refused = row.get('refused') if isinstance(row.get('refused'), str) and row.get('refused') else None
                     if text is not None and not refused:
                         refused = scan_secret(text)
-                        if refused:
-                            text = None
+                    if refused:
+                        text = None
                     out.append({
                         'machine': n,
                         'label': label,
                         'agent': str(row.get('agent') or 'claude'),
                         'agent_label': str(row.get('agent_label') or row.get('agent') or 'Agent'),
                         'name': str(row.get('name') or 'note.md'),
-                        'title': str(row.get('title') or row.get('name') or 'Note'),
+                        'title': str((not refused and row.get('title')) or row.get('name') or 'Note'),
                         'text': text,
                         'truncated': bool(row.get('truncated')),
                         'mtime': row.get('mtime'),

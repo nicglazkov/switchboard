@@ -1222,8 +1222,18 @@ class RecordTest(Old, ChatBase):
         self.assertIn("text: I couldn't read the record.", said)
         self.assertEqual([x for x in said if x.startswith('user')], ['user: look it up'])
         self.assertTrue(any('the answer was no' in x for x in said), said)
+        self.assertTrue(self.sb.acp_get(sid).get('local_refusal'))
+        self.sb.acp_set(sid, can={'load': True})
+        with mock.patch.object(self.sb, 'acp_running', return_value=False):
+            self.sb._acp_row(sid, time.time() + self.sb.CODEX_KEEP_S + 3600, {})
+        self.assertTrue(any('the answer was no' in x for x in self.lines(sid)))
         outs = [d['result']['outcome']['optionId'] for d in self.got(None) if d.get('id') == 21 and 'result' in d]
         self.assertEqual(outs, ['o-reject_once'], 'nothing was allowed')
+        self.ok('stop', sid=sid)
+        self.sb._acp_file(sid, 'jsonl').unlink()
+        self.ok('say', sid=sid, text='again')
+        self.quiet(sid)
+        self.assertTrue(any('the answer was no' in x for x in self.lines(sid)))
 
     def test_it_is_asked_once_and_the_chat_says_so_when_nothing_comes(self):
         sid = self.over('look it up and be mute')

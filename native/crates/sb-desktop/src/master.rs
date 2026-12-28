@@ -225,7 +225,7 @@ impl Page {
         let limits = &self.job["limits"];
         let cap = limits["max_workers"].as_u64().map_or_else(|| "No limit".into(), |n| n.to_string());
         let mut settings =
-            div().flex().flex_wrap().items_center().gap(px(8.)).child(format!("Workers at once · {cap}")).child(
+            div().flex().flex_wrap().items_center().gap(px(8.)).child(format!("Workers at once, {cap}")).child(
                 div()
                     .w(px(94.))
                     .h(px(30.))
@@ -320,14 +320,14 @@ impl Page {
         let j = &self.job;
         let counts = ["checked", "failed", "not checked", "needs a person"]
             .map(|k| format!("{} {k}", rows(&j["check_summary"], k).len()));
-        let mut d = div().flex_none().flex().flex_col().gap(px(8.)).child(ui::wrap(counts.join(" · ")));
+        let mut d = div().flex_none().flex().flex_col().gap(px(8.)).child(ui::wrap(counts.join(", ")));
         if j["check_summary"].is_null() {
             return d.child("Update the home computer to check jobs.").into_any_element();
         }
         let last = &j["final"];
         let pending = rows(&j["final_report"], "needs_person").iter().filter_map(Value::as_str).collect::<Vec<_>>();
         if !pending.is_empty() {
-            d = d.child(ui::wrap(format!("Needs a person · {}", pending.join(", "))));
+            d = d.child(ui::wrap(format!("Needs a person, {}", pending.join(", "))));
         }
         for image in &self.pictures {
             d = d.child(gpui::img(image.clone()).w_full().h(px(220.)).object_fit(gpui::ObjectFit::Contain));
@@ -342,7 +342,7 @@ impl Page {
             }));
         }
         if !last.is_null() {
-            d = d.child(ui::wrap(format!("Whole job · {} · {}", text(last, "status"), text(last, "reason"))));
+            d = d.child(ui::wrap(format!("Whole job, {}, {}", text(last, "status"), text(last, "reason"))));
         }
         if last["status"] == "checking"
             && let Some(chat) = key(last)
@@ -357,7 +357,7 @@ impl Page {
         let bar = || div().flex().flex_wrap().items_center().gap(px(8.));
         d = d.child(
             bar()
-                .child(format!("Retries per worker · {}", j["retries"]))
+                .child(format!("Retries per worker, {}", j["retries"]))
                 .child(self.field(t, &self.retries, 90.))
                 .child(self.button(t, "save-retries", "Set retries", cx, |p, _, cx| {
                     let n = p.retries.read(cx).value().trim().parse::<u64>();
@@ -417,7 +417,7 @@ impl Page {
             .flex_wrap()
             .items_center()
             .gap(px(8.))
-            .child(ui::line(format!("{name} · {} · {computer}", text(w, "state"))).min_w_0().flex_1());
+            .child(ui::line(format!("{name}, {}, {computer}", text(w, "state"))).min_w_0().flex_1());
         if let Some(key) = key(w) {
             let target = key.clone();
             bar = bar
@@ -457,7 +457,7 @@ impl Page {
             .child(bar)
             .child(
                 ui::line(format!(
-                    "Check · {} · {} · {} retries used",
+                    "Check, {}, {}, {} retries used",
                     text(w, "mode"),
                     check["status"].as_str().unwrap_or("not checked"),
                     w["retries"].as_u64().unwrap_or(0)
@@ -477,7 +477,7 @@ impl Page {
             }
             if !check.is_null() {
                 row = row.child(ui::wrap(format!(
-                    "{} · {} {}",
+                    "{}, {} {}",
                     text(check, "mode"),
                     text(check, "command_result"),
                     if check["override"] == true { "Person approved merging without a check." } else { "" }
@@ -494,7 +494,7 @@ impl Page {
                     "Comments are off."
                 };
                 row = row.child(ui::wrap(format!(
-                    "{repo} · Push both reviewed branches before opening the draft. {comment}"
+                    "{repo}, Push both reviewed branches before opening the draft. {comment}"
                 )));
             }
             if !self.job["check_summary"].is_null()
@@ -544,7 +544,7 @@ impl Page {
                     }
                     if !check["head"].is_null() {
                         row = row.child(ui::wrap(format!(
-                            "Worker {} · Integration {}",
+                            "Worker {}, Integration {}",
                             text(check, "head"),
                             text(check, "base_head")
                         )));
@@ -632,7 +632,7 @@ impl Render for Page {
                 body = body.child(self.button(
                     &t,
                     id.clone(),
-                    format!("{} · {} · {}/{} done", j.title, j.state, j.workers_done, j.workers_total),
+                    format!("{}, {}, {}/{} done", j.title, j.state, j.workers_done, j.workers_total),
                     cx,
                     move |p, _, cx| {
                         p.id = id.clone();
@@ -663,18 +663,18 @@ impl Render for Page {
                 body = body
                     .child(ui::wrap(text(job, "goal").to_string()))
                     .child(ui::wrap(format!(
-                        "{} · Plan steps complete: {} of {}",
+                        "{}, {} of {} plan steps done",
                         text(job, "state"),
                         job["tasks_done"],
                         tasks.len()
                     )))
                     .child(ui::wrap(format!(
-                        "Workers finished: {} of {} · Waiting to merge: {}",
+                        "{} of {} workers done, {} waiting to merge",
                         job["workers_done"], job["workers_total"], job["merge_queue_len"]
                     )))
                     .child(
                         ui::wrap(format!(
-                            "Tokens reported so far · Master {} · Workers {} · Reviews {} · Total {}",
+                            "Tokens reported so far, Master {}, Workers {}, Reviews {}, Total {}",
                             token("master_tokens"),
                             token("workers_tokens"),
                             token("review_tokens"),
@@ -684,7 +684,7 @@ impl Render for Page {
                     );
                 if let Some(weighted) = job["usage"]["total_weighted"].as_i64() {
                     body = body.child(
-                        ui::wrap(format!("Weekly weighted usage · {}", sb_core::accounts::thousands(weighted)))
+                        ui::wrap(format!("Weekly weighted usage, {}", sb_core::accounts::thousands(weighted)))
                             .text_color(t.dim),
                     );
                 }
@@ -701,7 +701,7 @@ impl Render for Page {
                     if merge["state"] == "uncertain" {
                         body = body.child(
                             ui::wrap(format!(
-                                "Merge unconfirmed · {}. Check the integration branch.",
+                                "Merge unconfirmed, {}. Check the integration branch.",
                                 text(merge, "branch")
                             ))
                             .text_color(t.bad),
@@ -730,7 +730,7 @@ impl Render for Page {
                         };
                         body = body.child(
                             ui::wrap(format!(
-                                "{state} · {} · {} {}",
+                                "{state}, {}, {} {}",
                                 text(task, "check"),
                                 text(task, "title"),
                                 text(task, "note")

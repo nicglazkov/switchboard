@@ -30,6 +30,14 @@ class AnswerBase(RpcBase):
         self.threads = []
         self.addCleanup(self.let_go)
 
+    def test_result_survives_a_large_compaction(self):
+        path = self.tmp / 'large.jsonl'
+        rows = [{'message': {'content': [{'type': 'tool_use', 'name': 'Bash', 'id': 'a', 'input': {}}]}},
+                {'type': 'system', 'subtype': 'compact_boundary', 'text': 'a' * 2100000},
+                {'message': {'content': [{'type': 'tool_result', 'tool_use_id': 'a'}]}}]
+        path.write_text(''.join(json.dumps(r) + '\n' for r in rows), encoding='utf-8')
+        self.assertEqual(self.sb._gate_results(path, self.sb.gate_digest('Bash', {})), {'a'})
+
     def let_go(self):
         for r in self.sb.gate_opens(time.time()):
             self.sb.gate_close(r, 'test over')

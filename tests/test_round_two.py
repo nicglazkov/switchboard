@@ -1,0 +1,56 @@
+"""Wiring checks for app-only views, plus the installer stand-ins' shutdown path."""
+from pathlib import Path
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+IOS = ROOT / 'ios' / 'App'
+DESKTOP = ROOT / 'native' / 'crates' / 'sb-desktop' / 'src'
+
+
+class Views(unittest.TestCase):
+    def test_new_target_drops_the_previous_account_and_diff(self):
+        tab = (IOS / 'Model/OpenTab.swift').read_text(encoding='utf-8')
+        self.assertEqual(tab.count('moved(model, from: old)'), 3)
+        move = tab.split('private func moved(', 1)[1].split('model.moveUploads', 1)[0]
+        for reset in ('target.runs = nil', 'changes = ChatChanges()'):
+            self.assertLess(move.index('guard old != id'), move.index(reset))
+
+    def test_android_moves_folds_even_without_a_draft(self):
+        app = ROOT / 'android-native/app/src/main/kotlin/dev/switchboard/android'
+        move = (app / 'model/AppModel.kt').read_text(encoding='utf-8').split('fun moveHeld(', 1)[1]
+        self.assertLess(move.index('moveFold(old, target.key)'), move.index('mine.isEmpty()'))
+        self.assertIn('model.moveFold(key,', (app / 'ui/Flags.kt').read_text(encoding='utf-8'))
+
+    def test_job_summary_names_the_queue(self):
+        page = (DESKTOP / 'master.rs').read_text(encoding='utf-8')
+        self.assertNotIn('·', page)
+        self.assertNotIn('merges pending', page)
+        self.assertIn('waiting to merge', page)
+
+    def test_phone_can_fold_the_list_again(self):
+        page = (IOS / 'Views/MachinesView.swift').read_text(encoding='utf-8')
+        self.assertIn('showAll ? all : Array(all.prefix(', page)
+        self.assertIn('Button(showAll ? "Show fewer" : "Show all") { showAll.toggle()', page)
+
+    def test_attachment_position_tracks_visible_order(self):
+        page = (IOS / 'V4/ChatUploads.swift').read_text(encoding='utf-8')
+        self.assertIn('batch.tiles.enumerated()', page)
+        self.assertIn('tileView(tile, position: index + 1)', page)
+        self.assertIn(r'.accessibilityValue("\(position) of \(batch.tiles.count)")', page)
+        note = (IOS / 'V4/V4Entries.swift').read_text(encoding='utf-8').split('struct NoteLine:', 1)[1]
+        self.assertIn('textSize.isAccessibilitySize', note)
+
+    def test_test_servers_exit_when_owner_is_gone(self):
+        from tests.test_install_server import GOOD_SERVER
+        from tests.test_install_windows import SERVER
+        for script in (GOOD_SERVER, SERVER):
+            alive = mock.Mock(side_effect=[True, False])
+            scope = {}
+            with mock.patch('runpy.run_path', return_value={'_pid_alive': alive}), \
+                    mock.patch('threading.Event') as event, mock.patch('os._exit') as exit_server:
+                exec(script.split('threading.Thread(', 1)[0], scope)
+                scope['watch_owner']()
+                self.assertEqual(alive.call_count, 2)
+                event.return_value.wait.assert_called_once()
+                exit_server.assert_called_once_with(0)

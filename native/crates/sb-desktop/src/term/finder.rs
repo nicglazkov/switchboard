@@ -118,7 +118,6 @@ impl TermTab {
             return; // (the chat it would look through is behind the code changes)
         }
         let home = self.focus.clone();
-        self.asleep_to_read(cx);
         self.find.update(cx, |b, cx| {
             b.home = Some(home);
             b.show(window, cx);
