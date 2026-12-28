@@ -298,7 +298,10 @@ def control_call(method, path, body=None, timeout=10, control=None):
         except (ValueError, OSError):
             v = {}
         e.close()
-        raise OSError(str((v.get('error') if isinstance(v, dict) else None) or f'the node answered {e.code}')[:200])
+        msg = str((v.get('error') if isinstance(v, dict) else None) or f'the node answered {e.code}')[:200]
+        if e.code == 409:
+            raise Refused(msg)
+        raise OSError(msg)
     except urllib.error.URLError as e:
         raise OSError(f'the node is not reachable ({getattr(e, "reason", e)})')
     except (TimeoutError, socket.timeout, ConnectionError, http.client.HTTPException) as e:  # as in hub_call
@@ -384,6 +387,7 @@ def devices(control=None):
     cl = v.get('claimed')
     if isinstance(cl, dict) and isinstance(cl.get('line'), str) and cl['line'].strip():
         answer['claimed'] = {'line': cl['line'].strip()[:400],
+                             **({'pair': cl['pair']} if isinstance(cl.get('pair'), str) and 0 < len(cl['pair']) <= 512 else {}),
                              **({'restored': cl['restored']} if number(cl.get('restored')) else {})}
     return answer
 
@@ -399,6 +403,10 @@ def own_machine(cfg_dir):
 
 class TooOld(OSError):
     """The node here is there and can't do what was asked before it is updated."""
+
+
+class Refused(OSError):
+    """The node here answered 409 with a refusal."""
 
 
 def _moved():
@@ -460,7 +468,12 @@ def device_rename(dev, name, control=None):
     return {'ok': True}
 
 
-def home_stay(control=None):
+def home_stay(control=None, pair=None):
     """POST /api/keys/devices {"stay": true}: this home computer stays home and settles an unreachable rival restore (#572)."""
-    v = control_call('POST', '/home/stay', {}, timeout=30, control=control)
+    if pair is not None:
+        v = control_call('POST', '/home/stay-checked', {'pair': pair}, timeout=30, control=control)
+    else:  # earlier desktop versions
+        v = control_call('POST', '/home/stay', {}, timeout=30, control=control)
+    if v.get('ok') is not True:
+        raise Refused('Check which computer is home before trying again.')
     return {'ok': True, **({'epoch': v['epoch']} if isinstance(v.get('epoch'), int) else {})}

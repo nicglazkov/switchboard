@@ -277,9 +277,12 @@ class ServerLiveTest(unittest.TestCase):
                         (self.app.get('/api/summary')['note'] or {}).get('kind') == 'need', self.row()[0]['summary']['cold'],
                         self.row()[0]['summary']['machine_list'][0]['cold'])
         self.assertEqual(seen(), ('needs', 'warm', True, True, 0, 0))
+        self.assertEqual(self.app.get('/api/summary')['needs_you'], 1)
         self.now[0] = NOW + 101  # it went cold while it waited; no poll in between
         self.assertEqual(seen(), ('needs', 'cold', True, True, 0, 0), 'cold is a separate fact: it still needs you, and counts once')
+        self.assertEqual(self.app.get('/api/summary')['needs_you'], 1)
         self.now[0] = NOW + 86400 + 60
+        self.assertEqual(self.app.get('/api/summary')['needs_you'], 0)
         self.assertEqual(seen(), ('parked', 'cold', False, False, 1, 1), 'a day old: a cold chat like any other')
         self.assertEqual(pushed, [], 'going cold is not news')
 

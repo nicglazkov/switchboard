@@ -78,6 +78,7 @@ pub fn short(q: &ApiQuestion) -> Option<ApiRequest> {
         more: q.more,
         cut: q.cut,
         hidden: q.hidden,
+        review: q.review.clone(),
         ..Default::default()
     })
 }
@@ -221,7 +222,7 @@ impl Session {
         if let Some(r) = self.requests.first() {
             return Some(Prompt::Card(r));
         }
-        if !answers || self.status.as_deref() != Some("waiting") || !self.asked() {
+        if (!answers && !self.is_codex()) || self.status.as_deref() != Some("waiting") || !self.asked() {
             return None;
         }
         let on = &self.machine_label;
@@ -234,6 +235,7 @@ impl Session {
                     "Answering Claude Code questions is off on {on}. Use the chat's terminal or enable answers for that computer."
                 )
             }
+            Some("version") => "This chat's Claude Code is older than 2.1.358. Answer in the terminal.".into(),
             Some("unshown") => {
                 "Switchboard couldn't display the question. Open the chat's terminal to read and answer it.".into()
             }
@@ -334,10 +336,12 @@ mod tests {
             Some(Prompt::Terminal { why, open }) => (why, open),
             p => panic!("{p:?}"),
         };
+        assert!(why(json!({"asks_why": "version"})).0.contains("older than 2.1.358"));
         let off = why(json!({"asks_why": "off"}));
         assert!(off.0.contains("off on Studio") && off.1);
         assert!(!why(json!({"asks_why": "terminal", "kind": "interactive"})).1, "somebody's own terminal");
         assert!(why(json!({"agent": "codex"})).0.contains("Codex"));
+        assert!(matches!(chat(json!({"agent": "codex"})).prompt(false), Some(Prompt::Terminal { open: true, .. })));
         assert_eq!(chat(json!({"agent": "antigravity", "asks": ask})).prompt(true), None, "it has its own page");
         assert_eq!(chat(json!({"status": "idle"})).prompt(true), None, "a turn that ended with a question");
     }

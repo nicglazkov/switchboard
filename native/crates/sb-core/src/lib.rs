@@ -231,9 +231,17 @@ impl Core {
         self.client.keys_devices()
     }
 
+    pub fn keys_devices_at(&self, base: &str) -> Result<Vec<keys::Device>, CoreError> {
+        self.client.keys_devices_at(base)
+    }
+
     /// ... and what the home computer says about the list as a whole.
     pub fn keys_devices_and_notes(&self) -> Result<(Vec<keys::Device>, keys::ListNotes), CoreError> {
         self.client.keys_devices_and_notes()
+    }
+
+    pub fn keys_devices_and_notes_with_base(&self) -> Result<(Vec<keys::Device>, keys::ListNotes, String), CoreError> {
+        self.client.keys_devices_and_notes_with_base()
     }
 
     /// The phones that get notifications and aren't paired.
@@ -246,17 +254,20 @@ impl Core {
         self.client.remove_phone(id)
     }
 
-    /// Turns one device's key off.
     pub fn rename_phone(&self, id: &str, name: &str) -> Result<(), CoreError> {
         self.client.rename_phone(id, name)
+    }
+
+    pub fn rename_phone_at(&self, base: &str, id: &str, name: &str) -> Result<(), CoreError> {
+        self.client.rename_phone_at(base, id, name)
     }
 
     pub fn keys_remove_device(&self, id: &str) -> Result<(), CoreError> {
         self.client.keys_remove_device(id)
     }
 
-    pub fn keys_home_stay(&self) -> Result<(), CoreError> {
-        self.client.keys_home_stay()
+    pub fn keys_home_stay(&self, pair: &str) -> Result<(), CoreError> {
+        self.client.keys_home_stay(pair)
     }
 
     /// Sets how devices connect to the server: "both" turns keys on, "only" closes the network port, "off" turns
@@ -900,6 +911,14 @@ impl Core {
     }
 
     /// Opens a pull request, for the person's own press.
+    pub fn review_answer(&self, row: &crate::api::PermissionReview, choice: &str) -> Result<(), CoreError> {
+        self.client.review_answer(row, choice)
+    }
+
+    pub fn watch_pull(&self, body: &serde_json::Value) -> Result<(), CoreError> {
+        self.client.watch_pull(body)
+    }
+
     pub fn open_pull(&self, body: &serde_json::Value) -> Result<changes::Opened, CoreError> {
         self.client.open_pull(body)
     }
@@ -1071,7 +1090,7 @@ impl Core {
         self.client.handoff_text(machine, sid)
     }
 
-    pub fn rename(&self, machine: &str, sid: &str, name: &str) -> Result<(), CoreError> {
+    pub fn rename(&self, machine: &str, sid: &str, name: &str) -> Result<Option<String>, CoreError> {
         self.client.rename(machine, sid, name)
     }
 

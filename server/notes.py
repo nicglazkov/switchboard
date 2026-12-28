@@ -65,7 +65,7 @@ def _week_rate(sm, now):
     return float(week) - float(ago[-1]), float(week) / hours
 
 
-def pick(machines, sm, now=None, held=lambda m, sid: False, sub_notify=False):
+def pick(machines, sm, now=None, held=lambda m, sid: False, sub_notify=False, counts=None):
     """machines: the snapshot's machines (sessions marked with stale, stalled); sm: the fleet summary."""
     now = time.time() if now is None else now
     every = [(m, s) for m in machines for s in m.get('sessions') or [] if not s.get('stale')]
@@ -76,6 +76,8 @@ def pick(machines, sm, now=None, held=lambda m, sid: False, sub_notify=False):
     # nothing that can be answered now waits, and then only before the plain pace.
     quiet_sub = lambda s: bool(s.get('started_by') == 'chat' or (s.get('parent') and s.get('started_by') != 'you'))
     need, off = [(m, s) for m, s in every if (sub_notify or not quiet_sub(s)) and (_waiting(s) or held(m['name'], s.get('sid')))], None
+    if counts is not None:
+        counts['needs_you'] = len(need)
     if need:
         # the person's own chats first: a sent task leads the line only when nothing of theirs waits
         m, s = max(need, key=lambda x: (x[0].get('online') is not False, not x[1].get('sent'), x[1].get('active') or 0))

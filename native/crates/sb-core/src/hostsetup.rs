@@ -825,6 +825,17 @@ impl Choices {
         }
     }
 
+    /// A confirmed undo changes this row's starting point. Keep unrelated, unsaved choices.
+    pub fn restored(&mut self, key: &str, on: bool) {
+        if let Some(row) = self.rows.iter_mut().find(|o| o.key == key) {
+            row.on = on;
+            self.saved.retain(|k| k != key);
+            if on {
+                self.saved.push(key.to_string());
+            }
+        }
+    }
+
     pub fn all_off(&mut self) {
         self.rows.iter_mut().for_each(|o| o.on = false);
     }
@@ -1388,6 +1399,16 @@ mod tests {
         assert_eq!(c.body(), serde_json::json!({}));
         c.all_off();
         assert_eq!(c.body(), serde_json::json!({"notifications": false}));
+    }
+
+    #[test]
+    fn undo_does_not_clear_an_unrelated_pick() {
+        let mut c = Choices::new(offered(&["notifications"]), false);
+        c.toggle("ai_chat_names");
+        c.restored("notifications", false);
+        assert_eq!(c.body(), serde_json::json!({"ai_chat_names": true}));
+        c.toggle("notifications");
+        assert!(c.changed("notifications"));
     }
 
     #[test]

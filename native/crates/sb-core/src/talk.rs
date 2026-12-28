@@ -379,6 +379,8 @@ pub struct ApiRequest {
     pub more: Option<bool>,
     #[serde(default, deserialize_with = "lenient_vec")]
     pub questions: Vec<crate::request::ApiAsked>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub review: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

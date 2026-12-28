@@ -3,7 +3,10 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
+server_dir = Path(__file__).resolve().parents[1] / 'server'
+if not all((server_dir / name).is_file() for name in ('phones.py', 'nodes.py', 'fleet.py')):
+    raise unittest.SkipTest('Server sources are missing')
+sys.path.insert(0, str(server_dir))
 import phones
 
 
@@ -15,6 +18,15 @@ class Everyday(unittest.TestCase):
         result = names.named(dict(devices=rows))
         self.assertEqual([r['name'] for r in result['devices']], ['Phone (2)', 'Phone'])
         self.assertEqual(result['devices'][0]['given'], 'Phone')
+
+    def test_devices_use_current_computer_names_and_keep_the_editable_name(self):
+        app = SimpleNamespace(_load_json=lambda _: {}, fleet=SimpleNamespace(machines={'desk': {'label': 'Work'}}))
+        rows = [dict(id='a', kind='phone', name='Work'), dict(id='b', kind='computer', machine='desk', name='Old'),
+                dict(id='c', kind='computer', name='work')]
+        result = phones.Phones(app, ValueError).named(dict(devices=rows))['devices']
+        self.assertEqual([r['name'] for r in result], ['Work (3)', 'Work', 'work (2)'])
+        self.assertEqual(result[0]['given'], 'Work')
+        self.assertEqual(rows[1]['name'], 'Old')
 
     def test_manual_kind_survives_poll(self):
         import fleet
@@ -35,7 +47,8 @@ class Everyday(unittest.TestCase):
         app = SimpleNamespace(_load_json=lambda _: dict(state), _save_json=lambda _, d: state.update(d), prefs_lock=Lock())
         names = phones.Phones(app, ValueError)
         device = dict(id='abcdefgh', kind='phone', name='Tablet')
-        with patch.object(phones.nodes_mod, 'devices', return_value=dict(devices=[device])):
+        with patch.object(phones.nodes_mod, 'devices', return_value=dict(devices=[device])), \
+                patch.object(phones.nodes_mod, 'device_rename'):
             names.rename(dict(rename=device['id'], name='Study'))
             self.assertEqual(names.listed(), {'abcdefgh': 'Study'})
             with self.assertRaises(ValueError):

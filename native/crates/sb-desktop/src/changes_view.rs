@@ -102,6 +102,7 @@ pub struct View {
     lines: UniformListScrollHandle,
     /// The form to open a pull request was on screen when this was drawn last.
     formed: bool,
+    watch_busy: bool,
     _line: Subscription,
 }
 
@@ -127,6 +128,7 @@ impl View {
             files: UniformListScrollHandle::new(),
             lines: UniformListScrollHandle::new(),
             formed: false,
+            watch_busy: false,
             _line,
         };
         v.refresh(cx);
@@ -145,8 +147,41 @@ impl View {
     pub fn follow(&mut self, key: &str, cx: &mut Context<Self>) {
         if self.key != key {
             self.key = key.to_string();
+            self.watch_busy = false;
             self.refresh(cx);
         }
+    }
+
+    fn watch_action(&mut self, body: serde_json::Value, cx: &mut Context<Self>) {
+        if self.watch_busy {
+            return;
+        }
+        self.watch_busy = true;
+        cx.notify();
+        let core = self.app.read(cx).core.clone();
+        let key = self.key.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { core.watch_pull(&body) }).await;
+            let _ = this.update(cx, |v, cx| {
+                if v.key == key {
+                    v.watch_busy = false;
+                    match result {
+                        Ok(()) => {
+                            v.error = None;
+                            if v.uncommitted {
+                                v.line.update(cx, |l, cx| l.refresh_pull(cx));
+                            }
+                            v.refresh(cx);
+                        }
+                        Err(e) => {
+                            v.error = Some(e.to_string());
+                            cx.notify();
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -406,6 +441,51 @@ impl View {
         d = d.child(ui::line(title).max_w(px(520.)).text_color(t.ink));
         for (w, c) in pr.words() {
             d = d.child(ui::state_pill(t, w, tone(t, c)));
+        }
+        if let Some(p) = known.filter(|p| p.watch_status.is_some() && full.is_some())
+            && let Some((machine, sid)) = self.ids()
+        {
+            let action = if p.watching { "stop" } else { "watch" };
+            let body = serde_json::json!({"machine":machine,"sid":sid,"url":pr.url,"watch_action":action});
+            let status = p.watch_status.as_deref().unwrap_or_default();
+            d = d.child(ui::wrap(format!(
+                "{} · {} · {} · {status}",
+                p.github.as_deref().unwrap_or_default(),
+                p.branch.as_deref().unwrap_or_default(),
+                self.key
+            )));
+            if p.watching || (status.is_empty() && pr.state == "open") {
+                let req = body.clone();
+                d = d.child(
+                    ui::line_btn(t, "pr-watch", 32.)
+                        .child(if p.watching { "Stop watching" } else { "Watch" })
+                        .when(self.watch_busy, |b| b.opacity(ui::OFF))
+                        .when(!self.watch_busy, |b| {
+                            b.on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.watch_action(req.clone(), cx)))
+                        }),
+                );
+            }
+            let mut events =
+                div().id("watch-events").flex().flex_col().gap(px(6.)).w_full().max_h(px(140.)).overflow_y_scroll();
+            for event in &p.watch_events {
+                events = events.child(ui::wrap(format!("{} · {} {}", event.label, event.result, event.preview)));
+                if !event.preview.is_empty() {
+                    let mut req = body.clone();
+                    req["watch_action"] = "fix".into();
+                    req["event"] = event.id.clone().into();
+                    events = events.child(
+                        ui::line_btn(t, SharedString::from(format!("fix-{}", event.id)), 32.)
+                            .child("Start fix")
+                            .when(self.watch_busy, |b| b.opacity(ui::OFF))
+                            .when(!self.watch_busy, |b| {
+                                b.on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.watch_action(req.clone(), cx)))
+                            }),
+                    );
+                }
+            }
+            if !p.watch_events.is_empty() {
+                d = d.child(events);
+            }
         }
         if pr.state == "open" {
             for (i, c) in

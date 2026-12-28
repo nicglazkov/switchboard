@@ -4886,10 +4886,10 @@ def agy_gate_on():
 
 
 def gate_knows(version):
-    return tuple(int(x) for x in (version or '0').split('.')) >= GATE_CLAUDE
+    return bool(re.fullmatch(r'\d+(\.\d+)+', version or '')) and tuple(int(x) for x in version.split('.')) >= GATE_CLAUDE
 
 
-def _gate_version(tp):
+def _gate_version(tp, installed=True):
     """The Claude Code a chat runs, as its transcript says (it may be older than the one installed now)."""
     for line in reversed(_tail_lines(tp)[1] if tp else []):
         if b'"version"' in line:
@@ -4897,9 +4897,9 @@ def _gate_version(tp):
                 d = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(d, dict) and isinstance(d.get('version'), str) and _ver(d['version']):
-                return _ver(d['version'])
-    return claude_version()
+            if isinstance(d, dict) and 'version' in d:
+                return d['version'] if isinstance(d['version'], str) else None
+    return claude_version() if installed else None
 
 
 def _own_dir(d):
@@ -5224,6 +5224,12 @@ def gate_open(inp, now, agents):
     digest = gate_digest(tool, ti)
     rec = dict(card, v=1, id=f'q-{os.urandom(16).hex()}', sid=sid, agent=AGENT_CLAUDE, tool=tool, asked=now,
                expires=now + GATE_HOLD, pid=os.getpid(), digest=digest, tp=tp, had=sorted(_gate_results(tp, digest)))
+    cwd = inp.get('cwd')
+    if (tool == 'Bash' and isinstance(cwd, str) and os.path.isabs(cwd) and cwd.isprintable()
+            and set(ti) <= {'command', 'description', 'timeout'} and isinstance(ti.get('command'), str)
+            and ti['command'].isprintable() and ti['command'] == card.get('line') and ti['command']
+            and not any(card.get(k) for k in ('more', 'hidden', 'cut'))):
+        rec['review_folder'] = cwd
     why = gate_write(rec)
     if not why:
         return rec
@@ -5285,7 +5291,21 @@ def gate_hook(inp, clock=time.time, sleep=time.sleep, agents=None, ping=None):
             ans_p, took_p = _gate_file(qid, '.answer'), _gate_file(qid, '.taken')
             if _gate_file(qid, '.closed').exists():
                 return None
-            if ans_p.exists():
+            # The terminal may have answered during the very same tick.
+            answering = ans_p.exists()
+            if (not IS_WIN and os.getppid() != parent) or (claude and not _pid_alive(claude)):
+                why = 'ended'
+                return None
+            n = size()
+            if n != seen or answering:
+                seen = n
+                if _gate_results(tp, rec['digest']) - set(rec['had']):
+                    why = 'terminal'
+                    return None
+            if answering:
+                if not claude_gate_on():
+                    why = 'off'
+                    return None
                 ans = _gate_get(ans_p)
                 at = ans.get('at')
                 if not isinstance(at, (int, float)) or not -GATE_FRESH <= clock() - at <= GATE_FRESH:
@@ -5305,15 +5325,6 @@ def gate_hook(inp, clock=time.time, sleep=time.sleep, agents=None, ping=None):
                         return None
                     log(f'{qid} answered: {ans["choice"]}')
                     return out
-            if (not IS_WIN and os.getppid() != parent) or (claude and not _pid_alive(claude)):
-                why = 'ended'
-                return None
-            n = size()
-            if n != seen:
-                seen = n
-                if _gate_results(tp, rec['digest']) - set(rec['had']):
-                    why = 'terminal'
-                    return None
             if clock() >= look:
                 says = gate_waiting(rec['sid'], agents())
                 if says or (shown and says is None):  # (it could not be asked: that changes nothing)
@@ -5386,15 +5397,25 @@ def gate_moved(inp):
             gate_close(rec, 'moved on')
 
 
+def review_scope(rec):
+    cwd = rec.get('review_folder')
+    if not cwd or rec.get('tool') != 'Bash' or rec.get('choices') != ['allow', 'deny']:
+        return None
+    return gate_digest('Bash', [cwd, rec['digest'], rec['line']])
+
+
 def gate_short(rec):
     """A request as the list has it. A yes is offered only where the line is all there is to read."""
     out = {k: rec[k] for k in ('id', 'kind', 'tool', 'title', 'line', 'more', 'hidden', 'cut', 'choices', 'asked', 'expires') if k in rec}
+    scope = review_scope(rec)
+    if scope:
+        out.update(review=scope, folder=rec['review_folder'])
     if rec.get('more') or rec.get('hidden'):
         out['choices'] = [c for c in rec['choices'] if c not in ('allow', 'approve')]
     return out
 
 
-def gate_row(a, opens):
+def gate_row(a, opens, tp=None):
     """What a chat's row says: {asks: [short form]}, or {asks_why} when it waits on something only its terminal can
     answer ('terminal': it is someone's own; 'off': not turned on here; 'unshown': it could not be written down; 'prompt': this kind
     of prompt), or nothing."""
@@ -5404,10 +5425,15 @@ def gate_row(a, opens):
         return {}
     if a.get('kind') == 'interactive' or not claude_gate_on():
         return {'asks_why': 'terminal' if a.get('kind') == 'interactive' else 'off'}
+    if tp:
+        version = _gate_version(tp, installed=False)
+        if version is not None and not gate_knows(version):
+            return {'asks_why': 'version'}
     return {'asks_why': 'unshown' if a.get('sessionId') and _jdict(_gate_unshown(a['sessionId'])).get('why') else 'prompt'}
 
 
-GATE_WHY = {'terminal': 'This chat is open in a terminal on that computer. Answer it there.',
+GATE_WHY = {'version': "This chat's Claude Code is older than 2.1.358. Answer in the terminal.",
+            'terminal': 'This chat is open in a terminal on that computer. Answer it there.',
             'off': "Answering Claude's questions is off for that computer. Use the chat's terminal, or turn it on in the desktop app: "
                    'Settings, Computers, that computer.',
             'prompt': "This can only be answered in the chat's terminal."}
@@ -5468,6 +5494,8 @@ def gate_answer(rec, req, now, agents, wait=None):
         raise RpcError('Open the Codex terminal to answer this request.')
     if req.get('id') != rec.get('id') or req.get('sid') != rec.get('sid'):
         raise RpcError(GATE_GONE)
+    if 'review' in req and (not req['review'] or req['review'] != review_scope(rec)):
+        raise RpcError('The command changed. Review it again.')
     qid, want, acp = rec['id'], gate_choice(rec, req), acp_known(rec.get('agent'))
     if acp and want.get('message'):
         raise ValueError(acp_who(rec['agent']).words("Antigravity can't take a message with a no. Say no, then send the message in the chat."))
@@ -9754,7 +9782,7 @@ def _list_sessions(now, agents, replaced_out, procs, skip, at):
         if a.get('state') == 'blocked' or a.get('status') == 'waiting':
             s.update(job_needs(a.get('id')))
             try:  # a prompt that can be answered from here, or why not (gate_row)
-                s.update(gate_row(a, gate_opens(now, sid)))
+                s.update(gate_row(a, gate_opens(now, sid), f))
             except Exception:
                 log(f'asks failed: {traceback.format_exc(limit=2)}')
             try:
@@ -13542,7 +13570,11 @@ def launch_queue(runner=None, find_url=None, make_handoff=None, now=None, live=N
                 _jput(rp, {'state': 'running', 'started': t})
                 unclaim()  # only now: a launcher that dies before this line leaves the claim for the next one to answer
                 th = threading.Thread(target=work, args=(job, rp, t, jp), name=f'job-{job["id"]}', daemon=True)
-                th.start()
+                try:
+                    th.start()
+                except RuntimeError:
+                    failed(jp.stem, "The helper couldn't start another worker. Try again.")
+                    continue
                 global _last_launch
                 _last_launch = time.monotonic()
                 running.append(th)
@@ -16667,8 +16699,9 @@ def upload_name(name):
         stem, ext = base, ''
     clean = lambda t: re.sub(r'-{2,}', '-', re.sub(r'[^\w.-]+', '-', t, flags=re.ASCII)).strip('.-')
     stem, ext = clean(stem.replace(' ', '-'))[:64] or 'file', clean(ext)[:10].lower()
-    if stem.split('.')[0].upper() in RESERVED_NAMES:
-        stem = f'{stem}-file'
+    first, sep, rest = stem.partition('.')
+    if first.upper() in RESERVED_NAMES:
+        stem = f'{first}-file{sep}{rest}'
     return f'{stem}.{ext}' if ext else stem
 
 
@@ -16893,7 +16926,12 @@ def rpc_upload(req, now=None):
         except FileExistsError:
             n += 1
             dest = day / (f'{stem}-{n}.{ext}' if ext else f'{stem}-{n}')
-    os.replace(part, dest)
+    try:
+        os.replace(part, dest)
+    except OSError:
+        # Release our empty reservation so a retry can use the original name.
+        dest.unlink(missing_ok=True)
+        raise
     return {'ok': True, 'path': str(dest), 'name': dest.name, 'size': have}
 
 
@@ -19908,7 +19946,7 @@ def lib_index():
     return d if d and ok(d) else {'tools': {}}
 
 
-def _lib_change(change):
+def _lib_change(change, rollback=None):
     """Run change(the tools in the index) on a fresh read and save it, one change at a time: two tools that install
     at the same moment are both in it after."""
     p = lib_root() / 'index.json'
@@ -19917,8 +19955,13 @@ def _lib_change(change):
         idx = _jsafe(p, lambda d: isinstance(d.get('tools'), dict))  # a damaged one goes back to its last good copy
         if _unopened(p):
             raise ValueError("The list of installed tools on that computer can't be read, so nothing was changed.")
-        change(idx.setdefault('tools', {}))
-        _jput(p, idx, keep=True)
+        try:
+            change(idx.setdefault('tools', {}))
+            _jput(p, idx, keep=True)
+        except Exception:
+            if rollback:
+                rollback()  # still under the index lock
+            raise
 
 
 def tool_dir(tool, idx=None):
@@ -20330,11 +20373,22 @@ def library_put(req, get_agents=None):
     one = os.urandom(4).hex()
     tmp, old = base / f'.{v}.{one}.tmp', base / f'.{v}.{one}.old'
 
+    moved = installed = False
+
+    def undo():
+        if installed:
+            os.replace(dest, tmp)
+        if moved:
+            os.replace(old, dest)
+
     def install_it(tools):  # the folder and the index change together: nothing removes a version in between
+        nonlocal moved, installed
         base.mkdir(parents=True, exist_ok=True)
         if dest.exists():
             os.replace(dest, old)
+            moved = True
         os.replace(tmp, dest)
+        installed = True
         rec = rec_of(tools)
         rec['current'] = v
         rec['versions'] = {k: s for k, s in (rec.get('versions') or {}).items() if (base / k).is_dir()}
@@ -20343,10 +20397,10 @@ def library_put(req, get_agents=None):
     try:
         info = extract_bundle(blob, tmp, tool)
         wrap_mcp(tmp, tool, info['secrets'])
-        _lib_change(install_it)
+        _lib_change(install_it, undo)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-        shutil.rmtree(old, ignore_errors=True)
+    shutil.rmtree(old, ignore_errors=True)
     try:
         _prune_unused([tool], get_agents or (lambda: []))
     except Exception:
@@ -23532,10 +23586,17 @@ def _codex_gone(sid, tp):
             return False
         run, ended = entry
         rec = codex_run_get(run)
-        ext = _codex_ext_path(sid)
+        # Only a definite absence rules out a terminal reopening this chat.
+        # Path.exists() can also return False on permission errors.
+        try:
+            _codex_ext_path(sid).lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            return False
         return bool(rec and rec.get('sid') == sid and rec.get('status') == 'stopped'
                     and rec.get('ended') and rec.get('stopped_at') == ended
-                    and os.path.getmtime(tp) <= ended and not ext.exists()
+                    and os.path.getmtime(tp) <= ended
                     and index['stamp'] == _codex_stamp())
     except (OSError, ValueError, TypeError, AttributeError, KeyError):
         return False
@@ -23753,6 +23814,16 @@ def _win_codex_accept(listener, viewer):
         threading.Thread(target=viewer, args=(conn,), daemon=True).start()
 
 
+def _win_codex_input(writer, data):
+    # A pipe can accept just part of a paste. Keep the viewer lock until the whole frame is sent.
+    remaining = memoryview(data)
+    while remaining:
+        sent = os.write(writer, remaining)
+        if sent <= 0:
+            raise BrokenPipeError()
+        remaining = remaining[sent:]
+
+
 def _win_codex_host(run):
     from multiprocessing.connection import Listener
     rec = codex_run_get(run)
@@ -23787,7 +23858,7 @@ def _win_codex_host(run):
                             resize(int.from_bytes(msg[1:3], 'little'), int.from_bytes(msg[3:], 'little'))
                         elif msg[:1] == b'I':
                             with writing:
-                                os.write(writer, msg[1:])
+                                _win_codex_input(writer, msg[1:])
                 except (EOFError, OSError):
                     pass
                 finally:
@@ -23802,6 +23873,13 @@ def _win_codex_host(run):
     except Exception:
         codex_run_update(run, {'ended': time.time(), 'status': 'stopped', 'error': WIN_CODEX_FAILED})
         return 2
+
+
+def _win_console_input(chunks):
+    """ReadConsoleW can split a UTF-16 surrogate pair between reads."""
+    import codecs
+    for text in codecs.iterdecode(chunks, 'utf-16-le', errors='replace'):
+        yield text.encode('utf-8')
 
 
 def _win_codex_attach(rec):
@@ -23827,12 +23905,16 @@ def _win_codex_attach(rec):
                 modes.append((handle, old.value))
             sending = threading.Lock()
 
-            def keys():
+            def chunks():
                 buf, n = c.create_unicode_buffer(4096), w.DWORD()
+                while k.ReadConsoleW(modes[0][0], buf, 4096, c.byref(n), None) and n.value:
+                    yield c.string_at(buf, 2 * n.value)
+
+            def keys():
                 try:
-                    while k.ReadConsoleW(modes[0][0], buf, 4096, c.byref(n), None) and n.value:
+                    for data in _win_console_input(chunks()):
                         with sending:
-                            conn.send_bytes(b'I' + buf[:n.value].encode('utf-8', 'replace'))
+                            conn.send_bytes(b'I' + data)
                 except (EOFError, OSError, ValueError):
                     pass
 
@@ -31193,8 +31275,11 @@ def codex_managed_policy(roots=None):
     for d in dirs:
         try:
             for name in ('com.openai.codex.plist', 'com.openai.codex-cli.plist'):
-                if (d / name).exists():
-                    return True
+                try:
+                    (d / name).stat()
+                except FileNotFoundError:
+                    continue
+                return True
         except OSError:
             return True
     return False
@@ -31995,7 +32080,7 @@ def codex_prune(now):
 CODEX_RAN_MAX = 5000
 
 
-def codex_find(sid, now=None):
+def codex_find(sid, now=None, *, runs_by_sid=None):
     """The newest run of a Codex chat, or its record from the hooks when it has none or is open in the user's own terminal
     since; None when it is not a Codex chat here."""
     if not (isinstance(sid, str) and SID_RE.fullmatch(sid)):
@@ -32006,7 +32091,10 @@ def codex_find(sid, now=None):
             return dict(r, sid=sid, unsent=True)
         if r:  # it has its own id by now: that chat, also when the run went on to another one
             sid = r.get('first_sid') or r['sid']
-    runs = [r for r in codex_runs() if r.get('sid') == sid]
+    if runs_by_sid is None:
+        runs = [r for r in codex_runs() if r.get('sid') == sid]
+    else:
+        runs = runs_by_sid.get(sid, ())
     d = _jget(_codex_ext_path(sid))
     d = dict(d, ext=True) if isinstance(d, dict) and d.get('sid') == sid else None
     if not runs:
@@ -32061,6 +32149,8 @@ def rpc_codex(verb, req, now, rec, alive=None, runner=None):
     if verb in ('stop', 'dismiss', 'resume', 'fresh', 'compact') or (verb == 'handoff' and req.get('close') is True):
         sure_codex(alive)
     running = not rec.get('ext') and codex_running(rec, alive)
+    if verb == 'resume' and running and req.get('relaunch') and req.get('prompt') and codex_status_now(rec) == 'waiting':
+        raise ValueError('Open Terminal and answer the current Codex question there. Nothing was sent.')
     if verb == 'resume' and rec.get('unsent') and (not running or req.get('relaunch') or req.get('fork')):
         if rec.get('unclear'):
             raise ValueError("Switchboard doesn't know this chat's id, so it can't open it again. Use codex resume in a terminal on that computer.")
@@ -32501,9 +32591,13 @@ class AcpAdapter(AgentAdapter):
     def features(self):
         who = ACP_AGENTS.get(self.name)
         caps = ['start', 'resume', 'stop', 'dismiss', 'rename', 'busy', 'transcript', 'browse', 'relaunch', 'continue', 'say', 'interrupt']
-        if who is None or type(who).pick is not AcpAgent.pick:
+        if who is None:
+            return ()
+        if type(who).pick is not AcpAgent.pick:
             caps.append('model_once')
-        if who is None or bool(who.answers):
+        else:
+            caps.remove('relaunch')  # ACP relaunch changes the model or effort.
+        if who.answers:
             caps.append('answer')
         return tuple(caps)
 
@@ -34668,7 +34762,7 @@ HANDOVER_LOGIN_RE = re.compile(
 )
 
 
-def _handover_first_reply_unauth(r):
+def _handover_first_reply_unauth(r, runs_by_sid=None):
     """True when a chat created by a switch failed to sign in on its very first reply (#664)."""
     if not isinstance(r, dict) or not isinstance(r.get('sid'), str):
         return False
@@ -34677,7 +34771,7 @@ def _handover_first_reply_unauth(r):
         for k in ('error', 'refused'):
             if isinstance(r.get(k), str) and HANDOVER_LOGIN_RE.search(r[k]):
                 return True
-        rec = codex_find(r['sid']) or {}
+        rec = codex_find(r['sid'], runs_by_sid=runs_by_sid) or {}
         tp = rec.get('transcript')
         if not tp:
             return False
@@ -34700,7 +34794,13 @@ def _handover_first_reply_unauth(r):
                 if isinstance(txt, str) and txt.strip():
                     replies.append(txt)
             elif d.get('type') == 'response_item' and p.get('type') == 'message' and p.get('role') == 'assistant':
-                txt = ' '.join(b.get('text', '') for b in (p.get('content') or []) if isinstance(b, dict))
+                content = p.get('content')
+                if not isinstance(content, list):
+                    return False
+                texts = [b.get('text', '') for b in content if isinstance(b, dict)]
+                if not all(isinstance(t, str) for t in texts):
+                    return False
+                txt = ' '.join(texts)
                 if txt.strip():
                     replies.append(txt)
             elif d.get('type') == 'response_item' and p.get('type') == 'function_call':
@@ -34732,7 +34832,10 @@ def _handover_first_reply_unauth(r):
         if isinstance(content, list):
             if any(isinstance(b, dict) and b.get('type') == 'tool_use' for b in content):
                 return False
-            txt = ' '.join(b.get('text', '') for b in content if isinstance(b, dict) and b.get('type') == 'text')
+            texts = [b.get('text', '') for b in content if isinstance(b, dict) and b.get('type') == 'text']
+            if not all(isinstance(t, str) for t in texts):
+                return False
+            txt = ' '.join(texts)
         elif isinstance(content, str):
             txt = content
         else:
@@ -34751,10 +34854,17 @@ def handover_rows(rows):
         to = _handover_to(i)[0]
         if to and i.get('from'):
             came[to] = i['from']
+    runs_by_sid = None
     for r in rows:
         if r.get('sid') in came:
             r['handover_of'] = came[r['sid']]
-            if _handover_first_reply_unauth(r):
+            if r.get('agent') == AGENT_CODEX and runs_by_sid is None:
+                # One directory scan per list, even after many switches.
+                runs_by_sid = {}
+                for run in codex_runs():
+                    if isinstance(run.get('sid'), str):
+                        runs_by_sid.setdefault(run['sid'], []).append(run)
+            if _handover_first_reply_unauth(r, runs_by_sid):
                 r['handover_login_failed'] = came[r['sid']]
 
 
@@ -36005,6 +36115,41 @@ def pull_request(req, own):
     return out
 
 
+WATCH_PAGES = 10
+
+
+def _watch_events(repo, number, head, until):
+    """Only typed identifiers leave the computer. Never forward remote text."""
+    if not re.fullmatch('[0-9a-f]{40}', head or ''):
+        raise GhError('error', 'Missing revision.')
+    events = []
+    for kind, path in [('check', f'commits/{head}/check-runs'), ('review', f'pulls/{number}/comments'),
+                       ('comment', f'issues/{number}/comments'), ('decision', f'pulls/{number}/reviews')]:
+        page = 1
+        while True:
+            data = _gh(['api', '--hostname=github.com', f'repos/{repo}/{path}?per_page=100&page={page}'], until)
+            rows = (data.get('check_runs') if isinstance(data, dict) else None) if kind == 'check' else data
+            if not isinstance(rows, list):
+                raise GhError('error', 'Missing events.')
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                if kind == 'check' and row.get('conclusion') not in ('failure', 'timed_out', 'action_required'):
+                    continue
+                if kind == 'decision' and row.get('state') != 'CHANGES_REQUESTED':
+                    continue
+                if kind in ('review', 'decision') and row.get('commit_id') != head:
+                    continue
+                if type(row.get('id')) is int:
+                    events.append(f"{kind}-{row['id']}")
+            if len(rows) < 100:
+                break
+            if page >= WATCH_PAGES:
+                raise GhError('error', 'Too many pull request events.')
+            page += 1
+    return dict(head=head, events=sorted(set(events)))
+
+
 def pull_request_again(req, own):
     """A known pull request, asked of GitHub by its number. The chat's folder isn't opened: nobody is looking at it."""
     repo, number = req.get('github'), req.get('number')
@@ -36012,7 +36157,10 @@ def pull_request_again(req, own):
         raise ValueError('bad pull request')
     out, until = {'ok': True, 'sid': req.get('sid'), 'gh': 'ok', 'pr': None}, time.monotonic() + GH_S
     try:
-        out['pr'] = _pr_view(_gh(['pr', 'view', str(number), '-R', f'github.com/{repo}', f'--json={PR_FIELDS}'], until))
+        data = _gh(['pr', 'view', str(number), '-R', f'github.com/{repo}', f'--json={PR_FIELDS}'], until)
+        out['pr'] = _pr_view(data)
+        if req.get('watch') is True and data.get('state') == 'OPEN':
+            out['watch'] = _watch_events(repo, number, data.get('headRefOid'), until)
         if out['pr']:
             out['pr']['checks'] = _pr_checks_of(repo, number, until)
     except GhError as e:

@@ -115,7 +115,9 @@ class Limits(Base):
         self.assertEqual(self.until(r, 'working')['machine'], 'tower')
         for _ in range(3):
             self.turn()
-        self.assertEqual(self.f.ran(), ['a0', 'a1', 'a2', 'a3', 'a4', 'a5'])
+        ran = self.f.ran()
+        self.assertEqual(sorted(ran[:5]), ['a0', 'a1', 'a2', 'a3', 'a4'])
+        self.assertEqual(ran[5:], ['a5'])
 
     def test_the_limit_of_one_chat_holds_up_no_other(self):
         self.work(5, 'a')

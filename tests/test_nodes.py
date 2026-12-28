@@ -557,17 +557,35 @@ class ControlProxyTest(unittest.TestCase):
 
         def fake(method, path, *a, **kw):
             if path == '/devices':
-                return dict(real(method, path, *a, **kw), claimed={'restored': 1700000000, 'line': 'Another computer was made home and cannot be reached.'})
+                return dict(real(method, path, *a, **kw), claimed={'pair': 'current', 'restored': 1700000000, 'line': 'Another computer was made home and cannot be reached.'})
+            if path == '/home/stay-checked':
+                self.assertEqual(a[0], {'pair': 'current'})
+                return {'ok': True, 'epoch': 6}
             if path == '/home/stay':
                 stayed.append(1)
                 return {'ok': True, 'epoch': 5}
             return real(method, path, *a, **kw)
         with mock.patch.object(nodes, 'control_call', fake):
-            got = self.app.get('/api/keys/devices')
-            self.assertEqual(got['claimed']['line'], 'Another computer was made home and cannot be reached.')
+            with mock.patch.object(nodes, 'own_machine', return_value='personal'):
+                got = self.app.get('/api/keys/devices')
+            self.assertEqual(got['claimed']['line'], 'Connected to personal. Another computer was made home and cannot be reached.')
+            pair = got['claimed']['pair']
+            self.assertEqual(self.app.post('/api/keys/devices', {'stay_for': pair})['epoch'], 6)
+            for invalid in (None, '', True, 'x' * 513):
+                with self.assertRaises(server.HttpError):
+                    self.app.post('/api/keys/devices', {'stay_for': invalid})
             res = self.app.post('/api/keys/devices', {'stay': True})
             self.assertEqual(res, {'ok': True, 'epoch': 5})
         self.assertEqual(len(stayed), 1)
+        with mock.patch.object(nodes, 'control_call', return_value={}) as call, self.assertRaises(server.HttpError) as err:
+            self.app.post('/api/keys/devices', {'stay_for': 'old'})
+        self.assertEqual(err.exception.code, 409)
+        call.assert_called_once_with('POST', '/home/stay-checked', {'pair': 'old'}, timeout=30, control=None)
+        with mock.patch.object(nodes, 'control_call', side_effect=nodes.Refused('The home computers changed.')) as call, \
+                self.assertRaises(server.HttpError) as err:
+            self.app.post('/api/keys/devices', {'stay_for': 'stale'})
+        self.assertEqual(err.exception.code, 409)
+        self.assertIn('home computers changed', str(err.exception))
 
     def test_a_device_the_node_refuses_to_remove_keeps_its_computer(self):
         f = self.app.fleet

@@ -333,6 +333,19 @@ impl Line {
         cx.notify();
     }
 
+    /// Asks GitHub again for the current branch's pull request without replacing the full file list.
+    pub fn refresh_pull(&mut self, cx: &mut Context<Self>) {
+        let of = self.seen.pull_of.clone().or_else(|| {
+            self.seen
+                .list
+                .as_ref()
+                .and_then(|c| c.branch.clone().filter(|_| c.repo).map(|b| (b, c.head.clone().unwrap_or_default())))
+        });
+        if let Some(of) = of {
+            self.load_pull(of, true, cx);
+        }
+    }
+
     fn git<'a>(&self, cx: &'a App) -> Option<&'a Git> {
         self.session(cx)?.git.as_ref()
     }

@@ -3,6 +3,8 @@ and what keeps two chats from working in one folder. The agents are stand-ins, a
 import json, os, re, sys, time, unittest
 from pathlib import Path
 from unittest import mock
+if not (Path(__file__).resolve().parents[1] / 'agent' / 'sb.py').is_file():
+    raise unittest.SkipTest('Helper source is missing')
 from tests import test_copilot
 from tests.helpers import assistant, until, user, write_transcript
 from tests.test_acp_chats import ChatBase
@@ -487,6 +489,20 @@ class ClaudeTest(Old, Chats):
         self.assertTrue(self.files(), 'a chat that just started may have no file yet')
         self.sb.handover_tidy(NOW + 90 * 86400)
         self.assertEqual(self.files(), [])
+
+    def test_one_bad_transcript_does_not_hide_later_switches(self):
+        p = Path(self.claude_chat())
+        p.write_text(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': None}]}}))
+        bad, good = self.root / 'bad.jsonl', self.root / 'good.jsonl'
+        bad.write_text(json.dumps({'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant', 'content': 1}}))
+        good.write_text(json.dumps({'type': 'event_msg', 'payload': {'type': 'error', 'message': '401 Unauthorized'}}))
+        runs = [{'sid': SID_X, 'transcript': bad}, {'sid': NEW, 'transcript': good}]
+        rows = [{'sid': SID}, {'sid': SID_X, 'agent': 'codex'}, {'sid': NEW, 'agent': 'codex'}]
+        links = [{'to': row['sid'], 'from': 'old'} for row in rows]
+        with mock.patch.object(self.sb, '_handover_all', return_value=links), mock.patch.object(self.sb, 'codex_runs', return_value=runs) as scan:
+            self.sb.handover_rows(rows)
+        scan.assert_called_once_with()
+        self.assertEqual([row.get('handover_login_failed') for row in rows], [None, None, 'old'])
 
     def test_first_reply_not_logged_in_offers_original_chat(self):
         p = self.claude_chat()

@@ -8,6 +8,7 @@ use tokio::io::{AsyncReadExt, DuplexStream};
 /// A lab: a home that can be switched off, and computers that answer for their own chats as the real ones do.
 struct Lab {
     up: AtomicBool,
+    removed: AtomicBool,
     roster: Mutex<Option<Arc<Roster>>>,
     /// What each computer does when asked: Ok(its board), or the error opening a stream to it gives.
     computers: Mutex<HashMap<String, Result<Value, io::ErrorKind>>>,
@@ -62,6 +63,10 @@ async fn computer(asked: Asked, wait: Option<Duration>, machine: String, board: 
 }
 
 impl Backend for Lab {
+    fn removed(&self) -> bool {
+        self.removed.load(Ordering::Relaxed)
+    }
+
     fn home_up(&self) -> bool {
         self.up.load(Ordering::Relaxed)
     }
@@ -95,6 +100,15 @@ impl Backend for Lab {
         Box::pin(async move {
             let board = self.computers.lock().unwrap().get(&machine).cloned();
             match board {
+                Some(Ok(Value::Null)) => {
+                    // An open stream whose peer never takes the handshake.
+                    let (near, far) = tokio::io::duplex(1);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(120)).await;
+                        drop(far);
+                    });
+                    Ok(Box::new(near) as Io)
+                }
                 Some(Ok(board)) => {
                     let (near, far) = tokio::io::duplex(64 * 1024);
                     let wait = self.slow.lock().unwrap().get(&machine).copied();
@@ -188,6 +202,7 @@ fn lab_settling(settle: Duration) -> (Arc<Lab>, Arc<StandIn>) {
     ]);
     let lab = Arc::new(Lab {
         up: AtomicBool::new(true),
+        removed: AtomicBool::new(false),
         roster: Mutex::new(Some(Arc::new(signed))),
         computers: Mutex::new(computers),
         slow: Mutex::default(),
@@ -372,6 +387,58 @@ async fn away_the_board_is_what_the_other_computers_say_and_who_is_missing_has_a
         json!(["Mini needs an update before it can answer while the home computer is away."])
     );
     assert_eq!(v["summary"]["sessions"], 0);
+}
+
+#[tokio::test]
+async fn a_cached_board_cannot_route_actions_after_the_roster_goes_away() {
+    let (lab, s) = lab();
+    go_away(&lab, &s).await;
+    s.merged(true).await;
+    lab.asked.lock().unwrap().clear();
+    *lab.roster.lock().unwrap() = None;
+    let action = json!({"machine":"tower", "sid":"tow-1", "verb":"stop"});
+    assert_eq!(s.action(&action).await.0, 404);
+    assert!(lab.asked.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn removal_ends_away_service_without_waiting_for_home() {
+    let (lab, s) = lab();
+    go_away(&lab, &s).await;
+    lab.removed.store(true, Ordering::Relaxed);
+    until("offline service stopped", || s.away_since().is_none()).await;
+    assert_eq!(*lab.changes.lock().unwrap(), vec![true, false]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_terminal_handshake_obeys_the_write_deadline() {
+    let (lab, s) = lab();
+    lab.computers.lock().unwrap().insert("tower".into(), Ok(Value::Null));
+    let req = request("GET", "/term?t=x&own=tower", None);
+    let head = http1::read_head(&mut req.as_slice()).await.unwrap();
+    let (_near, far) = tokio::io::duplex(1024);
+    let start = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(70), s.hub(head, far)).await.unwrap();
+    assert!(start.elapsed() >= s.opts.pipe.write_stall);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reader_that_stops_releases_the_offline_reply() {
+    let (_near, mut far) = tokio::io::duplex(1);
+    tokio::time::timeout(Duration::from_secs(12), say(&mut far, 200, &json!({}))).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unfinished_post_releases_the_connection() {
+    let (_lab, s) = lab();
+    let (mut near, mut far) = tokio::io::duplex(1024);
+    let mut post = request("POST", "/api/event", Some(&json!({})));
+    post.pop();
+    near.write_all(&post).await.unwrap();
+    let head = http1::read_head(&mut far).await.unwrap();
+    tokio::time::pause();
+    let result = tokio::time::timeout(Duration::from_secs(12), s.api(&head, &mut far)).await;
+    assert_eq!(result.unwrap().0, 400);
 }
 
 #[tokio::test]
@@ -565,6 +632,10 @@ async fn away_with_a_roster_past_its_time_nobody_is_asked_and_the_line_says_why(
     );
     assert_eq!(v["away"]["showing"], json!([]));
     assert!(v["machines"].as_array().unwrap().iter().all(|m| m["online"] == false));
+    let action = json!({"machine":"tower", "sid":"tow-1", "verb":"stop"});
+    assert_eq!(api(&s, "POST", "/api/action", Some(action)).await.0, 503);
+    let req = request("GET", "/term?t=x&own=tower", None);
+    assert_eq!(parse(raw(&s, Target::Hub, &req).await).await.0, 503);
     assert!(lab.asked.lock().unwrap().is_empty(), "nobody was asked");
 
     // and with no roster at all there is nobody to show

@@ -433,6 +433,16 @@ class LiveTest(ServerBase):
         finally:
             srv.shutdown()
 
+    def test_widget_count_changes_even_if_the_number_running_does_not(self):
+        self.app.widget_pusher = lambda: None
+        self.f.sessions['desk'] = [live(3)]
+        self.app.fleet.poll()
+        before = self.app._widget['key']
+        self.f.sessions['desk'] = [live(3, 'waiting')]
+        self.app.fleet.poll()
+        self.assertEqual(self.app.get('/api/summary')['needs_you'], 1)
+        self.assertNotEqual(self.app._widget['key'], before)
+
     def test_widget_push_on_what_widgets_show(self):
         pushed = []
         self.app.widget_pusher = lambda: pushed.append(1)

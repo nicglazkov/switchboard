@@ -2,6 +2,9 @@
 import json, os, re, shutil, stat, subprocess, sys, tempfile, time, tracemalloc, unittest
 from pathlib import Path
 from unittest import mock
+if not (Path(__file__).resolve().parents[1] / 'agent' / 'sb.py').is_file():
+    raise unittest.SkipTest('Helper source is missing')
+
 from tests.helpers import until, user, assistant
 from tests.test_rpc import RpcBase, NOW
 
@@ -185,8 +188,7 @@ class ChangeListTest(ChangesBase):
             self.ask('change_diff', ok=False, path=p)
 
 
-@unittest.skipIf(os.name == 'nt', 'shell scripts')
-class EndedWholeTest(ChangesBase):
+class EndedWholeTest(RpcBase):
     """Git on Windows is a program that starts the real one, so what it started has to go with it (#542)."""
     def test_too_much_output_or_time_ends_what_it_started_too(self):
         code = ("import subprocess, sys, time\n"

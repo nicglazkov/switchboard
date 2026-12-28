@@ -232,9 +232,12 @@ fn url_safe(s: &str) -> bool {
 }
 
 async fn say<S: AsyncWrite + Unpin>(local: &mut S, status: u16, body: &Value) {
-    let _ = local.write_all(&http1::answer(status, body.to_string().as_bytes())).await;
-    let _ = local.flush().await;
-    let _ = local.shutdown().await;
+    let send = async {
+        local.write_all(&http1::answer(status, body.to_string().as_bytes())).await?;
+        local.flush().await?;
+        local.shutdown().await
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(10), send).await;
 }
 
 impl StandIn {
@@ -265,9 +268,12 @@ impl StandIn {
         let mut down: Option<Instant> = None;
         let mut round: Option<Instant> = None;
         loop {
-            if self.backend.home_up() {
+            let up = self.backend.home_up();
+            if up || self.backend.removed() {
                 (down, round) = (None, None);
-                self.last_seen.store(self.backend.now(), Ordering::Relaxed);
+                if up {
+                    self.last_seen.store(self.backend.now(), Ordering::Relaxed);
+                }
                 if self.away.borrow().is_some() {
                     self.away.send_replace(None);
                     *self.away_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -415,9 +421,10 @@ impl StandIn {
                 if head.header("x-switchboard") != Some("1") || !json {
                     return (403, refusal("bad_request", "That request isn't one of Switchboard's."));
                 }
-                let bytes = match http1::read_request_body(local, head, BODY_MAX).await {
-                    Ok(b) => b,
-                    Err(_) => return (400, refusal("bad_request", "The request couldn't be read.")),
+                let read = http1::read_request_body(local, head, BODY_MAX);
+                let bytes = match tokio::time::timeout(Duration::from_secs(10), read).await {
+                    Ok(Ok(b)) => b,
+                    _ => return (400, refusal("bad_request", "The request couldn't be read.")),
                 };
                 match serde_json::from_slice::<Value>(&bytes) {
                     Ok(v @ Value::Object(_)) => v,
@@ -426,6 +433,9 @@ impl StandIn {
             }
             _ => return home_away(),
         };
+        if self.backend.removed() {
+            return home_away();
+        }
         match (head.method(), head.path()) {
             ("POST", "/api/event") => {
                 self.backend.event(&body);
@@ -629,6 +639,14 @@ impl StandIn {
             }),
         };
         let row = row.ok_or_else(gone)?;
+        // A named machine may have been removed since the last board refresh.
+        let current = self.backend.roster().ok_or_else(gone)?;
+        if self.backend.removed() || current.stale(self.backend.now()) || current.body.home == row.device.id {
+            return Err(home_away());
+        }
+        if current.device(&row.device.id).is_none_or(|d| d.kind != Kind::Computer || d.machine != row.device.machine) {
+            return Err(gone());
+        }
         match &row.board {
             Err(Why::IsHome) => Err(home_away()),
             Err(why) if body["machine"].is_null() => Err((502, refusal("failed", why.sentence(&row.device.name)))),
@@ -714,6 +732,9 @@ impl StandIn {
             .flatten()
             .and_then(|m| {
                 let r = roster.as_ref()?;
+                if self.backend.removed() || r.stale(self.backend.now()) {
+                    return None;
+                }
                 let found = r.body.devices.iter().find(|d| d.kind == Kind::Computer && d.machine.as_deref() == Some(m));
                 found.filter(|d| d.id != r.body.home).cloned()
             });
@@ -749,7 +770,7 @@ impl StandIn {
         }
         out.extend_from_slice(b"\r\n");
         out.extend_from_slice(&head.rest);
-        if stream.write_all(&out).await.is_err() {
+        if !matches!(tokio::time::timeout(self.opts.pipe.write_stall, stream.write_all(&out)).await, Ok(Ok(()))) {
             return;
         }
         let _ = tunnel::pipe(local, stream, &self.opts.pipe).await;

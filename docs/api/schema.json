@@ -431,6 +431,7 @@
       "limits_why": "str",
       "machine_list": "list",
       "machines": "int",
+      "needs_you": "int",
       "note": "object",
       "online": "int",
       "running": "int",

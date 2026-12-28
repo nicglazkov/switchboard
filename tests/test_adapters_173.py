@@ -95,10 +95,12 @@ class AgentAdapters173Tests(unittest.TestCase):
             self.assertIn('quill_test', fmap)
             self.assertNotIn('model_once', fmap['quill_test'])
             self.assertNotIn('answer', fmap['quill_test'])
+            self.assertNotIn('relaunch', fmap['quill_test'])
             self.assertIn('continue', fmap['quill_test'])
         finally:
             sb.ACP_AGENTS.pop('quill_test', None)
             sb.AGENT_ADAPTERS.pop('quill_test', None)
+        self.assertEqual(ad.features(), ())
 
     def test_acp_owns_and_dispatch_use_account_when_agent_field_is_pid(self):
         # Running/ran ACP records store the child process pid in rec['agent'] and the agent id in rec['account'].
@@ -181,9 +183,24 @@ class AgentAdapters173Tests(unittest.TestCase):
             probe.assert_not_called()
 
     def test_capability_inventory_matches_helpers(self):
-        table = (ROOT / 'docs/features/agent-controls.md').read_text()
-        for agent, features in sb.agent_features_map().items():
-            self.assertIn(f"| {agent} | {', '.join(features)} |", table)
+        path = ROOT / 'docs/features/agent-controls.md'
+        if not path.is_file():
+            self.skipTest('Capability inventory is absent from this export')
+        block = path.read_text(encoding='utf-8').split('| Runtime | Advertised controls |', 1)[1].split('\n\n', 1)[0]
+        rows = [line.strip('|').split('|') for line in block.splitlines() if line.startswith('| ')]
+        documented = {name.strip(): controls.strip().split(', ') for name, controls in rows}
+        enabled = set(fleet_mod.ACP) | {'agy_pick', 'model_once', 'fork', 'codex_fork', 'codex_fresh'}
+        enabled.update(info['feature'] for info in fleet_mod.ACP.values())
+        with mock.patch.object(sb, 'AGENT_FEATURES', enabled):
+            raw = sb.agent_features_map()
+        self.assertEqual(len(rows), len(raw))
+        self.assertEqual(documented, raw)
+        for platform in ('mac', 'linux', 'windows'):
+            shown = fleet_mod.agent_controls(raw, enabled, dict.fromkeys(fleet_mod.ACP, True), platform)
+            for name, controls in shown.items():
+                self.assertLessEqual(set(controls), set(documented[name]))
+                if platform == 'windows' and name in fleet_mod.NOT_WINDOWS:
+                    self.assertEqual(controls, [])
 
     def test_fleet_clean_agent_features_sanitizes_input(self):
         cleaned = fleet_mod.Fleet._clean_agent_features({

@@ -3,6 +3,11 @@ import json, os, tempfile, time, unittest
 from pathlib import Path
 from tempfile import mkdtemp
 from unittest import mock
+ROOT = Path(__file__).resolve().parents[1]
+if not all((ROOT / f).is_file() for f in ('agent/sb.py', 'server/server.py', 'server/subchats.py',
+                                        'server/features.py', 'server/fleet.py', 'server/notes.py')):
+    raise unittest.SkipTest('Sub-chat sources are missing')
+
 from tests.helpers import fresh_sb, until
 from tests.test_dispatch import CHILD, FROM, Box  # noqa: E402  (which puts server/ on the path)
 from tests.test_server import MACH  # noqa: E402
@@ -2650,6 +2655,8 @@ class HelperTest(unittest.TestCase):
             mdm = top / 'mdm'
             mdm.mkdir()
             self.assertFalse(self.sb.codex_managed_policy(roots=[mdm]))
+            with mock.patch.object(Path, 'stat', side_effect=PermissionError()):
+                self.assertTrue(self.sb.codex_managed_policy(roots=[mdm]))
             (mdm / 'com.openai.codex.plist').write_text('<plist/>')
             self.assertTrue(self.sb.codex_managed_policy(roots=[mdm]))
             codex_home = top / 'codex-home'

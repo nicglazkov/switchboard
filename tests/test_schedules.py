@@ -7,7 +7,11 @@ from tempfile import mkdtemp
 import time
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
+ROOT = Path(__file__).resolve().parents[1]
+if not all((ROOT / path).is_file() for path in ('server/server.py', 'server/fleet.py', 'server/schedules.py',
+                                               'tests/test_dispatch.py', 'tests/test_server.py')):
+    raise unittest.SkipTest('Schedule sources or fixtures are missing')
+sys.path.insert(0, str(ROOT / 'server'))
 import fleet  # noqa: E402
 import schedules as sch_mod  # noqa: E402
 import server  # noqa: E402
@@ -235,7 +239,14 @@ class SchedulesServerTest(unittest.TestCase):
         if not preset_path.exists():
             self.skipTest('the public copy does not have this preset')
         body = json.loads(preset_path.read_text(encoding='utf-8'))
-        # Test against a concrete machine so build_new_plan runs without Auto enabled in this fixture.
+        # Validate the actual preset, including the part of the prompt hidden in the list.
+        preview = self.app.post('/api/schedules', dict(body, enabled=False))['schedule']
+        self.assertEqual((preview['machine'], preview['folder'], preview['enabled']), ('auto', 'switchboard', False))
+        full = self.app.get(f"/api/schedules/{preview['id']}")['schedule']
+        self.assertEqual(full['prompt'], body['prompt'])
+        self.assertIn('direct links', full['prompt'])
+        self.assertIn('issue per worthwhile change', full['prompt'])
+        # Exercise dispatch with a concrete machine. Auto has no candidates in this fixture.
         body['machine'] = 'desk'
         # Base clock is 2026-06-01 08:00 America/Los_Angeles (15:00 UTC), so next 09:00 UTC on the 1st is 2026-07-01.
         r = self.app.post('/api/schedules', body)

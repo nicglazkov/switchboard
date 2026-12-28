@@ -4,6 +4,9 @@ import json, os, shutil, sys, tempfile, threading, unittest
 from pathlib import Path
 from unittest import mock
 from tempfile import mkdtemp
+if not all((Path(__file__).resolve().parents[1] / f).is_file() for f in ['agent/sb.py', 'server/options.py', 'server/server.py']):
+    raise unittest.SkipTest('Required sources are missing')
+
 from tests.helpers import fresh_sb, sb_options, server_main, user, assistant, write_transcript
 import tests.test_auto as ta
 from tests.test_rpc import RpcBase, NOW as RPC_NOW, SID_A
@@ -297,6 +300,27 @@ class SetupOptionsTest(unittest.TestCase):
         self.assertEqual(app.prefs()['notify'], {k: k in options.NOTIFY_DEFAULT_ON for k in options.NOTIFY_KEYS})
         app.post('/api/setup/options', {})
         self.assertEqual(self.on(self.start(cfg, state)), {'ai_chat_names', 'notifications'}, 'and after a restart')
+
+    def test_setup_undo_restores_the_exact_alert_mix_and_checks_for_later_edits(self):
+        app = self.start(*self.folders())
+        app.post('/api/prefs', {'notify': {'held': True}})
+        before = app.prefs()['notify']
+        result = app.post('/api/setup/options', {'notifications': False, 'ai_chat_names': False})
+        self.assertEqual(result['changed'], ['notifications'])
+        undo = {'restore_notify': result['undo_notify']}
+        with self.assertRaises(server.HttpError) as e:
+            app.post('/api/setup/options', undo)
+        self.assertEqual(e.exception.code, 403)
+        for _ in range(2):
+            app.post('/api/setup/options', undo, ua='SwitchboardDesktop')
+            self.assertEqual(app.prefs()['notify'], before)
+        app.post('/api/prefs', {'notify': {k: True for k in options.NOTIFY_KEYS}})
+        with self.assertRaises(server.HttpError) as e:
+            app.post('/api/setup/options', undo, ua='SwitchboardDesktop')
+        self.assertEqual(e.exception.code, 409)
+        with self.assertRaises(server.HttpError):
+            app.post('/api/setup/options', {'restore_notify': {'was': {}, 'now': {}}}, ua='SwitchboardDesktop')
+        self.assertTrue(all(app.prefs()['notify'].values()))
 
     def test_the_kinds_of_notification_picked_in_settings_stay(self):
         app = self.start(*self.folders())

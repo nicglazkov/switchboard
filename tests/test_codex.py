@@ -9,6 +9,11 @@ import datetime, io, json, os, subprocess, sys, tempfile, threading, time, unitt
 from pathlib import Path
 from tempfile import mkdtemp
 from unittest import mock
+_SOURCE_ROOT = Path(__file__).resolve().parents[1]
+if not all((_SOURCE_ROOT / f).is_file() for f in ('agent/sb.py', 'server/server.py', 'server/features.py',
+                                           'server/fleet.py', 'server/flags.py', 'tests/test_library.py')):
+    raise unittest.SkipTest('Codex sources or fixtures are missing')
+
 from tests.helpers import fresh_sb
 from tests.test_library import FakeKeys
 from tests.test_rpc import NOW
@@ -855,6 +860,11 @@ def rollout(path, sid, cwd, prompt='Fix the tests', rl=None, done=True, model='g
 
 
 class ChatsTest(CodexBase):
+    def test_windows_console_keeps_a_split_surrogate_pair(self):
+        text = 'a\U0001f680b'
+        raw = text.encode('utf-16-le')
+        self.assertEqual(b''.join(self.sb._win_console_input([raw[:4], raw[4:]])), text.encode('utf-8'))
+
     def test_stopped_transcript_uses_list_index_and_rejects_uncertain_runs(self):
         sb, run = self.sb, 'a' * 20
         tp = sb.codex_state() / 'sample.jsonl'
@@ -864,6 +874,11 @@ class ChatsTest(CodexBase):
         sb.codex_rows(end, alive={})
         with mock.patch.object(sb, 'codex_runs', side_effect=AssertionError):
             self.assertTrue(sb._codex_gone(SID_X, tp))
+            with mock.patch.object(sb, '_codex_ext_path') as ext:
+                ext.return_value.lstat.side_effect = PermissionError()
+                self.assertFalse(sb._codex_gone(SID_X, tp))
+                ext.return_value.lstat.side_effect = None
+                self.assertFalse(sb._codex_gone(SID_X, tp))
             os.utime(tp, (end + 5, end + 5))
             self.assertFalse(sb._codex_gone(SID_X, tp))
             os.utime(tp, (end - 1, end - 1))

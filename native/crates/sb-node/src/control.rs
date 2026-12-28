@@ -39,6 +39,7 @@
 //!   POST /home/move {"to": <id>, "retire"?} | {"resume": true} | {"undo": true}   home: move the home computer
 //!                                      to a paired computer; answers when it is done: {"ok", "state": done |
 //!                                      undone, "home": {id, name}, "retired", "gap_ms", "epoch"}
+//!   POST /home/stay-checked {"pair": ...}  same decision, only for the pair shown by GET /devices
 //!   POST /home/stay {}                 home: this one stays home, and the computer in "claimed" steps back when it
 //!                                      comes back: {"ok", "epoch"}
 //!   POST /home/checked {}              home: a person looked at the list of devices after a restore, so nothing asks
@@ -295,6 +296,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/home/status", get(home_status))
         .route("/home/move", post(home_move))
         .route("/home/stay", post(home_stay))
+        .route("/home/stay-checked", post(stay_checked))
         .route("/home/checked", post(home_checked))
         .route("/home/backup", post(home_backup))
         .route("/home/restore", post(home_restore))
@@ -305,6 +307,14 @@ pub fn router(shared: Arc<Shared>) -> Router {
 
 async fn home_status(State(k): State<Arc<Shared>>) -> Response {
     answer(k.home_status())
+}
+
+async fn stay_checked(State(k): State<Arc<Shared>>, Json(body): Json<Value>) -> Response {
+    let pair = body["pair"].as_str().unwrap_or_default();
+    match k.stay_for(Some(pair)).await {
+        Ok(v) => answer(v),
+        Err(e) => refuse_as(StatusCode::CONFLICT, &e),
+    }
 }
 
 async fn home_stay(State(k): State<Arc<Shared>>) -> Response {

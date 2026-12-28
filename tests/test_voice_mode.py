@@ -299,7 +299,7 @@ class Server(unittest.TestCase):
 
     def test_desktop_voice_rechecks_sleep_and_never_answers(self):
         app = mock.Mock()
-        app.jobs_lock = mock.MagicMock()
+        app.jobs_lock, app.overlay_lock, app.overlay = mock.MagicMock(), mock.MagicMock(), {}
         app._answerable.return_value = ('work', SID)
         app._sent_before.return_value = None
         for status in ('stopped', None, 'waiting'):

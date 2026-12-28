@@ -581,8 +581,6 @@ pub struct TermTab {
     reviving: bool,
     /// The connection (its `epoch`) a resumed chat just opened on, until the chat is ready to take input.
     settling: Option<u64>,
-    /// `REVIVE_LIMIT` went by and the resumed chat still didn't take input.
-    never_ready: bool,
     /// Keys waited for a resume that did not bring the chat back: the card says they were not sent.
     unsent: bool,
     /// Replies from the answer card on their way into this chat (upload.rs). While there is one, typed keys are
@@ -747,7 +745,6 @@ impl TermTab {
             drafted: None,
             reviving: false,
             settling: None,
-            never_ready: false,
             unsent: false,
             replies: 0,
             unchecked: false,
@@ -1895,7 +1892,6 @@ impl TermTab {
             }
         }
         self.unsent = false;
-        self.never_ready = false;
         self.asleep_opened(cx);
         // Typed before this app was closed, and still in the terminal's box.
         if !self.line.draft() && self.key.as_ref().is_some_and(|k| self.app.read(cx).settings.drafts.contains(k)) {
@@ -1943,7 +1939,6 @@ impl TermTab {
                     if ready < REVIVE_SETTLE && waited < REVIVE_LIMIT {
                         return true;
                     }
-                    t.never_ready = ready.is_zero();
                     t.settling = None;
                     t.send_held(cx);
                     cx.notify();
@@ -2196,14 +2191,31 @@ impl TermTab {
         if let Some(p) = self.visible_page().or_else(|| self.sleeping().then(|| self.asleep_page(cx))) {
             return p.update(cx, |p, cx| p.add_text(&text, cx));
         }
+        let target = self.key.clone();
         cx.spawn(async move |this, cx| {
             for ticks in 0.. {
                 let step = this.update(cx, |t, cx| {
-                    let step = upload::paste_step(t.ready(), ticks);
+                    // A path can wait through reconnect. Never type it into a
+                    // replacement chat or into a terminal hidden by Chat.
+                    let step = if target != t.key || t.chat(cx).is_some_and(|s| Some(&s.key) != target.as_ref()) {
+                        upload::ReplyStep::GiveUp
+                    } else if let Some(page) = t.visible_page() {
+                        page.update(cx, |p, cx| p.add_text(&text, cx));
+                        return upload::ReplyStep::Type;
+                    } else {
+                        // An answer card sends its text and Return separately.
+                        // Never insert a path between them.
+                        upload::paste_step(t.path_step() == upload::ReplyStep::Type, ticks)
+                    };
                     match step {
                         upload::ReplyStep::Type => {
                             let bracketed = t.term.mode().contains(TermMode::BRACKETED_PASTE);
+                            let before = t.pasting;
                             t.pasted(&text, bracketed, cx);
+                            if t.local.is_none() && t.pasting == before {
+                                let (title, sub) = upload::not_pasted(&text);
+                                t.app.update(cx, |s, cx| s.toast(title, Some(sub), true, cx));
+                            }
                         }
                         upload::ReplyStep::GiveUp => {
                             let (title, sub) = upload::not_pasted(&text);
@@ -3945,7 +3957,29 @@ impl TermTab {
         }
         let Some(key) = self.key.clone() else { return };
         let Some((machine, sid)) = key.split_once(':') else { return };
-        if self.chat(cx).is_some_and(|s| !matches!(s.agent.as_deref(), None | Some("claude" | "codex" | "silk"))) {
+        // A partial snapshot must not move typing into Terminal. chat_input
+        // still requires the exact session to return before it will send.
+        if self.chat(cx).is_none()
+            && self.view_choice.as_ref().is_some_and(|(k, _)| k == &key)
+            && self.conversation.is_some()
+            && !self.sleeping()
+        {
+            return;
+        }
+        // A background process can have moved to another session after /clear.
+        // Keep the existing terminal until the board identifies this exact chat.
+        if self.chat(cx).is_none_or(|s| {
+            let snap = &self.app.read(cx).snap;
+            let agent = s.agent.as_deref().unwrap_or("claude");
+            let runtime = if agent == "silk" { "claude" } else { agent };
+            s.key != key
+                || !matches!(runtime, "claude" | "codex")
+                || snap.machine(machine).is_some_and(|m| {
+                    m.agent_features.get(agent).or_else(|| m.agent_features.get(runtime)).is_some_and(|row| {
+                        !row.iter().any(|v| v == "transcript") || !row.iter().any(|v| v == "terminal")
+                    })
+                })
+        }) {
             self.view_choice = None;
             self.conversation = None;
             return;
@@ -5237,6 +5271,151 @@ mod held_paste_tests {
     }
 
     #[gpui::test]
+    fn a_saved_chat_view_obeys_the_current_helpers_controls(cx: &mut TestAppContext) {
+        let (tab, rx) = attached_chat(cx);
+        tab.update(cx, |t, cx| {
+            let key = t.key.clone().unwrap();
+            for (controls, available) in [
+                (vec![], false),
+                (vec!["terminal"], false),
+                (vec!["transcript"], false),
+                (vec!["terminal", "transcript"], true),
+                (vec![], false),
+            ] {
+                t.app.update(cx, |app, _| {
+                    app.settings.chat_views.insert(key.clone());
+                    app.snap.machines[0]
+                        .agent_features
+                        .insert("claude".into(), controls.into_iter().map(String::from).collect());
+                });
+                t.sync_conversation(cx);
+                assert_eq!(t.visible_page().is_some(), available);
+                assert_eq!(t.view_choice.is_some(), available);
+            }
+            t.closed(cx);
+        });
+        assert_eq!(rx.try_recv().unwrap(), ToHub::Close);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[gpui::test]
+    fn codex_uses_its_own_capabilities_and_transcript(cx: &mut TestAppContext) {
+        let (tab, _) = attached_chat(cx);
+        tab.update(cx, |t, cx| {
+            let key = t.key.clone().unwrap();
+            t.app.update(cx, |app, _| {
+                app.settings.chat_views.insert(key);
+                let m = &mut app.snap.machines[0];
+                m.sessions[0].agent = Some("codex".into());
+                m.agent_features.insert("claude".into(), vec![]);
+                m.agent_features.insert("codex".into(), vec!["terminal".into(), "transcript".into()]);
+            });
+            t.sync_conversation(cx);
+            assert_eq!(t.visible_page().unwrap().read(cx).agent, sb_core::accounts::Agent::Codex);
+        });
+    }
+
+    #[gpui::test]
+    fn missing_board_row_keeps_the_draft_but_blocks_input(cx: &mut TestAppContext) {
+        let (tab, rx) = attached_chat(cx);
+        tab.update(cx, |t, cx| {
+            let key = t.key.clone().unwrap();
+            t.view_choice = Some((key.clone(), true));
+            t.sync_conversation(cx);
+            t.visible_page().unwrap().update(cx, |page, cx| page.add_text("draft", cx));
+            t.app.update(cx, |app, _| app.snap.machines[0].sessions.clear());
+            t.sync_conversation(cx);
+            assert_eq!(t.visible_page().unwrap().read(cx).typed(), "draft");
+            assert!(!t.chat_input(&key, t.epoch, "draft", cx));
+        });
+        assert!(sent(&rx).is_empty());
+    }
+
+    #[gpui::test]
+    fn an_upload_finishes_in_the_visible_box_or_keeps_its_path(cx: &mut TestAppContext) {
+        let (tab, rx) = attached_chat(cx);
+        tab.update(cx, |t, cx| {
+            let key = t.key.clone().unwrap();
+            t.view_choice = Some((key.clone(), true));
+            t.sync_conversation(cx);
+            let machine = t.machine.clone();
+            assert!(!t.deliver_upload("elsewhere", Some(&key), "wrong.txt", cx));
+            assert!(t.deliver_upload(&machine, Some(&key), "notes.txt", cx));
+            assert_eq!(t.visible_page().unwrap().read(cx).typed(), "notes.txt");
+            t.view_choice = None;
+            t.key = Some("other:2".into());
+            assert!(!t.deliver_upload(&machine, Some(&key), "second.txt", cx));
+        });
+        assert!(sent(&rx).is_empty());
+    }
+
+    #[gpui::test]
+    fn files_paste_waits_for_the_answer_cards_return(cx: &mut TestAppContext) {
+        let (tab, rx) = attached_chat(cx);
+        tab.update(cx, |t, cx| {
+            t.replies = 1;
+            t.paste_when_open("notes.txt".into(), cx);
+        });
+        cx.run_until_parked();
+        assert!(sent(&rx).is_empty());
+        tab.update(cx, |t, _| t.replies = 0);
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        assert_eq!(sent(&rx), "notes.txt");
+    }
+
+    #[gpui::test]
+    fn a_files_path_waiting_for_terminal_follows_the_same_chat_only(cx: &mut TestAppContext) {
+        let (tab, rx) = attached_chat(cx);
+        tab.update(cx, |t, cx| {
+            let key = t.key.clone().unwrap();
+            t.paste_when_open("notes.txt".into(), cx);
+            t.view_choice = Some((key, true));
+            t.sync_conversation(cx);
+        });
+        cx.run_until_parked();
+        tab.update(cx, |t, cx| {
+            assert_eq!(t.visible_page().unwrap().read(cx).typed(), "notes.txt");
+            t.view_choice = None;
+            t.paste_when_open("second.txt".into(), cx);
+            t.key = Some("other:2".into());
+        });
+        cx.run_until_parked();
+        assert!(sent(&rx).is_empty());
+    }
+
+    #[gpui::test]
+    fn chat_owns_the_keyboard_until_terminal_is_selected(cx: &mut TestAppContext) {
+        let (tab, rx) = attached_chat(cx);
+        let shown = tab.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| Shown(shown));
+        let key = tab.read_with(cx, |t, _| t.key.clone().unwrap());
+        cx.update(|window, cx| {
+            tab.update(cx, |t, cx| {
+                t.sync_conversation(cx);
+                t.choose_view(&key, true, window, cx);
+            })
+        });
+        cx.run_until_parked();
+        sent(&rx);
+        cx.simulate_keystrokes("a");
+        cx.run_until_parked();
+        assert!(sent(&rx).is_empty());
+        cx.update(|window, cx| {
+            tab.update(cx, |t, cx| {
+                let page = t.visible_page().unwrap();
+                assert!(page.read(cx).at_box(window, cx));
+                assert_eq!(page.read(cx).typed(), "a");
+                t.choose_view(&key, false, window, cx);
+            })
+        });
+        cx.run_until_parked();
+        sent(&rx);
+        cx.simulate_keystrokes("b");
+        assert_eq!(sent(&rx), "b");
+    }
+
+    #[gpui::test]
     fn switching_views_keeps_the_link_grid_and_draft(cx: &mut TestAppContext) {
         let (tab, rx) = attached_chat(cx);
         tab.update(cx, |t, cx| {
@@ -5251,6 +5430,9 @@ mod held_paste_tests {
             t.sync_conversation(cx);
             let page = t.visible_page().unwrap();
             page.update(cx, |p, cx| p.add_text("draft", cx));
+            t.term.selection =
+                Some(Selection::new(SelectionType::Lines, GridPoint::new(Line(0), Column(0)), Side::Left));
+            t.pasting = 1;
             t.view_choice = Some((key.clone(), false));
             t.sync_conversation(cx);
             assert!(t.visible_page().is_none());
@@ -5259,6 +5441,10 @@ mod held_paste_tests {
             t.sync_conversation(cx);
             assert_eq!(t.visible_page().unwrap().read(cx).typed(), "draft");
             assert_eq!((t.epoch, t.size), (epoch, size));
+            assert!(t.term.selection.is_some());
+            assert_eq!(t.pasting, 1);
+            assert!(t.chat_wait().is_some());
+            t.pasting = 0;
             assert!(!t.chat_input(&key, epoch + 1, "message", cx));
             assert!(!t.chat_input("other:1", epoch, "message", cx));
             t.line.pasted();
@@ -5744,6 +5930,26 @@ mod held_paste_tests {
     }
 
     #[gpui::test]
+    fn resizing_a_tab_keeps_one_connection(cx: &mut TestAppContext) {
+        let (tab, rx) = attached(cx);
+        tab.update(cx, |t, _| {
+            for (cols, rows) in [(91, 27), (180, 48), (91, 27)] {
+                t.want = Some((cols, rows));
+                t.apply_size(true);
+                t.apply_size(true);
+                assert_eq!(t.size, (cols, rows));
+                assert_eq!(rx.try_recv().ok(), Some(ToHub::Resize { cols, rows }));
+                assert!(rx.try_recv().is_err());
+            }
+            t.resize_grid(144, 36);
+            assert_eq!(t.size, (144, 36));
+            assert!(rx.try_recv().is_err(), "a size from the server is never echoed");
+            t.send(b"x".to_vec());
+        });
+        assert_eq!(sent(&rx), "x");
+    }
+
+    #[gpui::test]
     fn a_reconnect_cuts_the_old_link_and_a_closed_tab_does_not(cx: &mut TestAppContext) {
         let last = |rx: &Receiver<ToHub>| std::iter::from_fn(|| rx.try_recv().ok()).last();
         let (tab, rx) = attached(cx);
@@ -5832,11 +6038,14 @@ mod held_paste_tests {
         });
         assert_eq!(wait(REVIVE_SETTLE * 3, cx), upload::ReplyStep::Wait);
 
-        // it never takes input: the card says the path wasn't pasted
-        assert_eq!(wait(REVIVE_LIMIT, cx), upload::ReplyStep::GiveUp);
+        // Some programs never request bracketed paste. Use the same fallback as held typing.
+        assert_eq!(wait(REVIVE_LIMIT, cx), upload::ReplyStep::Type);
+        tab.update(cx, |t, cx| {
+            assert!(t.paste_upload("image.png", cx));
+        });
+        assert_eq!(sent(&rx).matches("image.png ").count(), 1);
         tab.update(cx, prompt);
-        assert_eq!(wait(REVIVE_LOOK, cx), upload::ReplyStep::Type, "it does after all");
-        assert_eq!(sent(&rx), "");
+        assert_eq!(sent(&rx), "", "a late prompt cannot repeat the paste");
     }
 
     #[gpui::test]

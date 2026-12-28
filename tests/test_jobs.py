@@ -1,6 +1,8 @@
 import json, os, plistlib, re, tempfile, time, unittest
 from pathlib import Path
 from unittest import mock
+if not (Path(__file__).resolve().parents[1] / 'agent' / 'sb.py').is_file():
+    raise unittest.SkipTest('Helper source is missing')
 from tests.test_rpc import RpcBase, NOW, SID_A
 from tests.helpers import write_transcript, user, assistant
 
@@ -112,6 +114,14 @@ class StartJobTest(JobBase):
             self.drain(runner=lambda *a: tries.pop(0), live=dead)
         r = self.sb.rpc({'verb': 'job', 'id': jid}, NOW + 6, agents=[])
         self.assertEqual((r['state'], tries, r.get('unstarted') is True), ('error', [], False), r)
+
+    def test_worker_start_failure_answers_the_job(self):
+        jid = self.job({'verb': 'start', 'folder': 'proj', 'prompt': 'hello'})
+        with mock.patch.object(self.sb.threading.Thread, 'start', side_effect=RuntimeError('no worker')):
+            self.drain()
+        result = self.sb.rpc({'verb': 'job', 'id': jid}, NOW + 6, agents=[])
+        self.assertEqual((result['state'], result.get('unstarted')), ('error', True))
+        self.assertEqual(self.launched, [])
 
     def test_a_job_that_never_ran_says_that_claude_never_started(self):
         q = self.sb.paths_q()['queue']

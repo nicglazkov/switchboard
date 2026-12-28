@@ -8,7 +8,23 @@ import time
 import unittest
 from multiprocessing.connection import Client
 
+from unittest import mock
+
+if not (Path(__file__).resolve().parents[1] / 'agent' / 'sb.py').is_file():
+    raise unittest.SkipTest('Helper source is missing')
 from tests.helpers import fresh_sb
+
+
+class TerminalInput(unittest.TestCase):
+    def test_partial_paste_finishes_or_stops_on_a_broken_pipe(self):
+        with tempfile.TemporaryDirectory() as temp:
+            sb = fresh_sb(Path(temp))
+            data = 'a🌍b'.encode()
+            with mock.patch.object(sb.os, 'write', side_effect=[2, 4, 0]) as write:
+                sb._win_codex_input(7, data)
+                write.assert_has_calls([mock.call(7, data), mock.call(7, data[2:])])
+                with self.assertRaises(BrokenPipeError):
+                    sb._win_codex_input(7, data)
 
 
 @unittest.skipUnless(sys.platform == 'win32', 'Windows pseudoconsole')
@@ -74,6 +90,9 @@ sys.exit(sb._win_codex_host(sys.argv[3]))
                 sb = fresh_sb(home)
                 with open_view(sb.codex_run_get(first['run'])) as view:
                     see(view, b'SAW-work-96')
+                    view.send_bytes(b'R' + bytes([82, 0, 25, 0]))
+                    view.send_bytes(b'Iagain\r')
+                    see(view, b'SAW-again-82')
                 self.assertTrue(sb.codex_stop_run(first['run']))
                 hosts[0].wait(timeout=5)
                 self.assertEqual(sb.codex_alive(), {other['run']})

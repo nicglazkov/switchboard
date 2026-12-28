@@ -238,7 +238,10 @@ Turn Switchboard off on the computer you tried it on. Your other computers may a
 computer and tell your real one about it. The real one doesn't stop for that. It goes on as the home computer, adds no
 devices for now, and `switchboard-node home status` there says that another computer was made home and can't be
 reached. Until that's settled, your other computers may still let in a device you remove on the home computer. To
-settle it, run this on the computer that should stay home:
+settle it, connect to the computer that should stay home. Open **Settings > Devices** on desktop or
+**Settings > Home computer** on iPhone. Choose **This one stays home** and confirm. If the two claims
+have changed, check the list again. If the button is missing on an older installation, run this on the
+computer that should stay home:
 
 ```text
 switchboard-node home stay

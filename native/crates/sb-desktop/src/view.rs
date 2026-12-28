@@ -735,9 +735,11 @@ impl BoardView {
                 }
                 AppEvent::Harbor => this.show_harbor(true, window, cx),
                 // A job's new chat: nothing comes forward and no typing is cut off. Only a window idle on the
-                // board, its selection untouched since the job began, moves to the new chat.
+                // board with details already open and untouched since launch follows the new chat.
                 AppEvent::JobReady { key, started } => {
-                    if this.shows_machine_of(key) && job_selects(this.idle_on_board(cx), this.sel_at, *started) {
+                    if this.shows_machine_of(key)
+                        && job_selects(this.sel.is_some(), this.idle_on_board(cx), this.sel_at, *started)
+                    {
                         let at = this.sel_at;
                         this.select(Some(key.clone()), cx);
                         this.sel_at = at;
@@ -942,6 +944,9 @@ impl BoardView {
                     this.voice.update(cx, |voice, cx| voice.close(cx));
                 }
                 if window.is_window_active() {
+                    if !cfg!(test) {
+                        crate::acct_ui::ask_desktop(cx);
+                    }
                     crate::wake::soon(window, cx);
                     crate::provider_icons::look(cx);
                 }
@@ -1311,10 +1316,8 @@ impl BoardView {
                 self.show_sub(k, &b, cx);
                 if reveal {
                     self.board_scroll.scroll_to_item(li);
+                    self.reveal_col(col.index(), cx);
                 }
-                // Always scroll sideways if a floating details panel would cover the clicked column;
-                // on wide docked layouts reveal_col is a no-op.
-                self.reveal_col(col.index(), cx);
             }
         }
         self.harbor_pick(key.as_ref());
@@ -1556,7 +1559,13 @@ impl BoardView {
     fn on_start_new(&mut self, _: &StartNew, window: &mut Window, cx: &mut Context<Self>) {
         if let Overlay::New(sheet) = &self.overlay {
             let sheet = sheet.clone();
-            sheet.update(cx, |s, cx| if s.trust_open() { s.answer_trust(true, cx) } else { s.start(window, cx) });
+            sheet.update(cx, |s, cx| {
+                if s.trust_open() {
+                    s.answer_trust(true, cx);
+                } else if !s.finding_computer(window, cx) {
+                    s.start(window, cx);
+                }
+            });
         }
     }
 
@@ -3987,7 +3996,7 @@ impl Render for BoardView {
             }
             None if self.main == Main::History => root.child(self.history_view(&c, w)).child(self.statusbar(&c, w)),
             None if self.pier.view.is_some() => {
-                root.child(self.harbor_screen(&c, self.sub_bar(&c, g))).child(self.statusbar(&c, w))
+                root.child(self.harbor_screen(&c, self.sub_bar(&c, g, w))).child(self.statusbar(&c, w))
             }
             None if self.pier.quick.is_some()
                 || (c.app.snap.sessions().is_empty()
@@ -5288,8 +5297,8 @@ pub(crate) fn letter_keys_ok(s: &KeyState) -> bool {
 
 /// A finished job's new chat: this window selects it by itself only when it is idle on the board and its selection
 /// was not changed by hand after the job began.
-fn job_selects(idle_on_board: bool, sel_at: f64, started: f64) -> bool {
-    idle_on_board && sel_at <= started
+fn job_selects(details_open: bool, idle_on_board: bool, sel_at: f64, started: f64) -> bool {
+    details_open && idle_on_board && sel_at <= started
 }
 
 /// The selected chat is on the board no more, by the server's own word (a saved snapshot may just be behind), said
@@ -5511,12 +5520,38 @@ mod tests {
         }
     }
 
+    #[gpui::test]
+    fn pointer_opens_details_without_revealing_the_column(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        cx.update(|cx| {
+            let raw = include_str!("../../sb-core/tests/fixtures/api_sessions.json");
+            let snap = sb_core::model::normalize(&serde_json::from_str(raw).unwrap(), super::AppState::now());
+            app.update(cx, |s, _| s.snap = snap);
+        });
+        let w = cx.add_window(|window, cx| super::BoardView::new(None, window, cx));
+        w.update(cx, |v, window, cx| {
+            assert!(v.sel.is_none());
+            v.win_w = 900.;
+            let key = v.order(cx).into_iter().last().expect("fixture has chats");
+            let (_, col, _) = v.board(cx).locate(&key).unwrap();
+            let x = if col.index() == 0 { -300. } else { 0. };
+            v.lanes_x.set_offset(gpui::point(gpui::px(x), gpui::px(0.)));
+            v.select_board(Some(key.clone()), false, cx);
+            assert_eq!(v.sel, Some(key));
+            assert_eq!(v.lanes_x.offset().x, gpui::px(x));
+            v.on_escape(&super::Escape, window, cx);
+            assert!(v.sel.is_none());
+            assert_eq!(v.lanes_x.offset().x, gpui::px(x));
+        })
+        .unwrap();
+    }
+
     #[test]
     fn a_finished_job_selects_its_chat_only_on_an_idle_board_left_alone() {
-        assert!(job_selects(true, 100., 120.), "selected before the job began: the new chat takes over");
-        assert!(job_selects(true, 0., 120.), "nothing ever selected");
-        assert!(!job_selects(true, 130., 120.), "another chat picked while the job ran");
-        assert!(!job_selects(false, 100., 120.), "typing, in a terminal tab, or under a sheet");
+        assert!(job_selects(true, true, 100., 120.), "selected before the job began: the new chat takes over");
+        assert!(!job_selects(false, true, 0., 120.), "a finished job cannot open details");
+        assert!(!job_selects(true, true, 130., 120.), "another chat picked while the job ran");
+        assert!(!job_selects(true, false, 100., 120.), "typing, in a terminal tab, or under a sheet");
     }
 
     #[test]

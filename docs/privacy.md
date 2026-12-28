@@ -84,7 +84,10 @@ A paired phone keeps these in the app. The phone apps that pair are not released
 | The newest release's list of builds, and the builds | GitHub. The home computer fetches them | An app checks for updates, at most every 5 minutes, or downloads one. See [Updates](updates.md#where-updates-come-from) |
 | A request for the newest model notes, the short texts on what each model is good and bad at. It identifies Switchboard and GitHub can see the connection's IP address, but it sends no chat text, computer names or model selections | GitHub. The home computer fetches one file | Normally once a day (retrying after an hour if no answer arrives), unless you [turn it off](settings.md#model-notes) |
 | A request for the helper's programs | GitHub. The new computer fetches them | You add a computer with the app's line while your home computer has no downloads of its own |
-| iPhone notifications: chat names, computer names, short status lines and what a chat asks you | Apple's push service | Only once you add an Apple push key to the home computer. Each kind has its own switch |
+| iPhone notifications: chat names, computer names, short status lines and what a chat asks you | Apple's push service | With direct push and your own Apple push key. Each kind has its own switch |
+| Sealed alerts and delivery details | The configured push gateway and Apple | With gateway push. See below for what each can read |
+| Voice messages as text | Your home computer and the agent you use | When you speak to a chat. The phone voice processes audio on the device |
+| Microphone audio and the words read aloud | OpenAI | Only when you choose ChatGPT voice, including its one-minute trial. It uses your ChatGPT plan |
 | A waiting chat's last message, the command it's waiting to run and what it says it needs | Claude, on your own plan | Only with **Summarize waiting chats** on |
 | A new chat's first message | Claude, on your own plan | Only with **Name new chats** on |
 | A task sent to Auto and its folder, and each computer's ID, display name, system, processor, graphics card, memory, tools, connected phones, up to 40 repo folders, how many chats are working, and what you wrote that it can do | Claude, on your own plan | Only with **Let Claude choose a computer for Auto** on |
@@ -161,9 +164,9 @@ For keyed connections, Switchboard contacts only the relay it is given and uses 
 computers. You can run the relay yourself. See
 [Run your own relay](features/run-your-own-relay.md).
 
-### Apple, with notifications as they work today
+### Direct notifications through Apple
 
-iPhone notifications are off until you add your own Apple push key to the home computer. The home computer then
+Direct iPhone notifications need your own Apple push key on the home computer. The home computer then
 sends each notification straight to Apple, which delivers it to your phone. Apple can read what a notification
 says: chat names, computer names, short status lines and what a chat asks you. **Hide text** leaves all of that out,
 and the link in the notification then holds only the chat's ID.
@@ -171,8 +174,8 @@ and the link in the notification then holds only the chat's ID.
 ### The push gateway, Apple and Google
 
 !!! note ""
-    The push gateway and notifications sealed for one phone are not released yet, and the phone apps aren't
-    wired to them. This holds for a paired phone too.
+    This route needs a gateway configured on the home computer. A paired iPhone can register a public
+    key for sealed alerts. Without that key the gateway sends a fixed alert with no chat text.
 
 The push gateway is a small service that holds the app publisher's push keys, so that your home computer doesn't
 have to hold any. As built, this is what each party can see:

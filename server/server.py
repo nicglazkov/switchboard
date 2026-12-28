@@ -704,10 +704,12 @@ class App:
 
     @staticmethod
     def _non_person_sender(body, origin, ua):
-        """True when a request to message/continue/handover came from a chat, helper or script rather than a person in an app."""
+        """True when a request to message/continue/handover/answer/pr came from a chat, helper or script rather than a person in an app."""
         if isinstance(body, dict) and (body.get('by') in ('chat', 'subchat', 'claude', 'server', 'queue') or isinstance(body.get('from'), dict)):
             return True
-        if origin not in features_mod.APP_ORIGINS and any(tok in (ua or '') for tok in ('Python-urllib', 'curl/', 'Switchboard')):
+        if any(tok in (ua or '') for tok in ('Python-urllib', 'curl/')):
+            return True
+        if origin not in features_mod.APP_ORIGINS and 'Switchboard' in (ua or ''):
             return True
         return False
 
@@ -954,12 +956,17 @@ class App:
         if not st.get('updated') and not st.get('features'):
             raise HttpError(409, f"{self._label(name)} hasn't responded yet. Switchboard can't check {what}. Check that the computer is online and try again.")
 
+    def _check_start_action(self, name, agent):
+        if name != 'auto' and not fleet_mod.allows_start(self.fleet.state.get(name) or {}, agent):
+            raise HttpError(409, f"That agent can't start chats on {self._label(name)}. Choose another computer.")
+
     def _new_codex(self, name, body, origin, go=None):
         """POST /api/new for a Codex chat (agent: codex, or a Codex account): its own options (flags.parse_codex),
         no Claude flags, modes or tools. The machine picks the account the same way (asked, else the folder's, else its
         only Codex account) and never by usage. go: what takes the finished plan instead of _start (subchats.py)."""
         auto = name == 'auto'
         if not auto:
+            self._check_start_action(name, 'codex')
             self.sure_of(name, 'whether Codex can start there')
             features = self.fleet.state.get(name, {}).get('features') or []
             if 'codex' not in features or (self._os(name) == 'windows' and 'codex_windows' not in features):
@@ -1090,6 +1097,7 @@ class App:
     def _acp_starts(self, name, agent):
         """Before a new Antigravity or OpenCode chat there, also one that takes over from another: a Windows computer that is only
         reached over SSH can't use Antigravity's sign-in."""
+        self._check_start_action(name, agent)
         self._sure_acp(name, agent)
         there = (self.fleet.state.get(name) or {}).get(agent) or {}
         if there.get('state') == 'signed_out' and there.get('can_sign_in') is False:
@@ -1185,6 +1193,7 @@ class App:
             return self._new_codex(name, body, origin, go=go)
         if body.get('agent') not in (None, 'claude'):
             raise HttpError(400, fleet_mod.AGENTS_ARE)
+        self._check_start_action(name, 'claude')
         parent = self.feat.subs.person(body)
         folder, model, mode = body.get('folder') or '', body.get('model') or None, body.get('mode') or 'normal'
         effort = body.get('effort') or None
@@ -1461,6 +1470,9 @@ class App:
         except Exception:
             log('started failed: ' + traceback.format_exc())
         snap['summary'] = self.fleet.summary(snap['machines'])
+        matches = fleet_mod.matching_permissions(snap['machines'])
+        if matches:
+            snap['summary']['matching'] = matches
         snap['summary']['note'] = self.note(snap['machines'], snap['summary'], marked=True, sub_notify=prefs['sub_notify'])
         if self.addresses:
             snap['summary']['addresses'] = self.addresses.get()
@@ -1486,21 +1498,21 @@ class App:
             if not marked:
                 self.feat.dispatch.mark(machines)  # a task a chat sent waits for the person only at a prompt
             sn = self.prefs()['sub_notify'] if sub_notify is None else sub_notify
-            return notes_mod.pick(machines, summary, self.clock(), self.guard.held, sub_notify=sn)
+            return notes_mod.pick(machines, summary, self.clock(), self.guard.held, sub_notify=sn, counts=summary)
         except Exception:
             log('note failed: ' + traceback.format_exc(limit=2))
             return None
 
-    def summary(self):
+    def summary(self, widget_check=False):
         snap = self.fleet.snapshot()
         self._apply_overlay(snap)
         try:
             self.feat.started.apply(snap)  # the top line never names a chat the lists leave out
         except Exception:
             log('started failed: ' + traceback.format_exc())
-        sm = self.fleet.summary()
+        sm = self.fleet.summary(snap['machines'])
         sm['note'] = self.note(snap['machines'], sm)
-        if self.addresses:
+        if not widget_check and self.addresses:
             sm['addresses'] = self.addresses.get()
         return sm
 
@@ -1809,7 +1821,7 @@ class App:
         dev = ' '.join(''.join(c if c.isprintable() else ' ' for c in dev).split())[:60] if isinstance(dev, str) else ''
         return {k: v for k, v in (('app', origin), ('device', dev), ('from', peer)) if v}
 
-    def answer(self, body, origin, peer):
+    def answer(self, body, origin, peer, ua=''):
         """POST /api/answer {machine, sid, id, choice, answers?, message?, device?}. The computer checks the id and
         everything else itself, and its waiting process checks it again; nothing about the request is kept here. A question
         that the server asked for a chat (subchats.py) is answered here and never reaches the chat."""
@@ -1820,9 +1832,29 @@ class App:
             raise HttpError(400, 'Say which request this answers, and the answer.')
         req = {'verb': 'answer', 'sid': sid, 'by': self._who(body, origin, peer),
                **{k: body[k] for k in ('id', 'choice', 'answers', 'message') if body.get(k) is not None}}
+        if 'review' in body:
+            if (origin not in features_mod.APP_ORIGINS or App._non_person_sender(body, origin, ua)
+                    or body.get('choice') not in ('allow', 'deny')
+                    or not isinstance(body.get('review'), str) or not body['review']
+                    or body.get('answers') is not None or body.get('message') is not None):
+                raise HttpError(409, 'Review the question in the app.')
+            if hasattr(self, 'fleet') and isinstance(getattr(self.fleet, 'state', None), dict):
+                with self.fleet.lock:
+                    sessions = list((self.fleet.state.get(name) or {}).get('sessions') or [])
+                if not any(s.get('sid') == sid and any(isinstance(a, dict) and a.get('id') == body['id']
+                                                       and a.get('review') == body['review']
+                                                       for a in (s.get('asks') or []))
+                           for s in sessions):
+                    raise HttpError(409, 'Review the question in the app.')
+            req['review'] = body['review']
         try:
-            return self._call(name, req)
+            result = self._call(name, req)
+            if 'review' in body and result.get('already'):
+                raise HttpError(409, 'Another answer arrived first.')
+            return result
         except HttpError as e:
+            if 'review' in body:
+                raise
             if 'already answered' in str(e).lower():
                 # Never reinterpret text intended for an old prompt as a new answer.
                 if body.get('message') or body.get('answers'):
@@ -1892,7 +1924,18 @@ class App:
             old = self._sent_before(name, sid, mid, text)
         if old:
             return old
-        _, s = self._session(name, sid, look=True)
+        m, s = self._session(name, sid, look=True)
+        with self.overlay_lock:
+            ov = dict(self.overlay.get((name, sid)) or {})
+        ov_status = (ov.get('status') if bool(ov) and self.clock() - ov['at'] <= OVERLAY_FOR
+                     and ov['at'] >= (m.get('asked') or 0) else None)
+        waiting_ov = ov_status == 'waiting'
+        if body.get('watch_fix') and (s.get('status') != 'idle' or ov_status not in (None, 'idle') or s.get('ask') or s.get('asks') or s.get('waiting')):
+            raise HttpError(409, 'Wait for the chat to be idle before starting a fix.', {'before_send': True})
+        # Codex reports a prompt but has no hook for answering its exact ID.
+        # Never turn a stale reply into a resume job or a new prompt.
+        if s.get('agent') == 'codex' and (s.get('status') == 'waiting' or waiting_ov or s.get('asks') or s.get('waiting')):
+            raise HttpError(409, 'Open Terminal and answer the current Codex question there. Nothing was sent.', {'before_send': True})
         # A chat can fall asleep between preparing a spoken message and sending it.
         # Older apps do not send this field and retain their existing confirmation flow.
         if body.get('voice') is True and (s.get('asks') or s.get('ask') or s.get('waiting')):
@@ -1919,7 +1962,7 @@ class App:
                                                'in_turn': True, 'want': mid and hashlib.sha256(f'{sid}/{mid}'.encode()).hexdigest()[:12],
                                                'said': [said]}, self._title(name, sid), **ids)
             return dict(r, **extra_out) if extra_out else r
-        if s.get('agent') == 'codex':  # asleep or waiting: it starts with the message as its next prompt
+        if s.get('agent') == 'codex':  # asleep or idle: it starts with the message as its next prompt
             r = self._submit('message', name, {'req': {'verb': 'resume', 'sid': sid, 'relaunch': True, 'prompt': text}, 'wait_idle': True,
                                                'said': [said]}, self._title(name, sid), **ids)
             return dict(r, **extra_out) if extra_out else r
@@ -2806,9 +2849,9 @@ class App:
     def _widget_check(self, quiet=False):
         if not self.widget_pusher:
             return
-        s = self.fleet.summary()
+        s = self.summary(widget_check=True)
         pct = lambda v: round(v) if isinstance(v, (int, float)) else None
-        key = json.dumps([pct(s.get('five_hour')), pct(s.get('seven_day')), s.get('running'), s.get('cold'), s.get('online'),
+        key = json.dumps([s.get('needs_you'), pct(s.get('five_hour')), pct(s.get('seven_day')), s.get('running'), s.get('cold'), s.get('online'),
                           s.get('sessions'), [(m['name'], m['online'], m['running'], m['cold']) for m in s.get('machine_list') or []]])
         w = self._widget
         with self.widget_lock:
@@ -3595,18 +3638,37 @@ class App:
             if not isinstance(answered, bool):
                 raise HttpError(400, 'answered is true or false')
         with self.prefs_lock:
+            raw = self._prefs_raw()
+            before = options_mod.notify_clean(raw.get('notify'))
+            if isinstance(body, dict) and 'restore_notify' in body:
+                receipt = body['restore_notify']
+                if (len(body) != 1 or answered or not isinstance(receipt, dict) or set(receipt) != {'was', 'now'}
+                        or not all(isinstance(row, dict) and set(row) == set(options_mod.NOTIFY_KEYS)
+                                   and all(isinstance(v, bool) for v in row.values()) for row in receipt.values())):
+                    raise HttpError(400, 'Check the phone notification settings again.')
+                if before == receipt['was']:
+                    return self.setup_options()  # retry after a lost response
+                if before != receipt['now']:
+                    raise HttpError(409, 'Phone notifications have changed. Check them again.')
+                self._set_prefs({'notify': receipt['was']})
+                return self.setup_options()
+            live = {o['key']: o['on'] for o in options_mod.setup_view(raw)['options']}
             try:
                 if isinstance(body, dict) and 'restore' in body:
                     body = dict(body)
                     expected = body.pop('restore')
-                    live = {o['key']: o['on'] for o in self.setup_options()['options']}
                     if len(body) != 1 or not isinstance(expected, bool) or live.get(next(iter(body))) is not expected:
                         raise HttpError(409, 'This setting has changed. Check it again.')
-                change = options_mod.setup_changes(self._prefs_raw(), body)
+                change = options_mod.setup_changes(raw, body)
             except ValueError as e:
                 raise HttpError(400, str(e))
             self._set_prefs(dict(change, options_seen=True), answered=answered)
-            return self.setup_options()
+            result = self.setup_options()
+            result['changed'] = [o['key'] for o in result['options']
+                                 if o['key'] in body and live.get(o['key']) is not o['on']]
+            if 'notify' in change:
+                result['undo_notify'] = {'was': before, 'now': change['notify']}
+            return result
 
     def answer_options(self, body):
         """POST /api/setup/options/answer {"answer": "keep" or "off"}: the one-time question to an earlier install. The
@@ -4108,6 +4170,8 @@ class App:
         queued the launch already, and a second copy is a second chat. That it is going out is saved first, and a start
         gets its job's id from here, so a server that restarts meanwhile can ask what became of it (_take_jobs)."""
         mark = {}
+        if req.get('verb') == 'start':
+            self._check_start_action(name, req.get('agent') or 'claude')
         if req.get('verb') == 'start' and req.get('agent') in tuple(fleet_mod.ACP) and req['agent'] not in ((self.fleet.state.get(name) or {}).get('features') or []):
             self._sure_acp(name, req['agent'])  # (one that waited, and its computer has an older helper now)
         with self.jobs_lock:
@@ -4837,7 +4901,13 @@ class App:
             return self.keys_readiness((query or {}).get('days', [''])[0], peer)
         if path == '/api/keys/devices':  # the paired devices, from the node on this computer (nodes.py)
             try:
-                return self.phones.named(nodes_mod.devices())
+                devices = self.phones.named(nodes_mod.devices())
+                warning = devices.get('claimed')
+                if warning and warning.get('pair'):
+                    here = nodes_mod.own_machine(self.cfg_dir)
+                    if isinstance(here, str) and here:
+                        warning['line'] = f"Connected to {self._label(here)}. " + warning['line']
+                return devices
             except OSError as e:
                 raise HttpError(502, f'The node on this computer did not answer ({e}).')
         if path == '/api/push/devices':  # the phones that get notifications (phones.py)
@@ -5099,9 +5169,14 @@ class App:
         # {"remove": "<device id>"}: that device's key stops working. Not /api/devices, which is where a phone
         # registers for notifications.
         if path == '/api/keys/devices':
-            if body.get('stay') is True:
+            if 'stay_for' in body or body.get('stay') is True:
+                pair = body.get('stay_for')
+                if 'stay_for' in body and (not isinstance(pair, str) or not 0 < len(pair) <= 512 or len(body) != 1):
+                    raise HttpError(400, 'Check the home computers again.')
                 try:
-                    return nodes_mod.home_stay()
+                    return nodes_mod.home_stay(pair=pair)
+                except nodes_mod.Refused as e:
+                    raise HttpError(409, str(e))
                 except OSError as e:
                     raise HttpError(502, f'The node on this computer could not settle it ({e}).')
             if 'rename' in body:
@@ -5121,7 +5196,7 @@ class App:
         if path == '/api/relaunch':
             return self.relaunch(body)
         if path == '/api/answer':
-            return self.answer(body, origin, peer)
+            return self.answer(body, origin, peer, ua)
         if path == '/api/message':
             return self.message(body, 'chat' if self._non_person_sender(body, origin, ua) else origin, peer)
         if path == '/api/interrupt':
@@ -5281,6 +5356,8 @@ class App:
                 self._by_person(origin)
             return self.set_prefs(body, origin=origin)
         if path == '/api/setup/options':
+            if isinstance(body, dict) and 'restore_notify' in body:
+                self._by_person(origin)
             return self.set_setup_options(body)
         if path == '/api/setup/options/answer':
             return self.answer_options(body)
@@ -5322,7 +5399,7 @@ class App:
             if not self.push_test:
                 return {'ok': False, 'why': options_mod.push_view(False, self.push_state())['explain'], 'devices': []}
             return self.push_test()
-        r = self.feat.post(path, body, origin, peer)
+        r = self.feat.post(path, body, origin, peer, ua=ua)
         if r is not None:
             return r
         raise HttpError(404, 'not found')

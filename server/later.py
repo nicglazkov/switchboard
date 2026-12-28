@@ -172,7 +172,9 @@ class Later:
             at = (u.get(window) or {}).get('reset')
             if not num(at) or at <= now:
                 raise bad(f"The reset time for the {WINDOWS[window]} limit is unknown. Choose a specific time instead.")
-            return {'kind': 'reset', 'window': window, 'at': at + RESET_SLACK}
+            pct = u[window].get('pct')
+            return {'kind': 'reset', 'window': window, 'at': at + RESET_SLACK,
+                    **({'before_pct': pct} if num(pct) else {})}
         raise bad('when is now, on, at or reset')
 
     def _online(self, name):
@@ -255,6 +257,23 @@ class Later:
         if w['kind'] != 'on' and now < w['at']:
             return f'Waiting for the {carryon.limit_name(w)} limit to reset.' if w['kind'] == 'reset' \
                 else 'Waiting for its start time.'
+        if w['kind'] == 'reset' and not it.get('chat'):
+            aid = it['plan']['req'].get('account')
+            usage = self.app.fleet.usage(account=aid) if aid else self.app.fleet.usage()
+            for key in WINDOWS:
+                row = usage.get(key) or {}
+                reset, pct = row.get('reset'), row.get('pct')
+                if key == w.get('window') and 'before_pct' in w and not num(reset):
+                    return 'Waiting for the computer to report the reset.'
+                if num(reset) and reset + RESET_SLACK > now:
+                    if num(pct) and pct >= 100:
+                        return f'Waiting for the {WINDOWS[key]} limit to reset.'
+                    if key == w['window'] and reset + RESET_SLACK > w['at']:
+                        seen = row.get('seen', usage.get('updated'))
+                        if not (num(seen) and seen >= w['at'] - RESET_SLACK and num(pct)
+                                and num(w.get('before_pct'))
+                                and (pct < w['before_pct'] or (pct == 0 and w['before_pct'] == 0))):
+                            return 'The reset moved. Waiting for the new time.'
         if it.get('chat') and self._online(it['machine']) and now < (it.get('after') or 0):
             return f'{self.app._label(it["machine"])} could not be reached a moment ago. Waiting to try again.'
         if not self._online(it['machine']) or now < (it.get('after') or 0):

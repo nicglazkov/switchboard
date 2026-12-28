@@ -82,6 +82,11 @@ class CodexActions177Tests(unittest.TestCase):
              mock.patch.object(sb, 'codex_stop_run', side_effect=lambda run, _r: stopped.append(run) or True), \
              mock.patch.object(sb, '_uncommitted_count', return_value=(0, False)):
 
+            with mock.patch.object(sb, 'codex_status_now', return_value='waiting'):
+                with self.assertRaisesRegex(ValueError, 'Terminal'):
+                    sb.rpc_codex('resume', {'relaunch': True, 'prompt': 'yes'}, 1000.0, self.rec, alive={'run-1'})
+            self.assertFalse(stopped or launched)
+
             # 1. tail returns masked transcript excerpt
             t = sb.rpc_codex('tail', {'sid': SID1}, 1000.0, self.rec, alive=set())
             self.assertTrue(t['ok'])

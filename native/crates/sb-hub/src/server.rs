@@ -752,6 +752,11 @@ struct Input {
 }
 
 impl Input {
+    // A tiny frame still occupies a channel slot and keeps a buffer alive.
+    fn cost(len: usize) -> usize {
+        len.max(64)
+    }
+
     fn start(shared: &Arc<Shared>, id: u64) -> Input {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<axum::body::Bytes>();
         let waiting = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -763,7 +768,7 @@ impl Input {
                 // waits while the machine is slow to read; if the terminal is gone, its output ends too and the
                 // exit follows
                 shared.input(id, &b).await;
-                w.fetch_sub(b.len(), Ordering::Relaxed);
+                w.fetch_sub(Self::cost(b.len()), Ordering::Relaxed);
                 r.notify_one();
             }
         });
@@ -771,9 +776,12 @@ impl Input {
     }
 
     fn send(&self, b: axum::body::Bytes) {
-        self.waiting.fetch_add(b.len(), Ordering::Relaxed);
+        if b.is_empty() {
+            return;
+        }
+        self.waiting.fetch_add(Self::cost(b.len()), Ordering::Relaxed);
         if let Err(e) = self.tx.send(b) {
-            self.waiting.fetch_sub(e.0.len(), Ordering::Relaxed);
+            self.waiting.fetch_sub(Self::cost(e.0.len()), Ordering::Relaxed);
         }
     }
 
@@ -940,6 +948,17 @@ mod tests {
         ] {
             assert!(!public_path(p), "{p}");
         }
+    }
+
+    #[test]
+    fn tiny_input_frames_have_a_cost_and_empty_frames_are_ignored() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let input = Input { tx, waiting: Arc::default(), room: Arc::default() };
+        input.send(axum::body::Bytes::new());
+        assert!(rx.try_recv().is_err());
+        input.waiting.store(INPUT_WAITING - 2, Ordering::Relaxed);
+        input.send(axum::body::Bytes::from_static(b"x"));
+        assert!(input.full());
     }
 
     #[test]

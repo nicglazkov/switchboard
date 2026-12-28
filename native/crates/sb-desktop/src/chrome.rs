@@ -1497,6 +1497,8 @@ impl BoardView {
                     let sub = shell_sub(&p.program, first);
                     let id = p.id.clone();
                     row(("add-term", n).into(), "term", p.name.clone(), sub, first.then(|| ui::term_cap("T")))
+                        .when(first, |d| d.bg(t.sel))
+                        .tooltip(ui::tip_text(p.program.clone()))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.open_local(Some(&id), cx)))
                         .into_any_element()
                 })

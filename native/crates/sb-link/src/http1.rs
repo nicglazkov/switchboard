@@ -105,7 +105,11 @@ pub async fn read_head_bytes<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<(Vec
         }
         got.extend_from_slice(&buf[..n]);
         if let Some(i) = got[from..].windows(4).position(|w| w == b"\r\n\r\n") {
-            let rest = got.split_off(from + i + 4);
+            let end = from + i + 4;
+            if end > HEAD_MAX {
+                return Err(bad("the head is too long"));
+            }
+            let rest = got.split_off(end);
             return Ok((got, rest));
         }
         if got.len() > HEAD_MAX {
@@ -225,6 +229,15 @@ pub fn answer(status: u16, body: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_head_limit_includes_the_terminator_but_excludes_the_body() {
+        let prefix = vec![b'x'; HEAD_MAX - 4];
+        let mut exact = prefix.as_slice().chain(&b"\r\n\r\nbody"[..]);
+        assert_eq!(read_head_bytes(&mut exact).await.unwrap().1, b"body");
+        let mut long = prefix.as_slice().chain(&b"x\r\n\r\n"[..]);
+        assert!(read_head_bytes(&mut long).await.is_err());
+    }
 
     #[tokio::test]
     async fn a_request_head_is_read_whole_however_it_arrives() {

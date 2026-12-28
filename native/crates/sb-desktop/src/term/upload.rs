@@ -102,10 +102,7 @@ pub(crate) fn paste_step(live: bool, ticks: u32) -> ReplyStep {
 
 /// The notice when a pasted path never went in: its title, and the path to copy.
 pub(crate) fn not_pasted(path: &str) -> (&'static str, String) {
-    (
-        "The file arrived, but the terminal was disconnected. Reconnect and paste the file path.",
-        format!("Its path: {}", path.trim()),
-    )
+    ("The file arrived. Check the chat and paste the path there.", format!("Its path: {}", path.trim()))
 }
 
 /// What a reply that waits for its chat's tab does next.
@@ -149,12 +146,16 @@ impl TermTab {
             }
             return;
         }
+        let destination = (self.machine.clone(), self.key.clone());
         // Read one at a time in the background, so the files still go in the order they were dropped.
         cx.spawn(async move |this, cx| {
             for p in paths {
                 let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
                 let read = cx.background_executor().spawn(async move { read_file(&p) }).await;
                 let sent = this.update(cx, |t, cx| match read {
+                    Ok(_) if !t.upload_target(&destination.0, destination.1.as_deref(), cx) => {
+                        t.up_fail(name, "The chat changed. Attach the file again.".into(), cx);
+                    }
                     Ok(bytes) => t.send_bytes(name, bytes, cx),
                     Err(why) => t.up_fail(name, why, cx),
                 });
@@ -241,18 +242,54 @@ impl TermTab {
 
     /// Whether a sent file's path can go in: `Type` now, `Wait` for a link that is coming back or for what waits to
     /// go in first (a chat that was just brought back is not ready at once), `GiveUp` when the terminal is not attached or
-    /// its chat never got ready.
+    /// the resume failed.
     pub(crate) fn path_step(&self) -> ReplyStep {
         if self.link_away() || self.phase.connecting() || self.settling() || self.replies > 0 {
             ReplyStep::Wait
         } else if self.phase == Phase::Open && self.conn.as_ref().is_none_or(|c| c.is_closed()) {
             // the link just went, and the tab is about to hear of it
             ReplyStep::Wait
-        } else if self.phase == Phase::Open && (!self.never_ready || self.takes_input()) {
+        } else if self.phase == Phase::Open {
+            // Settling ended. A plain terminal may never request bracketed paste.
             ReplyStep::Type
         } else {
             ReplyStep::GiveUp
         }
+    }
+
+    pub(super) fn paste_upload(&mut self, path: &str, cx: &mut Context<Self>) -> bool {
+        if self.path_step() != ReplyStep::Type {
+            return false;
+        }
+        let bracketed = self.term.mode().contains(TermMode::BRACKETED_PASTE);
+        let shown = if path.contains(' ') { format!("\"{path}\" ") } else { format!("{path} ") };
+        let before = self.pasting;
+        self.pasted(&shown, bracketed, cx);
+        self.pasting > before
+    }
+
+    fn upload_target(&self, machine: &str, target: Option<&str>, cx: &gpui::App) -> bool {
+        self.machine == machine
+            && self.key.as_deref() == target
+            && self.chat(cx).is_none_or(|s| Some(s.key.as_str()) == target)
+    }
+
+    // Uploads outlive view changes and sometimes the session itself.
+    pub(super) fn deliver_upload(
+        &mut self,
+        machine: &str,
+        target: Option<&str>,
+        path: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.upload_target(machine, target, cx) {
+            return false;
+        }
+        if let Some(page) = self.visible_page().or_else(|| self.sleeping().then(|| self.asleep_page(cx))) {
+            page.update(cx, |p, cx| p.add_text(path, cx));
+            return true;
+        }
+        self.paste_upload(path, cx)
     }
 
     /// Sends one file to the chat's machine, then pastes its path there into the chat.
@@ -272,6 +309,7 @@ impl TermTab {
         });
         let core = self.app.read(cx).core.clone();
         let machine = self.machine.clone();
+        let target = (machine.clone(), self.key.clone());
         // Redraw while it goes, so the bar moves.
         cx.spawn(async move |this, cx| {
             loop {
@@ -301,23 +339,13 @@ impl TermTab {
                     Ok(u) => Some(u.path.clone()),
                     Err(_) => None,
                 };
-                let asleep = paste.is_some() && t.sleeping();
-                let pasted = asleep || (paste.is_some() && t.path_step() == ReplyStep::Type);
+                let pasted =
+                    paste.as_deref().is_some_and(|path| t.deliver_upload(&target.0, target.1.as_deref(), path, cx));
                 if let Some(u) = t.uploads.iter_mut().find(|u| u.id == id) {
                     u.state = match res {
                         Ok(r) => UpState::Done(r.path, pasted),
                         Err(e) => UpState::Failed(e.to_string()),
                     };
-                }
-                if let Some(path) = paste.filter(|_| pasted) {
-                    if asleep {
-                        // a sleeping chat has no prompt yet: it goes into the box that wakes it
-                        return t.asleep_page(cx).update(cx, |p, cx| p.add_text(&path, cx));
-                    }
-                    let bracketed = t.term.mode().contains(TermMode::BRACKETED_PASTE);
-                    let shown = if path.contains(' ') { format!("\"{path}\" ") } else { format!("{path} ") };
-                    t.line.pasted();
-                    t.typed(keys::paste(&shown, bracketed), cx);
                 }
                 // A pasted file's chip leaves after a few seconds; one not pasted keeps its path in view, and a
                 // failed one stays, until it is closed.
@@ -629,7 +657,7 @@ mod tests {
         assert_eq!(paste_step(true, 3), ReplyStep::Type);
         assert_eq!(paste_step(true, OPEN_WAIT_TICKS), ReplyStep::Type, "it made it just then");
         let (title, sub) = not_pasted("'/tmp/my file.txt' ");
-        assert_eq!(title, "The file arrived, but the terminal was disconnected. Reconnect and paste the file path.");
+        assert_eq!(title, "The file arrived. Check the chat and paste the path there.");
         assert_eq!(sub, "Its path: '/tmp/my file.txt'");
     }
 

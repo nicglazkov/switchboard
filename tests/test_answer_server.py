@@ -82,11 +82,29 @@ class AnswerServerTest(unittest.TestCase):
         app = self.chat(agent='codex')
         for path in ('/api/answer', '/api/interrupt'):
             self.assertIn('Codex', self.fails(409, app, path, {'machine': 'desk', 'sid': SID}))
-        # Writing to a Codex chat is always allowed
-        r = app.post('/api/message', {'machine': 'desk', 'sid': SID, 'text': 'Keep going'}, APP)
+        # An idle Codex chat accepts messages
+        body = {'machine': 'desk', 'sid': SID, 'text': 'Keep going', 'id': 'message-1'}
+        r = app.post('/api/message', body, APP)
         self.assertTrue(r['ok'])
+        self.assertEqual(app.post('/api/message', body, APP)['job'], r['job'])
+        self.fails(409, app, '/api/message', dict(body, text='Another request'), APP)
         app.fleet.state['desk']['features'] = []
         self.assertIn('Update Switchboard', self.fails(409, app, '/api/answer', {'machine': 'desk', 'sid': SID}))
+
+    def test_a_waiting_codex_prompt_never_becomes_a_new_turn(self):
+        app = self.chat(agent='codex', status='waiting')
+        for _ in range(2):
+            self.assertIn('Terminal', self.fails(409, app, '/api/message',
+                          {'machine': 'desk', 'sid': SID, 'text': 'yes', 'id': 'message-1'}, APP))
+        for verb in ('resume', 'asks', 'answer'):
+            self.assertFalse(self.m.got(verb))
+
+    def test_a_fresh_codex_wait_ping_blocks_messages_before_the_next_poll(self):
+        app = self.chat(agent='codex', status='idle')
+        app.ping({'machine': 'desk', 'session_id': SID, 'why': 'wait', 'kind': 'permission_prompt'})
+        self.assertIn('Terminal', self.fails(409, app, '/api/message',
+                      {'machine': 'desk', 'sid': SID, 'text': 'yes', 'id': 'message-2'}, APP))
+        self.assertFalse(self.m.got('resume'))
 
     def test_a_message_resumes_the_chat_once(self):
         app = self.chat(launch={'flags': [['--permission-mode', 'plan']]})
@@ -189,6 +207,41 @@ class AnswerServerTest(unittest.TestCase):
         self.assertEqual(self.m.got('answer'), [])
         self.assertTrue(send(**{'X-Switchboard': '1'})['ok'])
         self.assertEqual(self.m.got('answer')[0]['by']['from'], '127.0.0.1')
+
+    def test_review_answer_and_watch_enforce_person_sender_and_live_state(self):
+        old_app = self.chat(status='waiting', asks=[{'id': QID}])
+        base = {'machine': 'desk', 'sid': SID, 'id': QID, 'choice': 'allow', 'review': 'scope'}
+        self.fails(409, old_app, '/api/answer', base, APP)
+        self.assertEqual(self.m.got('answer'), [])
+
+        app = self.chat(status='waiting', asks=[{'id': QID, 'review': 'scope'}])
+        for bad_body, bad_ua in (
+            (dict(base, by='chat'), APP),
+            (base, 'curl/8.0 SwitchboardDesktop/1'),
+            (base, 'Python-urllib/3.9 SwitchboardDesktop/1'),
+            (dict(base, review=''), APP),
+            (dict(base, review=None), APP),
+            (dict(base, review='other'), APP),
+            (dict(base, message='extra'), APP),
+            (dict(base, answers=[]), APP),
+        ):
+            self.fails(409, app, '/api/answer', bad_body, bad_ua)
+        self.assertEqual(self.m.got('answer'), [])
+        self.assertTrue(app.post('/api/answer', base, APP)['ok'])
+        self.assertEqual(self.m.got('answer')[0]['review'], 'scope')
+
+        pr_body = {'machine': 'desk', 'sid': SID, 'url': 'https://github.com/example/shop/pull/4', 'watch_action': 'watch'}
+        self.fails(403, app, '/api/pr', dict(pr_body, by='chat'), APP)
+        self.fails(403, app, '/api/pr', pr_body, 'curl/8.0 SwitchboardDesktop/1')
+
+        idle_app = self.chat(status='idle')
+        idle_app.ping({'machine': 'desk', 'session_id': SID, 'why': 'prompt'})
+        with self.assertRaises(server.HttpError) as ctx:
+            idle_app.post('/api/message',
+                          {'machine': 'desk', 'sid': SID, 'text': 'Fix it', 'id': 'watch-fix-1', 'watch_fix': True}, APP)
+        self.assertEqual(ctx.exception.code, 409)
+        self.assertTrue(ctx.exception.extra.get('before_send'))
+        self.assertEqual(self.m.got('resume'), [])
 
 
 del ServerJobTest  # its own tests run in test_server_jobs, not here too

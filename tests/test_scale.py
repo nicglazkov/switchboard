@@ -8,7 +8,10 @@ and search (/api/browse?q=..., /api/chats?q=...), asserting each stays under 1.0
 import gzip, http.client, json, sys, tempfile, threading, time, tracemalloc, unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
+SERVER = Path(__file__).resolve().parents[1] / 'server'
+if not all((SERVER / f).is_file() for f in ('server.py', 'fleet.py')):
+    raise unittest.SkipTest('Server sources are missing')
+sys.path.insert(0, str(SERVER))
 import fleet, server  # noqa: E402
 
 TARGET_S = 1.0
@@ -80,10 +83,9 @@ def _http_get(port, path, use_gzip=True):
     return status, wall, cpu, len(raw), len(body), json.loads(body)
 
 
-def _setup_app(n_machines, n_chats):
+def _setup_app(n_machines, n_chats, tmp):
     now = 1791782400.0
     machines, per = _make_fleet_data(n_machines, n_chats, now=now)
-    tmp = Path(tempfile.mkdtemp(prefix='sb-scale-'))
     state_dir, cfg_dir = tmp / 'state', tmp / 'cfg'
     state_dir.mkdir()
     cfg_dir.mkdir()
@@ -151,15 +153,18 @@ class ScaleTest(unittest.TestCase):
         try:
             report = []
             for n_mach, n_chats in TIERS:
-                app = _setup_app(n_mach, n_chats)
+                folder = tempfile.TemporaryDirectory(prefix='sb-scale-')
+                self.addCleanup(folder.cleanup)
+                app = _setup_app(n_mach, n_chats, Path(folder.name))
                 srv, port = _run_server(app)
                 try:
                     st_b, w_board, c_board, wire_b, raw_b, board_json = _http_get(port, '/api/sessions')
                     st_l, w_list, c_list, wire_l, raw_l, list_json = _http_get(port, '/api/browse?limit=50')
                     st_s, w_search, c_search, wire_s, raw_s, search_json = _http_get(port, '/api/browse?q=payment&limit=50')
                     st_c, w_chats, c_chats, wire_c, raw_c, chats_json = _http_get(port, '/api/chats?q=payment')
+                    st_m, w_machines, c_machines, wire_m, _, machines_json = _http_get(port, '/api/machines')
                     tracemalloc.start()  # after the clock: following every allocation makes the same request twice as slow
-                    for path in ('/api/sessions', '/api/browse?limit=50', '/api/browse?q=payment&limit=50', '/api/chats?q=payment'):
+                    for path in ('/api/machines', '/api/sessions', '/api/browse?limit=50', '/api/browse?q=payment&limit=50', '/api/chats?q=payment'):
                         _http_get(port, path)
                     cur_mem, peak_mem = tracemalloc.get_traced_memory()
                     tracemalloc.stop()
@@ -168,6 +173,8 @@ class ScaleTest(unittest.TestCase):
                     srv.server_close()
 
                 self.assertEqual((st_b, st_l, st_s, st_c), (200, 200, 200, 200))
+                self.assertEqual(st_m, 200)
+                self.assertEqual(len(machines_json['machines']), n_mach)
                 self.assertEqual(len(board_json['machines']), n_mach)
                 self.assertEqual(list_json['total'], n_chats)
                 self.assertGreater(search_json['total'], 0)
@@ -175,8 +182,11 @@ class ScaleTest(unittest.TestCase):
 
                 cpu, kib, mib = BUDGETS[n_chats]
                 for endpoint, wall, used, wire in (
+                        ('machines', w_machines, c_machines, wire_m),
                         ('board', w_board, c_board, wire_b), ('list', w_list, c_list, wire_l),
                         ('search', w_search, c_search, wire_s), ('chats_q', w_chats, c_chats, wire_c)):
+                    print(f'{n_chats} chats {endpoint}: wall={wall:.4f}s cpu={used:.4f}s wire={wire}B '
+                          f'tier peak={peak_mem}B', flush=True)
                     for metric, value, limit in (('wall seconds', wall, TARGET_S), ('CPU seconds', used, cpu),
                                                  ('wire bytes', wire, kib * 1024)):
                         self.assertLess(value, limit, f'{n_chats} chats, {endpoint}, {metric}: {value} >= {limit}')
@@ -199,6 +209,7 @@ class ScaleTest(unittest.TestCase):
                     'mem_mb': round(cur_mem / (1024.0 * 1024.0), 1),
                     'peak_mb': round(peak_mem / (1024.0 * 1024.0), 1),
                 }
+                row.update(machines_s=w_machines, machines_cpu_s=c_machines, machines_bytes=wire_m)
                 report.append(row)
                 print(
                     f"scale {n_mach:4d}m/{n_chats:5d}c: "
@@ -210,11 +221,7 @@ class ScaleTest(unittest.TestCase):
                     flush=True,
                 )
 
-            top = report[-1]
-            self.assertLess(top['board_s'], TARGET_S, f"board too slow at 1000m/10000c: {top}")
-            self.assertLess(top['list_s'], TARGET_S, f"list too slow at 1000m/10000c: {top}")
-            self.assertLess(top['search_s'], TARGET_S, f"search too slow at 1000m/10000c: {top}")
-            self.assertLess(top['chats_q_s'], TARGET_S, f"chats search too slow at 1000m/10000c: {top}")
+            self.assertEqual([r['chats'] for r in report], [30, 300, 1000, 10000])
         finally:
             tracemalloc.stop()
 

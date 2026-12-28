@@ -104,14 +104,14 @@ folders and a new Git worktree.
 
 ## Claude in Chrome
 
-Turn on **Claude in Chrome** in the New sheet and the Codex chat gets the same browser tools a Claude chat gets:
-it can open tabs, read pages, click, type and fill forms in your own Chrome, with your sign-ins. Switchboard runs
-Claude Code's browser tools server for that chat (`claude --claude-in-chrome-mcp`) and hands it to Codex as an MCP
-server for that run only. Nothing is added to the account's `config.toml`.
+Turn on **Claude in Chrome** to request Claude Code's browser tools for this Codex run. Switchboard uses
+`claude --claude-in-chrome-mcp` on the chat computer and leaves the account's `config.toml` alone. If Claude Code
+is missing or blocked by the OS, the chat can start without the tools.
 
-It needs what a Claude chat needs: Claude Code on that computer, and the Claude extension in Chrome, signed in to
-the same Claude account as Claude Code. The extension's own site permissions apply as they do for Claude. Codex
-asks before a browser action the way it asks before any tool, unless approvals are off for the chat.
+Open Chrome on that computer, enable the Claude extension and sign it in to the same Claude account as Claude Code.
+Check the profile and site grants before giving the chat a task. A running connector cannot confirm sign-in.
+Keep approvals on.
+Whether Codex asks at the same points as Claude and whether the bridge consumes Claude plan usage remain unknown.
 
 The models and reasoning efforts come from the account's own Codex (`model/list`), asked about once an hour and
 whenever you refresh the account, so a model OpenAI adds shows up without a Switchboard update. Each model offers

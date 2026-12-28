@@ -5,6 +5,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+if not all((ROOT / 'server' / f).is_file() for f in ('activity.py', 'durable.py')):
+    raise unittest.SkipTest('Activity sources are missing')
 sys.path.insert(0, str(ROOT / 'server'))
 
 import activity as activity_mod
@@ -46,6 +48,29 @@ class ActivityTest(unittest.TestCase):
         self.addCleanup(self.td.cleanup)
         self.app = FakeApp(self.td.name)
         self.act = activity_mod.Activity(self.app, HttpError)
+
+    def test_board_and_full_list_agree_past_forty_entries(self):
+        for i in range(45):
+            self.act.record('done', str(i), at=self.app.now + i)
+        snap = {}
+        self.act.decorate(snap)
+        self.assertEqual(snap['activity']['items'], self.act.view()['items'])
+        self.assertEqual(len(snap['activity']['items']), 45)
+
+    def test_budget_stop_has_one_link_per_chat(self):
+        a = dict(machine='desk', sid='a')
+        b = dict(machine='desk', sid='b')
+        self.act.record_budget_stop('default', 'Limit reached.', [a], [b, a])
+        self.assertEqual(self.app.bumps, 1)
+        self.assertEqual({row['sid'] for row in self.act.view()['items']}, {'a', 'b'})
+        self.assertEqual(self.act.view()['unread'], 2)
+
+    def test_failed_move_opens_original_and_restart_opens_existing_chat(self):
+        failed = self.act.record_job(dict(kind='continue', state='error', machine='dest',
+                                          plan={'src': 'source', 'sid': 'original'}))
+        self.assertEqual(failed['url'], '/s/source/original')
+        done = self.act.record_job(dict(kind='relaunch', state='done', machine='desk', plan={'req': {'sid': 'a'}}))
+        self.assertEqual(done['url'], '/s/desk/a')
 
     def test_quiet_sub_chat_limit_is_not_unread_activity(self):
         self.app.prefs = lambda: {'sub_notify': False}

@@ -686,7 +686,7 @@ impl standin::Backend for Reach {
                 self.after.as_secs().max(1)
             ));
         } else {
-            log("keys: the home computer answers again");
+            log("keys: offline service ended");
             self.others.drop_all();
         }
     }

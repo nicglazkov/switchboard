@@ -422,6 +422,9 @@ pub struct Settings {
     pub chat_views: std::collections::BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_progress: Option<crate::serversetup::Progress>,
+    /// Only a successful local setup can mark its loopback address as installer-managed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_port: Option<u16>,
     #[serde(default)]
     pub last_chat: Option<(String, String, String, Option<String>, String, String)>,
     /// Setup notices ignored from the Notices tray ("machine:id"): gone until the problem changes.
@@ -522,6 +525,35 @@ pub struct Settings {
     /// types one; until then the app looks on the local network.
     #[serde(flatten)]
     pub saved: sb_core::servers::Saved,
+}
+
+impl Settings {
+    pub(crate) fn move_installed_server(&mut self, port: u16) -> bool {
+        let Some(old) = self.installed_port.filter(|p| *p != port) else { return false };
+        let was = format!("http://localhost:{old}");
+        let now = format!("http://localhost:{port}");
+        let Some(index) = self.saved.servers.iter().position(|u| u == &was) else { return false };
+        if self.saved.server_hidden.iter().any(|url| sb_core::servers::key(url) == now) {
+            // The replacement was explicitly removed. The abandoned listener
+            // can now belong to another program, so retire it too.
+            self.saved.remove(&was);
+            self.installed_port = None;
+            return true;
+        }
+        if self.saved.servers.contains(&now) {
+            self.saved.servers.remove(index);
+        } else {
+            self.saved.servers[index] = now.clone();
+        }
+        if let Some(progress) = &mut self.setup_progress {
+            progress.move_local(&was, &now);
+        }
+        if let Some(note) = self.saved.server_notes.remove(&was) {
+            self.saved.server_notes.entry(now).or_insert(note);
+        }
+        self.installed_port = Some(port);
+        true
+    }
 }
 
 /// The board window's last frame in screen points, and whether it was zoomed to fill the screen.
@@ -1248,6 +1280,14 @@ impl AppState {
             {
                 write_settings(p, &settings, false);
             }
+            if settings.installed_port.is_some()
+                && sb_core::hostsetup::server_installed(sb_core::hostsetup::Os::this())
+                && let Some(port) = sb_core::ports::installed_server_port()
+                && settings.move_installed_server(port)
+                && let Some(path) = &settings_path
+            {
+                write_settings(path, &settings, false);
+            }
             servers = settings.saved.connect_order();
         }
         let core = Arc::new(Core::new(CoreConfig { servers, cache_dir, user_agent: None }));
@@ -1688,6 +1728,13 @@ impl AppState {
     /// Settings > Machines: the user's Remove on a saved address.
     pub fn remove_server(&mut self, url: &str, cx: &mut Context<Self>) {
         if self.settings.saved.remove(url) {
+            if self
+                .settings
+                .installed_port
+                .is_some_and(|p| !self.settings.saved.servers.contains(&format!("http://localhost:{p}")))
+            {
+                self.settings.installed_port = None;
+            }
             self.save_settings();
             self.use_saved_order();
             cx.notify();
@@ -4235,7 +4282,10 @@ impl AppState {
             move |core| core.rename(&machine, &sid, &name),
             move |st, res, cx| {
                 match res {
-                    Ok(()) => {
+                    Ok(note) => {
+                        if let Some(note) = note {
+                            st.toast(note, None, true, cx);
+                        }
                         // Shown again, over a refresh that came back meanwhile with the old name.
                         if !shown.is_empty() {
                             st.snap.retitle(&key, &shown);
@@ -5425,6 +5475,33 @@ fn show_all_step(prefs: &mut Option<ApiPrefs>, on: bool) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_hidden_replacement_does_not_leave_the_abandoned_port_active() {
+        let mut s = super::Settings::default();
+        s.saved.add_typed("http://localhost:8130");
+        s.saved.add_typed("http://localhost:8140");
+        s.saved.remove("http://localhost:8140");
+        s.installed_port = Some(8130);
+        assert!(s.move_installed_server(8140));
+        assert!(s.saved.connect_order().is_empty());
+        assert_eq!(s.installed_port, None);
+    }
+
+    #[test]
+    fn only_local_setup_follows_the_installer_to_a_new_port() {
+        let mut s = super::Settings::default();
+        s.saved.add_typed("http://localhost:8130");
+        s.saved.add_typed("http://192.0.2.10:8130");
+        s.saved.worked("http://localhost:8130", 30.);
+        assert!(!s.move_installed_server(8140));
+        s.installed_port = Some(8130);
+        assert!(s.move_installed_server(8140));
+        assert_eq!(s.saved.connect_order(), ["http://localhost:8140", "http://192.0.2.10:8130"]);
+        assert!(!s.move_installed_server(8140));
+        s.saved.remove("http://localhost:8140");
+        assert!(!s.move_installed_server(8141));
+    }
+
     #[gpui::test]
     fn text_that_may_be_deleted_is_a_draft_for_a_day(cx: &mut gpui::TestAppContext) {
         let app = cx.update(super::init_for_test);

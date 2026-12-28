@@ -27,8 +27,8 @@ use crate::identity::{DeviceId, DeviceKey};
 use crate::paired::Paired;
 use crate::tunnel::{self, PipeOptions, Target, Targets};
 use iroh::endpoint::{
-    AfterHandshakeOutcome, BindOpts, ConnectError, ConnectWithOptsError, Connection, EndpointHooks, PortmapperConfig,
-    QuicConnectError, QuicTransportConfig, RecvStream, SendStream, Side, presets,
+    AfterHandshakeOutcome, BindOpts, ConnectError, ConnectWithOptsError, ConnectingError, Connection, ConnectionError,
+    EndpointHooks, PortmapperConfig, QuicConnectError, QuicTransportConfig, RecvStream, SendStream, Side, presets,
 };
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, Watcher};
 use std::collections::HashMap;
@@ -493,6 +493,23 @@ pub struct LinkEndpoint {
     list_rate: Rate,
     shown: Mutex<Option<Shown>>,
     ended: watch::Sender<bool>,
+}
+
+fn is_refused_close(e: &ConnectionError) -> bool {
+    matches!(
+        e,
+        ConnectionError::ApplicationClosed(close)
+            if close.error_code.into_inner() == u64::from(CLOSE_NOT_PAIRED)
+                || close.error_code.into_inner() == u64::from(CLOSE_REMOVED)
+    )
+}
+
+fn is_refused_connect(e: &ConnectError) -> bool {
+    match e {
+        ConnectError::Connecting { source: ConnectingError::ConnectionError { source, .. }, .. }
+        | ConnectError::Connection { source, .. } => is_refused_close(source),
+        _ => false,
+    }
 }
 
 /// Whether a dial failed because this side's own endpoint has stopped, which no other dial on it can change.
@@ -967,14 +984,14 @@ impl Tunnel {
                     Ok(addr) => match tokio::time::timeout(clocks.dial, self.ep.ep.connect(addr, ALPN_TUNNEL)).await {
                         Ok(Ok(conn)) => Ok(conn),
                         Ok(Err(e)) if stopped(&e) => {
-                            self.failed(format!("{e:#}"));
+                            self.failed(format!("{e:#}"), false);
                             self.ep.ended.send_replace(true);
                             return;
                         }
-                        Ok(Err(e)) => Err(format!("{e:#}")),
-                        Err(_) => Err("the other computer did not answer".to_string()),
+                        Ok(Err(e)) => Err((format!("{e:#}"), is_refused_connect(&e))),
+                        Err(_) => Err(("the other computer did not answer".to_string(), false)),
                     },
-                    Err(e) => Err(e.to_string()),
+                    Err(e) => Err((e.to_string(), false)),
                 }
             };
             // The handshake is over here before home has looked at who it is. A device that home turned down last time
@@ -982,7 +999,7 @@ impl Tunnel {
             let dialled = match dialled {
                 Ok(conn) if self.state.lock().unwrap_or_else(|e| e.into_inner()).refused => {
                     match tokio::time::timeout(TURNED_DOWN_IN, conn.closed()).await {
-                        Ok(e) => Err(e.to_string()),
+                        Ok(e) => Err((e.to_string(), is_refused_close(&e))),
                         Err(_) => Ok(conn),
                     }
                 }
@@ -996,11 +1013,11 @@ impl Tunnel {
                         *s = DialState { error: None, refused: false, since: Some(unix_now()), conn_id };
                     }
                     self.conn.send_replace(Some(conn.clone()));
-                    let why = self.watch(&conn, &clocks).await;
+                    let (why, refused) = self.watch(&conn, &clocks).await;
                     self.conn.send_replace(None);
-                    self.failed(why);
+                    self.failed(why, refused);
                 }
-                Err(why) => self.failed(why),
+                Err((why, refused)) => self.failed(why, refused),
             }
             // a connection that lasted starts the waits over
             wait = if began.elapsed() > clocks.backoff_max * 2 { clocks.backoff_first } else { wait };
@@ -1009,20 +1026,22 @@ impl Tunnel {
         }
     }
 
-    fn failed(&self, why: String) {
+    fn failed(&self, why: String, refused: bool) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.refused = why.contains("not paired") || why.contains("removed");
+        if refused {
+            s.refused = true;
+        }
         s.error = Some(why);
         s.since = None;
     }
 
-    /// Returns why the connection ended. Ends it itself when its path has gone silent.
-    async fn watch(&self, conn: &Connection, clocks: &Clocks) -> String {
+    /// Returns why the connection ended and whether home refused this device. Ends it itself when its path has gone silent.
+    async fn watch(&self, conn: &Connection, clocks: &Clocks) -> (String, bool) {
         let mut tick = tokio::time::interval((clocks.silent / 8).max(Duration::from_millis(50)));
         let (mut count, mut last) = (heard(conn), Instant::now());
         loop {
             tokio::select! {
-                e = conn.closed() => return e.to_string(),
+                e = conn.closed() => return (e.to_string(), is_refused_close(&e)),
                 _ = tick.tick() => {}
             }
             let now = heard(conn);
@@ -1031,7 +1050,7 @@ impl Tunnel {
             }
             if dead(self.waiting.oldest().map(|t| t.elapsed()), last.elapsed(), clocks) {
                 conn.close(CLOSE_SILENT.into(), b"silent");
-                return "the connection went silent".into();
+                return ("the connection went silent".into(), false);
             }
         }
     }

@@ -4,6 +4,10 @@ import base64, json, os, sys, threading, time, unittest, urllib.error, urllib.re
 from pathlib import Path
 from tempfile import mkdtemp
 
+from unittest import mock
+
+if not all((Path(__file__).resolve().parents[1] / f).is_file() for f in ('agent/sb.py', 'server/server.py', 'server/fleet.py')):
+    raise unittest.SkipTest('Upload sources are missing')
 from tests.helpers import fresh_sb
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
@@ -78,8 +82,16 @@ class AgentUploadTest(unittest.TestCase):
         self.assertEqual(n(None), 'file')
         self.assertEqual(n('.bashrc'), 'bashrc')
         self.assertEqual(n('CON.txt'), 'CON-file.txt')
+        self.assertEqual(n('com1.notes.txt'), 'com1-file.notes.txt')
         self.assertEqual(n('résumé "final" (2).pdf'), 'resume-final-2.pdf')
         self.assertEqual(n('a' * 300 + '.jpeg'), 'a' * 64 + '.jpeg')
+
+    def test_failed_publish_releases_the_reserved_name(self):
+        with mock.patch.object(os, 'replace', side_effect=PermissionError('busy')):
+            with self.assertRaises(PermissionError):
+                self.put(b'hello', 'note.txt')
+        self.assertFalse(list(self.sb.uploads_root().glob('*/note.txt')))
+        self.assertEqual(self.put(b'hello', 'note.txt')['name'], 'note.txt')
 
     def test_chunks_come_together_in_the_days_folder(self):
         data = os.urandom(5000)

@@ -77,7 +77,7 @@ struct Lane {
 /// paste in one terminal holds up neither the others nor the requests.
 #[derive(Default)]
 struct Waiting {
-    requests: VecDeque<Message>,
+    requests: VecDeque<(tokio::time::Instant, Message)>,
     request_bytes: usize,
     lanes: HashMap<u32, Lane>,
     /// The terminals with something waiting, next one first.
@@ -119,12 +119,12 @@ impl Waiting {
         Ok(())
     }
 
-    fn request(&mut self, m: Message) -> Result<(), Message> {
+    fn request(&mut self, until: tokio::time::Instant, m: Message) -> Result<(), Message> {
         if self.request_bytes > 0 && self.request_bytes + size_of(&m) > REQUEST_BYTES {
             return Err(m);
         }
         self.request_bytes += size_of(&m);
-        self.requests.push_back(m);
+        self.requests.push_back((until, m));
         Ok(())
     }
 
@@ -138,12 +138,15 @@ impl Waiting {
 
     /// The next message to send.
     fn next(&mut self) -> Option<Message> {
-        if (!self.request_was_last || self.turns.is_empty())
-            && let Some(m) = self.requests.pop_front()
-        {
-            self.request_bytes -= size_of(&m);
-            self.request_was_last = true;
-            return Some(m);
+        if !self.request_was_last || self.turns.is_empty() {
+            while let Some((until, m)) = self.requests.pop_front() {
+                self.request_bytes -= size_of(&m);
+                // A stalled link must not start an action after the hub reported a timeout.
+                if tokio::time::Instant::now() < until {
+                    self.request_was_last = true;
+                    return Some(m);
+                }
+            }
         }
         self.request_was_last = false;
         let ch = self.turns.pop_front()?;
@@ -199,6 +202,15 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+// A disconnected HTTP client can drop the future even before the request has room to queue.
+struct PendingRpc<'a>(&'a Link, u64);
+
+impl Drop for PendingRpc<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.rpcs).remove(&self.1);
+    }
+}
+
 impl Link {
     pub fn new(name: &str, era: u64, since: u64) -> Link {
         Link {
@@ -239,9 +251,13 @@ impl Link {
                 if w.shut {
                     return None;
                 }
-                if let Some(m) = w.next() {
+                let before = w.request_bytes;
+                let next = w.next();
+                if next.is_some() || w.request_bytes < before {
                     self.room.notify_waiters();
-                    return Some(m);
+                }
+                if next.is_some() {
+                    return next;
                 }
             }
             // (one task sends, and a notice given while it is not waiting is kept for it)
@@ -298,22 +314,20 @@ impl Link {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         lock(&self.rpcs).insert(id, tx);
+        let _pending = PendingRpc(self, id);
         let m = Message::Text(link_proto::encode(&ToNode::Rpc { id, req, timeout: timeout.as_secs().max(1) }).into());
+        let until = tokio::time::Instant::now() + timeout + Duration::from_secs(3);
         let answer = async {
-            if !self.queue_when_room(m, Waiting::request, || true).await {
-                lock(&self.rpcs).remove(&id);
+            if !self.queue_when_room(m, |w, m| w.request(until, m), || true).await {
                 return None;
             }
             rx.await.ok()
         };
         // the node enforces the timeout on sb.py; a little more here covers the trip
-        match tokio::time::timeout(timeout + Duration::from_secs(3), answer).await {
+        match tokio::time::timeout_at(until, answer).await {
             Ok(Some(v)) => Ok(v),
             Ok(None) => Err(RpcError::Gone),
-            Err(_) => {
-                lock(&self.rpcs).remove(&id);
-                Err(RpcError::Timeout)
-            }
+            Err(_) => Err(RpcError::Timeout),
         }
     }
 
@@ -505,6 +519,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stalled_link_skips_expired_actions_and_keeps_the_next_request() {
+        let mut w = Waiting::default();
+        let now = tokio::time::Instant::now();
+        w.request(now, Message::Text("expired".into())).unwrap();
+        assert!(w.next().is_none());
+        assert_eq!(w.request_bytes, 0);
+        w.request(now, Message::Text("expired".into())).unwrap();
+        w.request(now + Duration::from_secs(60), Message::Text("live".into())).unwrap();
+        assert!(matches!(w.next(), Some(Message::Text(t)) if t.as_str() == "live"));
+        assert_eq!(w.request_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_request_waiting_for_room_releases_its_reply_slot() {
+        let link = Link::new("lab", 1, 0);
+        lock(&link.waiting).request_bytes = REQUEST_BYTES;
+        let mut call = Box::pin(link.rpc(serde_json::json!({}), Duration::from_secs(5)));
+        tokio::select! {
+            biased;
+            _ = &mut call => panic!("no room to send"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert_eq!(lock(&link.rpcs).len(), 1);
+        drop(call);
+        assert!(lock(&link.rpcs).is_empty());
+    }
+
+    #[tokio::test]
     async fn a_paste_holds_up_neither_sizes_nor_requests_nor_new_terminals() {
         let link = Arc::new(Link::new("lab", 1, 0));
         let (term, _io) = link.open_term("c03ef0d9", 80, 24);
@@ -564,7 +606,8 @@ mod tests {
         }
         assert!(w.input_bytes <= INPUT_BYTES && w.input_bytes + crate::pty::INPUT_PIECE > INPUT_BYTES);
         let big = || Message::Text("x".repeat(3 << 20).into());
-        while w.request(big()).is_ok() {}
+        let until = tokio::time::Instant::now() + Duration::from_secs(60);
+        while w.request(until, big()).is_ok() {}
         assert!(w.request_bytes <= REQUEST_BYTES);
         // it is all counted out again
         while w.next().is_some() {}

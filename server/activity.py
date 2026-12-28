@@ -14,7 +14,7 @@ KEEP_DAYS = 14
 MIN_KEEP_DAYS = 1
 MAX_KEEP_DAYS = 90
 KEEP_MAX = 200
-SNAP_LIMIT = 40
+SNAP_LIMIT = KEEP_MAX  # The desktop tray renders this list directly, including older unread items.
 DEDUP_MAX = 300
 ID_RE = re.compile(r'act-[0-9a-f]{12}')
 KINDS = ('ask', 'finished', 'done', 'failed', 'limit', 'sent')
@@ -96,6 +96,10 @@ class Activity:
 
     # ---- recording (always quiet: never pushes or notifies)
     def record(self, kind, title, text='', *, machine=None, label=None, sid=None, tone=None, at=None, dedup=None):
+        entry = self._entry(kind, title, text, machine=machine, label=label, sid=sid, tone=tone, at=at)
+        return self._record_many([entry], dedup)
+
+    def _entry(self, kind, title, text, *, machine=None, label=None, sid=None, tone=None, at=None):
         if kind not in KINDS:
             kind = 'done'
         if tone not in TONES:
@@ -104,37 +108,41 @@ class Activity:
         if machine and not label:
             label = self.app._label(machine) if hasattr(self.app, '_label') else machine
         url = f'/s/{machine}/{sid}' if machine and sid else None
+        entry = {
+            'id': f'act-{secrets.token_hex(6)}',
+            'kind': kind,
+            'tone': tone,
+            'title': _clip(title or 'Activity', 120),
+            'text': _clip(text, 300),
+            'at': now,
+            'read': False,
+        }
+        if machine:
+            entry['machine'] = machine
+        if label:
+            entry['label'] = _clip(label, 80)
+        if sid:
+            entry['sid'] = sid
+        if url:
+            entry['url'] = url
+        return entry
+
+    def _record_many(self, entries, dedup=None):
+        now = self.app.clock()
         with self.lock:
             if not self.mem.open():
                 return None
             self._prune(now)
             if dedup and dedup in self.seen:
                 return None
-            entry = {
-                'id': f'act-{secrets.token_hex(6)}',
-                'kind': kind,
-                'tone': tone,
-                'title': _clip(title or 'Activity', 120),
-                'text': _clip(text, 300),
-                'at': now,
-                'read': False,
-            }
-            if machine:
-                entry['machine'] = machine
-            if label:
-                entry['label'] = _clip(label, 80)
-            if sid:
-                entry['sid'] = sid
-            if url:
-                entry['url'] = url
-            self.items.insert(0, entry)
+            self.items[0:0] = entries
             if dedup:
                 self.seen[dedup] = now
             self._prune(now)
             self._save()
         if hasattr(self.app, 'bump'):
             self.app.bump()
-        return self._row(entry)
+        return self._row(entries[0])
 
     def record_alert(self, alert):
         if not isinstance(alert, dict):
@@ -160,8 +168,12 @@ class Activity:
         state = job.get('state')
         kind = job.get('kind') or ''
         machine = job.get('machine')
-        req = (job.get('plan') or {}).get('req') or {}
+        plan = job.get('plan') or {}
+        req = plan.get('req') or {}
         sid = job.get('sid') or req.get('sid')
+        if kind == 'continue' and not job.get('sid'):
+            # A failed move may never create a destination chat.
+            machine, sid = plan.get('src') or machine, plan.get('sid') or sid
         title = job.get('title') or (self.app._title(machine, sid) if machine and sid and hasattr(self.app, '_title') else None) or 'A chat'
         dedup = f'job:{jid}:{state}' if jid else None
         if state == 'error':
@@ -175,9 +187,10 @@ class Activity:
                 at=job.get('finished'),
                 dedup=dedup,
             )
-        if state == 'done' and kind in ('start', 'continue', 'handover', 'fresh'):
+        if state == 'done' and kind in ('start', 'continue', 'handover', 'fresh', 'compact', 'relaunch', 'stop'):
             verbs = {'start': 'Started a chat.', 'continue': 'Continued chat on another computer.',
-                     'handover': 'Switched chat to another model or account.', 'fresh': 'Started a fresh handoff.'}
+                     'handover': 'Switched chat to another model or account.', 'fresh': 'Started a fresh handoff.',
+                     'compact': 'Compacted the chat.', 'relaunch': 'Restarted the chat.', 'stop': 'Stopped the chat.'}
             return self.record(
                 'done',
                 title,
@@ -220,20 +233,18 @@ class Activity:
 
     def record_budget_stop(self, account, text, stopped, failed, at=None):
         title = 'Hard limit hit' if not account or account == 'default' else f'Hard limit hit ({account})'
-        first = (stopped or failed or [None])[0]
-        machine = first.get('machine') if isinstance(first, dict) else None
-        sid = first.get('sid') if isinstance(first, dict) else None
-        if isinstance(first, dict) and first.get('title'):
-            title = f"{title}: {first['title']}"
-        return self.record(
-            'limit',
-            title,
-            text or 'Usage limit reached.',
-            machine=machine,
-            sid=sid,
-            tone='bad',
-            at=at,
-        )
+        # One destination per affected chat. A machine-only failure has no chat to open.
+        targets = {}
+        for row in [*(stopped or []), *(failed or [])]:
+            if isinstance(row, dict) and row.get('machine') and row.get('sid'):
+                targets.setdefault((row['machine'], row['sid']), row.get('title'))
+        if not targets:
+            return self.record('limit', title, text or 'Usage limit reached.', tone='bad', at=at)
+        return self._record_many([
+            self._entry('limit', f'{title}: {topic}' if topic else title, text or 'Usage limit reached.',
+                        machine=machine, sid=sid, tone='bad', at=at)
+            for (machine, sid), topic in targets.items()
+        ])
 
     def observe_sent(self, recs):
         now = self.app.clock()

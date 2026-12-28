@@ -161,14 +161,29 @@ pub struct Progress {
     server: u64,
     opt: usize,
     picks: Vec<(String, bool)>,
+    // Compare with a fresh list on restart. Never keep device keys in setup progress.
+    #[serde(default)]
+    old_phones: Option<Vec<u64>>,
+    #[serde(default)]
+    old_computers: Option<Vec<u64>>,
     #[serde(default)]
     undo: Vec<undo::Change>,
     laptop: bool,
+    #[serde(default)]
+    start_at_login: bool,
     other_ports: bool,
     connection: Option<String>,
 }
 
-fn server_tag(base: &str) -> u64 {
+impl Progress {
+    pub(crate) fn move_local(&mut self, was: &str, now: &str) {
+        if !self.again && self.server == setup_tag(was) {
+            self.server = setup_tag(now);
+        }
+    }
+}
+
+fn setup_tag(base: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     base.hash(&mut h);
@@ -185,11 +200,12 @@ fn resume_page(page: Page, installed: bool, again: bool) -> Page {
 }
 
 pub struct Setup {
+    session: Arc<()>,
     restore: Option<Progress>,
     reset_ask: bool,
     undo: Vec<undo::Change>,
     undo_notes: Vec<String>,
-    undo_ask: Option<bool>,
+    undo_ask: Option<undo::Target>,
     pub page: Page,
     /// Opened again from Settings: the server was there before.
     again: bool,
@@ -214,8 +230,8 @@ pub struct Setup {
     /// The phones in the server's list of devices, in the order they were added.
     phones: Vec<keys::Device>,
     /// The phones and computers that were there before setup, once that's known.
-    old_phones: Option<Vec<String>>,
-    old_computers: Option<Vec<String>>,
+    old_phones: Option<Vec<u64>>,
+    old_computers: Option<Vec<u64>>,
     /// The accounts setup made, the ones it opened a sign-in for, and the optional settings it turned on.
     made: Vec<String>,
     tried: Vec<String>,
@@ -297,6 +313,7 @@ impl Setup {
 
     fn new(cx: &mut App) -> Setup {
         Setup {
+            session: Arc::new(()),
             restore: None,
             reset_ask: false,
             undo: vec![],
@@ -355,6 +372,18 @@ impl Setup {
             shot: false,
             hub_shot: None,
         }
+    }
+
+    fn owns_save(&self, session: &Arc<()>, pass: u64) -> bool {
+        self.saving && self.pass == pass && Arc::ptr_eq(&self.session, session)
+    }
+
+    fn can_recheck(&self, session: &Arc<()>, pass: u64) -> bool {
+        Arc::ptr_eq(session, &self.session)
+            && pass == self.pass
+            && !self.saving
+            && self.choices.is_none()
+            && self.restore.as_ref().is_some_and(|saved| saved.picks.is_empty() && saved.undo == self.undo)
     }
 
     fn laptop(&self) -> bool {
@@ -424,11 +453,14 @@ impl BoardView {
         let saved = (page != Page::Done).then(|| Progress {
             page,
             undo: s.undo.clone(),
+            old_phones: s.old_phones.clone(),
+            old_computers: s.old_computers.clone(),
             again: s.again,
-            server: server_tag(&s.base),
+            server: setup_tag(&s.base),
             opt: s.restore.as_ref().map_or(s.opt, |r| r.opt),
             picks,
             laptop: s.laptop_yes,
+            start_at_login: s.start_at_login,
             other_ports: s.other_ports,
             connection: s.connection.clone().filter(|id| keys::CONNECTIONS.iter().any(|(k, _, _)| *k == id.as_str())),
         });
@@ -447,13 +479,17 @@ impl BoardView {
             let core = &self.app.read(cx).core;
             s.base = core.server().or_else(|| core.servers().first().cloned()).unwrap_or_else(hostsetup::local_url);
         }
-        if server_tag(&s.base) != saved.server {
+        if setup_tag(&s.base) != saved.server {
             return;
         }
         s.again = saved.again;
+        s.old_phones = saved.old_phones.clone();
+        s.old_computers = saved.old_computers.clone();
         s.undo = saved.undo.iter().filter(|step| undo::reversible(step)).cloned().collect();
         s.connection = saved.connection.clone();
         s.laptop_yes = saved.laptop;
+        s.start_at_login = saved.start_at_login;
+        s.other_ports = saved.other_ports;
         s.installed = !s.again && hostsetup::server_installed(s.os);
         let page = resume_page(saved.page, s.installed, s.again);
         s.restore = Some(saved);
@@ -463,9 +499,36 @@ impl BoardView {
         } else {
             self.setup_page(page, cx);
         }
+        if matches!(page, Page::Account | Page::Phone | Page::Computers | Page::Chat) {
+            self.recheck_options(cx);
+            if page != Page::Account {
+                self.app.update(cx, |a, cx| a.refresh_accounts(cx));
+            }
+        }
         if !matches!(page, Page::Intro | Page::Checks) {
             self.watch_phone(cx);
         }
+    }
+
+    /// Restore the flags on later pages from the current settings. Never advance a page or save a choice.
+    fn recheck_options(&self, cx: &mut Context<Self>) {
+        let Some(s) = &self.setup else { return };
+        let (base, session, pass) = (s.base.clone(), s.session.clone(), s.pass);
+        let core = self.app.read(cx).core.clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(got) = cx.background_executor().spawn(async move { core.setup_options(&base) }).await else {
+                return;
+            };
+            let _ = this.update(cx, |v, cx| {
+                let Some(s) = &mut v.setup else { return };
+                if !s.can_recheck(&session, pass) {
+                    return;
+                }
+                s.choices = Some(Choices::new(got, v.app.read(cx).notify_on()));
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn open_setup(&mut self, cx: &mut Context<Self>) {
@@ -491,7 +554,7 @@ impl BoardView {
                 .settings
                 .setup_progress
                 .as_ref()
-                .is_some_and(|r| r.server == server_tag(&self.setup.as_ref().unwrap().base))
+                .is_some_and(|r| r.server == setup_tag(&self.setup.as_ref().unwrap().base))
             {
                 self.resume_setup(cx);
             }
@@ -517,6 +580,7 @@ impl BoardView {
             self.ask_leave_setup(to, cx);
             return false;
         }
+        self.remember_setup(cx);
         if self.setup.take().is_some() {
             cx.notify();
         }
@@ -564,11 +628,12 @@ impl BoardView {
 
     /// Asks the server for its devices: once now, then now and then while the phone page shows.
     fn watch_phone(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.setup.as_ref().map(|s| s.session.clone()) else { return };
         cx.spawn(async move |this, cx| {
             let mut first = true;
             loop {
                 let core = this.update(cx, |v, cx| {
-                    let s = v.setup.as_ref().filter(|s| !s.shot)?;
+                    let s = v.setup.as_ref().filter(|s| !s.shot && Arc::ptr_eq(&session, &s.session))?;
                     Some((first || s.page == Page::Phone).then(|| v.app.read(cx).core.clone()))
                 });
                 let Ok(Some(core)) = core else { break };
@@ -581,8 +646,8 @@ impl BoardView {
                     });
                     let _ = this.update(cx, |v, cx| {
                         let Some(phones) = phones else { return };
-                        let Some(s) = &mut v.setup else { return };
-                        s.old_phones.get_or_insert_with(|| phones.iter().map(|p| p.id.clone()).collect());
+                        let Some(s) = v.setup.as_mut().filter(|s| Arc::ptr_eq(&session, &s.session)) else { return };
+                        s.old_phones.get_or_insert_with(|| phones.iter().map(|p| setup_tag(&p.id)).collect());
                         // Not when it was last seen: that changes all the time and isn't shown.
                         let who =
                             |v: &[keys::Device]| v.iter().map(|p| (p.id.clone(), p.name.clone())).collect::<Vec<_>>();
@@ -606,10 +671,10 @@ impl BoardView {
             return;
         }
         s.pass += 1;
-        let pass = s.pass;
+        let (pass, session) = (s.pass, s.session.clone());
         s.power = None;
         s.python = None;
-        (s.busy, s.who, s.other_ports) = (None, vec![], false);
+        (s.busy, s.who) = (None, vec![]);
         let os = s.os;
         // "Check again" looks for other servers again too: one that was switched off since is no longer in the way.
         if !self.find.started() || (pass > 1 && !self.find.searching()) {
@@ -642,11 +707,11 @@ impl BoardView {
             let _ = this.update(cx, |v, cx| {
                 if let Some(s) = &mut v.setup
                     && s.pass == pass
+                    && Arc::ptr_eq(&s.session, &session)
                 {
                     (s.power, s.python, s.busy, s.kit) = (Some(looked.0), Some(looked.1), Some(looked.2), looked.3);
-                    if let Some(saved) = s.restore.take() {
-                        s.other_ports = saved.other_ports && s.busy.as_ref().is_some_and(|ports| !ports.is_empty());
-                    }
+                    // Keep unapplied option picks until the options themselves arrive.
+                    s.other_ports &= s.busy.as_ref().is_some_and(|ports| !ports.is_empty());
                     s.kit_looked = true;
                     (s.installed, s.who) = (looked.4, looked.5);
                     s.install = Install::new(&hostsetup::plan(s.os, s.hub()));
@@ -821,7 +886,10 @@ impl BoardView {
                         if a.settings.saved.servers.is_empty() && a.settings.notify.is_none() {
                             a.settings.notify = Some(false);
                         }
-                        a.use_server(&hostsetup::local_url(), cx)
+                        let port = sb_core::ports::here()[0];
+                        a.settings.move_installed_server(port);
+                        a.settings.installed_port = Some(port);
+                        a.use_server(&format!("http://localhost:{port}"), cx)
                     });
                     s.base = hostsetup::local_url(); // (the installer may have picked another port)
                     if !s.before {
@@ -861,13 +929,13 @@ impl BoardView {
         if s.shot {
             return;
         }
-        let (pass, base) = (s.pass, s.base.clone());
+        let (pass, base, session) = (s.pass, s.base.clone(), s.session.clone());
         let core = self.app.read(cx).core.clone();
         cx.spawn(async move |this, cx| {
             let got = cx.background_executor().spawn(async move { core.setup_options(&base) }).await;
             let _ = this.update(cx, |v, cx| {
                 let here = v.app.read(cx).notify_on();
-                if let Some(s) = v.setup.as_mut().filter(|s| s.pass == pass) {
+                if let Some(s) = v.setup.as_mut().filter(|s| s.pass == pass && Arc::ptr_eq(&s.session, &session)) {
                     match got {
                         Ok(d) => s.show_choices(Choices::new(d, here), cx),
                         Err(e) => {
@@ -916,7 +984,7 @@ impl BoardView {
         (s.saving, s.choices_err, s.ticket) = (true, None, Ticket::default());
         let ticket = s.ticket.clone();
         cx.notify();
-        let (pass, base) = (s.pass, s.base.clone());
+        let (pass, base, session) = (s.pass, s.base.clone(), s.session.clone());
         let core = self.app.read(cx).core.clone();
         cx.spawn(async move |this, cx| {
             let (mut c, body) = (c.clone(), c.body());
@@ -924,26 +992,31 @@ impl BoardView {
             // None: setup was closed before it left.
             let Some(res) = cx.background_executor().spawn(send).await else { return };
             let _ = this.update(cx, |v, cx| {
-                if res.is_ok() {
-                    v.app.update(cx, |a, cx| {
-                        a.settings.notify = Some(c.here());
-                        a.save_settings();
-                        a.load_prefs(|_, _| {}, cx);
-                    });
-                }
-                let Some(s) = v.setup.as_mut().filter(|s| s.pass == pass) else { return };
+                let Some(s) = v.setup.as_mut().filter(|s| s.owns_save(&session, pass)) else { return };
                 s.saving = false;
                 match res {
-                    Ok(_) => {
+                    Ok(saved) => {
+                        let here = v.app.read(cx).notify_on();
+                        let changed_here = c.changed(hostsetup::HERE) && here != c.here();
+                        if !changed_here {
+                            c.restored(hostsetup::HERE, here);
+                        }
+                        v.app.update(cx, |a, cx| {
+                            if changed_here {
+                                a.settings.notify = Some(c.here());
+                                a.save_settings();
+                            }
+                            a.load_prefs(|_, _| {}, cx);
+                        });
+                        if let Some(receipt) = saved.undo_notify {
+                            undo::record_notify(&mut s.undo, receipt);
+                        }
                         s.turned.retain(|l| c.rows.iter().any(|o| o.on && o.label == *l));
                         s.turned.extend(c.turning_on());
                         for o in &c.rows {
-                            if o.key != "notifications" && c.changed(&o.key) {
-                                s.undo.push(undo::Change::Switch {
-                                    key: o.key.clone(),
-                                    label: o.label.clone(),
-                                    on: o.on,
-                                });
+                            let written = undo::acknowledged(&o.key, saved.changed.as_deref(), changed_here);
+                            if written && o.key != "notifications" && c.changed(&o.key) {
+                                undo::record_switch(&mut s.undo, &o.key, &o.label, o.on);
                             }
                         }
                         c.keep();
@@ -1221,6 +1294,7 @@ impl BoardView {
                 old.relay_field = None;
                 old.connection = None;
                 old.laptop_yes = false;
+                old.start_at_login = false;
                 old.other_ports = false;
                 old.opt = 0;
                 old.pass += 1;
@@ -2158,6 +2232,71 @@ mod tests {
 
     fn page(v: &Entity<BoardView>, cx: &mut VisualTestContext) -> Option<Page> {
         v.read_with(cx, |v, _| v.setup.as_ref().map(|s| s.page))
+    }
+
+    #[gpui::test]
+    fn saved_choices_survive_another_render_before_options_arrive(cx: &mut TestAppContext) {
+        let (v, _, cx) = in_setup(cx);
+        picked(&v, cx);
+        v.update(cx, |v, cx| {
+            let s = v.setup.as_mut().unwrap();
+            s.other_ports = true;
+            s.start_at_login = true;
+            s.old_phones = Some(vec![setup_tag("old-device-id")]);
+            v.remember_setup(cx);
+            let saved = v.app.read(cx).settings.setup_progress.clone().unwrap();
+            assert!(saved.other_ports);
+            let json = serde_json::to_string(&saved).unwrap();
+            assert!(!json.contains("old-device-id"));
+            let saved: Progress = serde_json::from_str(&json).unwrap();
+            assert!(saved.start_at_login);
+            let mut local = saved.clone();
+            local.server = setup_tag("old");
+            local.again = true;
+            local.move_local("old", "new");
+            assert_eq!(local.server, setup_tag("old"));
+            local.again = false;
+            local.move_local("other", "new");
+            assert_eq!(local.server, setup_tag("old"));
+            local.move_local("old", "new");
+            assert_eq!(local.server, setup_tag("new"));
+            let mut settings = crate::state::Settings::default();
+            settings.saved.add_typed("http://localhost:8130");
+            settings.saved.add_typed("http://localhost:8140");
+            settings.installed_port = Some(8130);
+            let mut existing = saved.clone();
+            existing.again = false;
+            existing.server = setup_tag("http://localhost:8130");
+            settings.setup_progress = Some(existing);
+            assert!(settings.move_installed_server(8140));
+            assert_eq!(settings.setup_progress.unwrap().server, setup_tag("http://localhost:8140"));
+            assert_eq!(saved.old_phones, Some(vec![setup_tag("old-device-id")]));
+            let s = v.setup.as_mut().unwrap();
+            s.choices = None;
+            s.restore = Some(saved);
+            s.turn(Page::Checks);
+            v.remember_setup(cx);
+            let saved = v.app.read(cx).settings.setup_progress.clone().unwrap();
+            assert_eq!(saved.picks, vec![("ai_chat_names".to_string(), true)]);
+            let s = v.setup.as_mut().unwrap();
+            let options = vec![ApiSetupOption { key: "ai_chat_names".into(), ..Default::default() }];
+            assert!(!s.can_recheck(&s.session, s.pass), "a late reply cannot erase a pick");
+            let mut blank = saved.clone();
+            blank.picks.clear();
+            s.restore = Some(blank);
+            assert!(s.can_recheck(&s.session, s.pass));
+            assert!(!s.can_recheck(&Arc::new(()), s.pass));
+            assert!(!s.can_recheck(&s.session, s.pass + 1));
+            assert!(!s.owns_save(&s.session, s.pass));
+            s.saving = true;
+            assert!(s.owns_save(&s.session, s.pass));
+            assert!(!s.owns_save(&Arc::new(()), s.pass));
+            assert!(!s.owns_save(&s.session, s.pass + 1));
+            s.saving = false;
+            s.restore = Some(saved);
+            s.show_choices(Choices::new(ApiSetupOptions { options, ..Default::default() }, false), cx);
+            assert!(s.choices.as_ref().unwrap().changed("ai_chat_names"));
+        });
     }
 
     #[gpui::test]

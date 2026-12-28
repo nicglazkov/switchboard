@@ -1524,8 +1524,12 @@ impl Plan {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     #[serde(default)]
+    pub matching: Vec<Vec<crate::api::PermissionReview>>,
+    #[serde(default)]
     pub master_jobs: Vec<crate::master::Summary>,
     pub machines: Vec<Machine>,
+    #[serde(default)]
+    pub forecasts: Vec<crate::api::Forecast>,
     pub plan: Plan,
     /// Local time this data was fetched (seconds since the epoch).
     pub fetched_at: f64,
@@ -2009,6 +2013,8 @@ pub fn normalize(raw: &ApiSessions, fetched_at: f64) -> Snapshot {
         master_jobs: raw.master_jobs.clone(),
         features: raw.features.clone(),
         machines,
+        matching: s.matching.clone(),
+        forecasts: s.forecasts.clone(),
         plan: Plan {
             week: s.seven_day,
             week_projected: s.week_projected,
@@ -2044,6 +2050,8 @@ impl Snapshot {
         Snapshot {
             features: Vec::new(),
             machines: Vec::new(),
+            matching: Vec::new(),
+            forecasts: Vec::new(),
             plan: Plan::default(),
             fetched_at: 0.0,
             server_now: None,
@@ -2070,7 +2078,7 @@ impl Snapshot {
     /// Returns `None` when the helper is older and did not send per-agent capabilities.
     pub fn agent_has(&self, s: &Session, feature: &str) -> Option<bool> {
         let m = self.machine(&s.machine)?;
-        let ag = s.agent.as_deref().unwrap_or("claude");
+        let ag = s.agent.as_deref().filter(|a| !a.is_empty()).unwrap_or("claude");
         let list = m.agent_features.get(ag)?;
         Some(list.iter().any(|f| f == feature))
     }
@@ -2225,7 +2233,7 @@ impl Snapshot {
         use crate::setup::{CodexThere, codex_there};
         use crate::talk::AgyState;
         self.machines.iter().any(|m| {
-            if !m.has_caps || m.is_offline() {
+            if !m.has_caps || m.is_offline() || !crate::setup::allows_start(m, agent) {
                 return false;
             }
             match agent {
@@ -2342,6 +2350,11 @@ impl Snapshot {
         self.machine(machine).is_none_or(|m| {
             m.features.iter().any(|f| f == "rename") || (m.features.is_empty() && m.online != Some(true))
         })
+    }
+    pub fn can_rename_key(&self, key: &str) -> bool {
+        self.session(key)
+            .and_then(|s| self.agent_has(s, "rename"))
+            .unwrap_or_else(|| self.can_rename(key.split(':').next().unwrap_or("")))
     }
     /// A chat renamed here shows its new name at once, before the server's next snapshot says it.
     pub fn retitle(&mut self, key: &str, raw: &str) -> bool {

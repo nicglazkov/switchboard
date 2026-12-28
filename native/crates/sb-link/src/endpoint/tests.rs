@@ -759,3 +759,33 @@ fn an_address_on_a_container_network_is_left_off_the_list() {
     assert_eq!(reachable(vec![a("198.51.100.1:41641")], &docker), vec![a("198.51.100.1:41641")]);
     assert_eq!(reachable(vec![a("192.0.2.20:41641")], &[]), vec![a("192.0.2.20:41641")]);
 }
+
+#[test]
+fn refused_comes_only_from_close_codes_and_stays_sticky_across_timeouts() {
+    use iroh::endpoint::ApplicationClose;
+    let close = |code: u32, reason: &[u8]| {
+        ConnectionError::ApplicationClosed(ApplicationClose { error_code: code.into(), reason: reason.to_vec().into() })
+    };
+    assert!(is_refused_close(&close(CLOSE_NOT_PAIRED, b"not paired")));
+    assert!(is_refused_close(&close(CLOSE_REMOVED, b"removed")));
+    assert!(!is_refused_close(&close(CLOSE_SILENT, b"interface removed")));
+    assert!(!is_refused_close(&ConnectionError::TimedOut));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removed_device_stays_refused_after_home_goes_offline() {
+    let home = DeviceKey::generate();
+    let m = own_side(&home).await;
+    let laptop = DeviceKey::generate();
+    let t = caller(&laptop, m.peer()).await;
+    until("home refused the unpaired device", || t.status().refused).await;
+    m.ep.close().await;
+    // Even after a subsequent dial times out, refused stays true.
+    t.failed("the other computer did not answer".into(), false);
+    assert!(t.status().refused);
+    // A transport error containing the word "removed" never marks a fresh tunnel as refused.
+    let other = DeviceKey::generate();
+    let fresh = caller(&other, m.peer()).await;
+    fresh.failed("network interface removed".into(), false);
+    assert!(!fresh.status().refused);
+}

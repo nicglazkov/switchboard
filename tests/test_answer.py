@@ -2,6 +2,9 @@
 import json, os, stat, subprocess, sys, threading, time, unittest
 from pathlib import Path
 from unittest import mock
+if not all((Path(__file__).resolve().parents[1] / f).is_file() for f in ['agent/sb.py']):
+    raise unittest.SkipTest('Required sources are missing')
+
 from tests.helpers import ROOT, shut_dir, until, user, assistant, write_transcript
 from tests.test_jobs import JobBase
 from tests.test_rpc import RpcBase, NOW, SID_A, SID_B
@@ -404,6 +407,16 @@ class AnswerTest(AnswerBase):
         self.assertIsNone(self.decision(box))
         self.assertEqual(self.answer(qid, 'allow')['error'], self.sb.GATE_GONE)
 
+    def test_terminal_result_wins_when_the_hook_sees_both_on_one_tick(self):
+        sb = self.sb
+        def both():
+            rec, = sb.gate_opens(time.time(), SID_A)
+            sb._jput(sb._gate_file(rec['id'], '.answer'), {'at': time.time(), 'choice': 'allow'})
+        with mock.patch.object(sb, '_gate_results', side_effect=[set(), {'finished'}]), \
+                mock.patch.object(sb, 'gate_output') as output:
+            self.assertIsNone(sb.gate_hook(self.inp(), agents=self.agents, ping=both))
+            output.assert_not_called()
+
     def test_the_chat_moving_on_closes_it(self):
         for ev in ('Stop', 'UserPromptSubmit', 'SessionStart', 'SessionEnd'):
             box, qid = self.ask()
@@ -428,15 +441,17 @@ class AnswerTest(AnswerBase):
             self.assertFalse(self.answer(rec['id'], 'allow')['ok'])
 
     def test_only_a_claude_code_this_was_checked_with_is_held(self):
-        for v, held in (('2.1.357', False), (None, False), ('2.0.999', False), ('2.1.358', True), ('2.2', True)):
+        for v, held in (('2.1.357', False), (None, False), ('2.0.999', False), ('2.1.358', True), ('2.1.359', True), ('2.2', True)):
             with mock.patch.object(self.sb, 'claude_version', lambda: v):
                 box, qid = self.ask()
             self.assertEqual(bool(qid), held, v)
             self.let_go()
         # the chat may still run the version from before an update: its own transcript says which
-        for v, held in (('2.1.357', False), ('2.1.358', True)):
+        for v, held in (('2.1.357', False), ('2.1.358', True), ('2.1.358-beta', False), ('2.1.359', True)):
             tp = write_transcript(self.tmp, [dict(user('2026-10-01T00:00:01Z', 'hi'), version=v)])
             self.assertEqual(bool(self.ask(transcript_path=tp)[1]), held, v)
+            row = self.sb.gate_row({'kind': 'background', 'status': 'waiting'}, [], tp)
+            self.assertEqual(row['asks_why'], 'prompt' if held else 'version')
             self.let_go()
 
     def test_a_prompt_approved_in_the_terminal_closes_while_its_command_still_runs(self):
@@ -803,7 +818,7 @@ class HookInstallTest(RpcBase):
 
     def test_it_is_installed_only_for_a_claude_code_it_was_checked_with(self):
         for win in (False, True):
-            for v, there in (('2.1.357', False), (None, False), ('2.1.358', True), ('2.2', True)):
+            for v, there in (('2.1.357', False), (None, False), ('2.1.358', True), ('2.1.359', True), ('2.2', True)):
                 with mock.patch.object(self.sb, 'IS_WIN', win), mock.patch.object(self.sb, 'claude_version', lambda: v):
                     g = self.sb.merge_settings({}, 'C:/h/sb.py', 'python')['hooks'].get('PermissionRequest')
                 self.assertEqual(bool(g), there, (win, v))

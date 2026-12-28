@@ -517,6 +517,10 @@ fn as_drawn(it: &Item) -> Drawn {
 type Stop = (String, Option<usize>);
 
 pub struct ForYou {
+    review: Vec<sb_core::api::PermissionReview>,
+    review_home: Option<String>,
+    selected: HashSet<String>,
+    receipts: HashMap<String, String>,
     app: Entity<AppState>,
     todos: Entity<Todos>,
     scope: Option<Scope>,
@@ -561,7 +565,15 @@ impl ForYou {
     pub fn new(app: Entity<AppState>, cx: &mut Context<Self>) -> ForYou {
         let todos = Todos::of(&app, cx);
         let subs = [
-            cx.observe(&app, |_, _, cx| cx.notify()),
+            cx.observe(&app, |s: &mut ForYou, _, cx| {
+                if !s.review.is_empty() && s.app.read(cx).core.server() != s.review_home {
+                    s.review.clear();
+                    s.selected.clear();
+                    s.receipts.clear();
+                    s.review_home = None;
+                }
+                cx.notify();
+            }),
             cx.observe(&todos, |_, _, cx| cx.notify()),
             cx.subscribe(&todos, |s: &mut ForYou, _, ev: &TodoEvent, cx| {
                 let TodoEvent::Say(key, text) = ev;
@@ -571,6 +583,10 @@ impl ForYou {
             }),
         ];
         ForYou {
+            review: Vec::new(),
+            review_home: None,
+            selected: HashSet::new(),
+            receipts: HashMap::new(),
             app,
             todos,
             scope: None,
@@ -716,6 +732,10 @@ impl ForYou {
         if !self.open {
             self.before = self.home.clone().filter(|_| self.asleep).or_else(|| window.focused(cx));
         }
+        self.review.clear();
+        self.selected.clear();
+        self.receipts.clear();
+        self.review_home = None;
         self.open = true;
         self.go = Some(String::new());
         self.focus.focus(window, cx);
@@ -1366,6 +1386,116 @@ impl ForYou {
         }
     }
 
+    fn permissions(&self, t: &Theme, cx: &Context<Self>) -> Div {
+        let mut list = div().flex().flex_col().gap(px(6.)).text_color(t.ink);
+        if self.review.is_empty() {
+            for group in &self.app.read(cx).snap.matching {
+                let Some(first) = group.first() else { continue };
+                let rows = group.clone();
+                list = list.child(ui::wrap(first.command.clone())).child(
+                    ui::line_btn(t, SharedString::from(format!("review-{}", first.id)), 36.)
+                        .child(format!("Review together ({})", rows.len()))
+                        .on_click(self.press(false, cx, move |v, _, cx| {
+                            v.review = rows.clone();
+                            v.review_home = v.app.read(cx).core.server();
+                            v.selected.clear();
+                            v.receipts.clear();
+                            cx.notify();
+                        })),
+                );
+            }
+            return list;
+        }
+        for row in &self.review {
+            let id = row.id.clone();
+            list = list.child(ui::wrap(format!("{} · {}\n{}\n{}", row.machine, row.title, row.folder, row.command)));
+            if let Some(result) = self.receipts.get(&id) {
+                list = list.child(ui::wrap(result.clone()));
+            } else {
+                list = list.child(
+                    ui::line_btn(t, SharedString::from(format!("select-{id}")), 36.)
+                        .aria_label(format!("Select {} on {} in {}", row.command, row.machine, row.folder))
+                        .child(if self.selected.contains(&id) { "Selected" } else { "Select" })
+                        .on_click(self.press(false, cx, move |v, _, cx| {
+                            if !v.selected.remove(&id) {
+                                v.selected.insert(id.clone());
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+        }
+        let n = self.selected.len();
+        if n > 0 {
+            for (choice, title) in [("allow", format!("Allow {n} once")), ("deny", format!("Deny {n}"))] {
+                let ids = self.selected.clone();
+                list = list.child(ui::line_btn(t, choice, 36.).child(title).on_click(self.press(
+                    false,
+                    cx,
+                    move |v, _, cx| {
+                        if ids == v.selected {
+                            v.send_permissions(choice, cx);
+                        }
+                    },
+                )));
+            }
+        }
+        list.child(ui::line_btn(t, "review-done", 36.).child("Done reviewing").on_click(self.press(
+            false,
+            cx,
+            |v, _, cx| {
+                v.review.clear();
+                v.selected.clear();
+                v.receipts.clear();
+                v.review_home = None;
+                cx.notify();
+            },
+        )))
+    }
+
+    fn send_permissions(&mut self, choice: &'static str, cx: &mut Context<Self>) {
+        let home = self.review_home.clone();
+        if self.app.read(cx).core.server() != home {
+            self.review.clear();
+            self.selected.clear();
+            self.receipts.clear();
+            self.review_home = None;
+            cx.notify();
+            return;
+        }
+        let selected = std::mem::take(&mut self.selected);
+        for row in self.review.clone() {
+            let id = row.id.clone();
+            if !selected.contains(&id) || self.receipts.contains_key(&id) {
+                continue;
+            }
+            let key = format!("{}:{}", row.machine, row.sid);
+            let still_same = self.app.read(cx).snap.session(&key).is_some_and(|s| {
+                s.requests.iter().any(|q| q.id == row.id && q.review.as_deref() == Some(row.review.as_str()))
+            });
+            if !still_same {
+                self.receipts.insert(id, "Changed. Review again.".into());
+                continue;
+            }
+            self.receipts.insert(id.clone(), "Sending…".into());
+            let core = self.app.read(cx).core.clone();
+            let target_home = home.clone();
+            cx.spawn(async move |this, cx| {
+                let result = cx.background_executor().spawn(async move { core.review_answer(&row, choice) }).await;
+                let _ = this.update(cx, |v, cx| {
+                    if v.app.read(cx).core.server() != target_home {
+                        return;
+                    }
+                    let text = if result.is_ok() { "Answered" } else { "Check the chat before answering again." };
+                    v.receipts.insert(id, text.into());
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
     fn panel(&self, (win_w, win_h): (f32, f32), window: &Window, cx: &Context<Self>) -> AnyElement {
         let t = Theme::get(cx);
         let all = self.scope == Some(Scope::All);
@@ -1386,7 +1516,7 @@ impl ForYou {
                 rows.push(row.children(head.take()).child(self.row(&t, s, at, of, window, cx)).into_any_element());
             }
         }
-        if rows.is_empty() {
+        if rows.is_empty() && !(all && (!self.review.is_empty() || !self.app.read(cx).snap.matching.is_empty())) {
             rows.push(self.empty(&t, cx));
         }
         let mut shadow = t.drop();
@@ -1436,6 +1566,9 @@ impl ForYou {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
+                    .when(all && (!self.review.is_empty() || !self.app.read(cx).snap.matching.is_empty()), |d| {
+                        d.child(self.permissions(&t, cx).p(px(12.)))
+                    })
                     .children(rows),
             )
             .children(self.foot(&t, cx));
@@ -1876,7 +2009,12 @@ impl Render for ForYou {
         if self.open || self.opening || matches!(self.scope, Some(Scope::Chat(_))) {
             self.todos.update(cx, |t, cx| t.look(&keys, cx));
         }
-        let n = self.count(cx);
+        let mut n = self.count(cx);
+        if self.scope == Some(Scope::All) {
+            let count = self.app.read(cx).snap.matching.iter().map(|rows| rows.len() as u32).sum::<u32>();
+            n.open += count;
+            n.blocking += count;
+        }
         if self.opening && self.scope.is_some() {
             self.opening = false;
             if n.any() {

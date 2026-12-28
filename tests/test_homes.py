@@ -123,8 +123,12 @@ class Homes(unittest.TestCase):
             launcher.assert_called_once()
 
     def test_deb_owns_menu_and_program(self):
-        script = (ROOT / 'native/scripts/linux-deb.sh').read_text()
-        entry = (ROOT / 'native/packaging/linux/switchboard.desktop').read_text()
+        files = [ROOT / 'native/scripts/linux-deb.sh', ROOT / 'native/packaging/linux/switchboard.desktop']
+        if not all(path.is_file() for path in files):
+            self.skipTest('Linux packaging files are absent from this export')
+        script, entry = (path.read_text(encoding='utf-8') for path in files)
+        for check in ('dpkg-deb -x', 'libglib2.0-bin', 'libsecret-tools', 'amd64/X86-64', 'arm64/AArch64'):
+            self.assertIn(check, script)
         for path in ('bin/switchboard-app', 'share/applications/switchboard.desktop',
                      'share/icons/hicolor/512x512/apps/switchboard.png', 'lib/switchboard/Switchboard'):
             self.assertIn('$root/usr/' + path, script)

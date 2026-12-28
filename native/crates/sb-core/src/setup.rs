@@ -176,7 +176,10 @@ pub fn codex_there(m: &crate::Machine, want: Option<&str>) -> CodexThere {
         return CodexThere::Ready(a.id.clone());
     }
     let setup = m.agent_setup.as_ref().and_then(|s| s.get("codex"));
-    let missing = setup.is_some_and(|s| !s.slow() && s.version.is_none() && s.action.as_deref() == Some("install"));
+    if let Some(s) = setup.filter(|s| s.slow()) {
+        return no(format!("Codex on {at}: {}", s.line()), None);
+    }
+    let missing = setup.is_some_and(|s| s.version.is_none() && s.action.as_deref() == Some("install"));
     let row = wanted.or_else(|| rows().next()).map(state_of);
     if missing || row == Some(State::NotInstalled) {
         return no(format!("Codex isn't installed on {at}."), Some("Install"));
@@ -190,7 +193,6 @@ pub fn codex_there(m: &crate::Machine, want: Option<&str>) -> CodexThere {
         None => {}
     }
     match setup {
-        Some(s) if s.slow() => no(format!("Codex on {at}: {}", s.line()), None),
         Some(s) if s.version.is_some() => match s.signed_in {
             Some(true) => {
                 no(format!("Codex is signed in on {at}, but isn't one of its accounts here."), Some("Set up"))
@@ -207,8 +209,16 @@ pub fn codex_there(m: &crate::Machine, want: Option<&str>) -> CodexThere {
     }
 }
 
+/// A missing row comes from an older helper. An empty row disables starts.
+pub fn allows_start(m: &crate::Machine, agent: Agent) -> bool {
+    m.agent_features.get(agent.key()).is_none_or(|actions| actions.iter().any(|a| a == "start"))
+}
+
 /// A short reason for each computer in New chat. Missing reports are not proof of a missing agent.
 pub fn start_advice(m: &crate::Machine, agent: Agent) -> Option<(String, Option<&'static str>)> {
+    if !allows_start(m, agent) {
+        return Some((format!("{} can't start chats here.", agent.name()), None));
+    }
     if m.is_offline() {
         return Some(("Offline".into(), None));
     }
@@ -317,6 +327,18 @@ mod tests {
     }
 
     #[test]
+    fn starts_follow_each_agent_even_when_the_computer_is_ready() {
+        let raw = serde_json::json!({"machines":[{"name":"a","online":true,"sessions":[],
+            "agent_features":{"claude":[],"opencode":["transcript"],"codex":["start"]}}]});
+        let snap = crate::model::normalize(&serde_json::from_value(raw).unwrap(), 1791782400.);
+        let m = snap.machine("a").unwrap();
+        assert!(allows_start(m, Agent::Codex));
+        assert!(allows_start(m, Agent::Copilot));
+        assert!(!allows_start(m, Agent::Claude));
+        assert_eq!(start_advice(m, Agent::OpenCode), Some(("OpenCode can't start chats here.".into(), None)));
+    }
+
+    #[test]
     fn start_advice_distinguishes_old_offline_and_missing() {
         let raw = serde_json::json!({"machines": [
             {"name":"a","online":true,"features":["files"],"sessions":[]},
@@ -358,6 +380,9 @@ mod tests {
             on(has(unseen), None),
             no("Codex on Laptop: Can't tell whether Codex is on this computer. Check again.", None)
         );
+        let mut stale = has(serde_json::json!({"state":"unknown","why":"Check again."}));
+        stale["accounts"] = serde_json::json!([{"id":"work","name":"Work","agent":"codex","installed":false}]);
+        assert_eq!(on(stale, None), no("Codex on Laptop: Check again.", None));
         let v = |signed_in: serde_json::Value| has(serde_json::json!({"version": "0.179.0", "signed_in": signed_in}));
         assert_eq!(on(v(false.into()), None), no("Codex isn't signed in on Laptop.", Some("Sign in")));
         let unsure = |x: CodexThere| matches!(x, CodexThere::No(why, _) if why.starts_with("Can't tell"));

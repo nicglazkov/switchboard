@@ -876,6 +876,7 @@ class ReleaseTest(unittest.TestCase):
                 mod.verify_mac_zip_signature(str(zp))
 
 
+@unittest.skipIf(os.name == 'nt', 'releases are made on a Mac (fcntl)')
 class PackageGrowthTest(unittest.TestCase):
     def test_rehearsal_uses_two_distinct_real_versions_and_checks_hashes(self):
         spec = importlib.util.spec_from_file_location('release_kits', SCRIPTS / 'release.py')

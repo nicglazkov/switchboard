@@ -377,6 +377,11 @@ pub fn shared_names(others: &[Other]) -> Option<String> {
 /// GET /api/pr/<machine>/<sid>
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Pull {
+    pub watch_status: Option<String>,
+    #[serde(default)]
+    pub watching: bool,
+    #[serde(default)]
+    pub watch_events: Vec<WatchEvent>,
     #[serde(default)]
     pub repo: bool,
     #[serde(default, deserialize_with = "lenient_opt")]
@@ -556,6 +561,22 @@ mod tests {
     }
 
     #[test]
+    fn review_and_forecast_keep_server_identities() {
+        let summary: crate::api::ApiSummary = serde_json::from_value(serde_json::json!({
+            "forecasts":[{"account":"a","window":"five","first":10,"last":1000,"at":1500,"reset":1800,"reached":false}],
+            "matching":[[{"id":"q1","machine":"a","sid":"s","title":"Chat","folder":"/work","command":"make","review":"scope"}]]
+        })).unwrap();
+        assert_eq!(summary.forecasts[0].at, 1500.);
+        assert_eq!(summary.matching[0][0].review, "scope");
+        let pull: Pull = serde_json::from_value(serde_json::json!({
+            "watching":true,"watch_events":[{"id":"e","label":"Failed","preview":"Review","result":"Ready"}]
+        }))
+        .unwrap();
+        assert!(pull.watching);
+        assert_eq!(pull.watch_events[0].id, "e");
+    }
+
+    #[test]
     fn the_servers_answers_are_read_and_odd_fields_are_left_out() {
         let c: Changes = serde_json::from_value(json!({"ok": true, "repo": true, "branch": "fix/cart", "count": 2,
             "add": 12, "del": 3, "files": [{"path": "a.py", "state": "changed", "add": 12, "del": 3},
@@ -574,4 +595,12 @@ mod tests {
         let g: Git = serde_json::from_value(json!({"branch": "main", "shared": "x", "pr": {"number": "x"}})).unwrap();
         assert_eq!(g, Git { branch: Some("main".into()), ..Default::default() });
     }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct WatchEvent {
+    pub id: String,
+    pub label: String,
+    pub preview: String,
+    pub result: String,
 }

@@ -46,6 +46,34 @@ pub type Release = (&'static str, &'static [Group]);
 /// "Android:", "Server:"). scripts/changelog.py writes CHANGELOG.md from this list.
 pub const RELEASES: &[Release] = &[
     (
+        "0.9.42",
+        &[
+            Added(&[
+                "When several chats ask to run the same command in the same folder, For you can show them together. You pick which ones to answer.",
+                "Usage says when a plan runs out at the current pace. New chat can wait for the reset instead.",
+                "Watch a pull request from a chat's Changes. Failed checks, reviews and comments show up there, and Start fix sends the chat to work on them.",
+                "Search the list of computers in New chat.",
+                "iPhone: try sample chats before you connect a home computer.",
+                "iPhone: move groups up and down, change a chat's model and effort in one step, and settle which of two home computers counts.",
+                "Rename linked computers in Devices, on the desktop and the iPhone.",
+            ]),
+            Changed(&[
+                "The board stays in place when you click a card or the status line changes.",
+                "Setup keeps your choices when you go back, check again or continue later, and can undo what it added.",
+                "Activity on the desktop shows the same history as the iPhone, up to 200 entries.",
+                "The computer widgets on the iPhone also count chats that wait for you.",
+            ]),
+            Fixed(&[
+                "A slow or dropped connection no longer runs an action late, after you were told it failed.",
+                "A tool update that fails halfway puts the earlier copy back.",
+                "Files dropped into a chat are pasted even when its terminal is slow to answer.",
+                "A message to a Codex chat that waits at a question is no longer sent past the question.",
+                "iPhone: a chat that couldn't sign in after a switch links back to the original.",
+                "Windows: signing in a user with an accented name no longer breaks starting at login.",
+            ]),
+        ],
+    ),
+    (
         "0.9.41",
         &[
             Added(&[

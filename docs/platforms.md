@@ -1,6 +1,6 @@
 # Platform support
 
-This table describes the source tree for 0.9.39. It does not promise a download or a release date.
+This table describes the source tree after 0.9.41. It does not promise a download or a release date.
 See [The apps](apps.md) for availability. Phone clients control chats running on computers.
 
 **Done** means the main action is implemented. **Partial** means controls or coverage differ.
@@ -13,8 +13,8 @@ Use **Tried** only with a platform, build and result in the notes.
 | Board by state | Done | Done | Done | Partial | Partial | Code | Phones group chats in a list. |
 | Chat states | Done | Done | Done | Done | Partial | Code | Android shows fewer agent details. |
 | Chats sent by agents | Done | Done | Done | Done | Done | Code | Expand a group to see its chats. |
-| Move to my chats | Done | Done | Done | Planned | Planned | Code | The full set of actions depends on the agent. |
-| Separate windows and pinned tabs | Done | Done | Done | Partial | Planned | Code | Phone tabs share one display. |
+| Move to my chats | Done | Done | Done | Done | Planned | Code | Sent tasks only. The server must support takeover. |
+| Separate windows and pinned tabs | Done | Done | Done | Partial | Planned | Code | Manage chat on iPhone can edit shared groups and stars. Separate windows are desktop only. |
 | New chat | Done | Done | Done | Done | Partial | Code | Android has fewer start options. |
 | Automatic computer choice | Done | Done | Done | Done | Done | Code | The server picks an available computer. |
 | Claude Code | Done | Done | Done | Done | Done | Code | Run Claude Code on the computer that holds the project. |
@@ -48,9 +48,9 @@ Use **Tried** only with a platform, build and result in the notes.
 | Library secrets | Done | Partial | Partial | Done | Planned | Code | Windows and Linux may show a command to run. |
 | Attach a tool | Done | Done | Done | Done | Planned | Code | Availability depends on the chat. |
 | Server notes | Done | Done | Done | Partial | Planned | Code | Phone screens show fewer details. |
-| Shared agent context | Done | Done | Done | Planned | Planned | Code | Configured on desktop. |
-| Context window settings | Done | Done | Done | Planned | Planned | Code | Configured on desktop. |
-| Idle cleanup | Partial | Partial | Partial | Partial | Partial | Code | Automatic cleanup replaced the old board strip. |
+| Shared agent context | Done | Done | Done | Done | Planned | Code | On iPhone open Settings, then Chats and server. |
+| Context window settings | Done | Done | Done | Done | Planned | Code | On iPhone open Settings, then Chats and server. |
+| Idle cleanup | Partial | Partial | Partial | Partial | Partial | Code | On iPhone set idle and leftover command waits in Chats and server. |
 | Notifications | Partial | Partial | Partial | Done | Planned | Code | Desktop needs a running app. iPhone needs push setup. |
 | Alert choices | Partial | Partial | Partial | Done | Planned | Code | iPhone offers separate switches. |
 | Widgets | Planned | Planned | Planned | Done | Planned | Code | The widget extension ships with the iPhone app. |
@@ -63,14 +63,14 @@ Use **Tried** only with a platform, build and result in the notes.
 | Computer settings | Done | Done | Done | Partial | Planned | Code | Phone setup options are limited. |
 | Connect away from home | Done | Done | Done | Done | Done | Code | Pair devices first. |
 | Change home computer | Partial | Partial | Partial | Planned | Planned | Code | Setup and recovery still require desktop steps. |
-| Server settings and updates | Done | Done | Done | Partial | Partial | Code | Use desktop for server maintenance. |
+| Server settings and updates | Done | Done | Done | Partial | Partial | Code | iPhone can check and install an offered server update. Use desktop for maintenance. |
 | Appearance and text size | Done | Done | Done | Done | Partial | Code | Android has fewer themes. |
-| Chrome integration | Done | Done | Done | Partial | Planned | Code | Claude Code only. Phone controls are limited. |
+| Chrome integration | Done | Done | Done | Partial | Planned | Code | Claude Code and the Codex bridge use Claude in Chrome. |
 | Computer use settings | Done | Done | Done | Planned | Planned | Code | Depends on the agent and operating system. |
 | App updates | Done | Partial | Done | Planned | Planned | Code | Windows uses an installer. Phone distribution is separate. |
 | Codex details | Done | Done | Done | Done | Partial | Code | The available controls differ from Claude Code. |
 | Silk Compute accounts | Done | Done | Done | Done | Planned | Code | Account setup requires a supported client. |
-| Voice and dictation | Done | Done | Done | Done | Partial | Code | Android dictation has fewer controls. |
+| Voice and dictation | Done | Done | Done | Done | Partial | Code | Audio routes vary by OS. Android dictation has fewer controls. |
 | App links | Planned | Planned | Planned | Done | Partial | Code | Phone link handling varies by destination. |
 | Accessibility | Partial | Partial | Partial | Partial | Partial | Code | Full screen reader coverage still needs device checks. |
 | Keyboard shortcuts | Done | Partial | Partial | Partial | Partial | Code | Terminal modifiers and hardware keyboards differ. |

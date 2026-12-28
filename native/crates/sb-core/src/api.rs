@@ -889,9 +889,20 @@ pub struct ApiOption {
     pub off: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyChange {
+    pub was: std::collections::BTreeMap<String, bool>,
+    pub now: std::collections::BTreeMap<String, bool>,
+}
+
 /// GET /api/setup/options: every optional setting, in the words of server/options.py, for the setup screen.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ApiSetupOptions {
+    /// Acknowledged changes on save. Older servers don't report these.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_notify: Option<NotifyChange>,
     pub options: Vec<ApiSetupOption>,
     /// The ones an update brought that nobody has been told about yet.
     #[serde(default)]
@@ -2170,6 +2181,10 @@ pub struct ApiBy {
 /// GET /api/summary, and the `summary` inside /api/sessions.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ApiSummary {
+    #[serde(default)]
+    pub matching: Vec<Vec<PermissionReview>>,
+    #[serde(default)]
+    pub forecasts: Vec<Forecast>,
     #[serde(default)]
     pub five_hour: Option<f64>,
     #[serde(default)]
@@ -3621,4 +3636,26 @@ mod awake_state_tests {
             assert_eq!(row.awake_status_line(), expected, "state={raw_state} keep_awake={keep_awake}");
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+pub struct Forecast {
+    pub account: String,
+    pub window: String,
+    pub first: f64,
+    pub last: f64,
+    pub at: f64,
+    pub reset: f64,
+    pub reached: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PermissionReview {
+    pub machine: String,
+    pub sid: String,
+    pub id: String,
+    pub title: String,
+    pub command: String,
+    pub folder: String,
+    pub review: String,
 }

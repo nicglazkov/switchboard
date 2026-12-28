@@ -169,6 +169,23 @@ class AgyServerTest(unittest.TestCase):
         self.assertEqual(seen(), [])
         self.assertEqual(self.m.got('start'), [])
 
+    def test_start_requires_the_agents_own_action_even_for_auto_and_waiting_jobs(self):
+        app = self.app()
+        desk = app.fleet.state['desk']
+        body = dict(machine='desk', agent=ME, folder='p', prompt='hi', trust=True)
+        app.build_new_plan(body)
+        desk['agent_features'] = {ME: ['transcript'], 'claude': ['start'], 'codex': []}
+        self.assertTrue(fleet.allows_start(desk, 'claude'))
+        self.assertFalse(fleet.allows_start(desk, 'codex'))
+        self.assertFalse(app.feat.auto._agent_ok(desk, ME))
+        self.assertIn("can't start", str(self.fails(app, 409, '/api/new', **body)))
+        with self.assertRaisesRegex(server.HttpError, "can't start"):
+            app._reach('waiting', 'desk', dict(verb='start', agent=ME))
+        self.assertEqual(self.m.got('start'), [])
+        desk['agent_features'][ME].append('start')
+        self.assertTrue(app.feat.auto._agent_ok(desk, ME))
+        app.build_new_plan(body)
+
     def test_session_controls_follow_model_availability_without_mutating_helper_state(self):
         app = self.pickable()
         desk = app.fleet.state['desk']

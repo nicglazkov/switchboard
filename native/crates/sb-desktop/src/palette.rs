@@ -152,9 +152,9 @@ impl BoardView {
         }
         // The terminal in front: Rename chat names the chat it shows (the selected chat's actions follow).
         let in_front = self.tab.checked_sub(1).and_then(|i| self.tabs.get(i)).and_then(|t| t.read(cx).chat_name(cx));
-        if let Some((k, raw)) = in_front.filter(|(k, _)| {
-            self.sel.as_deref() != Some(k.as_str()) && snap.can_rename(k.split(':').next().unwrap_or(""))
-        }) {
+        if let Some((k, raw)) =
+            in_front.filter(|(k, _)| self.sel.as_deref() != Some(k.as_str()) && snap.can_rename_key(k))
+        {
             out.push(row(
                 "Rename chat",
                 Some(sb_core::names::split(&raw).0),

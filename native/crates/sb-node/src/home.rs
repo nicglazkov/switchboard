@@ -2174,6 +2174,16 @@ impl Shared {
     /// would, and everything here stays as it is. The devices take its list again, and the other computer steps back
     /// when it comes back.
     pub async fn home_stay(self: &Arc<Shared>) -> Result<Value, Refusal> {
+        self.stay_for(None).await
+    }
+
+    // Compare both claims, including their direction. A phone can reconnect
+    // to the other home between reading the warning and confirming it.
+    fn claim_pair(&self, rt: &Runtime, other: Claim) -> String {
+        json!([self.claim_now(rt), other]).to_string()
+    }
+
+    pub async fn stay_for(self: &Arc<Shared>, expected: Option<&str>) -> Result<Value, Refusal> {
         if self.kit.frozen() {
             return Err(Refusal::new("moving", MOVING));
         }
@@ -2194,6 +2204,9 @@ impl Shared {
             let Some(theirs) = self.other_claim(&rt) else {
                 return Err(Refusal::new("nothing", "No other computer says that it's the home computer."));
             };
+            if expected.is_some_and(|pair| pair != self.claim_pair(&rt, theirs)) {
+                return Err(Refusal::new("changed", "The home computers changed. Check the device list again."));
+            }
             let store = Store::new(&self.places.roster_state).private().bak(Bak::Fresh);
             let (c, how) = store.load_json::<Counters>();
             if how == sb_core::durable::Status::Broken && store.kept().is_none() {
@@ -3461,9 +3474,10 @@ impl Shared {
 
     /// Another computer (e.g. a trial restore) claims to be home and can't be reached (#572).
     pub fn claimed_home(&self) -> Option<Value> {
-        self.runtime()
-            .and_then(|r| self.other_claim(&r))
-            .map(|c| json!({"restored": c.restore.map(|r| r.at), "line": CLAIMED}))
+        self.runtime().and_then(|r| {
+            let c = self.other_claim(&r)?;
+            Some(json!({"restored": c.restore.map(|r| r.at), "line": CLAIMED, "pair": self.claim_pair(&r, c)}))
+        })
     }
 
     /// Where this computer stands: home or not, a move under way, a note that it stood down.

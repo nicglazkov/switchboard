@@ -40,6 +40,8 @@ pub struct ApiQuestion {
     pub cut: Option<bool>,
     #[serde(default, deserialize_with = "lenient_opt")]
     pub hidden: Option<bool>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub review: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

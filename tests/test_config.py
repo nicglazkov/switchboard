@@ -287,6 +287,16 @@ class NotesTest(unittest.TestCase):
     def s(self, **kw):
         return dict({'sid': 'a', 'title': 'Fix the lights', 'status': 'idle', 'ctx': 20_000, 'cache_left': 0, 'stale': False}, **kw)
 
+    def test_widgets_count_the_same_cold_questions_as_the_status_line(self):
+        sm = {}
+        rows = [self.m(self.s(status='waiting', activity='needs'),
+                       self.s(sid='b', status='waiting', activity='parked'),
+                       self.s(sid='c', status='waiting', activity='needs', started_by='chat'))]
+        notes.pick(rows, sm, NOW, counts=sm)
+        self.assertEqual(sm['needs_you'], 1)
+        notes.pick(rows, sm, NOW, sub_notify=True, counts=sm)
+        self.assertEqual(sm['needs_you'], 2)
+
     def test_something_that_needs_you_comes_first(self):
         n = notes.pick([self.m(self.s(status='waiting'), self.s(sid='b', status='waiting', title='Other'))],
                        {'seven_day': 99, 'week_projected': 140, 'seven_day_reset': NOW + 3600}, NOW)

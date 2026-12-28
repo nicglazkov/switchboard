@@ -2317,6 +2317,8 @@ class Auto:
     def _agent_ok(self, m, agent='claude', account=None):
         """Whether online machine `m` has `agent` installed, enabled and signed in (and `account` when named)."""
         agent = (agent or 'claude').strip().lower()
+        if not fleet_mod.allows_start(m, agent):
+            return False
         need_of = self.app._account_need
         if agent == 'claude':
             setup = (m.get('agent_setup') or {}).get('claude') or {}
@@ -4728,7 +4730,7 @@ class Features:
             return self.master.get_job(m.group(1))
         return None
 
-    def post(self, path, body, origin='web', peer=None):
+    def post(self, path, body, origin='web', peer=None, ua=''):
         if path.startswith('/api/library/'):
             return self.library.post(path, body)
         if path.startswith('/api/shared_files/'):
@@ -4768,6 +4770,10 @@ class Features:
         if m:
             return self.subs.tell(m.group(1), body)
         if path == '/api/pr':
+            if 'watch_action' in body:
+                if origin not in APP_ORIGINS or self.app._non_person_sender(body, origin, ua):
+                    raise self.HttpError(403, 'Use the app to watch a pull request.')
+                return self.changes.watch_action(body, origin, peer)
             return self.changes.open_pr(body)
         m = re.fullmatch(r'/api/dispatch/(d-[0-9a-f]{12})/pass_on', path)
         if m:

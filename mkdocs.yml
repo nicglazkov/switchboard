@@ -13,6 +13,7 @@ docs_dir: docs
 site_dir: _site
 # Working notes that live next to the published pages in the private copy; never part of the site.
 exclude_docs: |
+  /checks/
   /cloud/
   /history/
   /plans/

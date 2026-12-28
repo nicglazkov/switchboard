@@ -7,7 +7,7 @@ The first time you start, allow microphone and speech access. Wait for **Listeni
 - **Take your time** keeps your words together through long pauses. You can also say “Let me talk” or “Wait until I ask you to respond.” Say “I’m done” or “Okay, go ahead” to send, or choose **Finish and send**.
 - **Mute** stops the microphone. You can still hear the answer. If you had started talking, check your words before sending. **Clear words** removes the current draft.
 - **Press each turn** leaves the microphone off between turns. On Mac, hold the shortcut while talking and release it to finish. You can also click **Talk**.
-- On Mac, speak during an answer to interrupt it. You can also click **Interrupt** or press the shortcut. “Stop” and “Hold on” stop the spoken answer. “Stop working” and “Cancel that” ask the agent to stop its work. If the helper cannot check for open questions, stop work in the chat.
+- On Mac, speak during an answer to interrupt it. You can also click **Interrupt** or press the shortcut. Say “Hold on” to interrupt speech only. “Stop”, “Stop working” and “Cancel that” ask the agent to stop its work. If the helper cannot check for open questions, stop work in the chat.
 - Answer questions and approve actions by clicking in the chat. Voice pauses the microphone for these. A sleeping chat needs **Wake and send**.
 - **Close voice** ends the conversation. Changing chats or leaving the window also stops voice. Work already sent continues.
 

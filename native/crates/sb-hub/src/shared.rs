@@ -84,8 +84,9 @@ pub struct Hello {
 #[derive(Default)]
 struct Waiting {
     items: VecDeque<Out>,
-    /// Output bytes in `items` (snapshots and the rest do not count).
+    /// Live output keeps its own allowance even during a large initial scrollback.
     bytes: usize,
+    snapshot_bytes: usize,
     closed: bool,
 }
 
@@ -120,6 +121,13 @@ impl Queue {
         if let Out::Bytes(b) = &o {
             q.bytes += b.len();
         }
+        if let Out::Snapshot(b) = &o {
+            // Always admit one screen, even when its history alone exceeds the budget.
+            if q.snapshot_bytes != 0 && q.snapshot_bytes + b.len() > VIEWER_BACKLOG_BYTES {
+                return false;
+            }
+            q.snapshot_bytes += b.len();
+        }
         q.items.push_back(o);
         drop(q);
         self.more.notify_one();
@@ -137,6 +145,8 @@ impl Queue {
             Some(o) => {
                 if let Out::Bytes(b) = &o {
                     q.bytes -= b.len();
+                } else if let Out::Snapshot(b) = &o {
+                    q.snapshot_bytes -= b.len();
                 }
                 Ok(o)
             }
@@ -411,6 +421,11 @@ impl Shared {
     /// which it gets output again. Taken under the same lock as the output, so nothing is lost or doubled.
     pub fn catch_up(&self, id: u64) -> Vec<Out> {
         let mut st = lock(&self.st);
+        // Output can refill the queue between the relay checking it and noticing the overflow.
+        // Recheck under the output lock so older bytes never follow the new screen.
+        if st.viewers.iter().any(|v| v.id == id && !v.queue.is_empty()) {
+            return vec![];
+        }
         let (size, owner, opened) = (st.size, st.owner == Some(id), st.opened);
         let snap = opened.then(|| snapshot_for(&mut st, id));
         let Some(v) = st.viewers.iter_mut().find(|v| v.id == id) else { return vec![] };
@@ -594,6 +609,8 @@ mod tests {
             sh.output(line(i));
         }
         assert!(a.behind.load(Ordering::Relaxed));
+        assert!(sh.catch_up(a.id).is_empty());
+        assert!(a.behind.load(Ordering::Relaxed));
         let queued = drain(&mut a);
         let bytes: usize = queued.iter().map(|o| if let Out::Bytes(b) = o { b.len() } else { 0 }).sum();
         assert!(bytes <= VIEWER_BACKLOG_BYTES, "nothing past the bound: {bytes}");
@@ -608,6 +625,17 @@ mod tests {
         assert!(text.contains(&format!("line {} ", lines - 1)), "{text}");
         sh.output(b"live".to_vec());
         assert_eq!(kinds(&drain(&mut a)), "bytes:live");
+    }
+
+    #[test]
+    fn redraws_have_a_byte_limit_without_displacing_live_output() {
+        let q = Queue::default();
+        assert!(q.push(Out::Snapshot(vec![0; VIEWER_BACKLOG_BYTES + 1])));
+        assert!(!q.push(Out::Snapshot(vec![1])));
+        assert!(q.push(Out::Bytes(vec![2])));
+        assert!(matches!(q.try_recv(), Some(Out::Snapshot(_))));
+        assert!(q.push(Out::Snapshot(vec![3])));
+        assert!(!q.push(Out::Snapshot(vec![0; VIEWER_BACKLOG_BYTES])));
     }
 
     #[test]

@@ -41,9 +41,14 @@ class Phones:
         for row in rows:
             if row.get('kind') == 'phone':
                 row['name'] = names.get(row['id']) or row.get('name') or 'Phone'
-        used = {str(r.get('name')).casefold() for r in rows if r.get('kind') != 'phone'}
-        for row in sorted(rows, key=lambda r: r['id']):
-            if row.get('kind') != 'phone':
+            elif row.get('kind') == 'computer':
+                # The node remembers the pairing name. Settings changes the fleet label.
+                machines = getattr(getattr(self.app, 'fleet', None), 'machines', {})
+                label = (machines.get(row.get('machine')) or {}).get('label')
+                row['name'] = label or row.get('name') or 'Computer'
+        used = set()
+        for row in sorted(rows, key=lambda r: (r.get('kind') == 'phone', r['id'])):
+            if row.get('kind') not in ('computer', 'phone'):
                 continue
             base = row['name']
             n = 1

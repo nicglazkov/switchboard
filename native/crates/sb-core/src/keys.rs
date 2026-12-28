@@ -80,6 +80,8 @@ impl Path {
 /// One device paired with the home computer.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Device {
+    /// Name without the number added to distinguish duplicates.
+    pub given: Option<String>,
     pub id: String,
     pub name: String,
     /// "computer" or "phone".
@@ -310,6 +312,7 @@ fn list<'a>(v: &'a Value, k: &str) -> &'a [Value] {
 fn read_device(v: &Value) -> Option<Device> {
     let id = text(v, "id")?;
     Some(Device {
+        given: text(v, "given"),
         name: text(v, "name").unwrap_or_else(|| "Unnamed device".into()),
         kind: text(v, "kind").unwrap_or_else(|| "computer".into()),
         machine: text(v, "machine"),
@@ -361,6 +364,11 @@ pub struct ListNotes {
     pub check: bool,
     /// Another computer (e.g. a trial restore) claims to be home and can't be reached (#572).
     pub claimed: Option<String>,
+    pub claim_pair: Option<String>,
+}
+
+pub(crate) fn stay_confirmed(reply: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(reply).is_ok_and(|v| v["ok"] == true)
 }
 
 impl ListNotes {
@@ -372,7 +380,13 @@ impl ListNotes {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        ListNotes { removing: read_removing(v), check: v.get("check").and_then(Value::as_bool) == Some(true), claimed }
+        let claim_pair = v["claimed"]["pair"].as_str().filter(|s| !s.is_empty() && s.len() <= 512).map(str::to_owned);
+        ListNotes {
+            claim_pair,
+            removing: read_removing(v),
+            check: v.get("check").and_then(Value::as_bool) == Some(true),
+            claimed,
+        }
     }
 
     /// The lines under Devices.
@@ -383,7 +397,7 @@ impl ListNotes {
 }
 
 pub const CHECK_LINE: &str = "Your home computer was restored from a backup. Remove any devices you don't \
-                              recognize, then run switchboard-node home checked on your home computer.";
+                              recognize, then run switchboard-node home checked on your home computer. If this was a trial, turn off Switchboard on the trial computer. On the original home computer, open Devices and keep it as home. If it already stepped back, restore a backup there.";
 
 /// `{"removing": ["Laptop"]}` in the same answer: computers that were removed and that the hub has not forgotten
 /// yet. Nothing from a server or a node that does not say.
@@ -1276,6 +1290,7 @@ pub const CONNECTED_WITHIN: f64 = 90.;
 /// One line of the Devices list.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeviceRow {
+    pub edit_name: String,
     pub id: String,
     pub name: String,
     /// "Computer" or "Phone".
@@ -1320,6 +1335,7 @@ pub fn device_rows(devices: &[Device], now: f64, own: Option<&NodeStatus>) -> Ve
             let here = own_id.is_some_and(|id| id == d.id)
                 || (own_id.is_none() && !phone && own_machine.is_some() && d.machine.as_deref() == own_machine);
             let row = DeviceRow {
+                edit_name: d.given.as_ref().unwrap_or(&d.name).clone(),
                 id: d.id.clone(),
                 name: d.name.clone(),
                 kind: if phone { "Phone" } else { "Computer" },
@@ -2111,6 +2127,7 @@ mod tests {
 
     fn dev(id: &str, name: &str, kind: &str, seen: Option<f64>, path: Option<Path>) -> Device {
         Device {
+            given: None,
             id: id.into(),
             name: name.into(),
             kind: kind.into(),
@@ -2123,6 +2140,19 @@ mod tests {
     }
 
     // ---------- the wire ----------
+
+    #[test]
+    fn duplicate_suffix_is_only_for_display() {
+        let devices = read_devices(&json!({"devices": [
+            {"id":"a", "kind":"phone", "name":"Tablet (2)", "given":"Tablet"},
+            {"id":"b", "kind":"phone", "name":"Tablet (3)"}
+        ]}))
+        .unwrap();
+        let rows = device_rows(&devices, NOW, None);
+        assert_eq!(rows[0].name, "Tablet (2)");
+        assert_eq!(rows[0].edit_name, "Tablet");
+        assert_eq!(rows[1].edit_name, "Tablet (3)");
+    }
 
     #[test]
     fn devices_are_read_as_the_server_passes_them_on() {
@@ -2157,9 +2187,14 @@ mod tests {
         assert!(ListNotes::read(&json!({"devices": [], "check": "yes"})).lines().is_empty());
         let both = ListNotes::read(&json!({"devices": [], "check": true, "removing": ["Laptop"]})).lines();
         assert!(both.len() == 2 && both[0] == CHECK_LINE && both[1].starts_with("Access revoked."));
+        assert!(stay_confirmed(br#"{"ok":true}"#));
+        assert!(!stay_confirmed(br#"{"ok":false}"#));
+        assert!(!stay_confirmed(b"{}"));
+        assert!(!stay_confirmed(b""));
         let claimed = ListNotes::read(
-            &json!({"devices": [], "claimed": {"restored": 1700000000, "line": "Another computer claims home."}}),
+            &json!({"devices": [], "claimed": {"restored": 1700000000, "pair": "current", "line": "Another computer claims home."}}),
         );
+        assert_eq!(claimed.claim_pair.as_deref(), Some("current"));
         assert_eq!(claimed.claimed.as_deref(), Some("Another computer claims home."));
         assert_eq!(ListNotes::read(&json!({"devices": [], "claimed": {"line": " "}})).claimed, None);
     }

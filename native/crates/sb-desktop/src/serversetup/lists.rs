@@ -276,7 +276,7 @@ impl BoardView {
         let app = self.app.read(cx);
         let Some(s) = &self.setup else { return };
         let want = Self::names_here(app, s);
-        let there = Self::here_name(app).map(|_| Self::others(app).into_iter().map(|o| o.0).collect());
+        let there = Self::here_name(app).map(|_| Self::others(app).into_iter().map(|o| setup_tag(&o.0)).collect());
         let Some(s) = &mut self.setup else { return };
         if s.page == Page::Connections && s.relay_field.is_none() {
             s.relay_field = Some(cx.new(|cx| InputState::new(window, cx).placeholder(keys::RELAY_PLACEHOLDER)));
@@ -1203,7 +1203,8 @@ impl BoardView {
             let b = named(ui::line_btn(&c.t, gpui::ElementId::from(id.clone()), 30.), label);
             Self::seen(c, s, &id, b).aria_label(format!("{label}: {what}"))
         };
-        for p in s.phones.iter().rev().filter(|p| s.old_phones.as_ref().is_some_and(|o| !o.contains(&p.id))) {
+        for p in s.phones.iter().rev().filter(|p| s.old_phones.as_ref().is_some_and(|o| !o.contains(&setup_tag(&p.id))))
+        {
             v.push((
                 format!("{} is connected", p.name),
                 "Removing this device blocks its access to your chats. Nothing on the device is deleted.".into(),
@@ -1211,7 +1212,7 @@ impl BoardView {
             ));
         }
         for (name, label, on) in Self::others(c.app).into_iter().rev() {
-            if s.old_computers.as_ref().is_none_or(|o| o.contains(&name)) {
+            if s.old_computers.as_ref().is_none_or(|o| o.contains(&setup_tag(&name))) {
                 continue;
             }
             let what = if on { format!("{label} is connected") } else { format!("{label} was added and is offline") };

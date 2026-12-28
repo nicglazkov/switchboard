@@ -514,6 +514,60 @@ def ssh_transport(target, req, timeout):
             pass
 
 
+def matching_permissions(machines):
+    groups = {}
+    for m in machines:
+        if not m.get('online') or 'answer' not in (m.get('features') or []):
+            continue
+        for s in m.get('sessions') or []:
+            asks = s.get('asks')
+            if s.get('kind') != 'background' or not isinstance(asks, list) or len(asks) != 1:
+                continue
+            a = asks[0]
+            if (not isinstance(a, dict) or not a.get('review') or a.get('tool') != 'Bash'
+                    or a.get('choices') != ['allow', 'deny'] or a.get('kind') != 'permission'
+                    or any(a.get(k) for k in ('more', 'cut', 'hidden'))
+                    or not all(isinstance(a.get(k), str) and a[k] for k in ('review', 'id', 'line', 'folder'))):
+                continue
+            key = a['review'], a['line'], a['folder']
+            groups.setdefault(key, []).append(dict(machine=m['name'], sid=s['sid'], id=a['id'],
+                review=a['review'], command=a['line'], folder=a['folder'], title=s.get('title') or s['sid']))
+    return [rows for rows in groups.values() if len(rows) > 1]
+
+
+class Forecast:
+    """Keep one baseline and latest point per account and plan window."""
+    def __init__(self):
+        self.rows = {}
+        self.lock = threading.Lock()
+
+    def read(self, account, limits, now):
+        estimates = []
+        with self.lock:
+            for window, key, duration in [('five', 'five_hour', FIVE_HOURS), ('week', 'seven_day', WEEK)]:
+                pct, end, at = limits.get(key), limits.get(key + '_reset'), limits.get(key + '_seen', limits.get('updated'))
+                if not (_num(end) and _num(at) and end - duration <= at <= now < end
+                        and now - at <= LIMITS_FRESH and _num(pct) and 0 <= pct <= 100):
+                    continue
+                slot = (account, window)
+                reset, start, base, last, prev = self.rows.get(slot, (end, at, pct, at, pct))
+                if at < last:
+                    continue
+                if end != reset or pct < prev or (last == at and prev != pct) or (last < at and pct == prev and at - last >= 900):
+                    start, base = at, pct
+                self.rows[slot] = end, start, base, at, pct
+                if pct == 100:
+                    eta = at
+                elif at - start >= 900 and pct > base:
+                    eta = at + (100 - pct) * (at - start) / (pct - base)
+                else:
+                    continue
+                if eta < end and (eta > now or pct == 100):
+                    estimates.append(dict(account=account, window=window, reset=end, at=eta,
+                                          first=start, last=at, reached=pct == 100))
+        return min(estimates, key=lambda x: x['at'], default=None)
+
+
 class Fleet:
     def __init__(self, machines=(), transport=ssh_transport, clock=time.time):
         self.clock = clock
@@ -521,6 +575,7 @@ class Fleet:
         self.machines = {m['name']: dict(m) for m in machines}
         self.order = [m['name'] for m in machines]
         self.transport = transport
+        self.forecast = Forecast()
         self.account_epochs = {}
         self.state = {n: self._blank() for n in self.order}
         self.lock = threading.Lock()
@@ -1192,6 +1247,7 @@ class Fleet:
                 try:
                     if aid != ACCOUNT_DEFAULT:
                         lim = self.limits(now, machines, account=aid)
+                    self.forecast.read(aid, lim or {}, now)
                     h = self.history_for(aid)
                     if h is not None and (lim or aid == ACCOUNT_DEFAULT):
                         h.record(lim.get('seven_day'), lim.get('seven_day_reset'), now, self.said(machines, aid))
@@ -1509,7 +1565,15 @@ class Fleet:
         week, reset = newest.get('seven_day'), newest.get('seven_day_reset')
         daily, trace = self.history.view(week, reset, now) if self.history is not None else ([], [])
         since = self.history.since(reset) if hasattr(self.history, 'since') else None
-        return {'five_hour': newest.get('five_hour'), 'seven_day': week,
+        accounts = {a['id'] for m in snap for a in m.get('accounts') or [] if a.get('id')}
+        forecasts = []
+        for aid in sorted(accounts | {ACCOUNT_DEFAULT}):
+            data = newest if aid == ACCOUNT_DEFAULT else self.limits(now, snap, account=aid)
+            estimate = self.forecast.read(aid, data, now)
+            if estimate:
+                forecasts.append(estimate)
+        return {**({'forecasts': forecasts} if forecasts else {}),
+                'five_hour': newest.get('five_hour'), 'seven_day': week,
                 'five_hour_reset': newest.get('five_hour_reset'), 'seven_day_reset': reset,
                 'limits_updated': newest.get('updated'),  # when a session last saw these numbers (unix seconds)
                 'limits_why': why_old(*self.account(snap)),  # what keeps new ones away, when that is known
@@ -1536,7 +1600,8 @@ class Fleet:
         since = h.since(reset) if hasattr(h, 'since') else None
         report, support = self.account(snap, account=account)
         out = {'ok': True, 'now': now, 'tz': DAY_TZ,
-                'five': {'pct': newest.get('five_hour'), 'reset': newest.get('five_hour_reset')},
+                'five': {'pct': newest.get('five_hour'), 'reset': newest.get('five_hour_reset'),
+                         **({'seen': newest['five_hour_seen']} if 'five_hour_seen' in newest else {})},
                 'week': {'pct': week, 'reset': reset, 'pace': _projected(week, reset, now, since=since, seen=newest.get('updated'))},
                 'updated': newest.get('updated'),  # when these two numbers were last seen (server clock)
                 'account': report, 'account_support': support,
@@ -1747,6 +1812,12 @@ ACP = {AGY: {'name': 'Antigravity', 'cmd': 'agy', 'page': 'https://antigravity.g
        COPILOT: {'name': 'GitHub Copilot', 'cmd': 'copilot', 'page': 'https://docs.github.com/copilot/how-tos/copilot-cli', 'update': 'copilot update',
                  'feature': 'copilot_model', 'need': COPILOT, 'answers': 'copilot_answers', 'can_answer': COPILOT}}
 NOT_WINDOWS = (OPENCODE, COPILOT)  # their chats run on macOS and Linux for now
+
+
+def allows_start(machine, agent):
+    """Old helpers have no per-agent row. An explicit row takes precedence."""
+    actions = (machine.get('agent_features') or {}).get(agent)
+    return actions is None or 'start' in actions
 
 
 def agent_controls(raw, features, prefs, os_name):
@@ -2074,7 +2145,8 @@ def merge_limits(rows, now):
     week = week or {}
     return {'five_hour': five.get('five_hour'), 'seven_day': week.get('seven_day'),
             'five_hour_reset': five.get('five_hour_reset') if five.get('five_hour') is not None else None,
-            'seven_day_reset': week.get('seven_day_reset'), 'updated': (week or five).get('updated')}
+            'seven_day_reset': week.get('seven_day_reset'), 'updated': (week or five).get('updated'),
+            **({'five_hour_seen': five.get('updated')} if week and five.get('updated') != week.get('updated') else {})}
 
 
 def _projected(used, reset, now, week=WEEK, since=None, seen=None):

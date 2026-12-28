@@ -24,8 +24,20 @@ Architecture: $arch
 Section: utils
 Priority: optional
 Maintainer: Switchboard <82780940+nicglazkov@users.noreply.github.com>
-Depends: libc6, libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-xcb1, libxcb1, libfontconfig1, libfreetype6, libvulkan1, libsecret-tools
+Depends: libc6, libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-xcb1, libxcb1, libfontconfig1, libfreetype6, libvulkan1, libsecret-tools, libglib2.0-bin
 Recommends: xdg-desktop-portal, xdg-desktop-portal-gtk, mesa-vulkan-drivers, upower
 Description: Manage agent chats across your computers
 META
-dpkg-deb --root-owner-group --build "$root" "dist/Switchboard-linux-$1.deb"
+package="dist/Switchboard-linux-$1.deb"
+dpkg-deb --root-owner-group --build "$root" "$package"
+# Check the actual package, including the helper and hub, without installing or launching it.
+[[ "$(dpkg-deb -f "$package" Architecture)" = "$arch" ]]
+[[ "$(dpkg-deb -f "$package" Version)" = "$version-$build" ]]
+dpkg-deb -x "$package" "$root/check"
+program="$root/check/usr/lib/switchboard"
+[[ "$(readlink "$root/check/usr/bin/switchboard-app")" = ../lib/switchboard/Switchboard ]]
+for binary in "$program/Switchboard" "$program/server-kit/native/dist/"switchboard-{hub,node}-linux; do
+  [[ -x "$binary" ]]
+  machine=$(LC_ALL=C readelf -h "$binary" | awk '/Machine:/ {print $NF}')
+  case "$arch/$machine" in amd64/X86-64|arm64/AArch64) ;; *) echo "Wrong architecture in $binary" >&2; exit 1 ;; esac
+done

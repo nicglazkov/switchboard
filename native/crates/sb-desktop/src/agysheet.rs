@@ -96,7 +96,9 @@ impl NewSheet {
         }
         let next = {
             let snap = &self.app.read(cx).snap;
-            let known = |m: &&sb_core::Machine| m.acp(agent).is_some() && !m.is_offline();
+            let known = |m: &&sb_core::Machine| {
+                m.acp(agent).is_some() && !m.is_offline() && sb_core::setup::allows_start(m, agent)
+            };
             if snap.machine(&self.machine).is_some_and(|m| known(&m)) {
                 None
             } else {
@@ -495,6 +497,14 @@ mod tests {
                 assert!(s.auto_ready(cx), "Auto is ready for {agent:?}");
                 assert!(s.can_start(cx), "can start on Auto for {agent:?}");
             }
+            s.app.update(cx, |a, _| {
+                a.snap.machines[0].agent_features.insert("copilot".into(), vec![]);
+            });
+            assert!(!s.auto_ready(cx));
+            assert!(!s.can_start(cx));
+            s.app.update(cx, |a, _| {
+                a.snap.machines[0].agent_features.remove("copilot");
+            });
             // One click changes from Auto to a specific computer
             s.set_machine("studio".into(), cx);
             assert!(!s.is_auto());

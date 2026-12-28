@@ -29,7 +29,7 @@ Every row from section 4 of `docs/specs/2026-12-24-feature-push/helper.md`, show
 | Library tools | Supported (read + MCP) | `library` MCP tool is exposed in `CODEX_TOOLS` and shared skills load via `setup_shared_context`; Claude `--plugin-dir` bundles are Claude-specific. |
 | Switchboard MCP tools | Supported | `CODEX_TOOLS` exposes `machines`, `run_on`, `start_chat`, `tell_chat`, `tell_parent`, `check`, `tasks`, `stop_task`, `user_todo`, `workers`, `run_cmd`, `usage`, `continue_on`, and `library` via per-run `-c mcp_servers.switchboard...` flags without touching `config.toml`. |
 | Computer use | Not available | Computer-use MCP is Claude Code's built-in tool; Codex CLI has no equivalent built-in desktop control mode. |
-| Claude in Chrome | Supported | Per-run `claude_in_chrome` MCP server flag. |
+| Claude in Chrome | Bridge implemented | Per-run `claude_in_chrome` MCP server flag. Page actions, approvals and billing remain unverified. |
 | Terminal | Supported | Managed tmux on macOS/Linux and native helper PTY on Windows. External terminal chats started outside Switchboard are read-only because Switchboard does not own their PTY. |
 | Paired-device roster (`own`) | Supported | `rpc_own` includes Codex rows alongside Claude rows when Codex accounts are configured. |
 | Cleanup / idle stop | Supported | `codex_idle_refusal` and `Reaper` idle stop (`sleep_check`). |
@@ -41,4 +41,6 @@ Open Terminal for command approval, permission to change files, sandbox exceptio
 folder trust, sign-in and interactive choice menus. A waiting notice can tell you
 what Codex needs. It does not give Switchboard a request ID that Codex will accept
 with a decision. Switchboard cannot safely replay a decision as keystrokes.
-Send ordinary text only when the chat is ready for a message.
+Send ordinary text only when the chat is ready for a message. If a prompt opens before a message
+can restart the chat, answer in Terminal and review the message before sending again. The message
+ID prevents a repeat of the same accepted message. It cannot identify a Codex permission request.

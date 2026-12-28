@@ -30,3 +30,64 @@ Read on 2026-12-27 against 8eb8d9fe and this working tree. The rows below descri
 | Use ChatGPT browser features or another provider | No equivalent established by this inventory | Verify native browser access separately. Do not assume a shared login, profile, tab scope or permission across browsers. |
 
 For each release, record OS, client and CLI versions, provider, runtime, model, plan, sign-in method and managed policy separately. Compare the helper's reply with visible actions on both clients. With an approved test profile, try a synthetic file, a restricted site and two harmless tabs on the execution computer. Record which tabs were visible, which prompts appeared, where data went and whether denial stopped the operation. Repeat after disconnect and resume. Keep private prompts and profile identifiers out of the results. Link the official release notes and mark each result documented, verified, conditional, unavailable or unknown. Explain a missing control with the specific missing grant, tool or version when known.
+
+## Release check after 0.9.41
+
+Source review on 2026-12-27 at cddd51c4 plus these edits. **Documented** means recorded in linked docs. **Conditional** means the code has a path if all the checks pass. **Unavailable** means there is no such Switchboard path. **Unknown** means evidence is missing. Reserve **verified** for a run with the exact versions and account type recorded. No live results here. The links below are from the repository and were not refreshed in this review.
+
+| Provider and runtime | Version evidence and OS | Model selection | Sign-in and plan |
+|---|---|---|---|
+| Anthropic, [Claude Code](https://code.claude.com/docs/en/changelog) | Conditional on helper probes on Mac, Windows and Linux. No single version proves all controls. | Claude choices from the server and selected account. Check effort for each model. | Check Claude sign-in or configured API provider separately. An API route can have separate billing. |
+| OpenAI, [Codex CLI](https://developers.openai.com/codex/changelog) | Mac and Linux, Windows with codex_windows. The tool watch records 0.180.0 flags for exec and review only. | Use the selected Codex account's model and effort choices. Check fork and fresh separately. | Check Codex sign-in on the chat computer. A ChatGPT browser session proves no CLI entitlement. |
+| Google, [Antigravity CLI](https://antigravity.google/docs/ide/extensions/acp/) | Helper minimum 1.5.28. 1.6.4 observations in agent/sb.py. Windows lacks relaunch and single-run selection. | Read the available models from agy. A model label does not change the runtime. | Check agy login and the applicable usage group. Quotas can differ within one login. |
+| Configured provider, [OpenCode](https://opencode.ai/docs) | Helper minimum 2.6.7, Mac and Linux. | Check the provider and model pair through the adapter. | Provider authentication and billing are specific to that configuration. |
+| GitHub, [Copilot CLI](https://github.com/github/copilot-cli) | Helper minimum 1.0.129, Mac and Linux. | Check the account's enabled models and adapter support. | Check GitHub sign-in, plan and organization policy. |
+| Additional ACP servers, standalone web assistants | Unavailable as independent runtimes until registered. | Unknown. Never infer terminal, transcript or tool support from a model name. | Unknown. A compatible protocol gives no access by itself. |
+
+All versions above are documented references or code thresholds. Installed versions and managed policy are unknown. Use the first table for the maximum actions, then apply server/fleet.py agent_controls, the computer's live agent_features and the session's own state. An explicit empty list disables those actions. For older helpers use only documented legacy paths. Show the reason when known, for example “This agent has no terminal” or “Connect the computer to check its models.”
+
+### Where the browser runs
+
+| Surface | Execution and login | Scope, approvals and fallback |
+|---|---|---|
+| [Claude in Chrome](https://claude.ai/chrome) | Conditional extension and native connector on the chosen Chrome computer. Check the extension login there. The chat computer can be different. | Check the intended browser profile, site permissions and visible tabs there. Diagnostics check connection status without reading profiles, cookies, history or sign-ins. They use no plan. Browser tool results can enter the chat. Review site access and agent permissions separately. |
+| Codex in Switchboard | Conditional MCP bridge. agent/sb.py codex_chrome_flags launches Claude Code's Chrome server for that run. It leaves the Codex account config alone. | Same extension boundary. No local bridge flags if Claude Code is absent or held. Check the selected remote connector separately. Never switch profiles, use a different account or grant site access on failure. |
+| ChatGPT browser features | Native product access is outside Switchboard. Account eligibility, device or remote execution and login requirements are unknown here. | Tab and profile isolation, confirmation rules, retention and managed restrictions need a separate vendor and live check. No automatic fallback from either CLI. |
+| Other browser tools | A separately installed MCP server or native CLI tool needs its own probe. | Unknown scope. Until checked, leave access off and let the person provide a reviewed excerpt instead. |
+
+### What to compare on the same task
+
+All client entries are conditional. See the [platform table](../platforms.md) for OS differences. Each row needs a run with a normal account and one with the named restriction.
+
+| Task | Desktop | iPhone | CLI or helper | Managed environment and failure check |
+|---|---|---|---|---|
+| Model, effort, context | New chat, model switch, context setting | New chat, switch, Chats and server | Check runtime choices, model_once and relaunch separately | Remove a model grant. Keep the draft and account. |
+| Files and images | Attach or paste a path | Pick files or photos | Check access on the chat computer and model image support | Deny folder access. No partial send or silent upload elsewhere. |
+| Voice | Local audio, shortcut interrupt on Windows and Linux | Phone audio or chosen plan route | Check message and interrupt support separately | Deny microphone access. Keep typing available. |
+| Tools, sandbox, shared instructions | Library, permissions and shared context | Chat questions and shared context | Check tool grants, effective sandbox and instruction files | Deny a tool. No spoken permission, policy change or copied credentials. |
+| Terminal and questions | Chat or Terminal on the same tab | Terminal for supported sessions | Terminal for Claude and Codex. ACP uses messages. | Remove terminal support. No keys go to a hidden process. |
+| Delegation and background work | Sub-chats, schedules, job status | Chat tree and work status | Check worker identity, available actions and reporting | Reconnect during work. Keep one job and its questions visible. |
+| Resume, history and search | History, transcript, earlier messages | History and chat search | Check browse, transcript, search and resume independently | Drop the connection during paging. Reject a late page from a replaced session. |
+| Usage and budgets | Usage and daily budget | Usage and daily budget | Check provider figures for the selected account | Suppress a usage report. Missing is unknown, never zero. |
+| Errors and recovery | Saved draft and delivery state | Saved draft and delivery state | Check the original request before retry | Lose the reply after acceptance. Verify one delivery or an explicit uncertain result. |
+
+Use a synthetic folder containing notes.txt with a unique phrase, a small picture and a denied file. Ask for the phrase and picture description, then resume and find the phrase in History. For browser checks use two test profiles and a denied site. Record only a case ID, versions, capability row, policy class, expected result, observed result and status. Recheck after each adapter, CLI, client or policy change. Run the inventory test with the private document present and compare both clients against the narrowed rows before marking a case verified.
+
+## Adding an agent (#170)
+
+OpenCode is the reference path. Its helper owns program detection, the minimum version, sign-in status and the check that it will ask before running tools. Both apps use the same ACP start, message and transcript requests. History keeps the computer, chat ID and agent from the returned row. See the fake two-turn example in `tests/test_opencode.py`. The names, icons, setup instructions and supported systems still belong to the provider catalog in each client. Registering an adapter alone does not install a new provider in either app.
+
+Use the selected computer's row in `agent_features`. An absent row leaves the older checks in place. A present row without `start` rules out this computer for a new chat, even with a signed-in account. Other chats and their history stay visible. Check again at dispatch because the helper can change while a start waits. A model picker requires a real adapter implementation. A sign-in is never evidence of permission to automate.
+
+### Before enabling a new sign-in route
+
+Record one decision per plan, client and use. Keep the provider's published terms link, effective date, relevant section, date checked and decision with the release review. Check interactive terminal use, ACP operation, delegated work, unattended starts and usage queries separately. Only enable uses the review confirms. If only terminal use is allowed, leave dispatch and scheduled work off. If the terms are unclear, leave the new route off. Recheck on a change of plan, sign-in mechanism or provider rules. Never copy sign-in data into the decision record.
+
+| Route to check | Evidence still needed for #170 |
+|---|---|
+| Claude Code and Codex | Separate decisions for each provider's plans and each automated use of its own CLI |
+| Antigravity | Which Google plans permit control through ACP and reading usage |
+| OpenCode | Both the CLI rules and the selected model provider's plan for that sign-in |
+| GitHub Copilot CLI | Plan and organization restrictions on ACP and unattended work |
+
+This list records outstanding checks. No new sign-in route is enabled by this change.

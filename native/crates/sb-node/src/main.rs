@@ -47,7 +47,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(test)]
+use tokio::io::AsyncReadExt;
+use tokio::io::AsyncWriteExt;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const HUB_PORT: u16 = 8132;
@@ -319,6 +321,18 @@ async fn post_json(addr: &str, path: &str, body: &Value) -> Result<(u16, Value),
     http_json(addr, "POST", path, Some(body), Duration::from_secs(20)).await
 }
 
+async fn read_http_answer(s: &mut (impl tokio::io::AsyncRead + Unpin)) -> std::io::Result<(u16, Value)> {
+    let head = sb_link::http1::read_head(s).await?;
+    if !head.first[0].starts_with("HTTP/1.") {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "the answer is not HTTP"));
+    }
+    if head.header("transfer-encoding").is_some() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "a chunked answer is not supported"));
+    }
+    let body = sb_link::http1::read_body(s, &head, 16 << 20).await?;
+    Ok((head.status(), serde_json::from_slice(&body).unwrap_or(Value::Null)))
+}
+
 /// One small HTTP/1.1 request to `addr` (the hub, or the control port on this computer); the answer's status
 /// and JSON body.
 pub(crate) async fn http_json(
@@ -337,20 +351,13 @@ pub(crate) async fn http_json(
             text.len()
         );
         s.write_all(req.as_bytes()).await?;
-        let mut out = Vec::new();
-        s.read_to_end(&mut out).await?;
-        Ok::<_, std::io::Error>(out)
+        read_http_answer(&mut s).await
     };
-    let out = match tokio::time::timeout(patience, io).await {
-        Err(_) => return Err(format!("The hub at {addr} didn't answer.")),
-        Ok(Err(e)) => return Err(format!("Can't reach the hub at {addr} ({e}).")),
-        Ok(Ok(o)) => o,
-    };
-    let out = String::from_utf8_lossy(&out);
-    let (head, body) =
-        out.split_once("\r\n\r\n").ok_or_else(|| format!("The hub at {addr} sent something that isn't HTTP."))?;
-    let status = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-    Ok((status, serde_json::from_str(body.trim()).unwrap_or(Value::Null)))
+    match tokio::time::timeout(patience, io).await {
+        Err(_) => Err(format!("The hub at {addr} didn't answer.")),
+        Ok(Err(e)) => Err(format!("Can't reach the hub at {addr} ({e}).")),
+        Ok(Ok(o)) => Ok(o),
+    }
 }
 
 async fn pair(args: &[String]) -> i32 {
@@ -649,7 +656,7 @@ fn windows_sid(csv: &str) -> Option<String> {
         .then(|| s.to_string())
     };
     for line in csv.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if let Some(last) = line.rsplit(',').next() {
+        if let Some((_, last)) = line.rsplit_once(',') {
             let unquoted = last.trim().trim_matches('"');
             if let Some(sid) = valid(unquoted) {
                 return Some(sid);
@@ -760,11 +767,9 @@ fn install() -> i32 {
                 // "/SC ONLOGON" means any user's logon, which only an administrator may set: from a plain
                 // PowerShell window it is "Access is denied". A task whose logon trigger names this user needs no
                 // rights. Use the SID so non-ASCII usernames are never garbled by the console code page.
-                let user = sh("whoami", &["/user", "/fo", "csv", "/nh"])
-                    .ok()
-                    .and_then(|s| windows_sid(&s))
-                    .map(Ok)
-                    .unwrap_or_else(|| sh("whoami", &[]))?;
+                let identity = sh("whoami", &["/user", "/fo", "csv", "/nh"])?;
+                let user = windows_sid(&identity)
+                    .ok_or_else(|| "Couldn't read the Windows user SID. Try installing again.".to_string())?;
                 let xml = dest.with_file_name("switchboard-node-task.xml");
                 std::fs::write(&xml, utf16(&task_xml(&user, &vbs_s)))
                     .map_err(|e| format!("couldn't write {} ({e})", xml.display()))?;
@@ -1238,6 +1243,20 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    #[tokio::test]
+    async fn control_answers_must_be_complete_and_bounded() {
+        let mut short = &b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n{}"[..];
+        assert_eq!(read_http_answer(&mut short).await.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+        let mut huge = &b"HTTP/1.1 200 OK\r\nContent-Length: 16777217\r\n\r\n"[..];
+        assert_eq!(read_http_answer(&mut huge).await.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        let mut bad_proto = &b"NOPE 200 OK\r\nContent-Length: 2\r\n\r\n{}"[..];
+        assert_eq!(read_http_answer(&mut bad_proto).await.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        let mut chunked = &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n"[..];
+        assert_eq!(read_http_answer(&mut chunked).await.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        let mut ok = &b"HTTP/1.1 201 OK\r\nContent-Length: 2\r\n\r\n{}"[..];
+        assert_eq!(read_http_answer(&mut ok).await.unwrap(), (201, serde_json::json!({})));
+    }
 
     #[test]
     fn node_json_is_in_the_settings_folder_unless_its_own_variable_names_a_file() {
@@ -1966,6 +1985,8 @@ mod tests {
         );
         assert_eq!(windows_sid("\"S-1-5-21-1-2\",\"not-a-sid\""), None);
         assert_eq!(windows_sid(""), None);
+        assert_eq!(windows_sid("S-1-5-21-100"), None);
+        assert_eq!(windows_sid("account,S-1-5--100"), None);
         let xml = task_xml("S-1-5-21-100-200-1001", r"C:\Users\you\switchboard-node.vbs");
         assert!(xml.contains("<UserId>S-1-5-21-100-200-1001</UserId>"), "{xml}");
     }

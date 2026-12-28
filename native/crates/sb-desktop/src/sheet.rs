@@ -212,6 +212,8 @@ pub struct NewSheet {
     draft_path: Option<std::path::PathBuf>,
     draft_saved: Draft,
     draft_seq: u64,
+    fleet_inputs: [Entity<InputState>; 2],
+    fleet_pages: [usize; 2],
     newf: Entity<InputState>,
     newf_ph: String,
     root: Option<String>,
@@ -293,7 +295,9 @@ impl NewSheet {
         let newf = cx.new(|cx| InputState::new(window, cx).placeholder("New folder"));
         let other = cx.new(|cx| InputState::new(window, cx).placeholder("--fallback-model sonnet"));
         let preset = cx.new(|cx| InputState::new(window, cx).placeholder("Name this setup"));
-        let subs = vec![
+        let fleet_inputs = ["Find a computer", "Find a Chrome computer"]
+            .map(|ph| cx.new(|cx| InputState::new(window, cx).placeholder(ph)));
+        let mut subs = vec![
             cx.subscribe(&other, |this, input, ev: &InputEvent, cx| {
                 if let InputEvent::Change = ev {
                     let v = input.read(cx).value().to_string();
@@ -320,6 +324,14 @@ impl NewSheet {
                 }
             }),
         ];
+        for (slot, input) in fleet_inputs.iter().enumerate() {
+            subs.push(cx.subscribe(input, move |this, _, ev: &InputEvent, cx| {
+                if let InputEvent::Change = ev {
+                    this.fleet_pages[slot] = 0;
+                    cx.notify();
+                }
+            }));
+        }
         let (more, more_subs) = More::new(window, cx);
         let snap = &app.read(cx).snap;
         let online = |n: &str| snap.machine(n).is_some_and(|m| !m.is_offline());
@@ -367,6 +379,8 @@ impl NewSheet {
             draft_path: None,
             draft_saved: Draft::default(),
             draft_seq: 0,
+            fleet_inputs,
+            fleet_pages: [0; 2],
             newf,
             newf_ph: String::new(),
             root: None,
@@ -1257,7 +1271,9 @@ impl NewSheet {
             && self.target(cx).is_some()
             && (self.is_auto()
                 || self.app.read(cx).snap.machine(&self.machine).is_some_and(|m| {
-                    can_pick_agent(m.is_offline(), sb_core::setup::start_advice(m, self.selected_agent(cx)).is_some())
+                    let agent = self.selected_agent(cx);
+                    sb_core::setup::allows_start(m, agent)
+                        && can_pick_agent(m.is_offline(), sb_core::setup::start_advice(m, agent).is_some())
                 }))
             && if self.agy_on(cx) {
                 self.is_auto() || (self.agy_why_not(cx).is_none() && !self.agy_model_waits(cx))
@@ -1935,7 +1951,74 @@ impl NewSheet {
             )
     }
 
-    /// Claude in Chrome: where it runs, and this chat's own Chrome machine.
+    pub fn finding_computer(&self, window: &Window, cx: &App) -> bool {
+        self.fleet_inputs.iter().any(|e| e.focus_handle(cx).is_focused(window))
+    }
+
+    // Search is a view of the choices. Only a click changes the launch or Chrome target.
+    fn fleet_picker(&self, t: &Theme, chrome: bool, cx: &Context<Self>) -> (Option<AnyElement>, Vec<usize>) {
+        let snap = &self.app.read(cx).snap;
+        let slot = usize::from(chrome);
+        let input = &self.fleet_inputs[slot];
+        let query = input.read(cx).value().to_string();
+        if snap.machines.len() <= FLEET_PAGE && query.is_empty() {
+            return (None, (0..snap.machines.len()).collect());
+        }
+        let (page, total, indices) = fleet_page(
+            snap.machines.iter().map(|m| (m.name.as_str(), m.label.as_str())),
+            &query,
+            self.fleet_pages[slot],
+        );
+        let selected = if chrome { self.chrome_machine.as_deref() } else { Some(self.machine.as_str()) };
+        let label = selected
+            .filter(|id| *id != AUTO_MACHINE)
+            .map(|id| snap.machine(id).map_or(id, |m| m.label.as_str()))
+            .unwrap_or(if chrome { "No preference" } else { "Auto" });
+        let start = page * FLEET_PAGE;
+        let end = start + indices.len();
+        let count = if total == 0 { "No matches".into() } else { format!("{} to {end} of {total}", start + 1) };
+        let button = |name: &'static str, dest: usize| {
+            ui::line_btn(t, SharedString::from(format!("fleet-{slot}-{name}")), 28.).px(px(7.)).child(name).on_click(
+                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.fleet_pages[slot] = dest;
+                    cx.notify();
+                }),
+            )
+        };
+        let picker = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .text_size(px(12.))
+            .text_color(t.dim)
+            .child(ui::wrap(format!("Selected: {label}")))
+            .child(
+                div()
+                    .w_full()
+                    .h(px(32.))
+                    .px(px(8.))
+                    .rounded(px(ui::R_CTRL))
+                    .border_1()
+                    .border_color(t.line)
+                    .bg(t.bg)
+                    .text_color(t.ink)
+                    .flex()
+                    .items_center()
+                    .child(gpui_base::Input::new(input)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(count)
+                    .when(page > 0, |d| d.child(button("Previous", page - 1)))
+                    .when(end < total, |d| d.child(button("Next", page + 1))),
+            );
+        (Some(picker.into_any_element()), indices)
+    }
+
     fn chrome_line(&self, t: &Theme, cx: &Context<Self>) -> Option<AnyElement> {
         if !self.opt.chrome {
             return None;
@@ -2029,7 +2112,10 @@ impl NewSheet {
                 .items_center()
                 .gap(px(6.))
                 .child(div().text_color(t.faint).child("This chat's Chrome computer:"));
-            for m in &snap.machines {
+            let (search, indices) = self.fleet_picker(t, true, cx);
+            row = row.children(search);
+            for index in indices {
+                let m = &snap.machines[index];
                 let on = self.chrome_machine.as_deref() == Some(m.name.as_str());
                 let name = m.name.clone();
                 keys = keys.child(
@@ -2856,15 +2942,19 @@ impl Render for NewSheet {
         }
         let agent = self.selected_agent(cx);
         let mut help = Vec::new();
-        for m in &snap.machines {
+        let (search, indices) = self.fleet_picker(&t, false, cx);
+        for index in indices {
+            let m = &snap.machines[index];
             let off = m.is_offline() && !codex && self.timing == "now";
             let name = m.name.clone();
             let advice = sb_core::setup::start_advice(m, agent);
             let lacks = advice.as_ref().map(|(why, _)| why.clone());
-            let off = off || !can_pick_agent(m.is_offline(), lacks.is_some());
+            let allowed = sb_core::setup::allows_start(m, agent);
+            let off = off || !allowed || !can_pick_agent(m.is_offline(), lacks.is_some());
             if let Some((why, fix)) = advice {
                 // The selected agent already has a detailed card with its own controls.
-                let detailed = m.name == self.machine
+                let detailed = allowed
+                    && m.name == self.machine
                     && !m.is_offline()
                     && (codex && fix != Some("Update help") || agy && m.acp(agent).is_some());
                 if !detailed {
@@ -3019,7 +3109,14 @@ impl Render for NewSheet {
             .flex_col()
             .gap(px(14.))
             .children(self.agent_row(&t, cx).map(|row| Self::field(&t, "Agent", row)))
-            .child(Self::field(&t, "Computer", machines).when(auto && !codex, |d| d.child(self.preview_line(&t, cx))))
+            .child(
+                Self::field(
+                    &t,
+                    "Computer",
+                    div().w_full().flex().flex_col().gap(px(6.)).children(search).child(machines),
+                )
+                .when(auto && !codex, |d| d.child(self.preview_line(&t, cx))),
+            )
             .children(help)
             .children(self.agy_box(&t, cx).filter(|_| agy))
             .children(self.agy_model_field(&t, cx).filter(|_| agy))
@@ -3259,6 +3356,28 @@ impl Render for NewSheet {
             )
             .when(!self.quick, |d| d.child(
                 div().flex().flex_wrap().items_center().gap(px(6.)).px(px(18.)).py(px(6.))
+                    .children({
+                        let id = if self.on_codex(cx) { self.codex_account(cx).map(|a| a.id) }
+                            else if agy { None } else { Some(self.account_to_send(cx).unwrap_or_else(|| "default".into())) };
+                        let forecast = {
+                            let snap = &self.app.read(cx).snap;
+                            let ref_now = snap.server_now.unwrap_or_else(|| chrono::Local::now().timestamp() as f64);
+                            snap.forecasts
+                                .iter()
+                                .find(|f| Some(f.account.as_str()) == id.as_deref() && ref_now - f.last <= 600.)
+                                .cloned()
+                        };
+                        forecast.map(|f| {
+                            let kind = if f.window == "five" { "five" } else { "week" };
+                            let line = crate::usage::forecast_line(&f);
+                            div().flex().flex_col().min_w_0().child(ui::wrap(format!("{} · {line}", f.account)))
+                                .child(ui::seg_btn(&t, "after-reset", self.timing == kind, self.sending)
+                                    .child("After reset").on_click(cx.listener(move |s, _, _, cx| {
+                                        if !s.sending { s.timing = kind; cx.notify(); }
+                                    })))
+                                .when(self.timing == kind, |d| d.child(ui::wrap(format!("{} · {}", self.label(cx), self.msg.read(cx).value().chars().take(100).collect::<String>()))))
+                        })
+                    })
                     .children([("now", "Now"), ("on", "When online"), ("at", "At a time"),
                         ("five", "5-hour reset"), ("week", "Weekly reset")].into_iter().map(|(kind, title)| {
                         ui::seg_btn(&t, kind, self.timing == kind, self.sending).aria_label(title).child(title)
@@ -3369,6 +3488,25 @@ impl Render for NewSheet {
     }
 }
 
+const FLEET_PAGE: usize = 8;
+
+fn fleet_page<'a>(
+    rows: impl Iterator<Item = (&'a str, &'a str)>,
+    query: &str,
+    page: usize,
+) -> (usize, usize, Vec<usize>) {
+    let q = query.trim().to_lowercase();
+    let matches: Vec<_> = rows
+        .enumerate()
+        .filter_map(|(i, (id, label))| {
+            (q.is_empty() || label.to_lowercase().contains(&q) || id.to_lowercase().contains(&q)).then_some(i)
+        })
+        .collect();
+    let total = matches.len();
+    let page = page.min(total.saturating_sub(1) / FLEET_PAGE);
+    (page, total, matches.into_iter().skip(page * FLEET_PAGE).take(FLEET_PAGE).collect())
+}
+
 /// An offline computer is still a choice for a scheduled chat.
 fn can_pick_agent(offline: bool, unavailable: bool) -> bool {
     offline || !unavailable
@@ -3390,6 +3528,17 @@ pub fn rules_note() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fleet_search_bounds_rendering_and_preserves_source_indices() {
+        let ids: Vec<_> = (0..10_000).map(|i| format!("id-{i}")).collect();
+        let rows = || ids.iter().enumerate().map(|(i, id)| (id.as_str(), if i == 9999 { "Work" } else { "Personal" }));
+        assert_eq!(fleet_page(rows(), "", 0), (0, 10_000, (0..8).collect()));
+        assert_eq!(fleet_page(rows(), " WORK ", 42), (0, 1, vec![9999]));
+        assert_eq!(fleet_page(rows(), "ID-9999", 0).2, vec![9999]);
+        assert_eq!(fleet_page(rows(), "missing", 2), (0, 0, vec![]));
+        assert_eq!(fleet_page(rows(), "", usize::MAX).2, (9992..10000).collect::<Vec<_>>());
+    }
 
     #[test]
     fn a_start_that_cannot_happen_says_why() {
@@ -3494,6 +3643,28 @@ fn queue_rules_never_default_to_now() {
 #[cfg(test)]
 mod preview_tests {
     use super::*;
+
+    #[gpui::test]
+    fn searching_does_not_pick_a_computer_or_change_the_other_page(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        let w = cx.add_window(|window, cx| NewSheet::new(app, None, window, cx));
+        let before = w
+            .update(cx, |s, window, cx| {
+                s.fleet_pages = [3, 4];
+                s.fleet_inputs[0].update(cx, |input, cx| {
+                    input.set_value("Work", window, cx);
+                    cx.emit(InputEvent::Change); // set_value alone says nothing, typing does
+                });
+                (s.machine.clone(), s.chrome_machine.clone(), s.folder.clone())
+            })
+            .unwrap();
+        cx.run_until_parked();
+        w.update(cx, |s, _, _| {
+            assert_eq!(s.fleet_pages, [0, 4]);
+            assert_eq!((s.machine.clone(), s.chrome_machine.clone(), s.folder.clone()), before);
+        })
+        .unwrap();
+    }
 
     #[gpui::test]
     fn changing_computers_drops_both_model_lists(cx: &mut gpui::TestAppContext) {

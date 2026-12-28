@@ -13,6 +13,10 @@ pub fn normalized(s: &str) -> String {
         .join(" ")
 }
 
+pub fn stops_work(phrase: &str) -> bool {
+    matches!(phrase, "stop" | "stop working" | "cancel that")
+}
+
 pub fn safe(s: &str) -> bool {
     let s = s.trim();
     !s.is_empty()
@@ -93,7 +97,7 @@ impl Mind {
         }
         let mut text = input.trim().to_owned();
         let phrase = normalized(&text);
-        if phrase.is_empty() {
+        if phrase.is_empty() || (self.words.is_empty() && matches!(phrase.as_str(), "mm hm" | "mm hmm" | "mhm")) {
             return false;
         }
         if playback.is_some() || now < self.until {
@@ -480,6 +484,20 @@ mod tests {
         m.echo = "cancel that".into();
         m.until = 3.;
         assert!(m.recognize("cancel that", 4., Some("New reply")));
+    }
+
+    #[test]
+    fn only_a_standalone_stop_cancels_work() {
+        let mut m = Mind::default();
+        assert!(!m.recognize("Mm-hm", 1., None));
+        assert!(!m.recognize("Stop", 2., Some("Stop here")));
+        assert!(m.words.is_empty());
+        for phrase in ["Stop.", "STOP WORKING", "Cancel that"] {
+            assert!(stops_work(&normalized(phrase)));
+        }
+        for phrase in ["Hold on", "Stop after this file", "Do not stop"] {
+            assert!(!stops_work(&normalized(phrase)));
+        }
     }
 
     #[test]

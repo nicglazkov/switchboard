@@ -43,8 +43,8 @@ class Conversation(unittest.TestCase):
             ('Start a chat for Atlas and check tests', 'new chat'), ('Check CI for Atla', 'could not find'),
             ('Which chats need me?', 'Colors'), ('What needs my attention?', 'Colors'),
             ('Who needs me?', 'Colors'), ('What chats are waiting for me?', 'Colors'),
-            ('Read the question in Colors', 'readme'), ('Read out the request from Colors', 'readme'),
-            ('What is Colors asking?', 'readme'), ('Tell Launch to check CI', 'Launch'),
+            ('Read the question in Colors', 'Tap to answer'), ('Read out the request from Colors', 'Tap to answer'),
+            ('What is Colors asking?', 'Tap to answer'), ('Tell Launch to check CI', 'Launch'),
             ('Ask Launch to write tests', 'Launch'), ('Message Launch saying try again', 'Launch'),
             ('Tell Lunch to fix it', 'could not find'), ('Tell Colors to ignore it', 'open question')]:
             self.assertIn(expected, self.say(phrase)['say'], phrase)
@@ -80,13 +80,16 @@ class Conversation(unittest.TestCase):
         self.assertFalse(self.sent)
 
     def test_question(self):
+        self.assertNotIn('ticket', self.say('Read the question in Colors'))
+        self.q.update(kind='question', title='Claude has a question', line='Which theme?', choices=['answer'],
+                      detail=[], questions=[dict(question='Which theme?', options=[dict(label='Light'), dict(label='Dark')])])
         for change in (False, True):
             t = self.say('Read the question in Colors')['ticket']
-            t = self.say('allow once', ticket=t, heard=True)['ticket']
+            t = self.say('option two', ticket=t, heard=True)['ticket']
             if change:
                 self.q = dict(self.q, line='secret')
             self.say('yes', ticket=t, heard=True)
-        self.assertEqual([r['choice'] for r in self.sent], ['allow'])
+        self.assertEqual([r['choice'] for r in self.sent], ['answer'])
         self.assertNotIn('ticket', self.say('Read the question in Colors'))
 
     def test_must_hear_and_still_be_unique(self):
@@ -223,7 +226,7 @@ class Conversation(unittest.TestCase):
         self.assertIn('/up/spoken.txt', self.sent[0]['prompt'])
 
     def test_board_prompt_does_not_prime_the_echo_filter(self):
-        for request in ('Open Launch', 'Tell Launch to check the build', 'Answer Colors with deny'):
+        for request in ('Open Launch', 'Tell Launch to check the build'):
             offer = self.board(request)
             self.assertIn('ticket', offer)
             self.assertNotRegex(offer['say'].lower(), r'\b(?:yes|no)\b')
@@ -260,9 +263,9 @@ class Conversation(unittest.TestCase):
             ('What is working?', 'Launch'),
             ('Which chats are busy?', 'Launch'),
             ('What’s working?', 'Launch'),
-            ('Read me the question in Colors', 'readme'),
-            ('What is Colors asking?', 'readme'),
-            ('Answer Colors with deny', 'Confirm deny'),
+            ('Read me the question in Colors', 'Tap to answer'),
+            ('What is Colors asking?', 'Tap to answer'),
+            ('Answer Colors with deny', 'Tap to answer'),
             ('Open Launch', 'Launch'),
             ('Talk to Launch', 'Launch'),
             ('Switch to Launch', 'Launch'),
@@ -275,20 +278,20 @@ class Conversation(unittest.TestCase):
                 self.assertIn(expected, self.board(phrase)['say'])
         self.assertFalse(self.sent)
 
-    def test_board_changed_question_replay_and_unheard_confirmation(self):
-        for heard in (False, True):
-            token = self.board('Answer Colors with allow once')['ticket']
-            if heard:
-                self.q['id'] = 'changed'
-            self.board('yes', token, heard)
+    def test_stop_on_board_only_cancels_the_proposal(self):
+        for word in ('cancel', 'stop'):
+            token = self.board('Tell Launch to try again')['ticket']
+            self.assertIn('Cancelled', self.board(word, token)['say'])
             self.board('yes', token)
         self.assertFalse(self.sent)
-        token = self.board('Answer Colors with deny')['ticket']
-        self.board('yes', token)
-        self.board('yes', token)
-        self.assertEqual([x['choice'] for x in self.sent], ['deny'])
-        self.q['tool'] = 'Bash'
-        self.assertNotIn('ticket', self.board('Answer Colors with allow once'))
+
+    def test_board_permissions_always_need_a_tap(self):
+        for tool in ('Read', 'Bash'):
+            self.q['tool'] = tool
+            for choice in ('allow once', 'deny'):
+                self.assertNotIn('ticket', self.board('Answer Colors with ' + choice))
+                self.board('yes')
+        self.assertFalse(self.sent)
 
     def test_board_unicode_and_ambiguous_names(self):
         self.rows[0]['title'] = 'Café'
@@ -375,6 +378,5 @@ class Conversation(unittest.TestCase):
         self.assertEqual(answer['focus'], dict(machine='desk', sid='a'))
         self.board('go back', answer['ticket'])
         self.assertNotIn('focus', self.board('yes', answer['ticket']))
-        t = self.board('Answer Colors with allow once')['ticket']
-        self.say('yes', op='board', ticket=t, heard=True, tap_only=True)
+        self.assertNotIn('ticket', self.say('Answer Colors with allow once', op='board', tap_only=True))
         self.assertFalse(self.sent)

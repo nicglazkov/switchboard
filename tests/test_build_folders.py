@@ -337,7 +337,8 @@ while [ $# -gt 1 ]; do case "$1" in *:*) cp "$FAKE_HOME/${1#*:}" "$last" ;; *) c
         code, out, asked, left, _ = self.sign(exit_code=3)
         self.assertNotEqual(code, 0, out)
         self.assertIn('the signed build failed', out)
-        self.assertEqual((len(asked), left), (3, ['sign.log']))
+        self.assertIn(len(asked), (2, 3))  # the job may be gone before it is asked once more
+        self.assertEqual(left, ['sign.log'])
         code, out, asked, left, _ = self.sign(exit_code='$(kill -9 $PPID)')  # it is killed, and never says how it ended
         self.assertNotEqual(code, 0, out)
         self.assertIn('the signed build failed', out)

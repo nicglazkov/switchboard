@@ -840,9 +840,7 @@ impl ChatPage {
     /// Sends what is in the box; a sleeping chat wakes up with it.
     pub fn send_now(&mut self, cx: &mut Context<Self>) {
         if self.terminal.is_some() {
-            if matches!(self.typed.trim(), "/exit" | "exit" | "quit" | "/quit")
-                || sb_core::term::keys::is_command(self.typed.trim())
-            {
+            if needs_terminal(&self.typed) {
                 self.error = Some("Use Terminal for this command. Your text is still here.".into());
                 return cx.notify();
             }
@@ -1904,6 +1902,29 @@ fn small(t: &Theme, text: impl Into<SharedString>) -> Div {
     ui::wrap(text).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.dim)
 }
 
+fn needs_terminal(text: &str) -> bool {
+    // An interactive picker changes keyboard ownership and may never appear
+    // in the transcript. Leave the draft untouched for the person to review.
+    let text = text.trim();
+    matches!(
+        text,
+        "exit"
+            | "quit"
+            | "/exit"
+            | "/quit"
+            | "/model"
+            | "/permissions"
+            | "/approvals"
+            | "/resume"
+            | "/login"
+            | "/logout"
+            | "/config"
+            | "/settings"
+            | "/mcp"
+            | "/theme"
+    ) || sb_core::term::keys::is_command(text)
+}
+
 fn interrupt_in_terminal(agent: Agent) -> bool {
     agent == Agent::Codex
 }
@@ -2096,6 +2117,16 @@ impl Render for ChatPage {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+
+    #[test]
+    fn menus_need_terminal_but_arguments_and_file_names_can_be_messages() {
+        for text in [" /model ", "/permissions", "/login", "!command", "/resume"] {
+            assert!(needs_terminal(text));
+        }
+        for text in ["/model default", "Read @notes.txt", "Use /login later", "/review"] {
+            assert!(!needs_terminal(text));
+        }
+    }
 
     #[test]
     fn only_codex_needs_the_terminal_to_interrupt() {

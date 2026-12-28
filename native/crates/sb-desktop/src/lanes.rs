@@ -42,7 +42,7 @@ impl Geo {
         if docked.scrolls(w) { Self::at(w, solo, 0.) } else { docked }
     }
 
-    /// `sheet`: the detail sheet's width when it is open, else 0.
+    /// `sheet`: the reserved width, including while closed. Zero for an overlay.
     pub fn at(w: f32, solo: bool, sheet: f32) -> Geo {
         let wide = w >= 1280.;
         let pad = if wide { ui::EDGE } else { 14. };
@@ -333,7 +333,7 @@ impl BoardView {
             .flex()
             .flex_col()
             // The status line sits above the sheet's top edge, so only what is beside the sheet makes room for it.
-            .child(self.sub_bar(c, g))
+            .child(self.sub_bar(c, g, w))
             .children(self.failover_banners(c, g))
             .child(
                 div()
@@ -379,11 +379,11 @@ impl BoardView {
     }
 
     /// The status line: the server's note (or a calm word), and a button when the note is about one chat.
-    pub fn sub_bar(&self, c: &Ctx, g: Geo) -> AnyElement {
+    pub fn sub_bar(&self, c: &Ctx, g: Geo, w: f32) -> AnyElement {
         let t = c.t;
         let cx = c.cx;
         if let Some(away) = c.app.away() {
-            return self.away_bar(c, g, away).into_any_element();
+            return self.away_bar(c, g, w, away).into_any_element();
         }
         let note = c.app.snap.plan.note.clone();
         let (dot, text) = match &note {
@@ -438,11 +438,9 @@ impl BoardView {
                     .into_any_element()
             }));
         let controls = div()
-            .ml_auto()
+            .flex_none()
             .flex()
-            .flex_wrap()
             .items_center()
-            .justify_end()
             .gap(px(8.))
             .child(
                 ui::line_btn(&t, "quick-chat", 30.)
@@ -466,16 +464,24 @@ impl BoardView {
             .children(self.view_switch(c));
         div()
             .flex_none()
-            .min_h(px(52.))
+            .h(px(board_bar_height(w)))
             .px(px(g.pad))
-            .py(px(10.))
+            .py(px(8.))
             .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_x(px(12.))
-            .gap_y(px(8.))
+            .when(w < 1200., |d| d.flex_col())
+            .when(w >= 1200., |d| d.items_center())
+            .gap(px(8.))
             .child(left)
-            .child(controls)
+            .child(
+                div()
+                    .id("board-controls")
+                    .min_w_0()
+                    .h(px(34.))
+                    .overflow_x_scroll()
+                    .flex()
+                    .items_center()
+                    .child(controls),
+            )
             .into_any_element()
     }
 
@@ -746,14 +752,14 @@ impl BoardView {
     /// The status line while the home computer is away: the helper's own line ("Home is away. Showing chats
     /// from Laptop and Tower."), and under it, once, what is not available meanwhile. Calm: nothing is wrong
     /// with this computer, and nothing here can be clicked.
-    fn away_bar(&self, c: &Ctx, g: Geo, away: &sb_core::api::ApiAway) -> impl IntoElement {
+    fn away_bar(&self, c: &Ctx, g: Geo, w: f32, away: &sb_core::api::ApiAway) -> impl IntoElement {
         let t = c.t;
         let mut under = vec![away.reason().to_string()];
         under.extend(away.notes.iter().filter(|n| !n.trim().is_empty()).cloned());
         div()
             .id("away-bar")
             .flex_none()
-            .h(px(76.))
+            .h(px(board_bar_height(w)))
             .overflow_y_scroll()
             .px(px(g.pad))
             .py(px(10.))
@@ -1663,12 +1669,14 @@ impl BoardView {
             )
             .when_some(cost_below, |d, e| d.child(div().flex().child(crate::chrome::cost_badge(&t, &e, stale))))
             .when(needs, |d| {
-                // Row 3: the question or answer button, sized to its content (caps and scrolls only if very tall).
+                // Keep room for the question while it loads and while details are open.
                 let start = if on && !self.sub_list_shows() {
                     c.app.open_starts(s).first().map(|a| crate::startask::start_line(&t, a))
                 } else {
                     crate::startask::start_card(&t, &self.app, c.app, s, crate::startask::At::Board)
                 };
+                // (a line without anything to press takes only the room it needs)
+                let room = if quick.is_some() || request.is_some() || start.is_some() { 96. } else { 36. };
                 let body = quick.or(request).or_else(|| {
                     (job.is_none() && !s.starts_only && !s.held)
                         .then(|| s.wait_line(now, Some(sb_core::model::NEEDS_CARD)))
@@ -1684,14 +1692,12 @@ impl BoardView {
                                 .into_any_element()
                         })
                 });
-                if body.is_none() && start.is_none() {
-                    return d;
-                }
                 d.child(
                     div()
                         .id(SharedString::from(format!("board-question-{}", s.key)))
                         .mt(px(2.))
                         .flex_none()
+                        .min_h(px(room))
                         .max_h(px(140.))
                         .overflow_y_scroll()
                         .flex()
@@ -1842,12 +1848,11 @@ impl BoardView {
                 .text_size(px(12.5))
                 .text_color(t.dim)
                 .child(ui::icon(ic, 13., t.faint))
-                .child(label)
+                .child(div().min_w_0().truncate().child(label))
         };
         let compact = statusbar_compact(w);
-        let slot = |el: Option<AnyElement>, fixed_w: f32| -> Option<AnyElement> {
-            if compact { el } else { Some(div().flex_none().w(px(fixed_w)).children(el).into_any_element()) }
-        };
+        let [jobs_w, replaced_w, notices_w] = footer_slots(w);
+        let slot = |el: Option<AnyElement>, width: f32| div().flex_none().w(px(width)).children(el);
         let jobs = (!c.app.snap.master_jobs.is_empty()).then(|| {
             link("sb-master", "list", "Jobs".into())
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_master(String::new(), window, cx)))
@@ -1862,6 +1867,8 @@ impl BoardView {
         });
         let notices = self.notices_link(c);
         div()
+            .id("board-footer")
+            .overflow_x_scroll()
             .flex_none()
             .h(px(ui::FOOTER))
             .flex()
@@ -1874,14 +1881,14 @@ impl BoardView {
             .border_color(t.rule)
             .text_size(px(12.5))
             .text_color(t.faint)
-            .child(hint(&[&ui::mod_cap("K")], "commands"))
+            .when(w >= 720., |d| d.child(hint(&[&ui::mod_cap("K")], "commands")))
             .when(w >= 1040., |d| d.child(hint(&[&ui::mod_cap("T")], "terminal")))
             .when(w >= 1160. && board, |d| d.child(hint(&["N"], "new")))
             .when(full && board && self.pier.view.is_none(), |d| {
                 d.child(hint(&["J", "K"], "chats")).child(hint(&["H", "L"], "columns")).child(hint(&["F"], "fresh"))
             })
             .child(ui::spacer())
-            .children(slot(jobs, 82.))
+            .child(slot(jobs, jobs_w))
             .child(
                 link("sb-files", "folder", "Files".into())
                     .when_some(c.app.away_reason(), |d, why| d.opacity(ui::OFF).tooltip(ui::tip_text(why)))
@@ -1892,12 +1899,20 @@ impl BoardView {
                     .when_some(c.app.away_reason(), |d, why| d.opacity(ui::OFF).tooltip(ui::tip_text(why)))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.view_history(cx))),
             )
-            .children(slot(replaced, 150.))
-            .children(slot(notices, 136.))
+            .child(slot(replaced, replaced_w))
+            .child(slot(notices, notices_w))
     }
 }
 
-/// Below 1160 px, drop fixed-width placeholder boxes in the status bar so narrow windows (760-900 px) never clip.
+/// Keep the note and actions on separate lines at narrow widths, even with a short note.
+fn board_bar_height(w: f32) -> f32 {
+    if w < 1200. { 88. } else { 52. }
+}
+
+fn footer_slots(w: f32) -> [f32; 3] {
+    if statusbar_compact(w) { [68., 128., 136.] } else { [82., 150., 136.] }
+}
+
 pub(crate) fn statusbar_compact(w: f32) -> bool {
     w < 1160.
 }
@@ -2153,7 +2168,7 @@ mod tests {
 
     #[test]
     fn reserve_details_only_when_all_five_columns_fit() {
-        for w in [900., 1280., 1440., 1920.] {
+        for w in [900., 1000., 1280., 1440., 1920.] {
             let panel = panel_w(w, None);
             let g = Geo::board(w, false, panel);
             assert_eq!(g.sheet > 0., w == 1920.);
@@ -2214,7 +2229,7 @@ mod tests {
     }
 
     #[test]
-    fn a_card_under_the_panel_is_scrolled_out_beside_it() {
+    fn keyboard_navigation_can_reveal_a_card_under_the_panel() {
         let w = 1440.;
         let g = Geo::at(w, false, 0.);
         let (view, grid, tail) = (w - g.pad * 2., g.grid_w(w), g.tail(452.));
@@ -2246,6 +2261,15 @@ mod tests {
         assert_eq!(x_fades(1220., 872., -348.), (true, false));
         // A grid that fits has neither.
         assert_eq!(x_fades(1000., 1200., 0.), (false, false));
+    }
+
+    #[test]
+    fn header_and_optional_links_reserve_space_even_when_empty() {
+        for w in [760., 1000., 1440., 1920.] {
+            let slots = super::footer_slots(w);
+            assert!(slots.iter().sum::<f32>() + 390. <= w);
+            assert_eq!(super::board_bar_height(w), if w < 1200. { 88. } else { 52. });
+        }
     }
 
     #[test]

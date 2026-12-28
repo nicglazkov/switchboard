@@ -1527,12 +1527,31 @@ impl Client {
         self.keys_devices_and_notes().map(|(devices, _)| devices)
     }
 
+    /// GET /api/keys/devices on one pinned server address, never failing over to another.
+    pub fn keys_devices_at(&self, base: &str) -> Result<Vec<crate::keys::Device>, CoreError> {
+        let raw = self.get_bytes(base, "/api/keys/devices")?;
+        let v: serde_json::Value =
+            serde_json::from_slice(&raw).map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))?;
+        crate::keys::read_devices(&v).ok_or_else(|| CoreError::Bad("Unexpected reply: no list of devices".into()))
+    }
+
     /// ... and what the home computer says about the list as a whole (nothing from a server that does not say).
     pub fn keys_devices_and_notes(&self) -> Result<(Vec<crate::keys::Device>, crate::keys::ListNotes), CoreError> {
-        let v: serde_json::Value = self.get_json("/api/keys/devices")?;
-        let devices = crate::keys::read_devices(&v)
-            .ok_or_else(|| CoreError::Bad("Unexpected reply: no list of devices".into()))?;
-        Ok((devices, crate::keys::ListNotes::read(&v)))
+        self.keys_devices_and_notes_with_base().map(|(devices, notes, _)| (devices, notes))
+    }
+
+    /// GET /api/keys/devices with the address that answered.
+    pub fn keys_devices_and_notes_with_base(
+        &self,
+    ) -> Result<(Vec<crate::keys::Device>, crate::keys::ListNotes, String), CoreError> {
+        self.with_base(|base| {
+            let raw = self.get_bytes(base, "/api/keys/devices")?;
+            let v: serde_json::Value =
+                serde_json::from_slice(&raw).map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))?;
+            let devices = crate::keys::read_devices(&v)
+                .ok_or_else(|| CoreError::Bad("Unexpected reply: no list of devices".into()))?;
+            Ok((devices, crate::keys::ListNotes::read(&v), base.to_string()))
+        })
     }
 
     /// GET /api/push/devices: the phones that get notifications and aren't paired. None from a server without the route.
@@ -1555,10 +1574,15 @@ impl Client {
         }
     }
 
-    /// POST /api/keys/devices {"remove": id}: turns one device's key off.
+    /// POST /api/keys/devices {"rename": id, "name": name}: renames a paired phone.
     pub fn rename_phone(&self, id: &str, name: &str) -> Result<(), CoreError> {
+        self.with_base(|base| self.rename_phone_at(base, id, name))
+    }
+
+    /// POST /api/keys/devices {"rename": id, "name": name} on one pinned server address.
+    pub fn rename_phone_at(&self, base: &str, id: &str, name: &str) -> Result<(), CoreError> {
         let body = serde_json::json!({"rename": id, "name": name});
-        self.with_base(|base| self.post_json(base, "/api/keys/devices", &body).map(|_| ()))
+        self.post_json(base, "/api/keys/devices", &body).map(|_| ())
     }
 
     pub fn keys_remove_device(&self, id: &str) -> Result<(), CoreError> {
@@ -1566,10 +1590,14 @@ impl Client {
         self.with_base(|base| self.post_json(base, "/api/keys/devices", &body).map(|_| ()))
     }
 
-    /// POST /api/keys/devices {"stay": true}: this home computer stays home and settles a rival trial restore (#572).
-    pub fn keys_home_stay(&self) -> Result<(), CoreError> {
-        let body = serde_json::json!({ "stay": true });
-        self.with_base(|base| self.post_json(base, "/api/keys/devices", &body).map(|_| ()))
+    /// POST /api/keys/devices {"stay_for": pair}: this home computer stays home and settles a rival trial restore (#572).
+    pub fn keys_home_stay(&self, pair: &str) -> Result<(), CoreError> {
+        let body = serde_json::json!({ "stay_for": pair });
+        let reply = self.with_base(|base| self.post_json(base, "/api/keys/devices", &body))?;
+        if !crate::keys::stay_confirmed(&reply) {
+            return Err(CoreError::Bad("Check which computer is home before trying again.".into()));
+        }
+        Ok(())
     }
 
     /// POST /api/keys/mode {"keys": "off" | "both" | "only"} (`keys::CLOSE_PORT_ROUTE`): how devices connect to
@@ -1689,7 +1717,7 @@ impl Client {
     }
 
     /// v2: rename a chat (the machine writes it into a stopped chat's transcript too).
-    pub fn rename(&self, machine: &str, sid: &str, name: &str) -> Result<(), CoreError> {
+    pub fn rename(&self, machine: &str, sid: &str, name: &str) -> Result<Option<String>, CoreError> {
         let body = ActionBody {
             machine,
             verb: "rename",
@@ -1702,7 +1730,8 @@ impl Client {
             when: None,
             fork: None,
         };
-        self.with_base(|base| self.post_json(base, "/api/action", &body).map(|_| ()))
+        let out = self.with_base(|base| self.post_json(base, "/api/action", &body))?;
+        Ok(action_note(&out))
     }
 
     /// v2: GET /api/stream, the server's live updates. `seen` hears the version on connect and on every change;
@@ -2088,6 +2117,20 @@ impl Client {
     }
 
     /// POST /api/pr. Public for others, so only ever for the person's own press, and never sent a second time by itself.
+    pub fn review_answer(&self, row: &crate::api::PermissionReview, choice: &str) -> Result<(), CoreError> {
+        let body =
+            serde_json::json!({"machine":row.machine,"sid":row.sid,"id":row.id,"review":row.review,"choice":choice});
+        self.with_base(|base| chat_receipt(&self.post_json(base, "/api/answer", &body)?).map(|_| ()))
+    }
+
+    pub fn watch_pull(&self, body: &serde_json::Value) -> Result<(), CoreError> {
+        self.with_base(|base| {
+            let (status, raw) = self.post_raw(base, "/api/pr", body)?;
+            check(status, &raw)?;
+            Ok(())
+        })
+    }
+
     pub fn open_pull(&self, body: &serde_json::Value) -> Result<crate::changes::Opened, CoreError> {
         use crate::changes::{Opened, Pr};
         #[derive(Default, serde::Deserialize)]
@@ -2148,8 +2191,7 @@ impl Client {
         let body = serde_json::json!({"machine": machine, "sid": sid, "id": id, "choice": "answer",
             "answers": [{"pick": [pick]}]});
         let out = self.with_base(|base| self.post_json(base, "/api/answer", &body))?;
-        let v: serde_json::Value = serde_json::from_slice(&out).unwrap_or_default();
-        Ok(v["note"].as_str().map(str::trim).filter(|n| !n.is_empty()).map(str::to_string))
+        Ok(action_note(&out))
     }
 
     /// POST /api/subchats/decline/clear: take back a "Don't start" sub-chat decision (#655).
@@ -2404,6 +2446,11 @@ fn chat_receipt(raw: &[u8]) -> Result<ApiPostReply, CoreError> {
     Ok(reply)
 }
 
+fn action_note(raw: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    v["note"].as_str().map(str::trim).filter(|n| !n.is_empty()).map(str::to_string)
+}
+
 fn parse_reply(raw: &[u8]) -> Result<ApiPostReply, CoreError> {
     Ok(serde_json::from_slice(raw).unwrap_or_default())
 }
@@ -2545,6 +2592,12 @@ fn pref_val_eq(got: &serde_json::Value, want: &serde_json::Value) -> bool {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn successful_rename_keeps_the_helper_update_note() {
+        assert_eq!(action_note(br#"{"ok":true,"note":"Update needed."}"#).as_deref(), Some("Update needed."));
+        assert_eq!(action_note(br#"{"ok":true}"#), None);
+    }
 
     fn probe(answers: Vec<(&'static str, u64, bool)>) -> Probe {
         Arc::new(move |base: &str| {
@@ -2804,6 +2857,17 @@ mod tests {
         let body = serde_json::json!({"op": "restore_label", "machine": "desk", "expected": "New", "label": "Old"});
         assert!(client.machines_edit_at(&original, &body).is_err());
         assert_eq!(old_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(new_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn device_rename_at_pinned_base_does_not_follow_a_changed_server() {
+        let (original, old_calls) = hangs_up();
+        let (current, new_calls) = hangs_up();
+        let client = client_at(&current);
+        assert!(client.keys_devices_at(&original).is_err());
+        assert!(client.rename_phone_at(&original, "dev-1", "Phone").is_err());
+        assert_eq!(old_calls.load(Ordering::SeqCst), 2);
         assert_eq!(new_calls.load(Ordering::SeqCst), 0);
     }
 

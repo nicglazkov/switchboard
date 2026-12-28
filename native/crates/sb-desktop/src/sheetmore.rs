@@ -62,6 +62,41 @@ pub(super) struct More {
     codex_wt: bool,
 }
 
+fn codex_chrome_note(auto: bool, status: Option<&sb_core::api::ApiChrome>) -> &'static str {
+    if auto {
+        return "Auto uses Chrome on the computer that runs Codex. Check Claude Code, Chrome and the signed-in Claude extension there.";
+    }
+    match status {
+        None => "Check that Claude Code and Chrome are installed. Open Chrome and sign in to the Claude extension.",
+        Some(c) if !c.installed => {
+            "Chrome was not detected on this computer. Install or open Chrome and check the Claude extension."
+        }
+        Some(c) if !c.connector => {
+            "The Chrome connector was not detected. Set up Claude in Chrome through Claude Code and enable the extension."
+        }
+        Some(c) if !c.connected => {
+            "No connection detected. Open Chrome, enable the Claude extension and check its sign-in."
+        }
+        Some(_) => {
+            "The connector is running. Check the Claude extension account and review site permissions before acting."
+        }
+    }
+}
+
+#[test]
+fn chrome_probe_does_not_claim_sign_in() {
+    let mut c = sb_core::api::ApiChrome::default();
+    assert!(codex_chrome_note(true, None).contains("Auto"));
+    assert!(codex_chrome_note(false, None).contains("Claude Code"));
+    assert!(codex_chrome_note(false, Some(&c)).contains("not detected"));
+    c.installed = true;
+    assert!(codex_chrome_note(false, Some(&c)).contains("connector"));
+    c.connector = true;
+    assert!(codex_chrome_note(false, Some(&c)).contains("sign-in"));
+    c.connected = true;
+    assert!(codex_chrome_note(false, Some(&c)).contains("permissions"));
+}
+
 fn input(window: &mut Window, cx: &mut Context<NewSheet>, ph: &str) -> Entity<InputState> {
     let ph = ph.to_string();
     cx.new(|cx| InputState::new(window, cx).placeholder(ph))
@@ -370,16 +405,24 @@ impl NewSheet {
         let open = self.more.open;
         let head = div()
             .id("nw-more")
+            .aria_expanded(open)
+            .rounded(px(ui::R_CTRL))
+            .bg(t.bg2)
+            .px(px(8.))
             .flex()
             .items_center()
             .gap(px(8.))
-            .h(px(26.))
+            .h(px(32.))
             .cursor_pointer()
             .text_size(px(12.))
             .text_color(t.dim)
             .child(ui::icon(if open { "down" } else { "chev" }, 12., t.faint))
             .child(div().font_weight(FontWeight::SEMIBOLD).child("More options"))
-            .when(set > 0 && !open, |d| d.child(div().text_color(t.faint).child(format!("{set} set"))))
+            .when(set > 0, |d| {
+                d.child(
+                    div().rounded(px(ui::R_CHIP)).bg(t.panel).px(px(6.)).text_color(t.ink2).child(format!("{set} set")),
+                )
+            })
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.more.open = !this.more.open;
                 cx.notify();
@@ -649,6 +692,10 @@ impl NewSheet {
                     }),
                 ),
             ))
+            .when(self.opt.chrome, |d| {
+                let status = self.app.read(cx).snap.machine(&self.machine).and_then(|m| m.chrome.as_ref());
+                d.child(Self::note(t, codex_chrome_note(self.is_auto(), status)))
+            })
             .child(div().flex().items_center().gap(px(10.)).child(label("Profile")).child(self.more_field(
                 t,
                 &m.profile,

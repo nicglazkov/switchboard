@@ -111,7 +111,7 @@ fn for_acp(s: &Session, snap: &Snapshot, now: f64) -> Vec<Action> {
     let mut open = a(ActionId::Terminal, "Open chat", "Read it and write to it here", "reply");
     open.primary = true;
     open.key = Some("Enter".into());
-    let mut items = vec![open];
+    let mut items = if snap.agent_has(s, "transcript") == Some(false) { Vec::new() } else { vec![open] };
     if can_move_any(s, snap) && snap.agent_has(s, "continue").unwrap_or(true) {
         let mut cont =
             a(ActionId::Continue, "Continue on another computer", "Choose a summary or the whole chat", "cont");
@@ -155,7 +155,7 @@ pub fn for_session(s: &Session, snap: &Snapshot, now: f64) -> Vec<Action> {
     let bg = s.background();
     let alive = s.alive;
     let label = snap.label_of(&s.machine).unwrap_or_else(|| s.machine_label.clone());
-    let recommend_fresh = s.recommend_fresh(now);
+    let recommend_fresh = s.recommend_fresh(now) && snap.agent_has(s, "fresh") != Some(false);
     let mut items = Vec::new();
     // A running background chat opens in a terminal tab: that is Enter and the primary button. Open in Claude stays,
     // as a secondary.
@@ -305,7 +305,7 @@ pub fn for_session(s: &Session, snap: &Snapshot, now: f64) -> Vec<Action> {
         "dismiss",
     ));
     // An older agent cannot keep a name (Snapshot::can_rename).
-    let can_rename = snap.can_rename(&s.machine);
+    let can_rename = snap.agent_has(s, "rename").unwrap_or_else(|| snap.can_rename(&s.machine));
     let mut rename = a(
         ActionId::Rename,
         "Rename chat",
@@ -337,6 +337,12 @@ pub fn for_session(s: &Session, snap: &Snapshot, now: f64) -> Vec<Action> {
         if let Some(has_fresh) = snap.agent_has(s, "fresh") {
             let cap = |f: &str| snap.agent_has(s, f).unwrap_or(false);
             items.retain(|x| match x.id {
+                Terminal => cap("terminal"),
+                ResumeOpen => cap("transcript"),
+                Resume => cap("resume"),
+                Rename => cap("rename"),
+                Stop => cap("stop"),
+                Dismiss => cap("dismiss") && (!bg || !alive || cap("stop")),
                 Fresh => has_fresh,
                 Handoff => cap("handoff"),
                 Attach => cap("attach"),
@@ -811,6 +817,23 @@ mod live_models {
         // Adapter does NOT advertise remote_link or keep -> hidden cleanly
         assert!(!ids.contains(&ActionId::Open));
         assert!(!ids.contains(&ActionId::Keep));
+    }
+
+    #[test]
+    fn explicit_empty_controls_override_machine_features() {
+        let raw: crate::api::ApiSessions = serde_json::from_value(serde_json::json!({
+            "now": 1000.0, "machines": [{"name":"desk", "label":"Desk", "online":true,
+            "features":["rename","fork"], "agent_features":{"claude":[], "codex":[]},
+            "sessions":[{"sid":"a","agent":"","kind":"background","status":"busy","active":999.0},
+                        {"sid":"b","agent":"codex","kind":"background","status":"idle","active":990.0}]}]
+        }))
+        .unwrap();
+        let snap = crate::model::normalize(&raw, 1000.0);
+        assert_eq!(snap.sessions().len(), 2);
+        for s in snap.sessions() {
+            assert!(!snap.can_rename_key(&s.key));
+            assert!(for_session(s, &snap, 1000.0).iter().all(|a| a.id == ActionId::Link));
+        }
     }
 
     #[test]

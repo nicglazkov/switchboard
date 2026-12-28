@@ -6,6 +6,8 @@ from pathlib import Path
 from tempfile import mkdtemp
 from unittest import mock
 
+if not all((Path(__file__).resolve().parents[1] / f).is_file() for f in ('agent/sb.py', 'server/server.py', 'server/library.py')):
+    raise unittest.SkipTest('Library sources are missing')
 from tests.helpers import fresh_sb
 from tests.test_jobs import JobBase
 from tests.test_rpc import NOW, SID_A, SID_B
@@ -445,6 +447,30 @@ class InstallTest(JobBase):
             if r.get('skipped'):
                 break
         return r, data
+
+    def test_failed_replacement_keeps_the_installed_tool_and_index_together(self):
+        p = make_plugin(self.tmp / 'p1', 'demo')
+        self.put(p, 'demo', 1)
+        dest = self.sb.tool_dir('demo')
+        before = self.sb.lib_index()
+        (dest / 'original').touch()
+        (p / 'files' / 'server.py').write_text('print(2)')
+        data = self.sb.pack_folder(p, 'demo')[0]
+        req = {'tool': 'demo', 'version': 1, 'sha256': hashlib.sha256(data).hexdigest(), 'offset': 0,
+               'data': base64.b64encode(data).decode(), 'done': True}
+        replace = os.replace
+
+        def fail_publish(src, dst):
+            if Path(dst) == dest and Path(src).suffix == '.tmp':
+                raise PermissionError('busy')
+            return replace(src, dst)
+
+        for failure in (mock.patch.object(os, 'replace', side_effect=fail_publish),
+                        mock.patch.object(self.sb, '_jput', side_effect=OSError('full'))):
+            with failure, self.assertRaises(OSError):
+                self.sb.library_put(req)
+            self.assertTrue((dest / 'original').is_file())
+            self.assertEqual(self.sb.lib_index(), before)
 
     def test_put_round_trip_skip_and_rollback(self):
         p = make_plugin(self.tmp / 'p1', 'demo')

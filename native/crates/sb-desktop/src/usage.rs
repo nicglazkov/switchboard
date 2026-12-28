@@ -192,6 +192,10 @@ impl BoardView {
         let id = ac::usage_key(source);
         let is_acp = a.agent.is_acp();
         let mut lines = div().flex_1().min_w_0().flex().flex_col().gap(px(4.)).text_size(px(12.)).text_color(t.ink2);
+        let ref_now = c.app.snap.server_now.unwrap_or(now);
+        if let Some(f) = c.app.snap.forecasts.iter().find(|f| f.account == source.id && ref_now - f.last <= 600.) {
+            lines = lines.child(ui::wrap(forecast_line(f)));
+        }
         let mut heading = div()
             .flex()
             .flex_wrap()
@@ -386,4 +390,19 @@ pub(crate) fn kind_title(k: WinKind) -> &'static str {
         WinKind::Today => "Today",
         WinKind::Plan => "Plan",
     }
+}
+
+pub(crate) fn forecast_line(f: &sb_core::api::Forecast) -> String {
+    let date = |at: f64| {
+        chrono::DateTime::from_timestamp(at as i64, 0)
+            .map(|v| v.with_timezone(&chrono::Local).format("%a %b %d %H:%M %Z").to_string())
+            .unwrap_or_default()
+    };
+    let window = if f.window == "five" { "5-hour" } else { "Weekly" };
+    let pace = if f.reached {
+        "Limit reached".into()
+    } else {
+        format!("At this pace, about {} (last {:.0} min)", date(f.at), (f.last - f.first) / 60.)
+    };
+    format!("{window} · {pace} · Resets {}", date(f.reset))
 }

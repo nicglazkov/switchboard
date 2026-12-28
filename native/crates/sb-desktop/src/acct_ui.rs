@@ -40,10 +40,10 @@ thread_local! {
 
 /// What GNOME said about less motion, once it was asked (`ask_desktop`).
 #[cfg(target_os = "linux")]
-static LESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static LESS: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
 
-/// On Linux a program has to be started to know this, so it's asked once, away from the screen's thread, when setup
-/// or the board first opens. Hold still until it answers or the two-second timeout expires.
+/// On Linux a program has to be started to know this, so ask away from the screen's thread when setup
+/// or the board opens or regains focus. Hold still until it answers or the two-second timeout expires.
 pub fn ask_desktop<T: 'static>(cx: &mut gpui::Context<T>) {
     #[cfg(target_os = "linux")]
     {
@@ -52,10 +52,13 @@ pub fn ask_desktop<T: 'static>(cx: &mut gpui::Context<T>) {
             return;
         }
         cx.spawn(async move |this, cx| {
-            let mut ask = sb_core::quiet::command("gsettings");
+            let mut ask = sb_core::quiet::command("/usr/bin/gsettings");
             ask.args(["get", "org.gnome.desktop.interface", "enable-animations"]);
             let said = cx.background_executor().spawn(async move { said_within(ask, Duration::from_secs(2)) }).await;
-            let _ = LESS.set(said.is_some_and(|s| s.trim() == "false"));
+            if let Some(value) = said.as_deref().and_then(motion_setting) {
+                *LESS.lock().unwrap_or_else(|e| e.into_inner()) = Some(value);
+            }
+            ASKED.store(false, std::sync::atomic::Ordering::Relaxed);
             SEEN.with(|c| c.set(None));
             let _ = this.update(cx, |_, cx| cx.notify());
         })
@@ -66,6 +69,15 @@ pub fn ask_desktop<T: 'static>(cx: &mut gpui::Context<T>) {
 }
 
 #[cfg(target_os = "linux")]
+fn motion_setting(output: &str) -> Option<bool> {
+    match output.trim() {
+        "true" => Some(false),
+        "false" => Some(true),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn desktop_motion(less: Option<bool>) -> bool {
     less.unwrap_or(true)
 }
@@ -73,6 +85,9 @@ fn desktop_motion(less: Option<bool>) -> bool {
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn still_while_reading_motion_preference() {
+    assert_eq!(motion_setting("false\n"), Some(true));
+    assert_eq!(motion_setting("true"), Some(false));
+    assert_eq!(motion_setting(""), None);
     assert!(desktop_motion(None));
     assert!(desktop_motion(Some(true)));
     assert!(!desktop_motion(Some(false)));
@@ -142,7 +157,7 @@ fn read_reduce_motion() -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        desktop_motion(LESS.get().copied())
+        desktop_motion(*LESS.lock().unwrap_or_else(|e| e.into_inner()))
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     false

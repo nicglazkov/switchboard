@@ -174,33 +174,27 @@ impl BoardView {
     }
 
     /// `star`: the chat's key and whether it is starred (a replaced, older chat has no star button).
-    fn ins_head(
-        &self,
-        c: &Ctx,
-        state: AnyElement,
-        machine: &str,
-        star: Option<(String, bool)>,
-        o: &InsOpts,
-    ) -> impl IntoElement {
+    fn ins_head(&self, c: &Ctx, state: AnyElement, star: Option<(String, bool)>, o: &InsOpts) -> impl IntoElement {
         let t = c.t;
         let cx = c.cx;
         // Rename: a pencil before the star, for a current chat on a machine that can keep a name (rename.rs). Not in
         // the popped-out window: the name field lives in the board's window.
-        let rename_btn = star.as_ref().filter(|_| !o.detached && c.app.snap.can_rename(machine)).map(|(key, _)| {
-            let key = key.clone();
-            let on = self.renaming(&key, crate::rename::EditAt::Details);
-            ui::icon_btn(&t, "ins-rename", "pencil", 26.)
-                .aria_label(if on { "Cancel rename" } else { "Rename chat" })
-                .flex_none()
-                .when(on, |d| d.bg(t.press))
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    if this.renaming(&key, crate::rename::EditAt::Details) {
-                        this.cancel_chat_name(cx);
-                    } else {
-                        this.rename_chat(key.clone(), window, cx);
-                    }
-                }))
-        });
+        let rename_btn =
+            star.as_ref().filter(|(key, _)| !o.detached && c.app.snap.can_rename_key(key)).map(|(key, _)| {
+                let key = key.clone();
+                let on = self.renaming(&key, crate::rename::EditAt::Details);
+                ui::icon_btn(&t, "ins-rename", "pencil", 26.)
+                    .aria_label(if on { "Cancel rename" } else { "Rename chat" })
+                    .flex_none()
+                    .when(on, |d| d.bg(t.press))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        if this.renaming(&key, crate::rename::EditAt::Details) {
+                            this.cancel_chat_name(cx);
+                        } else {
+                            this.rename_chat(key.clone(), window, cx);
+                        }
+                    }))
+            });
         let star_btn = star.map(|(key, on)| {
             let (hover, press) = (t.hover, t.press);
             ui::focusable_flat(div().id("ins-star"), &t)
@@ -364,7 +358,7 @@ impl BoardView {
             } else {
                 // a double-click on the name renames it, as on a terminal tab
                 let k = s.key.clone();
-                let can = !o.detached && c.app.snap.can_rename(&s.machine);
+                let can = !o.detached && c.app.snap.can_rename_key(&s.key);
                 let runs = c.app.runs(s);
                 // (the line below names the agent in words)
                 let mark = if s.is_acp() {
@@ -589,7 +583,7 @@ impl BoardView {
             .min_h_0()
             .flex()
             .flex_col()
-            .child(self.ins_head(c, state, &s.machine, Some((s.key.clone(), s.star)), o))
+            .child(self.ins_head(c, state, Some((s.key.clone(), s.star)), o))
             .child(
                 div()
                     .flex_1()
@@ -945,13 +939,13 @@ impl BoardView {
                     };
                     ui::line_btn(&t, SharedString::from(format!("ins-place-{p:?}")), 30.)
                         .flex_1()
-                        .min_w(px(110.))
+                        .min_w(px(104.))
                         .px(px(8.))
                         .justify_center()
                         .text_size(px(12.5))
                         .child(ui::icon(p.icon(), 13., t.dim))
                         .child(label)
-                        .child(div().text_size(px(11.)).text_color(t.faint).child(p.keys()))
+                        .tooltip(ui::tip_text(p.keys()))
                         .on_click(
                             c.cx.listener(move |this, _: &ClickEvent, _, cx| this.open_terminal_in(k.clone(), p, cx)),
                         )
@@ -1736,7 +1730,7 @@ impl BoardView {
             .min_h_0()
             .flex()
             .flex_col()
-            .child(self.ins_head(c, state, &r.machine, None, o))
+            .child(self.ins_head(c, state, None, o))
             .child(
                 div()
                     .flex_1()

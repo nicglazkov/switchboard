@@ -36,13 +36,22 @@ pub fn read(dir: &Path, env: &dyn Fn(&str) -> Option<String>) -> [u16; 3] {
 }
 
 /// This computer's, for a program that isn't told where the settings are.
-pub fn here() -> [u16; 3] {
+fn settings_dir() -> Option<PathBuf> {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
     let home = if cfg!(windows) { env("USERPROFILE").or_else(|| env("HOME")) } else { env("HOME") };
-    let dir = env("SWITCHBOARD_CONFIG_DIR")
-        .map(PathBuf::from)
-        .or_else(|| home.map(|h| Path::new(&h).join(".config/switchboard")));
-    read(&dir.unwrap_or_default(), &env)
+    env("SWITCHBOARD_CONFIG_DIR").map(PathBuf::from).or_else(|| home.map(|h| Path::new(&h).join(".config/switchboard")))
+}
+
+/// No fallback when moving an existing connection. A missing file proves nothing changed.
+pub fn installed_server_port() -> Option<u16> {
+    if std::env::var_os(ENV[0]).is_some() {
+        return None;
+    }
+    kept(&settings_dir()?).map(|ports| ports[0])
+}
+
+pub fn here() -> [u16; 3] {
+    read(&settings_dir().unwrap_or_default(), &|k| std::env::var(k).ok())
 }
 
 #[cfg(test)]

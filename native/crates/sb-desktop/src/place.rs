@@ -389,7 +389,7 @@ impl BoardView {
             .tabs
             .get(i)
             .and_then(|tb| tb.read(cx).chat_name(cx))
-            .is_some_and(|(k, _)| c.app.snap.can_rename(k.split(':').next().unwrap_or("")));
+            .is_some_and(|(k, _)| c.app.snap.can_rename_key(&k));
         // Tab groups: a starred tab stays outside them; a tab that does not know its chat yet cannot join one.
         let (infos, groups) = self.tab_infos(cx);
         let info = infos.get(i).cloned().unwrap_or_default();

@@ -50,6 +50,20 @@ class StartTest(Base):
         self.assertEqual(rules[0], {'action': 'experimental.tool.auto', 'resource': '*', 'effect': 'deny'})
         self.assertEqual([r['resource'] for r in rules[1:]], [f'{x}:*' for x in ('read', 'glob', 'grep', 'skill', 'todowrite', 'question', 'subagent')])
 
+    def test_shared_chat_verbs_reach_history(self):
+        sid = self.begin('first turn')
+        self.quiet(sid)
+        self.ok('say', sid=sid, text='second turn')
+        self.quiet(sid)
+        history = self.ok('browse')
+        self.assertIn(sid, history['all'])
+        row, = [r for r in history['rows'] if r['sid'] == sid]
+        self.assertEqual((row['agent'], row['last_prompt']), ('opencode', 'second turn'))
+        transcript = self.ok('transcript', sid=row['sid'])
+        self.assertEqual(transcript['agent'], row['agent'])
+        self.assertEqual([i['text'] for i in transcript['items'] if i['k'] == 'user'],
+                         ['first turn', 'second turn'])
+
     def refused(self, why):
         sid = self.begin()
         self.quiet(sid)

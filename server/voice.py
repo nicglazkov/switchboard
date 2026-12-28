@@ -21,11 +21,6 @@ def harmless(q):
     if (not q.get('id') or q.get('agent') != 'claude' or q.get('cut') or q.get('hidden')
             or q.get('by') is not None or q.get('note') is not None):
         return {}
-    if (q.get('kind') == 'permission' and q.get('title') == 'Read a file' and q.get('line') == 'README.md'
-            and q.get('tool', 'Read') == 'Read' and not q.get('more')
-            and q.get('choices') == ['allow', 'deny'] and q.get('questions') is None
-            and q.get('detail') == [{'name': 'file_path', 'value': 'README.md'}]):
-        return {'allow once': {'choice': 'allow'}, 'deny': {'choice': 'deny'}}
     if (q.get('kind') != 'question' or q.get('tool', 'AskUserQuestion') != 'AskUserQuestion'
             or q.get('title') != 'Claude has a question' or q.get('choices') != ['answer']
             or q.get('detail') != [] or len(q.get('questions') or []) != 1):
@@ -166,10 +161,8 @@ class Voice:
                 if not chosen:
                     return reply('Nothing sent. Answer in the chat.')
                 action['answer'] = chosen
-                if chosen['choice'] == 'answer':
-                    option = action['ask']['questions'][0]['options'][chosen['answers'][0]['pick'][0]]
-                    return self.confirm(owner, action, 'Choose ' + option['label'])
-                return self.confirm(owner, action, 'Allow once' if word == 'allow once' else 'Deny')
+                option = action['ask']['questions'][0]['options'][chosen['answers'][0]['pick'][0]]
+                return self.confirm(owner, action, 'Choose ' + option['label'])
             if word != 'yes':
                 return reply('Nothing sent. Check your saved words.', keep=board_mode)
             return self.apply(owner, action, origin, peer, ua)
@@ -297,27 +290,12 @@ class Voice:
             allowed = harmless(q)
             if not q:
                 return reply('I found no single question to read. Check the chat.')
-            if board_mode and ('deny' not in allowed or body.get('tap_only')):
+            if board_mode or body.get('tap_only') or q.get('kind') == 'permission':
                 return reply('Tap to answer in the chat.')
             if not allowed:
                 return reply('Check the details and answer in ' + action['label'] + '.')
             action['ask'] = copy.deepcopy(q)  # what was read out, whatever happens to the live one
-            line = 'Read the project readme? Say allow once or deny.'
-            if 'deny' not in allowed:
-                line = q['line'] + ' ' + ' '.join(f"Option {i+1}, {o['label']}." for i, o in enumerate(q['questions'][0]['options']))
-            if answer:
-                chosen = allowed.get(answer[2])
-                if not chosen:
-                    return reply('Check the question and tap to answer.')
-                action['answer'] = chosen
-                choice = answer[2]
-                if chosen['choice'] == 'answer':
-                    choice = q['questions'][0]['options'][chosen['answers'][0]['pick'][0]]['label']
-                ending = '?' if board_mode else ' with yes or no.'
-                return self.keep(owner, action, f"Read the project readme in {action['label']}? Confirm {choice}{ending}", confirm=True)
-            if board_mode:
-                line = f"Read the project readme in {action['label']}? Say allow once or deny."
-                return self.keep(owner, action, line)
+            line = q['line'] + ' ' + ' '.join(f"Option {i+1}, {o['label']}." for i, o in enumerate(q['questions'][0]['options']))
             return self.keep(owner, action, action['label'] + '. ' + line)
         if c.get('status') == 'waiting' or c.get('asks'):
             return reply('Answer the open question first.', keep=board_mode)
@@ -442,7 +420,7 @@ class Voice:
             if a.pop('opening', False):
                 return self.keep(owner, dict(a, follow=True), 'Talking to '+a['label']+'.', 3600, follow=True, focus=target)
             if 'answer' in a:
-                if self.ask(c) != a['ask']:
+                if self.ask(c) != a['ask'] or a['answer'] not in harmless(a['ask']).values():
                     return stale
                 result = self.app.answer(dict(target, id=a['ask']['id'], **a['answer']), origin, peer)
             else:

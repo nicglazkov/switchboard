@@ -1472,7 +1472,11 @@ async fn while_another_home_is_claimed_an_older_link_adds_nobody_and_a_removal_w
     let one = t.home.kit.one.try_lock().unwrap();
     assert_eq!(t.home.home_stay().await.unwrap_err().kind, "busy");
     drop(one);
-    t.home.home_stay().await.unwrap();
+    let warning = t.home.claimed_home().unwrap();
+    assert_eq!(t.home.stay_for(Some("obsolete")).await.unwrap_err().kind, "changed");
+    assert_eq!(t.home.claimed_home().unwrap(), warning);
+    t.home.stay_for(Some(warning["pair"].as_str().unwrap())).await.unwrap();
+    assert_eq!(t.home.stay_for(Some(warning["pair"].as_str().unwrap())).await.unwrap_err().kind, "nothing");
     for _ in 0..100 {
         let _ = t.laptop.pull_now().await;
         if t.laptop.roster().unwrap().device(&t.tower_id).is_none() {

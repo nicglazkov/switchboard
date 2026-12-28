@@ -1174,13 +1174,13 @@ impl Voice {
             return;
         }
         match normalized(&c.mind.words).as_str() {
-            "stop" | "hold on" | "i'm done" | "okay go ahead" => {
+            "hold on" | "i'm done" | "okay go ahead" => {
                 c.mind.clear();
                 c.save();
                 cx.notify();
                 return;
             }
-            "stop working" | "cancel that" => {
+            phrase if mind::stops_work(phrase) => {
                 c.mind.clear();
                 c.save();
                 let core = c.core.clone();

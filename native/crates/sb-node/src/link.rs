@@ -498,6 +498,11 @@ struct Open {
     bound: usize,
 }
 
+// Tiny writes still cost a channel slot, a Vec and an allocation.
+fn input_cost(len: usize) -> usize {
+    len.max(64)
+}
+
 impl Open {
     fn start(term: Term, bound: usize) -> Open {
         let term = Arc::new(term);
@@ -507,7 +512,7 @@ impl Open {
         tokio::spawn(async move {
             while let Some(b) = rx.recv().await {
                 let ok = t.write_all(&b).await;
-                w.fetch_sub(b.len(), Ordering::Relaxed);
+                w.fetch_sub(input_cost(b.len()), Ordering::Relaxed);
                 if !ok {
                     break; // the program ended, or took nothing for a minute and was hung up
                 }
@@ -519,12 +524,16 @@ impl Open {
     /// Queues input for the program. False when more than the bound is already waiting: the caller ends the
     /// terminal.
     fn write(&self, data: &[u8]) -> bool {
-        if self.waiting.load(Ordering::Relaxed) + data.len() > self.bound {
+        if data.is_empty() {
+            return true;
+        }
+        let cost = input_cost(data.len());
+        if self.waiting.load(Ordering::Relaxed) + cost > self.bound {
             return false;
         }
-        self.waiting.fetch_add(data.len(), Ordering::Relaxed);
+        self.waiting.fetch_add(cost, Ordering::Relaxed);
         if self.input.send(data.to_vec()).is_err() {
-            self.waiting.fetch_sub(data.len(), Ordering::Relaxed); // the terminal has ended; nothing to do
+            self.waiting.fetch_sub(cost, Ordering::Relaxed); // the terminal has ended; nothing to do
         }
         true
     }
@@ -548,16 +557,22 @@ fn result_message(id: u64, res: Value) -> String {
     link_proto::encode(&FromNode::RpcResult { id, res })
 }
 
-/// Everything `from` writes, up to `max` bytes. None when it wrote more: the caller stops the program.
-async fn read_capped(from: Option<impl AsyncRead + Unpin>, max: usize) -> Option<Vec<u8>> {
+#[derive(Debug)]
+enum OutputError {
+    TooLarge,
+    Read(std::io::Error),
+}
+
+/// Only a clean EOF completes a reply.
+async fn read_capped(from: Option<impl AsyncRead + Unpin>, max: usize) -> Result<Vec<u8>, OutputError> {
     let mut out = Vec::new();
-    let Some(mut from) = from else { return Some(out) };
+    let Some(mut from) = from else { return Ok(out) };
     let mut buf = vec![0u8; 64 << 10];
     loop {
-        match from.read(&mut buf).await {
-            Ok(0) | Err(_) => return Some(out),
-            Ok(n) if out.len() + n > max => return None,
-            Ok(n) => out.extend_from_slice(&buf[..n]),
+        match from.read(&mut buf).await.map_err(OutputError::Read)? {
+            0 => return Ok(out),
+            n if out.len() + n > max => return Err(OutputError::TooLarge),
+            n => out.extend_from_slice(&buf[..n]),
         }
     }
 }
@@ -644,16 +659,22 @@ async fn rpc_capped(cfg: &NodeConfig, req: &Value, timeout: u64, output_max: usi
             if let Some(mut stdin) = stdin {
                 let _ = stdin.write_all(&body).await;
             } // dropped: sb.py sees the end of its input
-            Ok::<(), ()>(())
+            Ok::<(), OutputError>(())
         };
         // What it prints is read as it comes and counted: held until it exits, a helper that never stops printing
         // would grow this process until the timeout. Past the limit nothing more is waited for (try_join), and
         // the child is stopped.
-        let printed = async { read_capped(stdout, output_max).await.ok_or(()) };
-        let errors = async { Ok::<Vec<u8>, ()>(read_tail(stderr, ERRORS_KEPT).await) };
-        let Ok(((), stdout, stderr)) = tokio::try_join!(send, printed, errors) else {
-            let _ = child.kill().await;
-            return Ok(None);
+        let printed = read_capped(stdout, output_max);
+        let errors = async { Ok::<Vec<u8>, OutputError>(read_tail(stderr, ERRORS_KEPT).await) };
+        let ((), stdout, stderr) = match tokio::try_join!(send, printed, errors) {
+            Ok(parts) => parts,
+            Err(e) => {
+                let _ = child.kill().await;
+                return match e {
+                    OutputError::TooLarge => Ok(None),
+                    OutputError::Read(e) => Err(e),
+                };
+            }
         };
         child.wait().await.map(|status| Some((status, stdout, stderr)))
     };
@@ -1062,9 +1083,21 @@ mod tests {
     #[tokio::test]
     async fn reading_stops_at_the_limit_and_the_tail_keeps_the_end() {
         let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
-        assert_eq!(read_capped(Some(&data[..]), 200_000).await.as_deref(), Some(&data[..]));
-        assert_eq!(read_capped(Some(&data[..]), 199_999).await, None);
-        assert_eq!(read_capped(None::<&[u8]>, 10).await, Some(vec![]));
+        assert_eq!(read_capped(Some(&data[..]), 200_000).await.unwrap(), data);
+        assert!(matches!(read_capped(Some(&data[..]), 199_999).await, Err(OutputError::TooLarge)));
+        assert!(read_capped(None::<&[u8]>, 10).await.unwrap().is_empty());
+        struct Broken;
+        impl AsyncRead for Broken {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
+            }
+        }
+        let broken = (&b"{}"[..]).chain(Broken);
+        assert!(matches!(read_capped(Some(broken), 10).await, Err(OutputError::Read(_))));
         let tail = read_tail(Some(&data[..]), 1000).await;
         assert!(tail.len() >= 1000 && tail.len() <= 2000 + (16 << 10), "{}", tail.len());
         assert!(data.ends_with(&tail));
@@ -1278,6 +1311,18 @@ mod tests {
         drop(open);
         let gone = async { while io.output.recv().await.is_some() {} };
         assert!(tokio::time::timeout(Duration::from_secs(10), gone).await.is_ok(), "dropping it hangs up");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tiny_writes_count_towards_the_queue_limit() {
+        let (term, _io) = stalled();
+        let open = Open::start(term, 128);
+        // The writer cannot drain until this current-thread test yields.
+        assert!(open.write(b""));
+        assert_eq!(open.waiting.load(Ordering::Relaxed), 0);
+        assert!(open.write(b"a") && open.write(b"b"));
+        assert!(!open.write(b"c"));
     }
 
     #[cfg(unix)]

@@ -36,9 +36,16 @@ const QR_SIDE: f32 = 176.;
 /// How long the page waits for a server that is restarting with a new setting, in ticks.
 const RESTART_TICKS: u32 = 60;
 
+fn paired_computer(devices: &[Device], id: &str, machine: &str) -> bool {
+    !machine.is_empty()
+        && devices.iter().any(|d| d.id == id && d.kind == "computer" && d.machine.as_deref() == Some(machine))
+}
+
 #[derive(Default)]
 pub(super) struct Pane {
     editing: Option<String>,
+    /// The server address the shown paired-device list came from.
+    listed_base: Option<String>,
     devices: Option<Result<Vec<Device>, String>>,
     /// What the home computer says about the list as a whole.
     notes: keys::ListNotes,
@@ -98,6 +105,7 @@ pub(super) struct Pane {
     block_err: Option<String>,
     /// Settling a rival home claim ("This one stays home", #572).
     staying: bool,
+    stay_confirm: Option<String>,
     stay_err: Option<String>,
 }
 
@@ -106,6 +114,32 @@ pub(super) struct Pane {
 /// the user off the card, so the question waits here until the card goes.
 #[derive(Default, Debug)]
 pub(super) struct FolderWait(Option<String>);
+
+impl Pane {
+    fn take_base(&mut self, base: String) {
+        if self.listed_base.as_deref() != Some(base.as_str()) {
+            self.editing = None;
+            self.stay_confirm = None;
+            self.stay_err = None;
+        }
+        self.listed_base = Some(base);
+    }
+
+    fn rename_base(&self, current: Option<&str>) -> Option<String> {
+        let base = self.listed_base.as_deref()?;
+        (current == Some(base)).then(|| base.to_string())
+    }
+
+    fn confirm_home(&mut self) -> Option<String> {
+        let pair = self.notes.claim_pair.clone()?;
+        if self.stay_confirm.take().as_ref() == Some(&pair) {
+            Some(pair)
+        } else {
+            self.stay_confirm = Some(pair);
+            None
+        }
+    }
+}
 
 impl FolderWait {
     /// A machine's folder question is due. True when it waits (`on_devices`: the Devices page is showing;
@@ -238,6 +272,7 @@ impl SettingsView {
     }
 
     pub(super) fn devices_close(&mut self) {
+        self.dev.stay_confirm = None;
         self.dev.watch += 1;
         self.dev.page_watch += 1;
         self.dev.add = None;
@@ -316,10 +351,15 @@ impl SettingsView {
         self.dev.loading = true;
         let core = self.app.read(cx).core.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx.background_executor().spawn(async move { core.keys_devices_and_notes() }).await;
+            let res = cx.background_executor().spawn(async move { core.keys_devices_and_notes_with_base() }).await;
             let _ = this.update(cx, |v, cx| {
                 v.dev.loading = false;
-                let res = res.map(|(list, notes)| {
+                let res = res.map(|(list, notes, base)| {
+                    v.dev.take_base(base);
+                    if v.dev.notes.claim_pair != notes.claim_pair {
+                        v.dev.stay_confirm = None;
+                        v.dev.stay_err = None;
+                    }
                     v.dev.notes = notes;
                     list
                 });
@@ -503,21 +543,26 @@ impl SettingsView {
         if self.dev.staying {
             return;
         }
+        let Some(pair) = self.dev.confirm_home() else {
+            cx.notify();
+            return;
+        };
         self.dev.staying = true;
         self.dev.stay_err = None;
         cx.notify();
         let core = self.app.read(cx).core.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx.background_executor().spawn(async move { core.keys_home_stay() }).await;
+            let res = cx.background_executor().spawn(async move { core.keys_home_stay(&pair) }).await;
             let _ = this.update(cx, |v, cx| {
                 v.dev.staying = false;
                 match res {
                     Ok(()) => {
                         v.dev.notes.claimed = None;
-                        v.devices_load(cx);
+                        v.dev.notes.claim_pair = None;
                     }
                     Err(e) => v.dev.stay_err = Some(format!("Couldn't settle it. {e} Try again.")),
                 }
+                v.devices_load(cx);
                 cx.notify();
             });
         })
@@ -1244,6 +1289,7 @@ impl SettingsView {
             .children(self.dev.notes.lines().into_iter().map(|l| ui::wrap(l).text_size(px(12.5)).text_color(t.ink2)))
             .children(self.dev.notes.claimed.as_ref().map(|line| {
                 let busy = self.dev.staying;
+                let confirm = self.dev.stay_confirm.is_some();
                 div()
                     .p(px(10.))
                     .rounded(px(8.))
@@ -1255,19 +1301,35 @@ impl SettingsView {
                     .gap(px(8.))
                     .child(ui::wrap(line.clone()).text_size(px(12.5)).text_color(t.ink))
                     .children(self.dev.stay_err.as_ref().map(|e| self.devices_trouble(t, e)))
-                    .child(
-                        div().flex().child(
-                            ui::line_btn(t, "devices-home-stay", 28.)
-                                .px(px(12.))
-                                .text_size(px(12.5))
-                                .child(if busy { "Settling..." } else { "This one stays home" })
-                                .when(!busy, |b| {
-                                    b.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.devices_home_stay(cx);
-                                    }))
-                                }),
-                        ),
-                    )
+                    .when(confirm, |d| {
+                        d.child(
+                            ui::wrap(
+                                "The other home will step back when it reconnects. Keep the home you are connected to?",
+                            )
+                            .text_color(t.ink),
+                        )
+                    })
+                    .when(self.dev.notes.claim_pair.is_some(), |d| {
+                        d.child(
+                            div().flex().child(
+                                ui::line_btn(t, "devices-home-stay", 28.)
+                                    .px(px(12.))
+                                    .text_size(px(12.5))
+                                    .child(if busy {
+                                        "Settling..."
+                                    } else if confirm {
+                                        "Confirm this home"
+                                    } else {
+                                        "This one stays home"
+                                    })
+                                    .when(!busy, |b| {
+                                        b.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.devices_home_stay(cx);
+                                        }))
+                                    }),
+                            ),
+                        )
+                    })
             }))
             .into_any_element()
     }
@@ -1338,6 +1400,7 @@ impl SettingsView {
             .as_ref()
             .and_then(|v| v.as_ref().ok())
             .and_then(|list| list.iter().find(|d| d.id == r.id))
+            .filter(|d| d.kind == "computer")
             .and_then(|d| d.machine.clone());
         let form = computer.as_deref().and_then(|n| self.row_of(n)).and_then(|m| m.form);
         let kind = if r.phone { r.kind } else { sb_core::model::computer_kind(form.as_deref()) };
@@ -1411,13 +1474,13 @@ impl SettingsView {
                             .child(ui::wrap(format!("{}. {}", kind, r.paired)).text_size(px(12.5)).text_color(t.dim)),
                     )
                     .child(status)
-                    .children(computer.map(|machine| {
+                    .children(computer.clone().map(|machine| {
                         ui::line_btn(t, SharedString::from(format!("device-kind-{i}")), 30.)
                             .child("Change kind")
                             .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.open_machine(machine.clone(), cx)))
                     }))
-                    .when(r.phone, |row| {
-                        let (id, name) = (r.id.clone(), r.name.clone());
+                    .when(r.phone || computer.is_some(), |row| {
+                        let (id, name) = (r.id.clone(), r.edit_name.clone());
                         row.child(
                             ui::line_btn(t, SharedString::from(format!("rename-{i}")), 30.).child("Rename").on_click(
                                 cx.listener(move |v, _: &ClickEvent, window, cx| {
@@ -1446,10 +1509,39 @@ impl SettingsView {
                                 let name = v.device_name.read(cx).value().to_string();
                                 let core = v.app.read(cx).core.clone();
                                 let id = id.clone();
+                                let machine = computer.clone();
+                                let base = v.dev.rename_base(core.server().as_deref());
                                 cx.spawn(async move |this, cx| {
                                     let result = cx
                                         .background_executor()
-                                        .spawn(async move { core.rename_phone(&id, &name) })
+                                        .spawn(async move {
+                                            let Some(base) = base else {
+                                                return Err(sb_core::CoreError::Bad(
+                                                    "Check the paired devices again.".into(),
+                                                ));
+                                            };
+                                            if core.server().as_deref() != Some(base.as_str()) {
+                                                return Err(sb_core::CoreError::Bad(
+                                                    "Check the paired devices again.".into(),
+                                                ));
+                                            }
+                                            if let Some(machine) = machine {
+                                                // A short machine name can exist on more than one home.
+                                                let devices = core.keys_devices_at(&base)?;
+                                                if core.server().as_deref() != Some(base.as_str())
+                                                    || !paired_computer(&devices, &id, &machine)
+                                                {
+                                                    return Err(sb_core::CoreError::Bad(
+                                                        "Check the paired devices again.".into(),
+                                                    ));
+                                                }
+                                                let body =
+                                                    serde_json::json!({"op":"rename","machine":machine,"label":name});
+                                                core.machines_edit_at(&base, &body).map(|_| ())
+                                            } else {
+                                                core.rename_phone_at(&base, &id, &name)
+                                            }
+                                        })
                                         .await;
                                     let _ = this.update(cx, |v, cx| {
                                         v.dev.error = result.err().map(|e| format!("Could not save the name. {e}"));
@@ -1773,6 +1865,39 @@ impl SettingsView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_matching_machine_name_alone_cannot_authorize_a_rename() {
+        let devices =
+            [Device { id: "one".into(), kind: "computer".into(), machine: Some("work".into()), ..Default::default() }];
+        assert!(paired_computer(&devices, "one", "work"));
+        assert!(!paired_computer(&devices, "two", "work"));
+        assert!(!paired_computer(&devices, "one", "other"));
+    }
+
+    #[test]
+    fn switching_home_clears_open_rename_and_rejects_stale_base() {
+        let mut pane = Pane::default();
+        assert_eq!(pane.rename_base(Some("http://home-a:8130")), None);
+        pane.take_base("http://home-a:8130".into());
+        pane.editing = Some("dev-1".into());
+        assert_eq!(pane.rename_base(Some("http://home-a:8130")).as_deref(), Some("http://home-a:8130"));
+        assert_eq!(pane.rename_base(Some("http://home-b:8130")), None);
+        pane.take_base("http://home-b:8130".into());
+        assert_eq!(pane.editing, None);
+    }
+
+    #[test]
+    fn settling_needs_two_clicks_for_the_same_pair() {
+        let mut pane = Pane::default();
+        assert_eq!(pane.confirm_home(), None);
+        pane.notes.claim_pair = Some("first".into());
+        assert_eq!(pane.confirm_home(), None);
+        pane.notes.claim_pair = Some("second".into());
+        assert_eq!(pane.confirm_home(), None);
+        assert_eq!(pane.confirm_home().as_deref(), Some("second"));
+        assert_eq!(pane.confirm_home(), None);
+    }
 
     #[test]
     fn the_folder_question_waits_while_the_paired_card_shows() {

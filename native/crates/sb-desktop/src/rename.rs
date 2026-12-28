@@ -37,7 +37,7 @@ impl BoardView {
     pub fn rename_tab(&mut self, i: usize, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
         self.tab_menu = None;
         let Some((key, raw)) = self.tabs.get(i).and_then(|t| t.read(cx).chat_name(cx)) else { return };
-        if !self.app.read(cx).snap.can_rename(key.split(':').next().unwrap_or("")) {
+        if !self.app.read(cx).snap.can_rename_key(&key) {
             return;
         }
         self.begin_rename(ChatEdit { key, at: EditAt::Tab(i), raw }, window, cx);

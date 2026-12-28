@@ -17,6 +17,8 @@ class ReleaseInputs(unittest.TestCase):
             body = release.split('    def ' + method + '(', 1)[1].split('\n    def ', 1)[0]
             self.assertIn('Switchboard-linux-x86_64.deb', body)
 
+    @unittest.skipUnless((ROOT / 'scripts/agents/release/update-mac.sh').is_file(),
+                         'private release script is absent from this export')
     def test_mac_checks_both_helpers_before_replacing_either(self):
         script = source('scripts/agents/release/update-mac.sh')
         install = script.index('mv -f "$helper"')
