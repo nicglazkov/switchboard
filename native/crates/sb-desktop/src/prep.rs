@@ -165,7 +165,9 @@ impl PrepModal {
         let well = if t.dark { t.bg2 } else { t.bg };
         let mut body = div().flex().flex_col().gap(px(12.));
         if !plan.supported {
-            return body.child(ui::wrap(plan.note.clone()).text_size(px(13.)).text_color(t.dim)).into_any_element();
+            return body
+                .child(ui::wrap(plan.note.clone()).text_size(crate::ui::font(13.)).text_color(t.dim))
+                .into_any_element();
         }
         let state = prep_state(
             self.running,
@@ -178,14 +180,17 @@ impl PrepModal {
         if !plan.folder.is_empty() {
             destination.push_str(&format!(" ({})", plan.folder));
         }
-        body = body.child(ui::wrap(format!("{state}: {destination}")).text_size(px(13.)).text_color(t.ink));
+        body =
+            body.child(ui::wrap(format!("{state}: {destination}")).text_size(crate::ui::font(13.)).text_color(t.ink));
         if let Some(src) = &plan.needs_copy_from {
-            body = body.child(div().p(px(10.)).rounded(px(8.)).bg(well).text_size(px(12.5)).text_color(t.ink).child(
-                format!(
-                    "Copy to {} from {} ({}). The source was checked without changing it.",
-                    plan.label, src.label, src.folder
+            body = body.child(
+                div().p(px(10.)).rounded(px(8.)).bg(well).text_size(crate::ui::font(12.5)).text_color(t.ink).child(
+                    format!(
+                        "Copy to {} from {} ({}). The source was checked without changing it.",
+                        plan.label, src.label, src.folder
+                    ),
                 ),
-            ));
+            );
             if !src.included_ignored.is_empty() {
                 body = body.child(ui::wrap(format!("Ignored files included when copying: {:?}", src.included_ignored)));
             }
@@ -196,21 +201,19 @@ impl PrepModal {
                     .p(px(10.))
                     .rounded(px(8.))
                     .bg(well)
-                    .text_size(px(13.))
+                    .text_size(crate::ui::font(13.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.warm)
                     .child(format!("Prepared {} on {}.", plan.folder, plan.label)),
             );
         }
         if !plan.setup_files.is_empty() {
-            body = body.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(ui::lbl("Setup files found", t.faint))
-                    .child(ui::wrap(plan.setup_files.join(", ")).text_size(px(12.5)).text_color(t.dim)),
-            );
+            body =
+                body.child(
+                    div().flex().flex_col().gap(px(4.)).child(ui::lbl("Setup files found", t.faint)).child(
+                        ui::wrap(plan.setup_files.join(", ")).text_size(crate::ui::font(12.5)).text_color(t.dim),
+                    ),
+                );
         }
         if !plan.steps.is_empty() {
             let mut list = div().flex().flex_col().gap(px(6.)).child(ui::lbl("Exact commands to run", t.faint));
@@ -225,7 +228,7 @@ impl PrepModal {
                         .gap(px(2.))
                         .child(
                             div()
-                                .text_size(px(12.5))
+                                .text_size(crate::ui::font(12.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.ink)
                                 .child(step.label.clone()),
@@ -233,7 +236,7 @@ impl PrepModal {
                         .child(
                             ui::wrap(format!("{:?}", step.command))
                                 .font_family(NUM)
-                                .text_size(px(12.))
+                                .text_size(crate::ui::font(12.))
                                 .text_color(t.dim),
                         ),
                 );
@@ -244,8 +247,11 @@ impl PrepModal {
             let mut list =
                 div().flex().flex_col().gap(px(4.)).child(ui::lbl("Skipped (not run automatically)", t.faint));
             for sk in &plan.skipped_commands {
-                list = list
-                    .child(ui::wrap(format!("{} ({})", sk.display, sk.reason)).text_size(px(12.)).text_color(t.cold));
+                list = list.child(
+                    ui::wrap(format!("{} ({})", sk.display, sk.reason))
+                        .text_size(crate::ui::font(12.))
+                        .text_color(t.cold),
+                );
             }
             body = body.child(list);
         }
@@ -256,7 +262,7 @@ impl PrepModal {
                     .flex_col()
                     .gap(px(4.))
                     .child(ui::lbl("Missing environment keys (names only)", t.faint))
-                    .child(ui::wrap(plan.missing_keys.join(", ")).text_size(px(12.5)).text_color(t.cold)),
+                    .child(ui::wrap(plan.missing_keys.join(", ")).text_size(crate::ui::font(12.5)).text_color(t.cold)),
             );
         }
         if !plan.missing_tools.is_empty() {
@@ -266,20 +272,17 @@ impl PrepModal {
                     .flex_col()
                     .gap(px(4.))
                     .child(ui::lbl("Missing tools on this computer", t.faint))
-                    .child(ui::wrap(plan.missing_tools.join(", ")).text_size(px(12.5)).text_color(t.cold)),
+                    .child(ui::wrap(plan.missing_tools.join(", ")).text_size(crate::ui::font(12.5)).text_color(t.cold)),
             );
         }
         if !plan.missing_accounts.is_empty() {
             body = body.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(ui::lbl("Missing signed-in accounts", t.faint))
-                    .child(ui::wrap(plan.missing_accounts.join(", ")).text_size(px(12.5)).text_color(t.cold)),
+                div().flex().flex_col().gap(px(4.)).child(ui::lbl("Missing signed-in accounts", t.faint)).child(
+                    ui::wrap(plan.missing_accounts.join(", ")).text_size(crate::ui::font(12.5)).text_color(t.cold),
+                ),
             );
         }
-        body = body.child(ui::wrap(plan.note.clone()).text_size(px(12.)).text_color(t.faint));
+        body = body.child(ui::wrap(plan.note.clone()).text_size(crate::ui::font(12.)).text_color(t.faint));
 
         if let Some(res) = &self.run_result {
             let mut rbox = div().flex().flex_col().gap(px(4.)).child(ui::lbl("Run results", t.faint));
@@ -290,7 +293,7 @@ impl PrepModal {
                         .p(px(6.))
                         .rounded(px(6.))
                         .bg(well)
-                        .text_size(px(12.))
+                        .text_size(crate::ui::font(12.))
                         .text_color(if r.ok { t.warm } else { t.bad })
                         .child(format!("{} ({code})", r.display)),
                 );
@@ -437,12 +440,12 @@ impl Render for PrepModal {
                         .gap(px(2.))
                         .child(
                             div()
-                                .text_size(px(16.))
+                                .text_size(crate::ui::font(16.))
                                 .line_height(relative(1.3))
                                 .font_weight(FontWeight::BOLD)
                                 .child(format!("Prepare {label}")),
                         )
-                        .child(div().text_size(px(12.5)).text_color(t.faint).child(self.folder.clone())),
+                        .child(div().text_size(crate::ui::font(12.5)).text_color(t.faint).child(self.folder.clone())),
                 )
                 .child(
                     ui::icon_btn(&t, "prep-x", "close", 26.)
@@ -466,14 +469,16 @@ impl Render for PrepModal {
                     _ => Some("Offline"),
                 };
                 if let Some(why) = why {
-                    row = row.child(ui::wrap(format!("{}: {why}", cp.label)).text_size(px(12.)).text_color(t.dim));
+                    row = row.child(
+                        ui::wrap(format!("{}: {why}", cp.label)).text_size(crate::ui::font(12.)).text_color(t.dim),
+                    );
                     continue;
                 }
                 let caption = format!("{}: {}", cp.label, cp.folder);
                 row = row.child(
                     ui::ghost(&t, SharedString::from(format!("prep-copy-{i}")), None, None)
-                        .h(px(26.))
-                        .text_size(px(12.))
+                        .h(crate::ui::font(26.))
+                        .text_size(crate::ui::font(12.))
                         .when(selected, |d| d.bg(t.press))
                         .when(self.running && !selected, |d| d.opacity(ui::OFF))
                         .child(ui::machine_icon(&cm, 14., t.dim))
@@ -495,7 +500,7 @@ impl Render for PrepModal {
                 if !supported {
                     row = row.child(
                         ui::wrap(format!("{olabel}: Update Switchboard to copy here"))
-                            .text_size(px(12.))
+                            .text_size(crate::ui::font(12.))
                             .text_color(t.dim),
                     );
                     continue;
@@ -503,8 +508,8 @@ impl Render for PrepModal {
                 let selected = om == self.machine && self.folder.is_empty();
                 row = row.child(
                     ui::ghost(&t, SharedString::from(format!("prep-other-{i}")), None, None)
-                        .h(px(26.))
-                        .text_size(px(12.))
+                        .h(crate::ui::font(26.))
+                        .text_size(crate::ui::font(12.))
                         .when(selected, |d| d.bg(t.press))
                         .when(self.running && !selected, |d| d.opacity(ui::OFF))
                         .child(ui::machine_icon(&om, 14., t.dim))
@@ -529,7 +534,13 @@ impl Render for PrepModal {
 
         if let Some(err) = &self.error {
             card = card.child(
-                div().p(px(10.)).rounded(px(8.)).bg(well).text_size(px(12.5)).text_color(t.bad).child(err.clone()),
+                div()
+                    .p(px(10.))
+                    .rounded(px(8.))
+                    .bg(well)
+                    .text_size(crate::ui::font(12.5))
+                    .text_color(t.bad)
+                    .child(err.clone()),
             );
         }
 

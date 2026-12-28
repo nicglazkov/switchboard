@@ -275,7 +275,7 @@ impl LinkSheet {
                             .child(
                                 ui::wrap(topic)
                                     .flex_shrink(1.)
-                                    .text_size(px(13.))
+                                    .text_size(crate::ui::font(13.))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(if on { t.ink } else { t.ink2 }),
                             )
@@ -286,7 +286,7 @@ impl LinkSheet {
                             .flex()
                             .items_center()
                             .min_w_0()
-                            .text_size(px(12.))
+                            .text_size(crate::ui::font(12.))
                             .text_color(t.dim)
                             .child(ui::line(sub).flex_shrink(1.))
                             .when_some(note, |d, (n, col)| {
@@ -302,7 +302,7 @@ impl LinkSheet {
                     ),
             )
             .child(if sending {
-                div().flex_none().text_size(px(12.)).text_color(t.dim).child("Linking").into_any_element()
+                div().flex_none().text_size(crate::ui::font(12.)).text_color(t.dim).child("Linking").into_any_element()
             } else if current {
                 ui::icon("check", 15., t.accent).into_any_element()
             } else {
@@ -311,7 +311,7 @@ impl LinkSheet {
                     .flex()
                     .items_center()
                     .gap(px(4.))
-                    .text_size(px(12.))
+                    .text_size(crate::ui::font(12.))
                     .font_weight(FontWeight::BOLD)
                     .text_color(t.accent)
                     .when(!on, |d| d.invisible())
@@ -335,7 +335,9 @@ impl Render for LinkSheet {
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .p(px(6.));
-        let note = |text: String| div().px(px(12.)).py(px(18.)).text_size(px(13.)).text_color(t.faint).child(text);
+        let note = |text: String| {
+            div().px(px(12.)).py(px(18.)).text_size(crate::ui::font(13.)).text_color(t.faint).child(text)
+        };
         let current = matches_query(&self.shown, &self.q.read(cx).value());
         let (rows, failed) = if current { (self.rows.as_ref(), self.failed.as_ref()) } else { (None, None) };
         match (rows, failed) {
@@ -391,7 +393,7 @@ impl Render for LinkSheet {
                                     .items_center()
                                     .gap(px(8.))
                                     .child(ui::icon("link", 16., t.accent))
-                                    .child(div().text_size(px(15.)).font_weight(FontWeight::BOLD).text_color(t.ink).child("This continues...")),
+                                    .child(div().text_size(crate::ui::font(15.)).font_weight(FontWeight::BOLD).text_color(t.ink).child("This continues...")),
                             )
                             .child(
                                 div()
@@ -399,7 +401,7 @@ impl Render for LinkSheet {
                                     .items_center()
                                     .gap(px(6.))
                                     .min_w_0()
-                                    .child(ui::wrap(self.topic.clone()).flex_shrink(1.).text_size(px(13.)).text_color(t.ink2))
+                                    .child(ui::wrap(self.topic.clone()).flex_shrink(1.).text_size(crate::ui::font(13.)).text_color(t.ink2))
                                     .when_some(self.tag.clone(), |d, tg| d.child(ui::name_tag(&t, &tg, self.kind))),
                             ),
                     )
@@ -409,7 +411,7 @@ impl Render for LinkSheet {
                 div()
                     .px(px(22.))
                     .pt(px(6.))
-                    .text_size(px(12.5))
+                    .text_size(crate::ui::font(12.5))
                     .line_height(relative(1.5))
                     .text_color(t.dim)
                     .child("Pick the older chat this one carries on from. They share one history, and only the newer one stays on the list."),
@@ -425,7 +427,7 @@ impl Render for LinkSheet {
                     .child(ui::lbl("Older chat", t.label))
                     .child(
                         div()
-                            .h(px(36.))
+                            .h(crate::ui::font(36.))
                             .px(px(12.))
                             .flex()
                             .items_center()
@@ -436,21 +438,21 @@ impl Render for LinkSheet {
                             .when(focused, |d| d.shadow(vec![Theme::ring(t.accent)]))
                             .bg(well)
                             .child(ui::icon("search", 15., t.faint))
-                            .child(div().flex_1().min_w_0().h_full().flex().items_center().text_size(px(13.5)).text_color(t.ink).child(gpui_base::input::Input::new(&self.q))),
+                            .child(div().flex_1().min_w_0().h_full().flex().items_center().text_size(crate::ui::font(13.5)).text_color(t.ink).child(gpui_base::input::Input::new(&self.q))),
                     ),
             )
             .child(div().px(px(16.)).pb(px(8.)).child(div().relative().child(list).child(ui::scrollbar(&self.scroll))))
             .child(
                 div()
                     .flex_none()
-                    .h(px(32.))
+                    .h(crate::ui::font(32.))
                     .px(px(22.))
                     .flex()
                     .items_center()
                     .gap(px(16.))
                     .border_t_1()
                     .border_color(t.rule)
-                    .text_size(px(11.5))
+                    .text_size(crate::ui::font(11.5))
                     .text_color(t.faint)
                     .child(foot(vec!["↑", "↓"], "move"))
                     .child(foot(vec!["↵"], "link"))

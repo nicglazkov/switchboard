@@ -238,7 +238,7 @@ impl Render for StopSlider {
             .cursor_pointer()
             .child(rail.child(thumb));
 
-        let mut labels = div().relative().h(px(36.)).mx(px(INSET));
+        let mut labels = div().relative().h(crate::ui::font(36.)).mx(px(INSET));
         for (i, s) in self.stops.iter().enumerate() {
             let on = lit == Some(i);
             let ink2 = t.ink2;
@@ -257,7 +257,7 @@ impl Render for StopSlider {
                     .items_center()
                     .gap(px(1.))
                     .cursor_pointer()
-                    .text_size(px(12.5))
+                    .text_size(crate::ui::font(12.5))
                     .text_color(if on { t.ink } else { t.dim })
                     .when(on, |d| d.font_weight(FontWeight::SEMIBOLD))
                     .when(!on, |d| d.hover(move |st| st.text_color(ink2)))
@@ -266,7 +266,7 @@ impl Render for StopSlider {
                     .when(s.recommended, |d| {
                         d.child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(crate::ui::font(11.))
                                 .font_weight(FontWeight::NORMAL)
                                 .text_color(t.faint)
                                 .child(ui::line("Recommended")),

@@ -667,7 +667,7 @@ impl FindBar {
                         div()
                             .flex()
                             .gap(px(8.))
-                            .text_size(px(11.5))
+                            .text_size(crate::ui::font(11.5))
                             .text_color(t.dim)
                             .child(ui::line(b.who.clone()).flex_1())
                             .children(when.map(|w| div().flex_none().font_features(ui::tnum()).child(w))),
@@ -678,7 +678,7 @@ impl FindBar {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .text_size(px(12.5))
+                            .text_size(crate::ui::font(12.5))
                             .text_color(t.ink2)
                             .child(StyledText::new(text).with_highlights([(m, look)])),
                     ),
@@ -797,7 +797,7 @@ impl Render for FindBar {
                     .flex_1()
                     .min_w_0()
                     .px(px(4.))
-                    .text_size(px(13.))
+                    .text_size(crate::ui::font(13.))
                     .text_color(t.ink)
                     .child(gpui_base::input::Input::new(&input)),
             )
@@ -810,7 +810,7 @@ impl Render for FindBar {
                     .flex_none()
                     .px(px(4.))
                     .whitespace_nowrap()
-                    .text_size(px(12.))
+                    .text_size(crate::ui::font(12.))
                     .text_color(t.dim)
                     .font_features(ui::tnum())
                     .child(SharedString::from(count)),
@@ -832,7 +832,7 @@ impl Render for FindBar {
                 .gap(px(6.))
                 .border_t_1()
                 .border_color(t.line)
-                .text_size(px(12.))
+                .text_size(crate::ui::font(12.))
                 .text_color(if failed { t.bad } else { t.dim })
                 .child(ui::line(words).flex_1())
                 .when(failed, |d| {

@@ -29,6 +29,7 @@ pub fn menus() -> Vec<Menu> {
             MenuItem::action("Quit Switchboard", view::Quit),
         ]),
         Menu::new("File").items([
+            MenuItem::action("Quick Chat", view::QuickChat),
             MenuItem::action("New Chat\u{2026}", view::NewSession),
             MenuItem::separator(),
             MenuItem::action("Close", Close),
@@ -135,6 +136,7 @@ mod tests {
     fn the_app_menu_can_hide_the_app_and_edit_can_copy_and_paste() {
         let all = menus();
         let app = titles(&all[0]);
+        assert!(titles(&all[1]).iter().any(|t| t == "Quick Chat"));
         let wanted =
             ["About Switchboard", "Services", "Hide Switchboard", "Hide Others", "Show All", "Quit Switchboard"];
         for want in wanted {

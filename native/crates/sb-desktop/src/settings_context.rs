@@ -208,11 +208,11 @@ impl ContextPage {
             .flex_none()
             .font_family(NUM)
             .font_features(ui::tnum())
-            .text_size(px(22.))
+            .text_size(crate::ui::font(22.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(t.ink)
             .child(ui::line(shown.value_label()));
-        let name = div().text_size(px(12.5)).text_color(t.ink2).child(ui::line(shown.name()));
+        let name = div().text_size(crate::ui::font(12.5)).text_color(t.ink2).child(ui::line(shown.name()));
         div()
             .rounded(px(ui::R_CARD))
             .border_1()
@@ -234,7 +234,7 @@ impl ContextPage {
                             .items_center()
                             .justify_between()
                             .gap(px(16.))
-                            .h(px(40.))
+                            .h(crate::ui::font(40.))
                             .child(
                                 div()
                                     .flex()
@@ -243,7 +243,7 @@ impl ContextPage {
                                     .min_w_0()
                                     .child(
                                         div()
-                                            .text_size(px(13.5))
+                                            .text_size(crate::ui::font(13.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(t.ink)
                                             .child(ui::line("Summarize older messages at")),
@@ -255,7 +255,7 @@ impl ContextPage {
                     .child(self.slider.clone())
                     .child(
                         ui::wrap(shown.sentence())
-                            .text_size(px(13.))
+                            .text_size(crate::ui::font(13.))
                             .line_height(relative(1.5))
                             .text_color(t.ink2)
                             // three lines at the usual width: the card keeps its height from stop to stop
@@ -263,12 +263,12 @@ impl ContextPage {
                     ),
             )
             .child(
-                div()
-                    .px(px(14.))
-                    .py(px(10.))
-                    .border_t_1()
-                    .border_color(t.line)
-                    .child(ui::wrap(shown.writes()).text_size(px(12.)).line_height(relative(1.45)).text_color(t.faint)),
+                div().px(px(14.)).py(px(10.)).border_t_1().border_color(t.line).child(
+                    ui::wrap(shown.writes())
+                        .text_size(crate::ui::font(12.))
+                        .line_height(relative(1.45))
+                        .text_color(t.faint),
+                ),
             )
             .into_any_element()
     }
@@ -292,13 +292,13 @@ impl ContextPage {
             None => vec![ui::loading(t, "st-cx-load", "Checking each computer's settings").into_any_element()],
             Some(Err(e)) => vec![
                 ui::wrap(format!("Couldn't check your computers' settings. {e} Reopen this page to try again."))
-                    .text_size(px(12.5))
+                    .text_size(crate::ui::font(12.5))
                     .text_color(t.faint)
                     .into_any_element(),
             ],
             Some(Ok(ms)) if ms.is_empty() => vec![
                 ui::wrap("No computers yet. Add one under Computers.")
-                    .text_size(px(12.5))
+                    .text_size(crate::ui::font(12.5))
                     .text_color(t.faint)
                     .into_any_element(),
             ],
@@ -398,7 +398,7 @@ impl Render for ContextPage {
             .map(|(label, value)| {
                 let v = div()
                     .max_w(px(300.))
-                    .text_size(px(13.))
+                    .text_size(crate::ui::font(13.))
                     .text_color(t.ink2)
                     .font_features(ui::tnum())
                     .child(ui::wrap(value));

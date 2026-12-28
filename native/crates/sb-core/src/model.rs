@@ -2317,14 +2317,14 @@ impl Snapshot {
         v
     }
     /// How many chats need the person now: the number on the Board tab. `only` keeps it to one computer (a lane in
-    /// its own window counts its own chats); `hidden` leaves out a chat just acted on. Older chats, parked ones,
-    /// ones gone cold, and sub-chats (unless `sub_notify` is on) do not count (`Session::needs_you`).
+    /// its own window counts its own chats); `hidden` leaves out a chat just acted on. Older questions still
+    /// count. Sub-chats count only when `sub_notify` is on.
     pub fn needs_count(&self, now: f64, only: Option<&str>, hidden: impl Fn(&str) -> bool) -> usize {
         self.machines
             .iter()
             .filter(|m| only.is_none_or(|o| o == m.name))
             .flat_map(|m| m.sessions.iter())
-            .filter(|s| !s.stale && s.needs_you(now) && (self.sub_notify || s.parent.is_none()) && !hidden(&s.key))
+            .filter(|s| s.needs_you(now) && (self.sub_notify || s.parent.is_none()) && !hidden(&s.key))
             .count()
     }
     pub fn replaced(&self) -> Vec<&Replaced> {

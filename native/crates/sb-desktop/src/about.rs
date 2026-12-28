@@ -46,6 +46,35 @@ pub type Release = (&'static str, &'static [Group]);
 /// "Android:", "Server:"). scripts/changelog.py writes CHANGELOG.md from this list.
 pub const RELEASES: &[Release] = &[
     (
+        "0.9.46",
+        &[
+            Added(&[
+                "Quick chat remembers your last choices. Attach files and keep typing while they upload. With Auto, choose which computer gets the files.",
+                "Ask the board “Where did we fix the login bug?” It checks chat titles and available first and last messages. If it offers two chats, try “No, the other one”.",
+                "Optional Board helper uses your Claude plan. It can send your question, the last exchange, chat titles, states and up to three short replies to Claude Haiku. It starts off.",
+                "Preview shared instructions, skill files and selected preferences for one computer. Apply the changes together with backups. Check which programs to install and which keys to add separately.",
+                "Turn on Save after replies for one chat. If its computer sleeps, you can continue from the last save on another computer. Only mark work Safe to repeat if it can run again.",
+                "iPhone: Search can open Jobs, Waiting tasks, Activity, Schedules, Connections and Provider setup.",
+                "iPhone: Compare two report pictures side by side, repair tool paths and see the chats on one computer.",
+            ]),
+            Changed(&[
+                "The board groups chats by project by default. You can switch back to computers. Joining or splitting projects changes the list and leaves files in place.",
+                "One Talk button in the desktop title bar follows the board or the open chat. Waiting tasks explain what they need and when retrying could start a second chat.",
+                "Desktop setup shows what each undo step keeps. Choose which new devices to disconnect. Removing the desktop app leaves the home server and chats in place.",
+                "Screen readers can announce setup and waiting task updates. More desktop controls follow your text size.",
+                "iPhone: Larger buttons are easier to tap. The working indicator turns in place.",
+            ]),
+            Fixed(&[
+                "After a move, Switchboard pauses pushes from both copies until you choose one. You can change that choice later. Direct Git pushes can still go through before the original reconnects.",
+                "An open question stays in Needs you even after a long quiet spell.",
+                "Narrow desktop windows leave room for the toolbar, Activity button and usage panel.",
+                "Desktop alerts can reach you while the window is minimized. Quit still stops them.",
+                "iPhone: Sending three photos just after typing no longer cancels the send. A message and its sending bubble now change together when delivery is confirmed.",
+                "iPhone: Search no longer counts a live chat twice while loading older matches.",
+            ]),
+        ],
+    ),
+    (
         "0.9.45",
         &[
             Added(&[
@@ -1864,7 +1893,7 @@ impl Render for AboutView {
         let version = sb_core::version();
         let build = sb_core::update::this_build().map(build_text);
         let server = self.app.read(cx).core.server();
-        let mono = |s: String| div().font_family(NUM).text_size(px(12.5)).text_color(t.ink2).child(s);
+        let mono = |s: String| div().font_family(NUM).text_size(crate::ui::font(12.5)).text_color(t.ink2).child(s);
         let row = |label: &str, value: gpui::Div, first: bool| {
             div()
                 .px(px(14.))
@@ -1873,7 +1902,14 @@ impl Render for AboutView {
                 .items_center()
                 .gap(px(16.))
                 .when(!first, |d| d.border_t_1().border_color(t.line))
-                .child(div().w(px(72.)).flex_none().text_size(px(13.)).text_color(t.dim).child(label.to_string()))
+                .child(
+                    div()
+                        .w(px(72.))
+                        .flex_none()
+                        .text_size(crate::ui::font(13.))
+                        .text_color(t.dim)
+                        .child(label.to_string()),
+                )
                 .child(div().flex_1().min_w_0().flex().justify_end().child(value))
         };
         let hero = div()
@@ -1888,14 +1924,14 @@ impl Render for AboutView {
             .child(
                 div()
                     .font_family(crate::theme::BRAND)
-                    .text_size(px(24.))
+                    .text_size(crate::ui::font(24.))
                     .font_weight(FontWeight::BOLD)
                     .text_color(t.ink)
                     .child("Switchboard"),
             )
             .child(
                 div()
-                    .text_size(px(13.))
+                    .text_size(crate::ui::font(13.))
                     .text_color(t.dim)
                     .font_features(ui::tnum())
                     .child(format!("Version {version}")),
@@ -1903,7 +1939,7 @@ impl Render for AboutView {
             .child(
                 div()
                     .mt(px(6.))
-                    .text_size(px(12.5))
+                    .text_size(crate::ui::font(12.5))
                     .text_color(t.faint)
                     .child("Coding agents on your computers and phones."),
             );
@@ -1919,7 +1955,7 @@ impl Render for AboutView {
                 "Build",
                 match &build {
                     Some(b) => mono(b.clone()),
-                    None => div().text_size(px(12.5)).text_color(t.faint).child("Development build"),
+                    None => div().text_size(crate::ui::font(12.5)).text_color(t.faint).child("Development build"),
                 },
                 false,
             ))
@@ -1928,18 +1964,22 @@ impl Render for AboutView {
                 "Server",
                 match &server {
                     Some(s) => mono(s.clone()),
-                    None => div().text_size(px(12.5)).text_color(t.faint).child("Server unavailable"),
+                    None => div().text_size(crate::ui::font(12.5)).text_color(t.faint).child("Server unavailable"),
                 },
                 false,
             ));
         let button = |id: &'static str, icon: &'static str, label: &'static str| {
-            ui::line_btn(&t, id, 32.).px(px(14.)).text_size(px(13.)).child(ui::icon(icon, 14., t.ink2)).child(label)
+            ui::line_btn(&t, id, 32.)
+                .px(px(14.))
+                .text_size(crate::ui::font(13.))
+                .child(ui::icon(icon, 14., t.ink2))
+                .child(label)
         };
         let copy_button = |which: &'static str, label: &'static str| {
             let done = self.copied == Some(which);
             ui::line_btn(&t, which, 32.)
                 .px(px(14.))
-                .text_size(px(13.))
+                .text_size(crate::ui::font(13.))
                 .child(ui::icon(if done { "check" } else { "copy" }, 14., if done { t.warm } else { t.ink2 }))
                 .child(if done { "Copied" } else { label })
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.copy(which, cx)))
@@ -1978,7 +2018,7 @@ impl Render for AboutView {
                 list = list.child(
                     div()
                         .when(!first, |d| d.mt(px(5.)))
-                        .text_size(px(11.))
+                        .text_size(crate::ui::font(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.faint)
                         .child(label),
@@ -1999,7 +2039,7 @@ impl Render for AboutView {
                                 ui::wrap(n)
                                     .flex_1()
                                     .min_w_0()
-                                    .text_size(px(13.))
+                                    .text_size(crate::ui::font(13.))
                                     .line_height(relative(1.45))
                                     .text_color(t.ink2),
                             ),
@@ -2024,7 +2064,7 @@ impl Render for AboutView {
                             .child(
                                 div()
                                     .font_family(NUM)
-                                    .text_size(px(13.))
+                                    .text_size(crate::ui::font(13.))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(t.ink)
                                     .child(v.to_string()),
@@ -2054,7 +2094,7 @@ impl Render for AboutView {
                     .child(
                         div()
                             .mt(px(6.))
-                            .text_size(px(15.))
+                            .text_size(crate::ui::font(15.))
                             .font_weight(FontWeight::BOLD)
                             .text_color(t.ink)
                             .child("What's new"),

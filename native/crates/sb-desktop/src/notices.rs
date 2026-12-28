@@ -51,10 +51,11 @@ impl BoardView {
         let label = if has_local { "Notices" } else { "Activity" };
         Some(
             ui::ghost(&t, "sb-notices", None, None)
-                .h(px(24.))
+                .aria_label(format!("{label}, {n} total, {new} new"))
+                .h(crate::ui::font(24.))
                 .px(px(8.))
                 .gap(px(6.))
-                .text_size(px(12.5))
+                .text_size(crate::ui::font(12.5))
                 .text_color(if new > 0 { t.ink } else { t.dim })
                 .when(self.notices_open, |d| d.bg(t.press))
                 .child(ui::icon("down", 13., if new > 0 { t.accent } else { t.faint }))
@@ -62,13 +63,13 @@ impl BoardView {
                 .child(
                     div()
                         .min_w(px(18.))
-                        .h(px(16.))
+                        .h(crate::ui::font(16.))
                         .px(px(5.))
                         .flex()
                         .items_center()
                         .justify_center()
                         .rounded_full()
-                        .text_size(px(11.))
+                        .text_size(crate::ui::font(11.))
                         .font_weight(FontWeight::BOLD)
                         .when(new > 0, |d| d.bg(t.accent).text_color(gpui::white()))
                         .when(new == 0, |d| d.bg(t.panel).text_color(t.dim))
@@ -136,7 +137,7 @@ impl BoardView {
         let head = div()
             .pl(px(16.))
             .pr(px(8.))
-            .min_h(px(44.))
+            .min_h(crate::ui::font(44.))
             .py(px(6.))
             .flex()
             .flex_wrap()
@@ -144,15 +145,15 @@ impl BoardView {
             .gap(px(8.))
             .border_b_1()
             .border_color(t.rule)
-            .child(div().text_size(px(13.)).font_weight(FontWeight::BOLD).text_color(t.ink).child(heading))
-            .child(div().text_size(px(12.)).text_color(t.faint).child(n.to_string()))
+            .child(div().text_size(crate::ui::font(13.)).font_weight(FontWeight::BOLD).text_color(t.ink).child(heading))
+            .child(div().text_size(crate::ui::font(12.)).text_color(t.faint).child(n.to_string()))
             .child(ui::spacer())
             .when(activity.unread > 0, |d| {
                 d.child(
                     ui::ghost(&t, "act-read-all", None, None)
-                        .h(px(26.))
+                        .h(crate::ui::font(26.))
                         .px(px(10.))
-                        .text_size(px(12.5))
+                        .text_size(crate::ui::font(12.5))
                         .text_color(t.dim)
                         .child("Mark all read")
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -164,7 +165,7 @@ impl BoardView {
                 d.child(if clear_armed {
                     ui::line_btn(&t, "tray-clear-yes", 26.)
                         .px(px(10.))
-                        .text_size(px(12.5))
+                        .text_size(crate::ui::font(12.5))
                         .text_color(t.bad)
                         .child("Clear all notices")
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
@@ -180,9 +181,9 @@ impl BoardView {
                         .into_any_element()
                 } else {
                     ui::ghost(&t, "tray-clear", None, None)
-                        .h(px(26.))
+                        .h(crate::ui::font(26.))
                         .px(px(10.))
-                        .text_size(px(12.5))
+                        .text_size(crate::ui::font(12.5))
                         .text_color(t.dim)
                         .child("Clear all")
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -212,7 +213,7 @@ impl BoardView {
                 div()
                     .px(px(16.))
                     .py(px(18.))
-                    .text_size(px(12.5))
+                    .text_size(crate::ui::font(12.5))
                     .text_color(t.faint)
                     .child("No notices. Closed alerts appear here until you act on them or dismiss them."),
             );
@@ -228,7 +229,7 @@ impl BoardView {
                         .px(px(16.))
                         .pt(px(10.))
                         .pb(px(4.))
-                        .text_size(px(11.5))
+                        .text_size(crate::ui::font(11.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.faint)
                         .child("Activity"),
@@ -307,14 +308,18 @@ impl BoardView {
                     .gap(px(3.))
                     .child(
                         ui::wrap(r.title.clone())
-                            .text_size(px(12.5))
+                            .text_size(crate::ui::font(12.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(if r.tone == Tone::Bad { t.bad } else { t.ink }),
                     )
                     .when_some(r.sub.clone(), |d, s| {
-                        d.child(ui::wrap(s).text_size(px(12.)).line_height(relative(1.4)).text_color(t.dim))
+                        d.child(
+                            ui::wrap(s).text_size(crate::ui::font(12.)).line_height(relative(1.4)).text_color(t.dim),
+                        )
                     })
-                    .when_some(meta, |d, m| d.child(div().text_size(px(11.5)).text_color(t.faint).child(m)))
+                    .when_some(meta, |d, m| {
+                        d.child(div().text_size(crate::ui::font(11.5)).text_color(t.faint).child(m))
+                    })
                     .child(
                         div()
                             .mt(px(4.))
@@ -325,7 +330,7 @@ impl BoardView {
                                 d.child(
                                     ui::line_btn(&t, SharedString::from(format!("tray-act-{}", r.key)), 26.)
                                         .px(px(10.))
-                                        .text_size(px(12.5))
+                                        .text_size(crate::ui::font(12.5))
                                         .when(fixing, |d| d.opacity(0.6))
                                         .child(if fixing { "Repairing tools" } else { label })
                                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -352,7 +357,7 @@ impl BoardView {
                             .child(if armed {
                                 ui::line_btn(&t, SharedString::from(format!("tray-ign-yes-{}", r.key)), 26.)
                                     .px(px(10.))
-                                    .text_size(px(12.5))
+                                    .text_size(crate::ui::font(12.5))
                                     .text_color(t.bad)
                                     .child("Dismiss notice")
                                     .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
@@ -376,9 +381,9 @@ impl BoardView {
                             } else {
                                 let k = r.key.clone();
                                 ui::ghost(&t, SharedString::from(format!("tray-ign-{}", r.key)), None, None)
-                                    .h(px(26.))
+                                    .h(crate::ui::font(26.))
                                     .px(px(10.))
-                                    .text_size(px(12.5))
+                                    .text_size(crate::ui::font(12.5))
                                     .text_color(t.dim)
                                     .child("Dismiss")
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -452,16 +457,19 @@ impl BoardView {
                     .gap(px(3.))
                     .child(
                         ui::wrap(item.title.clone())
-                            .text_size(px(12.5))
+                            .text_size(crate::ui::font(12.5))
                             .font_weight(if read { FontWeight::MEDIUM } else { FontWeight::BOLD })
                             .text_color(if item.tone == "bad" { t.bad } else { t.ink }),
                     )
                     .when(!item.text.is_empty(), |d| {
                         d.child(
-                            ui::wrap(item.text.clone()).text_size(px(12.)).line_height(relative(1.4)).text_color(t.dim),
+                            ui::wrap(item.text.clone())
+                                .text_size(crate::ui::font(12.))
+                                .line_height(relative(1.4))
+                                .text_color(t.dim),
                         )
                     })
-                    .child(div().text_size(px(11.5)).text_color(t.faint).child(meta.join(" · ")))
+                    .child(div().text_size(crate::ui::font(11.5)).text_color(t.faint).child(meta.join(" · ")))
                     .child(
                         div()
                             .mt(px(4.))
@@ -473,7 +481,7 @@ impl BoardView {
                                 d.child(
                                     ui::line_btn(&t, SharedString::from(format!("act-open-{}", item.id)), 26.)
                                         .px(px(10.))
-                                        .text_size(px(12.5))
+                                        .text_size(crate::ui::font(12.5))
                                         .child("Open chat")
                                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                             if !read {
@@ -489,9 +497,9 @@ impl BoardView {
                             })
                             .child(
                                 ui::ghost(&t, SharedString::from(format!("act-tog-{}", item.id)), None, None)
-                                    .h(px(26.))
+                                    .h(crate::ui::font(26.))
                                     .px(px(10.))
-                                    .text_size(px(12.5))
+                                    .text_size(crate::ui::font(12.5))
                                     .text_color(t.dim)
                                     .child(if read { "Mark unread" } else { "Mark read" })
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {

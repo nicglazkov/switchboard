@@ -190,11 +190,11 @@ pub fn tracked(w: Write) -> Receipt {
     }
 }
 
-/// The file as last saved here, whether or not that has reached the disk.
-pub fn read(path: &Path) -> Option<Vec<u8>> {
+/// Use the queued version first. Stream from disk so a malformed file need not fit in memory.
+pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     match SAVER.get().and_then(Option::as_ref).and_then(|s| s.unwritten(path)) {
-        Some(bytes) => bytes,
-        None => std::fs::read(path).ok(),
+        Some(bytes) => serde_json::from_slice(&bytes?).ok(),
+        None => serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(path).ok()?)).ok(),
     }
 }
 

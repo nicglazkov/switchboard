@@ -16,6 +16,9 @@ pub struct Item {
     /// waiting | starting | started | failed | unclear | cancelled
     #[serde(default)]
     pub state: String,
+    /// Distinguishes consecutive failures of the same task.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub over: Option<f64>,
     #[serde(default)]
     pub machine: String,
     #[serde(default, deserialize_with = "lenient_opt")]

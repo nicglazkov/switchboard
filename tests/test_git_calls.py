@@ -74,7 +74,7 @@ class GitCalls(unittest.TestCase):
         asks for by itself, isn't on it."""
         tree = ast.parse((ROOT / 'agent' / 'sb.py').read_text(encoding='utf-8'))
         asked = {'change_list', 'change_diff', 'pull_request', 'pull_request_open'}
-        ws_asked = {'ws_probe', 'ws_have', 'ws_snapshot', 'ws_apply', 'ws_verify', 'ws_drop', 'project_status'}
+        ws_asked = {'ws_probe', 'ws_have', 'ws_snapshot', 'ws_apply', 'ws_verify', 'ws_drop', 'ws_guard', 'project_status'}
         # (ws_apply: a first copy has no checkout there yet, so it reads the bundle in a scratch folder of its own)
         self.assertEqual(users(tree, '_git_exe'), {'_change_open', '_ws_open', '_git_run', 'ws_apply'})
         self.assertEqual(users(tree, '_git_run'), {
@@ -93,7 +93,9 @@ class GitCalls(unittest.TestCase):
         for name in asked:
             self.assertEqual(users(tree, name), {'rpc_changes'}, name)
         for name in ws_asked:
-            self.assertEqual(users(tree, name), {'rpc_workspace'}, name)
+            # (a copy that moved is paused or let go in the same step that makes or drops it)
+            more = {'ws_apply', 'ws_drop'} if name == 'ws_guard' else set()
+            self.assertEqual(users(tree, name), {'rpc_workspace'} | more, name)
         self.assertEqual({u for u in users(tree, 'exe') if u.startswith('_Git.')}, {'_Git.__init__', '_Git.run'})
         for opener in ('_change_open', '_ws_open', '_git_run', 'ws_apply'):
             opens = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == opener)

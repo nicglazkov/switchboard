@@ -513,7 +513,7 @@ impl Page {
             div().flex().flex_wrap().items_center().gap(px(8.)).child(format!("Workers at once, {cap}")).child(
                 div()
                     .w(px(94.))
-                    .h(px(30.))
+                    .h(crate::ui::font(30.))
                     .flex()
                     .items_center()
                     .px(px(8.))
@@ -562,7 +562,7 @@ impl Page {
     fn field(&self, t: &Theme, input: &Entity<InputState>, width: f32) -> gpui::Div {
         div()
             .w(px(width))
-            .h(px(30.))
+            .h(crate::ui::font(30.))
             .flex()
             .items_center()
             .px(px(8.))
@@ -941,7 +941,9 @@ impl Render for Page {
             .items_center()
             .gap(px(10.))
             .child(ui::icon("list", 16., t.accent))
-            .child(ui::line(title.to_string()).flex_1().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD))
+            .child(
+                ui::line(title.to_string()).flex_1().text_size(crate::ui::font(16.)).font_weight(FontWeight::SEMIBOLD),
+            )
             .when(self.pending.is_some_and(|op| !op.is_empty()), |d| d.child("Waiting for the server…"))
             .child(
                 ui::icon_btn(&t, "close-job", "x", 26.)
@@ -1131,7 +1133,7 @@ impl Render for Page {
             .gap(px(12.))
             .p(px(18.))
             .text_color(t.ink)
-            .text_size(px(13.))
+            .text_size(crate::ui::font(13.))
             .child(head)
             .child(div().relative().child(body).child(ui::scrollbar(&self.scroll)))
             .into_any_element()

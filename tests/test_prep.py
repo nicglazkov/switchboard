@@ -229,6 +229,10 @@ class ProjectPrepTests(unittest.TestCase):
         unsafe = [
             ['sudo', 'npm', 'ci'],
             ['brew', 'install', 'node'],
+            ['npm', 'install', '--global=true'],
+            ['npm', 'install', '--prefix=/other'],
+            ['.venv/../pip', 'install', 'thing'],
+            ['cargo.exe', 'install', 'tool'],
             ['npm', 'install', '-g', 'typescript'],
             ['npm', 'install', '--global', 'pnpm'],
             ['pip', 'install', '-r', 'requirements.txt'],
@@ -356,6 +360,128 @@ class ProjectPrepTests(unittest.TestCase):
         plan3 = sb.project_prep_plan({'folder': 'run-ok'})
         self.assertTrue(plan3['ready'])
         self.assertFalse(plan3['needs_approval'])
+        failure = SimpleNamespace(returncode=1, stdout='', stderr='')
+        with mock.patch.object(sb.subprocess, 'run', return_value=failure):
+            rerun = sb.project_prep_run(dict(folder='run-ok', plan_hash=plan3['plan_hash'],
+                                             approved_commands=[s['command'] for s in plan3['steps']]))
+        self.assertFalse(rerun['ok'])
+        self.assertFalse(sb.project_prep_plan({'folder': 'run-ok'})['ready'])
+
+    def test_relative_project_uses_its_nearest_absolute_account_tie(self):
+        root = self._proj('nested')
+        child = root / 'child'
+        child.mkdir()
+        rows = [dict(id='personal', folders=[str(root)]), dict(id='work', folders=[str(child)])]
+        with mock.patch.object(sb, 'accounts_load', return_value=dict(accounts=rows)), \
+                mock.patch.object(sb, 'accounts', return_value=rows), \
+                mock.patch.object(sb, 'all_accounts', return_value=rows), \
+                mock.patch.object(sb, 'signed_in_now', return_value=False) as check:
+            plan = sb.project_prep_plan(dict(folder='nested/child', check_ties=True))
+            self.assertEqual(plan['missing_accounts'], ['work'])
+            self.assertEqual(check.call_count, 1)
+
+    def test_first_copy_checks_destination_names_and_older_helpers_stay_unknown(self):
+        d = self._proj('copy')
+        (d / '.env.example').write_text('NEEDED=private_value')
+        (d / '.env').write_text('NEEDED=private_value')
+        features = ['project_prep', 'workspace_snap', 'prep_copy', 'prep_accounts']
+        state = {n: dict(online=True, features=list(features)) for n in ('personal', 'work')}
+        state['personal']['accounts'] = [dict(id='account', folders=['copy'])]
+        def call(machine, req):
+            if req['verb'] == 'project_prep_names':
+                self.assertEqual(machine, 'work')
+                self.assertEqual(req['need_accounts'], ['account'])
+                self.assertEqual(req['keys'], ['NEEDED'])
+                return dict(ok=True, missing_accounts=['account'], missing_keys=['NEEDED'])
+            return sb.rpc(req, 1700000000.0)
+        app = FakeApp({n: {} for n in state}, state, call, {'project': [dict(machine='personal', folder='copy')]})
+        service = prep_mod.Prep(app, self.cfg_dir, FakeHttpError)
+        body = dict(machine='work', project='project')
+        self.assertIn('Update both', service.plan(body)['note'])
+        state['work']['features'].append('prep_names')
+        plan = service.plan(body)
+        self.assertIn('scripts whose contents are not shown', plan['note'])
+        self.assertIn('outside this folder', plan['note'])
+        self.assertEqual(plan['missing_accounts'], ['account'])
+        self.assertEqual(plan['missing_keys'], ['NEEDED'])
+        self.assertNotIn('private_value', str(plan))
+
+    def test_new_chat_hint_only_reads_key_names_and_never_runs_a_plan(self):
+        d = self._proj('folder')
+        (d / '.env.example').write_text('SB_HINT_KEY=hidden')
+        app = FakeApp({'work': {}}, {'work': dict(online=True, features=['prep_names'])},
+                      lambda machine, req: sb.rpc(req, 1700000000.0))
+        service = prep_mod.Prep(app, self.cfg_dir, FakeHttpError)
+        body = dict(op='hint', machine='work', folder='folder')
+        with mock.patch.object(sb, 'project_prep_plan', side_effect=AssertionError):
+            self.assertEqual(service.post(body)['hint'], 'Missing keys on work: SB_HINT_KEY')
+            for empty in (' # pending', '"" # pending', "'' # pending"):
+                (d / '.env').write_text('SB_HINT_KEY=' + empty)
+                self.assertEqual(service.post(body)['hint'], 'Missing keys on work: SB_HINT_KEY')
+            (d / '.env').write_text('SB_HINT_KEY=local')
+            self.assertEqual(service.post(body)['hint'], '')
+
+    def test_empty_key_and_unknown_sign_in(self):
+        d = self._proj('keys')
+        (d / '.env.example').write_text('SB_EMPTY_KEY=example')
+        (d / '.env').write_text('SB_EMPTY_KEY=""')
+        self.assertEqual(sb.project_prep_plan(dict(folder='keys'))['missing_keys'], ['SB_EMPTY_KEY'])
+        with mock.patch.object(sb, 'all_accounts', return_value=[dict(id='work')]), \
+                mock.patch.object(sb, 'signed_in_now', return_value=None):
+            with self.assertRaisesRegex(sb.RpcError, 'confirm sign-in'):
+                sb.project_prep_names(dict(keys=[], need_accounts=['work']))
+
+    def test_recreating_an_environment_invalidates_the_pip_only_stamp(self):
+        root = self._proj('recreate')
+        (root / 'requirements.txt').touch()
+        req = dict(folder='recreate')
+        first = sb.project_prep_plan(req)
+        pip = root / sb._prep_venv_pip()
+        pip.parent.mkdir(parents=True)
+        pip.touch()
+        installed = sb.project_prep_plan(req)
+        for plan in (first, installed):
+            sb._prep_stamp_write(plan['local_hash'], root, [s['command'] for s in plan['steps']], 1000)
+        shutil.rmtree(root / '.venv')
+        self.assertFalse(sb.project_prep_plan(req)['ready'])
+
+        def create_then_fail(argv, **kw):
+            if 'venv' in argv:
+                pip.parent.mkdir(parents=True)
+                pip.touch()
+                return SimpleNamespace(returncode=0, stdout='', stderr='')
+            return SimpleNamespace(returncode=1, stdout='', stderr='')
+
+        with mock.patch.object(sb.subprocess, 'run', side_effect=create_then_fail):
+            out = sb.project_prep_run(dict(req, plan_hash=first['plan_hash'],
+                                           approved_commands=[s['command'] for s in first['steps']]))
+        self.assertFalse(out['ok'])
+        retry = sb.project_prep_plan(req)
+        self.assertFalse(retry['ready'])
+        with mock.patch.object(sb.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout='', stderr='')):
+            out = sb.project_prep_run(dict(req, plan_hash=retry['plan_hash'],
+                                           approved_commands=[s['command'] for s in retry['steps']]))
+        self.assertTrue(out['ready'])
+        self.assertTrue(sb.project_prep_plan(req)['ready'])
+
+    def test_created_venv_does_not_trigger_another_install(self):
+        d = self._proj('python')
+        (d / 'requirements.txt').touch()
+        plan = sb.project_prep_plan(dict(folder='python'))
+        pip = d / sb._prep_venv_pip()
+        pip.parent.mkdir(parents=True)
+        pip.touch()
+        sb._prep_stamp_write(plan['local_hash'], d, [s['command'] for s in plan['steps']], 1000)
+        self.assertTrue(sb.project_prep_plan(dict(folder='python'))['ready'])
+        rerun = sb.project_prep_plan(dict(folder='python'))
+        failure = SimpleNamespace(returncode=1, stdout='', stderr='')
+        with mock.patch.object(sb.subprocess, 'run', return_value=failure):
+            self.assertFalse(sb.project_prep_run(dict(folder='python', plan_hash=rerun['plan_hash'],
+                             approved_commands=[s['command'] for s in rerun['steps']]))['ok'])
+        self.assertFalse(sb.project_prep_plan(dict(folder='python'))['ready'])
+        sb._prep_stamp_write(plan['local_hash'], d, [s['command'] for s in plan['steps']], 1000)
+        (d / 'requirements.txt').write_text('changed')
+        self.assertFalse(sb.project_prep_plan(dict(folder='python'))['ready'])
 
     def test_server_enforces_person_origin_and_explicit_approval(self):
         d = self._proj('srv-proj')
@@ -441,6 +567,16 @@ class ProjectPrepTests(unittest.TestCase):
         again = srv.get({'machine': ['studio'], 'folder': ['srv-proj']})
         self.assertTrue(again['ready'])
         self.assertFalse(again['needs_approval'])
+        older = dict(ok=True, plan_hash=plan['plan_hash'], missing_tools=['pip'])
+        with mock.patch.object(app, '_call', return_value=older):
+            self.assertFalse(srv.get({'machine': ['studio'], 'folder': ['srv-proj']})['ready'])
+        with mock.patch.object(srv, '_call_raw', side_effect=FakeHttpError(502, 'Connection lost')):
+            with self.assertRaises(FakeHttpError):
+                srv.run(dict(machine='studio', folder='srv-proj', approved=True, plan_hash=plan['plan_hash'],
+                             approved_commands=[s['command'] for s in plan['steps']]))
+        restarted = prep_mod.Prep(app, self.cfg_dir, FakeHttpError)
+        with mock.patch.object(app, '_call', return_value=dict(ok=True, plan_hash=plan['plan_hash'])):
+            self.assertFalse(restarted.get({'machine': ['studio'], 'folder': ['srv-proj']})['ready'])
         # A restored checkout may have the same files but no installed dependencies.
         (self.sb_home / 'prep' / (plan['plan_hash'] + '.json')).unlink()
         self.assertFalse(srv.get({'machine': ['studio'], 'folder': ['srv-proj']})['ready'])
@@ -488,6 +624,18 @@ class ProjectPrepTests(unittest.TestCase):
         self.assertEqual(old.exception.code, 409)
         self.assertFalse(seen_calls)
         state['laptop']['features'].append('prep_copy')
+
+        # An older destination can still benefit from a fresh source check.
+        state['studio']['features'].append('prep_names')
+        with mock.patch.object(app.feat.workspace, 'transfer') as transfer:
+            with self.assertRaises(FakeHttpError) as changed:
+                srv.post({'op': 'run', 'machine': 'laptop', 'folder': 'web', 'approved': True,
+                          'plan_hash': 'a' * 64, 'approved_commands': [['npm', 'ci']],
+                          'copy_from': {'machine': 'studio', 'folder': 'web'}}, origin='desktop')
+            self.assertEqual(changed.exception.code, 409)
+            transfer.assert_not_called()
+        self.assertEqual(seen_calls.pop()[1]['verb'], 'project_prep_plan')
+        state['studio']['features'].remove('prep_names')
 
         # With explicit approval, copies snapshot and prepares inside snap folder
         out = srv.post({

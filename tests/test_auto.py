@@ -529,6 +529,56 @@ class Ask(unittest.TestCase):
     def setUp(self):
         self.sb = fresh_sb(tempfile.mkdtemp())
 
+    def test_voice_lookup_only_uses_a_confirmed_plan(self):
+        sb = self.sb
+        tag = 'a' * 32
+        with mock.patch.object(sb, 'account_status_ask') as status, \
+                mock.patch.object(sb, 'run_claude_opus', return_value='answer') as run, \
+                mock.patch.object(sb, 'claude_env', return_value={}) as env, sb.as_account(sb.ACCOUNT_DEFAULT):
+            for unavailable in (None, dict(signed_in=False), dict(signed_in=True, method='api_key')):
+                status.return_value = unavailable
+                with self.assertRaises(sb.RpcError):
+                    sb.ask_board('question', 'system', tag)
+            status.return_value = dict(signed_in=True, method='claude.ai')
+            env.return_value = {'ANTHROPIC_BASE_URL': 'custom'}
+            with self.assertRaises(sb.RpcError):
+                sb.ask_board('question', 'system', tag)
+            env.return_value = {}
+            sb.voice_lookup(dict(id=tag, cancel=True), 1)
+            with self.assertRaises(sb.RpcError):
+                sb.ask_board('question', 'system', tag)
+            run.assert_not_called()
+            self.assertEqual(sb.ask_board('question', 'system', tag), 'answer')
+            self.assertEqual(run.call_args.kwargs['model'], 'haiku')
+            self.assertTrue(callable(run.call_args.kwargs['cancelled']))
+
+    def test_voice_lookup_uses_a_distinct_launcher_queue(self):
+        sb = self.sb
+        sb.launcher_status = lambda now: {'alive': True}
+        marker = 'b' * 32
+        def respond(_):
+            question, = sb._asks_dir().glob('*.voice')
+            self.assertEqual(sb._jget(question)['lookup'], marker)
+            sb._jput(question.with_suffix('.result.json'), dict(ok=True, text='answer'))
+        result = sb.rpc_ask(dict(prompt='question', system='guide'), time.time(), sleep=respond,
+                            mac=True, lookup=marker)
+        self.assertEqual(result['text'], 'answer')
+        self.assertFalse(list(sb._asks_dir().glob('*.voice')))
+
+    def test_voice_launcher_errors_do_not_echo_the_question(self):
+        sb = self.sb
+        sb.launcher_status = lambda now: {'alive': True}
+        stop = threading.Event()
+        with mock.patch.object(sb, 'ask_board', side_effect=RuntimeError('private question')):
+            worker = threading.Thread(target=sb.ask_worker, args=(stop,), daemon=True)
+            worker.start()
+            try:
+                with self.assertRaisesRegex(sb.RpcError, '^The board helper could not answer[.]$'):
+                    sb.rpc_ask({'prompt': 'private question', 'system': 's'}, time.time(), mac=True, lookup='c'*32)
+            finally:
+                stop.set()
+                worker.join(2)
+
     def test_pc_answers_inline(self):
         r = self.sb.rpc_ask({'prompt': 'p', 'system': 's'}, 1.0, ask=lambda p, s: f'{p}|{s}', mac=False)
         self.assertEqual(r['text'], 'p|s')

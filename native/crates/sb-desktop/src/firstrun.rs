@@ -150,23 +150,27 @@ impl BoardView {
             .when_some(using, |d, u| {
                 d.child(
                     ui::wrap(format!("Connecting to {u}. You can enter another address."))
-                        .text_size(px(12.5))
+                        .text_size(crate::ui::font(12.5))
                         .text_color(t.faint),
                 )
             })
             .child(self.address_row(c))
-            .when_some(self.server_err.clone(), |d, e| d.child(ui::wrap(e).text_size(px(12.5)).text_color(t.bad)))
+            .when_some(self.server_err.clone(), |d, e| {
+                d.child(ui::wrap(e).text_size(crate::ui::font(12.5)).text_color(t.bad))
+            })
             .when_some(never, |d, u| {
                 let shown = u.strip_prefix("http://").unwrap_or(&u).to_string();
-                d.child(ui::link(&t, "server-forget", format!("Forget {shown}")).text_size(px(12.5)).on_click(
-                    c.cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        let u = u.clone();
-                        this.app.update(cx, |s, cx| {
-                            s.remove_server(&u, cx);
-                            s.refresh(cx);
-                        });
-                    }),
-                ))
+                d.child(
+                    ui::link(&t, "server-forget", format!("Forget {shown}")).text_size(crate::ui::font(12.5)).on_click(
+                        c.cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            let u = u.clone();
+                            this.app.update(cx, |s, cx| {
+                                s.remove_server(&u, cx);
+                                s.refresh(cx);
+                            });
+                        }),
+                    ),
+                )
             })
             .child(
                 div()
@@ -177,17 +181,19 @@ impl BoardView {
                     .gap(px(14.))
                     .child(again)
                     .when(can_join, |d| {
-                        d.child(ui::link(&t, "server-join", "Connect with a code").text_size(px(12.5)).on_click(
-                            c.cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.join_view = true;
-                                this.join_field.update(cx, |f, cx| f.focus(window, cx));
-                                cx.notify();
-                            }),
-                        ))
+                        d.child(
+                            ui::link(&t, "server-join", "Connect with a code")
+                                .text_size(crate::ui::font(12.5))
+                                .on_click(c.cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.join_view = true;
+                                    this.join_field.update(cx, |f, cx| f.focus(window, cx));
+                                    cx.notify();
+                                })),
+                        )
                     })
                     .child(
                         ui::link(&t, "server-guide", "Open the home computer setup guide")
-                            .text_size(px(12.5))
+                            .text_size(crate::ui::font(12.5))
                             .on_click(|_: &ClickEvent, _, cx| crate::state::open_link(cx, &guide())),
                     ),
             );
@@ -234,7 +240,7 @@ impl BoardView {
         let field = div()
             .flex_1()
             .min_w(px(220.))
-            .h(px(44.))
+            .h(crate::ui::font(44.))
             .px(px(14.))
             .flex()
             .items_center()
@@ -242,7 +248,7 @@ impl BoardView {
             .border_1()
             .border_color(if wrong { t.bad } else { t.line2 })
             .bg(t.bg)
-            .text_size(px(16.))
+            .text_size(crate::ui::font(16.))
             .text_color(t.ink)
             .overflow_hidden()
             .when(busy || done, |d| d.opacity(0.7))
@@ -254,7 +260,7 @@ impl BoardView {
             .px(px(20.))
             .min_w(px(JOIN_BTN))
             .justify_center()
-            .text_size(px(14.))
+            .text_size(crate::ui::font(14.))
             .when(busy || done, |d| d.opacity(0.75))
             .when(busy, |d| d.child(crate::setupscene::busy(c.cx, "join-spin", 14., t.on_accent)))
             .when(done, |d| d.child(ui::icon("check", 14., t.on_accent)))
@@ -276,7 +282,7 @@ impl BoardView {
                     .flex()
                     .items_start()
                     .gap(px(8.))
-                    .text_size(px(12.5))
+                    .text_size(crate::ui::font(12.5))
                     .text_color(t.dim)
                     .when(done, |d| d.child(div().pt(px(2.)).child(ui::icon("check", 13., t.warm))))
                     .child(ui::wrap(text).line_height(relative(1.45)))
@@ -287,10 +293,10 @@ impl BoardView {
         let mut buttons = vec![];
         if first {
             let adv_btn = ui::ghost(&t, "join-adv", None, None)
-                .h(px(36.))
+                .h(crate::ui::font(36.))
                 .px(px(10.))
                 .gap(px(5.))
-                .text_size(px(13.))
+                .text_size(crate::ui::font(13.))
                 .role(Role::Button)
                 .aria_label("More ways to connect")
                 .aria_expanded(adv)
@@ -408,7 +414,7 @@ impl BoardView {
                     .gap(px(3.))
                     .child(
                         div()
-                            .text_size(px(13.5))
+                            .text_size(crate::ui::font(13.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.ink)
                             .child("Connect by address"),
@@ -418,13 +424,15 @@ impl BoardView {
                             "Enter the address of your home computer. Both computers must be on the same network or \
                              connected through Tailscale.",
                         )
-                        .text_size(px(12.5))
+                        .text_size(crate::ui::font(12.5))
                         .line_height(relative(1.45))
                         .text_color(t.dim),
                     ),
             )
             .child(self.address_row(c))
-            .when_some(self.server_err.clone(), |d, e| d.child(ui::wrap(e).text_size(px(12.5)).text_color(t.bad)))
+            .when_some(self.server_err.clone(), |d, e| {
+                d.child(ui::wrap(e).text_size(crate::ui::font(12.5)).text_color(t.bad))
+            })
             .when(!found.is_empty(), |d| d.child(self.server_list(c, &found, None)))
             .child(
                 div()
@@ -444,7 +452,7 @@ impl BoardView {
                     })
                     .child(
                         ui::link(&t, "join-guide", "Setup guide")
-                            .text_size(px(12.5))
+                            .text_size(crate::ui::font(12.5))
                             .on_click(|_: &ClickEvent, _, cx| crate::state::open_link(cx, &guide())),
                     ),
             )
@@ -460,11 +468,11 @@ impl BoardView {
             .flex()
             .flex_col()
             .gap(px(6.))
-            .child(div().text_size(px(12.5)).text_color(t.ink2).child("Home computer's address"))
+            .child(div().text_size(crate::ui::font(12.5)).text_color(t.ink2).child("Home computer's address"))
             .child(
                 div()
                     .w_full()
-                    .h(px(36.))
+                    .h(crate::ui::font(36.))
                     .px(px(12.))
                     .flex()
                     .items_center()
@@ -472,7 +480,7 @@ impl BoardView {
                     .border_1()
                     .border_color(if bad.is_some() { t.bad } else { t.line2 })
                     .bg(t.bg)
-                    .text_size(px(14.))
+                    .text_size(crate::ui::font(14.))
                     .text_color(t.ink)
                     .overflow_hidden()
                     .when(quiet, |d| d.opacity(0.7))
@@ -583,7 +591,7 @@ impl BoardView {
         let field = div()
             .flex_1()
             .min_w(px(200.))
-            .h(px(32.))
+            .h(crate::ui::font(32.))
             .px(px(10.))
             .flex()
             .items_center()
@@ -591,7 +599,7 @@ impl BoardView {
             .border_1()
             .border_color(t.line2)
             .bg(t.bg)
-            .text_size(px(13.))
+            .text_size(crate::ui::font(13.))
             .text_color(t.ink)
             .overflow_hidden()
             .child(div().flex_1().min_w_0().child(gpui_base::Input::new(&self.server_field)));
@@ -670,7 +678,7 @@ impl BoardView {
                 let body =
                     div().w_full().flex().flex_col().gap(px(12.)).child(self.choices(c)).when(self.type_open, |d| {
                         d.child(self.address_row(c)).when_some(self.server_err.clone(), |d, e| {
-                            d.child(ui::wrap(e).text_size(px(12.5)).text_color(t.bad))
+                            d.child(ui::wrap(e).text_size(crate::ui::font(12.5)).text_color(t.bad))
                         })
                     });
                 let guide_btn = side_btn(&t, "find-guide", "Setup guide")
@@ -693,7 +701,7 @@ impl BoardView {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .text_size(px(12.5))
+                    .text_size(crate::ui::font(12.5))
                     .text_color(t.dim)
                     .child(crate::setupscene::busy(c.cx, gpui::ElementId::from(format!("find-spin-{i}")), 14., t.dim))
                     .child("Connecting")
@@ -740,7 +748,7 @@ impl BoardView {
                                 .gap(px(8.))
                                 .child(
                                     ui::line(f.name.clone())
-                                        .text_size(px(13.5))
+                                        .text_size(crate::ui::font(13.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(t.ink),
                                 )
@@ -748,7 +756,9 @@ impl BoardView {
                                     d.child(ui::tag(&t, "This computer"))
                                 }),
                         )
-                        .child(ui::line(f.shown()).font_family(NUM).text_size(px(11.5)).text_color(t.faint)),
+                        .child(
+                            ui::line(f.shown()).font_family(NUM).text_size(crate::ui::font(11.5)).text_color(t.faint),
+                        ),
                 )
                 .child(right)
         });
@@ -767,33 +777,40 @@ impl BoardView {
     fn choices(&self, c: &Ctx) -> AnyElement {
         let t = c.t;
         let os = crate::serversetup::shown_os();
-        let tile =
-            |id: &'static str, ic: &str, title: String, body: &str, primary: bool| {
-                let (hover, press) = (t.hover, t.press);
-                ui::focusable(div().id(id), &t)
-                    .role(Role::Button)
-                    .aria_label(title.clone())
-                    .aria_description(body.to_string())
-                    .flex_1()
-                    .min_w(px(220.))
-                    .p(px(14.))
-                    .rounded(px(ui::R_CARD))
-                    .border_1()
-                    .border_color(if primary { t.accent.alpha(0.55) } else { t.line2 })
-                    .bg(if primary { t.accent.alpha(if t.dark { 0.1 } else { 0.05 }) } else { t.panel })
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover))
-                    .active(move |s| s.bg(press))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(
-                        div().flex().items_center().gap(px(8.)).child(ui::icon(ic, 15., t.accent)).child(
-                            ui::wrap(title).text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink),
-                        ),
-                    )
-                    .child(ui::wrap(body.to_string()).text_size(px(12.)).line_height(relative(1.45)).text_color(t.dim))
-            };
+        let tile = |id: &'static str, ic: &str, title: String, body: &str, primary: bool| {
+            let (hover, press) = (t.hover, t.press);
+            ui::focusable(div().id(id), &t)
+                .role(Role::Button)
+                .aria_label(title.clone())
+                .aria_description(body.to_string())
+                .flex_1()
+                .min_w(px(220.))
+                .p(px(14.))
+                .rounded(px(ui::R_CARD))
+                .border_1()
+                .border_color(if primary { t.accent.alpha(0.55) } else { t.line2 })
+                .bg(if primary { t.accent.alpha(if t.dark { 0.1 } else { 0.05 }) } else { t.panel })
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .active(move |s| s.bg(press))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div().flex().items_center().gap(px(8.)).child(ui::icon(ic, 15., t.accent)).child(
+                        ui::wrap(title)
+                            .text_size(crate::ui::font(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.ink),
+                    ),
+                )
+                .child(
+                    ui::wrap(body.to_string())
+                        .text_size(crate::ui::font(12.))
+                        .line_height(relative(1.45))
+                        .text_color(t.dim),
+                )
+        };
         let here = tile(
             "find-run-here",
             if os == sb_core::hostsetup::Os::Mac { "mac" } else { "desktop" },
@@ -1037,9 +1054,17 @@ fn trouble(t: &Theme, text: &str, fix: Option<&str>) -> AnyElement {
                 .flex()
                 .flex_col()
                 .gap(px(3.))
-                .child(ui::wrap(text.to_string()).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.bad))
+                .child(
+                    ui::wrap(text.to_string())
+                        .text_size(crate::ui::font(12.5))
+                        .line_height(relative(1.45))
+                        .text_color(t.bad),
+                )
                 .children(fix.map(|f| {
-                    ui::wrap(f.to_string()).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.ink2)
+                    ui::wrap(f.to_string())
+                        .text_size(crate::ui::font(12.5))
+                        .line_height(relative(1.45))
+                        .text_color(t.ink2)
                 })),
         )
         .into_any_element()

@@ -1045,50 +1045,51 @@ impl TermTab {
             if o.best {
                 said.push_str(", recommended");
             }
-            buttons =
-                buttons.child(
-                    b.h_auto()
-                        .w_full()
-                        .px(px(14.))
-                        .py(px(10.))
-                        .font_weight(FontWeight::NORMAL)
-                        .role(Role::Button)
-                        .aria_label(said)
-                        .when_some(o.why.clone(), |b, w| b.aria_description(w))
-                        .when_some(self.asleep.main.as_ref().filter(|_| first), |b, f| b.track_focus(f))
-                        .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                            if !this.too_soon(ev) {
-                                this.choose(way, cx)
-                            }
-                        }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap_x(px(8.))
-                                        .text_size(px(13.5))
-                                        .text_color(ink)
-                                        .child(div().font_weight(FontWeight::SEMIBOLD).child(o.label.clone()))
-                                        .when(o.best, |d| {
-                                            d.child(div().text_size(px(12.)).text_color(dim).child("Recommended"))
-                                        }),
-                                )
-                                .children(o.why.clone().map(|w| {
-                                    ui::wrap(w).text_size(px(12.5)).line_height(relative(1.4)).text_color(dim)
-                                })),
-                        )
-                        .when(first && !self.asleep.listed, |b| {
-                            b.child(ui::kbd_in("↵", t.on_accent, t.on_accent.alpha(0.5)))
-                        }),
-                );
+            buttons = buttons.child(
+                b.h_auto()
+                    .w_full()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .font_weight(FontWeight::NORMAL)
+                    .role(Role::Button)
+                    .aria_label(said)
+                    .when_some(o.why.clone(), |b, w| b.aria_description(w))
+                    .when_some(self.asleep.main.as_ref().filter(|_| first), |b, f| b.track_focus(f))
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                        if !this.too_soon(ev) {
+                            this.choose(way, cx)
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_x(px(8.))
+                                    .text_size(crate::ui::font(13.5))
+                                    .text_color(ink)
+                                    .child(div().font_weight(FontWeight::SEMIBOLD).child(o.label.clone()))
+                                    .when(o.best, |d| {
+                                        d.child(
+                                            div().text_size(crate::ui::font(12.)).text_color(dim).child("Recommended"),
+                                        )
+                                    }),
+                            )
+                            .children(o.why.clone().map(|w| {
+                                ui::wrap(w).text_size(crate::ui::font(12.5)).line_height(relative(1.4)).text_color(dim)
+                            })),
+                    )
+                    .when(first && !self.asleep.listed, |b| {
+                        b.child(ui::kbd_in("↵", t.on_accent, t.on_accent.alpha(0.5)))
+                    }),
+            );
         }
         let say = [Some(c.title.clone()), ask.clone(), c.why.clone()].into_iter().flatten().collect::<Vec<_>>();
         self.sheet(t, &c.title, say.join(" "), cx)
@@ -1152,7 +1153,7 @@ impl TermTab {
                     .child(
                         ui::wrap(title.to_string())
                             .flex_1()
-                            .text_size(px(16.))
+                            .text_size(crate::ui::font(16.))
                             .font_weight(FontWeight::BOLD)
                             .text_color(t.ink),
                     )
@@ -1176,7 +1177,7 @@ fn unsettled(u: &Unsent) -> (&'static str, String) {
 }
 
 fn body(t: &Theme, text: String) -> gpui::Div {
-    ui::wrap(text).text_size(px(13.)).line_height(relative(1.5)).text_color(t.dim)
+    ui::wrap(text).text_size(crate::ui::font(13.)).line_height(relative(1.5)).text_color(t.dim)
 }
 
 /// The one calm line while it starts.
@@ -1193,7 +1194,7 @@ fn going(t: &Theme, line: &'static str) -> AnyElement {
                 .id("asleep-going")
                 .role(Role::Group)
                 .aria_label(line)
-                .h(px(36.))
+                .h(crate::ui::font(36.))
                 .px(px(14.))
                 .flex()
                 .items_center()
@@ -1203,7 +1204,7 @@ fn going(t: &Theme, line: &'static str) -> AnyElement {
                 .border_color(t.line2)
                 .bg(t.panel2)
                 .shadow(t.drop())
-                .text_size(px(13.))
+                .text_size(crate::ui::font(13.))
                 .text_color(t.ink2)
                 .child(ui::spinner("asleep-spin", 14., t.accent))
                 .child(line),

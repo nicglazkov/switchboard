@@ -7,17 +7,17 @@ use gpui::{
     AnyElement, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, prelude::*, px, relative,
 };
-use sb_core::shared_files::{ApiSharedDiff, ApiSharedFile, ApiSharedFiles};
+use sb_core::shared_files::{ApiSharedApply, ApiSharedDiff, ApiSharedFile, ApiSharedFiles};
 use std::collections::HashMap;
 
 use super::SettingsView;
 use crate::theme::{NUM, Theme};
 use crate::ui;
 
-const INTRO: &str = "Share your own instructions, rules and saved agents across computers. Hooks, sign-in files, \
+const INTRO: &str = "Share your own instructions, skills, preferences, rules and saved agents across computers. Hooks, sign-in files, \
     tokens, permission settings and files that look like they hold a key are never touched. Nothing is written \
     until you preview the difference and click Apply. Keep local excludes a computer from this desktop's sync list. \
-    For local additions, put <!-- switchboard:local --> on a new line after the last synced text, then add your notes.";
+    For local notes in Markdown files, put <!-- switchboard:local --> on a new line after the last synced text, then add your notes.";
 
 #[derive(Default)]
 pub(super) struct Pane {
@@ -25,6 +25,7 @@ pub(super) struct Pane {
     ticket: u64,
     pub data: Option<Result<ApiSharedFiles, String>>,
     pub loading: bool,
+    pub setup: Option<String>,
     /// Chosen source computer per file id (overrides default while previewing).
     pub source_pick: HashMap<String, String>,
     /// Loaded diff preview for one file id.
@@ -38,6 +39,18 @@ pub(super) struct Pane {
 
 type LocalCopies = std::collections::BTreeSet<(String, String, String)>;
 
+fn setup_matches(diff: &ApiSharedDiff, id: &str, source: &str, target: &str) -> bool {
+    diff.ok
+        && diff.skipped_offline.is_empty()
+        && diff.id == id
+        && diff.source == source
+        && source != target
+        && !diff.source_sha256.is_empty()
+        && diff.diffs.len() == 1
+        && diff.diffs[0].machine == target
+        && diff.diffs[0].target_exists == diff.diffs[0].target_sha256.is_some()
+}
+
 fn selected(diff: &ApiSharedDiff, home: &str, local: &LocalCopies) -> ApiSharedDiff {
     let mut chosen = diff.clone();
     chosen.diffs.retain(|d| {
@@ -48,6 +61,27 @@ fn selected(diff: &ApiSharedDiff, home: &str, local: &LocalCopies) -> ApiSharedD
             && !local.contains(&(home.to_owned(), diff.id.clone(), d.machine.clone()))
     });
     chosen
+}
+
+fn confirms_apply(reply: &ApiSharedApply, id: &str, expected: &HashMap<String, Option<String>>) -> bool {
+    let mut remaining = expected.clone();
+    let mut reported = reply
+        .written
+        .iter()
+        .chain(&reply.unchanged)
+        .chain(reply.refused.iter().chain(&reply.offline).map(|issue| &issue.machine));
+    reply.ok && reply.id == id && reported.all(|m| remaining.remove(m).is_some()) && remaining.is_empty()
+}
+
+#[test]
+fn each_destination_needs_one_result() {
+    let expected = HashMap::from([("a".into(), None), ("b".into(), None)]);
+    let mut reply = ApiSharedApply { ok: true, id: "rules".into(), written: vec!["a".into()], ..Default::default() };
+    assert!(!confirms_apply(&reply, "rules", &expected));
+    reply.unchanged.push("b".into());
+    assert!(confirms_apply(&reply, "rules", &expected));
+    reply.written.push("b".into());
+    assert!(!confirms_apply(&reply, "rules", &expected));
 }
 
 fn copy_status(c: &sb_core::shared_files::ApiSharedCopy, picked: bool) -> &'static str {
@@ -94,10 +128,17 @@ impl SettingsView {
     }
 
     pub(super) fn shared_load(&mut self, cx: &mut Context<Self>) {
-        if self.shared.loading {
+        if self.shared.busy.is_some() || (self.shared.loading && self.shared.setup.is_none()) {
             return;
         }
         self.shared.invalidate();
+        let ticket = self.shared.ticket;
+        let setup = self.shared.setup.take();
+        if setup.is_some() || self.shared.home != self.app.read(cx).chat_home() {
+            self.shared.notice = None;
+        }
+        let local = self.app.read(cx).settings.local_copies.clone();
+        self.shared.data = None;
         let home = self.app.read(cx).chat_home();
         if home != self.shared.home {
             self.shared.source_pick.clear();
@@ -107,10 +148,70 @@ impl SettingsView {
         self.shared.reviewed.clear();
         self.shared.loading = true;
         let core = self.app.read(cx).core.clone();
+        let scope = self.shared.home.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx.background_executor().spawn(async move { core.shared_files() }).await;
+            let (res, previews, notes) = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut res = core.shared_files();
+                    let mut previews = std::collections::BTreeMap::new();
+                    let mut notes = Vec::new();
+                    if let (Some(target), Ok(data)) = (setup, &mut res) {
+                        data.attention.retain(|machine, _| machine == &target);
+                        let label = data
+                            .machines
+                            .iter()
+                            .find(|m| m.name == target)
+                            .map(|m| m.label.as_str())
+                            .unwrap_or(&target);
+                        notes.push(format!("Preview for {label}"));
+                        notes.push("Shared setup. Check the differences below before applying.".to_string());
+                        for file in data.files.iter().filter(|f| f.is_shared()) {
+                            if local.contains(&(scope.clone(), file.id.clone(), target.clone())) {
+                                notes.push(format!("{}: kept local.", file.path_shown));
+                                continue;
+                            }
+                            let Some(source) = &file.source else {
+                                notes.push(format!("{}: choose an original.", file.path_shown));
+                                continue;
+                            };
+                            if source == &target {
+                                continue;
+                            }
+                            match core.shared_diff_for(&file.id, source, &target) {
+                                Ok(diff) if setup_matches(&diff, &file.id, source, &target) => {
+                                    let row = &diff.diffs[0];
+                                    if row.refused.is_some() || row.changed_since_share {
+                                        notes.push(format!(
+                                            "{}: protected or changed here. Compare separately.",
+                                            file.path_shown
+                                        ));
+                                    } else if row.changed {
+                                        previews.insert(file.id.clone(), diff);
+                                    }
+                                }
+                                _ => notes.push(format!("{}: couldn't check both computers.", file.path_shown)),
+                            }
+                        }
+                        if previews.is_empty() {
+                            notes.push("No changes ready to copy.".into());
+                        }
+                    }
+                    (res, previews, notes)
+                })
+                .await;
             let _ = this.update(cx, |v, cx| {
+                if v.shared.ticket != ticket {
+                    return;
+                }
                 v.shared.loading = false;
+                if v.shared.home != v.app.read(cx).chat_home() {
+                    return;
+                }
+                if !notes.is_empty() {
+                    v.shared.notice = Some((notes.join("\n"), false));
+                }
+                v.shared.reviewed = previews;
                 v.shared.data = Some(res.map_err(|e| e.to_string()));
                 cx.notify();
             });
@@ -200,34 +301,37 @@ impl SettingsView {
         let core = self.app.read(cx).core.clone();
         self.shared.busy = Some("batch".into());
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut written = 0;
-                    let mut skipped = 0;
-                    for (id, diff) in edits {
-                        let expected = diff
-                            .diffs
-                            .iter()
-                            .filter(|d| d.changed && !d.changed_since_share && d.refused.is_none())
-                            .map(|d| (d.machine.clone(), d.target_sha256.clone()))
-                            .collect();
-                        match core.shared_file_apply(&id, &diff.source, &diff.source_sha256, &expected) {
-                            Ok(r) => {
-                                written += r.written.len();
-                                skipped += r.refused.len() + r.offline.len();
-                            }
-                            Err(_) => {
-                                return (format!("Could not confirm {id}. Stopped here. Check the copies."), true);
-                            }
-                        }
-                    }
-                    (
-                        format!("Updated {written} copies. Skipped {skipped}. Backups are available per file."),
-                        skipped > 0,
-                    )
-                })
-                .await;
+            let mut written = 0;
+            let mut notes = Vec::new();
+            let total = edits.len();
+            for (index, (id, diff)) in edits.into_iter().enumerate() {
+                if !this.update(cx, |v, cx| v.shared.home == v.app.read(cx).chat_home()).unwrap_or(false) {
+                    break;
+                }
+                let core = core.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let expected =
+                            diff.diffs.iter().map(|d| (d.machine.clone(), d.target_sha256.clone())).collect();
+                        core.shared_file_apply(&diff.id, &diff.source, &diff.source_sha256, &expected)
+                            .ok()
+                            .filter(|r| confirms_apply(r, &diff.id, &expected))
+                    })
+                    .await;
+                let Some(reply) = result else {
+                    let left = total - index - 1;
+                    notes.push(format!("Could not confirm {id}. Stopped here. Files not attempted: {left}."));
+                    break;
+                };
+                written += reply.written.len();
+                for issue in reply.refused.iter().chain(&reply.offline) {
+                    notes.push(format!("{id} on {}: {}", issue.label, issue.reason));
+                }
+            }
+            let warning = !notes.is_empty();
+            notes.insert(0, format!("Confirmed updates: {written}. Each updated copy has a backup."));
+            let result = (notes.join("\n"), warning);
             let _ = this.update(cx, |v, cx| {
                 v.shared.busy = None;
                 v.shared.notice = Some(result);
@@ -262,12 +366,15 @@ impl SettingsView {
             let (id2, src2) = (id.clone(), source.clone());
             let res = cx
                 .background_executor()
-                .spawn(async move { core.shared_file_apply(&id2, &src2, &source_sha256, &expected) })
+                .spawn(async move {
+                    let reply = core.shared_file_apply(&id2, &src2, &source_sha256, &expected);
+                    (reply, expected)
+                })
                 .await;
             let _ = this.update(cx, |v, cx| {
                 v.shared.busy = None;
-                match res {
-                    Ok(r) => {
+                match res.0 {
+                    Ok(r) if confirms_apply(&r, &id, &res.1) => {
                         v.shared.diff = None;
                         let n = r.written.len();
                         let skipped = r.refused.len() + r.offline.len();
@@ -281,6 +388,11 @@ impl SettingsView {
                         };
                         v.shared.notice = Some((msg, skipped > 0));
                         v.shared_load(cx);
+                    }
+                    Ok(_) => {
+                        v.shared.diff = None;
+                        v.shared.notice =
+                            Some(("Could not confirm all copies. Refresh to see what changed.".into(), true));
                     }
                     Err(e) => v.shared.notice = Some((e.to_string(), true)),
                 }
@@ -374,7 +486,7 @@ impl SettingsView {
                 .border_1()
                 .border_color(if picked { t.accent } else { t.line })
                 .bg(if picked { t.accent.alpha(0.12) } else { t.bg })
-                .text_size(px(11.5))
+                .text_size(crate::ui::font(11.5))
                 .text_color(if c.refused.is_some() {
                     t.bad
                 } else if picked {
@@ -427,7 +539,7 @@ impl SettingsView {
                 .p(px(10.))
                 .rounded(px(ui::R_CTRL))
                 .bg(t.bad.alpha(0.08))
-                .text_size(px(12.))
+                .text_size(crate::ui::font(12.))
                 .text_color(t.bad)
                 .child(ui::wrap(e.clone()))
                 .into_any_element(),
@@ -468,12 +580,15 @@ impl SettingsView {
                     }
                     if let Some(why) = &td.refused {
                         rows = rows.child(
-                            div().text_size(px(12.)).text_color(t.bad).child(format!("{}: skipped ({why})", td.label)),
+                            div()
+                                .text_size(crate::ui::font(12.))
+                                .text_color(t.bad)
+                                .child(format!("{}: skipped ({why})", td.label)),
                         );
                     } else if !td.changed {
                         rows = rows.child(
                             div()
-                                .text_size(px(12.))
+                                .text_size(crate::ui::font(12.))
                                 .text_color(t.dim)
                                 .child(format!("{}: already matches {}", td.label, d.source_label)),
                         );
@@ -489,8 +604,11 @@ impl SettingsView {
                                 .flex_col()
                                 .gap(px(4.))
                                 .child(
-                                    div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.ink).child(
-                                        format!(
+                                    div()
+                                        .text_size(crate::ui::font(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.ink)
+                                        .child(format!(
                                             "{} ({})",
                                             td.label,
                                             if keep {
@@ -502,8 +620,7 @@ impl SettingsView {
                                             } else {
                                                 "will create"
                                             }
-                                        ),
-                                    ),
+                                        )),
                                 )
                                 .child(
                                     div()
@@ -511,7 +628,7 @@ impl SettingsView {
                                         .rounded(px(ui::R_CTRL))
                                         .bg(t.bg2)
                                         .font_family(NUM)
-                                        .text_size(px(11.))
+                                        .text_size(crate::ui::font(11.))
                                         .line_height(relative(1.4))
                                         .text_color(t.ink2)
                                         .child(ui::wrap(shown)),
@@ -522,7 +639,7 @@ impl SettingsView {
                 for sk in &d.skipped_offline {
                     rows = rows.child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(crate::ui::font(11.5))
                             .text_color(t.faint)
                             .child(format!("{}: {} (not changed)", sk.label, sk.reason)),
                     );
@@ -567,7 +684,10 @@ impl SettingsView {
                     .flex_col()
                     .gap(px(6.))
                     .child(
-                        div().text_size(px(12.)).text_color(t.dim).child(format!("Preview from {}:", d.source_label)),
+                        div()
+                            .text_size(crate::ui::font(12.))
+                            .text_color(t.dim)
+                            .child(format!("Preview from {}:", d.source_label)),
                     )
                     .child(rows)
                     .child(bar)
@@ -600,7 +720,7 @@ impl SettingsView {
                             .child(
                                 ui::line(f.path_shown.clone())
                                     .font_family(NUM)
-                                    .text_size(px(12.5))
+                                    .text_size(crate::ui::font(12.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(t.ink),
                             )
@@ -611,7 +731,7 @@ impl SettingsView {
             .child(chips)
             .children(f.refused.iter().map(|r| {
                 div()
-                    .text_size(px(12.))
+                    .text_size(crate::ui::font(12.))
                     .text_color(t.bad)
                     .child(ui::wrap(format!("Refused on {}: {}", r.label, r.reason)))
             }))
@@ -633,11 +753,17 @@ impl SettingsView {
                     .flex_col()
                     .gap(px(4.))
                     .child(
-                        div().text_size(px(20.)).font_weight(FontWeight::BOLD).text_color(t.ink).child("Shared files"),
+                        div()
+                            .text_size(crate::ui::font(20.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(t.ink)
+                            .child("Shared files"),
                     )
                     .flex_1()
                     .min_w_0()
-                    .child(ui::wrap(INTRO).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.dim)),
+                    .child(
+                        ui::wrap(INTRO).text_size(crate::ui::font(12.5)).line_height(relative(1.45)).text_color(t.dim),
+                    ),
             )
             .child(
                 ui::line_btn(t, "sf-refresh", 30.)
@@ -651,59 +777,82 @@ impl SettingsView {
                 .p(px(10.))
                 .rounded(px(ui::R_CTRL))
                 .bg(if *bad { t.bad.alpha(0.09) } else { t.accent.alpha(0.09) })
-                .text_size(px(12.5))
+                .text_size(crate::ui::font(12.5))
                 .text_color(if *bad { t.bad } else { t.ink })
                 .child(ui::wrap(msg.clone()))
         });
 
-        let body: AnyElement = match &self.shared.data {
-            None => div().text_size(px(13.)).text_color(t.dim).child("Checking your computers...").into_any_element(),
-            Some(Err(e)) => div()
-                .text_size(px(13.))
-                .text_color(t.bad)
-                .child(ui::wrap(format!("Couldn't load shared files: {e}")))
-                .into_any_element(),
-            Some(Ok(data)) => {
-                let mut list = div().flex().flex_col().gap(px(10.));
-                if !self.shared.reviewed.is_empty() {
-                    for diff in self.shared.reviewed.values() {
-                        let names = diff
-                            .diffs
-                            .iter()
-                            .filter(|d| d.changed && !d.changed_since_share && d.refused.is_none())
-                            .map(|d| d.label.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ");
+        let body: AnyElement =
+            match &self.shared.data {
+                None => div()
+                    .text_size(crate::ui::font(13.))
+                    .text_color(t.dim)
+                    .child("Checking your computers...")
+                    .into_any_element(),
+                Some(Err(e)) => div()
+                    .text_size(crate::ui::font(13.))
+                    .text_color(t.bad)
+                    .child(ui::wrap(format!("Couldn't load shared files: {e}")))
+                    .into_any_element(),
+                Some(Ok(data)) => {
+                    let mut list = div().flex().flex_col().gap(px(10.));
+                    for line in data.attention.values().flatten() {
+                        list = list.child(ui::wrap(line.clone()));
+                    }
+                    list = list.child(
+                        ui::line_btn(t, "sf-library", 28.)
+                            .child("Open Library for tools and versions")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.go(super::Section::Library, cx))),
+                    );
+                    if !self.shared.reviewed.is_empty() {
+                        for diff in self.shared.reviewed.values() {
+                            let names = diff
+                                .diffs
+                                .iter()
+                                .filter(|d| d.changed && !d.changed_since_share && d.refused.is_none())
+                                .map(|d| d.label.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            list = list
+                                .child(ui::wrap(format!("{} from {} → {names}", diff.path_shown, diff.source_label)));
+                            for change in &diff.diffs {
+                                list = list.child(ui::wrap(change.diff.clone()).font_family(NUM));
+                            }
+                            let id = diff.id.clone();
+                            list = list.child(
+                                ui::line_btn(t, SharedString::from(format!("setup-remove-{id}")), 28.)
+                                    .child("Remove from review")
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.shared.reviewed.remove(&id);
+                                        cx.notify();
+                                    })),
+                            );
+                        }
+                        list = list.child(
+                            ui::primary_btn(t, "sf-batch", 30.)
+                                .child("Apply all reviewed changes with backups")
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.apply_reviewed(cx))),
+                        );
+                        list = list.child(ui::line_btn(t, "sf-reset-reviewed", 28.).child("Clear review").on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.shared.reviewed.clear();
+                                cx.notify();
+                            }),
+                        ));
+                    }
+                    if data.files.is_empty() {
                         list =
-                            list.child(ui::wrap(format!("{} from {} → {names}", diff.path_shown, diff.source_label)));
+                            list.child(div().text_size(crate::ui::font(13.)).text_color(t.dim).child(
+                                "No instruction, rule or saved agent files found on your online computers yet.",
+                            ));
+                    } else {
+                        for f in &data.files {
+                            list = list.child(self.shared_card(t, f, cx));
+                        }
                     }
-                    list = list.child(
-                        ui::primary_btn(t, "sf-batch", 30.)
-                            .child("Apply all reviewed changes with backups")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.apply_reviewed(cx))),
-                    );
-                    list = list.child(ui::line_btn(t, "sf-reset-reviewed", 28.).child("Clear review").on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.shared.reviewed.clear();
-                            cx.notify();
-                        }),
-                    ));
+                    list.into_any_element()
                 }
-                if data.files.is_empty() {
-                    list = list.child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(t.dim)
-                            .child("No instruction, rule or saved agent files found on your online computers yet."),
-                    );
-                } else {
-                    for f in &data.files {
-                        list = list.child(self.shared_card(t, f, cx));
-                    }
-                }
-                list.into_any_element()
-            }
-        };
+            };
 
         div().flex().flex_col().gap(px(14.)).child(header).children(notice).child(body).into_any_element()
     }
@@ -733,4 +882,30 @@ fn sync_selection_is_scoped_and_never_includes_conflicts() {
     pane.invalidate();
     assert_ne!(pane.ticket, old);
     assert!(pane.diff.is_none());
+}
+
+#[test]
+fn setup_checks_the_exact_original_and_only_the_chosen_computer() {
+    let mut diff = ApiSharedDiff {
+        ok: true,
+        id: "codex:preferences".into(),
+        source: "personal".into(),
+        source_sha256: "hash".into(),
+        diffs: vec![sb_core::shared_files::ApiSharedTargetDiff {
+            machine: "work".into(),
+            changed: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let matches = |d: &ApiSharedDiff| setup_matches(d, "codex:preferences", "personal", "work");
+    assert!(matches(&diff));
+    diff.diffs[0].target_exists = true;
+    assert!(!matches(&diff));
+    diff.diffs[0].target_exists = false;
+    diff.diffs.push(Default::default());
+    assert!(!matches(&diff));
+    diff.diffs.pop();
+    diff.source = "other".into();
+    assert!(!matches(&diff));
 }

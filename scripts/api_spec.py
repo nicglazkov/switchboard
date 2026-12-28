@@ -132,13 +132,15 @@ def _probe(tmp, http=None):
     def rpc(target, req, timeout):
         name = 'studio' if 'studio' in target else 'laptop'
         v = req['verb']
+        if v == 'project_prep_names':
+            return {'ok': True, 'missing_keys': ['EXAMPLE_KEY']}
         if v == 'list':
             sessions = [{
                 'sid': sid, 'name': 'Fix parser', 'folder': 'switchboard', 'project': 'switchboard',
                 'status': 'idle', 'state': 'idle', 'alive': True, 'agent': 'claude', 'account': 'default',
                 'kind': 'background', 'bg_id': 'b'*12, 'title': 'Fix parser', 'mtime': 1700000000.0, 'active': 1700000000.0, 'ctx': 12000, 'model': 'claude-opus-4-6',
             }] + children if name == 'studio' else []
-            return {'ok': True, 'sessions': sessions, 'os': 'mac', 'features': ['flags', 'places', 'shared_files', 'project_notes', 'transcript', 'answer', 'files', 'compact', 'upload', 'handover', 'relaunch', 'busy', 'subagents', 'root_dirs', 'mcp', 'search', 'caps', 'prep', 'changes', 'pr', 'remote_run', 'chat_evidence', 'library']}
+            return {'ok': True, 'sessions': sessions, 'os': 'mac', 'features': ['flags', 'places', 'shared_files', 'project_notes', 'transcript', 'answer', 'files', 'compact', 'upload', 'handover', 'relaunch', 'busy', 'subagents', 'root_dirs', 'mcp', 'search', 'caps', 'prep', 'prep_names', 'changes', 'pr', 'remote_run', 'chat_evidence', 'library']}
         if v == 'transcript':
             return build_fixtures()['transcript']
         if v == 'library_pack':
@@ -213,10 +215,10 @@ def _probe(tmp, http=None):
                                              sha256=hashlib.sha256(text.encode()).hexdigest(), mtime=1700000000.0)])
         if v == 'sync_file_write':
             copies[name] = req['text']
-            return dict(ok=True, backup_id='example')
+            return dict(ok=True, id=req['id'], backup_id='example')
         if v == 'sync_file_undo':
             copies[name] = None
-            return dict(ok=True)
+            return dict(ok=True, id=req['id'], restored=True)
         if v == 'project_notes':
             return {'ok': True, 'project': req.get('project', ''), 'notes': [dict(agent='claude', name='MEMORY.md',
                         text='Notes from ' + name, mtime=1700000000.0)]}
@@ -412,7 +414,7 @@ def _probe(tmp, http=None):
                  'transcript/<id>/<sid>', 'asks/<id>/<sid>', 'places/<id>', 'folders/<id>', 'files/<id>'):
         path = '/api/' + name.replace('<id>', 'studio').replace('<sid>', sid)
         probes.append(('GET /api/' + name, lambda path=path: app.get(path)))
-    for name in ('groups', 'chrome', 'tabs', 'prefs', 'schedules', 'master/estimate', 'alerts',
+    for name in ('groups', 'chrome', 'tabs', 'prefs', 'schedules', 'master/estimate', 'alerts', 'prep',
                  'pr', 'subchats/decline/clear', 'flags', 'answer', 'interrupt', 'privacy_settings', 'voice', 'shared_files/mode', 'shared_files/diff',
                  'pair', 'pair_device', 'term', 'model_switch', 'chat-evidence', 'refresh', 'setup/options/answer', 'voice_mode', 'updates/later', 'todo/agent', 'todo/send', 'event', 'continue', 'handover',
                  'usage/refresh', 'widget-token', 'devices', 'new', 'subchats', 'message', 'remote_run', 'dispatch',
@@ -497,6 +499,7 @@ EXAMPLES = {
     'voice_mode': dict(CHAT, op='off', id='a'*32),
     'upload': dict(machine='studio', name='example.txt', data='SGk='),
     'job/cancel': dict(job='example'),
+    'prep': dict(op='hint', machine='studio', folder='example'),
     'shared_files/apply': dict(id='claude:CLAUDE.md', source='studio', targets=['laptop'],
                                source_sha256='a'*64, expected=dict(laptop=None)),
     'shared_files/undo': dict(id='claude:CLAUDE.md'),

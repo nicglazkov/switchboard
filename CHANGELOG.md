@@ -3,6 +3,35 @@
 Every user-visible change in each version of Switchboard, newest first. The app shows the same notes in
 About > What's new. Downloads are on the [releases page](https://github.com/nicglazkov/switchboard/releases).
 
+## 0.9.46 (2026-12-28)
+
+### Added
+
+- Quick chat remembers your last choices. Attach files and keep typing while they upload. With Auto, choose which computer gets the files.
+- Ask the board “Where did we fix the login bug?” It checks chat titles and available first and last messages. If it offers two chats, try “No, the other one”.
+- Optional Board helper uses your Claude plan. It can send your question, the last exchange, chat titles, states and up to three short replies to Claude Haiku. It starts off.
+- Preview shared instructions, skill files and selected preferences for one computer. Apply the changes together with backups. Check which programs to install and which keys to add separately.
+- Turn on Save after replies for one chat. If its computer sleeps, you can continue from the last save on another computer. Only mark work Safe to repeat if it can run again.
+- iPhone: Search can open Jobs, Waiting tasks, Activity, Schedules, Connections and Provider setup.
+- iPhone: Compare two report pictures side by side, repair tool paths and see the chats on one computer.
+
+### Changed
+
+- The board groups chats by project by default. You can switch back to computers. Joining or splitting projects changes the list and leaves files in place.
+- One Talk button in the desktop title bar follows the board or the open chat. Waiting tasks explain what they need and when retrying could start a second chat.
+- Desktop setup shows what each undo step keeps. Choose which new devices to disconnect. Removing the desktop app leaves the home server and chats in place.
+- Screen readers can announce setup and waiting task updates. More desktop controls follow your text size.
+- iPhone: Larger buttons are easier to tap. The working indicator turns in place.
+
+### Fixed
+
+- After a move, Switchboard pauses pushes from both copies until you choose one. You can change that choice later. Direct Git pushes can still go through before the original reconnects.
+- An open question stays in Needs you even after a long quiet spell.
+- Narrow desktop windows leave room for the toolbar, Activity button and usage panel.
+- Desktop alerts can reach you while the window is minimized. Quit still stops them.
+- iPhone: Sending three photos just after typing no longer cancels the send. A message and its sending bubble now change together when delivery is confirmed.
+- iPhone: Search no longer counts a live chat twice while loading older matches.
+
 ## 0.9.45 (2026-12-28)
 
 ### Added

@@ -350,7 +350,8 @@ class Projects:
                 got = {}
                 for x in rows:
                     f = self._fold(name, x['folder'])
-                    got[f] = was_live[f] if x.get('unread') and (was_live.get(f) or {}).get('key') else x  # git did not answer this time
+                    # Keep the last identity, but show that Git could not read the folder this time.
+                    got[f] = dict(was_live[f], unread=True) if x.get('unread') and (was_live.get(f) or {}).get('key') else x
                 if r.get('partial') or r.get('cut'):
                     got = {**was_live, **got}
                 elif len(candidates) > len(want):

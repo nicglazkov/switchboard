@@ -1,6 +1,6 @@
 # Platform support
 
-This table describes the 0.9.44 source tree. It does not promise a download or a release date.
+This table describes the 0.9.46 source tree. It does not promise a download or a release date.
 See [The apps](apps.md) for availability. Phone clients control chats running on computers.
 
 **Done** means the main action is implemented. **Partial** means controls or coverage differ.
@@ -14,7 +14,7 @@ Include all five platforms in the pull request's Platform support section for co
 | Chat and Terminal switch | Done | Done | Done | N/A | N/A | Code | Desktop Claude Code and Codex tabs require both controls. Phone apps use separate views. |
 | Independent folder checks | Partial | Partial | Partial | Partial | Planned | Code | Desktop and iPhone run enabled Git checks from Review and pictures. Tests and untracked files are outside the check. |
 | Review imported pictures | Done | Done | Done | Done | Planned | Code | Import PNG files for a job report. Desktop compares side by side. |
-| Quick chat | Done | Done | Done | Partial | Planned | Code | Press Command or Control with Shift and J on desktop. On iPhone use Command with Shift and J. With Auto, choose a computer in Quick chat, then tap Attach files. The retired web app is outside this table. |
+| Quick chat | Done | Done | Done | Partial | Planned | Code | Press Command or Control with Shift and J on desktop. On iPhone use Command with Shift and J. With Auto, desktop asks where to upload after you choose files. On iPhone pick a computer before attaching files. |
 | Board by state | Done | Done | Done | Partial | Partial | Code | Phones group chats in a list. |
 | Chat states | Done | Done | Done | Done | Partial | Code | Android shows fewer agent details. |
 | Chats sent by agents | Done | Done | Done | Done | Done | Code | Expand a group to see its chats. |
@@ -56,10 +56,10 @@ Include all five platforms in the pull request's Platform support section for co
 | Attach a tool | Done | Done | Done | Done | Planned | Code | Availability depends on the chat. |
 | Server notes | Done | Done | Done | Partial | Planned | Code | Phone screens show fewer details. |
 | Shared agent context | Done | Done | Done | Done | Planned | Code | On iPhone open Settings, then Chats and home computer. |
-| Shared files | Done | Done | Done | Done | Planned | Code | Compare instruction files, keep local copies, review batches, and restore backups. |
+| Shared files | Done | Done | Done | Done | Planned | Code | Preview shared instructions, skill files and selected preferences for one computer. Apply reviewed changes with backups. |
 | Context window settings | Done | Done | Done | Done | Planned | Code | On iPhone open Settings, then Chats and home computer. |
 | Idle cleanup | Partial | Partial | Partial | Partial | Partial | Code | On iPhone set idle and leftover command waits in Chats and home computer. |
-| Notifications | Partial | Partial | Partial | Done | Planned | Code | Desktop needs a running app. iPhone needs push setup. |
+| Notifications | Partial | Partial | Partial | Done | Planned | Code | Desktop can minimize on close and keep alerts on until Quit. iPhone needs push setup. |
 | Alert choices | Partial | Partial | Partial | Done | Planned | Code | iPhone offers separate switches. |
 | Widgets | Planned | Planned | Planned | Done | Planned | Code | The widget extension ships with the iPhone app. |
 | Desktop status item | Done | Done | Done | N/A | N/A | Code | Click the tray count to step through chats that need you. Linux needs AppIndicator support. |
@@ -76,18 +76,21 @@ Include all five platforms in the pull request's Platform support section for co
 | Appearance and text size | Done | Done | Done | Done | Partial | Code | Android has fewer themes. |
 | Chrome integration | Done | Done | Done | Done | Planned | Code | iPhone shows Chrome status across computers, sets the default Chrome computer and picks per chat. |
 | Computer use settings | Done | Done | Done | Partial | Planned | Code | On iPhone, choose a supported computer for Claude Code in New chat or open Options in a compatible chat. |
-| Review app removal | Done | Done | Done | N/A | N/A | Code | Check what stays and whether other devices rely on this computer. Windows completes removal through its uninstaller. |
+| Undo desktop setup | Done | Done | Done | N/A | N/A | Code | Undo individual changes or the listed group. Only selected pairings lose access. The home server stays. |
+| Review app removal | Done | Done | Done | N/A | N/A | Code | Supported Mac and Linux installs move the app to the Trash. Use the package manager for packaged Linux installs and the uninstaller on Windows. |
 | App updates | Done | Partial | Done | Planned | Planned | Code | Windows uses an installer. Phone distribution is separate. |
 | Codex details | Done | Done | Done | Done | Partial | Code | The available controls differ from Claude Code. |
 | Silk Compute accounts | Done | Done | Done | Done | Planned | Code | Account setup requires a supported client. |
-| Voice and dictation | Done | Done | Done | Done | Partial | Code | Desktop and iPhone support spoken conversations. Android has dictation. |
+| Voice and dictation | Done | Done | Done | Done | Partial | Code | Desktop and iPhone have Talk on the board and in chats. Desktop uses local speech and offers F6, F7 or F8. Optional Board helper uses Claude Haiku on desktop and iPhone. Android has dictation. |
 | App links | Planned | Planned | Planned | Done | Partial | Code | Phone link handling varies by destination. |
 | Accessibility | Partial | Partial | Partial | Partial | Partial | Code | Full screen reader coverage still needs device checks. |
 | Keyboard shortcuts | Done | Partial | Partial | Partial | Partial | Code | On iPhone use Command with Shift and a bracket to step through Chats and open tabs. Terminal modifiers differ. |
-| Command palette and menus | Done | Done | Done | Partial | Partial | Code | iPhone Search includes actions, projects, computers and settings. Android offers contextual menus. |
+| Command palette and menus | Done | Done | Done | Partial | Partial | Code | iPhone Search includes Jobs, Waiting tasks, Activity, Schedules, Connections and Provider setup when available. Android offers contextual menus. |
 | Sub-chat trees | Done | Done | Done | Done | Partial | Code | Android has fewer management controls. |
-| Schedule a chat | Done | Done | Done | Done | Planned | Code | The server holds the start request. Desktop and iPhone explain when the previous run cannot be checked. |
-| Projects | Done | Done | Done | Done | Planned | Code | Group folders across computers, set preferred Auto copy, split folders and compare notes. Desktop and iPhone show conflicting versions side by side. Choose one to save for the project without changing the original files. |
+| Schedule a chat | Done | Done | Done | Done | Planned | Code | Desktop and iPhone list waiting work and support retry and folder approval. Desktop shows the earliest start when known. |
+| Prepare a project | Done | Done | Done | Done | Planned | Code | Review commands, missing tools, key names and account checks before running setup. |
+| Carry on after sleep | Done | Done | Done | Done | Planned | Code | Save after replies, mark work safe to repeat and choose which copy can push through Switchboard. [Direct Git pushes have limits](features/working-together.md#carry-on-when-a-computer-sleeps). |
+| Projects | Done | Done | Done | Done | Planned | Code | Desktop and iPhone default to projects. Join projects, undo a join, split folders, set the Auto copy and compare notes. Grouping doesn’t save files. Desktop and iPhone show conflicting versions side by side. Choose one to save for the project without changing the original files. |
 | Master jobs | Done | Done | Done | Done | Partial | Code | Desktop and iPhone can estimate and start jobs and show both copies after a merge conflict. Android can open existing jobs, inspect workers, pause, resume and stop. |
 | Connections | Done | Done | Done | Done | Planned | Code | Inspect the route to a paired computer. |
 | Change model and effort | Done | Done | Done | Done | Planned | Code | Only supported choices are offered. |

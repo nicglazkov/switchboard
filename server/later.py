@@ -690,15 +690,19 @@ class Later:
             if not isinstance(want, str) or not want or not machine or machine == 'auto' or machine not in self.app.fleet.machines:
                 return None
             st = self.app.fleet.state.get(machine) or {}
-            if st.get('online') is False or 'start_id' not in (st.get('features') or ()):
+            if 'start_id' not in (st.get('features') or ()):
                 return None
         try:
             r = self.app._call(machine, {'verb': 'job', 'id': want, 'drop': True}, timeout=15)
-        except (self.HttpError, OSError):
-            return None
-        if not isinstance(r, dict):
-            return None
-        state = r.get('state')
+        except self.HttpError as e:
+            if e.code == 400 and str(e) == 'unknown job':
+                return None
+            r = None
+        except OSError:
+            r = None
+        state = r.get('state') if isinstance(r, dict) else None
+        if state not in ('queued', 'running', 'done', 'error'):
+            raise self.HttpError(409, "Couldn't check the earlier start. Reconnect and check the board, or clear this task without retrying.")
         if state in ('queued', 'running'):
             raise self.HttpError(409, f'This chat is already starting on {self.app._label(machine)}. Check the board before trying again.')
         if state == 'done':
@@ -732,13 +736,23 @@ class Later:
         if fn is None:
             raise self.HttpError(400, 'op is cancel, change, move, retry, clear or continue')
         if op == 'retry':
+            self.need()
+            with self.lock:
+                reviewed = dict(self._get(lid))
+                self._retry_target(reviewed)
             checked = self._check_unclear(lid)
             if checked is not None:
                 return checked
             # Schedule before queue, as in _run_status. A retry must occupy its run
             # before another tick can see the next occurrence as free.
+            def retry():
+                current = self._get(lid)
+                if current != reviewed:
+                    raise self.HttpError(409, 'This task changed. Check it before retrying.')
+                return dict(fn(current, body))
+
             with self.schedules.lock:
-                it = self._change(lambda: dict(fn(self._get(lid), body)))
+                it = self._change(retry)
         else:
             it = self._change(lambda: dict(fn(self._get(lid), body)))
         if op in ('cancel', 'retry'):
@@ -806,13 +820,20 @@ class Later:
         self.items.insert(at, it)
         return it
 
-    def _retry(self, it, body):
+    def _retry_target(self, it):
         if it['state'] not in ('failed', 'unclear', 'cancelled'):
             raise self.HttpError(409, "It's already in the queue." if it['state'] in LIVE else 'It has started.')
-        if it['machine'] != 'auto' and it['machine'] not in self.app.fleet.machines:
-            if self.app._fleet_shut or self.app.fleet.closed:
+        name, fleet = it['machine'], self.app.fleet
+        if name == 'auto':
+            return
+        machine = fleet.machines.get(name)
+        if machine is None or (name in getattr(fleet, 'unlinked', ()) and str(machine.get('target') or '').startswith('node:')):
+            if self.app._fleet_shut or fleet.closed:
                 raise self.HttpError(503, "Can't read the full computer list yet. Try again in a moment.")
-            raise self.HttpError(409, 'Its computer was removed from Switchboard.')
+            raise self.HttpError(409, 'This computer is no longer connected. Reconnect it or clear the task. Clearing does not stop work that may have started.')
+
+    def _retry(self, it, body):
+        self._retry_target(it)
         if it.get('chat'):
             if self._of_chat(it['machine'], it['chat']['sid']):
                 raise self.HttpError(409, 'This chat is in the queue already.')

@@ -185,7 +185,10 @@ fn win_bar(t: &Theme, title: &str, maxed: bool) -> impl IntoElement {
                 .window_control_area(A::Drag)
                 .child(ui::mark(t, 16.))
                 .child(
-                    ui::line(title.to_string()).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink2),
+                    ui::line(title.to_string())
+                        .text_size(crate::ui::font(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.ink2),
                 ),
         )
         .child(ui::caption_btn(t, "w-min", "min", A::Min, false))
@@ -224,7 +227,13 @@ pub fn framed(window: &Window, t: &Theme, title: &str, body: impl IntoElement) -
             .border_color(t.rule),
     )
     .child(ui::mark(t, 14.))
-    .child(ui::line(title.to_string()).flex_1().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink2))
+    .child(
+        ui::line(title.to_string())
+            .flex_1()
+            .text_size(crate::ui::font(13.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(t.ink2),
+    )
     .child(buttons(t, maxed));
     div()
         .relative()

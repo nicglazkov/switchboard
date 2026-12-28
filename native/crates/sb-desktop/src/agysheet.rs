@@ -207,7 +207,8 @@ impl NewSheet {
             )));
         }
         let no_sign_in = here.state() == AgyState::SignedOut && !here.may_sign_in();
-        let dim = |text: String| ui::wrap(text).text_size(px(12.)).line_height(relative(1.45)).text_color(t.dim);
+        let dim =
+            |text: String| ui::wrap(text).text_size(crate::ui::font(12.)).line_height(relative(1.45)).text_color(t.dim);
         Some(
             div()
                 .p(px(12.))
@@ -217,11 +218,15 @@ impl NewSheet {
                 .flex()
                 .flex_col()
                 .gap(px(8.))
-                .child(ui::wrap(why).text_size(px(13.)).line_height(relative(1.45)).text_color(t.ink))
+                .child(ui::wrap(why).text_size(crate::ui::font(13.)).line_height(relative(1.45)).text_color(t.ink))
                 .when(no_sign_in, |d| d.child(dim(talk::NO_SIGN_IN.into())))
                 .when_some(command, |d, c| {
                     d.child(dim(format!("This runs on {}, in a terminal you see here:", self.label(cx)))).child(
-                        ui::wrap(c).font_family(NUM).text_size(px(12.)).line_height(relative(1.45)).text_color(t.ink2),
+                        ui::wrap(c)
+                            .font_family(NUM)
+                            .text_size(crate::ui::font(12.))
+                            .line_height(relative(1.45))
+                            .text_color(t.ink2),
                     )
                 })
                 .children(asked.map(|a| dim(a.why)))

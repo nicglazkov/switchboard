@@ -105,9 +105,10 @@ class Server47(unittest.TestCase):
     def test_wake_while_starting(self):
         f = failover.Failover(self.app, self.root, Error)
         f.mem.need()
-        f.data['forks']['f'] = dict(state='starting', orig_machine='m', orig_woke=False)
+        f.data['forks']['f'] = dict(id='f', state='starting', orig_machine='m', orig_label='M', orig_woke=False, warning='')
         f._online = lambda m: True
-        f._round()
+        f._state = lambda m: dict(features=[])  # an older helper, which has no push guard
+        f.reconnect()
         self.assertTrue(f.data['forks']['f']['orig_woke'])
         self.assertEqual(f.data['forks']['f']['state'], 'starting')
         f.mem.dirty = True
@@ -839,7 +840,7 @@ class Server47(unittest.TestCase):
         with mock.patch.object(syncfiles, '_atomic_write_text', side_effect=OSError('full')):
             self.assertTrue(s.apply(body, 'web')['refused'])
             self.app._call.assert_not_called()
-        self.app._call.return_value = dict(backup_id='copy')
+        self.app._call.return_value = dict(id=fid, backup_id='copy', restored=True)
         self.app.fleet.snapshot.return_value = dict(machines=[dict(name='dst', online=True)])
         s._fetch_all = lambda *a, **kw: ({}, {'dst': {fid: dict(sha256=sha)}})
         for op, data, count in [(s.apply, body, 1), (s.undo, dict(id=fid), 0)]:

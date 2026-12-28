@@ -52,6 +52,68 @@ class HelperSyncFilesTest(unittest.TestCase):
         self.sb._codex_user_home = lambda: self.home / '.codex'
         self.sb.paths = lambda: {'state': self.state}
 
+    def test_directory_at_instruction_path_is_not_a_missing_file(self):
+        (self.home / '.claude' / 'CLAUDE.md').mkdir(parents=True)
+        reply = self.sb.rpc_sync_files_list({'id': 'claude:CLAUDE.md'}, 1)
+        row = reply['files'][0]
+        self.assertTrue(row['refused'])
+        self.assertTrue(row['exists'])
+
+    def test_preferences_are_projected_and_undo_restores_exact_local_bytes(self):
+        for agent, filename, original, incoming in (
+            ('claude', 'settings.json', '{"permissions":{"deny":["Read"]},"hooks":{}}', {'effortLevel': 'high'}),
+            ('codex', 'config.toml', 'approval_policy = "never"\r\n[tools]\r\nfoo = true', {'model_verbosity': 'low'}),
+        ):
+            path = self.home / ('.' + agent) / filename
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(original.encode())
+            fid = agent + ':preferences'
+            text = json.dumps(incoming, indent=2) + '\n'
+            req = dict(id=fid, text=text, expected_sha256='')
+            self.assertFalse(self.sb._sync_read_entry(fid)['exists'])
+            write = self.sb.rpc_sync_file_write(req, 1000)
+            self.assertEqual(self.sb._sync_read_entry(fid)['text'], text)
+            self.assertIn('deny' if agent == 'claude' else 'approval_policy', path.read_text())
+            self.sb.rpc_sync_file_undo(dict(id=fid, backup_id=write['backup_id']), 1001)
+            self.assertEqual(path.read_bytes(), original.encode())
+            for field in ('hooks', 'command', 'permissions', 'approval_policy'):
+                with self.assertRaises(self.sb.RpcError):
+                    self.sb.rpc_sync_file_write(dict(req, text=json.dumps({field: 'high'}, indent=2) + '\n'), 1002)
+            self.assertEqual(path.read_bytes(), original.encode())
+
+    def test_settings_keep_local_values_and_undo_leaves_later_edits(self):
+        for agent, filename, original, kept, key in (
+            ('claude', 'settings.json', '{"local": [0.123456789123456789], "effortLevel":"low"}',
+             '"local": [0.123456789123456789]', 'effortLevel'),
+            ('codex', 'config.toml', "\ufeffmodel_verbosity = 'low' # keep\r\n# first\n[tools]\rname = 'local'",
+             "# keep\r\n# first\n[tools]\rname = 'local'", 'model_verbosity'),
+        ):
+            path = self.home / ('.' + agent) / filename
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(original.encode())
+            fid = agent + ':preferences'
+            req = dict(id=fid, text=json.dumps({key: 'high'}, indent=2) + '\n',
+                       expected_sha256=self.sb._sync_read_entry(fid)['sha256'])
+            write = self.sb.rpc_sync_file_write(req, 1000)
+            self.assertIn(kept.encode(), path.read_bytes())
+            self.assertEqual(write['sha256'], self.sb._sync_read_entry(fid)['sha256'])
+            self.assertEqual(write['size'], len(req['text']))
+            edited = path.read_bytes().replace(b'local', b'changed')
+            path.write_bytes(edited)
+            with self.assertRaises(self.sb.RpcError):
+                self.sb.rpc_sync_file_undo(dict(id=fid, backup_id=write['backup_id']), 1001)
+            self.assertEqual(path.read_bytes(), edited)
+
+    def test_private_or_ambiguous_preferences_never_leave_the_helper(self):
+        path = self.home / '.claude' / 'settings.json'
+        path.parent.mkdir(exist_ok=True)
+        for raw in ('{"effortLevel":"high","env":{"WORK_TOKEN":"short"}}',
+                    '{"effortLevel":"low","effortLevel":"high"}', '{"effortLevel":"arbitrary"}'):
+            path.write_text(raw)
+            row = self.sb._sync_read_entry('claude:preferences')
+            self.assertTrue(row['refused'])
+            self.assertIsNone(row['text'])
+
     def test_only_reviewed_skill_markdown_can_travel(self):
         for agent in ('claude', 'codex'):
             folder = self.home / ('.' + agent) / 'skills' / 'review'
@@ -303,6 +365,75 @@ class ServerSharedFilesTest(unittest.TestCase):
             self.assertFalse(files._save_server_backup('sb-123456789abc', 'studio', 'claude:CLAUDE.md', True, 'old'))
         self.assertFalse(list(files.backup_dir.iterdir()))
 
+    def test_setup_keeps_chosen_original_and_lists_only_known_needs(self):
+        for home in self.homes.values():
+            (home / '.claude').mkdir(exist_ok=True)
+            (home / '.claude/CLAUDE.md').write_text('Rules')
+        self.app.post('/api/shared_files/mode', dict(id='claude:CLAUDE.md', mode='shared', source='studio'),
+                      ua='SwitchboardDesktop/1.0')
+        (self.homes['studio'] / '.claude/CLAUDE.md').unlink()
+        self.app.fleet.state['laptop'].update(agents_ok=True, accounts=[
+            dict(id='work', agent='codex', signed_in=False, name='private label'),
+            dict(id='unknown', signed_in=None), dict(id='personal', auth='api_key', has_key=False)])
+        result = self.app.get('/api/shared_files')
+        self.assertEqual(next(f['source'] for f in result['files'] if f['id'] == 'claude:CLAUDE.md'), 'studio')
+        self.assertEqual(result['attention']['laptop'], ['Laptop, codex, work: Sign in', 'Laptop, claude, personal: Add a key'])
+
+    def test_setup_previews_only_safe_settings_and_lists_library_needs(self):
+        from unittest.mock import patch
+        for machine in self.homes:
+            self.app.fleet.state[machine].update(features=['shared_files', 'share_prefs'], agents_ok=True)
+            (self.homes[machine] / '.claude').mkdir(exist_ok=True)
+        original = self.homes['studio'] / '.claude/settings.json'
+        target = self.homes['laptop'] / '.claude/settings.json'
+        original.write_text('{"effortLevel":"high","hooks":{"local":[]}}')
+        target.write_text('{"permissions":{"deny":["Read"]}}')
+        before = target.read_bytes()
+        ua = 'SwitchboardDesktop/1.0'
+        body = dict(id='claude:preferences', source='studio', targets=['laptop'])
+        diff = self.app.post('/api/shared_files/diff', body, ua=ua)
+        self.assertNotIn('hooks', str(diff))
+        self.assertNotIn('permissions', str(diff))
+        self.assertIn('effortLevel', diff['diffs'][0]['diff'])
+        self.assertEqual(target.read_bytes(), before)
+        body.update(source_sha256=diff['source_sha256'], expected={'laptop': None})
+        self.assertEqual(self.app.post('/api/shared_files/apply', body, ua=ua)['written'], ['laptop'])
+        self.assertEqual(json.loads(target.read_text()), {'permissions': {'deny': ['Read']}, 'effortLevel': 'high'})
+        self.app.post('/api/shared_files/undo', dict(id=body['id']), ua=ua)
+        self.assertEqual(target.read_bytes(), before)
+        tools = {'review': dict(connected=False), 'build': dict(connected=True, missing_secrets=['BUILD_KEY'])}
+        with patch.object(self.app.feat.library, 'view', return_value=dict(defaults=['review'], machines={'laptop': tools})):
+            lines = self.app.get('/api/shared_files')['attention']['laptop']
+            self.assertIn('BUILD_KEY', str(lines))
+            self.assertIn('review', str(lines))
+
+        with patch.object(self.app.feat.library, 'view', side_effect=ValueError):
+            catalog = self.app.get('/api/shared_files')
+            self.assertTrue(catalog['files'])
+            self.assertIn('Could not check Library tools.', catalog['attention']['laptop'])
+
+    def test_incomplete_helper_replies_never_confirm_changes_or_discard_undo(self):
+        from unittest.mock import patch
+        (self.homes['studio'] / '.claude').mkdir(exist_ok=True)
+        (self.homes['studio'] / '.claude/CLAUDE.md').write_text('Rules')
+        original = self.app._call
+
+        def partial(machine, req, timeout):
+            if req['verb'] in ('sync_file_write', 'sync_file_undo'):
+                return {'ok': True, 'id': req['id']}
+            return original(machine, req, timeout)
+
+        with patch.object(self.app, '_call', side_effect=partial):
+            result = self._apply_preview()
+            self.assertEqual(result['written'], [])
+            self.assertTrue(result['refused'])
+        self.assertEqual(self._apply_preview()['written'], ['laptop'])
+        def undo():
+            return self.app.post('/api/shared_files/undo', {'id': 'claude:CLAUDE.md'}, ua='SwitchboardDesktop/1.0')
+        with patch.object(self.app, '_call', side_effect=partial):
+            self.assertTrue(undo()['errors'])
+        self.assertEqual(undo()['restored'], ['laptop'])
+
     def test_missing_keys_in_preview_are_only_account_ids(self):
         (self.homes['studio'] / '.claude').mkdir(parents=True, exist_ok=True)
         (self.homes['studio'] / '.claude/CLAUDE.md').write_text('Rules')
@@ -380,6 +511,9 @@ class ServerSharedFilesTest(unittest.TestCase):
         self.assertEqual(undone['restored'], ['laptop'])
         self.assertEqual(laptop_f.read_text(encoding='utf-8'), '# Laptop instructions\nLine A\nOld line\n')
 
+        # Undo restores the agreement as well as the file.
+        self.assertEqual(self._apply_preview()['written'], ['laptop'])
+
     def test_refuses_file_with_key_on_diff_and_apply(self):
         (self.homes['studio'] / '.codex').mkdir(parents=True)
         (self.homes['studio'] / '.codex' / 'AGENTS.md').write_text('Use token sk-' + 'ant-RealLookingSecret999999\n', encoding='utf-8')
@@ -401,6 +535,22 @@ class ServerSharedFilesTest(unittest.TestCase):
         self.assertFalse(lap['online'])
         self.assertIsNone(lap['exists'])
         self.assertEqual(lap['error'], 'Offline')
+        self.assertEqual(row['status'], 'unknown')
+
+    def test_unlinked_computer_leaves_comparison_until_it_returns(self):
+        fleet = self.app.fleet
+        self.down.add('laptop')
+        fleet.poll()
+        fleet.machines['laptop']['target'] = 'node:laptop'
+        fleet.unlinked.add('laptop')
+
+        def row():
+            return next(f for f in self.app.get('/api/shared_files')['files'] if f['id'] == 'claude:CLAUDE.md')
+
+        self.assertEqual([copy['machine'] for copy in row()['copies']], ['studio'])
+        self.assertEqual(row()['status'], 'empty')
+        fleet.unlinked.clear()
+        self.assertEqual(row()['status'], 'unknown')
 
     def test_ninety_days_of_shared_instruction_backups(self):
         files = self.app.feat.syncfiles

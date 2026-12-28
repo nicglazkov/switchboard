@@ -180,12 +180,10 @@ fn card(t: &Theme, name: &str, runs: Runs, about: &ApiModelAbout) -> Div {
             .flex()
             .flex_col()
             .gap(px(5.))
-            .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(ink).child(head))
-            .children(
-                points
-                    .iter()
-                    .map(|p| ui::wrap(p.clone()).text_size(px(12.5)).line_height(relative(1.35)).text_color(t.ink2)),
-            )
+            .child(div().text_size(crate::ui::font(12.)).font_weight(FontWeight::SEMIBOLD).text_color(ink).child(head))
+            .children(points.iter().map(|p| {
+                ui::wrap(p.clone()).text_size(crate::ui::font(12.5)).line_height(relative(1.35)).text_color(t.ink2)
+            }))
     };
     div()
         .w(px(W))
@@ -209,14 +207,17 @@ fn card(t: &Theme, name: &str, runs: Runs, about: &ApiModelAbout) -> Div {
                         .flex()
                         .items_center()
                         .gap(px(7.))
-                        .text_size(px(13.5))
+                        .text_size(crate::ui::font(13.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.ink)
                         .children(whose(t, name, &runs))
                         .child(name.to_string()),
                 )
                 .child(
-                    ui::wrap(about.summary.clone()).text_size(px(12.5)).line_height(relative(1.4)).text_color(t.ink2),
+                    ui::wrap(about.summary.clone())
+                        .text_size(crate::ui::font(12.5))
+                        .line_height(relative(1.4))
+                        .text_color(t.ink2),
                 ),
         )
         .when(!about.strengths.is_empty(), |d| {
@@ -237,7 +238,7 @@ fn card(t: &Theme, name: &str, runs: Runs, about: &ApiModelAbout) -> Div {
             div()
                 .px(px(14.))
                 .pb(px(10.))
-                .text_size(px(11.5))
+                .text_size(crate::ui::font(11.5))
                 .font_weight(FontWeight::NORMAL)
                 .text_color(t.faint)
                 .child(l)

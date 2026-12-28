@@ -41,7 +41,7 @@ pub struct Waiting {
     /// It was closed by a press, which may have been on its own button.
     shut: Option<Instant>,
     /// The item whose question is open: start it again, or let it use its folder.
-    asks: Option<String>,
+    asks: Option<Item>,
     /// The items whose text is being written anew. Each stays, also with the list closed, until it is saved or left.
     edits: Vec<Edit>,
     /// Inline form for creating or editing a schedule (#165).
@@ -154,7 +154,44 @@ fn press(
 }
 
 fn small(t: &Theme, text: impl Into<SharedString>) -> Div {
-    ui::wrap(text).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.dim)
+    ui::wrap(text).text_size(crate::ui::font(12.5)).line_height(relative(1.45)).text_color(t.dim)
+}
+
+fn same_retry(a: &Item, b: &Item) -> bool {
+    a.can("retry")
+        && b.can("retry")
+        && a.id == b.id
+        && a.over == b.over
+        && a.state == b.state
+        && a.machine == b.machine
+        && a.folder == b.folder
+        && a.chat == b.chat
+        && a.sid == b.sid
+        && a.agent == b.agent
+        && a.account == b.account
+        && a.prompt == b.prompt
+        && a.prompt_cut == b.prompt_cut
+        && a.name == b.name
+        && a.dispatch == b.dispatch
+        && a.need == b.need
+        && a.error == b.error
+        && a.when == b.when
+}
+
+fn waiting_detail(it: &Item, snap: &sb_core::Snapshot, now: f64) -> String {
+    let says = it.says_line();
+    if it.unsure() {
+        let what = if it.chat.is_some() { "Delivery unconfirmed" } else { "Start unconfirmed" };
+        return format!("{what}. {says}");
+    }
+    if it.state == "waiting"
+        && let Some(rule) = &it.when
+        && matches!(rule["kind"].as_str(), Some("at" | "reset"))
+        && let Some(at) = rule["at"].as_f64().map(|v| snap.local(v)).filter(|v| *v > now)
+    {
+        return format!("{says} Earliest start {}.", fmt::when_exact(at, now));
+    }
+    says
 }
 
 impl Waiting {
@@ -666,7 +703,7 @@ impl Waiting {
         let chip = |id: &'static str, label: &'static str, on: bool| {
             ui::line_btn(t, id, 24.)
                 .px(px(8.))
-                .text_size(px(12.))
+                .text_size(crate::ui::font(12.))
                 .when(on, |d| d.bg(t.accent).text_color(t.on_accent))
                 .role(Role::Button)
                 .child(label)
@@ -692,7 +729,7 @@ impl Waiting {
                     .border_1()
                     .border_color(t.line2)
                     .bg(t.bg)
-                    .text_size(px(12.5))
+                    .text_size(crate::ui::font(12.5))
                     .child(gpui_base::Textarea::new(&f.prompt)),
             )
             .child(div().flex().flex_wrap().gap(px(4.)).children(machines.into_iter().map(|(id_m, lbl)| {
@@ -700,7 +737,7 @@ impl Waiting {
                 let pick = id_m.clone();
                 ui::line_btn(t, SharedString::from(format!("sch-m-{id_m}")), 24.)
                     .px(px(8.))
-                    .text_size(px(12.))
+                    .text_size(crate::ui::font(12.))
                     .when(on, |d| d.bg(t.accent).text_color(t.on_accent))
                     .role(Role::Button)
                     .aria_label(lbl.clone())
@@ -723,9 +760,10 @@ impl Waiting {
                     ui::line_btn(t, SharedString::from(format!("sch-ag-{ag}")), 24.)
                         .debug_selector(move || format!("sch-ag-{ag}"))
                         .px(px(8.))
-                        .text_size(px(12.))
+                        .text_size(crate::ui::font(12.))
                         .when(on, |b| b.bg(t.accent).text_color(t.on_accent))
                         .role(Role::Button)
+                        .aria_label(agent_label(ag))
                         .child(agent_label(ag))
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             if let Some(c) = &mut this.creating {
@@ -752,9 +790,10 @@ impl Waiting {
                         .child(
                             ui::line_btn(t, "sch-acct-default", 24.)
                                 .px(px(8.))
-                                .text_size(px(12.))
+                                .text_size(crate::ui::font(12.))
                                 .when(f.account.is_none(), |b| b.bg(t.accent).text_color(t.on_accent))
                                 .role(Role::Button)
+                                .aria_label("Default account")
                                 .child("Default account")
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                     if let Some(c) = &mut this.creating {
@@ -770,9 +809,10 @@ impl Waiting {
                             ui::line_btn(t, SharedString::from(format!("sch-acct-{aid}")), 24.)
                                 .debug_selector(move || format!("sch-acct-{aid}"))
                                 .px(px(8.))
-                                .text_size(px(12.))
+                                .text_size(crate::ui::font(12.))
                                 .when(on, |b| b.bg(t.accent).text_color(t.on_accent))
                                 .role(Role::Button)
+                                .aria_label(lbl.clone())
                                 .child(lbl)
                                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                     if let Some(c) = &mut this.creating {
@@ -793,9 +833,10 @@ impl Waiting {
                         .child(
                             ui::line_btn(t, "sch-mod-default", 24.)
                                 .px(px(8.))
-                                .text_size(px(12.))
+                                .text_size(crate::ui::font(12.))
                                 .when(current_model.trim().is_empty(), |b| b.bg(t.accent).text_color(t.on_accent))
                                 .role(Role::Button)
+                                .aria_label("Default model")
                                 .child("Default model")
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                     if let Some(c) = &mut this.creating {
@@ -810,9 +851,10 @@ impl Waiting {
                             ui::line_btn(t, SharedString::from(format!("sch-mod-{mid}")), 24.)
                                 .debug_selector(move || format!("sch-mod-{mid}"))
                                 .px(px(8.))
-                                .text_size(px(12.))
+                                .text_size(crate::ui::font(12.))
                                 .when(on, |b| b.bg(t.accent).text_color(t.on_accent))
                                 .role(Role::Button)
+                                .aria_label(lbl.clone())
                                 .child(lbl)
                                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                     if let Some(c) = &mut this.creating {
@@ -832,7 +874,7 @@ impl Waiting {
                         .border_1()
                         .border_color(t.line2)
                         .bg(t.bg)
-                        .text_size(px(12.5))
+                        .text_size(crate::ui::font(12.5))
                         .child(gpui_base::Input::new(&f.model_input)),
                 )
             })
@@ -844,7 +886,7 @@ impl Waiting {
                     .border_1()
                     .border_color(t.line2)
                     .bg(t.bg)
-                    .text_size(px(12.5))
+                    .text_size(crate::ui::font(12.5))
                     .child(gpui_base::Input::new(&f.folder)),
             )
             .child(
@@ -893,9 +935,10 @@ impl Waiting {
                     let on = f.days[idx];
                     ui::line_btn(t, SharedString::from(format!("sch-d-{idx}")), 24.)
                         .px(px(7.))
-                        .text_size(px(11.5))
+                        .text_size(crate::ui::font(11.5))
                         .when(on, |b| b.bg(t.accent).text_color(t.on_accent))
                         .role(Role::Button)
+                        .aria_label(day_names[idx])
                         .child(day_names[idx])
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             if let Some(c) = &mut this.creating {
@@ -920,7 +963,7 @@ impl Waiting {
                                     .border_1()
                                     .border_color(t.line2)
                                     .bg(t.bg)
-                                    .text_size(px(12.5))
+                                    .text_size(crate::ui::font(12.5))
                                     .child(gpui_base::Input::new(&f.date)),
                             )
                         })
@@ -933,7 +976,7 @@ impl Waiting {
                                 .border_1()
                                 .border_color(t.line2)
                                 .bg(t.bg)
-                                .text_size(px(12.5))
+                                .text_size(crate::ui::font(12.5))
                                 .child(gpui_base::Input::new(&f.time)),
                         ),
                 )
@@ -947,7 +990,7 @@ impl Waiting {
                         .border_1()
                         .border_color(t.line2)
                         .bg(t.bg)
-                        .text_size(px(12.5))
+                        .text_size(crate::ui::font(12.5))
                         .child(gpui_base::Input::new(&f.custom)),
                 )
             })
@@ -980,6 +1023,7 @@ impl Waiting {
                         ui::line_btn(t, "sch-save", 28.)
                             .debug_selector(|| "sch-save".into())
                             .role(Role::Button)
+                            .aria_label(save_label)
                             .child(save_label)
                             .when(!can_save, |d| d.opacity(ui::OFF).cursor_default())
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -988,12 +1032,16 @@ impl Waiting {
                                 }
                             })),
                     )
-                    .child(ui::ghost(t, "sch-cancel", Some("Cancel"), None).h(px(28.)).role(Role::Button).on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.cancel_schedule_form();
-                            cx.notify();
-                        }),
-                    )),
+                    .child(
+                        ui::ghost(t, "sch-cancel", Some("Cancel"), None)
+                            .h(crate::ui::font(28.))
+                            .role(Role::Button)
+                            .aria_label("Cancel schedule changes")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.cancel_schedule_form();
+                                cx.notify();
+                            })),
+                    ),
             )
             .into_any_element()
     }
@@ -1050,6 +1098,7 @@ impl Waiting {
                 let open_btn = r.key(&sc.machine).filter(|k| app.snap.session(k).is_some()).map(|k| {
                     let go = press(cx, move |this, _: &ClickEvent, window, cx| this.go_to(k.clone(), window, cx));
                     ui::ghost(t, SharedString::from(format!("sch-open-{}", r.id)), Some("Open chat"), None)
+                        .aria_label("Open chat")
                         .role(Role::Button)
                         .on_click(go)
                 });
@@ -1085,9 +1134,16 @@ impl Waiting {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(ui::line(title.clone()).flex_1().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD))
+                    .child(
+                        ui::line(title.clone())
+                            .flex_1()
+                            .text_size(crate::ui::font(13.5))
+                            .font_weight(FontWeight::SEMIBOLD),
+                    )
                     .child(ui::machine_icon(&sc.machine, 13., t.dim))
-                    .child(ui::line(meta).flex_none().max_w(px(160.)).text_size(px(12.)).text_color(t.dim)),
+                    .child(
+                        ui::line(meta).flex_none().max_w(px(160.)).text_size(crate::ui::font(12.)).text_color(t.dim),
+                    ),
             )
             .child(small(t, status_parts.join(" · ")))
             .child(
@@ -1100,6 +1156,7 @@ impl Waiting {
                     .gap(px(4.))
                     .child(
                         ui::ghost(t, SharedString::from(format!("sch-run-{}", sc.id)), Some("Run now"), None)
+                            .aria_label("Run now")
                             .debug_selector(|| "sch-run".into())
                             .role(Role::Button)
                             .when(busy || sc.running, |d| d.opacity(ui::OFF).cursor_default())
@@ -1107,6 +1164,7 @@ impl Waiting {
                     )
                     .child(
                         ui::ghost(t, SharedString::from(format!("sch-edit-{}", sc.id)), Some("Edit"), None)
+                            .aria_label("Edit schedule")
                             .debug_selector(|| "sch-edit".into())
                             .role(Role::Button)
                             .when(busy, |d| d.opacity(ui::OFF).cursor_default())
@@ -1114,6 +1172,7 @@ impl Waiting {
                     )
                     .child(
                         ui::ghost(t, SharedString::from(format!("sch-tog-{}", sc.id)), Some(toggle_word), None)
+                            .aria_label(toggle_word)
                             .debug_selector(|| "sch-tog".into())
                             .role(Role::Button)
                             .when(busy, |d| d.opacity(ui::OFF).cursor_default())
@@ -1121,6 +1180,7 @@ impl Waiting {
                     )
                     .child(
                         ui::ghost(t, SharedString::from(format!("sch-hist-{}", sc.id)), Some(&hist_lbl), None)
+                            .aria_label(hist_lbl.clone())
                             .role(Role::Button)
                             .on_click(press(cx, move |this, _: &ClickEvent, _, cx| {
                                 if !this.hist_open.remove(&id_h) {
@@ -1131,6 +1191,7 @@ impl Waiting {
                     )
                     .child(
                         ui::ghost(t, SharedString::from(format!("sch-del-{}", sc.id)), Some("Delete"), None)
+                            .aria_label("Delete schedule")
                             .debug_selector(|| "sch-del".into())
                             .role(Role::Button)
                             .when(busy, |d| d.opacity(ui::OFF).cursor_default())
@@ -1293,12 +1354,12 @@ impl Waiting {
             press(cx, move |this, _: &ClickEvent, _, cx| this.act(serde_json::json!({"op": what, "id": id}), cx))
         };
         let mut acts: Vec<AnyElement> = Vec::new();
-        let asking = self.asks.as_deref() == Some(it.id.as_str());
+        let asking = self.asks.as_ref().is_some_and(|a| same_retry(a, it));
         if it.can("retry") && !asking {
             // What may have started already, or needs a yes for its folder, asks first.
             let asks = it.unsure() || it.wants_trust();
-            let i = it.id.clone();
-            let word = if it.wants_trust() { "Allow this folder" } else { "Retry" };
+            let reviewed = it.clone();
+            let word = if !it.unsure() && it.wants_trust() { "Allow this folder" } else { "Retry" };
             let b = ui::line_btn(t, id("retry"), 26.)
                 .debug_selector(|| "wt-retry".into())
                 .mr(px(4.))
@@ -1308,11 +1369,15 @@ impl Waiting {
                 .when(busy, |d| d.opacity(ui::OFF).cursor_default());
             let b = if asks {
                 b.on_click(press(cx, move |this, _: &ClickEvent, _, cx| {
-                    this.asks = Some(i.clone());
+                    this.asks = Some(reviewed.clone());
                     cx.notify();
                 }))
             } else {
-                b.on_click(op("retry"))
+                b.on_click(press(cx, move |this, _: &ClickEvent, _, cx| {
+                    if this.app.read(cx).snap.later.iter().any(|i| same_retry(i, &reviewed)) {
+                        this.act(serde_json::json!({"op":"retry", "id":reviewed.id}), cx);
+                    }
+                }))
             };
             acts.push(b.into_any_element());
         }
@@ -1414,7 +1479,7 @@ impl Waiting {
         }
         let place = it.folder.as_deref().map(fmt::last_seg).filter(|f| !f.is_empty());
         let meta = std::iter::once(it.on().to_string()).chain(place).collect::<Vec<_>>().join(", ");
-        let says = it.says_line();
+        let says = waiting_detail(it, &app.snap, AppState::now());
         let ink = match it.state.as_str() {
             _ if it.wants_trust() => t.need,
             "unclear" => t.need,
@@ -1441,9 +1506,14 @@ impl Waiting {
                     .items_center()
                     .gap(px(8.))
                     .when(it.wants_look(), |d| d.child(div().flex_none().size(px(7.)).rounded_full().bg(ink)))
-                    .child(ui::line(title.clone()).flex_1().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD))
-                    .child(ui::line(meta).flex_none().max_w(px(170.)).text_size(px(12.)).text_color(t.dim)),
+                    .child(
+                        ui::line(title.clone())
+                            .flex_1()
+                            .text_size(crate::ui::font(13.5))
+                            .font_weight(FontWeight::SEMIBOLD),
+                    ),
             )
+            .child(small(t, meta))
             .child(small(t, says).text_color(ink))
             .children(asking.then(|| self.question(t, it, cx)))
             .children(edit.map(|e| self.edit_box(t, e, busy, cx)))
@@ -1534,7 +1604,7 @@ impl Waiting {
                         .border_1()
                         .border_color(t.line2)
                         .bg(t.bg)
-                        .text_size(px(13.))
+                        .text_size(crate::ui::font(13.))
                         .line_height(relative(1.45))
                         .text_color(t.ink)
                         .child(gpui_base::Textarea::new(&e.text)),
@@ -1543,10 +1613,12 @@ impl Waiting {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap(px(8.))
                     .child(
                         ui::line_btn(t, id("save"), 28.)
                             .debug_selector(|| "wt-save".into())
+                            .aria_label("Save changes")
                             .role(Role::Button)
                             .child("Save")
                             .when(off, |d| d.opacity(ui::OFF).cursor_default())
@@ -1558,7 +1630,8 @@ impl Waiting {
                     )
                     .child(
                         ui::ghost(t, id("keep"), Some("Discard changes"), None)
-                            .h(px(28.))
+                            .h(crate::ui::font(28.))
+                            .aria_label("Discard changes")
                             .role(Role::Button)
                             .on_click(no),
                     ),
@@ -1578,13 +1651,15 @@ impl Waiting {
             } else {
                 crate::trust::words(&shown, false, it.on(), "start the chat")
             };
-            let body = if it.unsure() { format!("{TWICE} {}", w.body) } else { w.body };
+            let warning = if it.chat.is_some() { TWICE_CHAT } else { TWICE };
+            let body = if it.unsure() { format!("{warning} {}", w.body) } else { w.body };
             (w.title, body, w.yes)
         } else if it.chat.is_some() {
             ("Send this message again?".to_string(), TWICE_CHAT.to_string(), "Send again".to_string())
         } else {
             ("Start this chat again?".to_string(), TWICE.to_string(), "Start again".to_string())
         };
+        let reviewed = it.clone();
         let mut retry = serde_json::json!({"op": "retry", "id": it.id});
         if trust {
             retry["trust"] = true.into();
@@ -1595,6 +1670,7 @@ impl Waiting {
         });
         div()
             .id(id("ask"))
+            .child(ui::spoken(id("warning"), format!("{title} {body}")))
             .role(Role::Group)
             .aria_label(title.clone())
             .mt(px(6.))
@@ -1605,20 +1681,39 @@ impl Waiting {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(ui::wrap(title).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink))
-            .child(crate::trust::lines(&body).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.ink2))
+            .child(ui::wrap(title).text_size(crate::ui::font(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink))
+            .child(
+                crate::trust::lines(&body)
+                    .text_size(crate::ui::font(12.5))
+                    .line_height(relative(1.45))
+                    .text_color(t.ink2),
+            )
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap(px(8.))
                     .child(
                         ui::line_btn(t, id("yes"), 28.)
                             .debug_selector(|| "wt-yes".into())
                             .role(Role::Button)
+                            .aria_label(yes.clone())
                             .child(yes)
-                            .on_click(press(cx, move |this, _: &ClickEvent, _, cx| this.act(retry.clone(), cx))),
+                            .on_click(press(cx, move |this, _: &ClickEvent, _, cx| {
+                                if this.asks.as_ref().is_some_and(|a| same_retry(a, &reviewed))
+                                    && this.app.read(cx).snap.later.iter().any(|i| same_retry(i, &reviewed))
+                                {
+                                    this.act(retry.clone(), cx);
+                                }
+                            })),
                     )
-                    .child(ui::ghost(t, id("no"), Some("Not now"), None).h(px(28.)).role(Role::Button).on_click(no)),
+                    .child(
+                        ui::ghost(t, id("no"), Some("Not now"), None)
+                            .h(crate::ui::font(28.))
+                            .role(Role::Button)
+                            .aria_label("Not now")
+                            .on_click(no),
+                    ),
             )
             .into_any_element()
     }
@@ -1633,22 +1728,24 @@ impl Waiting {
         if let Some(form) = &self.creating {
             rows.push(self.create_form(&t, form, cx));
         }
-        if !schedules.is_empty() {
-            rows.push(
-                div()
-                    .px(px(14.))
-                    .pt(px(10.))
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.dim)
-                    .child("Schedules")
-                    .into_any_element(),
-            );
-            for (n, sc) in schedules.iter().enumerate() {
-                rows.push(self.schedule_row(&t, sc, n == 0, cx));
+        for (head, part, past) in
+            [("Needs your attention", look, false), ("Waiting", live, false), ("Past tasks", over, true)]
+        {
+            if past && !schedules.is_empty() {
+                rows.push(
+                    div()
+                        .px(px(14.))
+                        .pt(px(10.))
+                        .text_size(crate::ui::font(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.dim)
+                        .child("Schedules")
+                        .into_any_element(),
+                );
+                for (n, sc) in schedules.iter().enumerate() {
+                    rows.push(self.schedule_row(&t, sc, n == 0, cx));
+                }
             }
-        }
-        for (head, part) in [("Needs your attention", look), ("Waiting", live), ("Past tasks", over)] {
             for (n, it) in part.into_iter().enumerate() {
                 if n == 0 {
                     let line = !rows.is_empty();
@@ -1657,7 +1754,7 @@ impl Waiting {
                             .px(px(14.))
                             .pt(px(10.))
                             .when(line, |d| d.border_t_1().border_color(t.line2))
-                            .text_size(px(12.))
+                            .text_size(crate::ui::font(12.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.dim)
                             .child(head)
@@ -1709,7 +1806,7 @@ impl Waiting {
                     .border_color(t.line)
                     .child(
                         ui::wrap(title.to_string())
-                            .text_size(px(13.5))
+                            .text_size(crate::ui::font(13.5))
                             .line_clamp(3)
                             .text_ellipsis()
                             .font_weight(FontWeight::SEMIBOLD),
@@ -1787,12 +1884,13 @@ impl Waiting {
                     .gap(px(8.))
                     .border_b_1()
                     .border_color(t.line)
-                    .child(ui::line(title).flex_1().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD))
+                    .child(ui::line(title).flex_1().text_size(crate::ui::font(13.5)).font_weight(FontWeight::SEMIBOLD))
                     .child(
                         ui::line_btn(&t, "sch-new", 24.)
+                            .aria_label(if self.creating.is_some() { "Close form" } else { "New schedule" })
                             .debug_selector(|| "sch-new".into())
                             .px(px(8.))
-                            .text_size(px(12.))
+                            .text_size(crate::ui::font(12.))
                             .role(Role::Button)
                             .child(if self.creating.is_some() { "Close form" } else { "New schedule" })
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_create(window, cx))),
@@ -1827,8 +1925,12 @@ impl Waiting {
 impl Render for Waiting {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::get(cx);
+        if self.asks.as_ref().is_some_and(|old| !self.app.read(cx).snap.later.iter().any(|i| same_retry(i, old))) {
+            self.asks = None;
+        }
         let rows = self.app.read(cx).snap.later.iter().map(|i| {
-            let (asks, edit) = (self.asks.as_deref() == Some(i.id.as_str()), self.edits.iter().any(|e| e.id == i.id));
+            let (asks, edit) =
+                (self.asks.as_ref().is_some_and(|a| same_retry(a, i)), self.edits.iter().any(|e| e.id == i.id));
             format!("{} {} {asks} {edit} {} {}", i.id, i.state, i.can.join(" "), i.says())
         });
         let sent = self.sent_work.iter().map(|r| format!("{} {} {}", r.id, r.state, r.stopping));
@@ -1842,11 +1944,12 @@ impl Render for Waiting {
         let open = self.open;
         let size = window.viewport_size();
         let panel = open.then(|| self.panel((f32::from(size.width), f32::from(size.height)), cx));
+        let announcement = word.as_ref().map(|w| ui::spoken("waiting-status", w.clone()));
         let button = word.map(|w| {
             ui::line_btn(&t, "wt-open", 26.)
                 .px(px(9.))
                 .gap(px(6.))
-                .text_size(px(13.))
+                .text_size(crate::ui::font(13.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .whitespace_nowrap()
                 .when(open, |d| d.bg(t.press))
@@ -1871,7 +1974,7 @@ impl Render for Waiting {
                     }
                 }))
         });
-        div().flex_none().relative().children(button).children(panel)
+        div().flex_none().relative().children(button).children(panel).children(announcement)
     }
 }
 
@@ -1970,7 +2073,13 @@ pub fn limit_card(t: &Theme, app: &Entity<AppState>, st: &AppState, s: &Session,
                     .flex()
                     .flex_col()
                     .gap(px(1.))
-                    .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink).child(title))
+                    .child(
+                        div()
+                            .text_size(crate::ui::font(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.ink)
+                            .child(title),
+                    )
                     .child(small(t, says)),
             )
             .children(switch_btn)
@@ -2036,6 +2145,49 @@ mod tests {
         let b = cx.debug_bounds(what).unwrap_or_else(|| panic!("no {what}"));
         cx.simulate_click(b.center(), Default::default());
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_changed_task_needs_a_new_confirmation(cx: &mut TestAppContext) {
+        let (w, cx) = list(wait("unclear", &["retry"]), cx);
+        press("wt-retry", cx);
+        w.update(cx, |w, cx| {
+            w.app.update(cx, |app, cx| {
+                app.snap.later[0].label = Some("New display name".into());
+                app.snap.later[0].can.push("clear".into());
+                cx.notify();
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("wt-yes").is_some());
+        w.update(cx, |w, cx| {
+            w.app.update(cx, |app, cx| {
+                app.snap.later[0].folder = Some("another folder".into());
+                cx.notify();
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("wt-yes").is_none());
+        assert!(sent(&w, cx).is_empty());
+    }
+
+    #[test]
+    fn timed_work_keeps_the_reason_and_shows_the_earliest_start() {
+        let snap = sb_core::Snapshot::empty();
+        for kind in ["at", "reset"] {
+            let mut it = Item {
+                state: "waiting".into(),
+                waiting: Some("Waiting.".into()),
+                when: Some(serde_json::json!({"kind":kind, "at":1791782400})),
+                ..Item::default()
+            };
+            assert!(waiting_detail(&it, &snap, 1791782300.).starts_with("Waiting. Earliest start "));
+            it.state = "unclear".into();
+            it.error = Some("No answer.".into());
+            assert_eq!(waiting_detail(&it, &snap, 1791782300.), "Start unconfirmed. No answer.");
+        }
     }
 
     #[gpui::test]

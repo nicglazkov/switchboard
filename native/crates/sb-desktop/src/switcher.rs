@@ -206,7 +206,9 @@ impl NewSheet {
                 .flex()
                 .flex_col()
                 .gap(px(8.))
-                .child(ui::wrap(why).text_size(px(13.)).line_height(gpui::relative(1.45)).text_color(t.ink))
+                .child(
+                    ui::wrap(why).text_size(crate::ui::font(13.)).line_height(gpui::relative(1.45)).text_color(t.ink),
+                )
                 .children((!windows).then_some(acts))
                 .into_any_element(),
         )
@@ -255,7 +257,9 @@ impl NewSheet {
                 self.preview(cx);
             } else {
                 let ok = self.codex_machines(a, cx);
-                if !ok.contains(&self.machine)
+                if !self.uploading
+                    && !self.has_uploads(cx)
+                    && !ok.contains(&self.machine)
                     && let Some(m) = ok.first().cloned().or_else(|| self.codex_first(cx))
                 {
                     self.set_machine(m, cx);
@@ -419,7 +423,7 @@ impl NewSheet {
             .aria_label(format!("Account and model, {}, {model}{suffix}", shown.name))
             .aria_expanded(open)
             .relative()
-            .h(px(32.))
+            .h(crate::ui::font(32.))
             .pl(px(7.))
             .pr(px(10.))
             .max_w(px(360.))
@@ -441,7 +445,7 @@ impl NewSheet {
             .child(au::acct_mark(t, &shown, 18.))
             .child(
                 ui::line(format!("{}, {model}{suffix}", shown.name))
-                    .text_size(px(13.))
+                    .text_size(crate::ui::font(13.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.ink),
             )
@@ -491,7 +495,7 @@ impl NewSheet {
                     let name = accts.iter().find(|a| a.id == *id).map(|a| a.name.clone()).unwrap_or_default();
                     d.child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(crate::ui::font(12.))
                             .text_color(t.dim)
                             .child(format!("This folder opens on {name}. {} is for this chat only.", shown.name)),
                     )
@@ -532,7 +536,7 @@ impl NewSheet {
             }
             left = left.child(
                 div()
-                    .h(px(28.))
+                    .h(crate::ui::font(28.))
                     .px(px(8.))
                     .flex()
                     .items_center()
@@ -540,7 +544,7 @@ impl NewSheet {
                     .child(au::outline_mark(t, agent, 13., t.dim))
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(crate::ui::font(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.dim)
                             .child(agent.name()),
@@ -565,7 +569,7 @@ impl NewSheet {
                 ui::focusable_flat(div().id(SharedString::from(format!("sw-add-{}", agent.name()))), t)
                     .role(gpui::Role::Button)
                     .aria_label(format!("Add a {} account", agent.name()))
-                    .h(px(34.))
+                    .h(crate::ui::font(34.))
                     .px(px(8.))
                     .flex()
                     .items_center()
@@ -574,7 +578,7 @@ impl NewSheet {
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
                     .active(|d| d.opacity(0.8))
-                    .text_size(px(12.5))
+                    .text_size(crate::ui::font(12.5))
                     .text_color(t.ink2)
                     .child(div().flex_none().w(px(24.)).flex().justify_center().child(ui::icon("plus", 13., t.dim)))
                     .child(format!("Add a {} account", if agent == Agent::Codex { "Codex" } else { agent.name() }))
@@ -593,7 +597,7 @@ impl NewSheet {
         let mut models = div()
             .id("start-models")
             .flex_shrink(1.)
-            .min_h(px(40.))
+            .min_h(crate::ui::font(40.))
             .max_h(px(models_max))
             .overflow_y_scroll()
             .track_scroll(&self.model_scroll)
@@ -689,14 +693,19 @@ impl NewSheet {
             .gap(px(2.))
             .child(pane_head(t, format!("Model for {}", shown.name)))
             .children(shown.models_note.clone().map(|n| {
-                ui::wrap(n).px(px(8.)).pb(px(4.)).text_size(px(11.5)).line_height(relative(1.35)).text_color(t.dim)
+                ui::wrap(n)
+                    .px(px(8.))
+                    .pb(px(4.))
+                    .text_size(crate::ui::font(11.5))
+                    .line_height(relative(1.35))
+                    .text_color(t.dim)
             }))
             .child(models)
             .child(
                 ui::wrap("Choose a model for default effort, or choose an effort below it.")
                     .px(px(8.))
                     .pt(px(8.))
-                    .text_size(px(11.5))
+                    .text_size(crate::ui::font(11.5))
                     .line_height(relative(1.35))
                     .text_color(t.faint),
             );
@@ -710,7 +719,7 @@ impl NewSheet {
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .text_size(px(12.))
+                .text_size(crate::ui::font(12.))
                 .text_color(t.ink2)
                 .child(ui::icon("lock", 12., t.dim))
                 .child(ui::wrap(format!(
@@ -790,7 +799,7 @@ impl NewSheet {
         let bad = a.state.alarm() || a.limit(now).is_some();
         let row = div()
             .id(SharedString::from(format!("sw-{}", a.id)))
-            .min_h(px(44.))
+            .min_h(crate::ui::font(44.))
             .px(px(8.))
             .py(px(6.))
             .flex()
@@ -814,13 +823,13 @@ impl NewSheet {
                             .gap(px(5.))
                             .child(
                                 ui::line(a.name.clone())
-                                    .text_size(px(13.))
+                                    .text_size(crate::ui::font(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.ink),
                             )
                             .when(tied, |d| d.child(ui::icon("lock", 11., t.dim))),
                     )
-                    .child(ui::line(sub).text_size(px(11.5)).text_color(if bad { t.bad } else { t.dim })),
+                    .child(ui::line(sub).text_size(crate::ui::font(11.5)).text_color(if bad { t.bad } else { t.dim })),
             )
             .children(week.map(|w| {
                 div()
@@ -852,7 +861,7 @@ fn pane_head(t: &Theme, text: String) -> impl IntoElement {
         .px(px(8.))
         .pt(px(8.))
         .pb(px(4.))
-        .text_size(px(11.5))
+        .text_size(crate::ui::font(11.5))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(t.dim)
         .child(text)

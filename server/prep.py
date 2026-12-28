@@ -94,6 +94,19 @@ class Prep:
         if not isinstance(body, dict):
             raise self.HttpError(400, 'request body must be a JSON object')
         op = body.get('op') or 'plan'
+        if op == 'hint':
+            machine = self.app._machine(body.get('machine'))
+            folder = body.get('folder')
+            if not isinstance(folder, str) or not folder or not self._machine_online(machine) or (
+                    'prep_names' not in (self._state(machine).get('features') or [])):
+                raise self.HttpError(409, 'Choose a folder on an online computer with an updated helper.')
+            reply = self.app._call(machine, {'verb': 'project_prep_names', 'folder': folder}, timeout=5)
+            keys = reply.get('missing_keys') if isinstance(reply, dict) else None
+            if not isinstance(keys, list) or reply.get('ok') is not True or not all(
+                    isinstance(k, str) and re.fullmatch('[A-Za-z_][A-Za-z0-9_]*', k) for k in keys):
+                raise self.HttpError(502, 'Could not check project keys.')
+            hint = f"Missing keys on {self._label(machine)}: {', '.join(keys)}" if keys else ''
+            return {'ok': True, 'machine': machine, 'folder': folder, 'hint': hint}
         if op == 'plan':
             return self.plan(body)
         if op == 'run':
@@ -102,14 +115,15 @@ class Prep:
             return self.run(body)
         raise self.HttpError(400, 'unknown prep action')
 
-    def _requirements(self, body, machine, folder):
+    def _requirements(self, body, machine, folder, source=None):
         names = body.get('need_accounts', [])
         if not isinstance(names, list) or len(names) > 16 or not all(
                 isinstance(n, str) and n.strip() and n == n.strip() for n in names):
             raise self.HttpError(400, 'Check the required account names.')
         state = self._state(machine)
         if folder and 'prep_accounts' in (state.get('features') or []):
-            names = names + [a['id'] for a in state.get('accounts') or []
+            owner = self._state(source) if source else state
+            names = names + [a['id'] for a in owner.get('accounts') or []
                              if isinstance(a, dict) and isinstance(a.get('id'), str)
                              and folder in (a.get('folders') or [])]
         if names and 'prep_accounts' not in (self._state(machine).get('features') or []):
@@ -156,21 +170,36 @@ class Prep:
             raise self.HttpError(400, 'Choose a project folder to inspect.')
 
         req = {'verb': 'project_prep_plan', 'folder': inspect_folder, 'copy_plan': bool(copy_src)}
-        names = self._requirements(body, machine, target_folder)
+        names = self._requirements(body, machine, inspect_folder, inspect_machine)
+        if 'prep_names' in (self._state(inspect_machine).get('features') or []):
+            req.update(check_ties=True, inspect_source=bool(copy_src))
         if names and not copy_src:
             req['need_accounts'] = names
         res = self.app._call(inspect_machine, req, timeout=30)
         if not isinstance(res, dict) or not res.get('ok'):
             raise self.HttpError(502, (res or {}).get('error') or f'Could not inspect {inspect_folder} on {label}.')
 
+        note = 'You see the commands here. They can run project and package scripts whose contents are not shown. These scripts can change files and tools outside this folder.'
         if copy_src:
+            res = dict(res, missing_keys=[], missing_accounts=[], missing_tools=[])
+            if 'prep_names' in (self._state(machine).get('features') or []) and isinstance(res.get('required_keys'), list):
+                names = sorted(set(names + (res.get('required_accounts') or [])))
+                check = self.app._call(machine, {'verb': 'project_prep_names', 'keys': res['required_keys'],
+                                                 'need_accounts': names}, timeout=30)
+                if not isinstance(check, dict) or check.get('ok') is not True or not all(
+                        isinstance(check.get(k), list) for k in ('missing_keys', 'missing_accounts')):
+                    raise self.HttpError(502, f'Could not check keys and accounts on {label}.')
+                res.update(missing_keys=check['missing_keys'], missing_accounts=check['missing_accounts'])
+                note += ' Tools are checked after copying.'
+            else:
+                note += ' Update both computers to check keys and accounts before copying.'
             probe = self.app._call(inspect_machine, {'verb': 'ws_probe', 'folder': inspect_folder}, timeout=30)
             try:
                 copy_src['included_ignored'] = workspace.reviewed_files(probe)
             except ValueError as e:
                 raise self.HttpError(409, str(e)) from e
         plan_hash = res.get('plan_hash') or ''
-        ready = bool(res.get('ready')) if not copy_src else False
+        ready = not copy_src and res.get('ready') is True
         ready_at = res.get('ready_at') if not copy_src else None
         if not names and not copy_src and plan_hash and 'ready' not in res:
             with self.lock:
@@ -180,6 +209,19 @@ class Prep:
                     ready = True
                     ready_at = ready_at or kept.get('at')
 
+        if any(res.get(k) for k in ('missing_keys', 'missing_tools', 'missing_accounts')):
+            ready = False
+        if not ready:
+            ready_at = None
+        state = self._state(machine)
+        if state.get('agents_ok') is not False:
+            for row in state.get('accounts') or []:
+                if not isinstance(row, dict) or not row.get('id') or row.get('error') or row['id'] in names:
+                    continue
+                if row.get('signed_in') is False or row.get('method') == 'none' or (
+                        row.get('auth') == 'api_key' and row.get('has_key') is False):
+                    need = 'Check the key' if row.get('auth') == 'api_key' else 'Sign in'
+                    note += f"\n{label}, {row.get('agent') or 'claude'}, {row['id']}: {need} if you use this account."
         steps = res.get('steps') or []
         return {
             'ok': True,
@@ -199,7 +241,7 @@ class Prep:
             'needs_approval': bool(copy_src) or (not ready and bool(steps) and res.get('needs_approval', True)),
             'needs_copy_from': copy_src,
             'scope': 'project',
-            'note': 'These commands can run project scripts and change files outside this folder.',
+            'note': note,
         }
 
     def _call_raw(self, machine, req, timeout=360):
@@ -278,13 +320,21 @@ class Prep:
         with self.lock:
             if rkey in self._running:
                 raise self.HttpError(409, 'Preparation is already running for this folder.')
-            names = self._requirements(body, machine, folder)
+            names = self._requirements(body, machine, src_copy[2] if src_copy else folder, src_copy[1] if src_copy else None)
             self._running.add(rkey)
         work = None
         run_folder = folder
         try:
             if src_copy is not None:
                 ws, src_m, src_f = src_copy
+                if 'prep_names' in (self._state(src_m).get('features') or []):
+                    source = self.app._call(src_m, dict(verb='project_prep_plan', folder=src_f, copy_plan=True,
+                                                       inspect_source=True, check_ties=True), timeout=30)
+                    if (not isinstance(source, dict) or source.get('ok') is not True or source.get('plan_hash') != plan_hash
+                            or [s['command'] for s in source.get('steps') or []] != approved_commands):
+                        raise self.HttpError(409, 'The project setup changed. Review it again before copying.')
+                    if 'prep_names' in (self._state(machine).get('features') or []):
+                        names = sorted(set(names + (source.get('required_accounts') or [])))
                 work = ws.transfer(None, src_m, machine, {'folder': src_f, 'review_ignored': True}, None,
                                    allow_ignored=copy_from.get('included_ignored'))
                 run_folder = work['folder']
@@ -295,10 +345,19 @@ class Prep:
                 'plan_hash': plan_hash,
                 'approved_commands': approved_commands,
             }
+            if 'prep_names' in (self._state(machine).get('features') or []):
+                req['check_ties'] = True
             if names:
                 req['need_accounts'] = names
             if isinstance(body.get('timeout_s'), (int, float)) and not isinstance(body.get('timeout_s'), bool):
                 req['timeout_s'] = body['timeout_s']
+            # An interrupted rerun can invalidate a previous installation.
+            with self.lock:
+                if self.mem.open() and self.ready_map.pop(self._ready_key(machine, run_folder), None) is not None:
+                    try:
+                        self._save_ready()
+                    except OSError:
+                        pass
             res = self._call_raw(machine, req, timeout=360)
         except Exception as e:
             if work is not None and src_copy is not None:

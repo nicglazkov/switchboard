@@ -126,6 +126,32 @@ class DesktopA11yTest(unittest.TestCase):
             for token in required:
                 self.assertIn(token, block, f'{fn_name} in ui.rs must include {token}')
 
+    def test_desktop_choice_names_and_spoken_changes(self):
+        for file, ids in {
+            "sheetquick.rs": ("attach-{name}", "cancel-files", "quick-other-account", "quick-target",
+                              "hb-start", "hb-more"),
+            "voice/mod.rs": ("voice-choice", "voice-helper"),
+            "settings_projects.rs": ("project-{revision}-{index}",),
+            "waiting.rs": ("wt-open",),
+            "lanes.rs": ("fo-moved-{fid1}", "fo-orig-{fid2}", "fo-both-moved-{fid3}", "fo-both-orig-{fid4}"),
+            "inspector.rs": ("ins-switch-push", "ins-release"),
+        }.items():
+            source = (DESKTOP / file).read_text(encoding="utf-8")
+            for key in ids:
+                with self.subTest(file=file, control=key):
+                    marker = f'"{key}"'
+                    self.assertIn(marker, source)
+                    button = source.split(marker, 1)[1].split(".on_click(", 1)[0]
+                    self.assertIn(".aria_label(", button)
+            if file != "inspector.rs":
+                self.assertIn("ui::spoken(", source)
+            if file in ("voice/mod.rs", "settings_projects.rs"):
+                self.assertIn("Role::CheckBox", source)
+                self.assertIn(".aria_toggled(", source)
+        helper = (DESKTOP / "ui.rs").read_text(encoding="utf-8").split("pub fn spoken(", 1)[1][:600]
+        self.assertIn("Role::Status", helper)
+        self.assertIn("Live::Polite", helper)
+
     def test_new_chat_terminal_and_quick_controls(self):
         for file, start, markers in [
                 ("sheetmore.rs", "let head = ui::focusable", ('.id("nw-more")', '.aria_expanded(open)', '.aria_label(')),
@@ -188,6 +214,11 @@ class DesktopA11yTest(unittest.TestCase):
 
     def test_keyboard_navigation_reaches_chat_and_new_chat_controls(self):
         view = (DESKTOP / 'view.rs').read_text(encoding='utf-8')
+        for context, file in [("HarborBox", "sheetquick.rs"), ("TalkPanel", "voice/mod.rs"), ("CopyChoice", "lanes.rs")]:
+            source = (DESKTOP / file).read_text(encoding="utf-8")
+            self.assertIn(f'.key_context("{context}")', source)
+            for key, action in (("tab", "FocusNext"), ("shift-tab", "FocusPrev")):
+                self.assertIn(f'KeyBinding::new("{key}", {action}, Some("{context}"))', view)
         for context, file in [('ChatPage', 'chatpage.rs'), ('NewSheet', 'sheet.rs')]:
             source = (DESKTOP / file).read_text(encoding='utf-8')
             self.assertIn(f'.key_context("{context}")', source)
@@ -200,9 +231,13 @@ class DesktopA11yTest(unittest.TestCase):
         self.assertIn('KeyBinding::new("ctrl-f6", crate::view::FocusNext, t)', terminal)
 
     def test_text_size_reaches_the_main_tasks(self):
-        for file in ('ui', 'lanes', 'settings', 'chatpage', 'askcard', 'sheet', 'chrome'):
-            source = (DESKTOP / (file + '.rs')).read_text(encoding='utf-8')
-            self.assertNotIn('.text_size(px(', source, file)
+        for file in AUDITED:
+            source = (DESKTOP / file).read_text(encoding='utf-8')
+            self.assertNotRegex(source, r'\.(?:text_size|line_height)\s*\(\s*px\s*\(', str(file))
+        ui = (DESKTOP / 'ui.rs').read_text(encoding='utf-8')
+        for button in ('line_btn', 'primary_btn'):
+            body = ui.split('pub fn ' + button + '(', 1)[1].split('\n}', 1)[0]
+            self.assertIn('.h(font(h))', body)
         for file in ('settings', 'view', 'detached'):
             source = (DESKTOP / (file + '.rs')).read_text(encoding='utf-8')
             self.assertIn('window.set_rem_size(px(16. * ui::text_scale(', source)

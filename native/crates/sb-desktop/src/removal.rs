@@ -71,7 +71,9 @@ fn layout(exe: &Path, home: &Path) -> io::Result<Layout> {
 // invoke a service uninstaller here. It can stop chats and remove other files.
 fn selected(layout: &Layout, exists: impl Fn(&Path) -> bool) -> Plan {
     let mut plan = uninstall::plan(layout, true, exists);
-    (plan.remove, plan.keep) = plan.remove.into_iter().partition(|i| i.what == What::App);
+    let (remove, keep): (Vec<_>, Vec<_>) = plan.remove.into_iter().partition(|i| i.what == What::App);
+    plan.remove = remove;
+    plan.keep.extend(keep);
     plan
 }
 
@@ -201,7 +203,11 @@ fn move_to_trash(plan: &Review, trash: &Path, mac: bool, owner: u32) -> Result<(
         }
         info = Some(path);
     }
-    if identity(app).ok() != Some(plan.identity) || fs::rename(app, target).is_err() {
+    let executable = if mac { app.join("Contents/MacOS/Switchboard") } else { app.clone() };
+    if identity(app).ok() != Some(plan.identity)
+        || identity(&executable).ok() != Some(plan.executable)
+        || fs::rename(app, target).is_err()
+    {
         if let Some(path) = info {
             let _ = fs::remove_file(path);
         }
@@ -257,6 +263,37 @@ fn only_the_reviewed_app_moves_even_with_matching_markers() {
     let info = fs::read_dir(trash.with_file_name("info")).unwrap().next().unwrap().unwrap().path();
     assert!(fs::read_to_string(info).unwrap().contains("app%20copy"));
     let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn mac_trash_keeps_the_bundle_intact_and_leaves_neighboring_files() {
+    let home = crate::testdir::path("mac-trash-review");
+    let app = home.join("Applications/Switchboard.app");
+    let exe = app.join("Contents/MacOS/Switchboard");
+    let trash = home.join(".Trash");
+    fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    fs::write(&exe, "fixture").unwrap();
+    let login = home.join("launcher.plist");
+    fs::write(&login, "existing").unwrap();
+    let layout = Layout { app: app.clone(), login_item: Some(login.clone()), ..Default::default() };
+    let plan = Review {
+        inventory: Default::default(),
+        files: selected(&layout, Path::exists),
+        identity: identity(&app).unwrap(),
+        executable: identity(&exe).unwrap(),
+    };
+    let saved = home.join("before");
+    fs::rename(&exe, &saved).unwrap();
+    fs::write(&exe, "replacement").unwrap();
+    assert!(move_to_trash(&plan, &trash, true, home.metadata().unwrap().uid()).is_err());
+    assert_eq!(fs::read_to_string(&exe).unwrap(), "replacement");
+    fs::rename(saved, &exe).unwrap();
+    move_to_trash(&plan, &trash, true, home.metadata().unwrap().uid()).unwrap();
+    assert!(!app.exists());
+    let moved = fs::read_dir(trash).unwrap().next().unwrap().unwrap().path();
+    assert_eq!(fs::read_to_string(moved.join("Contents/MacOS/Switchboard")).unwrap(), "fixture");
+    assert_eq!(fs::read_to_string(login).unwrap(), "existing");
+    fs::remove_dir_all(home).unwrap();
 }
 
 #[test]

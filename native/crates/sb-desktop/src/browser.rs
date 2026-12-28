@@ -971,7 +971,7 @@ impl BrowserView {
                                     .child(
                                         div()
                                             .max_w_full()
-                                            .text_size(px(13.5))
+                                            .text_size(crate::ui::font(13.5))
                                             .line_height(relative(1.35))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(if on { t.ink } else { t.ink2 })
@@ -988,7 +988,7 @@ impl BrowserView {
                     .child(
                         // The whole prompt is in the details beside the list: here it stops after two lines.
                         ui::wrap(meta.join(" · "))
-                            .text_size(px(12.))
+                            .text_size(crate::ui::font(12.))
                             .line_height(relative(1.4))
                             .text_color(t.faint)
                             .line_clamp(2)
@@ -1003,10 +1003,10 @@ impl BrowserView {
                         .items_center()
                         .gap(px(4.))
                         .px(px(7.))
-                        .h(px(20.))
+                        .h(crate::ui::font(20.))
                         .rounded_full()
                         .bg(t.chip_bg)
-                        .text_size(px(11.))
+                        .text_size(crate::ui::font(11.))
                         .text_color(t.chip_ink)
                         .child(ui::icon("history", 11., t.dim))
                         .child(format!("{} chats", n_older + 1)),
@@ -1019,7 +1019,7 @@ impl BrowserView {
                     .flex()
                     .justify_end()
                     .font_family(NUM)
-                    .text_size(px(11.5))
+                    .text_size(crate::ui::font(11.5))
                     .text_color(t.faint)
                     .child(fmt::sago(tree_activity(r, &self.children), now)),
             )
@@ -1030,7 +1030,7 @@ impl BrowserView {
         div()
             .flex()
             .gap(px(10.))
-            .text_size(px(12.5))
+            .text_size(crate::ui::font(12.5))
             .child(div().flex_none().w(px(76.)).text_color(t.faint).child(label.to_string()))
             .child(ui::wrap(value).flex_1().min_w_0().text_color(t.ink2))
             .into_any_element()
@@ -1048,7 +1048,7 @@ impl BrowserView {
                     .items_center()
                     .gap(px(8.))
                     .child(ui::lbl(label, t.faint))
-                    .children(when.map(|w| div().text_size(px(11.)).text_color(t.faint).child(w))),
+                    .children(when.map(|w| div().text_size(crate::ui::font(11.)).text_color(t.faint).child(w))),
             )
             .child(
                 div()
@@ -1058,7 +1058,7 @@ impl BrowserView {
                     .bg(if t.dark { t.bg2 } else { t.bg })
                     .border_1()
                     .border_color(t.rule)
-                    .text_size(px(12.5))
+                    .text_size(crate::ui::font(12.5))
                     .line_height(relative(1.5))
                     .text_color(t.ink2)
                     .child(text),
@@ -1087,7 +1087,7 @@ impl BrowserView {
                 div()
                     .flex()
                     .gap(px(6.))
-                    .text_size(px(12.))
+                    .text_size(crate::ui::font(12.))
                     .line_height(relative(1.45))
                     .child(div().flex_none().w(px(34.)).text_color(t.faint).child(label.to_string()))
                     .child(ui::wrap(line.to_string()).flex_1().text_color(t.dim))
@@ -1116,7 +1116,7 @@ impl BrowserView {
                     .child(
                         div()
                             .max_w_full()
-                            .text_size(px(13.))
+                            .text_size(crate::ui::font(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.ink)
                             .child(topic),
@@ -1126,7 +1126,7 @@ impl BrowserView {
                     .when(!badge.is_empty(), |d| d.child(ui::tag(t, badge)))
                     .when(o.handoff == Some(true), |d| d.child(ui::note_tag(t, "handoff", "Summary written"))),
             )
-            .child(ui::wrap(meta.join(" · ")).text_size(px(12.)).text_color(t.faint))
+            .child(ui::wrap(meta.join(" · ")).text_size(crate::ui::font(12.)).text_color(t.faint))
             .children(said("First", &o.first_prompt))
             .children(said("Last", &o.last_prompt).filter(|_| o.last_prompt != o.first_prompt))
             .when(!on, |d| d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.show(row.clone(), cx))))
@@ -1151,7 +1151,7 @@ impl BrowserView {
             .child(
                 div().flex().items_center().gap(px(7.)).child(ui::icon("fresh", 14., t.accent)).child(
                     div()
-                        .text_size(px(13.5))
+                        .text_size(crate::ui::font(13.5))
                         .font_weight(FontWeight::BOLD)
                         .text_color(t.ink)
                         .child("Start one chat from a summary"),
@@ -1163,7 +1163,7 @@ impl BrowserView {
                      existing summaries where available. Otherwise, it reads a shortened copy of each chat. Your \
                      original chats stay in History.",
                 )
-                .text_size(px(12.5))
+                .text_size(crate::ui::font(12.5))
                 .line_height(relative(1.45))
                 .text_color(t.dim),
             );
@@ -1174,19 +1174,22 @@ impl BrowserView {
                 div().flex().child(
                     ui::line_btn(t, "br-compact-cost", 30.)
                         .px(px(12.))
-                        .text_size(px(12.5))
+                        .text_size(crate::ui::font(12.5))
                         .child("See what it costs")
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.compact_cost(&h2, cx))),
                 ),
             ),
-            Some(None) => {
-                card.child(div().text_size(px(12.5)).text_color(t.faint).child("Estimating the cost on each computer"))
-            }
-            Some(Some(Err(e))) => card.child(ui::wrap(e).text_size(px(12.5)).text_color(t.bad)).child(
+            Some(None) => card.child(
+                div()
+                    .text_size(crate::ui::font(12.5))
+                    .text_color(t.faint)
+                    .child("Estimating the cost on each computer"),
+            ),
+            Some(Some(Err(e))) => card.child(ui::wrap(e).text_size(crate::ui::font(12.5)).text_color(t.bad)).child(
                 div().flex().child(
                     ui::line_btn(t, "br-compact-retry", 30.)
                         .px(px(12.))
-                        .text_size(px(12.5))
+                        .text_size(crate::ui::font(12.5))
                         .child("Try again")
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.compact_cost(&h2, cx))),
                 ),
@@ -1214,7 +1217,10 @@ impl BrowserView {
                     head.title.clone(),
                     c.label.clone().unwrap_or_else(|| head.label.clone().unwrap_or_else(|| head.machine.clone())),
                 );
-                card.child(ui::wrap(note).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.ink2)).child(
+                card.child(
+                    ui::wrap(note).text_size(crate::ui::font(12.5)).line_height(relative(1.45)).text_color(t.ink2),
+                )
+                .child(
                     div()
                         .flex()
                         .flex_wrap()
@@ -1222,7 +1228,7 @@ impl BrowserView {
                         .child(
                             ui::primary_btn(t, "br-compact-go", 32.)
                                 .px(px(14.))
-                                .text_size(px(13.))
+                                .text_size(crate::ui::font(13.))
                                 .when(busy, |d| d.opacity(0.6))
                                 .child(ui::icon("fresh", 14., t.on_accent))
                                 .child(if busy { "Starting" } else { "Start chat from summary" })
@@ -1236,7 +1242,7 @@ impl BrowserView {
                         .child(
                             ui::line_btn(t, "br-compact-x", 32.)
                                 .px(px(12.))
-                                .text_size(px(12.5))
+                                .text_size(crate::ui::font(12.5))
                                 .child("Cancel")
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.compact = None;
@@ -1258,7 +1264,7 @@ impl BrowserView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(13.))
+                .text_size(crate::ui::font(13.))
                 .text_color(t.faint)
                 .child(msg)
                 .into_any_element();
@@ -1280,29 +1286,29 @@ impl BrowserView {
                 .child(
                     div()
                         .flex_1()
-                        .h(px(32.))
+                        .h(crate::ui::font(32.))
                         .px(px(10.))
                         .flex()
                         .items_center()
                         .rounded(px(ui::R_CTRL))
                         .border_1()
                         .border_color(if focused { t.accent } else { t.line })
-                        .text_size(px(13.5))
+                        .text_size(crate::ui::font(13.5))
                         .text_color(t.ink)
                         .child(gpui_base::Input::new(&self.rn)),
                 )
                 .child(
                     ui::primary_btn(t, "br-rn-save", 32.)
                         .px(px(12.))
-                        .text_size(px(12.5))
+                        .text_size(crate::ui::font(12.5))
                         .child("Save")
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_name(cx))),
                 )
                 .child(
                     ui::ghost(t, "br-rn-x", None, None)
-                        .h(px(32.))
+                        .h(crate::ui::font(32.))
                         .px(px(8.))
-                        .text_size(px(12.5))
+                        .text_size(crate::ui::font(12.5))
                         .child("Cancel")
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.renaming = false;
@@ -1330,7 +1336,7 @@ impl BrowserView {
                         .child(
                             div()
                                 .max_w_full()
-                                .text_size(px(16.))
+                                .text_size(crate::ui::font(16.))
                                 .font_weight(FontWeight::BOLD)
                                 .line_height(relative(1.3))
                                 .text_color(t.ink)
@@ -1341,9 +1347,9 @@ impl BrowserView {
                 .when(can_rename, |d| {
                     d.child(
                         ui::ghost(t, "br-rn", None, None)
-                            .h(px(26.))
+                            .h(crate::ui::font(26.))
                             .px(px(8.))
-                            .text_size(px(12.))
+                            .text_size(crate::ui::font(12.))
                             .child("Rename")
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 this.renaming = true;
@@ -1418,7 +1424,7 @@ impl BrowserView {
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .text_size(px(13.))
+                            .text_size(crate::ui::font(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(ink)
                             .child(if ic == "fresh" && fresh_busy {
@@ -1428,7 +1434,14 @@ impl BrowserView {
                             })
                             .child(title.to_string()),
                     )
-                    .child(div().w_full().text_size(px(11.5)).line_height(relative(1.3)).text_color(sub).child(note)),
+                    .child(
+                        div()
+                            .w_full()
+                            .text_size(crate::ui::font(11.5))
+                            .line_height(relative(1.3))
+                            .text_color(sub)
+                            .child(note),
+                    ),
             )
         };
         let ctx_note = r
@@ -1467,9 +1480,9 @@ impl BrowserView {
         let mut more = div().flex().items_center().gap(px(6.));
         more = more.child(match url {
             Some(u) => ui::ghost(t, "br-open", None, None)
-                .h(px(28.))
+                .h(crate::ui::font(28.))
                 .px(px(8.))
-                .text_size(px(12.5))
+                .text_size(crate::ui::font(12.5))
                 .child(ui::icon("out", 13., t.dim))
                 .child("Open in Claude")
                 .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| open_link(cx, &u)))
@@ -1479,9 +1492,9 @@ impl BrowserView {
         let sid = r.sid.clone();
         more = more.child(
             ui::ghost(t, "br-copy", None, None)
-                .h(px(28.))
+                .h(crate::ui::font(28.))
                 .px(px(8.))
-                .text_size(px(12.5))
+                .text_size(crate::ui::font(12.5))
                 .child(ui::icon("copy", 13., t.dim))
                 .child("Copy chat ID")
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1525,7 +1538,7 @@ impl BrowserView {
                 }
             }
             Some(Err(e)) => {
-                body = body.child(div().text_size(px(12.5)).text_color(t.faint).child(format!(
+                body = body.child(div().text_size(crate::ui::font(12.5)).text_color(t.faint).child(format!(
                     "Couldn't load this chat from {label}. {e} Check that the computer is online, then open \
                              the chat again."
                 )))
@@ -1533,28 +1546,32 @@ impl BrowserView {
             None => {
                 body = body.child(match (&r.first_prompt, &r.last_prompt) {
                     (Some(f), _) if !f.is_empty() => {
-                        div().text_size(px(12.5)).text_color(t.faint).child(format!("First: {f}"))
+                        div().text_size(crate::ui::font(12.5)).text_color(t.faint).child(format!("First: {f}"))
                     }
-                    (_, Some(l)) if !l.is_empty() => {
-                        div().text_size(px(12.5)).text_color(t.faint).child(format!("Recent messages: {l}"))
-                    }
+                    (_, Some(l)) if !l.is_empty() => div()
+                        .text_size(crate::ui::font(12.5))
+                        .text_color(t.faint)
+                        .child(format!("Recent messages: {l}")),
                     _ if agy => div(),
-                    _ => ui::loading(t, "br-read", format!("Loading the chat from {label}")).text_size(px(12.5)),
+                    _ => ui::loading(t, "br-read", format!("Loading the chat from {label}"))
+                        .text_size(crate::ui::font(12.5)),
                 })
             }
         }
         // Its written summary, when there is one.
         if r.handoff == Some(true) {
             let note = match self.notes.get(&k) {
-                Some(Ok(text)) => {
-                    ui::wrap(text.clone()).text_size(px(12.5)).line_height(relative(1.5)).text_color(t.ink2)
-                }
+                Some(Ok(text)) => ui::wrap(text.clone())
+                    .text_size(crate::ui::font(12.5))
+                    .line_height(relative(1.5))
+                    .text_color(t.ink2),
                 Some(Err(e)) => {
                     ui::wrap(format!("Couldn't load the summary from {label}. {e} Check the connection and try again."))
-                        .text_size(px(12.5))
+                        .text_size(crate::ui::font(12.5))
                         .text_color(t.faint)
                 }
-                None => ui::loading(t, "br-note", format!("Reading the summary on {label}")).text_size(px(12.5)),
+                None => ui::loading(t, "br-note", format!("Reading the summary on {label}"))
+                    .text_size(crate::ui::font(12.5)),
             };
             body = body.child(
                 div()
@@ -1598,7 +1615,7 @@ impl BrowserView {
                     .child(ui::lbl("Additional history", t.faint))
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(crate::ui::font(12.))
                             .text_color(t.faint)
                             .child(format!("{n} earlier {}", if n == 1 { "chat" } else { "chats" })),
                     ),
@@ -1615,7 +1632,7 @@ impl BrowserView {
                         "{} older chats aren't shown here. Search for them by name.",
                         n - head.history.len() as u64
                     ))
-                    .text_size(px(12.))
+                    .text_size(crate::ui::font(12.))
                     .text_color(t.faint),
                 );
             }
@@ -1786,7 +1803,7 @@ impl BrowserView {
             .aria_label("One row per thread")
             .aria_toggled(if threads { gpui::Toggled::True } else { gpui::Toggled::False })
             .flex_none()
-            .h(px(28.))
+            .h(crate::ui::font(28.))
             .px(px(8.))
             .flex()
             .items_center()
@@ -1795,7 +1812,7 @@ impl BrowserView {
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
             .active(|d| d.opacity(0.8))
-            .text_size(px(12.5))
+            .text_size(crate::ui::font(12.5))
             .text_color(if threads { t.ink } else { t.dim })
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.threads = !this.threads;
@@ -1819,7 +1836,7 @@ impl BrowserView {
             .flex_1()
             .min_w(px(220.))
             .max_w(px(420.))
-            .h(px(34.))
+            .h(crate::ui::font(34.))
             .px(px(11.))
             .flex()
             .items_center()
@@ -1829,7 +1846,7 @@ impl BrowserView {
             .border_color(if q_focused { t.accent } else { t.line })
             .when(q_focused, |d| d.shadow(vec![Theme::ring(t.accent)]))
             .bg(well)
-            .text_size(px(13.))
+            .text_size(crate::ui::font(13.))
             .text_color(t.ink)
             .child(ui::icon("search", 14., t.faint))
             .child(div().flex_1().min_w_0().child(gpui_base::Input::new(&self.q)));
@@ -1926,7 +1943,7 @@ impl BrowserView {
                     Some(HistLine::Note(text, bad)) => div()
                         .px(px(12.))
                         .py(px(18.))
-                        .text_size(px(13.))
+                        .text_size(crate::ui::font(13.))
                         .text_color(if *bad { t.bad } else { t.faint })
                         .child(text.clone()),
                     Some(HistLine::Loading) => {
@@ -1936,7 +1953,7 @@ impl BrowserView {
                         .pt(px(16.))
                         .pb(px(6.))
                         .px(px(12.))
-                        .text_size(px(12.5))
+                        .text_size(crate::ui::font(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.dim)
                         .child(g.clone()),
@@ -1947,7 +1964,7 @@ impl BrowserView {
                     Some(HistLine::More) => div().pt(px(10.)).pb(px(16.)).flex().justify_center().child(
                         ui::line_btn(&t, "br-more", 30.)
                             .px(px(12.))
-                            .text_size(px(12.5))
+                            .text_size(crate::ui::font(12.5))
                             .when(this.loading, |d| d.child(ui::spinner("br-more-spin", 13., t.dim)))
                             .child(if this.loading {
                                 "Loading more".to_string()
@@ -1959,7 +1976,7 @@ impl BrowserView {
                     Some(HistLine::Said) => div().py(px(14.)).px(px(12.)).flex().child(
                         ui::line_btn(&t, "br-said-too", 30.)
                             .px(px(12.))
-                            .text_size(px(12.5))
+                            .text_size(crate::ui::font(12.5))
                             .child(ui::icon("search", 13., t.dim))
                             .child("Search the messages too")
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.show_said(true, window, cx))),
@@ -2000,16 +2017,22 @@ impl BrowserView {
                             .flex()
                             .items_center()
                             .gap(px(12.))
-                            .child(div().flex_none().text_size(px(17.)).font_weight(FontWeight::BOLD).child("History"))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(crate::ui::font(17.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("History"),
+                            )
                             .child(what)
                             .child(search)
                             .child(div().flex_1())
-                            .child(div().flex_none().text_size(px(12.5)).text_color(t.faint).child(count))
+                            .child(div().flex_none().text_size(crate::ui::font(12.5)).text_color(t.faint).child(count))
                             .child(
                                 ui::ghost(&t, "br-reload", Some("Refresh"), Some("update"))
-                                    .h(px(28.))
+                                    .h(crate::ui::font(28.))
                                     .px(px(8.))
-                                    .text_size(px(12.5))
+                                    .text_size(crate::ui::font(12.5))
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.load(false, cx))),
                             ),
                     )

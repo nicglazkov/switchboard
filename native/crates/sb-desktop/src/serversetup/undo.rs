@@ -34,6 +34,10 @@ fn pairing_label(name: &str, kind: &str, tag: u64, paired: u64) -> String {
 }
 
 impl Change {
+    pub(super) fn can_undo(&self) -> bool {
+        !matches!(self, Self::Server { .. } | Self::Install(_))
+    }
+
     fn description(&self) -> String {
         match self {
             Self::Notify(change) => format!(
@@ -42,7 +46,10 @@ impl Change {
             ),
             Self::Name { was, now, .. } => format!("Change {now} back to {was}"),
             Self::Switch { label, on, .. } => format!("Turn {label} {}", if *on { "off" } else { "on" }),
-            Self::Install(receipt) => receipt.preview(),
+            Self::Install(_) => {
+                "Setup installed the home server. Its files and login services stay so other devices keep working."
+                    .into()
+            }
             Self::Pair { tag, name, kind, paired } => format!(
                 "Disconnect {}. Its key stops working. Files on it stay. A computer linked only by key leaves the board.",
                 pairing_label(name, kind, *tag, *paired)
@@ -87,18 +94,26 @@ fn last_pair(steps: &[Change]) -> Option<usize> {
 }
 
 impl Target {
+    fn confirmed(&self, index: usize, change: &Change) -> bool {
+        match self {
+            Self::One(i, step) => *i == index && step == change && step.can_undo(),
+            Self::All(list) => list.get(index) == Some(change) && change.can_undo(),
+            Self::Pairs(list) => list.get(index) == Some(change) && matches!(change, Change::Pair { .. }),
+        }
+    }
+
     fn next(&self, before: usize) -> Option<usize> {
         match self {
             Self::One(..) => None,
-            Self::All(_) => before.checked_sub(1),
+            Self::All(list) => list[..before].iter().rposition(Change::can_undo),
             Self::Pairs(list) => last_pair(&list[..before]),
         }
     }
 
     fn index(&self, steps: &[Change]) -> Option<usize> {
         match self {
-            Self::One(i, step) if steps.get(*i) == Some(step) => Some(*i),
-            Self::All(list) if list.as_slice() == steps => steps.len().checked_sub(1),
+            Self::One(i, step) if step.can_undo() && steps.get(*i) == Some(step) => Some(*i),
+            Self::All(list) if list.as_slice() == steps => steps.iter().rposition(Change::can_undo),
             Self::Pairs(list) if list.as_slice() == steps => last_pair(steps),
             _ => None,
         }
@@ -237,6 +252,9 @@ pub(super) fn candidate(s: &Setup, p: &keys::Device, local: Option<&keys::NodeSt
 impl BoardView {
     pub(super) fn undo_panel(&self, c: &Ctx, s: &Setup) -> AnyElement {
         let mut panel = div().flex().flex_col().gap(px(8.)).text_color(c.t.ink);
+        if let Some(last) = s.undo_notes.last() {
+            panel = panel.child(ui::spoken("undo-result", last.clone()));
+        }
         for line in &s.undo_notes {
             panel = panel.child(ui::wrap(line.clone()));
         }
@@ -278,7 +296,7 @@ impl BoardView {
             return panel.into_any_element();
         }
         panel = panel
-            .child(ui::wrap("Chats, accounts and sign-ins stay. Only devices listed for removal lose their keys."));
+            .child(ui::wrap("Undo keeps the home server, chats, folders, accounts and sign-ins. Only pairings you include lose access. Earlier pairings stay."));
         let action = |id: String, label: &'static str, target: Target| {
             let confirm = s.undo_ask.as_ref() == Some(&target);
             named(
@@ -335,15 +353,19 @@ impl BoardView {
                                 })),
                         )
                     })
-                    .when(!matches!(step, Change::Install(_)) || s.undo.len() == 1, |d| {
+                    .when(step.can_undo(), |d| {
                         d.child(action(format!("undo-step-{i}"), "Undo", Target::One(i, step.clone())))
                     }),
             );
         }
         let pairs = s.undo.iter().filter(|step| matches!(step, Change::Pair { .. })).count();
-        if pairs > 0 {
+        let changes = s.undo.iter().filter(|step| step.can_undo()).count();
+        if changes <= 1 {
+            return panel.into_any_element();
+        }
+        if pairs > 1 {
             panel = panel.child(action("undo-pairs".into(), "Unpair selected devices", Target::Pairs(s.undo.clone())));
-            if pairs == s.undo.len() {
+            if pairs == changes {
                 return panel.into_any_element();
             }
         }
@@ -353,9 +375,9 @@ impl BoardView {
     fn undo_next(&mut self, index: usize, target: Target, cx: &mut Context<Self>) {
         let Some(s) = &mut self.setup else { return };
         let Some(change) = s.undo.get(index).cloned() else { return };
-        if let Target::Pairs(confirmed) = &target
-            && (!matches!(&change, Change::Pair { .. }) || confirmed.get(index) != Some(&change))
-        {
+        if !target.confirmed(index, &change) {
+            s.undo_notes.push("The list changed. Review it before undoing more changes.".into());
+            cx.notify();
             return;
         }
         if s.shot || cfg!(test) {
@@ -365,7 +387,6 @@ impl BoardView {
         let core = app.core.clone();
         let base = s.base.clone();
         let here = app.notify_on();
-        let os = s.os;
         let old_keys = s.old_keys.clone();
         let after = s.paired_after;
         let node = app.node.clone();
@@ -379,8 +400,7 @@ impl BoardView {
                 .background_executor()
                 .spawn(async move {
                     match job {
-                        Change::Server { .. } => false,
-                        Change::Install(receipt) => base == hostsetup::local_url() && receipt.undo(os),
+                        Change::Server { .. } | Change::Install(_) => false,
                         Change::Pair { tag, name, kind, paired } => {
                             if !server_matches(core.server().as_deref(), &base) {
                                 return false;
@@ -439,23 +459,19 @@ impl BoardView {
                 })
                 .await;
             let _ = this.update(cx, |v, cx| {
-                let Some(s) =
-                    v.setup.as_mut().filter(|s| s.owns_save(&session, pass) && s.undo.get(index) == Some(&change))
-                else {
-                    return;
-                };
+                let Some(s) = v.setup.as_mut().filter(|s| s.owns_save(&session, pass)) else { return };
                 s.saving = false;
+                if s.undo.get(index) != Some(&change) {
+                    s.undo_notes.push("The list changed. Check what was undone before trying again.".into());
+                    cx.notify();
+                    return;
+                }
                 let desc = change.description();
                 if ok {
                     s.undo.remove(index);
                     s.undo_notes.push(format!("Done. {desc}."));
                     match &change {
-                        Change::Server { .. } => return,
-                        Change::Install(_) => {
-                            s.installed = false;
-                            s.before = true;
-                            s.from = Page::Checks;
-                        }
+                        Change::Server { .. } | Change::Install(_) => return,
                         Change::Pair { tag, .. } => {
                             s.pair_revision += 1;
                             s.phones.retain(|p| setup_tag(&p.id) != *tag);
@@ -517,6 +533,21 @@ fn undo_preview_reverses_both_switch_directions() {
 }
 
 #[test]
+fn undo_leaves_the_server_running_even_with_a_new_install_receipt() {
+    let receipt = serde_json::from_str(r#"[["service","v2-test"]]"#).unwrap();
+    let install = Change::Install(receipt);
+    let mut steps = vec![install.clone()];
+    assert_eq!(Target::One(0, install).index(&steps), None);
+    assert_eq!(Target::All(steps.clone()).index(&steps), None);
+    record_switch(&mut steps, "a", "Alerts", true);
+    let all = Target::All(steps.clone());
+    assert_eq!(all.index(&steps), Some(1));
+    assert!(!all.confirmed(0, &steps[0]));
+    assert!(all.confirmed(1, &steps[1]));
+    assert_eq!(all.next(1), None);
+}
+
+#[test]
 fn undo_selects_the_confirmed_item_and_rejects_a_changed_list() {
     let mut steps = vec![];
     record_switch(&mut steps, "a", "Alerts", true);
@@ -525,6 +556,8 @@ fn undo_selects_the_confirmed_item_and_rejects_a_changed_list() {
     let all = Target::All(steps.clone());
     assert_eq!(one.index(&steps), Some(0));
     assert_eq!(all.index(&steps), Some(1));
+    assert!(all.confirmed(0, &steps[0]));
+    assert!(!all.confirmed(0, &steps[1]));
     record_switch(&mut steps, "a", "Alerts", false);
     assert_eq!(steps.len(), 1);
     assert_eq!(one.index(&steps), None);

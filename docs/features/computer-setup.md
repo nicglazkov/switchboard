@@ -4,6 +4,19 @@
 
 **Stop or undo** shows what has changed and which steps you can reverse. You can return to unfinished setup later. To discard unfinished choices, choose **Start over**, then **Clear choices**. Installed programs, saved changes and chats stay in place.
 
+Choose **Undo** for one change or **Undo listed changes** for the group. Review the description and choose **Confirm undo**. To disconnect just the devices you select, use **Include in undo** and **Unpair selected devices**. Earlier pairings stay. Undo keeps the home server, chats, folders, accounts and sign-ins. If a step can’t be confirmed, check what’s still listed before trying again.
+
+## Get a computer ready
+
+In **Settings > Computers**, choose the computer and **Preview shared setup**. [Review the files to copy](working-together.md#share-instruction-files). Check any reminders to install an agent, sign in or add keys in Library. For project dependencies, [prepare the folder](working-together.md#prepare-a-copy) separately.
+
+## Remove the desktop app
+
+Open **Settings > Updates** and find **Remove Switchboard from this computer**. Review what stays before continuing.
+
+- On Mac and supported Linux installs, choose **Review app removal**, then **Move app to Trash and quit**. Wait for the move to finish. The helper, home server, paired devices, chats, settings and keys stay in place. For a packaged Linux app, use your package manager.
+- On Windows, choose **Review removal**. Open Windows **Settings > Apps > Installed apps** and uninstall Switchboard. Leave the settings option off to keep your settings and home connection. Chats and the server stay.
+
 ## Stay awake on power
 
 In desktop **Settings > Computers**, choose a computer and turn on **Keep awake when plugged in**. It starts off. While a chat works or the server recognizes its own linked computer, the helper requests that the system stay awake. It uses more electricity. It does not wake a sleeping computer.

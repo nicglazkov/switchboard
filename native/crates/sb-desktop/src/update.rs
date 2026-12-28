@@ -729,7 +729,7 @@ impl BoardView {
                 .aria_label(label.clone())
                 .aria_expanded(self.update_open)
                 .flex_none()
-                .h(px(28.))
+                .h(crate::ui::font(28.))
                 .px(px(10.))
                 .mr(px(8.))
                 .flex()
@@ -737,7 +737,7 @@ impl BoardView {
                 .gap(px(6.))
                 .rounded(px(ui::R_SHEET))
                 .bg(tint.alpha(if t.dark { 0.16 } else { 0.11 }))
-                .text_size(px(12.5))
+                .text_size(crate::ui::font(12.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(tint)
                 .cursor_pointer()
@@ -746,8 +746,10 @@ impl BoardView {
                     this.update_open = !this.update_open;
                     cx.notify();
                 }))
+                .max_h(px(38.))
                 .child(ui::icon("update", 13., tint))
-                .child(label)
+                .tooltip(ui::tip_text(label.clone()))
+                .when(self.win_w >= 760. * ui::text_scale(c.app.settings.ui_text_scale), |d| d.child(label))
                 .into_any_element(),
         )
     }
@@ -771,7 +773,7 @@ impl BoardView {
                 format!("{built}Restart Switchboard to install now, or install when you quit. Your chats keep running.")
             };
             let btn = |id: &'static str, label: &'static str| {
-                ui::ghost(&t, id, Some(label), None).h(px(32.)).px(px(10.)).text_size(px(13.))
+                ui::ghost(&t, id, Some(label), None).h(crate::ui::font(32.)).px(px(10.)).text_size(crate::ui::font(13.))
             };
             let body = match &c.app.upd {
                 Upd::Getting { got, total, then } => {
@@ -781,7 +783,7 @@ impl BoardView {
                         .flex()
                         .flex_col()
                         .gap(px(8.))
-                        .child(div().text_size(px(13.)).text_color(t.ink2).child(match (f >= 1., then) {
+                        .child(div().text_size(crate::ui::font(13.)).text_color(t.ink2).child(match (f >= 1., then) {
                             (false, _) => "Downloading update",
                             (true, Then::Restart) => "Installing update. Switchboard will reopen.",
                             (true, Then::OnQuit) => "Verifying update",
@@ -812,7 +814,7 @@ impl BoardView {
                         })))
                     })
                     .children(match st {
-                        Upd::Failed(e) => Some(ui::wrap(e.clone()).text_size(px(12.5)).text_color(t.bad)),
+                        Upd::Failed(e) => Some(ui::wrap(e.clone()).text_size(crate::ui::font(12.5)).text_color(t.bad)),
                         _ => None,
                     })
                     .child(
@@ -848,7 +850,7 @@ impl BoardView {
                             .child(
                                 ui::primary_btn(&t, "upd-go", 32.)
                                     .px(px(14.))
-                                    .text_size(px(13.))
+                                    .text_size(crate::ui::font(13.))
                                     .child(ui::icon("update", 14., t.on_accent))
                                     .child("Update and restart")
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -862,8 +864,13 @@ impl BoardView {
                 .flex()
                 .flex_col()
                 .gap(px(8.))
-                .child(ui::wrap(offer_title(o)).text_size(px(15.)).font_weight(FontWeight::BOLD).text_color(t.ink))
-                .child(ui::wrap(note).text_size(px(13.)).line_height(relative(1.45)).text_color(t.dim))
+                .child(
+                    ui::wrap(offer_title(o))
+                        .text_size(crate::ui::font(15.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(t.ink),
+                )
+                .child(ui::wrap(note).text_size(crate::ui::font(13.)).line_height(relative(1.45)).text_color(t.dim))
                 .child(body)
         });
         let source = c.app.page_core.clone();
@@ -875,7 +882,7 @@ impl BoardView {
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .text_size(px(13.))
+                .text_size(crate::ui::font(13.))
                 .child(ui::wrap(item.description()))
                 .children(notes.map(|url| {
                     ui::link(&t, ("changes", index), "What's new")

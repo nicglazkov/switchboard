@@ -45,7 +45,7 @@ impl Geo {
     /// `sheet`: the reserved width, including while closed. Zero for an overlay.
     pub fn at(w: f32, solo: bool, sheet: f32) -> Geo {
         let wide = w >= 1280.;
-        let pad = if wide { ui::EDGE } else { 14. };
+        let pad = board_inset(w);
         let sheet = if sheet > 0. { sheet + 24. } else { 0. };
         // The machine column gives way first: next to the sheet, and in a window where the roomy one would push
         // the last state column off the edge (1280 to about 1300 wide).
@@ -363,7 +363,7 @@ impl BoardView {
     /// it has the setting.
     fn show_all_cell(&self, c: &Ctx, g: Geo) -> AnyElement {
         let t = c.t;
-        let cell = div().flex_none().w(px(g.label)).h(px(38.)).flex().items_center().overflow_hidden();
+        let cell = div().flex_none().w(px(g.label)).h(crate::ui::font(38.)).flex().items_center().overflow_hidden();
         let Some(on) = c.app.show_all_chats() else {
             return cell.into_any_element();
         };
@@ -444,7 +444,9 @@ impl BoardView {
                     }))
                     .into_any_element()
             }));
+        // Give spare room to the left. When the buttons overflow, scrolling still starts at Quick chat.
         let controls = div()
+            .ml_auto()
             .flex_none()
             .flex()
             .items_center()
@@ -461,17 +463,12 @@ impl BoardView {
                     .on_click(cx.listener(|v, _: &ClickEvent, window, cx| v.open_quick(window, cx))),
             )
             .child(self.waiting.clone())
-            .child(ui::line_btn(&t, "voice-open", 30.).px(px(10.)).child("Voice").on_click(cx.listener(
-                |this, _: &ClickEvent, _, cx| {
-                    this.voice.update(cx, |voice, cx| voice.toggle(cx));
-                },
-            )))
             .child(self.foryou.clone())
             .children(self.group_switch(c))
             .children(self.view_switch(c));
         div()
             .flex_none()
-            .h(px(board_bar_height(w)))
+            .h(crate::ui::font(board_bar_height(w)))
             .px(px(g.pad))
             .py(px(8.))
             .flex()
@@ -483,7 +480,7 @@ impl BoardView {
                 div()
                     .id("board-controls")
                     .min_w_0()
-                    .h(px(34.))
+                    .h(crate::ui::font(34.))
                     .overflow_x_scroll()
                     .flex()
                     .items_center()
@@ -577,7 +574,7 @@ impl BoardView {
                         ui::ghost(&t, SharedString::from(format!("new-proj-{pid_id}")), None, None)
                             .when_some(c.app.away_reason(), |d, why| d.opacity(ui::OFF).tooltip(ui::tip_text(why)))
                             .mt(px(4.))
-                            .h(px(28.))
+                            .h(crate::ui::font(28.))
                             .text_size(ui::font(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("+ New chat")
@@ -592,7 +589,7 @@ impl BoardView {
                     d.child(
                         ui::ghost(&t, SharedString::from(format!("prep-proj-{prep_pid}")), None, None)
                             .when_some(c.app.away_reason(), |d, why| d.opacity(ui::OFF).tooltip(ui::tip_text(why)))
-                            .h(px(26.))
+                            .h(crate::ui::font(26.))
                             .text_size(ui::font(12.))
                             .child("Prepare...")
                             .on_click(c.cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -620,7 +617,7 @@ impl BoardView {
             .into_any_element()
     }
 
-    fn change_copy(
+    pub(crate) fn change_copy(
         &self,
         busy: String,
         cx: &mut gpui::Context<Self>,
@@ -649,13 +646,14 @@ impl BoardView {
     /// Banners shown when a sleeping computer wakes up and both copies were kept (#227).
     fn failover_banners(&self, c: &Ctx, g: Geo) -> Vec<AnyElement> {
         let t = c.t;
-        let diverged = c.app.snap.failover.diverged_forks();
-        if diverged.is_empty() {
-            return Vec::new();
-        }
-        diverged
-            .into_iter()
+        c.app.snap.failover.forks.iter()
+            .filter(|f| matches!(f.state.as_str(), "starting" | "active" | "diverged"))
             .map(|fork| {
+                if fork.state != "diverged" {
+                    return div().px(px(g.pad)).py(px(8.)).child(
+                        ui::wrap(fork.warning.clone()).text_size(ui::font(12.5)).text_color(t.cold)
+                    ).into_any_element();
+                }
                 let fid1 = fork.id.clone();
                 let fid2 = fork.id.clone();
                 let fid3 = fork.id.clone();
@@ -664,10 +662,15 @@ impl BoardView {
                 let dst_label = fork.dst_label.clone();
                 let pending = c.app.busy.contains(&format!("resolve:{}", fork.id));
                 let msg = format!(
-                    "Both copies kept: {orig_label} woke up while a copy ran on {dst_label}. Pushing and deploying stay paused until you choose."
+                    "Both copies kept: {orig_label} woke up while a copy ran on {dst_label}. Choose a copy to ask both computers to unblock Git pushes. {}", fork.warning
                 );
                 div()
                     .id(SharedString::from(format!("fo-banner-{}", fork.id)))
+                    .role(gpui::Role::Group)
+                    .aria_label("Choose a copy")
+                    .key_context("CopyChoice")
+                    .child(ui::spoken(SharedString::from(format!("copy-status-{}", fork.id)),
+                        if pending { "Saving choice".to_owned() } else { msg.clone() }))
                     .flex_none()
                     .px(px(g.pad))
                     .py(px(8.))
@@ -692,6 +695,7 @@ impl BoardView {
                                 ui::line_btn(&t, SharedString::from(format!("fo-moved-{fid1}")), 26.)
                                     .px(px(8.))
                                     .text_size(ui::font(12.))
+                                    .aria_label(format!("Keep {dst_label}"))
                                     .child(format!("Keep {dst_label}"))
                                     .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         let id = fid1.clone();
@@ -704,6 +708,7 @@ impl BoardView {
                                 ui::line_btn(&t, SharedString::from(format!("fo-orig-{fid2}")), 26.)
                                     .px(px(8.))
                                     .text_size(ui::font(12.))
+                                    .aria_label(format!("Keep {orig_label}"))
                                     .child(format!("Keep {orig_label}"))
                                     .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         let id = fid2.clone();
@@ -714,8 +719,9 @@ impl BoardView {
                             )
                             .child(
                                 ui::ghost(&t, SharedString::from(format!("fo-both-moved-{fid3}")), None, None)
-                                    .h(px(26.))
+                                    .h(crate::ui::font(26.))
                                     .text_size(ui::font(12.))
+                                    .aria_label(format!("Keep both ({dst_label} pushes)"))
                                     .child(format!("Keep both ({dst_label} pushes)"))
                                     .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         let id = fid3.clone();
@@ -726,8 +732,9 @@ impl BoardView {
                             )
                             .child(
                                 ui::ghost(&t, SharedString::from(format!("fo-both-orig-{fid4}")), None, None)
-                                    .h(px(26.))
+                                    .h(crate::ui::font(26.))
                                     .text_size(ui::font(12.))
+                                    .aria_label(format!("Keep both ({orig_label} pushes)"))
                                     .child(format!("Keep both ({orig_label} pushes)"))
                                     .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         let id = fid4.clone();
@@ -752,7 +759,7 @@ impl BoardView {
         div()
             .id("away-bar")
             .flex_none()
-            .h(px(board_bar_height(w)))
+            .h(crate::ui::font(board_bar_height(w)))
             .overflow_y_scroll()
             .px(px(g.pad))
             .py(px(10.))
@@ -785,7 +792,7 @@ impl BoardView {
         let t = c.t;
         let ink = if col == Column::Need { t.need } else { t.faint };
         div()
-            .h(px(38.))
+            .h(crate::ui::font(38.))
             .px(px(10.))
             .flex()
             .items_center()
@@ -842,7 +849,7 @@ impl BoardView {
                     let more = if i == Column::Need.index() { more as usize } else { 0 };
                     let n = keys.len() + more;
                     div()
-                        .h(px(44.))
+                        .h(crate::ui::font(44.))
                         .px(px(10.))
                         .flex()
                         .items_center()
@@ -894,7 +901,7 @@ impl BoardView {
             .role(gpui::Role::Button)
             .aria_label(format!("Sent chats on {m}, {working} working, {n} total"))
             .aria_expanded(open)
-            .h(px(30.))
+            .h(crate::ui::font(30.))
             .px(px(6.))
             .rounded(px(ui::R_ITEM))
             .flex()
@@ -962,7 +969,7 @@ impl BoardView {
         let (key, k2, k3) = (s.key.clone(), s.key.clone(), s.key.clone());
         div()
             .id(SharedString::from(format!("sent-row-{}", s.key)))
-            .min_h(px(32.))
+            .min_h(crate::ui::font(32.))
             .px(px(6.))
             .rounded(px(ui::R_ITEM))
             .flex()
@@ -1035,7 +1042,7 @@ impl BoardView {
                 div().into_any_element() // open in a terminal on its machine: not ours to stop or to hide
             } else {
                 ui::ghost(&t, SharedString::from(format!("sent-c-{}", s.key)), Some("Clear"), None)
-                    .h(px(26.))
+                    .h(crate::ui::font(26.))
                     .px(px(10.))
                     .text_size(ui::font(12.5))
                     .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1184,7 +1191,7 @@ impl BoardView {
                             .when_some(c.app.away_reason(), |d, why| d.opacity(ui::OFF).tooltip(ui::tip_text(why)))
                             .mt(px(6.))
                             .ml(px(10.))
-                            .h(px(28.))
+                            .h(crate::ui::font(28.))
                             .text_size(ui::font(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.ink2)
@@ -1216,7 +1223,7 @@ impl BoardView {
         Some(
             ui::focusable_flat(div().id(SharedString::from(format!("waiting-{}", lane.machine))), &t)
                 .mt(px(4.))
-                .h(px(26.))
+                .h(crate::ui::font(26.))
                 .rounded(px(ui::R_ITEM))
                 .flex()
                 .items_center()
@@ -1523,7 +1530,7 @@ impl BoardView {
                 // Row 2: one line of details (state, cost/size when there is room, Model and flags on the right).
                 // Wraps cleanly between items instead of breaking inside a word or clipping controls.
                 div()
-                    .min_h(px(24.))
+                    .min_h(crate::ui::font(24.))
                     .flex()
                     .flex_wrap()
                     .items_center()
@@ -1651,7 +1658,8 @@ impl BoardView {
                             .snap
                             .machines
                             .iter()
-                            .find(|m| !m.is_offline() && m.name != s.machine)
+                            .find(|m| m.online == Some(true) && m.name != s.machine
+                                && ["workspace_snap", "start_id"].iter().all(|f| m.features.iter().any(|v| v == *f)))
                             .map(|dst| (dst.name.clone(), dst.label.clone()))
                     } else {
                         None
@@ -1669,9 +1677,9 @@ impl BoardView {
                             .px(px(8.))
                             .text_size(ui::font(12.))
                             .tooltip(ui::tip_text(format!(
-                                "Start an isolated copy on {dst_label} from the last checkpoint. {orig_label} may have newer work."
+                                "Start a separate copy on {dst_label}. Direct pushes can go through until the guard is active. {orig_label} may have newer work."
                             )))
-                            .child(if pending { "Starting copy…".to_string() } else { format!("Carry on on {dst_label}") })
+                            .child(if pending { "Starting copy…".to_string() } else { format!("Continue on {dst_label}") })
                             .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 cx.stop_propagation();
                                 let (m, sid, to) = (orig_m.clone(), orig_sid.clone(), dst_name.clone());
@@ -1734,7 +1742,7 @@ impl BoardView {
             .role(gpui::Role::Button)
             .aria_label(format!("{} launch flags for {}", s.flags.count(), s.topic))
             .flex_none()
-            .h(px(22.))
+            .h(crate::ui::font(22.))
             .px(px(4.))
             .mr(px(-5.))
             .flex()
@@ -1784,7 +1792,7 @@ impl BoardView {
             .role(gpui::Role::RadioButton)
             .aria_label(format!("{}, {tip}", s.topic))
             .aria_selected(on)
-            .h(px(26.))
+            .h(crate::ui::font(26.))
             .px(px(6.))
             .rounded(px(ui::R_ITEM))
             .flex()
@@ -1861,7 +1869,8 @@ impl BoardView {
         let board = !c.app.snap.machines.is_empty();
         let link = |id: &'static str, ic: &'static str, label: String| {
             ui::ghost(&t, id, None, None)
-                .h(px(24.))
+                .aria_label(label.clone())
+                .h(crate::ui::font(24.))
                 .px(px(8.))
                 .text_size(ui::font(12.5))
                 .text_color(t.dim)
@@ -1896,7 +1905,7 @@ impl BoardView {
             .items_center()
             .gap(px(if compact { 10. } else { 16. }))
             .pl(px(ui::lead()))
-            .pr(px(10.))
+            .pr(px(board_inset(w)))
             .bg(t.bg2)
             .border_t_1()
             .border_color(t.rule)
@@ -1905,6 +1914,7 @@ impl BoardView {
             .when(w >= 720., |d| d.child(hint(&[&ui::mod_cap("K")], "commands")))
             .when(w >= 1040., |d| d.child(hint(&[&ui::mod_cap("T")], "terminal")))
             .when(w >= 1160. && board, |d| d.child(hint(&["N"], "new")))
+            .when(w >= 1600. && board, |d| d.child(hint(&[&ui::mod_cap("Shift J")], "quick chat")))
             .when(full && board && self.pier.view.is_none(), |d| {
                 d.child(hint(&["J", "K"], "chats")).child(hint(&["H", "L"], "columns")).child(hint(&["F"], "fresh"))
             })
@@ -1921,7 +1931,7 @@ impl BoardView {
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.view_history(cx))),
             )
             .child(slot(replaced, replaced_w))
-            .child(slot(notices, notices_w))
+            .child(div().flex_none().w(px(notices_w)).flex().justify_end().children(notices))
     }
 }
 
@@ -1949,6 +1959,10 @@ fn a_lost_copy_reply_does_not_say_the_copy_failed() {
 /// Keep the note and actions on separate lines at narrow widths, even with a short note.
 fn board_bar_height(w: f32) -> f32 {
     if w < 1200. { 88. } else { 52. }
+}
+
+fn board_inset(w: f32) -> f32 {
+    if w >= 1280. { ui::EDGE } else { 14. }
 }
 
 fn footer_slots(w: f32) -> [f32; 3] {
@@ -2307,7 +2321,8 @@ mod tests {
 
     #[test]
     fn header_and_optional_links_reserve_space_even_when_empty() {
-        for w in [760., 1000., 1440., 1920.] {
+        for w in [760., 820., 1000., 1440., 1920.] {
+            assert_eq!(super::Geo::at(w, false, 0.).pad, super::board_inset(w));
             let slots = super::footer_slots(w);
             assert!(slots.iter().sum::<f32>() + 390. <= w);
             assert_eq!(super::board_bar_height(w), if w < 1200. { 88. } else { 52. });

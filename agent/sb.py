@@ -4261,6 +4261,8 @@ def scan_sync_secret(text):
     """Return a plain refusal reason if text looks like it holds a key or secret, else None."""
     if not isinstance(text, str) or not text:
         return None
+    if re.search(r"""(?im)(?:^|[\s{"'])(?:[\w-]*[_-])?(?:api[_-]?key|token|password|passwd|secret|access[_-]?key|auth[_-]?token)["']?\s*[:=]\s*["']?(?!your[_-]|example|placeholder|changeme|xxx+|\$|<)[^\s"']+""", text):
+        return 'Looks like it contains a hardcoded key, token or password.'
     for rx, reason in _SYNC_SECRET_RULES:
         for m in rx.finditer(text):
             val = m.group(1) if m.lastindex else m.group(0)
@@ -4268,6 +4270,101 @@ def scan_sync_secret(text):
                 continue
             return reason
     return None
+
+
+_SYNC_PREFS = {
+    'claude:preferences': ('settings.json', {
+        'alwaysThinkingEnabled': None, 'showTurnDuration': None, 'spinnerTipsEnabled': None,
+        'effortLevel': ('low', 'medium', 'high', 'max'),
+    }),
+    'codex:preferences': ('config.toml', {
+        'model_reasoning_effort': ('none', 'minimal', 'low', 'medium', 'high', 'xhigh'),
+        'model_verbosity': ('low', 'medium', 'high'),
+        'personality': ('friendly', 'pragmatic', 'none'),
+    }),
+}
+
+
+def _sync_preferences(fid, raw, incoming=None):
+    """Exchange only a canonical subset. Leave all other options on this computer."""
+    _, allowed = _SYNC_PREFS[fid]
+    def unique(pairs):
+        if len(dict(pairs)) != len(pairs):
+            raise ValueError()
+        return dict(pairs)
+
+    def encode(values):
+        if not isinstance(values, dict):
+            raise ValueError()
+        for key, value in values.items():
+            options = allowed[key]
+            if (type(value) is not bool if options is None else value not in options):
+                raise ValueError()
+        return json.dumps(values, indent=2, sort_keys=True) + '\n'
+
+    try:
+        if scan_sync_secret(raw):
+            raise ValueError()
+        bom = '\ufeff' if raw.startswith('\ufeff') else ''
+        raw = raw[len(bom):]
+        ending = re.search(r'\r\n?|\n', raw)
+        sep = ending[0] if ending else os.linesep
+        claude = fid.startswith('claude:')
+        if claude:
+            data = json.loads(raw, object_pairs_hook=unique)
+            if not isinstance(data, dict):
+                raise ValueError()
+            values = {k: v for k, v in data.items() if k in allowed}
+        else:
+            values, keep = {}, []
+            section = False
+            for line in re.findall(r'[^\r\n]*(?:\r\n?|\n|$)', raw):
+                stripped = line.strip()
+                if stripped.startswith('['):
+                    section = True
+                if section or not stripped or stripped.startswith('#'):
+                    keep.append(line)
+                    continue
+                # Only edit a simple scalar preamble. Preserve tables verbatim.
+                match = re.fullmatch(r'([a-zA-Z0-9_-]+)\s*=\s*("[^"\\]*"|\'[^\']*\'|true|false|-?[0-9]+)\s*(#.*)?', stripped)
+                if not match:
+                    raise ValueError()
+                key = match[1]
+                if key not in allowed:
+                    keep.append(line)
+                    continue
+                if key in values:
+                    raise ValueError()
+                values[key] = match[2][1:-1] if match[2].startswith("'") else json.loads(match[2])
+                if match[3]:
+                    keep.append(line[line.index('#', line.index(match[2]) + len(match[2])):])
+        current = encode(values)
+        if incoming is None:
+            return current
+        new = json.loads(incoming, object_pairs_hook=unique)
+        if not new or encode(new) != incoming:
+            raise ValueError()
+        if claude:
+            # Keep local JSON members verbatim, including precise decimal values.
+            decoder = json.JSONDecoder()
+            members = []
+            pos = raw.index('{') + 1
+            for key in data:
+                while raw[pos] in ' \t\r\n,':
+                    pos += 1
+                start = pos
+                _, pos = decoder.raw_decode(raw, pos)
+                pos = raw.index(':', pos) + 1
+                while raw[pos] in ' \t\r\n':
+                    pos += 1
+                _, pos = decoder.raw_decode(raw, pos)
+                if key not in allowed:
+                    members.append(raw[start:pos])
+            members.extend(json.dumps(k) + ': ' + json.dumps(v) for k, v in new.items())
+            return bom + '{' + sep + '  ' + (',' + sep + '  ').join(members) + sep + '}' + sep
+        return bom + ''.join(f'{k} = {json.dumps(v)}{sep}' for k, v in new.items()) + ''.join(keep)
+    except (ValueError, KeyError, TypeError, RecursionError):
+        raise RpcError('Could not separate safe preferences. Check the settings on this computer.') from None
 
 
 def _sync_roots():
@@ -4290,6 +4387,11 @@ def _sync_resolve(file_id):
         root, p, shown, agent, group = roots['codex'], roots['codex'] / 'AGENTS.md', '~/.codex/AGENTS.md', 'codex', 'Instructions'
     elif file_id == 'gemini:GEMINI.md':
         root, p, shown, agent, group = roots['gemini'], roots['gemini'] / 'GEMINI.md', '~/.gemini/GEMINI.md', 'gemini', 'Instructions'
+    elif file_id in _SYNC_PREFS:
+        agent = file_id.split(':')[0]
+        root = roots[agent]
+        p = root / _SYNC_PREFS[file_id][0]
+        shown, group = f'~/.{agent}/{p.name} (preferences)', 'Preferences'
     elif file_id.startswith(('claude:skills/', 'codex:skills/')):
         agent, suffix = file_id.split(':', 1)
         parts = suffix.split('/')
@@ -4348,6 +4450,15 @@ def _sync_backup_dir():
 
 
 def _skill_refusal(fid, text):
+    if isinstance(fid, str) and fid.startswith(('claude:agents/', 'claude:rules/')):
+        stripped = text.lstrip('\ufeff \t\n')
+        if stripped.startswith('---'):
+            header, end, _ = (stripped + '\n')[3:].partition('\n---\n')
+            if not end or not all(re.fullmatch(r'(?:name|description|model|color|memory|effort): [^\n]+', line)
+                                  for line in header.splitlines() if line.strip()):
+                return 'Keep advanced agent and rule settings on this computer.'
+        if re.search(r'(?im)^\s*(?:hooks|permissions?|permissionMode|mcpServers|allowed-tools|tools|command)\s*:', text):
+            return 'Keep agent tools, hooks and permissions on this computer.'
     if not isinstance(fid, str) or ':skills/' not in fid:
         return None
     if text.startswith('---\n'):
@@ -4380,11 +4491,16 @@ def _sync_text(data):
 
 def _sync_read_entry(file_id, meta_only=False):
     root, p, shown, agent, group = _sync_resolve(file_id)
-    if not p.is_file():
-        return {'id': file_id, 'path_shown': shown, 'agent': agent, 'group': group,
-                'exists': False, 'sha256': None, 'size': 0, 'mtime': None, 'text': None, 'refused': None}
     try:
         st = p.stat()
+    except FileNotFoundError:
+        return {'id': file_id, 'path_shown': shown, 'agent': agent, 'group': group,
+                'exists': False, 'sha256': None, 'size': 0, 'mtime': None, 'text': None, 'refused': None}
+    except OSError as e:
+        raise RpcError(f'Could not check {shown}. Check access to the folder.') from e
+    if not stat.S_ISREG(st.st_mode):
+        raise RpcError(f'{shown} is not a regular file. Check the folder.')
+    try:
         if st.st_size > 2 * SYNC_FILE_MAX:
             return {'id': file_id, 'path_shown': shown, 'agent': agent, 'group': group, 'exists': True,
                     'sha256': None, 'size': st.st_size, 'mtime': st.st_mtime, 'text': None,
@@ -4395,6 +4511,11 @@ def _sync_read_entry(file_id, meta_only=False):
                     'sha256': None, 'size': len(raw), 'mtime': st.st_mtime, 'text': None,
                     'refused': 'Binary files are not shared.'}
         text = _sync_text(raw)
+        if file_id in _SYNC_PREFS:
+            text = _sync_preferences(file_id, text)
+            if text == '{}\n':
+                return {'id': file_id, 'exists': False}
+            raw = text.encode()
     except (OSError, RpcError) as e:
         return {'id': file_id, 'path_shown': shown, 'agent': agent, 'group': group, 'exists': True,
                 'sha256': None, 'size': 0, 'mtime': None, 'text': None, 'refused': f'Could not read file: {e}'}
@@ -4419,7 +4540,7 @@ def rpc_sync_files_list(req, now):
             entry = {'id': only_id, 'exists': True, 'sha256': None, 'size': 0, 'mtime': None, 'text': None, 'refused': str(e)}
         return {'ok': True, 'files': [entry]}
     roots = _sync_roots()
-    ids = ['claude:CLAUDE.md', 'codex:AGENTS.md', 'gemini:GEMINI.md']
+    ids = ['claude:CLAUDE.md', 'codex:AGENTS.md', 'gemini:GEMINI.md', *_SYNC_PREFS]
     for sub, exts, max_depth in (('rules', ('.md', '.txt'), 4), ('agents', ('.md',), 3)):
         base = roots['claude'] / sub
         if not base.is_dir():
@@ -4529,6 +4650,15 @@ def _sync_file_write(req, now):
     old_bytes = _sync_bytes(p) if existed else b''
     old_text = _sync_text(old_bytes) if existed else None
     old_sha = hashlib.sha256(old_text.encode('utf-8')).hexdigest() if existed else None
+    original_sha = old_sha
+    reviewed = norm
+    if fid in _SYNC_PREFS:
+        base = old_bytes.decode('utf-8') if existed else ('{}' if fid.startswith('claude:') else '')
+        current = _sync_preferences(fid, base)
+        old_sha = None if current == '{}\n' else hashlib.sha256(current.encode()).hexdigest()
+        norm = _sync_preferences(fid, base, norm)
+        if len(norm.encode()) > SYNC_FILE_MAX:
+            raise RpcError('The settings file would be too large.')
     expected = req.get('expected_sha256')
     if 'expected_sha256' not in req or (expected or None) != old_sha:
         raise RpcError(f'{shown} changed on this computer since you previewed the diff. Refresh and check again.')
@@ -4537,8 +4667,8 @@ def _sync_file_write(req, now):
     bdir.mkdir(parents=True, exist_ok=True)
     bid = f'bk-{int(now)}-{os.urandom(5).hex()}'
     sep = '\r\n' if b'\r\n' in old_bytes else '\n' if b'\n' in old_bytes else os.linesep
-    written = norm.replace('\n', sep).encode('utf-8')
-    meta = {'backup_id': bid, 'id': fid, 'path_shown': shown, 'existed': existed, 'sha256': old_sha, 'at': now,
+    written = (norm if fid in _SYNC_PREFS else norm.replace('\n', sep)).encode('utf-8')
+    meta = {'backup_id': bid, 'id': fid, 'path_shown': shown, 'existed': existed, 'sha256': original_sha, 'at': now,
             'original_bytes_sha256': hashlib.sha256(old_bytes).hexdigest(), 'original_size': len(old_bytes),
             'written_sha256': hashlib.sha256(written).hexdigest()}
     _write_then_replace(bdir / f'{bid}.json', json.dumps(meta, indent=2).encode('utf-8'))
@@ -4548,8 +4678,8 @@ def _sync_file_write(req, now):
     if p.is_symlink() or p.exists() != existed or (existed and _sync_bytes(p) != old_bytes):
         raise RpcError(f'{shown} changed during sharing. Preview the changes again.')
     _sync_publish(fid, p, old_bytes if existed else None, written)
-    return {'ok': True, 'id': fid, 'backup_id': bid, 'sha256': hashlib.sha256(norm.encode('utf-8')).hexdigest(),
-            'size': len(norm.encode('utf-8'))}
+    return {'ok': True, 'id': fid, 'backup_id': bid, 'sha256': hashlib.sha256(reviewed.encode('utf-8')).hexdigest(),
+            'size': len(reviewed.encode('utf-8'))}
 
 
 def rpc_sync_file_undo(req, now):
@@ -17553,7 +17683,7 @@ def rpc_upload(req, now=None):
 
 
 # ---------------------------------------------------------------- v2 verbs (reaper, threads, caps, ask, dispatch)
-FEAT_VERBS = ('cancel_card', 'reap_orphans', 'caps', 'ask', 'report', 'browse', 'summary', 'transcript', 'subagents', 'rename', 'computer_use', 'sched_check',
+FEAT_VERBS = ('voice_lookup', 'cancel_card', 'reap_orphans', 'caps', 'ask', 'report', 'browse', 'summary', 'transcript', 'subagents', 'rename', 'computer_use', 'sched_check',
               'asks', 'answer', 'interrupt', 'search', 'search_index', 'projects', 'chat_rules', 'todo_marks', 'voice_mode',
               'sync_files_list', 'sync_file_write', 'sync_file_undo', 'project_notes')
 # ---------------------------------------------------------------- The Claude folder, one per machine
@@ -18068,7 +18198,7 @@ AGENT_FEATURES = ('list_changes', 'keep_awake', 'places', 'setup', 'flags', 'pin
                   'library', 'budget_stop', 'tools_auto', 'computer_use', 'stop_if_idle', 'wake_check',
                   'account_usage', 'compact_at', 'projects', 'spend', 'transcript', 'subagents',
                   'stop_notes', 'proc_by', 'sched_check', 'accounts', 'codex', 'settings_flags', 'fork', 'codex_fork', 'endpoints',
-                   'answer', 'any_name', 'codex_history', 'codex_fresh', 'start_id', 'search', 'changes', 'chat_evidence', 'workspace_snap', 'remote_run', 'project_prep', 'prep_copy', 'prep_accounts', 'wait_awake', 'acp_wait_awake', 'antigravity', 'agent_setup', 'options_part', 'acp_report', 'handover', 'model_once', 'move_whole', 'chat_rules', 'sub_chats', 'sleep_check', 'user_todo', 'voice_mode', 'voice_turn', 'voice_playback', 'voice_interrupt', 'master_pinned', 'master_checks', 'worker_followup', CLAUDE_ANSWERS, 'agy_answers', 'agy_asks', AGY_FREE, SUB_FREE, 'sign_in_far', 'transcript_find', 'codex_default', 'shared_files', 'project_notes', 'worker_cleanup',
+                   'answer', 'any_name', 'codex_history', 'codex_fresh', 'start_id', 'search', 'changes', 'chat_evidence', 'workspace_snap', 'remote_run', 'project_prep', 'prep_copy', 'prep_accounts', 'wait_awake', 'acp_wait_awake', 'antigravity', 'agent_setup', 'options_part', 'acp_report', 'handover', 'model_once', 'move_whole', 'chat_rules', 'sub_chats', 'sleep_check', 'user_todo', 'voice_mode', 'voice_turn', 'voice_playback', 'voice_interrupt', 'master_pinned', 'master_checks', 'worker_followup', CLAUDE_ANSWERS, 'agy_answers', 'agy_asks', AGY_FREE, SUB_FREE, 'sign_in_far', 'transcript_find', 'codex_default', 'shared_files', 'share_prefs', 'prep_names', 'project_notes', 'worker_cleanup', 'voice_lookup', 'carry_guard',
                   *(('codex_windows',) if IS_WIN else ('agy_pick', AGENT_OC, AGENT_COP)))  # the server checks before it uses one. (agy_pick: a model for an Antigravity chat)
 
 
@@ -18087,6 +18217,8 @@ def rpc_feat(verb, req, now, get_agents):
         return {'ok': True, 'caps': machine_caps(now, force=req.get('refresh') is True)}
     if verb == 'projects':
         return rpc_projects(req, now)
+    if verb == 'voice_lookup':
+        return voice_lookup(req, now)
     if verb == 'ask':
         return rpc_ask(req, now)
     if verb == 'report':
@@ -18827,6 +18959,37 @@ def rpc_projects(req, now):
 ASK_TIMEOUT, ASK_WAIT, ASK_MAX = 30, 34, 3
 
 
+def voice_lookup(req, now):
+    tag = req.get('id')
+    if not isinstance(tag, str) or not re.fullmatch('[a-f0-9]{32}', tag):
+        raise RpcError('Invalid voice question.')
+    if req.get('cancel') is True:
+        (_asks_dir() / (tag + '.stop')).touch()
+        return {'ok': True}
+    try:
+        return rpc_ask(dict(system=req['system'], prompt=req['prompt']), now, lookup=tag)
+    except Exception:
+        raise RpcError('The board helper could not answer.') from None
+
+
+def ask_board(prompt, system, tag):
+    import tempfile
+    if not isinstance(tag, str) or not re.fullmatch('[a-f0-9]{32}', tag):
+        raise RpcError('Invalid voice question.')
+    marker = _asks_dir() / (tag + '.stop')
+    try:
+        if marker.exists() or current_account() != ACCOUNT_DEFAULT or any(
+                k.startswith(('ANTHROPIC_', 'CLAUDE_CODE_USE_')) for k in claude_env()):
+            raise RpcError('Claude plan unavailable.')
+        status = account_status_ask(ACCOUNT_DEFAULT, timeout=2, require_success=True) or {}
+        if marker.exists() or status.get('signed_in') is not True or status.get('method') != 'claude.ai':
+            raise RpcError('Claude plan unavailable.')
+        with tempfile.TemporaryDirectory() as folder:
+            return run_claude_opus(prompt, system, cwd=folder, model='haiku', timeout=10, cancelled=marker.exists)
+    finally:
+        marker.unlink(missing_ok=True)
+
+
 def ask_claude(prompt, system, timeout=ASK_TIMEOUT):
     return run_claude_opus(prompt, system, model='haiku', timeout=timeout)
 
@@ -18837,7 +19000,7 @@ def _asks_dir():
     return d
 
 
-def rpc_ask(req, now, ask=None, sleep=time.sleep, mac=None):
+def rpc_ask(req, now, ask=None, sleep=time.sleep, mac=None, lookup=None):
     prompt, system = req.get('prompt'), req.get('system')
     if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 40000:
         raise ValueError('prompt must be text up to 40000 characters')
@@ -18848,25 +19011,29 @@ def rpc_ask(req, now, ask=None, sleep=time.sleep, mac=None):
     if not (sys.platform == 'darwin' if mac is None else mac):
         try:
             with as_account(acct):
-                return {'ok': True, 'text': (ask or ask_claude)(prompt, system), 'ms': round((time.time() - t0) * 1000)}
+                text = ask_board(prompt, system, lookup) if lookup else (ask or ask_claude)(prompt, system)
+                return {'ok': True, 'text': text, 'ms': round((time.time() - t0) * 1000)}
         except Exception as e:
             raise RpcError(f"Claude didn't answer: {str(e)[:200]}")
     if not launcher_status(now)['alive']:
         raise RpcError('The launcher is not running on this Mac, so Claude cannot be asked here.')
     d, qid = _asks_dir(), os.urandom(6).hex()
-    _jput(d / f'{qid}.json', {'prompt': prompt, 'system': system, 'created': now, 'account': acct})
+    question = d / (qid + ('.voice' if lookup else '.json'))
+    _jput(question, {'prompt': prompt, 'system': system, 'created': now, 'account': acct, 'lookup': lookup})
     res = d / f'{qid}.result.json'
     try:
-        while time.time() - t0 < ASK_WAIT:
+        while time.time() - t0 < (12 if lookup else ASK_WAIT):
             r = _jget(res)
             if r:
                 if not r.get('ok'):
                     raise RpcError(r.get('error') or 'Claude did not answer.')
                 return {'ok': True, 'text': r.get('text') or '', 'ms': round((time.time() - t0) * 1000)}
             sleep(0.2)
+        if lookup:
+            (d / (lookup + '.stop')).touch()
         raise RpcError('Claude took too long to answer.')
     finally:
-        for f in (d / f'{qid}.json', res):
+        for f in (question, res):
             try:
                 f.unlink()
             except OSError:
@@ -18891,11 +19058,20 @@ def ask_worker(stop, ask=None, wait=None, busy=None):
                 if not account_get(q.get('account')):  # removed since it was asked: never answered by another one
                     raise RpcError(ACCOUNT_GONE)
                 with as_account(q.get('account') or ACCOUNT_DEFAULT):
-                    out = {'ok': True, 'text': ask(q['prompt'], q['system'])}
+                    if f.suffix == '.voice':
+                        text = ask_board(q['prompt'], q['system'], q.get('lookup'))
+                    else:
+                        text = ask(q['prompt'], q['system'])
+                    out = {'ok': True, 'text': text}
             except RpcError as e:
                 out = {'ok': False, 'error': str(e)}
             except Exception as e:
                 out = {'ok': False, 'error': f"Claude didn't answer: {str(e)[:200]}"}
+            if f.suffix == '.voice':
+                if time.time() - q['created'] >= 12:
+                    return
+                if not out.get('ok'):
+                    out = {'ok': False, 'error': 'The board helper could not answer.'}
             try:
                 _jput(d / f'{f.stem}.result.json', out)
             except OSError:
@@ -18904,13 +19080,13 @@ def ask_worker(stop, ask=None, wait=None, busy=None):
             busy.discard(f.stem)  # also when the answer could not be written: three of those ended all answering
 
     while not stop.is_set():
-        for f in sorted(d.glob('*.json')):
+        for f in sorted(d.glob('*.voice')) + sorted(d.glob('*.json')):
             if f.name.endswith('.result.json') or f.stem in busy or len(busy) >= ASK_MAX:
                 continue
             q = _jget(f)
             if not isinstance(q, dict) or not isinstance(q.get('created'), (int, float)):
                 continue
-            if time.time() - q['created'] > ASK_WAIT:  # its asker gave up; it cleans up after itself
+            if time.time() - q['created'] > (12 if f.suffix == '.voice' else ASK_WAIT):  # its asker gave up; it cleans up after itself
                 continue
             if (d / f'{f.stem}.result.json').exists():
                 continue
@@ -18919,7 +19095,7 @@ def ask_worker(stop, ask=None, wait=None, busy=None):
         if time.monotonic() >= sweep_at:
             sweep_at = time.monotonic() + 60
             for old in d.glob('*'):
-                if not re.fullmatch(r'[0-9a-f]{12}(?:\.result)?\.json', old.name) or old.is_symlink():
+                if not re.fullmatch(r'[0-9a-f]{12}(?:(?:\.result)?\.json|\.voice)|[0-9a-f]{32}\.stop', old.name) or old.is_symlink():
                     continue
                 try:
                     if time.time() - old.stat().st_mtime > 600:
@@ -21739,7 +21915,7 @@ ACCOUNT_STATUS_TTL = 600  # signed in or not, from `claude auth status`: asked a
 LOGIN_TTL = 300  # a Sign in or Sign out opened from the apps: its terminal must start within this
 
 
-def account_status_ask(aid, timeout=20):
+def account_status_ask(aid, timeout=20, require_success=False):
     """Signed in or not, from `claude auth status --json` run as that account. Only whether, and how (a plan or a
     key): never the email, the organization or anything else it prints."""
     rc = []
@@ -21750,6 +21926,8 @@ def account_status_ask(aid, timeout=20):
         log(f'account {aid}: auth status failed ({type(e).__name__})')
         return None
     if not isinstance(d, dict) or not isinstance(d.get('loggedIn'), bool):
+        return None
+    if require_success and rc != [0]:
         return None
     method = d.get('authMethod') if isinstance(d.get('authMethod'), str) and len(d['authMethod']) <= 32 else None
     status = {'signed_in': d['loggedIn'], 'method': method}
@@ -37778,7 +37956,7 @@ def rpc_changes(verb, req):
 # ---------------------------------------------------------------- Safe workspace snapshot & apply (#224)
 import fnmatch
 
-WORKSPACE_VERBS = ('ws_probe', 'ws_have', 'ws_snapshot', 'ws_apply', 'ws_verify', 'ws_drop', 'project_status')
+WORKSPACE_VERBS = ('ws_guard', 'ws_probe', 'ws_have', 'ws_snapshot', 'ws_apply', 'ws_verify', 'ws_drop', 'project_status')
 WS_S = 45
 WS_RETRIES = 3
 WS_MAX_BUNDLE = 50 * 1024 * 1024
@@ -38344,7 +38522,7 @@ def ws_have(req, own):
     return {'ok': True, 'repo': _ws_repo_info(g, top), 'have': have, 'unborn': head is None, 'free_bytes': free_bytes}
 
 
-def _ws_build_once(g, top, own, head_sha, branch, detached, unborn, untracked, have_in, allow_ignored, max_bundle, max_file):
+def _ws_build_once(g, top, own, head_sha, branch, detached, unborn, untracked, have_in, allow_ignored, max_bundle, max_file, checkpoint=False):
     """Build one non-mutating snapshot in `own/objects` and return payload dict."""
     ws_env = {
         'GIT_OBJECT_DIRECTORY': str(own / 'objects'),
@@ -38361,8 +38539,8 @@ def _ws_build_once(g, top, own, head_sha, branch, detached, unborn, untracked, h
 
     staged, unstaged = _ws_changes(g, unborn)
 
-    wt_pats = _ws_worktreeinclude(top)
-    ignored_shown, inc_ign, sec_ign = _ws_ignored_list(g, top, allow_ignored, wt_pats, g.until)
+    wt_pats = [] if checkpoint else _ws_worktreeinclude(top)
+    ignored_shown, inc_ign, sec_ign = ([], [], []) if checkpoint else _ws_ignored_list(g, top, allow_ignored, wt_pats, g.until)
 
     candidate_paths = sorted(set(p for _, p in staged + unstaged) | set(untracked) | set(inc_ign))
     before = _ws_stat_paths(top, candidate_paths)
@@ -38420,6 +38598,9 @@ def _ws_build_once(g, top, own, head_sha, branch, detached, unborn, untracked, h
 
     def stage_disk_file(rel, tracked=None):
         mode, raw, is_link, link_target = _ws_file_mode_and_bytes(top, rel, max_file, tracked)
+        if checkpoint and _ws_bytes_secret(rel, raw):
+            excluded_secrets.add(rel)
+            return
         rc_h, out_h, err_h = g.run('hash-object', '--no-filters', '-w', '--stdin', stdin=raw, env_extra=ws_env)
         if rc_h != 0:
             raise RpcError(f'Could not store file {rel}: {err_h.strip()}')
@@ -38507,12 +38688,16 @@ def _ws_build_once(g, top, own, head_sha, branch, detached, unborn, untracked, h
                     parts = ln.split(' ')
                     if len(parts) >= 2 and parts[1] == 'commit':
                         valid_have.append(parts[0])
+    if checkpoint:
+        _check_carry_history(g, head_sha, valid_have, ws_env)
     bundle_path = own / 'snap.bundle'
     incremental = False
     if valid_have:
         rc_b, _, _ = g.run('bundle', 'create', str(bundle_path), snap_ref, *(f'^{h}' for h in valid_have), env_extra=ws_env)
         if rc_b == 0 and bundle_path.is_file():
             incremental = True
+    if checkpoint and valid_have and not incremental:
+        raise RpcError('Could not save the changes and local commits.')
     if not incremental:
         rc_b, _, err_b = g.run('bundle', 'create', str(bundle_path), snap_ref, env_extra=ws_env)
         if rc_b != 0 or not bundle_path.is_file():
@@ -38551,6 +38736,154 @@ def _ws_build_once(g, top, own, head_sha, branch, detached, unborn, untracked, h
     }
 
 
+_CARRY_HOOK = b"""#!/bin/sh
+dir=$(git rev-parse --absolute-git-dir) || exit 1
+for lock in "$dir"/switchboard-carry-*; do
+    token=${lock##*switchboard-carry-}
+    case "$token" in *[!0-9a-f]*) continue ;; esac
+    if test "${#token}" = 32 && test -f "$lock" && ! test -L "$lock" && ! test -s "$lock"; then
+        echo "Switchboard paused pushes. Choose a copy or use Release push guard in chat details." >&2
+        echo "If the chat is gone, remove this marker to allow pushes: $lock" >&2
+        exit 1
+    fi
+done
+exit 0
+"""
+
+
+def _carry_guard(g, token, release=False):
+    if not isinstance(token, str) or not re.fullmatch('[0-9a-f]{32}', token):
+        raise RpcError('Invalid copy identifier.')
+    marker = g.gdir / ('switchboard-carry-' + token)
+    hooks = g.common / 'hooks'
+    hook = hooks / 'pre-push'
+    if release:
+        try:
+            info = marker.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(info.st_mode) or info.st_size:
+                raise RpcError('The push marker changed. It was left alone.')
+            marker.unlink()
+        trees = g.common / 'worktrees'
+        if trees.is_symlink() or hooks.is_symlink():
+            return
+        dirs = [g.common] + (list(trees.iterdir()) if trees.is_dir() else [])
+        for folder in dirs:
+            if not folder.is_dir() and not folder.is_symlink():
+                continue
+            if (folder.is_symlink() or getattr(folder.lstat(), 'st_file_attributes', 0) & 0x400
+                    or any(re.fullmatch('switchboard-carry-[0-9a-f]{32}', f.name) for f in folder.iterdir())):
+                return
+        if (hooks.is_dir() and not getattr(hooks.lstat(), 'st_file_attributes', 0) & 0x400
+                and os.path.lexists(hook) and stat.S_ISREG(hook.lstat().st_mode)
+                and hook.stat().st_size == len(_CARRY_HOOK) and hook.read_bytes() == _CARRY_HOOK):
+            hook.unlink()
+        return
+    rc, _, _, cut = _run_capped([g.exe, '--no-pager', 'config', '--get', 'core.hooksPath'],
+                                g.top, dict(g.env, GIT_DIR=str(g.gdir)), g.until, 4096, None)
+    if cut or rc != 1 or 'core.hookspath' in g.raw_conf or hooks.is_symlink():
+        raise RpcError('This repository uses custom Git hooks. Check its push rules first.')
+    hooks.mkdir(exist_ok=True)
+    if not stat.S_ISDIR(hooks.lstat().st_mode) or getattr(hooks.lstat(), 'st_file_attributes', 0) & 0x400:
+        raise RpcError('Check the Git hooks folder.')
+    hook = hooks / 'pre-push'
+    installed = False
+    if not os.path.lexists(hook):
+        fd, temp = tempfile.mkstemp(dir=hooks, prefix='sb-hook-')
+        try:
+            with os.fdopen(fd, 'wb') as f:
+                f.write(_CARRY_HOOK)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(temp, 0o755)
+            try:
+                os.link(temp, hook)
+                installed = True
+            except FileExistsError:
+                pass
+        finally:
+            os.unlink(temp)
+    if (not stat.S_ISREG(hook.lstat().st_mode) or hook.stat().st_size != len(_CARRY_HOOK)
+            or hook.read_bytes() != _CARRY_HOOK or not os.access(hook, os.X_OK) and not IS_WIN):
+        raise RpcError('This project has its own push hook. Switchboard left it alone.')
+    try:
+        marker.open('xb').close()
+    except FileExistsError:
+        if not stat.S_ISREG(marker.lstat().st_mode) or marker.stat().st_size:
+            raise RpcError('Check the push guard for this copy.')
+    except OSError:
+        if installed:
+            _carry_guard(g, token, release=True)
+        raise
+
+
+def ws_guard(req, own):
+    release = req.get('release') is True
+    try:
+        g, top, reason = _ws_open(req, own, seconds=5)
+        if not g:
+            raise RpcError(reason)
+        with _wt_repo_lock(g.common):
+            lock = g.common / 'sb-push.lock'
+            if not lock_take(lock, time.time(), 30):
+                return {'ok': False, 'error': 'The push guard is busy.'}
+            try:
+                _carry_guard(g, req.get('guard'), release)
+            finally:
+                lock_drop(lock)
+        return {'ok': True, 'paused': not release}
+    except _Slow:
+        return {'ok': False, 'error': 'The push guard did not finish in time.'}
+    except (RpcError, OSError, _BadGit):
+        if release:
+            raise
+        return {'ok': True, 'paused': False}
+
+
+def _check_carry_history(g, head, have, env):
+    """Inspect objects reachable through the commits the other checkout lacks."""
+    if not head or head in have:
+        return
+    rc, names, _ = g.run('rev-list', '--objects', head, *('^' + h for h in have),
+                         env_extra=env, cap=4 * 1024 * 1024)
+    if rc or g.cut:
+        raise RpcError('Commit history is too large to check for a reply save.')
+    paths = {}
+    for line in names.splitlines():
+        oid, _, name = line.partition(b' ')
+        paths[oid] = name.decode('utf-8', 'replace')
+    if not paths:
+        return
+    batch = b'\n'.join(paths) + b'\n'
+    rc, sizes, _ = g.run('cat-file', '--batch-check', stdin=batch, env_extra=env, cap=8 * 1024 * 1024)
+    if rc or g.cut or sum(int(line.rsplit(b' ', 1)[-1]) for line in sizes.splitlines()) > 32 * 1024 * 1024:
+        raise RpcError('Commit history is too large to check for a reply save.')
+    rc, data, _ = g.run('cat-file', '--batch', stdin=batch,
+                        env_extra=env, cap=32 * 1024 * 1024)
+    if rc or g.cut:
+        raise RpcError('Commit history is too large to check for a reply save.')
+    offset = 0
+    for oid, name in paths.items():
+        end = data.index(b'\n', offset)
+        actual, kind, length = data[offset:end].split()
+        offset = end + 1 + int(length)
+        raw = data[end + 1:offset]
+        offset += 1
+        if kind == b'tree':
+            pos = 0
+            while pos < len(raw):
+                end_name = raw.index(b'\0', pos)
+                entry = raw[pos:end_name].partition(b' ')[2].decode('utf-8', 'replace')
+                if _secret_name([entry]) or _key_path(entry):
+                    raise RpcError('A commit may contain a secret. The last save is unchanged.')
+                pos = end_name + 1 + len(oid) // 2
+        if (actual != oid or len(raw) != int(length) or kind not in (b'tree', b'commit', b'blob')
+                or kind != b'tree' and _ws_bytes_secret(name or 'commit.txt', raw)):
+            raise RpcError('A commit may contain a secret. The last save is unchanged.')
+
+
 def ws_snapshot(req, own):
     """Take a non-mutating snapshot of a project's current state without touching .git, index, branch or stash."""
     target_os = req.get('target_os') if isinstance(req.get('target_os'), str) else None
@@ -38560,16 +38893,33 @@ def ws_snapshot(req, own):
     max_file = int(req['max_file_bytes']) if isinstance(req.get('max_file_bytes'), int) and req['max_file_bytes'] > 0 else WS_MAX_FILE
     retries = int(req['retries']) if isinstance(req.get('retries'), int) and 1 <= req['retries'] <= 5 else WS_RETRIES
     on_before_check = req.get('_test_hook')  # only used by unit tests running in-process
+    checkpoint = req.get('checkpoint') is True
+    if checkpoint:
+        before = rpc_summary(req) if req.get('sid') else None
+        retries, max_bundle, max_file = 1, 4 * 1024 * 1024, min(BUNDLE_UNPACKED_MAX, 1024 * 1024)
     for attempt in range(retries):
         try_own = own / f'try-{attempt}'
         try_own.mkdir(parents=True, exist_ok=True)
-        g, top, mark = _ws_open(req, try_own)
+        g, top, mark = _ws_open(req, try_own, seconds=8 if checkpoint else WS_S)
         if g is None:
             raise RpcError(mark)
+        original = _ws_git_stat(g.gdir) if checkpoint else None
         head_sha, branch, detached, unborn, untracked = _ws_preflight(g, top, target_os=target_os)
         if callable(on_before_check):
             on_before_check(attempt)
-        res = _ws_build_once(g, top, try_own, head_sha, branch, detached, unborn, untracked, have_in, allow_ignored, max_bundle, max_file)
+        res = _ws_build_once(g, top, try_own, head_sha, branch, detached, unborn, untracked,
+                             have_in, allow_ignored, max_bundle, max_file, checkpoint)
+        if res and checkpoint:
+            if original != _ws_git_stat(g.gdir):
+                raise RpcError('The Git index changed during this save.')
+            if before:
+                status = rpc(dict(verb='busy', sid=req['sid']), time.time())
+                if (not status.get('ok') or status.get('live') is not False or status.get('unknown')
+                        or status.get('status') in ('busy', 'waiting') or rpc_summary(req) != before):
+                    raise RpcError('The chat changed while saving. Wait for the next reply.')
+                recent = (before.get('recent') or [before.get('first') or {}])[-1]
+                res['reply'] = {'request': mask_keys(recent.get('text') or '')[0],
+                                'answer': mask_keys(before.get('answer') or '')[0]}
         if res is not None:
             if req.get('review_ignored') and not set(res['included_ignored']).issubset(allow_ignored):
                 raise RpcError('The ignored files changed. Review the copy again before continuing.')
@@ -38687,7 +39037,7 @@ def ws_apply(req, own):
     _own_dir(snap_root)
     if not IS_WIN:
         os.chmod(snap_root, 0o700)
-    if not standalone:
+    if not standalone and 'guard' not in req:
         try:
             _tidy_snapshots(g, time.time())
         except Exception:
@@ -38839,12 +39189,24 @@ def ws_apply(req, own):
             'folder': f'snap:{snap_id}', 'branch': branch, 'head': req.get('head'),
             'detached': bool(req.get('detached')), 'unborn': unborn, 'at': time.time(),
         }
+        if 'guard' in req and fetched:
+            rc, _, _ = g.run('update-ref', '-d', snap_ref, w_commit, env_extra=dst_env)
+            if rc or g.cut:
+                raise RpcError('Could not remove the temporary snapshot reference.')
+            fetched = False
+        if 'guard' in req:
+            scratch = own / 'guard'
+            scratch.mkdir()
+            meta['guard'] = req['guard']
         _handover_put(meta_dir / f'{snap_id}.json', json.dumps(meta, indent=1))
+        if 'guard' in req:
+            paused = ws_guard(dict(folder=meta['folder'], guard=req['guard']), scratch).get('paused', False)
         try:
             pretrust(wt_dir)
         except Exception:
             pass
-        return {'ok': True, 'snap_id': snap_id, 'folder': f'snap:{snap_id}', 'path': str(wt_dir), 'verified': matched}
+        return {'ok': True, 'snap_id': snap_id, 'folder': f'snap:{snap_id}', 'path': str(wt_dir), 'verified': matched,
+                **({'paused': paused} if 'guard' in req else {})}
     except Exception:
         if wt_created:
             if not unborn and not standalone:
@@ -38897,6 +39259,12 @@ def ws_drop(req, own):
     if (not isinstance(meta, dict) or meta.get('snap_id') != snap_id or meta.get('wt_dir') != str(wt_dir)
             or not isinstance(meta.get('dest_repo'), str) or not isinstance(meta.get('unborn', False), bool)):
         raise RpcError("Couldn't confirm which snapshot owns this folder. It was left alone.")
+    if mode is not None and meta.get('guard'):
+        scratch = own / 'release'
+        scratch.mkdir()
+        released = ws_guard(dict(folder='snap:' + snap_id, guard=meta['guard'], release=True), scratch)
+        if not released.get('ok'):
+            raise RpcError('Could not release the push guard yet.')
     dest_repo = meta.get('dest_repo')
     if dest_repo and not meta.get('unborn'):
         folder = folder_of(dest_repo)
@@ -38969,7 +39337,7 @@ def rpc_workspace(verb, req):
     try:
         _mark_git_scratch(own)
         return {
-            'ws_probe': ws_probe, 'ws_have': ws_have, 'ws_snapshot': ws_snapshot,
+            'ws_guard': ws_guard, 'ws_probe': ws_probe, 'ws_have': ws_have, 'ws_snapshot': ws_snapshot,
             'ws_apply': ws_apply, 'ws_verify': ws_verify, 'ws_drop': ws_drop,
             'project_status': project_status,
         }[verb](req, own)
@@ -39337,7 +39705,7 @@ def rpc_remote_run(verb, req):
 
 
 # ---------------------------------------------------------------- Project preparation (#226)
-PREP_VERBS = ('project_prep_plan', 'project_prep_run')
+PREP_VERBS = ('project_prep_plan', 'project_prep_run', 'project_prep_names')
 PREP_TIMEOUT_DEFAULT = 300
 PREP_TIMEOUT_MAX = 1800
 _PREP_ENV_KEY_RE = re.compile(r'^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=')
@@ -39409,18 +39777,22 @@ def _prep_command_safe(argv):
         if any(m in tok for m in _PREP_SHELL_META):
             return False, 'Shell pipelines and redirections are not run automatically.'
     exe = argv[0]
-    base = Path(exe).name.lower()
+    base = exe.replace(chr(92), '/').rsplit('/', 1)[-1].lower()
+    if base.endswith(('.cmd', '.bat')):
+        return False, 'Command scripts are not run automatically.'
     if base in _PREP_FORBIDDEN_BINS or base.removesuffix('.exe') in _PREP_FORBIDDEN_BINS:
         # Project-local virtualenv pip (.venv/bin/pip or .venv/Scripts/pip.exe) is allowed; global pip is not.
         norm_exe = exe.replace('\\', '/')
-        if base in ('pip', 'pip.exe', 'pip3', 'pip3.exe') and norm_exe.startswith('.venv/'):
+        if base in ('pip', 'pip.exe', 'pip3', 'pip3.exe') and norm_exe in ('.venv/bin/pip', '.venv/Scripts/pip.exe'):
             pass
         else:
             return False, f'"{base}" changes system-wide tools or runs a shell, so it is skipped.'
     low = [a.lower() for a in argv]
-    if any(a in ('-g', '--global', '--location=global', '--system', '--user') for a in low[1:]):
+    if any(a.split('=', 1)[0] in ('-g', '--global', '--system', '--user', '--prefix', '--root', '--target')
+           or a == '--location=global' for a in low[1:]):
         return False, 'Global package installs are not run automatically.'
-    if base in ('npm', 'pnpm', 'yarn', 'bun') and 'global' in low[1:3]:
+    base = base.removesuffix('.exe')
+    if base in ('npm', 'pnpm', 'yarn', 'bun') and 'global' in low[1:]:
         return False, 'Global package installs are not run automatically.'
     if base in ('cargo', 'go', 'gem') and len(low) > 1 and low[1] == 'install':
         return False, f'"{base} install" changes global tools, so it is skipped.'
@@ -39431,21 +39803,28 @@ def _prep_command_safe(argv):
     return True, ''
 
 
-def _prep_env_names(path):
+def _prep_env_names(path, filled=False):
     """Read ONLY variable names from an env file (never values)."""
     names = []
-    if not path.is_file() or path.is_symlink():
+    if path.is_symlink():
+        raise RpcError('Could not check a linked environment file.')
+    if not path.is_file():
         return names
     try:
         with path.open('rb') as fp:
-            raw = fp.read(128 * 1024).decode('utf-8', 'replace')
-    except OSError:
-        return names
+            data = fp.read(128 * 1024 + 1)
+            if len(data) > 128 * 1024:
+                raise RpcError('The environment file is too large to check.')
+            raw = data.decode('utf-8-sig')
+    except (OSError, UnicodeError):
+        raise RpcError('Could not read the environment file.') from None
     for line in raw.splitlines():
         s = line.strip()
         if not s or s.startswith('#'):
             continue
         m = _PREP_ENV_KEY_RE.match(s)
+        if filled and m and re.fullmatch(r'''(?:""|'')?\s*(?:#.*)?''', s[m.end():].strip()):
+            continue
         if m and m.group(1) not in names:
             names.append(m.group(1))
     return names
@@ -39493,7 +39872,63 @@ def _prep_venv_pip():
     return '.venv/Scripts/pip.exe' if IS_WIN else '.venv/bin/pip'
 
 
-def project_prep_plan(req):
+def _prep_accounts(req):
+    missing_accounts = []
+    for name in req.get('need_accounts') or ():
+        if not isinstance(name, str) or not name.strip():
+            raise RpcError('Check the required account names.')
+        if name == AGENT_AGY:
+            signed = agy_signed()[0]
+        else:
+            rows = (codex_accounts() if name == AGENT_CODEX else accounts() if name == AGENT_CLAUDE
+                    else [a for a in all_accounts() if a['id'] == name])
+            signed = False
+            for row in rows:
+                state = signed_in_now(row['id'], time.time())
+                if state is True:
+                    signed = True
+                    break
+                if state is None:
+                    signed = None
+        if signed is None:
+            raise RpcError('Could not confirm sign-in for ' + name + '. Check again.')
+        if not signed:
+            missing_accounts.append(name)
+
+    return sorted(set(missing_accounts))
+
+
+def project_prep_names(req):
+    if 'folder' in req:
+        cwd = resolve_folder(req['folder'])
+        keys = set()
+        for filename in ('.env.example', '.env.sample', '.env.template'):
+            keys.update(_prep_env_names(cwd / filename))
+        config = cwd / '.devcontainer' / 'devcontainer.json'
+        if not config.parent.is_symlink() and not config.is_symlink() and config.is_file():
+            try:
+                with config.open('rb') as fp:
+                    data = json.loads(_prep_strip_jsonc(fp.read(256 * 1024).decode()))
+            except (OSError, ValueError):
+                data = None
+            for field in ('remoteEnv', 'containerEnv'):
+                mapping = data.get(field) if isinstance(data, dict) else None
+                if isinstance(mapping, dict):
+                    for value in mapping.values():
+                        if isinstance(value, str):
+                            keys.update(_PREP_LOCAL_ENV_RE.findall(value))
+        if keys:
+            keys.difference_update(_prep_env_names(cwd / '.env', filled=True))
+        return {'ok': True, 'missing_keys': sorted(key for key in keys if not os.environ.get(key))}
+    keys = req.get('keys')
+    if not isinstance(keys, list) or not all(isinstance(k, str) and re.fullmatch('[A-Za-z_][A-Za-z0-9_]*', k)
+                                             for k in keys):
+        raise RpcError('Check the required key names.')
+    return {'ok': True, 'missing_accounts': _prep_accounts(req),
+            'missing_keys': sorted({key for key in keys if not os.environ.get(key)})}
+
+
+def project_prep_plan(req, *, stamps=None):
     """Inspect a project folder read-only and build an approval plan. Never runs any command."""
     folder = req.get('folder') or ''
     if not isinstance(folder, str) or not folder.strip():
@@ -39521,6 +39956,9 @@ def project_prep_plan(req):
         return None
 
     def _add_step(sid, label, rel, argv):
+        if sid == 'devcontainer-post' and scan_sync_secret(' '.join(argv)):
+            skipped.append({'file': rel, 'display': 'postCreateCommand', 'reason': 'Check for keys before running this command.'})
+            return
         ok, why = _prep_command_safe(argv)
         if not ok:
             skipped.append({'file': rel, 'display': ' '.join(argv), 'reason': why})
@@ -39598,7 +40036,7 @@ def project_prep_plan(req):
                 if any(m in pcc for m in _PREP_SHELL_META):
                     skipped.append({
                         'file': '.devcontainer/devcontainer.json',
-                        'display': pcc.strip()[:200],
+                        'display': 'postCreateCommand',
                         'reason': 'Shell pipelines and chained commands in devcontainer.json are not run automatically.',
                     })
                 else:
@@ -39617,7 +40055,7 @@ def project_prep_plan(req):
                 if k not in wanted_keys:
                     wanted_keys.append(k)
 
-    present_keys = set(_prep_env_names(cwd / '.env'))
+    present_keys = set() if req.get('copy_plan') else set(_prep_env_names(cwd / '.env', filled=True))
     present_keys.update(k for k, v in os.environ.items() if v)
     have_keys = req.get('have_keys')
     if isinstance(have_keys, list):
@@ -39636,27 +40074,14 @@ def project_prep_plan(req):
             seen_tools.add(exe)
     missing_tools = sorted(seen_tools)
 
-    missing_accounts = []
-    for name in req.get('need_accounts') or ():
-        if not isinstance(name, str) or not name.strip():
-            raise RpcError('Check the required account names.')
-        if name == AGENT_AGY:
-            signed = agy_signed()[0]
-        else:
-            rows = (codex_accounts() if name == AGENT_CODEX else accounts() if name == AGENT_CLAUDE
-                    else [a for a in all_accounts() if a['id'] == name])
-            signed = False
-            for row in rows:
-                state = signed_in_now(row['id'], time.time())
-                if state is True:
-                    signed = True
-                    break
-                if state is None:
-                    signed = None
-        if signed is None:
-            raise RpcError('Could not confirm sign-in for ' + name + '. Check again.')
-        if not signed:
-            missing_accounts.append(name)
+    ties = []
+    if req.get('check_ties') is True:
+        if accounts_load().get('unread'):
+            raise RpcError('Could not check accounts for this folder. Check again.')
+        ties = [aid for agent in (AGENT_CLAUDE, AGENT_CODEX)
+                for aid in [account_for_folder(cwd, agent)] if aid]
+    required = sorted(set((req.get('need_accounts') or []) + ties))
+    missing_accounts = _prep_accounts(dict(req, need_accounts=required)) if not req.get('inspect_source') else []
 
     plan_payload = {
         'folder': str(cwd),
@@ -39668,13 +40093,31 @@ def project_prep_plan(req):
     if req.get('copy_plan') is True:
         plan_payload.pop('folder')
         plan_hash = hashlib.sha256(json.dumps(plan_payload, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
-    stamp = _prep_stamp_read(local_hash, cwd)
+    if stamps is not None:
+        stamps.append(local_hash)
+    # A stamp for creating an environment cannot stand in for a missing environment.
+    stamp = None if venv_planned else _prep_stamp_read(local_hash, cwd)
+    if any(s['id'] == 'py-pip' for s in steps):
+        # A rerun can switch in either direction between these two command lists.
+        commands = list(plan_payload['commands'])
+        if venv_planned:
+            commands.pop(next(i for i, s in enumerate(steps) if s['id'] == 'py-venv'))
+        else:
+            commands.insert(next(i for i, s in enumerate(steps) if s['id'] == 'py-pip'),
+                            ['python3', '-m', 'venv', '.venv'])
+        other = dict(plan_payload, folder=str(cwd), commands=commands)
+        other_hash = hashlib.sha256(json.dumps(other, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        if stamps is not None:
+            stamps.append(other_hash)
+        if not venv_planned:
+            stamp = stamp or _prep_stamp_read(other_hash, cwd)
     complete = not (missing_tools or missing_keys or missing_accounts)
     already_ready = complete and (stamp is not None or not steps)
     return {
         'ok': True,
         'folder': folder,
         'resolved': str(cwd), 'local_hash': local_hash,
+        'required_keys': sorted(set(wanted_keys)), 'required_accounts': required,
         'setup_files': setup_files,
         'steps': steps,
         'skipped_commands': skipped,
@@ -39699,7 +40142,8 @@ def project_prep_run(req):
     if not isinstance(approved, list) or not all(isinstance(c, list) and c and all(isinstance(x, str) for x in c) for c in approved):
         raise ValueError('approved_commands must be a list of command argument lists')
 
-    fresh = project_prep_plan(req)
+    stamps = []
+    fresh = project_prep_plan(dict(req, inspect_source=False), stamps=stamps)
     if fresh['plan_hash'] != plan_hash:
         return {
             'ok': False,
@@ -39722,6 +40166,10 @@ def project_prep_run(req):
         if not ok:
             raise RpcError(why)
 
+    if approved:
+        # A failed or interrupted rerun invalidates both versions of the plan.
+        for stamp in stamps:
+            (_prep_root() / f'{stamp}.json').unlink(missing_ok=True)
     results = []
     kw = {'creationflags': 0x08000000} if IS_WIN else {}
     for step, argv in zip(fresh['steps'], approved):
@@ -39775,7 +40223,7 @@ def project_prep_run(req):
 
 
 def rpc_prep(verb, req):
-    return {'project_prep_plan': project_prep_plan, 'project_prep_run': project_prep_run}[verb](req)
+    return {'project_prep_names': project_prep_names, 'project_prep_plan': project_prep_plan, 'project_prep_run': project_prep_run}[verb](req)
 
 
 # ---------------------------------------------------------------- Master agent git worktrees (#188)

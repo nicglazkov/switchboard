@@ -90,6 +90,12 @@ pub struct FailoverSnapshot {
     #[serde(default)]
     pub safe_to_repeat: Vec<String>,
     #[serde(default)]
+    pub reply_saves: Vec<String>,
+    #[serde(default)]
+    pub pending_saves: Vec<String>,
+    #[serde(default)]
+    pub large_saves: Vec<String>,
+    #[serde(default)]
     pub checkpoints: Vec<CheckpointSummary>,
     #[serde(default)]
     pub forks: Vec<ForkSummary>,
@@ -231,7 +237,10 @@ mod tests {
         let off = mark_safe_body("laptop", "s1", false);
         assert_eq!(off["safe"], false);
 
-        let mut snap = FailoverSnapshot::default();
+        let mut snap: FailoverSnapshot =
+            serde_json::from_str(r#"{"reply_saves":["laptop:s1"],"large_saves":["laptop:s1"]}"#).unwrap();
+        assert_eq!(snap.reply_saves, vec!["laptop:s1"]);
+        assert_eq!(snap.large_saves, snap.reply_saves);
         assert!(!snap.is_safe_to_repeat("laptop:s1"));
         snap.safe_to_repeat.push("laptop:s1".into());
         assert!(snap.is_safe_to_repeat("laptop:s1"));

@@ -379,6 +379,7 @@ pub struct SettingsView {
     add_target: Entity<InputState>,
     error: Option<String>,
     download_space: Option<String>,
+    checking_space: bool,
     /// "Let chats start other chats" is being saved.
     starts_saving: bool,
     /// "Notify me about sub-chats too" is being saved.
@@ -569,6 +570,7 @@ impl SettingsView {
             add_target,
             error: None,
             download_space: None,
+            checking_space: false,
             starts_saving: false,
             sub_notify_saving: false,
             chat_notify_saving: false,
@@ -1495,7 +1497,7 @@ impl SettingsView {
                     )
                     .child(
                         ui::ghost(t, "st-chat-notify-cancel", Some("Cancel"), None)
-                            .h(px(30.))
+                            .h(crate::ui::font(30.))
                             .px(px(10.))
                             .text_size(ui::font(12.5))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_chat_notify_confirm(cx))),
@@ -1740,7 +1742,7 @@ impl SettingsView {
             .id(id)
             .flex_1()
             .min_w(px(160.))
-            .h(px(32.))
+            .h(crate::ui::font(32.))
             .px(px(10.))
             .flex()
             .items_center()
@@ -1772,12 +1774,16 @@ impl SettingsView {
                     .child("Save")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_edit(cx))),
             )
-            .child(ui::ghost(t, ids.2, Some("Cancel"), None).h(px(32.)).px(px(10.)).text_size(ui::font(13.)).on_click(
-                cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.edit = None;
-                    cx.notify();
-                }),
-            ))
+            .child(
+                ui::ghost(t, ids.2, Some("Cancel"), None)
+                    .h(crate::ui::font(32.))
+                    .px(px(10.))
+                    .text_size(ui::font(13.))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.edit = None;
+                        cx.notify();
+                    })),
+            )
             .into_any_element()
     }
 
@@ -1927,7 +1933,7 @@ impl SettingsView {
         let field = |inp: &Entity<InputState>, w: f32| {
             div()
                 .w(px(w))
-                .h(px(32.))
+                .h(crate::ui::font(32.))
                 .px(px(10.))
                 .flex()
                 .items_center()
@@ -1999,7 +2005,7 @@ impl SettingsView {
                             .gap(px(8.))
                             .child(
                                 ui::ghost(t, "st-add-x", Some("Cancel"), None)
-                                    .h(px(32.))
+                                    .h(crate::ui::font(32.))
                                     .px(px(10.))
                                     .text_size(ui::font(13.))
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -2069,7 +2075,7 @@ impl SettingsView {
                         div()
                             .flex_1()
                             .min_w(px(160.))
-                            .h(px(32.))
+                            .h(crate::ui::font(32.))
                             .px(px(10.))
                             .flex()
                             .items_center()
@@ -2209,7 +2215,7 @@ impl SettingsView {
         let focused = self.field.focus_handle(cx).is_focused(window);
         let os = Self::os_name(m.os.as_deref());
         let back = ui::ghost(t, "st-back", Some("All computers"), Some("back"))
-            .h(px(28.))
+            .h(crate::ui::font(28.))
             .px(px(8.))
             .text_size(ui::font(13.))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.go(Section::Machines, cx)));
@@ -2361,6 +2367,13 @@ impl SettingsView {
         about.push(Self::crow(t, "Kind", Some(kind), Some(kinds.into_any_element())));
         body = body.child(Self::group(t, "About this computer", None, about));
 
+        let target = name.clone();
+        body = body.child(ui::line_btn(t, "computer-setup", 30.).child("Preview shared setup").on_click(cx.listener(
+            move |this, _: &ClickEvent, _, cx| {
+                this.shared.setup = Some(target.clone());
+                this.go(Section::SharedFiles, cx);
+            },
+        )));
         // Install, Update, Sign in
         body = body.children(self.agents_group(t, &name, cx));
         body = body.children(self.subs_group(t, &m, cx));
@@ -2498,7 +2511,7 @@ impl SettingsView {
         let row = ui::option_row(
             t,
             "Carry on when this computer sleeps",
-            "Save checkpoints between replies so you can carry on from another computer if this one sleeps. Automatic moves run only for chats you mark safe to repeat.",
+            "Save after replies for chats on this computer unless you turn it off in chat details. Only chats marked Safe to repeat can move automatically.",
             "Off by default. Both copies stay intact if this computer wakes up, and pushing stays paused until you choose which copy to keep.",
             ui::switch(t, "st-sleep-failover", on, false)
                 .aria_label("Carry on when this computer sleeps")
@@ -2702,7 +2715,7 @@ impl SettingsView {
                         })
                         .child(
                             ui::ghost(t, "st-root-type", Some("Type a path"), None)
-                                .h(px(30.))
+                                .h(crate::ui::font(30.))
                                 .px(px(8.))
                                 .text_size(ui::font(13.))
                                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -2792,7 +2805,7 @@ impl SettingsView {
                             .role(gpui::Role::Button)
                             .aria_label(format!("Open {}", f.name))
                             .flex_none()
-                            .min_h(px(32.))
+                            .min_h(crate::ui::font(32.))
                             .px(px(8.))
                             .flex()
                             .items_center()
@@ -2848,7 +2861,7 @@ impl SettingsView {
                     )
                     .child(
                         ui::ghost(t, "st-pick-x", Some("Cancel"), None)
-                            .h(px(30.))
+                            .h(crate::ui::font(30.))
                             .px(px(10.))
                             .text_size(ui::font(13.))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -3014,7 +3027,7 @@ impl SettingsView {
                     div()
                         .id("st-extra")
                         .flex_1()
-                        .h(px(32.))
+                        .h(crate::ui::font(32.))
                         .px(px(10.))
                         .flex()
                         .items_center()
@@ -3271,7 +3284,7 @@ impl SettingsView {
                         Some(if arming { "Remove saved setup" } else { "Remove" }),
                         None,
                     )
-                    .h(px(28.))
+                    .h(crate::ui::font(28.))
                     .px(px(8.))
                     .text_size(ui::font(12.5))
                     .when(arming, |d| d.text_color(t.bad))
@@ -3984,6 +3997,47 @@ impl SettingsView {
 }
 
 impl SettingsView {
+    fn check_space(&mut self, clear: bool, cx: &mut Context<Self>) {
+        if self.checking_space {
+            return;
+        }
+        self.checking_space = true;
+        self.download_space = Some(if clear { "Clearing downloads…" } else { "Checking storage…" }.into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { crate::update::download_space(clear) }).await;
+            let _ = this.update(cx, |v, cx| {
+                v.checking_space = false;
+                v.download_space = Some(result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(unix)]
+    fn review_app(&mut self, scan: fn() -> Result<crate::removal::Review, String>, cx: &mut Context<Self>) {
+        if self.removal.busy || self.removal.plan.is_some() {
+            return;
+        }
+        self.removal.busy = true;
+        self.removal.note = "Checking files…".into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { scan() }).await;
+            let _ = this.update(cx, |v, cx| {
+                v.removal.busy = false;
+                v.removal.note.clear();
+                match result {
+                    Ok(plan) => v.removal.plan = Some(plan),
+                    Err(e) => v.removal.note = e,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     #[cfg(not(unix))]
     fn review_removal(&mut self, scan: fn() -> crate::removal_inventory::Inventory, cx: &mut Context<Self>) {
         if self.reviewing_removal || self.removal_inventory.is_some() {
@@ -4012,15 +4066,15 @@ impl SettingsView {
         }
         let Some(inventory) = &self.removal_inventory else {
             return panel
-                .child(ui::line_btn(t, "review", 32.).child("Review removal").on_click(cx.listener(
-                    |v, _: &ClickEvent, _, cx| {
+                .child(ui::line_btn(t, "review", 32.).aria_label("Review removal").child("Review removal").on_click(
+                    cx.listener(|v, _: &ClickEvent, _, cx| {
                         v.review_removal(crate::removal_inventory::Inventory::windows, cx);
-                    },
-                )))
+                    }),
+                ))
                 .into_any_element();
         };
         panel = panel.child(ui::wrap(inventory.warning())).child(ui::wrap(
-            "Windows uses a separate uninstaller. It removes the app, shortcuts and known cache files. Leave the settings option off to keep your settings and the link to your home computer.",
+            "To remove Switchboard, open Windows Settings, then Apps, then Installed apps. Choose Uninstall for Switchboard. It removes the app, shortcuts and known cache files. Leave the settings option off to keep your settings and the link to your home computer.",
         )).child(ui::wrap(
             "Your chats and server stay here. The current uninstaller lists other files it will keep. If you have an older uninstaller, move your own files out of these folders first.",
         ));
@@ -4028,10 +4082,12 @@ impl SettingsView {
             panel = panel.child(ui::wrap(line.clone()).text_size(ui::font(13.)));
         }
         panel
-            .child(ui::line_btn(t, "keep", 32.).child("Cancel").on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
-                v.removal_inventory = None;
-                cx.notify();
-            })))
+            .child(ui::line_btn(t, "keep", 32.).aria_label("Cancel").child("Cancel").on_click(cx.listener(
+                |v, _: &ClickEvent, _, cx| {
+                    v.removal_inventory = None;
+                    cx.notify();
+                },
+            )))
             .into_any_element()
     }
 
@@ -4043,29 +4099,29 @@ impl SettingsView {
             box_ = box_.child(ui::wrap(r.note.clone()));
         }
         if r.busy {
-            return box_.child("Removing Switchboard…").into_any_element();
+            return box_.into_any_element();
         }
         let choose = |id: &'static str, title: &'static str| {
-            ui::line_btn(t, id, 32.).child(title).on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
-                let r = &mut v.removal;
-                if r.busy {
-                    return;
-                }
-                if id == "keep" {
-                    *r = Default::default();
-                    cx.notify();
-                    return;
-                }
-                r.note.clear();
-                r.plan = crate::removal::review().map_err(|e| r.note = e).ok();
-                cx.notify();
-            }))
+            ui::line_btn(t, id, 32.).aria_label(title).child(title).on_click(cx.listener(
+                move |v, _: &ClickEvent, _, cx| {
+                    let r = &mut v.removal;
+                    if r.busy {
+                        return;
+                    }
+                    if id == "keep" {
+                        *r = Default::default();
+                        cx.notify();
+                        return;
+                    }
+                    v.review_app(crate::removal::review, cx);
+                },
+            ))
         };
         let Some(plan) = &r.plan else {
             return box_.child(choose("review", "Review app removal")).into_any_element();
         };
         box_ = box_.child(ui::wrap(
-            "Only the app moves to the Trash. The helper, login items, home server, chats, settings, sign-ins, keys, caches and shortcuts stay.",
+            "Only the app moves to the Trash. The helper, login items, home server, chats, settings, sign-ins, keys, caches, logs and shortcuts stay. Paired devices stay connected.",
         ));
         box_ = box_.child(ui::wrap(plan.inventory.warning()));
         for item in &plan.files.remove {
@@ -4082,32 +4138,40 @@ impl SettingsView {
         }
         let plan = plan.clone();
         box_.child(choose("keep", "Cancel"))
-            .child(ui::primary_btn(t, "remove-now", 34.).child("Move app to Trash and quit").on_click(cx.listener(
-                move |v, _: &ClickEvent, _, cx| {
-                    if v.removal.busy || v.removal.plan.as_ref() != Some(&plan) {
-                        return;
-                    }
-                    v.removal.busy = true;
-                    cx.notify();
-                    let plan = plan.clone();
-                    cx.spawn(async move |this, cx| {
-                        let result = cx.background_executor().spawn(async move { crate::removal::run(plan) }).await;
-                        let _ = this.update(cx, |v, cx| {
-                            v.removal.busy = false;
-                            v.removal.plan = None;
-                            match result {
-                                Ok(()) => {
-                                    v.removal.note = "App removed. Quit to finish.".into();
-                                    cx.defer(crate::view::request_quit);
+            .child(
+                ui::primary_btn(t, "remove-now", 34.)
+                    .aria_label("Move app to Trash and quit")
+                    .child("Move app to Trash and quit")
+                    .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
+                        if v.removal.busy || v.removal.plan.as_ref() != Some(&plan) {
+                            return;
+                        }
+                        v.removal.busy = true;
+                        v.removal.note = "Moving the app to the Trash…".into();
+                        cx.notify();
+                        let plan = plan.clone();
+                        cx.spawn(async move |this, cx| {
+                            let result = cx.background_executor().spawn(async move { crate::removal::run(plan) }).await;
+                            let removed = result.is_ok();
+                            let _ = this.update(cx, |v, cx| {
+                                v.removal.busy = false;
+                                v.removal.plan = None;
+                                match result {
+                                    Ok(()) => {
+                                        v.removal.note = "App removed. Quit to finish.".into();
+                                    }
+                                    Err(e) => v.removal.note = e,
                                 }
-                                Err(e) => v.removal.note = e,
+                                cx.notify();
+                            });
+                            // The person confirmed both actions even if Settings has closed.
+                            if removed {
+                                cx.update(crate::view::request_quit);
                             }
-                            cx.notify();
-                        });
-                    })
-                    .detach();
-                },
-            )))
+                        })
+                        .detach();
+                    })),
+            )
             .into_any_element()
     }
 
@@ -4116,7 +4180,7 @@ impl SettingsView {
         let off = sb_core::update::off_reason().is_some();
         let ctl = if off {
             ui::ghost(t, "st-upd-how", Some("How updates work"), None)
-                .h(px(32.))
+                .h(crate::ui::font(32.))
                 .px(px(10.))
                 .text_size(ui::font(13.))
                 .on_click(|_, _, cx| {
@@ -4125,7 +4189,7 @@ impl SettingsView {
                 .into_any_element()
         } else {
             ui::ghost(t, "st-upd-check", Some(if app.update_busy { "Checking" } else { "Check now" }), None)
-                .h(px(32.))
+                .h(crate::ui::font(32.))
                 .px(px(10.))
                 .text_size(ui::font(13.))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.app.update(cx, |s, cx| s.look_for_update(cx))))
@@ -4166,19 +4230,18 @@ impl SettingsView {
                     .flex()
                     .child(ui::ghost(t, "cache-size", Some("Check size"), None).on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| {
-                            this.download_space = Some(crate::update::download_space(false));
-                            cx.notify();
+                            this.check_space(false, cx);
                         },
                     )))
                     .child(ui::ghost(t, "cache-clear", Some("Clear downloads"), None).on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| {
-                            this.download_space = Some(crate::update::download_space(true));
-                            cx.notify();
+                            this.check_space(true, cx);
                         },
                     )))
                     .into_any_element(),
             ))
             .children(self.model_notes_row(t, cx))
+            .child(ui::wrap("Remove Switchboard from this computer").font_weight(FontWeight::SEMIBOLD))
             .child(self.removal_panel(t, cx))
             .into_any_element()
     }
@@ -4207,7 +4270,7 @@ impl SettingsView {
             .aria_label(label)
             .aria_selected(on)
             .flex_none()
-            .h(px(32.))
+            .h(crate::ui::font(32.))
             .px(px(10.))
             .flex()
             .items_center()
@@ -4269,7 +4332,7 @@ impl SettingsView {
             nav = nav.child(
                 div()
                     .flex_none()
-                    .h(px(24.))
+                    .h(crate::ui::font(24.))
                     .when(i > 0, |d| d.mt(px(12.)))
                     .px(px(10.))
                     .flex()
@@ -4305,7 +4368,7 @@ impl SettingsView {
                                 .role(gpui::Role::Tab)
                                 .aria_selected(mon)
                                 .aria_label(m.label.clone())
-                                .min_h(px(30.))
+                                .min_h(crate::ui::font(30.))
                                 .py(px(5.))
                                 .pl(px(30.))
                                 .pr(px(10.))
@@ -4665,6 +4728,20 @@ mod view_tests {
         let w = cx.add_window(|window, cx| SettingsView::new(section, window, cx));
         cx.run_until_parked();
         w
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn app_removal_review_is_async_and_reports_a_failed_scan(cx: &mut TestAppContext) {
+        let w = settings(Section::Updates, cx);
+        w.update(cx, |v, _, cx| {
+            v.review_app(|| Err("Unavailable".into()), cx);
+            v.review_app(|| panic!("duplicate scan"), cx);
+            assert!(v.removal.busy && v.removal.plan.is_none());
+        })
+        .unwrap();
+        cx.run_until_parked();
+        w.update(cx, |v, _, _| assert!(!v.removal.busy && v.removal.note == "Unavailable")).unwrap();
     }
 
     #[cfg(not(unix))]

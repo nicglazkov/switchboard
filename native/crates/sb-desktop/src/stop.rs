@@ -90,7 +90,7 @@ impl BoardView {
                     .aria_label(format!("Confirm stop, {left} seconds remaining"))
                     .flex_none()
                     .relative()
-                    .h(px(28.))
+                    .h(crate::ui::font(28.))
                     .pl(px(11.))
                     .pr(px(5.))
                     .gap(px(8.))

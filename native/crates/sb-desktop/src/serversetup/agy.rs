@@ -113,7 +113,7 @@ impl BoardView {
                 .aria_label(format!("Open installation instructions for {name}"))
                 .on_click(move |_: &ClickEvent, _, cx| crate::state::open_link(cx, &p))
         });
-        let small = |s: gpui::SharedString| ui::wrap(s).text_size(px(12.5)).text_color(t.ink2);
+        let small = |s: gpui::SharedString| ui::wrap(s).text_size(crate::ui::font(12.5)).text_color(t.ink2);
         let body = div()
             .flex()
             .items_center()
@@ -124,7 +124,7 @@ impl BoardView {
         self.agent_box(&t, agent, fix)
             .child(body)
             .children(command.map(|run| Self::runs(&t, run)))
-            .children(why.map(|w| ui::wrap(w).text_size(px(12.5)).text_color(t.bad)))
+            .children(why.map(|w| ui::wrap(w).text_size(crate::ui::font(12.5)).text_color(t.bad)))
             .children(page.map(|p| div().flex().child(p)))
             .children(self.setup_never_ask(c, agent))
             .into_any_element()

@@ -1322,7 +1322,7 @@ impl ChatPage {
         };
         div()
             .flex_none()
-            .h(px(44.))
+            .h(crate::ui::font(44.))
             .px(px(16.))
             .flex()
             .items_center()
@@ -1448,7 +1448,7 @@ impl ChatPage {
         let line = div()
             .id(SharedString::from(format!("chat-tool-{n}")))
             .w_full()
-            .min_h(px(28.))
+            .min_h(crate::ui::font(28.))
             .px(px(8.))
             .flex()
             .items_center()

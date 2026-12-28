@@ -4701,7 +4701,11 @@ class Features:
                 log('could not forget own Codex chats: ' + traceback.format_exc(limit=1))
 
     def after_poll(self):
-        try:  # first: a computer that came back gets its waiting work before anything slower runs
+        try:
+            self.failover.reconnect()
+        except Exception:
+            log('Could not confirm push protection on reconnect.')
+        try:
             self.later.tick()
         except Exception:
             log('queue failed: ' + traceback.format_exc())
@@ -4964,6 +4968,8 @@ class Features:
         if path == '/api/prep':
             return self.prep.post(body, origin=origin)
         if path == '/api/failover':
+            if body.get('op') == 'resolve' and self.app._non_person_sender(body, origin, ua):
+                raise self.HttpError(403, 'Only a person can choose a copy.')
             return self.failover.post(body, origin=origin)
         if path == '/api/model_switch':
             return self.switches.post(body, origin=origin)

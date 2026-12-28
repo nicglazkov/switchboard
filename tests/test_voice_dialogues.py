@@ -7,7 +7,7 @@ from tests.test_voice import SPOKEN
 
 
 class BoardDialogues(unittest.TestCase):
-    def play(self, turns, expected=(), prepare=None):
+    def play(self, turns, expected=(), prepare=None, helper=False):
         board = setup()
         if prepare:
             prepare(board)
@@ -15,7 +15,7 @@ class BoardDialogues(unittest.TestCase):
         ticket = None
         for words, fragment in turns:
             heard = not words.startswith('~')
-            request = dict(session='a'*24, text=words.lstrip('~'), op='board', ticket=ticket, heard=heard)
+            request = dict(session='a'*24, text=words.lstrip('~'), op='board', ticket=ticket, heard=heard, helper=helper)
             result = board.voice.turn(request, 'desktop', 'local', 'app')
             line = result['say']
             self.assertIn(fragment, line, words)
@@ -32,13 +32,46 @@ class BoardDialogues(unittest.TestCase):
         self.assertEqual(actual, list(expected))
 
     def test_follow_up_needs_a_name(self):
-        self.play([('What needs attention?', 'Colors'), ('The first one', 'Which chat'),
-                   ('Yes go ahead', 'Which chat'), ('Colors', 'Talk'), ('Cancel', 'Cancelled')])
+        self.play([('What needs attention?', 'Colors'), ('The first one', 'Talk to Colors'),
+                   ('Yes but wait', 'Talk'), ('Cancel', 'Cancelled')])
         self.play([('Open checkout', 'Which chat'), ('Send a message', 'Which chat'),
                    ('Actually make that blue', 'Which chat'), ('Send it', 'Which chat'),
                    ('Garden', 'Talk'), ('Cancel', 'Cancelled')])
-        self.play([("What’s waiting?", 'Colors'), ('Read the first one', 'Which chat'),
+        self.play([("What’s waiting?", 'Colors'), ('Read the first one', 'Tests passed'),
                    ('Allow it once', 'Tap'), ('Deny it', 'Tap'), ('Skip it', 'Nothing pending')])
+
+    def test_read_the_other_answer_without_opening_it(self):
+        self.play([('What is running?', 'Garden'), ('Read that one', 'Which chat'),
+                   ('The second one', 'Garden on desk said'), ('Thanks', 'help')],
+                  prepare=lambda b: b.rows[-1].update(status='busy'))
+
+    def test_replaced_question_does_not_change_the_reference(self):
+        b = setup()
+        self.assertIn('Colors', b.board('Who needs me?')['say'])
+        b.rows[1]['status'] = 'idle'
+        b.rows[2]['status'] = 'waiting'
+        self.assertIn('changed', b.board('The one that asked me')['say'])
+        self.assertNotIn('focus', b.board('Yes'))
+        self.assertFalse(b.sent)
+
+    def test_missing_choices_still_need_a_name(self):
+        self.play([('What needs attention?', 'Colors'), ('The second one', 'Which chat'),
+                   ('Yes go ahead', 'Which chat'), ('Colors', 'Talk'), ('Cancel', 'Cancelled')])
+
+    def test_yes_with_a_second_recipient_is_not_a_delivery(self):
+        self.play([('Tell Launch to check the build', 'Send'),
+                   ('Yes and tell Garden to check the tests', 'Send'),
+                   ('Cancel', 'Cancelled'), ('Thanks', 'help')])
+
+    def test_no_name_to_guess_after_a_changed_subject(self):
+        self.play([('Which chats are running?', 'Launch'), ('Where did we discuss tulips?', 'Which chat'),
+                   ('That one', 'Which chat'), ('Cancel', 'Cancelled')])
+        self.play([('What is running?', 'Launch'), ('Which computers are online?', 'Online'),
+                   ('That one', 'Which chat'), ('Cancel', 'Cancelled')])
+        self.play([('Open Launch', 'Talk'), ('Find Garden', 'Talk to Garden'),
+                   ('The other one', 'Which chat'), ('Cancel', 'Cancelled')])
+        self.play([('Who needs me?', 'Colors'), ('Go back', 'board'),
+                   ('This one', 'Which chat'), ('Cancel', 'Cancelled')])
 
     def test_topic_and_destination_are_separate(self):
         self.play([('New chat', 'work on'), ('On the laptop', 'work on'), ('With Codex', 'work on'),
@@ -204,3 +237,279 @@ class BoardDialogues(unittest.TestCase):
         self.assertFalse(board.sent)
         board.board('yes', moved['ticket'])
         self.assertEqual(board.sent[0]['machine'], 'desk')
+
+    def test_walking_references(self):
+        for status, reference, title, goodbye in [
+            ('What needs me?', 'That one', 'Colors', 'Thanks'),
+            ('What’s running?', 'Take me to that one', 'Launch', 'Good evening'),
+            ('Who just finished?', 'Open that one', 'Garden', 'Thank you'),
+            ('What’s waiting?', 'The one that asked me something', 'Colors', 'Are you there'),
+            ('What’s going on?', 'The one that asked', 'Colors', 'Hi there'),
+            ('Anything running?', 'Number one', 'Launch', 'How are you'),
+            ('What needs my attention?', 'Switch to this one', 'Colors', 'Hello'),
+            ('What’s done?', 'One', 'Garden', 'Thanks'),
+            ('Any questions?', 'Open the one that asked me', 'Colors', 'Thank you'),
+            ('Which chats are busy?', 'Um, that one', 'Launch', 'Good morning'),
+        ]:
+            with self.subTest(reference=reference):
+                self.play([(status, 'desk'), (reference, 'Talk to ' + title),
+                           ('Yes but wait', 'Talk'), ('Cancel', 'Cancelled'), (goodbye, 'help')])
+
+    def test_walking_corrections(self):
+        def pair(board):
+            board.rows[-1].update(status='busy')
+
+        for pick, correction, expected in [
+            ('Number two', 'Wait, no, the other one', 'Launch'),
+            ('2', 'No, the first one', 'Launch'),
+            ('The second one', 'Sorry, the other one', 'Launch'),
+            ('Two', 'I mean the first one', 'Launch'),
+            ('Too', 'The other one', 'Launch'),
+            ('The first one', 'Wait, the second one', 'Garden'),
+            ('1', 'No, number two', 'Garden'),
+            ('Number 1', 'Actually, the other one', 'Garden'),
+            ('Open the first one', 'Switch to the other one', 'Garden'),
+            ('Take me to the first one', 'I meant the second one', 'Garden'),
+        ]:
+            with self.subTest(pick=pick):
+                self.play([('What’s running?', 'Garden'), (pick, 'Talk'), (correction, 'Talk to ' + expected),
+                           ('Yes', 'Talking to ' + expected), ('Go back', 'board')], prepare=pair)
+
+    def test_walking_search(self):
+        def login(board):
+            board.rows[0]['last_prompt'] = 'Fix the login bug'
+            board.rows[2]['last_prompt'] = 'Check the login form'
+
+        for words, choice, name in [
+            ('Where did we fix the login bug?', 'The first one', 'Launch'),
+            ('Find the login chat', 'Max', 'Max'),
+            ('Which chat did I fix login in?', 'Number 2', 'Max'),
+            ('Search my chats for login', 'Launch on desk', 'Launch'),
+            ('Find the chat about login', 'The second one', 'Max'),
+            ('Show me that conversation about login', 'One', 'Launch'),
+            ('Where was the chat about login?', 'The first one', 'Launch'),
+            ('In which chat did we fix login?', 'Number two', 'Max'),
+            ('Look for my chat about login', 'Max on desk', 'Max'),
+            ('Find login', 'Launch', 'Launch'),
+        ]:
+            with self.subTest(words=words):
+                self.play([(words, 'Launch on desk or Max'), (choice, 'Talk to ' + name),
+                           ('Where did we plant the garden?', 'Talk to Garden'), ('No', 'Cancelled')], prepare=login)
+
+    def test_walking_change_of_subject(self):
+        for first, detail, next_words, next_detail in [
+            ('Open Launch and then tell Max to wait', 'one at a time', 'Open Max', 'Talk'),
+            ('Stop Launch and open Max', 'one at a time', 'Stop Launch', 'Stop work'),
+            ('Tell Launch to run lint and tell Max to run tests', 'one at a time', 'Open Launch', 'Talk'),
+            ('Ask Launch to check it then ask Max to retry', 'one at a time', 'Find Max', 'Talk'),
+            ('Tell Launch to start and stop Max', 'one at a time', 'Find Launch', 'Talk'),
+            ('Where did we discuss zebras?', 'Which chat', 'Go to Garden', 'Talk'),
+            ('The last thing I started', 'Which chat', 'Open Mat', 'Talk'),
+            ('That one', 'Which chat', 'Open Map', 'Which chat'),
+            ('What about the laptop?', 'new chat', 'Yes but wait', 'new chat'),
+            ('Which chat is stuck?', 'new chat', 'Maybe', 'new chat'),
+        ]:
+            with self.subTest(first=first):
+                self.play([('Hey, are you there?', 'help'), (first, detail), (next_words, next_detail),
+                           ('Never mind', 'Cancelled'), ('Thank you', 'help')])
+
+    def test_work_with_and_without_helper(self):
+        for helper in (False, True):
+            for words in (
+                'I want to fix the computer vision script',
+                "can you find out why the build isn't working",
+                'help me write replies to the landlord',
+                'is the server running out of disk space',
+                'find a good board game for four',
+                'Find a chat app for two people',
+                'Go to the docs and fix the introduction',
+                'Look for a chat bot for the team',
+            ):
+                with self.subTest(helper=helper, words=words):
+                    calls = []
+
+                    def prepare(board):
+                        board.fleet.snapshot = lambda: dict(machines=[dict(name='desk', online=True,
+                            features=['voice_lookup'], sessions=board.rows)])
+                        board._call = lambda *args, **kwargs: calls.append(args)
+
+                    self.play([('Hello', 'help'), (words, 'Start a new chat'), ('Yes but wait', 'Start a new chat'),
+                               ('Sure', 'On it'), ('Go back', 'board')], [('desk', None, words)],
+                              prepare=prepare, helper=helper)
+                    self.assertFalse(calls)
+
+    def test_failed_search_offers_a_new_chat_with_the_same_words(self):
+        words = 'Where did we fix the login bug?'
+        self.play([(words, 'Which chat'), ('New chat', 'Start a new chat'), ('Yes', 'On it'),
+                   ('Go back', 'board')], [('desk', None, words)])
+
+    def test_only_shown_choices_and_current_identity(self):
+        b = setup()
+        b.rows[-1]['status'] = 'busy'
+        b.board("What's running?")
+        pair = b.board('That one')
+        self.assertEqual([x['label'] for x in pair['choices']], ['Launch on desk', 'Garden on desk', 'Cancel'])
+        b.rows[-1]['account'] = 'changed'
+        self.assertIn('changed', b.board('Number two', pair['ticket'])['say'])
+        self.assertFalse(b.sent)
+
+    def test_last_started_is_a_completed_job_not_the_last_opened_chat(self):
+        b = setup()
+        b.post = lambda *args, **kw: dict(ok=True, job='job')
+        b.job = lambda *args: dict(machine='desk', state='done', sid='x')
+        offer = b.board('Start a chat to check the price')
+        watch = b.board('Yes', offer['ticket'])
+        b.board('', watch['ticket'])
+        b.board('Open Launch')
+        self.assertIn('Talk to Max', b.board('The last thing I started')['say'])
+        b.now += 901
+        self.assertIn('Which chat', b.board('The last thing I started')['say'])
+
+
+class BoardGuide(unittest.TestCase):
+    question = 'Which of my chats looks stuck?'
+
+    def setUp(self):
+        self.b = setup()
+        self.b.fleet.snapshot = lambda: dict(machines=[dict(name='desk', online=True,
+            features=['voice_lookup'], sessions=self.b.rows)])
+        self.b._call = self.call
+        self.prompts = []
+        self.answer = '{"answer":"Launch is still working."}'
+
+    def call(self, machine, request, timeout):
+        if request['verb'] == 'transcript':
+            return dict(ok=True, items=[dict(k='text', text='Tests passed.' if request['sid'] == 'a'
+                                             else 'Password is bluebird.')])
+        self.assertEqual(request['verb'], 'voice_lookup')
+        self.prompts.append(request['prompt'])
+        return dict(ok=True, text=self.answer)
+
+    def ask(self, text=None, **options):
+        return self.b.say(self.question if text is None else text, op='board', helper=True, **options)
+
+    def test_opt_in_rules_privacy_and_reuse(self):
+        self.b.rows.append(dict(title='Token bluebird', sid='private', status='idle'))
+        self.b.board(self.question)
+        self.ask("What's running?")
+        self.ask('Which chat knows my password?')
+        self.assertFalse(self.prompts)
+        self.assertIn('Launch is still working', self.ask()['say'])
+        self.ask('Which chats need attention first?')
+        self.assertEqual(len(self.prompts), 2)
+        self.assertIn('Launch is still working', self.prompts[1])
+        self.assertIn('Tests passed', self.prompts[0])
+        self.assertNotIn('bluebird', str(self.prompts))
+        self.assertNotIn('desk', str(self.prompts))
+        self.assertFalse(self.b.sent)
+
+    def test_only_real_open_proposals_and_never_an_execution(self):
+        for bad in ('not JSON', '{"answer":"Password is bluebird."}', '{"action":"open","target":true}',
+                    '{"action":"open","target":99}', '{"action":"open","target":1,"text":"Hi"}',
+                    *('{"action":"%s","target":1}' % kind for kind in ('send', 'start', 'stop', 'allow'))):
+            self.answer = bad
+            self.assertIn('Start a new chat', self.ask()['say'])
+        self.answer = '{"action":"open","target":1}'
+        offer = self.ask()
+        self.assertTrue(offer['confirm'])
+        self.assertNotIn('focus', offer)
+        self.assertIn('Talk to Launch', offer['say'])
+        self.b.rows[0]['sid'] = 'different'
+        self.assertNotIn('focus', self.b.board('yes', offer['ticket']))
+        self.assertFalse(self.b.sent)
+
+    def test_named_question_and_order_spoken_by_helper(self):
+        self.answer = '{"answer":"Garden finished. Launch is still working."}'
+        self.assertIn('Garden finished', self.ask('Why did Launch take so long?')['say'])
+        self.assertIn('Talk to Garden', self.b.board('Number one')['say'])
+        self.assertFalse(self.b.sent)
+
+    def test_new_work_uses_only_original_words_and_defaults(self):
+        self.answer = '{"action":"new"}'
+        words = 'Please find the chat about planting tulips.'
+        offer = self.ask(words, defaults={'agent': 'codex'})
+        self.assertEqual(len(self.prompts), 1)
+        self.assertIn('Start a new chat with Codex', offer['say'])
+        self.assertTrue(offer['confirm'])
+        self.assertEqual(self.b.voice.tickets[offer['ticket']][2]['text'], words)
+        self.assertFalse(self.b.sent)
+        self.b.board('Yes', offer['ticket'])
+        self.assertEqual(self.b.sent[0]['prompt'].removesuffix(SPOKEN), words)
+
+    def test_previous_turn_is_not_the_current_answer(self):
+        call = self.b._call
+        def changed(machine, request, timeout):
+            if request['verb'] == 'transcript':
+                return dict(items=[dict(k='text', text='Previous turn.'), dict(k='user', text='New request')])
+            return call(machine, request, timeout)
+        self.b._call = changed
+        self.ask()
+        self.assertTrue(self.prompts)
+        self.assertNotIn('Previous turn', self.prompts[0])
+
+    def test_private_titles_and_replies_stay_out(self):
+        self.b.rows.append(dict(title='Passwords bluebird', sid='secret', status='idle'))
+        self.b.rows[0]['title'] = 'Recovery phrase bluebird'
+        self.ask()
+        self.assertTrue(self.prompts)
+        self.assertNotIn('bluebird', str(self.prompts))
+
+    def test_device_cannot_collect_another_devices_lookup(self):
+        from unittest.mock import patch
+        with patch.object(self.b.voice, 'ask_guide'), patch('voice.LOOKUP_CUE', 0), patch('voice.threading.Timer'):
+            result = self.ask()
+        try:
+            token = result['ticket']
+            other = self.b.voice.turn(dict(session='b'*24, text='', op='board', helper=True, ticket=token),
+                                      'desktop', 'local', 'app')
+            self.assertNotIn('ticket', other)
+            self.assertTrue(self.ask('', ticket=token)['looking'])
+            self.assertIn('Cancelled', self.ask('cancel', ticket=token)['say'])
+        finally:
+            self.b.voice.guide.release()
+
+    def test_failed_worker_start_releases_the_guide(self):
+        from unittest.mock import patch
+        with patch('voice.threading.Thread.start', side_effect=RuntimeError):
+            self.assertIn('Start a new chat', self.ask()['say'])
+        self.assertFalse(self.b.voice.lookups)
+        self.assertIn('Launch is still working', self.ask()['say'])
+
+    def test_no_answer_about_a_replaced_chat(self):
+        call = self.b._call
+        def replace(machine, request, timeout):
+            if request['verb'] == 'voice_lookup':
+                self.b.rows[0]['sid'] = 'other'
+            return call(machine, request, timeout)
+        self.b._call = replace
+        self.assertIn('list changed', self.ask()['say'])
+        self.assertFalse(self.b.sent)
+
+    def test_busy_and_unavailable_keep_the_request(self):
+        with self.b.voice.guide:
+            self.assertIn('Start a new chat', self.ask()['say'])
+        self.b.fleet.snapshot = lambda: dict(machines=[dict(name='desk', online=True, sessions=self.b.rows)])
+        self.assertIn('Start a new chat', self.ask()['say'])
+        self.assertFalse(self.prompts)
+        self.assertFalse(self.b.sent)
+
+    def test_late_or_interrupted_lookup(self):
+        from unittest.mock import patch
+        for interrupt in (True, False):
+            with patch.object(self.b.voice, 'ask_guide'):
+                with patch('voice.LOOKUP_CUE', 0), patch('voice.threading.Timer'):
+                    result = self.ask()
+                self.assertEqual(result['say'], 'Let me look.')
+                ticket = result['ticket']
+                job = next(iter(self.b.voice.lookups.values()))
+                self.assertTrue(self.ask('', ticket=ticket)['looking'])
+                if not interrupt:
+                    self.b.now += 12
+                line = self.ask("What's running?" if interrupt else '', ticket=ticket)
+                self.assertIn('Launch' if interrupt else 'Start a new chat', line['say'])
+                if not interrupt:
+                    self.assertEqual(self.b.voice.tickets[line['ticket']][2]['text'], self.question)
+                self.assertTrue(job['cancelled'].is_set())
+                self.b.voice.guide.release()
+                self.assertNotIn('focus', self.ask('', ticket=ticket))
+        self.assertFalse(self.b.sent)

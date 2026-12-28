@@ -108,11 +108,12 @@ pub fn start_card(t: &Theme, app: &Entity<AppState>, st: &AppState, s: &Session,
     let a = *open.first()?;
     let more = open.len() - 1;
     let id = |what: &str| SharedString::from(format!("start-{what}-{}-{}", at.key(), a.id));
-    let small = |text: String| ui::wrap(text).text_size(px(12.)).line_height(relative(1.45)).text_color(t.dim);
+    let small =
+        |text: String| ui::wrap(text).text_size(crate::ui::font(12.)).line_height(relative(1.45)).text_color(t.dim);
     let shut = at == At::Page && st.start_shut.contains(&a.id);
     let title = ui::wrap(a.title())
         .flex_1()
-        .text_size(px(if at == At::Board { 12.5 } else { 13.5 }))
+        .text_size(crate::ui::font(if at == At::Board { 12.5 } else { 13.5 }))
         .line_height(relative(1.4))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(t.ink);
@@ -148,7 +149,7 @@ pub fn start_card(t: &Theme, app: &Entity<AppState>, st: &AppState, s: &Session,
             .min_w_0()
             .flex()
             .gap(px(8.))
-            .text_size(px(12.))
+            .text_size(crate::ui::font(12.))
             .line_height(relative(1.45))
             .child(div().flex_none().w(px(44.)).text_color(t.dim).child(name))
             .child(ui::wrap(value).flex_1().text_color(t.ink2))
@@ -158,7 +159,7 @@ pub fn start_card(t: &Theme, app: &Entity<AppState>, st: &AppState, s: &Session,
         // On the board two lines say which one it is; the details have all of it.
         body = body.child(
             ui::wrap(format!("“{task}”"))
-                .text_size(px(12.5))
+                .text_size(crate::ui::font(12.5))
                 .line_height(relative(1.4))
                 .text_color(t.ink2)
                 .when(at == At::Board, |d| d.line_clamp(2).text_ellipsis()),
@@ -185,7 +186,12 @@ pub fn start_card(t: &Theme, app: &Entity<AppState>, st: &AppState, s: &Session,
                 .flex()
                 .flex_col()
                 .gap(px(3.))
-                .child(ui::wrap(w.text.clone()).text_size(px(12.5)).line_height(relative(1.4)).text_color(t.ink))
+                .child(
+                    ui::wrap(w.text.clone())
+                        .text_size(crate::ui::font(12.5))
+                        .line_height(relative(1.4))
+                        .text_color(t.ink),
+                )
                 .children(items.iter().map(|i| {
                     div()
                         .w_full()
@@ -193,7 +199,7 @@ pub fn start_card(t: &Theme, app: &Entity<AppState>, st: &AppState, s: &Session,
                         .pl(px(8.))
                         .border_l_1()
                         .border_color(t.line2)
-                        .text_size(px(11.5))
+                        .text_size(crate::ui::font(11.5))
                         .line_height(relative(1.45))
                         .font_family(crate::theme::NUM)
                         .text_color(t.ink2)
@@ -309,7 +315,11 @@ pub fn start_card(t: &Theme, app: &Entity<AppState>, st: &AppState, s: &Session,
 
 /// On the chat's card while its details are open: one line, as the whole question is there.
 pub fn start_line(t: &Theme, a: &StartAsk) -> AnyElement {
-    ui::wrap(a.title()).text_size(px(12.5)).line_height(relative(1.4)).text_color(t.ink2).into_any_element()
+    ui::wrap(a.title())
+        .text_size(crate::ui::font(12.5))
+        .line_height(relative(1.4))
+        .text_color(t.ink2)
+        .into_any_element()
 }
 
 #[cfg(test)]

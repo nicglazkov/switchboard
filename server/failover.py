@@ -1,12 +1,13 @@
 """Carry on somewhere else when a computer goes to sleep (#227).
 
-Off by default on every computer until a person turns it on in Settings.
+Reply saves are off until a person turns them on for a chat.
 Saves checkpoints ONLY between steps (never mid-step), reusing #224 non-mutating workspace snapshots
-(which exclude secrets and never alter a checkout). Continuing elsewhere creates an isolated copy and
+without touching Git hooks. Continuing elsewhere creates an isolated copy and
 warns that the sleeping computer may have newer work. When the sleeping computer wakes, BOTH copies
 are kept and pushing/deploying is blocked on both until the person chooses which copy to keep.
 Automatic failover runs ONLY when BOTH the computer's sleep setting AND the chat's safe_to_repeat
 flag were explicitly turned on by a person."""
+import hashlib
 import json
 import os
 import posixpath
@@ -16,6 +17,16 @@ import time
 from pathlib import Path
 
 import durable
+from syncfiles import scan_secret
+
+
+def _safe_text(value, limit):
+    if not isinstance(value, str) or scan_secret(value) or re.search(
+            r'(?i)password|passphrase|token|secret|api[ _-]?key|private key|bearer |[a-z0-9_+/-]{32,}', value):
+        return ''
+    return value.strip()[:limit]
+
+
 
 SID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 FORK_ID_RE = re.compile(r'f-[0-9a-f]{12}')
@@ -52,8 +63,8 @@ def is_push_or_deploy_command(command):
 
 def _blank_store():
     return {
-        'enabled_machines': {},
-        'safe_to_repeat': {},
+        'enabled_machines': {}, 'reply_saves': {}, 'oversize': {}, 'releases': {}, 'pending': {},
+        'safe_to_repeat': {}, 'retired': {}, 'choices': {},
         'checkpoints': {},
         'forks': {},
         'auto_tried': {},  # chat: the checkpoint it carried on from by itself. Once for each, also when the answer was lost
@@ -76,6 +87,13 @@ class Failover:
         self.away = {}  # machine: when this server first missed it
         self.failed = {}  # chat: when its checkpoint last failed
         self.saving = set()
+        self.waiting = {}  # FIFO, one outstanding reply per chat
+        self.applying = set()
+        self.saving_folders = {}
+        self.sweep_at = 0
+        self.bases = {}
+        self.reconnecting = threading.Lock()
+        self.worker = False
         self.moving = set()  # chats being carried on right now
 
     def _take(self, raw, _status):
@@ -203,6 +221,9 @@ class Failover:
             forks.sort(key=lambda x: x.get('created_at') or 0.0, reverse=True)
             return {
                 'enabled_machines': {k: bool(v) for k, v in self.data['enabled_machines'].items() if v},
+                'reply_saves': sorted(self._saving_keys()),
+                'large_saves': sorted(self.data['oversize']),
+                'pending_saves': sorted(self.data['pending']),
                 'safe_to_repeat': sorted(k for k, v in self.data['safe_to_repeat'].items() if v),
                 'checkpoints': ckpts,
                 'forks': forks,
@@ -222,6 +243,12 @@ class Failover:
         if op == 'setting':
             self.app._by_person(origin)
             return self.set_machine(body)
+        if op == 'release_guard':
+            self.app._by_person(origin)
+            return self.release_guard(body)
+        if op == 'reply_saves':
+            self.app._by_person(origin)
+            return self.set_saves(body)
         if op == 'mark_safe':
             self.app._by_person(origin)
             return self.mark_safe(body)
@@ -237,7 +264,7 @@ class Failover:
             return self.carry_on(body, origin=origin, auto=False)
         if op == 'resolve':
             self.app._by_person(origin)
-            return self.resolve(body)
+            return self.resolve(body, person=True)
         raise self.HttpError(400, 'unknown failover action')
 
     def set_machine(self, body):
@@ -256,6 +283,174 @@ class Failover:
         if hasattr(self.app, 'bump'):
             self.app.bump()
         return {'ok': True, 'machine': machine, 'enabled': enabled}
+
+    def _enabled(self, key):
+        return self.data['reply_saves'].get(key, self.data['enabled_machines'].get(key.rsplit(':', 1)[0])) is True
+
+    def _saving_keys(self):
+        keys = set(self.data['reply_saves']) | set(self.data['checkpoints'])
+        for m in self.data['enabled_machines']:
+            keys.update(self._key(m, row['sid']) for row in self._state(m).get('sessions') or ()
+                        if isinstance(row, dict) and isinstance(row.get('sid'), str))
+        return {key for key in keys if self._enabled(key)}
+
+    def set_saves(self, body):
+        m = self.app._machine(body.get('machine'))
+        sid, on = body.get('sid'), body.get('enabled')
+        if not isinstance(sid, str) or not SID_RE.fullmatch(sid) or type(on) is not bool:
+            raise self.HttpError(400, 'Choose a chat and a save setting.')
+        k = self._key(m, sid)
+        with self.lock:
+            self.mem.need()
+            with self.mem.change(lambda: self.data):
+                self.data['reply_saves'][k] = on
+                if not on:
+                    self.waiting.pop((m, sid), None)
+                    self.data['pending'].pop(k, None)
+                    self.data['oversize'].pop(k, None)
+        self.app.bump()
+        return {'ok': True}
+
+    def replied(self, machine, sid):
+        key = self._key(machine, sid)
+        with self.lock:
+            if not self.mem.open() or not self._enabled(key):
+                return
+            if self._unresolved_fork_for(machine, sid):
+                self.waiting.pop((machine, sid), None)
+                return
+            # A newer reply invalidates automatic carry-on even before the worker
+            # can reach this chat, including when the source goes offline first.
+            if key in self.data['checkpoints'] and key not in self.data['pending']:
+                self.data['pending'][key] = True
+                try:
+                    self._save()
+                except OSError:
+                    self.mem.dirty = True  # keep the block in memory and retry on poll
+            self.waiting[machine, sid] = None
+            if self.worker:
+                return
+            self.worker = True
+        threading.Thread(target=self._drain, daemon=True).start()
+
+    def _drain(self):
+        while True:
+            with self.lock:
+                if not self.waiting:
+                    self.worker = False
+                    return
+                ready = next((pair for pair in self.waiting if self._key(*pair) not in self.saving
+                              and self._key(*pair) not in self.moving), None)
+                if not ready:
+                    self.worker = False
+                    return
+                self.waiting.pop(ready)
+            m, sid = ready
+            try:
+                result = self.checkpoint(m, sid, reply=True)
+                if not result.get('ok'):
+                    self.failed[self._key(m, sid)] = (self.app.clock(), None)
+            except Exception:
+                self.failed[self._key(m, sid)] = (self.app.clock(), None)
+            self.app.bump()
+
+    @staticmethod
+    def _token(fid, side):
+        return hashlib.sha256((fid + side).encode()).hexdigest()[:32]
+
+    def _queue_release(self, fork, side):
+        target = dict(machine=fork[side + '_machine'], folder=fork.get(side + '_folder') or '')
+        if side == 'orig':
+            target['sid'] = fork['orig_sid']
+        self.data['releases'][self._token(fork['id'], side)] = target
+
+    def release_guard(self, body):
+        machine, sid = self.app._machine(body.get('machine')), body.get('sid')
+        if not isinstance(sid, str) or not SID_RE.fullmatch(sid):
+            raise self.HttpError(400, 'Choose a chat first.')
+        with self.lock:
+            self.mem.need()
+            with self.mem.change(lambda: self.data):
+                for fork in self.data['forks'].values():
+                    for side in ('orig', 'dst'):
+                        if (fork.get(side + '_machine'), fork.get(side + '_sid')) == (machine, sid):
+                            self._queue_release(fork, side)
+                            fork[side + '_released'] = True
+                            line = f" Direct pushes from {fork[side + '_label']} are not paused."
+                            if line not in fork['warning']:
+                                fork['warning'] += line
+        self._release()
+        self.app.bump()
+        return {'ok': True}
+
+    def reconnect(self):
+        if not self.reconnecting.acquire(False):
+            return
+        try:
+            with self.lock:
+                if not self.mem.open():
+                    return
+                work = [dict(f) for f in self.data['forks'].values() if isinstance(f, dict)
+                        and f.get('state') in ('active', 'starting') and not f.get('orig_woke')
+                        and self._online(f['orig_machine'])]
+            for f in work:
+                m = f['orig_machine']
+                paused = False
+                if self._state(m).get('features') is None:
+                    continue
+                if 'carry_guard' in self._state(m)['features'] and not f.get('orig_released'):
+                    try:
+                        where = (dict(sid=f['orig_sid']) if self._session_row(m, f['orig_sid']) or not f.get('orig_folder')
+                                 else dict(folder=f['orig_folder']))
+                        result = self.app._call(m, dict(where, verb='ws_guard', guard=self._token(f['id'], 'orig')), timeout=8)
+                        if not result.get('ok') or type(result.get('paused')) is not bool:
+                            continue
+                        paused = result['paused']
+                    except Exception:
+                        continue
+                with self.lock:
+                    current = self.data['forks'].get(f['id'])
+                    if not current:
+                        with self.mem.change(lambda: self.data):
+                            self._queue_release(f, 'orig')
+                        continue
+                    with self.mem.change(lambda: self.data):
+                        if current.get('orig_released') or current['state'] == 'resolved':
+                            self._queue_release(current, 'orig')
+                        if current['state'] == 'resolved':
+                            continue
+                        current.update(orig_woke=True, woke_at=self.app.clock())
+                        if current['state'] == 'active':
+                            current['state'] = 'diverged'
+                        if not paused and not current.get('orig_released'):
+                            current['warning'] += f" Direct pushes from {current['orig_label']} are not paused."
+                self.app.bump()
+        finally:
+            self.reconnecting.release()
+
+    def _release(self):
+        with self.lock:
+            pending = [(t, v) for t, v in self.data['releases'].items() if t not in self.applying]
+        for token, target in pending:
+            m = target['machine']
+            if not self._online(m) or 'carry_guard' not in (self._state(m).get('features') or ()):
+                continue
+            try:
+                req = dict(verb='ws_guard', guard=token, release=True)
+                try:
+                    if not target.get('folder'):
+                        raise ValueError()
+                    result = self.app._call(m, dict(req, folder=target['folder']), timeout=8)
+                except Exception:
+                    if not target.get('sid'):
+                        continue
+                    result = self.app._call(m, dict(req, sid=target['sid']), timeout=8)
+                if result.get('ok'):
+                    with self.lock:
+                        with self.mem.change(lambda: self.data):
+                            self.data['releases'].pop(token, None)
+            except Exception:
+                continue
 
     def mark_safe(self, body):
         machine = self.app._machine(body.get('machine'))
@@ -278,20 +473,33 @@ class Failover:
         return {'ok': True, 'key': key, 'safe_to_repeat': safe}
 
     # ---------------------------------------------------------------- Between-steps checkpointing
-    def checkpoint(self, machine, sid, explicit=False):
+    def checkpoint(self, machine, sid, explicit=False, reply=False, scheduled=False):
         key = self._key(machine, sid)
         with self.lock:
             if key in self.moving or key in self.saving:
                 raise self.HttpError(409, 'This chat is already being saved or copied.')
+            self.mem.need()
+            scope = (machine, (self._session_row(machine, sid) or {}).get('folder') or '')
+            if scheduled and ((machine, sid) in self.waiting or scope in self.saving_folders.values()):
+                return {'ok': False}
+            if (reply or scheduled) and not self._enabled(key):
+                return {'ok': False}
+            if self._unresolved_fork_for(machine, sid):
+                return {'ok': False}
             self.saving.add(key)
+            self.saving_folders[key] = scope
         try:
-            return self._checkpoint(machine, sid, explicit)
+            return self._checkpoint(machine, sid, explicit, reply)
         finally:
             with self.lock:
                 self.saving.discard(key)
+                self.saving_folders.pop(key, None)
+                again = (machine, sid) in self.waiting and not self.worker
+            if again:
+                self.replied(machine, sid)
 
-    def _checkpoint(self, machine, sid, explicit):
-        """Save a non-mutating checkpoint (files via #224 snapshot + note + progress) ONLY between steps."""
+    def _checkpoint(self, machine, sid, explicit, reply):
+        """Save a checkpoint (files via #224 snapshot + note + progress) ONLY between steps."""
         label = self._label(machine)
         if not self._online(machine):
             if explicit:
@@ -306,40 +514,51 @@ class Failover:
             if explicit:
                 raise self.HttpError(404, "Switchboard hasn't seen that chat.")
             return {'ok': False, 'skipped': 'missing'}
-        if self._is_mid_step(machine, sid, row=row):
+        if (not reply or 'carry_guard' not in (self._state(machine).get('features') or ())) and self._is_mid_step(machine, sid, row=row):
             if explicit:
                 raise self.HttpError(409, 'This chat is in the middle of a step. Wait until the reply finishes before saving a checkpoint.')
             return {'ok': False, 'skipped': 'mid_step'}
 
         folder = row.get('folder') or ''
-        snap_req = {'verb': 'ws_snapshot', 'sid': sid}
-        if folder:
-            snap_req['folder'] = folder
-        snap = self.app._call(machine, snap_req, timeout=45)
+        key = self._key(machine, sid)
+        with self.lock:
+            if key not in self.data['pending'] or self.mem.dirty:
+                with self.mem.change(lambda: self.data):
+                    self.data['pending'][key] = True
+        modern = 'carry_guard' in (self._state(machine).get('features') or ())
+        if not reply and (explicit or time.monotonic() >= self.bases.get((machine, folder), (0,))[0]):
+            self._remember_bases(machine, folder, row.get('project'))
+        snap_req = dict(verb='ws_snapshot', sid=sid, folder=folder, checkpoint=True,
+                        have=self.bases.get((machine, folder), (0, []))[1], max_bytes=4 * 1024 * 1024, retries=1)
+        try:
+            snap = self.app._call(machine, snap_req, timeout=12)
+        except Exception as exc:
+            if any(x in str(exc).lower() for x in ('too large', 'size limit', 'exceed')):
+                with self.lock:
+                    with self.mem.change(lambda: self.data):
+                        self.data['oversize'][key] = True
+                self.app.bump()
+            raise
         if not isinstance(snap, dict) or not snap.get('ok'):
             if explicit:
                 raise self.HttpError(502, (snap or {}).get('error') or f'Could not snapshot {label}.')
             return {'ok': False, 'skipped': 'snapshot_failed'}
 
-        # Best-effort concise note/progress from helper summary (never fails checkpoint if unavailable)
-        note = ''
-        try:
-            sm = self.app._call(machine, {'verb': 'summary', 'sid': sid}, timeout=10)
-            if isinstance(sm, dict) and isinstance(sm.get('summary'), str):
-                note = sm['summary'].strip()[:MAX_NOTE_LEN]
-        except Exception:
-            pass
-        title = (row.get('title') or '').strip()[:200]
-        progress = (row.get('last_say') or row.get('status') or 'Idle after last reply')
-        if isinstance(progress, str):
-            progress = progress.strip()[:300]
-        else:
-            progress = 'Idle after last reply'
-        if not note:
-            note = title or progress
+        sm = snap.pop('reply', None)
+        if not modern:
+            summary = self.app._call(machine, dict(verb='summary', sid=sid), timeout=5)
+            recent = (summary.get('recent') or [summary.get('first') or {}])[-1]
+            if summary.get('ok'):
+                sm = dict(request=recent.get('text'), answer=summary.get('answer'))
+        if not isinstance(sm, dict):
+            return {'ok': False, 'skipped': 'no_summary'}
+        title = _safe_text(row.get('title'), 200) or 'Saved chat'
+        note = _safe_text(sm.get('request'), MAX_NOTE_LEN) or title
+        progress = _safe_text(sm.get('answer'), 1200) or 'Last reply finished.'
+        seen = _safe_text(row.get('last_say'), 300)
 
         current = self._session_row(machine, sid)
-        if not current or current != row or self._is_mid_step(machine, sid, current):
+        if (not reply or not modern) and (not current or current != row or self._is_mid_step(machine, sid, current)):
             if explicit:
                 raise self.HttpError(409, 'The chat changed. Wait for the reply to finish and save again.')
             return {'ok': False, 'skipped': 'changed'}
@@ -369,6 +588,7 @@ class Failover:
             'title': title,
             'agent': row.get('agent') or 'claude',
             'at': now,
+            'seen': seen,
             'active_seen': max(row.get('active') or 0, row.get('mtime') or 0),
             'snap_id': snap_id,
             'head': snap.get('head') or '',
@@ -383,8 +603,14 @@ class Failover:
             with self.lock:
                 self.mem.need()
                 old = self.data['checkpoints'].get(key)
+                old_id = old.get('snap_id') if isinstance(old, dict) else None
                 with self.mem.change(lambda: self.data):
+                    if isinstance(old_id, str) and re.fullmatch('ck-[0-9a-f]{12}', old_id) and old_id != snap_id:
+                        self.data['retired'][old_id] = True
                     self.data['checkpoints'][key] = meta
+                    if (machine, sid) not in self.waiting:
+                        self.data['pending'].pop(key, None)
+                    self.data['oversize'].pop(key, None)
         except durable.Unsure:
             raise
         except Exception:
@@ -395,13 +621,23 @@ class Failover:
             raise
         with self.lock:
             self.failed.pop(key, None)
-            old_id = old.get('snap_id') if isinstance(old, dict) else None
-            if isinstance(old_id, str) and SNAP_ID_RE.fullmatch(old_id) and old_id != snap_id and not self._snap_used_by_fork(old_id):
-                try:
-                    (self.ckpt_dir / f'{old_id}.json').unlink(missing_ok=True)
-                except OSError:
-                    pass
-        return {'ok': True, 'checkpoint': meta}
+        if old_id:
+            self._retire_payloads([old_id])
+        return {'ok': True, 'checkpoint': {k: v for k, v in meta.items() if k not in ('guard', 'seen')}}
+
+    def _retire_payloads(self, ids):
+        for snap_id in ids:
+            with self.lock:
+                if (not isinstance(snap_id, str) or not re.fullmatch('ck-[0-9a-f]{12}', snap_id)
+                        or snap_id not in self.data['retired'] or self._snap_used_by_fork(snap_id)
+                        or any(c.get('snap_id') == snap_id for c in self.data['checkpoints'].values() if isinstance(c, dict))):
+                    continue
+            try:
+                (self.ckpt_dir / f'{snap_id}.json').unlink(missing_ok=True)
+            except OSError:
+                continue
+            with self.lock:
+                self.data['retired'].pop(snap_id, None)
 
     def _snap_used_by_fork(self, snap_id):
         return any(
@@ -410,9 +646,35 @@ class Failover:
         )
 
     # ---------------------------------------------------------------- Carry on elsewhere
+    def _remember_bases(self, machine, folder, project):
+        # Never wait for another computer on the reply notification path.
+        common = None
+        until = time.monotonic() + 4
+        projects = getattr(self.app.feat, 'projects', None)
+        if not project and projects and folder:
+            try:
+                project = projects.project_of(machine, folder)
+            except Exception:
+                return
+        for dst in self.app.fleet.machines:
+            if dst == machine or not self._has_snap(dst):
+                continue
+            try:
+                dest = self._resolve_dst_folder(dst, dict(project=project, folder=folder))
+                left = until - time.monotonic()
+                if left < 1:
+                    common = set()
+                    break
+                result = self.app._call(dst, dict(verb='ws_have', folder=dest), timeout=left)
+                have = set(result.get('have') or ()) if result.get('ok') else set()
+                common = have if common is None else common & have
+            except Exception:
+                continue
+        self.bases[machine, folder] = (time.monotonic() + 60, sorted(common or ())[:500])
+
     def _pick_destination(self, orig_machine, ckpt, requested_dst=None):
         def ready(m):
-            return self._has_snap(m) and 'start_id' in (self._state(m).get('features') or ())
+            return self._has_snap(m) and {'start_id'}.issubset(self._state(m).get('features') or ())
 
         if requested_dst:
             dst = self.app._machine(requested_dst)
@@ -472,7 +734,7 @@ class Failover:
             raise self.HttpError(400, 'bad session id')
         key = self._key(orig, sid)
         with self.lock:
-            if key in self.moving or key in self.saving:
+            if key in self.moving or key in self.saving or (orig, sid) in self.waiting:
                 if auto:
                     return {'ok': False, 'skipped': 'moving'}
                 raise self.HttpError(409, 'This chat is already being carried on.')
@@ -482,13 +744,17 @@ class Failover:
         finally:
             with self.lock:
                 self.moving.discard(key)
+                again = (orig, sid) in self.waiting and not self.worker
+            if again:
+                self.replied(orig, sid)
 
     def _carry_on(self, body, orig, sid, key, auto):
         with self.lock:
             self.mem.need()  # the copy is written down below: without that, both could push
             if auto:
                 # Auto failover runs ONLY when BOTH the computer setting AND the chat's safe_to_repeat are on!
-                if not self.data['enabled_machines'].get(orig) or not self.data['safe_to_repeat'].get(key):
+                if (key in self.failed or key in self.data['pending'] or not self._enabled(key)
+                        or not self.data['enabled_machines'].get(orig) or not self.data['safe_to_repeat'].get(key)):
                     return {'ok': False, 'skipped': 'not_allowed'}
             existing = self._unresolved_fork_for(orig, sid)
             if existing:
@@ -512,7 +778,7 @@ class Failover:
         dst, dst_folder = self._pick_destination(orig, ckpt, body.get('to'))
         if body.get('folder') and isinstance(body.get('folder'), str):
             dst_folder = body['folder'].strip()
-        if dst and 'start_id' not in (self._state(dst).get('features') or ()):
+        if dst and not {'start_id'}.issubset(self._state(dst).get('features') or ()):
             raise self.HttpError(409, 'Update Switchboard on the destination before carrying on.')
         if not dst:
             if auto:
@@ -525,6 +791,8 @@ class Failover:
                 return {'ok': False, 'skipped': 'missing_payload'}
             raise self.HttpError(409, 'The saved checkpoint file is no longer available.')
 
+        if any(payload.get(k) != v for k, v in (('machine', orig), ('sid', sid), ('snap_id', ckpt['snap_id']))):
+            raise self.HttpError(409, 'The saved copy does not match this chat.')
         snap = payload['snapshot']
         if not re.fullmatch(r's-[0-9a-f]{12}', snap.get('snap_id') or '') or not snap.get('manifest'):
             raise self.HttpError(409, 'Save a new checkpoint before copying this chat.')
@@ -537,12 +805,14 @@ class Failover:
                     return {'ok': False, 'skipped': 'tried'}
                 raise self.HttpError(409, 'This checkpoint was already used. Check the destination or save a new checkpoint.')
             if auto:
-                if not self._asleep(orig) or not self.data['enabled_machines'].get(orig) or not self.data['safe_to_repeat'].get(key):
+                if ((orig, sid) in self.waiting or not self._enabled(key) or not self._asleep(orig)
+                        or not self.data['enabled_machines'].get(orig) or not self.data['safe_to_repeat'].get(key)):
                     return {'ok': False, 'skipped': 'cancelled'}
                 with self.mem.change(lambda: self.data):
                     self.data['auto_tried'][key] = ckpt['snap_id']
+        fork_id = 'f-' + os.urandom(6).hex()
         apply_req = {
-            'verb': 'ws_apply',
+            'verb': 'ws_apply', 'guard': self._token(fork_id, 'dst'),
             'folder': dst_folder,
             'snap_id': snap['snap_id'],
             'bundle_b64': snap.get('bundle_b64') or '',
@@ -554,21 +824,47 @@ class Failover:
             'head': snap.get('head') or '',
             'branch': snap.get('branch') or '',
         }
-        applied = self.app._call(dst, apply_req, timeout=60)
+        if snap.get('incremental') is False and not body.get('folder'):
+            projects = getattr(self.app.feat, 'projects', None)
+            if not ckpt.get('project') or not projects or not any(
+                    c.get('machine') == dst for c in projects.copies(ckpt['project'])):
+                apply_req['standalone'] = True
+        token = apply_req['guard']
+        if 'carry_guard' in (self._state(dst).get('features') or ()):
+            with self.lock:
+                with self.mem.change(lambda: self.data):
+                    self.data['releases'][token] = dict(machine=dst, folder='snap:' + snap['snap_id'])
+                self.applying.add(token)
+        try:
+            return self._apply_and_start(apply_req, ckpt, orig, sid, key, dst, fork_id, auto)
+        finally:
+            with self.lock:
+                self.applying.discard(token)
+
+    def _apply_and_start(self, apply_req, ckpt, orig, sid, key, dst, fork_id, auto):
+        snap_id = apply_req['snap_id']
+        try:
+            applied = self.app._call(dst, apply_req, timeout=60)
+        except self.HttpError as exc:
+            if exc.code < 500 and not getattr(exc, 'maybe_delivered', False):
+                with self.lock:
+                    with self.mem.change(lambda: self.data):
+                        self.data['releases'].pop(apply_req['guard'], None)
+            raise
         if not isinstance(applied, dict) or not applied.get('ok'):
             if auto:
                 return {'ok': False, 'skipped': 'apply_failed'}
             raise self.HttpError(502, (applied or {}).get('error') or f'Could not create isolated copy on {self._label(dst)}.')
 
         worktree_folder = applied.get('folder')
-        if worktree_folder != 'snap:' + snap['snap_id']:
+        if worktree_folder != 'snap:' + snap_id:
             raise self.HttpError(409, 'Could not verify the isolated folder. No chat was started.')
         orig_label = self._label(orig)
         dst_label = self._label(dst)
-        warning = (
-            f'{orig_label} may have newer work since this checkpoint. '
-            'Pushing and deploying stay paused on both copies until you choose which copy to keep.'
-        )
+        warning = (f'{orig_label} may have newer work. Direct pushes can still go through on '
+                   f'{orig_label} until its push guard is active after reconnecting.')
+        if applied.get('paused') is not True:
+            warning += f' Direct pushes from {dst_label} are not paused.'
         prompt = (
             f'Carrying on from a checkpoint of {orig_label}. '
             f'{orig_label} was asleep and may have newer work not in this isolated copy ({worktree_folder}). '
@@ -584,8 +880,6 @@ class Failover:
             'agent': ckpt.get('agent') or 'claude',
         }
         now = self.app.clock()
-        orig_online = self._online(orig)
-        fork_id = 'f-' + os.urandom(6).hex()
         fork = {
             'id': fork_id,
             'orig_machine': orig,
@@ -599,8 +893,7 @@ class Failover:
             'snap_id': ckpt['snap_id'],
             'checkpoint_at': ckpt.get('at') or 0.0,
             'created_at': now,
-            'woke_at': now if orig_online else None,
-            'orig_woke': bool(orig_online),
+            'woke_at': None, 'orig_woke': False,
             'state': 'starting',
             'push_blocked_orig': True,
             'push_blocked_dst': True,
@@ -614,17 +907,28 @@ class Failover:
                 raise self.HttpError(409, 'The original chat may be working. Check it before carrying on.')
             with self.lock:
                 self.mem.need()
-                if auto and (not self._asleep(orig) or not self.data['enabled_machines'].get(orig)
-                             or not self.data['safe_to_repeat'].get(key)):
+                if auto and ((orig, sid) in self.waiting or not self._enabled(key) or not self._asleep(orig)
+                             or not self.data['enabled_machines'].get(orig) or not self.data['safe_to_repeat'].get(key)):
                     return {'ok': False, 'skipped': 'cancelled'}
                 with self.mem.change(lambda: self.data):
                     self.data['auto_tried'][key] = ckpt['snap_id']
                     self.data['forks'][fork_id] = fork
+                    self.data['releases'].pop(apply_req['guard'], None)
                 saved = True
         finally:
             if not saved:
+                if applied.get('paused'):
+                    try:
+                        self.app._call(dst, dict(verb='ws_guard', folder=worktree_folder, release=True,
+                                                 guard=self._token(fork_id, 'dst')), timeout=8)
+                    except Exception:
+                        pass
                 try:
-                    self.app._call(dst, {'verb': 'ws_drop', 'snap_id': snap['snap_id']}, timeout=20)
+                    dropped = self.app._call(dst, {'verb': 'ws_drop', 'snap_id': snap_id}, timeout=20)
+                    if dropped.get('ok'):
+                        with self.lock:
+                            with self.mem.change(lambda: self.data):
+                                self.data['releases'].pop(apply_req['guard'], None)
                 except Exception:
                     pass
         # A lost answer leaves both copies protected across a restart.
@@ -632,6 +936,8 @@ class Failover:
         if started.get('job') != fork['job']:
             raise self.HttpError(502, f'Check {dst_label}. The copy may have started.')
         fork = self._check_start(fork)
+        if fork is None:
+            raise self.HttpError(409, 'The copy did not start. The original chat is unchanged.')
         if hasattr(self.app, 'bump'):
             self.app.bump()
         return {'ok': True, 'again': False, 'fork': dict(fork)}
@@ -648,7 +954,17 @@ class Failover:
             except Exception as dropped:
                 if not isinstance(dropped, self.HttpError) or dropped.code != 400 or 'unknown job' not in str(dropped).lower():
                     return fork
-                result = {'state': 'error'}
+                with self.lock:
+                    self.mem.need()
+                    current = self.data['forks'][fork['id']]
+                    if current.get('state') != 'starting':
+                        return current
+                    with self.mem.change(lambda: self.data):
+                        self._queue_release(current, 'orig')
+                        self._queue_release(current, 'dst')
+                        del self.data['forks'][fork['id']]
+                self._release()
+                return None
         if result.get('state') not in ('done', 'error'):
             return fork
         with self.lock:
@@ -659,7 +975,8 @@ class Failover:
             if result.get('sid'):
                 fork = dict(current, dst_sid=result['sid'], state='diverged' if current['orig_woke'] else 'active')
             else:
-                fork = dict(current, state='diverged', warning='Check the copy. Switchboard could not confirm the start.')
+                fork = dict(current, state='diverged' if current['orig_woke'] else 'active',
+                            warning=current['warning'] + ' Check the copy. Switchboard could not confirm the start.')
             self.data['forks'][fork['id']] = fork
             self._save()
             return fork
@@ -713,7 +1030,7 @@ class Failover:
                     return f'Pushing from this copy on {f.get("dst_label")} is paused because you chose the original copy on {f.get("orig_label")}.'
         return None
 
-    def resolve(self, body):
+    def resolve(self, body, person=False):
         """Person chooses which copy to keep after wake: keep_moved, keep_original, or keep_both.
         Never deletes uncommitted work on either computer, and never lets both copies push."""
         fork_id = body.get('fork_id')
@@ -732,11 +1049,32 @@ class Failover:
             fork = self.data['forks'].get(fork_id)
             if not isinstance(fork, dict):
                 raise self.HttpError(404, 'No such failover copy.')
-            if fork.get('state') == 'starting':
-                raise self.HttpError(409, 'The copy may still be starting. Check the destination and try again.')
+            if fork.get('state') in ('starting', 'active'):
+                raise self.HttpError(409, 'Wait for the copy to start and the original computer to reconnect.')
             if self._key(fork['orig_machine'], fork['orig_sid']) in self.moving:
                 raise self.HttpError(409, 'Wait for the copy to finish starting.')
+            revised = fork.get('state') == 'resolved'
+            previous = fork.get('resolution')
+
+            def signature(action, side):
+                return 'keep_both-' + (side or 'moved') if action == 'keep_both' else action
+
+            selected = signature(choice, primary)
+            prior = signature(previous, fork.get('primary'))
+            receipt = body.get('_choice_request') or selected
+            seen = self.data['choices'].get(fork_id, {})
+            if not isinstance(seen, dict):
+                seen = {}
+            if revised and prior != selected and not person:
+                raise self.HttpError(409, 'A copy was already chosen. Refresh to see it.')
+            if receipt in seen:
+                return {'ok': True, 'fork': dict(fork)}
+            if revised and prior == selected:
+                with self.mem.change(lambda: self.data):
+                    self.data['choices'][fork_id] = {**seen, receipt: True}
+                return {'ok': True, 'fork': dict(fork)}
             fork = dict(fork)
+            fork.pop('primary', None)
             fork['state'] = 'resolved'
             fork['resolution'] = choice
             fork['resolved_at'] = self.app.clock()
@@ -753,6 +1091,14 @@ class Failover:
                 fork['push_blocked_orig'] = (primary != 'original')
             with self.mem.change(lambda: self.data):
                 self.data['forks'][fork_id] = fork
+                receipts = {**seen, receipt: True, selected: True}
+                if prior:
+                    receipts[prior] = True
+                self.data['choices'][fork_id] = receipts
+                key = self._key(fork['orig_machine'], fork['orig_sid'])
+                self.data['safe_to_repeat'].pop(key, None)
+                self._queue_release(fork, 'orig')
+                self._queue_release(fork, 'dst')
             old = fork.get('snap_id')
             if (isinstance(old, str) and SNAP_ID_RE.fullmatch(old) and not self._snap_used_by_fork(old)
                     and not any(c.get('snap_id') == old for c in self.data['checkpoints'].values() if isinstance(c, dict))):
@@ -760,6 +1106,7 @@ class Failover:
                     (self.ckpt_dir / f'{old}.json').unlink(missing_ok=True)
                 except OSError:
                     pass
+        self._release()
         if hasattr(self.app, 'bump'):
             self.app.bump()
         return {'ok': True, 'fork': dict(fork)}
@@ -777,31 +1124,17 @@ class Failover:
             self.polling.release()
 
     def _round(self):
+        self.reconnect()
         with self.lock:
             if not self.mem.open():
                 return
-            changed = False
             now = self.app.clock()
             for m in self.data['enabled_machines']:
                 if not self._asleep(m):
                     self.away.pop(m, None)
                 else:
                     self.away.setdefault(m, now)
-            # 1. Wake detection
-            for fid, f in list(self.data['forks'].items()):
-                if not isinstance(f, dict) or f.get('state') not in ('active', 'starting') or f.get('orig_woke'):
-                    continue
-                if self._online(f.get('orig_machine')):
-                    f = dict(f)
-                    f['orig_woke'] = True
-                    f['woke_at'] = now
-                    if f['state'] == 'active':
-                        f['state'] = 'diverged'
-                    f['push_blocked_orig'] = True
-                    f['push_blocked_dst'] = True
-                    self.data['forks'][fid] = f
-                    changed = True
-            if changed or self.mem.dirty:
+            if self.mem.dirty:
                 self._save()
                 if hasattr(self.app, 'bump'):
                     self.app.bump()
@@ -809,17 +1142,26 @@ class Failover:
             enabled = [m for m, on in self.data['enabled_machines'].items() if on]
             safe_keys = [k for k, on in self.data['safe_to_repeat'].items() if on]
             known_ckpts = dict(self.data['checkpoints'])
+            saving = self._saving_keys()
+            dirty = set(self.data['pending'])
             tried = dict(self.data['auto_tried'])
 
             pending = [f for f in self.data['forks'].values()
-                       if isinstance(f, dict) and f.get('state') == 'starting' and f.get('job')]
+                       if isinstance(f, dict) and f.get('state') == 'starting' and f.get('job')
+                       and self._key(f['orig_machine'], f['orig_sid']) not in self.moving]
+            retired = []
+            if self.data['retired'] and now >= self.sweep_at:
+                self.sweep_at = now + 600
+                retired = list(self.data['retired'])
+        self._retire_payloads(retired)
+        self._release()
         for fork in pending:
             if self._online(fork['dst_machine']) and self._check_start(fork) != fork and hasattr(self.app, 'bump'):
                 self.app.bump()
 
         # 2. Between-steps checkpoints for online enabled machines
         taken = 0
-        for m in enabled:
+        for m in sorted({k.rsplit(':', 1)[0] for k in saving}):
             if taken >= CHECKPOINT_BATCH:
                 break
             if not self._has_snap(m):
@@ -835,12 +1177,18 @@ class Failover:
                 if s.get('working') or s.get('status') in ('busy', 'waiting'):
                     continue
                 key = self._key(m, sid)
+                if key not in saving:
+                    continue
+                with self.lock:
+                    if (key in self.saving or key in self.moving or (m, sid) in self.waiting
+                            or (m, s.get('folder') or '') in self.saving_folders.values() or self._unresolved_fork_for(m, sid)):
+                        continue
                 act = max(s.get('active') or 0, s.get('mtime') or 0)
                 prev = known_ckpts.get(key)
                 progress = s.get('last_say')
                 progress = progress.strip()[:300] if isinstance(progress, str) else ''
-                if prev and act <= (prev.get('active_seen') or 0) and (
-                        not progress or progress == prev.get('progress')):
+                if key not in dirty and prev and act <= (prev.get('active_seen') or 0) and (
+                        not progress or _safe_text(progress, 300) == prev.get('seen')):
                     continue
                 attempt = (act, progress)
                 failed_at, failed_turn = self.failed.get(key, (-TRY_AGAIN, None))
@@ -848,10 +1196,11 @@ class Failover:
                     continue
                 taken += 1  # one that fails counts too: it took as long
                 try:
-                    ok = self.checkpoint(m, sid, explicit=False).get('ok')
+                    ok = self.checkpoint(m, sid, scheduled=True).get('ok')
                 except Exception:
                     ok = False
                 if ok:
+                    self.app.bump()
                     self.failed.pop(key, None)
                 else:
                     self.failed[key] = (now, attempt)
@@ -860,10 +1209,10 @@ class Failover:
         for key in safe_keys:
             if ':' not in key:
                 continue
-            m, sid = key.split(':', 1)
+            m, sid = key.rsplit(':', 1)
             if m not in enabled or not self._asleep(m) or now - self.away.get(m, now) < ASLEEP_AFTER:
                 continue
-            if key in self.failed or key not in known_ckpts or tried.get(key) == known_ckpts[key].get('snap_id'):
+            if key not in saving or key in dirty or key in self.failed or key not in known_ckpts or tried.get(key) == known_ckpts[key].get('snap_id'):
                 continue
             try:
                 self.carry_on({'machine': m, 'sid': sid}, origin='auto', auto=True)

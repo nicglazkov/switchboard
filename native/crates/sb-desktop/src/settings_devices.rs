@@ -172,9 +172,10 @@ fn first_time(done: &mut bool) -> bool {
 struct Add {
     offer: PairOffer,
     qr: Option<crate::qr::Qr>,
-    /// The devices there were when the code was made: one that is not among them is the one that joined.
+    /// Device IDs seen before the code was made.
     known: Option<Vec<String>>,
     paired: Option<String>,
+    computer: Option<String>,
 }
 
 impl Add {
@@ -183,8 +184,32 @@ impl Add {
     }
 
     fn joined<'a>(&self, list: &'a [Device]) -> Option<&'a Device> {
-        let device = keys::newly_paired(self.known.as_deref()?, list)?;
-        (device.paired <= self.offer.expires).then_some(device)
+        let known = self.known.as_deref()?;
+        let mut matches = list.iter().filter(|d| !known.contains(&d.id) && d.paired <= self.offer.expires);
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
+    }
+
+    fn observe(&mut self, list: &[Device]) -> bool {
+        if let Some(d) = self.joined(list) {
+            if self.paired.is_some() {
+                return false;
+            }
+            self.paired = Some(d.name.clone());
+            if d.kind == "computer" {
+                self.computer = d.machine.clone().filter(|m| !m.is_empty());
+            }
+            return true;
+        }
+        if let Some(known) = &self.known
+            && list.iter().any(|d| !known.contains(&d.id) && d.paired <= self.offer.expires)
+        {
+            let changed = self.paired.is_none() || self.computer.is_some();
+            self.paired = Some("More than one device".into());
+            self.computer = None;
+            return changed;
+        }
+        false
     }
 }
 
@@ -385,10 +410,8 @@ impl SettingsView {
     /// A fresh list: shown, and looked through for the device that joined with the code on screen.
     fn devices_took(&mut self, res: Result<Vec<Device>, String>, cx: &mut Context<Self>) {
         if let (Ok(list), Some(add)) = (&res, self.dev.add.as_mut())
-            && add.paired.is_none()
-            && let Some(d) = add.joined(list)
+            && add.observe(list)
         {
-            add.paired = Some(d.name.clone());
             // The report under the list counts this device from now on.
             self.app.update(cx, |s, cx| s.load_keys(cx));
         }
@@ -427,7 +450,7 @@ impl SettingsView {
             let (known, offer) = cx
                 .background_executor()
                 .spawn(async move {
-                    // The list as it is just before the code exists, so whatever is new after it is the joiner.
+                    // Take a snapshot before making the code.
                     let known = core.keys_devices();
                     (known, core.pair_device())
                 })
@@ -441,7 +464,7 @@ impl SettingsView {
                     Ok(offer) => {
                         let known = known.ok().map(|l| l.iter().map(|d| d.id.clone()).collect());
                         let qr = crate::qr::Qr::of(&offer.link);
-                        v.dev.add = Some(Add { offer, qr, known, paired: None });
+                        v.dev.add = Some(Add { offer, qr, known, paired: None, computer: None });
                         v.dev.copied = None;
                         // To the very top, page heading included (scroll_to_item stops at the first child).
                         v.scroll.set_offset(gpui::point(px(0.), px(0.)));
@@ -841,7 +864,7 @@ impl SettingsView {
             return page
                 .child(
                     ui::wrap("This home computer accepts connections by address only.")
-                        .text_size(px(13.))
+                        .text_size(crate::ui::font(13.))
                         .text_color(t.dim),
                 )
                 .into_any_element();
@@ -870,7 +893,7 @@ impl SettingsView {
                         .flex()
                         .items_start()
                         .gap(px(8.))
-                        .text_size(px(12.5))
+                        .text_size(crate::ui::font(12.5))
                         .text_color(t.dim)
                         .child(div().pt(px(2.)).child(ui::icon("lock", 13., t.faint)))
                         .child(
@@ -894,7 +917,7 @@ impl SettingsView {
             col = col.child(
                 ui::wrap(keys::BLOCK_EXPLAINS)
                     .mt(px(10.))
-                    .text_size(px(12.5))
+                    .text_size(crate::ui::font(12.5))
                     .line_height(relative(1.5))
                     .text_color(t.dim),
             );
@@ -912,7 +935,7 @@ impl SettingsView {
         let (id, block) = (d.id.clone(), !d.blocked);
         let label = if d.blocked { "Unblock" } else { "Block" };
         let button = ui::ghost(t, SharedString::from(format!("dev-block-{i}")), Some(label), None)
-            .h(px(28.))
+            .h(crate::ui::font(28.))
             .px(px(8.))
             .when(busy, |b| b.opacity(0.6))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.devices_block(id.clone(), block, cx)));
@@ -926,7 +949,7 @@ impl SettingsView {
             None
         };
         div()
-            .min_h(px(36.))
+            .min_h(crate::ui::font(36.))
             .py(px(4.))
             .flex()
             .items_center()
@@ -943,7 +966,7 @@ impl SettingsView {
                     .gap(px(8.))
                     .child(
                         ui::wrap(d.name.clone())
-                            .text_size(px(13.))
+                            .text_size(crate::ui::font(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if d.blocked { t.dim } else { t.ink }),
                     )
@@ -982,7 +1005,7 @@ impl SettingsView {
             .flex()
             .items_start()
             .gap(px(8.))
-            .text_size(px(12.5))
+            .text_size(crate::ui::font(12.5))
             .text_color(t.ink2)
             .child(div().pt(px(2.)).child(ui::spinner(id, 13., t.dim)))
             .child(ui::wrap(text).line_height(relative(1.45)))
@@ -992,7 +1015,7 @@ impl SettingsView {
     /// The server did not come back in the time the page waits.
     fn devices_late(&self, t: &Theme) -> AnyElement {
         ui::wrap("Waiting for your home computer. This page updates automatically.")
-            .text_size(px(12.5))
+            .text_size(crate::ui::font(12.5))
             .line_height(relative(1.45))
             .text_color(t.dim)
             .into_any_element()
@@ -1002,12 +1025,9 @@ impl SettingsView {
     /// way, and the command to run when it cannot restart itself.
     fn devices_refusal(&self, t: &Theme, no: &ModeRefusal, id: &'static str, cx: &Context<Self>) -> AnyElement {
         let now = AppState::now();
-        let mut col = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(ui::wrap(no.text.clone()).text_size(px(12.5)).line_height(relative(1.5)).text_color(t.ink2));
+        let mut col = div().w_full().flex().flex_col().gap(px(8.)).child(
+            ui::wrap(no.text.clone()).text_size(crate::ui::font(12.5)).line_height(relative(1.5)).text_color(t.ink2),
+        );
         for b in &no.blockers {
             col = col.child(self.devices_bullet(t, b));
         }
@@ -1032,13 +1052,13 @@ impl SettingsView {
                             .flex_1()
                             .min_w_0()
                             .font_family(NUM)
-                            .text_size(px(12.5))
+                            .text_size(crate::ui::font(12.5))
                             .text_color(t.ink)
                             .child(ui::wrap(command.clone()).line_height(relative(1.45))),
                     )
                     .child(
                         ui::line_btn(t, id, 26.)
-                            .text_size(px(12.))
+                            .text_size(crate::ui::font(12.))
                             .child(ui::icon(if label == "Copied" { "check" } else { "copy" }, 12., t.dim))
                             .child(label)
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1057,13 +1077,18 @@ impl SettingsView {
             .items_start()
             .gap(px(9.))
             .child(div().flex_none().mt(px(6.)).size(px(6.)).rounded_full().border_1().border_color(t.dim))
-            .child(ui::wrap(line.to_string()).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.ink2))
+            .child(
+                ui::wrap(line.to_string())
+                    .text_size(crate::ui::font(12.5))
+                    .line_height(relative(1.45))
+                    .text_color(t.ink2),
+            )
             .into_any_element()
     }
 
     pub(super) fn connections(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
         let app = self.app.read(cx);
-        let mut card = div().flex().flex_col().gap(px(12.)).text_color(t.ink2).text_size(px(13.)).child(Self::head(
+        let mut card = div().flex().flex_col().gap(px(12.)).text_color(t.ink2).text_size(crate::ui::font(13.)).child(Self::head(
             t,
             "Connections",
             "Connect paired devices directly first. Change home, then save the same choice on each device before leaving the network.",
@@ -1159,7 +1184,7 @@ impl SettingsView {
             let field = div()
                 .flex_1()
                 .min_w(px(220.))
-                .h(px(32.))
+                .h(crate::ui::font(32.))
                 .px(px(10.))
                 .flex()
                 .items_center()
@@ -1167,7 +1192,7 @@ impl SettingsView {
                 .border_1()
                 .border_color(if self.dev.relay_err.is_some() { t.bad } else { t.line2 })
                 .bg(t.bg)
-                .text_size(px(13.))
+                .text_size(crate::ui::font(13.))
                 .text_color(t.ink)
                 .overflow_hidden()
                 .child(div().flex_1().min_w_0().child(gpui_base::Input::new(&self.dev_relay)));
@@ -1176,9 +1201,9 @@ impl SettingsView {
                 .child(if busy { "Saving" } else { "Use this relay" })
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.devices_relay_save(cx)));
             let cancel = ui::ghost(t, "dev-relay-cancel", Some("Cancel"), None)
-                .h(px(32.))
+                .h(crate::ui::font(32.))
                 .px(px(10.))
-                .text_size(px(12.5))
+                .text_size(crate::ui::font(12.5))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.dev.relay_open = false;
                     this.dev.relay_err = None;
@@ -1201,13 +1226,13 @@ impl SettingsView {
             .items_center()
             .gap_x(px(10.))
             .gap_y(px(6.))
-            .text_size(px(12.5))
+            .text_size(crate::ui::font(12.5))
             .text_color(t.dim)
             .child("This computer's address")
             .child(div().font_family(NUM).text_color(t.ink).child(addr.to_string()))
             .child(
                 ui::line_btn(t, id, 26.)
-                    .text_size(px(12.))
+                    .text_size(crate::ui::font(12.))
                     .child(ui::icon(if label == "Copied" { "check" } else { "copy" }, 12., t.dim))
                     .child(label)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1272,7 +1297,7 @@ impl SettingsView {
             .gap(px(8.))
             .child(
                 div()
-                    .min_h(px(32.))
+                    .min_h(crate::ui::font(32.))
                     .flex()
                     .items_center()
                     .gap(px(12.))
@@ -1280,7 +1305,7 @@ impl SettingsView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(13.))
+                            .text_size(crate::ui::font(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.ink2)
                             .child(match rows {
@@ -1298,7 +1323,13 @@ impl SettingsView {
                     .map(|e| self.devices_trouble(t, &format!("Couldn't create a pairing link. {e} Try again."))),
             )
             .children(self.dev.error.as_ref().map(|e| self.devices_trouble(t, e)))
-            .children(self.dev.notes.lines().into_iter().map(|l| ui::wrap(l).text_size(px(12.5)).text_color(t.ink2)))
+            .children(
+                self.dev
+                    .notes
+                    .lines()
+                    .into_iter()
+                    .map(|l| ui::wrap(l).text_size(crate::ui::font(12.5)).text_color(t.ink2)),
+            )
             .children(self.dev.notes.claimed.as_ref().map(|line| {
                 let busy = self.dev.staying;
                 let confirm = self.dev.stay_confirm.is_some();
@@ -1311,7 +1342,7 @@ impl SettingsView {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(ui::wrap(line.clone()).text_size(px(12.5)).text_color(t.ink))
+                    .child(ui::wrap(line.clone()).text_size(crate::ui::font(12.5)).text_color(t.ink))
                     .children(self.dev.stay_err.as_ref().map(|e| self.devices_trouble(t, e)))
                     .when(confirm, |d| {
                         d.child(
@@ -1326,7 +1357,7 @@ impl SettingsView {
                             div().flex().child(
                                 ui::line_btn(t, "devices-home-stay", 28.)
                                     .px(px(12.))
-                                    .text_size(px(12.5))
+                                    .text_size(crate::ui::font(12.5))
                                     .child(if busy {
                                         "Settling..."
                                     } else if confirm {
@@ -1352,7 +1383,7 @@ impl SettingsView {
             .flex()
             .items_start()
             .gap(px(8.))
-            .text_size(px(12.5))
+            .text_size(crate::ui::font(12.5))
             .text_color(t.bad)
             .child(div().pt(px(2.)).child(ui::icon("warn", 13., t.bad)))
             .child(ui::wrap(text.to_string()).line_height(relative(1.45)))
@@ -1429,14 +1460,14 @@ impl SettingsView {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .text_size(px(12.5))
+                    .text_size(crate::ui::font(12.5))
                     .text_color(if r.connected { t.ink2 } else { t.dim })
                     .when(r.connected, |d| d.child(div().flex_none().size(px(7.)).rounded_full().bg(t.warm)))
                     .child(r.seen.clone()),
             )
-            .children(r.path.map(|p| div().text_size(px(12.)).text_color(t.faint).child(p)));
+            .children(r.path.map(|p| div().text_size(crate::ui::font(12.)).text_color(t.faint).child(p)));
         let remove = ui::ghost(t, SharedString::from(format!("dev-rm-{i}")), Some("Remove"), None)
-            .h(px(28.))
+            .h(crate::ui::font(28.))
             .px(px(8.))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.dev.confirm = Some(id.clone());
@@ -1477,13 +1508,17 @@ impl SettingsView {
                                     .gap(px(8.))
                                     .child(
                                         ui::wrap(r.name.clone())
-                                            .text_size(px(14.5))
+                                            .text_size(crate::ui::font(14.5))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(t.ink),
                                     )
                                     .when(r.here, |d| d.child(ui::tag(t, "This computer"))),
                             )
-                            .child(ui::wrap(format!("{}. {}", kind, r.paired)).text_size(px(12.5)).text_color(t.dim)),
+                            .child(
+                                ui::wrap(format!("{}. {}", kind, r.paired))
+                                    .text_size(crate::ui::font(12.5))
+                                    .text_color(t.dim),
+                            ),
                     )
                     .child(status)
                     .children(computer.clone().map(|machine| {
@@ -1589,9 +1624,9 @@ impl SettingsView {
             .child(if busy { "Removing".to_string() } else { format!("Remove {}", r.name) })
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.devices_remove(id.clone(), here, cx)));
         let no = ui::ghost(t, SharedString::from(format!("dev-rm-no-{i}")), Some("Cancel"), None)
-            .h(px(30.))
+            .h(crate::ui::font(30.))
             .px(px(10.))
-            .text_size(px(12.5))
+            .text_size(crate::ui::font(12.5))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.dev.confirm = None;
                 cx.notify();
@@ -1603,7 +1638,12 @@ impl SettingsView {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(ui::wrap(keys::remove_explains(r)).text_size(px(12.5)).line_height(relative(1.5)).text_color(t.ink2))
+            .child(
+                ui::wrap(keys::remove_explains(r))
+                    .text_size(crate::ui::font(12.5))
+                    .line_height(relative(1.5))
+                    .text_color(t.ink2),
+            )
             .child(div().flex().flex_wrap().items_center().gap(px(6.)).child(yes).child(no))
             .into_any_element()
     }
@@ -1612,8 +1652,11 @@ impl SettingsView {
     fn devices_add_card(&self, t: &Theme, add: &Add, now: f64, cx: &Context<Self>) -> AnyElement {
         let view = keys::offer_view(&add.offer, add.paired.as_deref(), now);
         let done = |label: &'static str| {
-            ui::ghost(t, "dev-add-done", Some(label), None).h(px(30.)).px(px(10.)).text_size(px(12.5)).on_click(
-                cx.listener(|this, _: &ClickEvent, _, cx| {
+            ui::ghost(t, "dev-add-done", Some(label), None)
+                .h(crate::ui::font(30.))
+                .px(px(10.))
+                .text_size(crate::ui::font(12.5))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.dev.add = None;
                     this.dev.watch += 1;
                     cx.notify();
@@ -1622,8 +1665,7 @@ impl SettingsView {
                         this.app.update(cx, |s, _| s.root_was_asked(&machine));
                         this.open_machine(machine, cx);
                     }
-                }),
-            )
+                }))
         };
         let card = div().p(px(20.)).rounded(px(ui::R_CARD)).border_1().border_color(t.line).bg(t.bg);
         if let OfferView::Paired(name) = &view {
@@ -1651,15 +1693,18 @@ impl SettingsView {
                         .gap(px(3.))
                         .child(
                             ui::wrap(format!("{name} is paired"))
-                                .text_size(px(15.))
+                                .text_size(crate::ui::font(15.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.ink),
                         )
                         .child(
-                            ui::wrap("This device now uses its own key to connect.")
-                                .text_size(px(12.5))
-                                .line_height(relative(1.45))
-                                .text_color(t.dim),
+                            ui::wrap(match &add.computer {
+                                Some(machine) => format!("Preview shared setup for {machine}."),
+                                None => "See the paired devices below.".to_owned(),
+                            })
+                            .text_size(crate::ui::font(12.5))
+                            .line_height(relative(1.45))
+                            .text_color(t.dim),
                         )
                         .child(
                             div()
@@ -1673,6 +1718,20 @@ impl SettingsView {
                                         .child("Add another device")
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.devices_add(cx))),
                                 )
+                                .when(add.computer.is_some(), |row| {
+                                    row.child(
+                                        ui::line_btn(t, "dev-share-setup", 30.).child("Preview shared setup").on_click(
+                                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                if let Some(target) =
+                                                    this.dev.add.as_ref().and_then(|card| card.computer.clone())
+                                                {
+                                                    this.shared.setup = Some(target);
+                                                    this.go(super::Section::SharedFiles, cx);
+                                                }
+                                            }),
+                                        ),
+                                    )
+                                })
                                 .child(done("Done")),
                         ),
                 )
@@ -1695,8 +1754,8 @@ impl SettingsView {
             .items_center()
             .gap(px(10.))
             .font_family(NUM)
-            .text_size(px(36.))
-            .line_height(px(44.))
+            .text_size(crate::ui::font(36.))
+            .line_height(crate::ui::font(44.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(ink)
             .child(half(&a))
@@ -1714,11 +1773,13 @@ impl SettingsView {
             .flex()
             .items_center()
             .gap(px(6.))
-            .text_size(px(12.5))
+            .text_size(crate::ui::font(12.5))
             .text_color(t.dim)
             .child(ui::icon("clock", 13., t.faint))
             .child(words)
-            .children(clock.map(|c| div().font_family(NUM).text_size(px(12.)).text_color(t.ink2).child(c)));
+            .children(
+                clock.map(|c| div().font_family(NUM).text_size(crate::ui::font(12.)).text_color(t.ink2).child(c)),
+            );
         let buttons = if expired {
             div()
                 .flex()
@@ -1762,7 +1823,7 @@ impl SettingsView {
                     .gap(px(4.))
                     .child(
                         div()
-                            .text_size(px(13.))
+                            .text_size(crate::ui::font(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.ink2)
                             .child(if no_code { "One-time pairing link" } else { "One-time pairing code" }),
@@ -1779,7 +1840,7 @@ impl SettingsView {
                     keys::OFFER_HOW
                 })
                 .max_w(px(400.))
-                .text_size(px(12.5))
+                .text_size(crate::ui::font(12.5))
                 .line_height(relative(1.5))
                 .text_color(t.dim),
             )
@@ -1809,7 +1870,7 @@ impl SettingsView {
                     .gap(px(8.))
                     .when(expired, |d| d.opacity(0.25))
                     .child(crate::qr::tile(t, qr, QR_SIDE))
-                    .child(div().text_size(px(11.5)).text_color(t.faint).child("Scan to pair"))
+                    .child(div().text_size(crate::ui::font(11.5)).text_color(t.faint).child("Scan to pair"))
             }))
             .into_any_element()
     }
@@ -1823,7 +1884,10 @@ impl SettingsView {
         let can_switch = self.app.read(cx).keys.server.as_ref().is_some_and(|r| r.switch);
         if m.ready {
             col = col.child(
-                ui::wrap(keys::CLOSE_EXPLAINS).text_size(px(12.5)).line_height(relative(1.5)).text_color(t.ink2),
+                ui::wrap(keys::CLOSE_EXPLAINS)
+                    .text_size(crate::ui::font(12.5))
+                    .line_height(relative(1.5))
+                    .text_color(t.ink2),
             );
             col = match keys::CLOSE_PORT_ROUTE.filter(|_| can_switch) {
                 Some(_) if self.dev.restarting => col.child(self.devices_waiting(t, "dev-close-wait", keys::CLOSING)),
@@ -1854,7 +1918,7 @@ impl SettingsView {
                         .border_color(t.line)
                         .child(
                             ui::wrap(keys::CLOSE_BY_HAND)
-                                .text_size(px(12.5))
+                                .text_size(crate::ui::font(12.5))
                                 .line_height(relative(1.5))
                                 .text_color(t.dim),
                         ),
@@ -1908,7 +1972,7 @@ mod tests {
     #[test]
     fn a_failed_lookup_is_not_an_empty_device_list() {
         let offer = PairOffer { expires: 10., ..Default::default() };
-        let mut add = Add { offer, qr: None, known: None, paired: None };
+        let mut add = Add { offer, qr: None, known: None, paired: None, computer: None };
         let list = [Device { id: "one".into(), paired: 8., ..Default::default() }];
         assert!(add.joined(&list).is_none());
         add.known = Some(Vec::new());
@@ -1916,9 +1980,28 @@ mod tests {
     }
 
     #[test]
+    fn simultaneous_joins_never_choose_a_setup_target() {
+        let offer = PairOffer { expires: 10., ..Default::default() };
+        let mut add = Add { offer, qr: None, known: Some(vec![]), paired: None, computer: None };
+        let device = |id: &str| Device {
+            id: id.into(),
+            kind: "computer".into(),
+            machine: Some(id.into()),
+            paired: 8.,
+            ..Default::default()
+        };
+        let list = [device("a"), device("b")];
+        assert!(add.joined(&list).is_none());
+        assert!(add.observe(&list[..1]));
+        assert_eq!(add.computer.as_deref(), Some("a"));
+        assert!(add.observe(&list));
+        assert!(add.computer.is_none());
+    }
+
+    #[test]
     fn an_expired_offer_yields_to_normal_refreshes() {
         let offer = PairOffer { expires: 10., ..Default::default() };
-        let add = Add { offer, qr: None, known: Some(Vec::new()), paired: None };
+        let add = Add { offer, qr: None, known: Some(Vec::new()), paired: None, computer: None };
         assert!(add.waiting(9.));
         assert!(!add.waiting(10.));
         let device = |paired| Device { id: "one".into(), paired, ..Default::default() };

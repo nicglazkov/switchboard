@@ -1144,7 +1144,7 @@ impl ForYou {
                             .id(SharedString::from(format!("box-{name}")))
                             .role(Role::Group)
                             .aria_label(format!("Your answer to: {}", it.text))
-                            .h(px(28.))
+                            .h(ui::font(28.))
                             .flex_1()
                             .min_w(px(if line { 170. } else { 120. }))
                             .when(line, |d| d.max_w(px(260.)))
@@ -1154,7 +1154,7 @@ impl ForYou {
                             .rounded(px(ui::R_CTRL))
                             .bg(if t.dark { t.bg2 } else { t.panel })
                             .shadow(vec![Theme::ring(edge)])
-                            .text_size(px(13.))
+                            .text_size(crate::ui::font(13.))
                             .text_color(t.ink)
                             .child(gpui_base::Input::new(input))
                             .into_any_element(),
@@ -1191,14 +1191,14 @@ impl ForYou {
                     out.push(
                         div()
                             .flex_none()
-                            .h(px(28.))
+                            .h(crate::ui::font(28.))
                             .px(px(9.))
                             .flex()
                             .items_center()
                             .rounded(px(ui::R_CTRL))
                             .bg(t.bg)
                             .font_family(NUM)
-                            .text_size(px(12.))
+                            .text_size(crate::ui::font(12.))
                             .text_color(t.ink2)
                             .child(c.clone())
                             .into_any_element(),
@@ -1257,7 +1257,7 @@ impl ForYou {
                 .items_center()
                 .justify_center()
                 .shadow(vec![Theme::ring(t.dim)])
-                .text_size(px(10.))
+                .text_size(crate::ui::font(10.))
                 .font_weight(FontWeight::BOLD)
                 .text_color(t.dim)
                 .child(if s.late.is_some() { "!" } else { "?" })
@@ -1315,7 +1315,7 @@ impl ForYou {
         let whole = self.full.contains(&who);
         let mut col = div().flex_1().min_w_0().flex().flex_col().child(
             ui::wrap(it.text.clone())
-                .text_size(px(13.5))
+                .text_size(crate::ui::font(13.5))
                 .line_height(relative(1.45))
                 .text_color(if live { t.ink } else { t.dim })
                 .when(long && !whole, |d| d.line_clamp(3).text_ellipsis()),
@@ -1328,7 +1328,7 @@ impl ForYou {
                 div().mt(px(2.)).flex().child(
                     self.stop(b, &id, Some(at), cx)
                         .aria_expanded(whole)
-                        .text_size(px(12.5))
+                        .text_size(crate::ui::font(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .on_click(self.press(false, cx, move |this, _, cx| {
                             if !this.full.remove(&w) {
@@ -1351,7 +1351,7 @@ impl ForYou {
                         .min_w_0()
                         .rounded(px(ui::R_MIN))
                         .cursor_pointer()
-                        .text_size(px(12.))
+                        .text_size(crate::ui::font(12.))
                         .text_color(t.dim)
                         .hover(move |d| d.text_color(ink))
                         .child(ui::line(format!("From the sub-chat {name}")))
@@ -1371,7 +1371,7 @@ impl ForYou {
                 .on_click(self.press(false, cx, move |this, _, cx| this.copy(id.clone(), text.clone(), "Copied.", cx)));
             let drop = self
                 .quiet(t, format!("drop:{who}"), format!("Remove, {}", it.text), "Remove", None, at, cx)
-                .h(px(28.))
+                .h(ui::font(28.))
                 .on_click(
                     self.press(false, cx, move |this, _, cx| this.todos.update(cx, |t, cx| t.drop_late(&k, &i, cx))),
                 );
@@ -1443,7 +1443,7 @@ impl ForYou {
             d.child(
                 div()
                     .mt(px(1.))
-                    .text_size(px(12.))
+                    .text_size(crate::ui::font(12.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.need)
                     .child("The chat needs this before it can continue."),
@@ -1460,7 +1460,7 @@ impl ForYou {
                 .rounded(px(ui::R_CTRL))
                 .bg(t.bg)
                 .font_family(NUM)
-                .text_size(px(12.))
+                .text_size(crate::ui::font(12.))
                 .line_height(relative(1.5))
                 .text_color(t.ink2)
                 .child(ui::wrap(c.trim_end().to_string()))
@@ -1482,7 +1482,7 @@ impl ForYou {
                 .p(px(9.))
                 .rounded(px(ui::R_CTRL))
                 .bg(t.bg)
-                .text_size(px(13.))
+                .text_size(crate::ui::font(13.))
                 .text_color(t.ink2)
                 .child(ui::wrap(text.clone()))
         }))
@@ -1494,7 +1494,7 @@ impl ForYou {
                 .mr(px(-6.))
                 .flex()
                 .items_center()
-                .text_size(px(12.))
+                .text_size(crate::ui::font(12.))
                 .text_color(t.dim)
                 .when(it.at > 0., |d| d.child(format!("Asked at {}", fmt::time(it.at))))
                 .child(ui::spacer())
@@ -1712,7 +1712,7 @@ impl ForYou {
             .track_focus(&self.focus)
             .key_context("Board ForYou")
             .map(|d| keyed(d, cx))
-            .w(px(W.min(win_w - 16.)))
+            .w(px(W.min((win_w - 2. * ui::EDGE).max(0.))))
             .max_h(px((win_h - 100.).clamp(200., MAX_H)))
             .flex()
             .flex_col()
@@ -1737,7 +1737,7 @@ impl ForYou {
                     .gap(px(8.))
                     .border_b_1()
                     .border_color(t.line)
-                    .child(ui::line(title).flex_1().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD))
+                    .child(ui::line(title).flex_1().text_size(crate::ui::font(13.5)).font_weight(FontWeight::SEMIBOLD))
                     .child(close),
             )
             .child(
@@ -1758,7 +1758,7 @@ impl ForYou {
         let place = gpui::anchored()
             .anchor(Anchor::TopRight)
             .offset(gpui::point(px(0.), px(6.)))
-            .snap_to_window_with_margin(px(8.))
+            .snap_to_window_with_margin(px(ui::EDGE))
             .child(panel);
         div().absolute().top_full().right_0().child(gpui::deferred(place).with_priority(1)).into_any_element()
     }
@@ -1771,7 +1771,7 @@ impl ForYou {
         let (hover, k) = (t.hover, key.to_string());
         self.stop(ui::focusable_flat(div().id(SharedString::from(id.clone())), t), &id, Some(at), cx)
             .aria_label(aria)
-            .h(px(32.))
+            .h(ui::font(32.))
             .mt(px(4.))
             .mx(px(6.))
             .px(px(8.))
@@ -1782,7 +1782,13 @@ impl ForYou {
             .cursor_pointer()
             .hover(move |d| d.bg(hover))
             .active(|d| d.opacity(0.8))
-            .child(ui::line(name).flex_1().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink2))
+            .child(
+                ui::line(name)
+                    .flex_1()
+                    .text_size(crate::ui::font(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.ink2),
+            )
             .when(asleep, |d| {
                 d.child(
                     div()
@@ -1791,7 +1797,7 @@ impl ForYou {
                         .py(px(1.))
                         .rounded(px(ui::R_CHIP))
                         .bg(t.press)
-                        .text_size(px(11.))
+                        .text_size(crate::ui::font(11.))
                         .text_color(t.dim)
                         .child("Asleep"),
                 )
@@ -1858,7 +1864,7 @@ impl ForYou {
             None => (todo::goes(n), t.dim),
         };
         let send = if blocks {
-            ui::primary_btn(t, "send", 28.).text_size(px(12.5))
+            ui::primary_btn(t, "send", 28.).text_size(crate::ui::font(12.5))
         } else {
             ui::line_btn(t, "send", 28.).bg(t.panel).font_weight(FontWeight::SEMIBOLD)
         };
@@ -1879,7 +1885,7 @@ impl ForYou {
                 .pr(px(10.))
                 .pb(px(9.))
                 .pl(px(14.))
-                .min_h(px(46.))
+                .min_h(crate::ui::font(46.))
                 .border_t_1()
                 .border_color(t.line)
                 .flex()
@@ -1931,7 +1937,7 @@ impl ForYou {
         let t = self.bar.unwrap_or_else(|| Theme::get(cx));
         let wide = f32::from(window.viewport_size().width) >= NARROW;
         let text = ui::wrap(it.text.clone())
-            .text_size(px(13.5))
+            .text_size(crate::ui::font(13.5))
             .line_height(relative(1.4))
             .font_weight(FontWeight::MEDIUM)
             .text_color(if it.open() { t.ink } else { t.dim })
@@ -1957,7 +1963,7 @@ impl ForYou {
             let who = who(it);
             self.stop(ui::link(&t, "l-read", "Read all"), "l-read", None, cx)
                 .aria_label("Read all of it in the list")
-                .text_size(px(12.5))
+                .text_size(crate::ui::font(12.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .on_click(self.press(true, cx, move |this, window, cx| {
                     this.show(window, cx);
@@ -1966,7 +1972,7 @@ impl ForYou {
         });
         let word = div()
             .min_w_0()
-            .text_size(px(12.5))
+            .text_size(crate::ui::font(12.5))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(if it.open() { t.need } else { t.ink2 })
             .child(ui::line(if it.open() { "Waiting for you".to_string() } else { it.result() }).max_w(px(320.)));
@@ -2009,7 +2015,7 @@ impl ForYou {
             .on_action(cx.listener(|this, _: &crate::view::Escape, window, cx| this.leave_line(window, cx)))
             .relative()
             .flex_none()
-            .min_h(px(44.))
+            .min_h(crate::ui::font(44.))
             .px(px(16.))
             .py(px(7.))
             .flex()
@@ -2057,16 +2063,21 @@ impl ForYou {
         if !matches!(how, Sending::Going | Sending::Waits) {
             let k = k.clone();
             out.push(
-                self.stop(ui::ghost(t, "l-undo", Some("Undo"), Some("undo")).h(px(28.)), "l-undo", None, cx)
-                    .aria_label(format!("Undo, {}", it.text))
-                    .on_click(self.press(true, cx, move |this, window, cx| {
-                        this.act((&k, &i, Rev::Null), Act::Reopen, true, window, cx)
-                    }))
-                    .into_any_element(),
+                self.stop(
+                    ui::ghost(t, "l-undo", Some("Undo"), Some("undo")).h(crate::ui::font(28.)),
+                    "l-undo",
+                    None,
+                    cx,
+                )
+                .aria_label(format!("Undo, {}", it.text))
+                .on_click(self.press(true, cx, move |this, window, cx| {
+                    this.act((&k, &i, Rev::Null), Act::Reopen, true, window, cx)
+                }))
+                .into_any_element(),
             );
         }
         if !matches!(how, Sending::Waits | Sending::Next) {
-            let b = ui::primary_btn(t, "l-send", 28.).text_size(px(12.5));
+            let b = ui::primary_btn(t, "l-send", 28.).text_size(crate::ui::font(12.5));
             out.push(if self.todos.read(cx).saving(&k) {
                 b.child("Saving").opacity(ui::OFF).cursor_default().into_any_element()
             } else if how == Sending::Going {
@@ -2091,7 +2102,7 @@ impl ForYou {
         ui::focusable(div().id("fy-open"), t)
             .track_focus(&self.handle("button", cx))
             .flex_none()
-            .h(px(26.))
+            .h(crate::ui::font(26.))
             .px(px(9.))
             .flex()
             .items_center()
@@ -2100,7 +2111,7 @@ impl ForYou {
             .border_1()
             .border_color(t.line2)
             .bg(if open { t.press } else { t.panel2 })
-            .text_size(px(13.))
+            .text_size(crate::ui::font(13.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(t.ink)
             .whitespace_nowrap()
@@ -2159,7 +2170,7 @@ fn next_stop(stops: &[Stop], at: Option<usize>, by: isize, items: bool) -> Optio
 }
 
 fn small(t: &Theme, text: impl Into<SharedString>) -> Div {
-    ui::wrap(text).text_size(px(12.)).line_height(relative(1.45)).text_color(t.dim)
+    ui::wrap(text).text_size(crate::ui::font(12.)).line_height(relative(1.45)).text_color(t.dim)
 }
 
 /// The dot while an agent waits, else a list, else a tick for what's only left to send.
@@ -2263,14 +2274,14 @@ pub fn chip(t: &Theme, id: String, n: &Count, small: bool) -> Stateful<Div> {
         .role(Role::Button)
         .aria_label(todo::button_name(n, false))
         .flex_none()
-        .h(px(if small { 18. } else { 20. }))
+        .h(crate::ui::font(if small { 18. } else { 20. }))
         .px(px(6.))
         .flex()
         .items_center()
         .gap(px(5.))
         .rounded(px(ui::R_CHIP))
         .bg(t.panel3)
-        .text_size(px(11.5))
+        .text_size(crate::ui::font(11.5))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(t.ink)
         .whitespace_nowrap()

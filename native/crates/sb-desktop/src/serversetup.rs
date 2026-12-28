@@ -475,7 +475,7 @@ impl BoardView {
         // Undo from the last page is still work in progress. Keep its
         // remaining receipts if the app quits between two reversals.
         let page = if s.behind() == Page::Done
-            && ((s.page == Page::SoFar && !s.undo.is_empty())
+            && ((s.page == Page::SoFar && s.undo.iter().any(undo::Change::can_undo))
                 || s.undo.iter().any(|step| matches!(step, undo::Change::Pair { .. })))
         {
             Page::Options
@@ -1606,7 +1606,7 @@ impl BoardView {
             ),
             (Key::Kit, _) => Some(
                 ui::link(&t, "setup-guide", "Open the setup guide")
-                    .text_size(px(12.5))
+                    .text_size(crate::ui::font(12.5))
                     .on_click(|_: &ClickEvent, _, cx| crate::state::open_link(cx, &ui::install_guide()))
                     .into_any_element(),
             ),
@@ -1630,14 +1630,14 @@ impl BoardView {
                     .gap(px(3.))
                     .child(
                         ui::wrap(ch.title.clone())
-                            .text_size(px(13.))
+                            .text_size(crate::ui::font(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if ch.mark == Mark::Wait { t.dim } else { t.ink }),
                     )
                     .when(!ch.detail.is_empty(), |d| {
                         d.child(
                             ui::wrap(ch.detail.clone())
-                                .text_size(px(12.))
+                                .text_size(crate::ui::font(12.))
                                 .line_height(relative(1.45))
                                 .text_color(t.dim),
                         )
@@ -1670,7 +1670,13 @@ impl BoardView {
                 .items_start()
                 .gap(px(10.))
                 .child(div().flex_none().pt(px(2.)).child(ui::icon(ic, 13., t.dim)))
-                .child(ui::wrap(text).flex_1().text_size(px(13.)).line_height(relative(1.45)).text_color(t.ink2))
+                .child(
+                    ui::wrap(text)
+                        .flex_1()
+                        .text_size(crate::ui::font(13.))
+                        .line_height(relative(1.45))
+                        .text_color(t.ink2),
+                )
         };
         let had = s.installed || s.again;
         let services = if had {
@@ -1760,7 +1766,7 @@ impl BoardView {
             div().flex().items_center().gap(px(12.)).child(lead).child(
                 ui::wrap(st.title.clone())
                     .flex_1()
-                    .text_size(px(13.))
+                    .text_size(crate::ui::font(13.))
                     .when(st.state == StepState::Now, |d| d.font_weight(FontWeight::SEMIBOLD))
                     .text_color(match st.state {
                         StepState::Todo => t.dim,
@@ -1789,7 +1795,7 @@ impl BoardView {
                 .flex_col()
                 .gap(px(2.))
                 .font_family(NUM)
-                .text_size(px(11.5))
+                .text_size(crate::ui::font(11.5))
                 .text_color(if failed { t.ink2 } else { t.dim })
                 .children(shown.into_iter().map(ui::wrap))
         });
@@ -1848,7 +1854,7 @@ impl BoardView {
     fn setup_options(&self, c: &Ctx, s: &Setup) -> Strip {
         let t = c.t;
         let cx = c.cx;
-        let err = s.choices_err.clone().map(|e| ui::wrap(e).text_size(px(13.)).text_color(t.bad));
+        let err = s.choices_err.clone().map(|e| ui::wrap(e).text_size(crate::ui::font(13.)).text_color(t.bad));
         let mut strip = Strip {
             title: "Optional settings".into(),
             sub: "Choose what Switchboard can do. Each setting explains what it sends, who receives it and whether it \
@@ -1901,17 +1907,17 @@ impl BoardView {
                         .gap(px(3.))
                         .child(
                             ui::wrap(o.label.clone())
-                                .text_size(px(14.))
+                                .text_size(crate::ui::font(14.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.ink),
                         )
                         .child(
                             ui::wrap(format!("{} {}", o.does, o.sends))
-                                .text_size(px(12.5))
+                                .text_size(crate::ui::font(12.5))
                                 .line_height(relative(1.45))
                                 .text_color(t.ink2),
                         )
-                        .child(ui::wrap(usage.to_string()).text_size(px(12.)).text_color(t.dim)),
+                        .child(ui::wrap(usage.to_string()).text_size(crate::ui::font(12.)).text_color(t.dim)),
                 )
         });
         let rows = div()
@@ -2257,8 +2263,13 @@ fn point(t: &Theme, title: &str, body: impl Into<gpui::SharedString>) -> gpui::D
         .flex()
         .flex_col()
         .gap(px(2.))
-        .child(ui::wrap(title.to_string()).text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink))
-        .child(ui::wrap(body).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.ink2))
+        .child(
+            ui::wrap(title.to_string())
+                .text_size(crate::ui::font(13.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.ink),
+        )
+        .child(ui::wrap(body).text_size(crate::ui::font(12.5)).line_height(relative(1.45)).text_color(t.ink2))
 }
 
 fn card(t: &Theme) -> gpui::Div {
@@ -2325,6 +2336,10 @@ mod tests {
             let saved = v.app.read(cx).settings.setup_progress.clone().unwrap();
             assert_eq!(saved.page, Page::Options);
             assert_eq!(saved.undo.len(), 1);
+            let receipt = serde_json::from_str(r#"[["service","v2-test"]]"#).unwrap();
+            v.setup.as_mut().unwrap().undo = vec![undo::Change::Install(receipt)];
+            v.remember_setup(cx);
+            assert!(v.app.read(cx).settings.setup_progress.is_none());
             let s = v.setup.as_mut().unwrap();
             s.undo = vec![undo::Change::Pair { tag: 7, name: "Tablet".into(), kind: "phone".into(), paired: 10 }];
             s.turn(Page::Done);
@@ -2992,6 +3007,9 @@ mod tests {
         };
         v.update(cx, |v, cx| {
             assert!(done(v, cx).is_empty());
+            v.name_reply(&Arc::new(()), &lists::Of::Computer("work".into()), "Work", "Personal", Ok(()), cx);
+            assert!(v.setup.as_ref().unwrap().undo.is_empty());
+            assert!(v.setup.as_ref().unwrap().renamed.is_empty());
             v.setup.as_mut().unwrap().made.push("a1".into());
             v.name_said(&lists::Of::Computer("studio".into()), "Studio", "Tower", Ok(()), cx);
             let all = done(v, cx);

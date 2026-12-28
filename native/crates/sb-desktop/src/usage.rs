@@ -62,18 +62,24 @@ impl BoardView {
             .flex_col()
             .child(
                 div()
-                    .h(px(48.))
+                    .h(crate::ui::font(48.))
                     .flex_none()
                     .px(px(16.))
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink).child("Usage"))
+                    .child(
+                        div()
+                            .text_size(crate::ui::font(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.ink)
+                            .child("Usage"),
+                    )
                     .child(ui::spacer())
                     .when_some(c.app.accounts_err.as_ref().filter(|_| c.app.accounts_list.is_none()), |d, _| {
-                        d.child(div().text_size(px(12.)).text_color(t.cold).child("Accounts not read yet"))
+                        d.child(div().text_size(crate::ui::font(12.)).text_color(t.cold).child("Accounts not read yet"))
                     })
-                    .child(div().text_size(px(12.)).text_color(t.dim).child(ac::count_words(accts.len())))
+                    .child(div().text_size(crate::ui::font(12.)).text_color(t.dim).child(ac::count_words(accts.len())))
                     .child({
                         let asking = c.app.usage_asking;
                         ui::icon_btn(&t, "usage-refresh", "relaunch", 32.)
@@ -104,7 +110,7 @@ impl BoardView {
             .child(
                 div()
                     .flex_none()
-                    .min_h(px(48.))
+                    .min_h(crate::ui::font(48.))
                     .px(px(16.))
                     .py(px(8.))
                     .border_t_1()
@@ -112,7 +118,7 @@ impl BoardView {
                     .flex()
                     .items_center()
                     .gap(px(12.))
-                    .text_size(px(12.))
+                    .text_size(crate::ui::font(12.))
                     .child(
                         ui::link(&t, "usage-add", "Add account")
                             .aria_label("Add account")
@@ -193,7 +199,8 @@ impl BoardView {
         let now = c.now;
         let id = ac::usage_key(source);
         let is_acp = a.agent.is_acp();
-        let mut lines = div().flex_1().min_w_0().flex().flex_col().gap(px(4.)).text_size(px(12.)).text_color(t.ink2);
+        let mut lines =
+            div().flex_1().min_w_0().flex().flex_col().gap(px(4.)).text_size(crate::ui::font(12.)).text_color(t.ink2);
         let ref_now = forecast_now(&c.app.snap, now);
         for f in c.app.snap.forecasts.iter().filter(|f| f.applies(&source.id, source.agent.key(), false, ref_now)) {
             let period = forecast_period(f);
@@ -217,7 +224,12 @@ impl BoardView {
             .flex_wrap()
             .items_center()
             .gap(px(8.))
-            .child(ui::wrap(a.name.clone()).text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink))
+            .child(
+                ui::wrap(a.name.clone())
+                    .text_size(crate::ui::font(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.ink),
+            )
             .when(!is_acp, |d| d.child(ui::wrap(a.plan_short()).text_color(t.dim)))
             .when(this_chat, |d| d.child(au::this_chat(&t)));
         if let Some((words, _)) = a.activity() {

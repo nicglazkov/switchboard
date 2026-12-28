@@ -69,6 +69,7 @@ pub struct ApiSharedFiles {
     pub ok: bool,
     pub machines: Vec<ApiSharedMachine>,
     pub files: Vec<ApiSharedFile>,
+    pub attention: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
@@ -131,7 +132,7 @@ impl ApiSharedFile {
             "same" => "Same everywhere",
             "different" => "Differs across computers",
             "only_on_one" => "Only on one computer",
-            "refused" => "Refused (looks like a key)",
+            "refused" => "Some copies are protected",
             "empty" => "Not created yet",
             _ => "Can't check right now",
         }

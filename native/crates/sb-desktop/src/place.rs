@@ -214,7 +214,7 @@ impl Render for TermWindow {
         // Cmd+W here closes this window (the board's own Cmd+W never reaches it).
         let mut keys = gpui::KeyContext::new_with_defaults();
         keys.add("TermWindow");
-        *self.voice.read(cx).target.borrow_mut() = self.tab.read(cx).key.clone();
+        *self.voice.read(cx).target.borrow_mut() = self.tab.read(cx).key.clone().filter(|key| !key.is_empty());
         keys.add(self.voice.read(cx).key(cx));
         let body = div()
             .key_context(keys)
@@ -423,7 +423,7 @@ impl BoardView {
             let hover = t.hover;
             div()
                 .id(id)
-                .h(px(32.))
+                .h(crate::ui::font(32.))
                 .px(px(10.))
                 .flex()
                 .items_center()
@@ -431,7 +431,7 @@ impl BoardView {
                 .rounded(px(ui::R_ITEM))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
-                .text_size(px(13.))
+                .text_size(crate::ui::font(13.))
                 .text_color(t.ink)
                 .child(ui::icon(ic, 15., t.dim))
                 .child(div().flex_1().child(title.to_string()))
@@ -590,7 +590,7 @@ impl BoardView {
                                 .px(px(10.))
                                 .pt(px(6.))
                                 .pb(px(4.))
-                                .text_size(px(12.))
+                                .text_size(crate::ui::font(12.))
                                 .line_height(relative(1.4))
                                 .text_color(t.faint)
                                 .child("Tip: drag a tab down out of the tab row to open it in a window."),
@@ -640,7 +640,7 @@ impl BoardView {
                         .child(
                             div()
                                 .flex_none()
-                                .h(px(44.))
+                                .h(crate::ui::font(44.))
                                 .pl(px(16.))
                                 .pr(px(8.))
                                 .flex()
@@ -653,24 +653,24 @@ impl BoardView {
                                     ui::wrap(title)
                                         .flex_1()
                                         .min_w_0()
-                                        .text_size(px(14.))
+                                        .text_size(crate::ui::font(14.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(t.ink),
                                 )
-                                .child(div().text_size(px(13.)).text_color(t.faint).child(label))
+                                .child(div().text_size(crate::ui::font(13.)).text_color(t.faint).child(label))
                                 .child(div().w(px(8.)))
                                 .child(
                                     ui::ghost(&t, "fl-tab", Some("Make it a tab"), Some("tab"))
-                                        .h(px(28.))
+                                        .h(crate::ui::font(28.))
                                         .px(px(9.))
-                                        .text_size(px(12.5))
+                                        .text_size(crate::ui::font(12.5))
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.float_to_tab(cx))),
                                 )
                                 .child(
                                     ui::ghost(&t, "fl-win", Some("Open in a window"), Some("popout"))
-                                        .h(px(28.))
+                                        .h(crate::ui::font(28.))
                                         .px(px(9.))
-                                        .text_size(px(12.5))
+                                        .text_size(crate::ui::font(12.5))
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.float_to_window(cx))),
                                 )
                                 .child(
@@ -696,7 +696,7 @@ impl BoardView {
                 ui::focusable(div().id(SharedString::from(format!("{prefix}-{p:?}"))), &t)
                     .role(gpui::Role::Button)
                     .aria_label(p.title().to_string())
-                    .h(px(30.))
+                    .h(crate::ui::font(30.))
                     .px(px(8.))
                     .flex_none()
                     .flex()
@@ -705,7 +705,7 @@ impl BoardView {
                     .rounded(px(ui::R_ITEM))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
-                    .text_size(px(13.))
+                    .text_size(crate::ui::font(13.))
                     .text_color(t.ink)
                     .child(ui::icon(p.icon(), 15., t.dim))
                     .child(div().flex_1().child(p.title()))

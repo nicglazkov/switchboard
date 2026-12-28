@@ -79,7 +79,7 @@ pub fn btn(t: &Theme, id: impl Into<gpui::ElementId>, primary: bool, on: bool) -
     let b = if primary { ui::primary_btn(t, id, 32.) } else { ui::line_btn(t, id, 32.) };
     b.aria_selected(on)
         .h_auto()
-        .min_h(px(32.))
+        .min_h(crate::ui::font(32.))
         .py(px(5.))
         .max_w_full()
         .text_size(ui::font(13.))
@@ -139,7 +139,7 @@ pub fn field(t: &Theme, inp: &Entity<InputState>) -> gpui::Div {
     div()
         .w_full()
         .min_w_0()
-        .h(px(30.))
+        .h(crate::ui::font(30.))
         .px(px(9.))
         .flex()
         .items_center()
@@ -518,7 +518,7 @@ impl BoardView {
                     |d| {
                         d.child(
                             ui::ghost(&t, SharedString::from(format!("ask-cancel-{}", s.key)), Some("Cancel"), None)
-                                .h(px(32.))
+                                .h(crate::ui::font(32.))
                                 .px(px(10.))
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     if let Some(f) = this.form_mut(&k2) {
@@ -622,7 +622,7 @@ impl BoardView {
                                 })
                                 .flex_none()
                                 .max_w_full()
-                                .min_h(px(26.))
+                                .min_h(crate::ui::font(26.))
                                 .px(px(10.))
                                 .py(px(3.))
                                 .flex()
@@ -847,7 +847,7 @@ impl BoardView {
                 div().w_full().min_w_0().flex().child(
                     btn(&t, SharedString::from(format!("quick-{}", s.key)), primary, false)
                         .aria_label(text.to_string())
-                        .min_h(px(28.))
+                        .min_h(crate::ui::font(28.))
                         .py(px(3.))
                         .px(px(10.))
                         .text_size(ui::font(12.5))

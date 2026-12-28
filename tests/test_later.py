@@ -166,10 +166,25 @@ class Later(unittest.TestCase):
 
     def test_a_computer_that_was_removed_fails_it(self):
         r = self.new()
-        del self.app.fleet.machines['desk']
+        self.assertTrue(self.app.fleet.drop_machine('desk', save=False))
         self.app.feat.later.tick()
         it = next(i for i in self.items() if i['id'] == r['later'])
         self.assertEqual((it['state'], it['error']), ('failed', 'Its computer was removed from Switchboard.'))
+
+        self.assertIn('clear', self.refused(409, self.op, 'retry', r['later']))
+        self.op('clear', r['later'])
+        self.assertFalse(self.items())
+
+    def test_unlinked_retry_can_be_cleared_without_starting(self):
+        lid = self.cut_off()
+        fleet = self.app.fleet
+        fleet.machines['desk']['target'] = 'node:desk'
+        fleet.unlinked.add('desk')
+        self.assertIn('clear', self.refused(409, self.op, 'retry', lid))
+        self.assertEqual(self.item(lid)['state'], 'unclear')
+        self.op('clear', lid)
+        self.assertEqual(self.items(), [])
+        self.assertFalse(self.starts())
 
     # ---- exactly once
     def test_edited_waiting_order_survives_reconnect(self):
@@ -242,6 +257,16 @@ class Later(unittest.TestCase):
         self.back()
         msg = self.refused(409, self.op, 'retry', lid2)
         self.assertIn('already starting', msg)
+        self.assertEqual(self.item(lid2)['state'], 'unclear')
+        self.assertEqual(len(self.starts()), 0)
+
+        def cannot_confirm(target, req, timeout):
+            if req['verb'] == 'job':
+                return {'ok': False, 'error': 'This start is just coming in. Ask again.'}
+            return real_call(target, req, timeout)
+
+        self.app.fleet.transport = cannot_confirm
+        self.refused(409, self.op, 'retry', lid2)
         self.assertEqual(self.item(lid2)['state'], 'unclear')
         self.assertEqual(len(self.starts()), 0)
 

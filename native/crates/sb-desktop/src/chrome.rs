@@ -18,12 +18,29 @@ pub fn lead() -> f32 {
     ui::lead()
 }
 
+fn compact_header(width: f32, scale: f32) -> bool {
+    width < 760. * scale
+}
+
+fn usage_room(width: f32, scale: f32) -> f32 {
+    if compact_header(width, scale) {
+        32.
+    } else if width < 900. {
+        186.
+    } else {
+        (width - 720.).clamp(220., 800.)
+    }
+}
+
 impl BoardView {
     pub fn titlebar(&self, c: &Ctx, decorations: Decorations, active: bool, maxed: bool) -> impl IntoElement {
         let t = c.t;
         let app = c.app;
         let cx = c.cx;
         let csd = matches!(decorations, Decorations::Client { .. });
+        let update = self.update_chip(c);
+        let (usage, usage_width) = self.week_chip(c);
+        let compact = compact_header(self.win_w, ui::text_scale(app.settings.ui_text_scale));
         let ink = if active || !MAC { t.ink2 } else { t.faint };
         let updated: (String, gpui::Hsla) = if app.synced <= 0.0 {
             (
@@ -68,8 +85,8 @@ impl BoardView {
                     .id("drag")
                     .flex_1()
                     .h_full()
-                    // Board, History and "+" always fit: "Updated ..." gives way first on a narrow window.
-                    .min_w(px(if self.solo.is_some() { 330. } else { 440. }))
+                    .min_w_0()
+                    .overflow_x_scroll()
                     .flex()
                     .items_center()
                     .gap(px(10.))
@@ -109,33 +126,34 @@ impl BoardView {
                                 crate::settings::open(cx);
                             }))
                             .child(ui::mark(&t, 16.))
-                            .child(
-                                div()
-                                    .h(px(16.))
-                                    .line_height(px(16.))
-                                    .flex()
-                                    .items_center()
-                                    .font_family(BRAND)
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_size(ui::font(13.5))
-                                    // Manrope sits high in its line: nudged down so its baseline meets Board's and its caps center on the mark.
-                                    .relative()
-                                    .top(px(1.))
-                                    .text_color(ink)
-                                    .child("Switchboard"),
-                            )
+                            .when(!compact, |d| {
+                                d.child(
+                                    div()
+                                        .h(crate::ui::font(16.))
+                                        .line_height(crate::ui::font(16.))
+                                        .flex()
+                                        .items_center()
+                                        .font_family(BRAND)
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_size(ui::font(13.5))
+                                        // Manrope sits high in its line: nudged down so its baseline meets Board's and its caps center on the mark.
+                                        .relative()
+                                        .top(px(1.))
+                                        .text_color(ink)
+                                        .child("Switchboard"),
+                                )
+                            })
                     })
                     .child(div().flex_none().w(px(1.)).h(px(18.)).bg(t.line))
-                    .child(self.tab_strip(c)),
+                    .child(self.tab_strip(c, update.is_some(), csd, usage_width)),
             )
             // Hidden while the tab row is crowded, unless it says the connection is down.
             .when(!self.tabs_crowded.get() || app.error.is_some(), |d| {
                 d.child(
                     div()
-                        .flex_shrink(1.)
-                        .min_w_0()
+                        .when(app.error.is_some(), |d| d.min_w_0().truncate())
+                        .when(app.error.is_none(), |d| d.flex_none().whitespace_nowrap())
                         .mx(px(12.))
-                        .truncate()
                         .text_size(ui::font(12.))
                         .text_color(updated.1)
                         .child(updated.0),
@@ -145,11 +163,14 @@ impl BoardView {
             .when(
                 self.tab == 0
                     && self.main == crate::view::Main::Board
+                    && self.float.is_none()
+                    && self.pier.view.is_none()
                     && self.setup.is_none()
                     && !self.voice.read(cx).open,
                 |d| {
                     d.child(
                         ui::line_btn(&t, "board-voice", 30.)
+                            .max_h(px(38.))
                             .role(gpui::Role::Button)
                             .aria_label("Talk from the board")
                             .px(px(10.))
@@ -161,20 +182,22 @@ impl BoardView {
                     )
                 },
             )
-            .when(self.tab > 0 && self.setup.is_none() && !self.voice.read(cx).open, |d| {
+            .when((self.tab > 0 || self.float.is_some()) && self.setup.is_none() && !self.voice.read(cx).open, |d| {
                 d.child(
                     ui::line_btn(&t, "chat-voice", 30.)
-                        .aria_label("Voice")
+                        .max_h(px(38.))
+                        .role(gpui::Role::Button)
+                        .aria_label("Talk to this chat")
                         .px(px(10.))
                         .mr(px(8.))
-                        .child("Voice")
+                        .child("Talk")
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.voice.update(cx, |voice, cx| voice.toggle(cx))
                         })),
                 )
             })
-            .children(self.update_chip(c))
-            .child(self.week_chip(c))
+            .children(update)
+            .child(usage)
             .child(div().w(px(8.)))
             .child(settings_btn(c))
             .children(self.app_menu_btn(c))
@@ -242,7 +265,8 @@ impl BoardView {
             ui::focusable(div().id(id), &t)
                 .role(gpui::Role::Button)
                 .aria_label(title)
-                .h(px(30.))
+                .h(ui::font(30.))
+                .max_h(px(38.))
                 .px(px(8.))
                 .flex()
                 .items_center()
@@ -280,6 +304,7 @@ impl BoardView {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .flex()
             .flex_col()
+            .child(item("am-quick", "plus", "Quick chat", ui::mod_cap("Shift J"), || Box::new(crate::view::QuickChat)))
             .child(item("am-new", "plus", "New chat", ui::term_cap("N"), || Box::new(crate::view::NewSession)))
             .child(item("am-term", "term", "New terminal", ui::term_cap("T"), || Box::new(crate::view::NewTerminal)))
             .child(item("am-chat", "search", "Open a chat", ui::term_cap("O"), || Box::new(crate::view::ChatPalette)))
@@ -333,7 +358,7 @@ impl BoardView {
 
     /// Board, then a tab per terminal, then "+". A terminal tab says its chat's name and machine, with its state lamp,
     /// a dot when its bell rang out of sight, and a close button (which detaches; the chat keeps running).
-    fn tab_strip(&self, c: &Ctx) -> impl IntoElement {
+    fn tab_strip(&self, c: &Ctx, update: bool, csd: bool, usage_width: f32) -> impl IntoElement {
         let t = c.t;
         let cx = c.cx;
         let board_on = self.tab == 0 && self.main == crate::view::Main::Board;
@@ -346,7 +371,17 @@ impl BoardView {
             None if self.harbor_picked(c.app) => "Harbor".into(),
             None => "Board".into(),
         };
-        let mut strip = div().flex().items_center().gap(px(2.)).min_w_0().overflow_hidden().child(
+        let scale = ui::text_scale(c.app.settings.ui_text_scale);
+        let compact = compact_header(self.win_w, scale);
+        let extra = if self.tabs.len() >= 2 { 52. } else { 0. };
+        let strip_min = if compact {
+            138.
+        } else if self.solo.is_some() {
+            180.
+        } else {
+            248.
+        };
+        let mut strip = div().flex().items_center().gap(px(2.)).min_w(px(strip_min + extra)).overflow_hidden().child(
             tab(&t, "tab-board", board_on)
                 .role(gpui::Role::Tab)
                 .aria_label(if needs > 0 { format!("{view}, Needs you ({needs})") } else { view.clone() })
@@ -358,13 +393,14 @@ impl BoardView {
                     this.view_board(cx);
                 }))
                 .child(ui::icon("grid", 14., if board_on { t.ink2 } else { t.faint }))
-                .child(view)
-                .when(needs > 0, |d| {
+                .tooltip(ui::tip_text(view.clone()))
+                .when(!compact, |d| d.child(ui::line(view).max_w(px(125.))))
+                .when(needs > 0 && !compact, |d| {
                     d.child(
                         div()
                             .flex_none()
                             .min_w(px(18.))
-                            .h(px(18.))
+                            .h(crate::ui::font(18.))
                             .px(px(5.))
                             .flex()
                             .items_center()
@@ -389,7 +425,8 @@ impl BoardView {
                     .when_some(c.app.away_reason(), |d, why| d.opacity(ui::OFF).tooltip(ui::tip_text(why)))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.view_history(cx)))
                     .child(ui::icon("history", 14., if hist_on { t.ink2 } else { t.faint }))
-                    .child("History"),
+                    .tooltip(ui::tip("History"))
+                    .when(!compact, |d| d.child("History")),
             );
         }
         // Tab groups: each tab's star, thread and group, and the row with a chip before each group (tabgroups.rs).
@@ -461,9 +498,25 @@ impl BoardView {
         // pointer: TAB_W while they fit, narrower together (down to TAB_MIN_W) as the row fills. Once they are at their
         // narrowest "Updated ..." in the header goes, then group names shrink to about 6 letters, and past that the
         // row scrolls sideways, with the tab that shows kept in sight.
-        // (With 40 px to spare: the Week chip and the header's own padding vary, and an estimate a little short scrolls the
-        // first group's chip half out of sight.)
-        let fixed = if self.solo.is_some() { 750. } else { 830. } + if self.tabs.len() >= 2 { 52. } else { 0. };
+        // Budget for the controls actually present. An empty Usage slot takes no room.
+        let fixed = lead()
+            + strip_min
+            + extra
+            + usage_width
+            + if compact { 56. } else { 148. }
+            + if compact { 0. } else { (scale - 1.) * 240. }
+            + if self.setup.is_none() && !self.voice.read(cx).open { 66. * scale } else { 0. }
+            + 54.
+            + 126. * scale
+            + if MAC { 0. } else { 36. }
+            + if csd || ui::win() { 150. } else { 0. }
+            + if !update {
+                0.
+            } else if compact {
+                42.
+            } else {
+                160. * scale
+            };
         let n_vis = slots.iter().filter(|s| matches!(s, crate::tabgroups::Slot::Tab(_))).count();
         let chip_room = |max: f32| -> f32 {
             slots
@@ -485,7 +538,7 @@ impl BoardView {
         let fit = |fixed: f32, max: f32| tab_fit(self.win_w - fixed - chip_room(max), n_vis);
         let is_crowded = !fit(fixed, 120.).1;
         self.tabs_crowded.set(is_crowded);
-        let fixed = if is_crowded { fixed - 100. } else { fixed };
+        let fixed = if is_crowded { fixed - 114. * scale } else { fixed };
         let chip_max = if fit(fixed, 120.).1 { 120. } else { 60. };
         let tab_w = fit(fixed, chip_max).0;
         self.tab_w.set(tab_w);
@@ -827,7 +880,7 @@ impl BoardView {
             .aria_expanded(self.tabs_open)
             .flex_none()
             .ml(px(4.))
-            .h(px(28.))
+            .h(crate::ui::font(28.))
             .px(px(7.))
             .flex()
             .items_center()
@@ -929,7 +982,7 @@ impl BoardView {
                     .aria_selected(on)
                     .relative()
                     .flex_none()
-                    .h(px(34.))
+                    .h(crate::ui::font(34.))
                     .pl(px(10.))
                     .pr(px(5.))
                     .flex()
@@ -1272,7 +1325,7 @@ impl BoardView {
 
     /// The usage chip: who the focused chat runs on (mark, name, plan), that account's windows as labeled meters,
     /// then the other accounts with usage, warnings first. It opens the usage panel.
-    fn week_chip(&self, c: &Ctx) -> AnyElement {
+    fn week_chip(&self, c: &Ctx) -> (AnyElement, f32) {
         use crate::acct_ui as au;
         use sb_core::accounts::{self as ac, ChipBody, WinKind};
         let t = c.t;
@@ -1280,7 +1333,7 @@ impl BoardView {
         let focus = self.focus_account(c, &groups);
         let accts = ac::usage_list(&groups, focus.as_deref());
         let multiple = |agent| accts.iter().filter(|a| a.agent == agent).count() > 1;
-        let Some(chip) = ac::chip(&accts, focus.as_deref(), c.now) else { return div().into_any_element() };
+        let Some(chip) = ac::chip(&accts, focus.as_deref(), c.now) else { return (div().into_any_element(), 0.) };
         let w = self.win_w;
         let show_others = w >= 1180.;
         let show_five = w >= 900.;
@@ -1431,12 +1484,14 @@ impl BoardView {
         // A keyboard stop like the buttons beside it: Tab reaches it, Enter or Space opens Usage.
         let spoken =
             who.usage_windows().filter(|w| w.pct.is_some()).map(|w| w.spoken(c.now)).collect::<Vec<_>>().join(". ");
-        ui::focusable(div().id("week"), &t)
+        let width = usage_room(w, ui::text_scale(c.app.settings.ui_text_scale));
+        let button = ui::focusable(div().id("week"), &t)
             .role(gpui::Role::Button)
             .aria_expanded(open)
             .aria_label(format!("Usage. {}. {spoken}", chip.label()))
             .flex_none()
-            .h(px(30.))
+            .h(ui::font(30.))
+            .max_h(px(38.))
             .px(px(8.))
             .flex()
             .items_center()
@@ -1480,8 +1535,12 @@ impl BoardView {
                     this.open_plan(cx);
                 }
             }))
-            .child(row)
-            .into_any_element()
+            .max_w(px(width))
+            .overflow_hidden()
+            .when(width > 32., |d| d.child(row))
+            .when(width <= 32., |d| d.child(au::usage_mark(&t, who.runs(), who.color, 16., multiple(who.agent))))
+            .into_any_element();
+        (button, width)
     }
 
     /// The "+" menu under the header: a new session (a terminal on any machine and folder), or attach to a chat.
@@ -1758,7 +1817,7 @@ pub fn cost_badge(t: &Theme, text: &str, stale: bool) -> gpui::Div {
     let c = if stale { t.faint } else { t.cold };
     div()
         .flex_none()
-        .h(px(18.))
+        .h(crate::ui::font(18.))
         .pl(px(5.))
         .pr(px(7.))
         .gap(px(4.))
@@ -1792,7 +1851,7 @@ pub fn cache_chip(t: &Theme, tag: &sb_core::live::CacheTag, _big: bool, stale: b
     let warm = tag.kind == K::Warm && !stale;
     div()
         .flex_none()
-        .h(px(22.))
+        .h(crate::ui::font(22.))
         .px(px(9.))
         .gap(px(6.))
         .flex()
@@ -1898,7 +1957,8 @@ fn tab(t: &Theme, id: impl Into<gpui::ElementId>, on: bool) -> gpui::Stateful<gp
     let accent = t.accent;
     ui::focusable_flat(div().id(id.into()), t)
         .relative()
-        .h(px(30.))
+        .h(ui::font(30.))
+        .max_h(px(38.))
         .pl(px(10.))
         .pr(px(4.))
         .gap(px(7.))
@@ -1930,7 +1990,7 @@ pub const TAB_MIN_W: f32 = 120.;
 /// TAB_MIN_W as the row fills. And whether they fit at that width (false: the row scrolls).
 pub fn tab_fit(room: f32, n: usize) -> (f32, bool) {
     if n == 0 {
-        return (TAB_W, true);
+        return (TAB_W, room >= 0.);
     }
     let w = (room / n as f32 - 5.).clamp(TAB_MIN_W, TAB_W);
     (w, n as f32 * (w + 5.) <= room)
@@ -1962,7 +2022,8 @@ fn term_tab(t: &Theme, id: impl Into<gpui::ElementId>, on: bool, w: f32) -> gpui
         .flex_none()
         .w(px(w))
         .overflow_hidden()
-        .h(px(30.))
+        .h(ui::font(30.))
+        .max_h(px(38.))
         .pl(px(12.))
         .pr(px(7.))
         .gap(px(7.))
@@ -2065,7 +2126,7 @@ fn next_tab_in(
 
 #[cfg(test)]
 mod tests {
-    use super::{TAB_MIN_W, TAB_W, add_menu_width, plus_offset, shell_sub, tab_fit, tab_label_w};
+    use super::{TAB_MIN_W, TAB_W, add_menu_width, plus_offset, shell_sub, tab_fit, tab_label_w, usage_room};
 
     #[test]
     fn a_shell_row_says_where_the_program_is_in_a_line_that_fits() {
@@ -2104,6 +2165,10 @@ mod tests {
 
     #[test]
     fn tabs_narrow_together_before_the_row_scrolls() {
+        assert_eq!(usage_room(420., 1.), 32.);
+        assert_eq!(usage_room(820., 1.5), 32.);
+        assert!(usage_room(820., 1.) < 200.);
+        assert_eq!(tab_fit(-10., 0), (TAB_W, false), "hide the timestamp even without terminal tabs");
         assert_eq!(tab_fit(0., 0), (TAB_W, true), "no tabs");
         assert_eq!(tab_fit(800., 3), (TAB_W, true), "room for all: full width");
         // three tabs in 600 px: 195 each with its gap

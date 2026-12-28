@@ -375,7 +375,7 @@ pub fn sent_mark(t: &Theme) -> Div {
 pub fn note_tag(t: &Theme, ic: &str, text: &str) -> Div {
     div()
         .flex_none()
-        .h(px(20.))
+        .h(font(20.))
         .px(px(7.))
         .gap(px(5.))
         .flex()
@@ -398,7 +398,7 @@ pub fn kbd(t: &Theme, key: &str) -> Div {
 pub fn kbd_in(key: &str, ink: Hsla, ring: Hsla) -> Div {
     div()
         .flex_none()
-        .h(px(16.))
+        .h(font(16.))
         .min_w(px(16.))
         .px(px(4.))
         .flex()
@@ -463,7 +463,7 @@ pub fn ghost(t: &Theme, id: impl Into<gpui::ElementId>, label: Option<&str>, ic:
     focusable_flat(div().id(id.into()), t)
         .role(gpui::Role::Button)
         .flex_none()
-        .h(px(24.))
+        .h(font(24.))
         .px(px(6.))
         .gap(px(5.))
         .flex()
@@ -485,7 +485,7 @@ pub fn line_btn(t: &Theme, id: impl Into<gpui::ElementId>, h: f32) -> gpui::Stat
     focusable(div().id(id.into()), t)
         .role(gpui::Role::Button)
         .flex_none()
-        .h(px(h))
+        .h(font(h))
         .px(px(10.))
         .gap(px(6.))
         .flex()
@@ -506,7 +506,7 @@ pub fn primary_btn(t: &Theme, id: impl Into<gpui::ElementId>, h: f32) -> gpui::S
     focusable(div().id(id.into()), t)
         .role(gpui::Role::Button)
         .flex_none()
-        .h(px(h))
+        .h(font(h))
         .px(px(12.))
         .gap(px(sb_core::chat_states::GAP))
         .flex()
@@ -585,6 +585,18 @@ pub fn wrap(text: impl Into<SharedString>) -> Div {
     div().min_w_0().child(text.into())
 }
 
+/// Announce status changes without moving keyboard focus.
+pub fn spoken(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> gpui::Stateful<Div> {
+    let label: SharedString = label.into();
+    div()
+        .id(id.into())
+        .role(gpui::Role::Status)
+        .aria_label(label)
+        .a11y_synthetic_children(|b| b.parent_node().set_live(gpui::accesskit::Live::Polite))
+        .absolute()
+        .size(px(1.))
+}
+
 /// A segmented control button: the control for two to four short choices (five or more take a dropdown).
 pub fn seg_btn(t: &Theme, id: impl Into<gpui::ElementId>, on: bool, disabled: bool) -> gpui::Stateful<Div> {
     let hover = t.hover;
@@ -594,7 +606,7 @@ pub fn seg_btn(t: &Theme, id: impl Into<gpui::ElementId>, on: bool, disabled: bo
         .role(gpui::Role::RadioButton)
         .aria_selected(on)
         .flex_none()
-        .h(px(26.))
+        .h(font(26.))
         .px(px(10.))
         .gap(px(6.))
         .flex()
@@ -738,7 +750,7 @@ pub fn check_chip(
         .aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False })
         .aria_label(label.to_string())
         .flex_none()
-        .h(px(30.))
+        .h(font(30.))
         .px(px(10.))
         .flex()
         .items_center()
@@ -781,7 +793,7 @@ pub fn check_line(t: &Theme, id: impl Into<gpui::ElementId>, on: bool, label: &s
         .aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False })
         .aria_label(label.to_string())
         .flex_none()
-        .h(px(24.))
+        .h(font(24.))
         .px(px(6.))
         .flex()
         .items_center()
@@ -800,7 +812,7 @@ pub fn check_line(t: &Theme, id: impl Into<gpui::ElementId>, on: bool, label: &s
 pub fn tool_chip(t: &Theme, name: &str) -> Div {
     div()
         .flex_none()
-        .h(px(22.))
+        .h(font(22.))
         .pl(px(6.))
         .pr(px(8.))
         .flex()
@@ -1006,7 +1018,7 @@ pub fn setup_note(t: &Theme, ic: &str, text: impl Into<SharedString>, btn: gpui:
                 .line_height(relative(1.4))
                 .text_color(t.ink2),
         )
-        .child(btn.h(px(26.)).px(px(10.)).text_size(font(12.)))
+        .child(btn.h(font(26.)).px(px(10.)).text_size(font(12.)))
 }
 
 /// Which dropdown is open in a view, if any. A click outside closes it; the click on its own trigger that did so
@@ -1326,7 +1338,7 @@ pub fn drop_menu(
             .when_some(it.fold, |d, open| d.aria_expanded(open))
             .when(it.fold.is_none(), |d| d.aria_selected(it.on))
             .flex_none() // a long menu scrolls; its rows keep their height
-            .min_h(px(30.))
+            .min_h(font(30.))
             .px(px(8.))
             .py(px(5.))
             .flex()

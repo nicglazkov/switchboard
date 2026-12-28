@@ -188,7 +188,12 @@ impl BoardView {
             .items_start()
             .gap(px(8.))
             .child(
-                ui::wrap(title).flex_1().min_w_0().text_size(px(13.)).font_weight(FontWeight::BOLD).text_color(t.ink),
+                ui::wrap(title)
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(crate::ui::font(13.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(t.ink),
             )
             .child(ui::icon_btn(&t, "optional-x", "x", 24.).aria_label("Dismiss").on_click(cx.listener(
                 move |this, _: &ClickEvent, _, cx| {
@@ -216,10 +221,9 @@ impl BoardView {
             .flex_col()
             .gap(px(8.))
             .child(head)
-            .children(
-                text.lines()
-                    .map(|l| ui::wrap(l.to_string()).text_size(px(12.)).line_height(relative(1.45)).text_color(t.dim)),
-            );
+            .children(text.lines().map(|l| {
+                ui::wrap(l.to_string()).text_size(crate::ui::font(12.)).line_height(relative(1.45)).text_color(t.dim)
+            }));
         if let Some(a) = &got.ask {
             let list = o.rows.iter().enumerate().map(|(i, r)| {
                 let (key, on) = (r.key.clone(), r.on);
@@ -309,16 +313,19 @@ impl BoardView {
                     ui::wrap(title)
                         .flex_1()
                         .min_w_0()
-                        .text_size(px(12.5))
+                        .text_size(crate::ui::font(12.5))
                         .font_weight(FontWeight::BOLD)
                         .text_color(t.ink),
                 )
-                .child(ui::line_btn(&t, "tray-optional", 26.).text_size(px(12.5)).child("Review settings").on_click(
-                    c.cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.notices_open = false;
-                        this.app.update(cx, |s, cx| s.open_optional(cx));
-                    }),
-                ))
+                .child(
+                    ui::line_btn(&t, "tray-optional", 26.)
+                        .text_size(crate::ui::font(12.5))
+                        .child("Review settings")
+                        .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.notices_open = false;
+                            this.app.update(cx, |s, cx| s.open_optional(cx));
+                        })),
+                )
                 .into_any_element(),
         )
     }

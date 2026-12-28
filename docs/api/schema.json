@@ -211,7 +211,10 @@
         "checkpoints": "list",
         "enabled_machines": "object",
         "forks": "list",
+        "large_saves": "list",
         "ok": "bool",
+        "pending_saves": "list",
+        "reply_saves": "list",
         "safe_to_repeat": "list"
       },
       "observed": true
@@ -884,6 +887,7 @@
       "version": 1,
       "body": null,
       "response": {
+        "attention": "object",
         "files": "list",
         "machines": "list",
         "ok": "bool"
@@ -1801,6 +1805,21 @@
       },
       "observed": true
     },
+    "POST /api/prep": {
+      "version": 1,
+      "body": {
+        "op": "str",
+        "machine": "str",
+        "folder": "str"
+      },
+      "response": {
+        "folder": "str",
+        "hint": "str",
+        "machine": "str",
+        "ok": "bool"
+      },
+      "observed": true
+    },
     "POST /api/privacy_settings": {
       "version": 1,
       "body": {
@@ -2530,7 +2549,8 @@
       "server.py"
     ],
     "/api/failover": [
-      "features.py"
+      "features.py",
+      "server.py"
     ],
     "/api/file-check": [
       "server.py"
@@ -3050,6 +3070,7 @@
       "total": "int"
     },
     "GET /api/shared_files": {
+      "attention": "object",
       "files": "list",
       "machines": "list",
       "ok": "bool"
@@ -3213,7 +3234,10 @@
       "checkpoints": "list",
       "enabled_machines": "object",
       "forks": "list",
+      "large_saves": "list",
       "ok": "bool",
+      "pending_saves": "list",
+      "reply_saves": "list",
       "safe_to_repeat": "list"
     },
     "GET /api/search/index": {
@@ -3464,6 +3488,12 @@
     },
     "POST /api/alerts": {
       "dismissed": "int",
+      "ok": "bool"
+    },
+    "POST /api/prep": {
+      "folder": "str",
+      "hint": "str",
+      "machine": "str",
       "ok": "bool"
     },
     "POST /api/pr": {

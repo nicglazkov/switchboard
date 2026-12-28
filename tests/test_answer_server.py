@@ -175,6 +175,55 @@ class AnswerServerTest(unittest.TestCase):
         self.assertEqual(len(self.m.got('cancel_card')), 1)
         self.assertEqual(self.chat(kind='interactive').post('/api/message', body)['need'], 'terminal')
 
+    def test_typed_text_waits_only_when_the_question_cannot_be_read(self):
+        app = self.chat(status='waiting')
+        body = dict(machine='desk', sid=SID, text='Try the second one')
+        self.m.said['asks'] = {'ok': False, 'error': 'Offline'}
+        self.assertIn('Nothing was sent', self.fails(502, app, '/api/message', body, APP))
+        self.m.said['asks'] = {'asks': [dict(id=QID, kind='permission')]}
+        self.m.said['answer'] = {'already': True}
+        self.fails(409, app, '/api/message', body, APP)
+        self.assertFalse(self.m.got('resume'))
+        for said in ({'ok': True, 'asks': []}, {'ok': False, 'error': "unknown verb 'asks'"},
+                     {'ok': False, 'error': 'Unknown verb: asks'}):
+            app = self.chat(status='waiting')
+            app._drive = lambda jid: None
+            self.m.said['asks'] = said
+            self.assertIn('job', app.post('/api/message', body, APP), said)
+
+    def test_card_alone_does_not_block_a_typed_message(self):
+        for agent in ('claude', 'codex'):
+            app = self.chat(status='idle', agent=agent, ask={'kind': 'open', 'summary': 'Old question'})
+            app._drive = lambda jid: None
+            body = dict(machine='desk', sid=SID, text='Use the second version')
+            self.assertIn('job', app.post('/api/message', body, APP))
+            self.assertFalse(self.m.got('asks'))
+            self.assertFalse(self.m.got('answer'))
+
+    def test_blocked_card_still_answers_the_live_question(self):
+        app = self.chat(status='idle', state='blocked', ask={'kind': 'open', 'summary': 'Pick'})
+        self.m.said['asks'] = {'asks': [dict(id=QID, kind='question', questions=[{}])]}
+        body = dict(machine='desk', sid=SID, text='Use the second version')
+        self.assertTrue(app.post('/api/message', body, APP)['answered'])
+        self.assertEqual(self.m.got('answer')[0]['answers'][0]['text'], body['text'])
+        self.assertFalse(self.m.got('resume'))
+
+    def test_unreadable_lookup_is_not_an_empty_question_list(self):
+        app = self.chat(status='waiting')
+        body = dict(machine='desk', sid=SID, text='Use the second version')
+        for reply in ({'ok': True}, {'asks': None}, {'asks': False}, {'asks': {}}):
+            self.m.said['asks'] = reply
+            self.fails(409, app, '/api/message', body, APP)
+        self.assertFalse(self.m.got('answer'))
+        self.assertFalse(self.m.got('resume'))
+
+    def test_new_question_cannot_consume_a_reply_to_the_previous_one(self):
+        app = self.chat(status='waiting', asks=[dict(id=QID)])
+        self.m.said['asks'] = {'asks': [dict(id='q-' + 'b' * 32, kind='permission')]}
+        self.fails(409, app, '/api/message', dict(machine='desk', sid=SID, text='Try again'), APP)
+        self.assertFalse(self.m.got('answer'))
+        self.assertFalse(self.m.got('resume'))
+
     def test_waiting_reply_reaches_the_helper_in_full(self):
         app = self.chat(status='waiting')
         text = 'a' * 2300 + ' final instruction'

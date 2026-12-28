@@ -56,9 +56,11 @@ const EMPTY_ASK: &str = "First message (optional)";
 const MSG_COUNT_FROM: usize = 1000;
 
 /// What is typed in the New session sheet, kept on disk as it changes so a crash or a close never loses it. It comes
-/// back the next time the sheet opens, until it starts or is a week old.
+/// back the next time the sheet opens, until it starts or the person clears it.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Draft {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uploads: Vec<String>,
     #[serde(default)]
     pub msg: String,
     #[serde(default)]
@@ -68,23 +70,36 @@ pub struct Draft {
     #[serde(default)]
     pub setup: ApiSetup,
     #[serde(default)]
+    pub choice: Option<DraftChoice>,
+    #[serde(default)]
     pub saved: f64,
 }
 
-const DRAFT_KEEP_S: f64 = 7. * 86400.;
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DraftChoice {
+    account: Option<String>,
+    codex_bare: bool,
+    codex_model: String,
+    codex_effort: String,
+    acp: Option<(String, String, String)>,
+}
 
 impl Draft {
-    fn clear_if_current(&self, path: &std::path::Path) {
+    fn is_current(&self, path: &std::path::Path) -> bool {
         // (the time may come back from the file a hair different, and a draft that was sent must not stay)
         let same = |d: Draft| (d.saved - self.saved).abs() < 1e-3 && Draft { saved: self.saved, ..d } == *self;
-        if Self::load(path, AppState::now()).is_some_and(same) {
+        Self::load(path, AppState::now()).is_some_and(same)
+    }
+
+    fn clear_if_current(&self, path: &std::path::Path) {
+        if self.is_current(path) {
             Self::default().save(path);
         }
     }
 
-    pub fn load(path: &std::path::Path, now: f64) -> Option<Draft> {
-        let d: Draft = serde_json::from_slice(&crate::save::read(path)?).ok()?;
-        (!d.msg.trim().is_empty() && now - d.saved < DRAFT_KEEP_S).then_some(d)
+    pub fn load(path: &std::path::Path, _now: f64) -> Option<Draft> {
+        let d: Draft = crate::save::read_json(path)?;
+        (!d.msg.trim().is_empty()).then_some(d)
     }
 
     /// Writes it, or removes the file when there is no message to keep. In the background (save.rs), so typing never
@@ -215,10 +230,11 @@ pub struct NewSheet {
     scroll_model: Cell<bool>,
     /// The middle of the sheet (everything between the title and the buttons) scrolls when it does not fit.
     body_scroll: ScrollHandle,
-    /// The draft as last written, and a counter that lets only the last of a burst of changes write it.
+    /// The draft as last queued for writing.
     draft_path: Option<std::path::PathBuf>,
     draft_saved: Draft,
-    draft_seq: u64,
+    pub(crate) home: String,
+    uploads: Vec<String>,
     fleet_inputs: [Entity<InputState>; 2],
     fleet_pages: [usize; 2],
     newf: Entity<InputState>,
@@ -275,6 +291,7 @@ pub struct NewSheet {
     /// Whether Claude may work in the picked folder yet, asked once it is picked (outside the Claude folder only).
     check: Option<ApiFolderCheck>,
     check_seq: u64,
+    prep_hint: Option<(String, String)>,
     /// The trust question over the sheet: the folder as shown, whether it was once declined, and what its own settings
     /// have to do with it (CoreError::Trust).
     trust_ask: Option<(String, bool, Option<String>, TrustTarget)>,
@@ -284,7 +301,9 @@ pub struct NewSheet {
     /// More options (name, computer use, worktree, agent, fast mode, style, instructions, tools) and Codex's own.
     more: More,
     /// Drawn as the harbor's box (sheetquick.rs), and whether its last start got no answer, so it may have happened.
+    queued_files: Option<sheetquick::QueuedFiles>,
     uploading: bool,
+    file_error: Option<String>,
     quick: bool,
     unsure: bool,
     _subs: Vec<Subscription>,
@@ -319,6 +338,7 @@ impl NewSheet {
             cx.subscribe(&msg, |this, input, ev: &InputEvent, cx| {
                 if let InputEvent::Change = ev {
                     this.msg_len = input.read(cx).text().len_chars();
+                    this.keep_draft(cx);
                     this.error = None;
                     this.unsure = false;
                     this.preview(cx);
@@ -346,20 +366,19 @@ impl NewSheet {
         let draft_path = app.read(cx).draft_path();
         let draft = draft_path.as_deref().and_then(|p| Draft::load(p, AppState::now()));
         let machine = machine
-            .filter(|m| online(m))
+            .filter(|m| online(m) && draft.as_ref().is_none_or(|d| d.uploads.is_empty() || d.machine == *m))
             // A draft being written keeps its machine; a fresh sheet starts on Auto when Auto can pick.
             .or_else(|| {
-                draft
-                    .as_ref()
-                    .filter(|d| !d.msg.trim().is_empty())
-                    .map(|d| d.machine.clone())
-                    .filter(|m| m == AUTO_MACHINE || online(m))
+                draft.as_ref().filter(|d| !d.msg.trim().is_empty()).map(|d| d.machine.clone()).filter(|m| !m.is_empty())
             })
+            .or_else(|| (snap.machines.len() == 1).then(|| snap.machines[0].name.clone()))
             .or_else(|| snap.auto_ready().then(|| AUTO_MACHINE.to_string()))
             .or_else(|| snap.machines.iter().find(|m| !m.is_offline()).map(|m| m.name.clone()))
             .or_else(|| snap.machines.first().map(|m| m.name.clone()))
             .unwrap_or_default();
         let mut s = NewSheet {
+            home: app.read(cx).chat_home(),
+            uploads: Vec::new(),
             app,
             drop: ui::Drop::default(),
             machine: String::new(),
@@ -386,7 +405,6 @@ impl NewSheet {
             body_scroll: ScrollHandle::new(),
             draft_path: None,
             draft_saved: Draft::default(),
-            draft_seq: 0,
             fleet_inputs,
             fleet_pages: [0; 2],
             newf,
@@ -425,13 +443,16 @@ impl NewSheet {
             browsing: false,
             check: None,
             check_seq: 0,
+            prep_hint: None,
             trust_ask: None,
             chooser: None,
             agy: None,
             codex_bare: false,
             agy_pick: Default::default(),
             more,
+            queued_files: None,
             uploading: false,
+            file_error: None,
             quick: false,
             unsure: false,
             _subs: subs.into_iter().chain(more_subs).collect(),
@@ -447,14 +468,24 @@ impl NewSheet {
             // The message always comes back; the options and the folder with it, unless another machine was asked for.
             s.msg.update(cx, |m, cx| m.set_value(d.msg.clone(), window, cx));
             s.msg_len = d.msg.chars().count();
+            s.uploads = d.uploads.clone();
             s.apply_setup(&d.setup, cx);
             if d.machine == s.machine {
-                s.pick_folder(d.folder.clone(), cx);
+                s.restore_folder(d.folder.clone(), window, cx);
             }
-            s.agy = s.agy_doubt(&d.msg, cx);
-            if s.agy.is_some() {
+            if let Some(choice) = d.choice.clone() {
+                s.restore_choice(choice);
+                if !s.is_auto()
+                    && !s.agy_on(cx)
+                    && let Some(a) = s.codex_account(cx)
+                {
+                    s.load_codex_list(&a, cx);
+                }
+            } else if let Some(agent) = s.agy_doubt(&d.msg, cx) {
+                s.agy = Some(agent);
                 s.agy_pick_back(cx);
             }
+            s.preview(cx);
             s.draft_saved = d;
         }
         s.app.update(cx, |st, cx| st.load_library(cx));
@@ -592,12 +623,51 @@ impl NewSheet {
         self.set_machine(AUTO_MACHINE.to_string(), cx);
     }
 
+    fn restore_folder(&mut self, folder: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_auto() {
+            self.newf_auto = true;
+            self.newf.update(cx, |n, cx| n.set_value(folder, window, cx));
+        } else {
+            self.pick_folder(folder, cx);
+        }
+    }
+
+    fn draft_choice(&self) -> DraftChoice {
+        DraftChoice {
+            account: self.account.clone(),
+            codex_bare: self.codex_bare,
+            codex_model: self.codex_model.clone(),
+            codex_effort: self.codex_effort.clone(),
+            acp: self.agy.map(|agent| {
+                let (model, effort) = self.agy_pick.saved();
+                (agent.key().to_owned(), model, effort)
+            }),
+        }
+    }
+
+    fn restore_choice(&mut self, choice: DraftChoice) {
+        self.account = choice.account;
+        self.codex_bare = choice.codex_bare;
+        self.codex_model = choice.codex_model;
+        self.codex_effort = choice.codex_effort;
+        self.agy = None;
+        if let Some((key, model, effort)) = choice.acp
+            && let Some(agent) = sb_core::accounts::Agent::known(Some(&key)).filter(|a| a.is_acp())
+        {
+            self.agy = Some(agent);
+            self.agy_pick.restore(agent, model, effort);
+        }
+    }
+
     fn draft(&self, cx: &App) -> Draft {
+        let msg = self.msg.read(cx).value().to_string();
         Draft {
-            msg: self.msg.read(cx).value().to_string(),
+            uploads: self.uploads.iter().filter(|p| msg.contains(p.as_str())).cloned().collect(),
+            msg,
             machine: self.machine.clone(),
-            folder: self.folder.clone(),
+            folder: if self.is_auto() { self.newf.read(cx).value().to_string() } else { self.folder.clone() },
             setup: self.current_setup(None),
+            choice: Some(self.draft_choice()),
             saved: 0.,
         }
     }
@@ -606,39 +676,38 @@ impl NewSheet {
         if self.draft_path.is_none() || self.sending {
             return;
         }
-        let d = self.draft(cx);
-        if (Draft { saved: 0., ..self.draft_saved.clone() }) == d {
+        let mut d = self.draft(cx);
+        d.saved = self.draft_saved.saved;
+        if self.draft_saved == d
+            || (d.msg == self.draft_saved.msg
+                && !d.msg.is_empty()
+                && self.draft_path.as_deref().is_some_and(|path| !self.draft_saved.is_current(path)))
+        {
             return;
         }
         self.draft_saved = Draft { saved: AppState::now(), ..d };
-        self.draft_seq += 1;
-        let seq = self.draft_seq;
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(400)).await;
-            let _ = this.update(cx, |s, _| {
-                if let (true, Some(p)) = (s.draft_seq == seq, &s.draft_path) {
-                    s.draft_saved.save(p);
-                }
-            });
-        })
-        .detach();
+        // The save queue coalesces writes without delaying the last keystroke.
+        if let Some(path) = &self.draft_path {
+            self.draft_saved.save(path);
+        }
     }
 
     fn save_on_close(&self, cx: &App) {
         let Some(path) = &self.draft_path else { return };
-        if !self.sending {
-            self.draft_saved.save(path);
-            return;
-        }
+        // Another window may already have sent or replaced the saved text.
         let mut edited = self.draft(cx);
-        if edited.msg != self.draft_saved.msg && !edited.msg.trim().is_empty() {
+        let choice_changed = !self.sending
+            && edited.msg == self.draft_saved.msg
+            && !edited.msg.trim().is_empty()
+            && edited.choice != self.draft_saved.choice
+            && self.draft_saved.is_current(path);
+        if choice_changed || (edited.msg != self.draft_saved.msg && (!self.sending || !edited.msg.trim().is_empty())) {
             edited.saved = AppState::now();
             edited.save(path);
         }
     }
 
     fn drop_draft(&mut self) {
-        self.draft_seq += 1;
         self.draft_saved = Draft::default();
         self.draft_path = None;
     }
@@ -700,7 +769,7 @@ impl NewSheet {
 
     /// The rules' pick for what is typed: the first one at once, later ones 600 ms after the last key.
     pub(super) fn preview(&mut self, cx: &mut Context<Self>) {
-        if !self.is_auto() {
+        if !self.is_auto() || self.home != self.app.read(cx).chat_home() {
             return;
         }
         let msg = self.msg.read(cx).value().to_string();
@@ -728,11 +797,11 @@ impl NewSheet {
         if self.prev_want.as_deref() == Some(q.as_str()) {
             return;
         }
+        let wait = if self.prev.is_some() || self.prev_want.is_some() { 600 } else { 0 };
         self.prev_want = Some(q.clone());
         self.prev_seq += 1;
         let seq = self.prev_seq;
-        let wait = if self.prev.is_some() { 600 } else { 0 };
-        let core = self.app.read(cx).core.clone();
+        let core = self.app.read(cx).page_core.clone();
         cx.spawn(async move |this, cx| {
             if wait > 0 {
                 cx.background_executor().timer(Duration::from_millis(wait)).await;
@@ -740,10 +809,12 @@ impl NewSheet {
             if this.update(cx, |s, _| s.prev_seq != seq).unwrap_or(true) {
                 return;
             }
-            let (m2, f2, a2, ac2) = (msg.clone(), folder.clone(), agent_key.clone(), acct.clone());
+            let typed = !msg.trim().is_empty();
             let res = cx
                 .background_executor()
-                .spawn(async move { core.route_for(&m2, &f2, true, chrome, cm.as_deref(), Some(&a2), ac2.as_deref()) })
+                .spawn(async move {
+                    core.route_for(&msg, &folder, true, chrome, cm.as_deref(), Some(&agent_key), acct.as_deref())
+                })
                 .await;
             let _ = this.update(cx, |s, cx| {
                 // kept also while another computer is picked, for when Auto is picked again
@@ -757,7 +828,7 @@ impl NewSheet {
                         label: r.label.or(r.machine).unwrap_or_else(|| "a computer".into()),
                         why: r.why.unwrap_or_default(),
                         others: r.alternatives.into_iter().map(|a| format!("{}: {}", a.label, a.why)).collect(),
-                        typed: !msg.trim().is_empty(),
+                        typed,
                     },
                     Err(e) => Preview::Off(e.to_string()),
                 });
@@ -765,6 +836,32 @@ impl NewSheet {
             });
         })
         .detach();
+    }
+
+    pub(super) fn prep_warning(&self, cx: &App, selected: Option<&sb_core::accounts::Account>) -> Option<String> {
+        use sb_core::accounts::{State, state_of};
+        let app = self.app.read(cx);
+        let machine = app.snap.machine(&self.machine)?;
+        if machine.online != Some(true) || self.is_auto() {
+            return None;
+        }
+        let mut lines = Vec::new();
+        if let Some((home, line)) = &self.prep_hint
+            && !self.adding
+            && *home == app.chat_home()
+        {
+            lines.push(line.clone());
+        }
+        if let Some(account) = selected
+            && account.agent == self.selected_agent(cx)
+            && let Some(row) = machine.accounts.iter().find(|r| r.id == account.id)
+        {
+            let state = state_of(row);
+            if matches!(state, State::NoKey | State::KeyRejected | State::SignedOut) {
+                lines.push(format!("{}, {}, {}: {}", machine.label, account.agent.name(), row.id, state.word()));
+            }
+        }
+        (!lines.is_empty()).then(|| lines.join("\n"))
     }
 
     /// From Files: start in that folder.
@@ -790,11 +887,34 @@ impl NewSheet {
         self.folder = folder.clone();
         self.check = None;
         self.check_seq += 1;
+        self.prep_hint = None;
         cx.notify();
+        if !folder.is_empty()
+            && !self.is_auto()
+            && self
+                .app
+                .read(cx)
+                .snap
+                .machine(&self.machine)
+                .is_some_and(|m| m.online == Some(true) && m.features.iter().any(|f| f == "prep_names"))
+        {
+            let (core, home) = (self.app.read(cx).page_core.clone(), self.app.read(cx).chat_home());
+            let (target, path, ticket) = (self.machine.clone(), folder.clone(), self.check_seq);
+            cx.spawn(async move |this, cx| {
+                let hint = cx.background_executor().spawn(async move { core.prep_hint(&target, &path) }).await;
+                let _ = this.update(cx, |sheet, cx| {
+                    if sheet.check_seq == ticket && sheet.app.read(cx).chat_home() == home {
+                        sheet.prep_hint = hint.map(|line| (home, line));
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         if !places::is_outside(&folder) || self.is_auto() {
             return;
         }
-        let (core, m, seq) = (self.app.read(cx).core.clone(), self.machine.clone(), self.check_seq);
+        let (core, m, seq) = (self.app.read(cx).page_core.clone(), self.machine.clone(), self.check_seq);
         cx.spawn(async move |this, cx| {
             let f = folder.clone();
             let res = cx.background_executor().spawn(async move { core.folder_check(&m, &f) }).await;
@@ -900,7 +1020,7 @@ impl NewSheet {
                     .role(gpui::Role::RadioButton)
                     .aria_label(format!("Recent folder {}", f.folder))
                     .aria_selected(on)
-                    .h(px(30.))
+                    .h(crate::ui::font(30.))
                     .px(px(10.))
                     .flex()
                     .items_center()
@@ -1055,7 +1175,7 @@ impl NewSheet {
         self.codex_list = None;
         self.local_models = None;
         if !self.is_auto() {
-            let core = self.app.read(cx).core.clone();
+            let core = self.app.read(cx).page_core.clone();
             let there = machine.clone();
             cx.spawn(async move |this, cx| {
                 let name = there.clone();
@@ -1077,6 +1197,7 @@ impl NewSheet {
         self.load_named(cx);
         self.check = None;
         self.check_seq += 1;
+        self.prep_hint = None;
         self.browsing = false;
         self.trust_ask = None;
         self.open.clear();
@@ -1100,7 +1221,7 @@ impl NewSheet {
             cx.notify();
             return;
         }
-        let core = self.app.read(cx).core.clone();
+        let core = self.app.read(cx).page_core.clone();
         let start = core.cached_folders(&machine);
         self.root = start
             .root
@@ -1131,7 +1252,7 @@ impl NewSheet {
     }
 
     fn load_level(&mut self, parent: String, cx: &mut Context<Self>) {
-        let core = self.app.read(cx).core.clone();
+        let core = self.app.read(cx).page_core.clone();
         let machine = self.machine.clone();
         if let Some(l) = core.cached_level(&machine, &parent) {
             self.tree.insert(parent.clone(), l);
@@ -1290,11 +1411,16 @@ impl NewSheet {
             let who = "Auto picks";
             return format!("{who} the computer{auto_place}{mode}{model}");
         }
+        if sb_core::board::hide_computers(&self.app.read(cx).snap) {
+            return format!("In {place}{mode}{model}");
+        }
         format!("On {} in {place}{mode}{model}", self.label(cx))
     }
 
     fn can_start(&self, cx: &App) -> bool {
-        !self.uploading
+        self.home == self.app.read(cx).chat_home()
+            && self.queued_files.is_none()
+            && !self.uploading
             && !self.sending
             && self.app.read(cx).settings.pending_queue.is_none()
             && (self.timing != "now" || !self.offline(cx))
@@ -1422,7 +1548,7 @@ impl NewSheet {
         };
         let last_chat = (
             self.machine.clone(),
-            self.folder.clone(),
+            asked_folder.clone(),
             self.acp(cx).map(|a| a.key()).unwrap_or(if codex.is_some() { "codex" } else { "claude" }).to_owned(),
             self.shown_account(&self.all_accounts(cx), cx).map(|a| a.id),
             if codex.is_some() { self.codex_model.clone() } else { self.model.clone() },
@@ -1462,28 +1588,36 @@ impl NewSheet {
             let sent = id.clone();
             let submitted = self.draft(cx);
             let scheduled = self.draft_saved.clone();
+            let home = self.home.clone();
             let draft_path = self.draft_path.clone();
             self.app.update(cx, |st, cx| {
                 st.settings.pending_queue = Some(id.clone());
                 let settings = st.track_settings();
+                let core = st.page_core.clone();
                 st.call(
                     cx,
-                    move |core| {
+                    move |_| {
                         crate::save::before_send(draft.into_iter().chain(settings))?;
                         core.queue_start(&req, when, &sent)
                     },
                     move |st, result, cx| {
-                        if st.settings.pending_queue.as_ref() == Some(&id)
-                            && (result.is_ok() || matches!(&result, Err(CoreError::Server { status: 400..=499, .. })))
-                        {
-                            st.settings.pending_queue = None;
-                            st.save_settings();
+                        let here = st.chat_home() == home;
+                        if result.is_ok() || matches!(&result, Err(CoreError::Server { status: 400..=499, .. })) {
+                            if here && st.settings.pending_queue.as_ref() == Some(&id) {
+                                st.settings.pending_queue = None;
+                                st.save_settings();
+                            } else if st.settings.other_queues.get(&home) == Some(&id) {
+                                st.settings.other_queues.remove(&home);
+                                st.save_settings();
+                            }
                         }
                         if result.is_ok() {
                             if let Some(p) = &draft_path {
                                 scheduled.clear_if_current(p);
                             }
-                            st.toast("Chat scheduled", None, false, cx);
+                            if here {
+                                st.toast("Chat scheduled", None, false, cx);
+                            }
                         }
                         cx.notify();
                         let _ = me.update(cx, |sheet, cx| {
@@ -1531,6 +1665,7 @@ impl NewSheet {
         let (open_term, machine) = (self.open_term, self.machine.clone());
         let (l2, n2) = (label.clone(), name.clone());
         let draft_path = self.draft_path.clone();
+        let home = self.home.clone();
         self.app.update(cx, |s, cx| {
             s.start_new(
                 req,
@@ -1539,12 +1674,28 @@ impl NewSheet {
                 (once.0.clone(), draft.into_iter().chain(settings).collect()),
                 move |res: Result<Option<String>, CoreError>, cx: &mut App| {
                     let agy_said = app.update(cx, |s, _| s.agy_start_said(&once.0, &res));
+                    if app.read(cx).chat_home() != home {
+                        if res.is_ok() && let Some(p) = &draft_path {
+                            submitted.clear_if_current(p);
+                        }
+                        let _ = me.update(cx, |s, cx| {
+                            s.sending = false;
+                            if res.is_ok() && s.draft(cx) == submitted_form {
+                                s.drop_draft();
+                                cx.emit(SheetEvent::Close);
+                            } else {
+                                s.keep_draft(cx);
+                            }
+                        });
+                        return;
+                    }
                     let said = agy_said.clone();
                     let shown = me.update(cx, |s, cx| {
                         s.sending = false;
                         match &res {
                             Ok(job) => {
                                 s.app.update(cx, |app, _| {
+                                    app.settings.last_chat_home = Some(home);
                                     app.settings.last_chat = Some(last_chat);
                                     app.save_settings();
                                 });
@@ -1643,7 +1794,7 @@ impl NewSheet {
             .aria_label(if self.agy_on(cx) { "Open the chat" } else { "Open its terminal" })
             .aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False })
             .flex_none()
-            .h(px(32.))
+            .h(crate::ui::font(32.))
             .px(px(8.))
             .mr(px(4.))
             .flex()
@@ -1822,7 +1973,7 @@ impl NewSheet {
                 .aria_label(label.clone())
                 .aria_selected(on)
                 .flex_none()
-                .h(px(26.))
+                .h(crate::ui::font(26.))
                 .px(px(10.))
                 .flex()
                 .items_center()
@@ -1842,7 +1993,7 @@ impl NewSheet {
                 .child(
                     div()
                         .w(px(170.))
-                        .h(px(28.))
+                        .h(crate::ui::font(28.))
                         .px(px(9.))
                         .flex()
                         .items_center()
@@ -1862,7 +2013,7 @@ impl NewSheet {
                 )
                 .child(
                     ui::ghost(t, "nw-ps-cancel", None, None)
-                        .h(px(28.))
+                        .h(crate::ui::font(28.))
                         .px(px(8.))
                         .text_size(ui::font(12.5))
                         .child("Cancel")
@@ -1904,7 +2055,7 @@ impl NewSheet {
         if !saved && !flags::same_setup(&cur, &blank) {
             row = row.child(
                 ui::ghost(t, "nw-ps-new", None, None)
-                    .h(px(26.))
+                    .h(crate::ui::font(26.))
                     .px(px(8.))
                     .text_size(ui::font(12.))
                     .child(ui::icon("plus", 12., t.dim))
@@ -2065,7 +2216,7 @@ impl NewSheet {
             .child(
                 div()
                     .w_full()
-                    .h(px(32.))
+                    .h(crate::ui::font(32.))
                     .px(px(8.))
                     .rounded(px(ui::R_CTRL))
                     .border_1()
@@ -2190,7 +2341,7 @@ impl NewSheet {
                 keys = keys.child(
                     ui::seg_btn(t, SharedString::from(format!("nw-cpref-{}", m.name)), on, false)
                         .h_auto()
-                        .min_h(px(24.))
+                        .min_h(crate::ui::font(24.))
                         .py(px(3.))
                         .rounded(px(ui::R_CTRL))
                         .border_1()
@@ -2277,7 +2428,7 @@ impl NewSheet {
         let other = div()
             .flex_1()
             .min_w_0()
-            .h(px(30.))
+            .h(crate::ui::font(30.))
             .px(px(10.))
             .flex()
             .items_center()
@@ -2355,7 +2506,7 @@ impl NewSheet {
             dirs = dirs.child(
                 div()
                     .flex_none()
-                    .h(px(26.))
+                    .h(crate::ui::font(26.))
                     .pl(px(9.))
                     .pr(px(3.))
                     .flex()
@@ -2378,7 +2529,7 @@ impl NewSheet {
         if !auto {
             dirs = dirs.child(
                 ui::ghost(t, "nw-dirs", None, None)
-                    .h(px(26.))
+                    .h(crate::ui::font(26.))
                     .px(px(8.))
                     .text_size(ui::font(12.))
                     .when(self.adding, |d| d.bg(t.sel))
@@ -2421,7 +2572,7 @@ impl NewSheet {
                     .aria_expanded(open)
                     .flex_none()
                     .w(px(24.))
-                    .h(px(30.))
+                    .h(crate::ui::font(30.))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -2440,7 +2591,7 @@ impl NewSheet {
                 .aria_selected(on)
                 .flex_1()
                 .min_w_0()
-                .h(px(30.))
+                .h(crate::ui::font(30.))
                 .px(px(10.))
                 .flex()
                 .items_center()
@@ -2686,7 +2837,7 @@ impl NewSheet {
                         ui::focusable_flat(d, t).role(gpui::Role::Button).aria_label(format!("Go to {}", c.label))
                     })
                     .px(px(5.))
-                    .h(px(22.))
+                    .h(crate::ui::font(22.))
                     .flex()
                     .items_center()
                     .rounded(px(ui::R_ITEM))
@@ -2799,7 +2950,7 @@ impl NewSheet {
                 ui::focusable_flat(div().id(SharedString::from(format!("nw-br-{}", d.folder))), t)
                     .role(gpui::Role::Button)
                     .aria_label(format!("Open {}", d.name))
-                    .h(px(30.))
+                    .h(crate::ui::font(30.))
                     .px(px(10.))
                     .flex()
                     .items_center()
@@ -2908,7 +3059,7 @@ impl NewSheet {
                     div()
                         .flex_none()
                         .w(px(24.))
-                        .h(px(30.))
+                        .h(crate::ui::font(30.))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -2921,7 +3072,7 @@ impl NewSheet {
                         .aria_selected(on)
                         .flex_1()
                         .min_w_0()
-                        .min_h(px(30.))
+                        .min_h(crate::ui::font(30.))
                         .py(px(5.))
                         .px(px(10.))
                         .flex()
@@ -2990,7 +3141,23 @@ impl Render for NewSheet {
         let t = Theme::get(cx);
         let h = f32::from(window.viewport_size().height);
         let sheet_max = (h - ui::header() - 24.).max(360.);
-        self.keep_draft(cx);
+        if self.home != self.app.read(cx).chat_home() {
+            return div().child("This draft belongs to another home.").into_any_element();
+        }
+        // Message edits save in the input callback. A redraw only needs to check the options.
+        if self.draft_path.is_some()
+            && !self.sending
+            && (self.machine != self.draft_saved.machine
+                || (!self.draft_saved.msg.is_empty() && self.draft_saved.choice.as_ref() != Some(&self.draft_choice()))
+                || self.current_setup(None) != self.draft_saved.setup
+                || if self.is_auto() {
+                    self.newf.read(cx).value() != self.draft_saved.folder
+                } else {
+                    self.folder != self.draft_saved.folder
+                })
+        {
+            self.keep_draft(cx);
+        }
         self.agy_models_load(cx);
         // The message box grows until the rest of the sheet would no longer fit beside it, then scrolls.
         if !self.quick {
@@ -3020,6 +3187,7 @@ impl Render for NewSheet {
         let other_focused = self.other.focus_handle(cx).is_focused(window);
         let preset_focused = self.preset.focus_handle(cx).is_focused(window);
         let snap = &self.app.read(cx).snap;
+        let show_computers = snap.machines.len() != 1 || self.machine != snap.machines[0].name;
         let well = if t.dark { t.bg2 } else { t.bg };
         let locked = self.locked();
 
@@ -3090,7 +3258,7 @@ impl Render for NewSheet {
                 .when_some(lacks, |b, why| b.opacity(0.6).tooltip(ui::tip_text(why)))
                 .min_w_0()
                 .h_auto()
-                .min_h(px(26.))
+                .min_h(crate::ui::font(26.))
                 .py(px(3.))
                 .child(ui::machine_icon(&m.name, 15., t.machine(m.lamp())))
                 .child(ui::wrap(m.label.clone()).max_w(px(200.)).line_height(relative(1.25)));
@@ -3210,21 +3378,24 @@ impl Render for NewSheet {
             .flex_col()
             .gap(px(14.))
             .children(self.agent_row(&t, cx).map(|row| Self::field(&t, "Agent", row)))
-            .child(
-                Self::field(
-                    &t,
-                    "Computer",
-                    div().w_full().flex().flex_col().gap(px(6.)).children(search).child(machines),
-                )
-                .when(auto, |d| d.child(self.preview_line(&t, cx)))
-                .when(!auto && self.prev.is_some(), |d| {
-                    d.child(
-                        ui::link(&t, "auto-project-rule", "Choose a computer for this project in Settings").on_click(
-                            |_: &ClickEvent, _, cx| crate::settings::open_at(crate::settings::Section::Projects, cx),
-                        ),
+            .when(show_computers, |d| {
+                d.child(
+                    Self::field(
+                        &t,
+                        "Computer",
+                        div().w_full().flex().flex_col().gap(px(6.)).children(search).child(machines),
                     )
-                }),
-            )
+                    .when(auto, |d| d.child(self.preview_line(&t, cx)))
+                    .when(!auto && self.prev.is_some(), |d| {
+                        d.child(
+                            ui::link(&t, "auto-project-rule", "Choose a computer for this project in Settings")
+                                .on_click(|_: &ClickEvent, _, cx| {
+                                    crate::settings::open_at(crate::settings::Section::Projects, cx)
+                                }),
+                        )
+                    }),
+                )
+            })
             .children(help)
             .children(self.agy_box(&t, cx).filter(|_| agy))
             .children(self.agy_model_field(&t, cx).filter(|_| agy))
@@ -3247,6 +3418,7 @@ impl Render for NewSheet {
 
         // The folder column is as tall as the left one (it is drawn over its own empty box, so its list never sets
         // the height), and never shorter than a few folders.
+        let selected = if auto || agy { None } else { self.shown_account(&self.all_accounts(cx), cx) };
         let right = div()
             .absolute()
             .inset_0()
@@ -3254,6 +3426,10 @@ impl Render for NewSheet {
             .flex_col()
             .gap(px(7.))
             .child(ui::lbl("Folder", t.label))
+            .children(
+                self.prep_warning(cx, selected.as_ref())
+                    .map(|line| ui::wrap(line).text_size(ui::font(12.)).text_color(t.bad)),
+            )
             .child(if !auto && !self.adding && self.can_browse(cx) {
                 self.folder_card(&t, well, path, cx).into_any_element()
             } else {
@@ -3270,7 +3446,7 @@ impl Render for NewSheet {
                     .child(if self.adding && !auto {
                         div()
                             .flex_none()
-                            .h(px(34.))
+                            .h(crate::ui::font(34.))
                             .px(px(12.))
                             .flex()
                             .items_center()
@@ -3291,7 +3467,7 @@ impl Render for NewSheet {
                     } else {
                         div()
                             .flex_none()
-                            .h(px(34.))
+                            .h(crate::ui::font(34.))
                             .px(px(12.))
                             .flex()
                             .items_center()
@@ -3315,7 +3491,7 @@ impl Render for NewSheet {
             .child(
                 div()
                     .flex_none()
-                    .h(px(30.))
+                    .h(crate::ui::font(30.))
                     .px(px(10.))
                     .flex()
                     .items_center()
@@ -3525,8 +3701,8 @@ impl Render for NewSheet {
             ))
             .when(!self.sending && self.app.read(cx).settings.pending_queue.is_some(), |d| d.child(
                 div().flex().flex_wrap().items_center().gap(px(8.)).px(px(18.))
-                    .child("Check Starts later. Sending again may start two chats.")
-                    .child(ui::seg_btn(&t, "queue-ack", false, false).child("Allow another start")
+                    .child("Check Scheduled work on the board. Sending again may start two chats.")
+                    .child(ui::seg_btn(&t, "queue-ack", false, false).aria_label("Allow another start").child("Allow another start")
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.app.update(cx, |st, cx| {
                                 st.settings.pending_queue = None;
@@ -3735,6 +3911,20 @@ mod tests {
     }
 
     #[test]
+    fn a_long_legacy_draft_survives_and_a_broken_one_does_not_block_opening() {
+        let dir = crate::testdir::path("old-long-draft");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("new-draft.json");
+        let text = "a".repeat(1_000_000);
+        std::fs::write(&path, serde_json::json!({"msg": &text}).to_string()).unwrap();
+        let old = Draft::load(&path, AppState::now()).unwrap();
+        assert!(old.uploads.is_empty());
+        assert_eq!(old.msg, text);
+        std::fs::write(&path, "{").unwrap();
+        assert!(Draft::load(&path, AppState::now()).is_none());
+    }
+
+    #[test]
     fn a_sent_draft_goes_even_when_its_time_was_rounded() {
         let path = crate::testdir::path("rounded-draft").join("draft.json");
         let draft = Draft { msg: "Sent".into(), saved: 1798392259.0624497, ..Default::default() };
@@ -3763,7 +3953,7 @@ mod tests {
     }
 
     #[test]
-    fn a_draft_comes_back_until_it_starts_or_a_week_passes() {
+    fn a_draft_comes_back_until_it_starts_or_is_cleared() {
         let dir = crate::testdir::path("sb-draft");
         let p = dir.join("new-draft.json");
         let d = Draft {
@@ -3774,7 +3964,7 @@ mod tests {
         };
         d.save(&p);
         assert_eq!(Draft::load(&p, 1000. + 3600.).as_ref(), Some(&d));
-        assert_eq!(Draft::load(&p, 1000. + DRAFT_KEEP_S + 1.), None);
+        assert_eq!(Draft::load(&p, 1000. + 30. * 86400.).as_ref(), Some(&d));
         let on_disk = || crate::save::wait(Duration::from_secs(20));
         on_disk();
         assert!(p.exists());
@@ -3870,6 +4060,58 @@ mod preview_tests {
     }
 
     #[gpui::test]
+    fn reopening_a_draft_keeps_its_account_and_agent_options(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        let w = cx.add_window(|window, cx| NewSheet::new(app, None, window, cx));
+        w.update(cx, |s, _, cx| {
+            s.account = Some("work".into());
+            s.codex_model = "selected".into();
+            s.codex_effort = "high".into();
+            for agent in [None, Some(sb_core::accounts::Agent::Antigravity)] {
+                s.agy = agent;
+                if let Some(a) = agent {
+                    s.agy_pick.restore(a, "chosen".into(), "low".into());
+                }
+                let saved = serde_json::to_vec(&s.draft(cx)).unwrap();
+                let draft: Draft = serde_json::from_slice(&saved).unwrap();
+                s.restore_choice(Default::default());
+                s.agy_pick = Default::default();
+                s.restore_choice(draft.choice.unwrap());
+                assert_eq!(s.account.as_deref(), Some("work"));
+                assert_eq!((&*s.codex_model, &*s.codex_effort), ("selected", "high"));
+                assert_eq!(s.agy, agent);
+                if agent.is_some() {
+                    assert_eq!(s.agy_pick.saved(), ("chosen".to_owned(), "low".to_owned()));
+                }
+            }
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn closing_an_unchanged_sheet_does_not_restore_a_sent_draft(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        let w = cx.add_window(|window, cx| NewSheet::new(app, None, window, cx));
+        let path = crate::testdir::path("sent-elsewhere").join("draft.json");
+        w.update(cx, |s, window, cx| {
+            s.draft_path = Some(path.clone());
+            s.msg.update(cx, |m, cx| m.set_value("Sent", window, cx));
+            s.keep_draft(cx);
+            assert!(Draft::load(&path, AppState::now()).is_some());
+            s.account = Some("work".into());
+            s.save_on_close(cx);
+            s.draft_saved = Draft::load(&path, AppState::now()).unwrap();
+            assert_eq!(s.draft_saved.choice.as_ref().unwrap().account.as_deref(), Some("work"));
+            s.draft_saved.clear_if_current(&path);
+            s.account = Some("other".into());
+            s.flush_draft(cx);
+            s.save_on_close(cx);
+            assert!(Draft::load(&path, AppState::now()).is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
     fn closing_during_a_start_keeps_the_next_message(cx: &mut gpui::TestAppContext) {
         let app = cx.update(crate::state::init_for_test);
         let w = cx.add_window(|window, cx| NewSheet::new(app, None, window, cx));
@@ -3935,7 +4177,10 @@ mod preview_tests {
             s.set_machine("desk".into(), cx);
             s.local_models = Some(Default::default());
             s.codex_list = Some(("work".into(), Default::default()));
+            s.prep_hint = Some(("home".into(), "Missing keys".into()));
+            let ticket = s.check_seq;
             s.set_machine("laptop".into(), cx);
+            assert!(s.prep_hint.is_none() && ticket != s.check_seq);
             assert!(s.local_models.is_none() && s.codex_list.is_none());
         })
         .unwrap();
@@ -3991,7 +4236,7 @@ mod preview_tests {
             ..Default::default()
         };
         assert!(crate::save::before_send([draft.tracked(&path)]).is_ok());
-        // Read directly from disk (bypassing crate::save::read's in-memory buffer) to prove it flushed.
+        // Read directly from disk (bypassing crate::save::read_json's in-memory buffer) to prove it flushed.
         let raw = std::fs::read(&path).expect("draft must already be on disk");
         let loaded: Draft = serde_json::from_slice(&raw).unwrap();
         assert_eq!(loaded.msg, "Keep this draft safe");

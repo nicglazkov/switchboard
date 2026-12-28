@@ -27,6 +27,8 @@ class Agy(Machine):
             raise TimeoutError('no answer')
         if v in ('start', 'say'):
             r = {'ok': True, 'job': req.get('job') or '0123456789ab'}
+        if v == 'asks':  # the helper always lists what is open, also when nothing is
+            r = {'ok': True, 'sid': SID, 'asks': []}
         if v == 'accounts':
             r = {'ok': True, 'antigravity': dict(self.agy, state='signed_out', signed_in=False)}
         if v in ('account_set', 'account_remove', 'account_key'):

@@ -31,6 +31,7 @@ pub enum PalIcon {
 pub enum PalRun {
     Select(String),
     Older(String),
+    Quick,
     New(Option<String>),
     Act(ActionId, String),
     ContinueOn(String, String),
@@ -104,6 +105,7 @@ impl BoardView {
         let snap = &app.snap;
         let now = crate::state::AppState::now();
         let mut out = vec![row("New chat", None, PalIcon::Icon("plus".into()), Some("N"), PalRun::New(None))];
+        out.push(row("Quick chat", None, PalIcon::Icon("plus".into()), Some(&ui::mod_cap("Shift J")), PalRun::Quick));
         out.push(row("Open a chat", None, PalIcon::Icon("term".into()), Some(&ui::term_cap("O")), PalRun::Chats));
         out.push(row(
             "Browse every chat",
@@ -139,7 +141,7 @@ impl BoardView {
             None,
             PalRun::Pair,
         ));
-        for m in snap.machines.iter().filter(|m| !m.is_offline()) {
+        for m in snap.machines.iter().filter(|m| snap.machines.len() > 1 && !m.is_offline()) {
             out.push(row(
                 format!("New chat on {}", m.label),
                 None,
@@ -457,6 +459,11 @@ impl BoardView {
                 self.select(Some(k), cx)
             }
             PalRun::Older(k) => self.open_archive(ArcTab::Older, Some(k), window, cx),
+            PalRun::Quick => {
+                self.set_tab(0, cx);
+                self.main = crate::view::Main::Board;
+                self.open_quick(window, cx);
+            }
             PalRun::New(m) => self.open_new(m, window, cx),
             PalRun::Act(id, k) => {
                 if id == ActionId::Open {
@@ -542,7 +549,7 @@ impl BoardView {
             div()
                 .px(px(18.))
                 .py(px(24.))
-                .text_size(px(13.))
+                .text_size(crate::ui::font(13.))
                 .text_color(t.faint)
                 .child(pal_empty(&q, self.pal_chats))
                 .into_any_element()
@@ -577,7 +584,7 @@ impl BoardView {
                     .child(
                         div()
                             .flex_none()
-                            .h(px(48.))
+                            .h(crate::ui::font(48.))
                             .pl(px(16.))
                             .pr(px(12.))
                             .flex()
@@ -592,7 +599,7 @@ impl BoardView {
                                     .h_full()
                                     .flex()
                                     .items_center()
-                                    .text_size(px(15.))
+                                    .text_size(crate::ui::font(15.))
                                     .text_color(t.ink)
                                     .child(gpui_base::input::Input::new(&self.pal)),
                             )
@@ -602,14 +609,14 @@ impl BoardView {
                     .child(
                         div()
                             .flex_none()
-                            .h(px(30.))
+                            .h(crate::ui::font(30.))
                             .px(px(14.))
                             .flex()
                             .items_center()
                             .gap(px(16.))
                             .border_t_1()
                             .border_color(t.rule)
-                            .text_size(px(11.5))
+                            .text_size(crate::ui::font(11.5))
                             .text_color(t.faint)
                             .child(foot(vec!["↑", "↓"], "move"))
                             .child(foot(vec!["↵"], if self.pal_chats { "open" } else { "run" }))
@@ -670,7 +677,7 @@ fn pal_row(t: &Theme, r: &PalRow, i: usize, on: bool, cx: &mut gpui::Context<Boa
         .gap(px(10.))
         .rounded(px(ui::R_ITEM))
         .cursor_pointer()
-        .text_size(px(13.))
+        .text_size(crate::ui::font(13.))
         .text_color(if on { t.ink } else { t.ink2 })
         .when(on, |d| d.bg(t.sel))
         .on_mouse_move(cx.listener(move |this, _: &gpui::MouseMoveEvent, _, cx| {
@@ -694,7 +701,7 @@ fn pal_row(t: &Theme, r: &PalRow, i: usize, on: bool, cx: &mut gpui::Context<Boa
                     .min_w_0()
                     .max_w(relative(0.45))
                     .pl(px(12.))
-                    .text_size(px(12.))
+                    .text_size(crate::ui::font(12.))
                     .text_color(t.faint)
                     .truncate()
                     .child(s),

@@ -164,14 +164,14 @@ pub fn place_badge(t: &Theme, p: &ApiPlace) -> Option<gpui::Div> {
     Some(
         div()
             .flex_none()
-            .h(px(18.))
+            .h(crate::ui::font(18.))
             .px(px(6.))
             .flex()
             .items_center()
             .gap(px(4.))
             .rounded(px(ui::R_CHIP))
             .bg(color.alpha(if t.dark { 0.16 } else { 0.12 }))
-            .text_size(px(10.5))
+            .text_size(crate::ui::font(10.5))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(color)
             .when(p.privacy(), |d| d.child(ui::icon("lock", 9., color)))
@@ -188,7 +188,7 @@ pub fn place_row(t: &Theme, id: impl Into<gpui::ElementId>, p: &ApiPlace, on: bo
         .aria_label(p.name.clone())
         .tooltip(ui::tip_text(p.name.clone()))
         .active(|d| d.opacity(0.8))
-        .h(px(30.))
+        .h(crate::ui::font(30.))
         .px(px(8.))
         .flex()
         .items_center()
@@ -201,7 +201,7 @@ pub fn place_row(t: &Theme, id: impl Into<gpui::ElementId>, p: &ApiPlace, on: bo
         .child(
             ui::line(p.name.clone())
                 .flex_1()
-                .text_size(px(13.))
+                .text_size(crate::ui::font(13.))
                 .text_color(if p.missing() { t.faint } else { ink })
                 .when(on, |d| d.font_weight(FontWeight::SEMIBOLD)),
         )
@@ -231,13 +231,19 @@ pub fn state_card(t: &Theme, ic: &str, tint: Hsla, title: String, body: String, 
             .child(
                 ui::wrap(title)
                     .mt(px(4.))
-                    .text_size(px(15.))
+                    .text_size(crate::ui::font(15.))
                     .font_weight(FontWeight::BOLD)
                     .text_color(t.ink)
                     .text_center()
                     .line_height(relative(1.35)),
             )
-            .child(ui::wrap(body).text_size(px(12.5)).text_color(t.dim).text_center().line_height(relative(1.5)))
+            .child(
+                ui::wrap(body)
+                    .text_size(crate::ui::font(12.5))
+                    .text_color(t.dim)
+                    .text_center()
+                    .line_height(relative(1.5)),
+            )
             .when(!actions.is_empty(), |d| {
                 d.child(div().mt(px(6.)).flex().flex_wrap().justify_center().gap(px(8.)).children(actions))
             }),
@@ -732,13 +738,13 @@ impl FilesView {
                 Some(e) => ui::wrap(e.to_string())
                     .px(px(8.))
                     .pt(px(8.))
-                    .text_size(px(12.))
+                    .text_size(crate::ui::font(12.))
                     .text_color(t.faint)
                     .into_any_element(),
                 None => ui::loading(t, "fx-p-load", "Loading folders")
                     .px(px(8.))
                     .pt(px(8.))
-                    .text_size(px(12.))
+                    .text_size(crate::ui::font(12.))
                     .into_any_element(),
             });
             return col.into_any_element();
@@ -821,15 +827,17 @@ impl FilesView {
                             .child(
                                 ui::wrap(text)
                                     .flex_1()
-                                    .text_size(px(12.))
+                                    .text_size(crate::ui::font(12.))
                                     .line_height(relative(1.45))
                                     .text_color(t.dim),
                             ),
                     )
                     .children(link.map(|l| {
-                        div().pl(px(21.)).child(ui::link(t, "fx-roam-settings", l).text_size(px(12.)).on_click(
-                            cx.listener(move |_, _: &ClickEvent, _, cx| crate::settings::open_machine(m.clone(), cx)),
-                        ))
+                        div().pl(px(21.)).child(
+                            ui::link(t, "fx-roam-settings", l).text_size(crate::ui::font(12.)).on_click(cx.listener(
+                                move |_, _: &ClickEvent, _, cx| crate::settings::open_machine(m.clone(), cx),
+                            )),
+                        )
                     })),
             );
         }
@@ -865,13 +873,13 @@ impl FilesView {
                     .id(SharedString::from(format!("fx-c-{i}")))
                     .flex_shrink(1.)
                     .min_w(px(24.))
-                    .h(px(26.))
+                    .h(crate::ui::font(26.))
                     .px(px(7.))
                     .flex()
                     .items_center()
                     .gap(px(6.))
                     .rounded(px(ui::R_ITEM))
-                    .text_size(px(13.))
+                    .text_size(crate::ui::font(13.))
                     .text_color(if last { t.ink } else { t.dim })
                     .when(last, |d| d.font_weight(FontWeight::SEMIBOLD))
                     .tooltip(ui::tip_text(c.label.clone()))
@@ -895,12 +903,12 @@ impl FilesView {
                 div()
                     .flex_shrink(1.)
                     .min_w(px(24.))
-                    .h(px(26.))
+                    .h(crate::ui::font(26.))
                     .px(px(7.))
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .text_size(px(13.))
+                    .text_size(crate::ui::font(13.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(ui::icon(file_icon(f), 13., t.dim))
                     .child(ui::line(f.clone())),
@@ -910,7 +918,7 @@ impl FilesView {
         let closed = nav.closed().is_some() || nav.machine.is_empty();
         div()
             .flex_none()
-            .h(px(46.))
+            .h(crate::ui::font(46.))
             .px(px(10.))
             .flex()
             .items_center()
@@ -944,7 +952,7 @@ impl FilesView {
                 d.child(
                     ui::primary_btn(t, "fx-new", 30.)
                         .px(px(12.))
-                        .text_size(px(12.5))
+                        .text_size(crate::ui::font(12.5))
                         .when(closed, |d| d.opacity(0.45).cursor_default())
                         .child(ui::icon("plus", 12., t.on_accent))
                         .child("New chat here")
@@ -968,7 +976,7 @@ impl FilesView {
         let (hover, sel) = (t.hover, t.sel);
         div()
             .id(SharedString::from(id))
-            .h(px(ROW_H - 2.))
+            .h(crate::ui::font(ROW_H - 2.))
             .px(px(10.))
             .flex()
             .items_center()
@@ -977,16 +985,20 @@ impl FilesView {
             .when(on, |d| d.bg(sel))
             .when(enabled && !on, |d| d.cursor_pointer().hover(move |s| s.bg(hover)))
             .child(ui::icon(ic, 15., if enabled { tint } else { t.faint }))
-            .child(ui::line(name).flex_1().text_size(px(13.)).text_color(if enabled { t.ink } else { t.dim }))
+            .child(ui::line(name).flex_1().text_size(crate::ui::font(13.)).text_color(if enabled {
+                t.ink
+            } else {
+                t.dim
+            }))
     }
 
     fn column_head(t: &Theme) -> gpui::Div {
         let h = |text: &'static str| {
-            div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(t.faint).child(text)
+            div().text_size(crate::ui::font(11.)).font_weight(FontWeight::SEMIBOLD).text_color(t.faint).child(text)
         };
         div()
             .flex_none()
-            .h(px(28.))
+            .h(crate::ui::font(28.))
             .px(px(20.))
             .flex()
             .items_center()
@@ -1045,7 +1057,7 @@ impl FilesView {
                         .flex()
                         .justify_end()
                         .font_family(NUM)
-                        .text_size(px(11.5))
+                        .text_size(crate::ui::font(11.5))
                         .text_color(t.faint)
                         .child(text)
                 };
@@ -1101,7 +1113,7 @@ impl FilesView {
                     } else {
                         continue;
                     };
-                    out.push(div().h(px(ROW_H)).child(e));
+                    out.push(div().h(crate::ui::font(ROW_H)).child(e));
                 }
                 out
             }),
@@ -1124,14 +1136,14 @@ impl FilesView {
         col = col.child(
             div()
                 .flex_none()
-                .min_h(px(28.))
+                .min_h(crate::ui::font(28.))
                 .py(px(4.))
                 .px(px(20.))
                 .flex()
                 .items_center()
                 .border_t_1()
                 .border_color(t.rule)
-                .text_size(px(11.5))
+                .text_size(crate::ui::font(11.5))
                 .text_color(t.faint)
                 .child(foot),
         );
@@ -1146,7 +1158,7 @@ impl FilesView {
         let machine = nav.machine.clone();
         let mut actions = Vec::new();
         if let Some(b) = w.button {
-            let btn = ui::primary_btn(t, "fx-closed-go", 32.).px(px(14.)).text_size(px(12.5)).child(b);
+            let btn = ui::primary_btn(t, "fx-closed-go", 32.).px(px(14.)).text_size(crate::ui::font(12.5)).child(b);
             let btn = match c {
                 Closed::Privacy { .. } if !opened => btn.on_click(
                     cx.listener(|this, _: &ClickEvent, _, cx| this.nav.update(cx, |n, cx| n.open_privacy(cx))),
@@ -1163,7 +1175,7 @@ impl FilesView {
             actions.push(
                 ui::line_btn(t, "fx-closed-home", 32.)
                     .px(px(14.))
-                    .text_size(px(12.5))
+                    .text_size(crate::ui::font(12.5))
                     .child("Open the Claude folder")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.go(String::new(), cx)))
                     .into_any_element(),
@@ -1198,7 +1210,7 @@ impl FilesView {
             c = c.child(
                 div()
                     .id(SharedString::from(format!("fx-chat-{key}")))
-                    .min_h(px(34.))
+                    .min_h(crate::ui::font(34.))
                     .px(px(8.))
                     .py(px(4.))
                     .flex()
@@ -1207,13 +1219,13 @@ impl FilesView {
                     .rounded(px(ui::R_CTRL))
                     .hover(move |s| s.bg(hover))
                     .child(crate::acct_ui::said_mark(t, runs, 14.))
-                    .child(ui::line(topic).flex_1().min_w_0().text_size(px(13.)).text_color(t.ink))
+                    .child(ui::line(topic).flex_1().min_w_0().text_size(crate::ui::font(13.)).text_color(t.ink))
                     .when_some(p, |d, p| {
                         d.child(
                             ui::ghost(t, SharedString::from(format!("fx-paste-{k2}")), Some("Paste the path"), None)
-                                .h(px(26.))
+                                .h(crate::ui::font(26.))
                                 .px(px(8.))
-                                .text_size(px(12.))
+                                .text_size(crate::ui::font(12.))
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     let (key, text) = (k2.clone(), pasted(&p));
                                     this.app.update(cx, |_, cx| cx.emit(AppEvent::PasteInto { key, text }));
@@ -1223,7 +1235,7 @@ impl FilesView {
                     .child(
                         ui::line_btn(t, SharedString::from(format!("fx-open-{k1}")), 26.)
                             .px(px(9.))
-                            .text_size(px(12.))
+                            .text_size(crate::ui::font(12.))
                             .child("Open terminal")
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 let key = k1.clone();
@@ -1237,7 +1249,7 @@ impl FilesView {
                 div()
                     .px(px(8.))
                     .pt(px(4.))
-                    .text_size(px(12.))
+                    .text_size(crate::ui::font(12.))
                     .text_color(t.faint)
                     .child(format!("{more} more chats. Open the board to see them.")),
             );
@@ -1297,9 +1309,12 @@ impl FilesView {
                             .flex_col()
                             .gap(px(3.))
                             .child(
-                                ui::wrap(nav.name()).text_size(px(16.)).font_weight(FontWeight::BOLD).text_color(t.ink),
+                                ui::wrap(nav.name())
+                                    .text_size(crate::ui::font(16.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(t.ink),
                             )
-                            .children(meta.map(|m| div().text_size(px(12.)).text_color(t.dim).child(m))),
+                            .children(meta.map(|m| div().text_size(crate::ui::font(12.)).text_color(t.dim).child(m))),
                     ),
             )
             .child(
@@ -1311,7 +1326,7 @@ impl FilesView {
                     .border_1()
                     .border_color(t.line)
                     .font_family(NUM)
-                    .text_size(px(11.5))
+                    .text_size(crate::ui::font(11.5))
                     .text_color(t.ink2)
                     .child(ui::wrap(shown)),
             )
@@ -1323,7 +1338,11 @@ impl FilesView {
                         .gap(px(8.))
                         .child(div().pt(px(1.)).child(ui::icon(tic, 13., tcol)))
                         .child(
-                            ui::wrap(ttext).flex_1().text_size(px(12.5)).line_height(relative(1.45)).text_color(t.dim),
+                            ui::wrap(ttext)
+                                .flex_1()
+                                .text_size(crate::ui::font(12.5))
+                                .line_height(relative(1.45))
+                                .text_color(t.dim),
                         ),
                 )
             })
@@ -1349,9 +1368,9 @@ impl FilesView {
                 };
                 return col
                     .child(self.folder_card(t, cx))
-                    .children(
-                        hint.map(|h| ui::wrap(h).text_size(px(12.)).line_height(relative(1.45)).text_color(t.faint)),
-                    )
+                    .children(hint.map(|h| {
+                        ui::wrap(h).text_size(crate::ui::font(12.)).line_height(relative(1.45)).text_color(t.faint)
+                    }))
                     .into_any_element();
             }
             return col
@@ -1362,7 +1381,7 @@ impl FilesView {
                         "Choose a file to preview it. Use the arrow keys to move through the list. Switchboard won't \
                          open files that look like keys or secrets.",
                     )
-                    .text_size(px(12.))
+                    .text_size(crate::ui::font(12.))
                     .line_height(relative(1.45))
                     .text_color(t.faint),
                 )
@@ -1390,9 +1409,14 @@ impl FilesView {
                     .flex()
                     .flex_col()
                     .gap(px(3.))
-                    .child(ui::wrap(name.clone()).text_size(px(15.)).font_weight(FontWeight::BOLD).text_color(t.ink))
+                    .child(
+                        ui::wrap(name.clone())
+                            .text_size(crate::ui::font(15.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(t.ink),
+                    )
                     .children(match &self.preview {
-                        Some(Ok(f)) => Some(div().text_size(px(12.)).text_color(t.dim).child(format!(
+                        Some(Ok(f)) => Some(div().text_size(crate::ui::font(12.)).text_color(t.dim).child(format!(
                             "{}, changed {}",
                             size_text(f.size),
                             fmt::ago(f.mtime, now)
@@ -1401,10 +1425,10 @@ impl FilesView {
                     }),
             );
         let mut col = col.child(head);
-        let say = |text: &str| div().text_size(px(13.)).text_color(t.dim).child(text.to_string());
+        let say = |text: &str| div().text_size(crate::ui::font(13.)).text_color(t.dim).child(text.to_string());
         col = match &self.preview {
-            None => col.child(ui::loading(t, "fx-col-load", "Reading").text_size(px(12.5))),
-            Some(Err(e)) => col.child(ui::wrap(e.clone()).text_size(px(12.5)).text_color(t.bad)),
+            None => col.child(ui::loading(t, "fx-col-load", "Reading").text_size(crate::ui::font(12.5))),
+            Some(Err(e)) => col.child(ui::wrap(e.clone()).text_size(crate::ui::font(12.5)).text_color(t.bad)),
             Some(Ok(f)) if f.secret => {
                 col.child(say("This looks like a key or a secret, so Switchboard won't open it."))
             }
@@ -1418,19 +1442,19 @@ impl FilesView {
                         .border_color(t.line)
                         .bg(t.bg2)
                         .font_family(NUM)
-                        .text_size(px(12.))
+                        .text_size(crate::ui::font(12.))
                         .text_color(t.ink)
                         .flex()
                         .flex_col();
                     let lines: Vec<&str> = text.lines().collect();
                     for l in lines.iter().take(PREVIEW_LINES) {
-                        body = body.child(div().min_h(px(16.)).child(l.replace('\t', "    ")));
+                        body = body.child(div().min_h(crate::ui::font(16.)).child(l.replace('\t', "    ")));
                     }
                     col = col.child(body);
                     if f.cut || lines.len() > PREVIEW_LINES {
                         col = col.child(
                             div()
-                                .text_size(px(12.))
+                                .text_size(crate::ui::font(12.))
                                 .text_color(t.faint)
                                 .child("Preview only. The rest of the file isn't shown."),
                         );
@@ -1540,13 +1564,13 @@ impl FilesView {
             .border_b_1()
             .border_color(t.rule)
             .bg(t.bg2)
-            .child(div().flex_none().text_size(px(15.)).font_weight(FontWeight::BOLD).child("Files"))
+            .child(div().flex_none().text_size(crate::ui::font(15.)).font_weight(FontWeight::BOLD).child("Files"))
             .child(mseg)
             .child(div().flex_1())
             .child(
                 ui::ghost(&t, "fx-pair", None, None)
-                    .h(px(28.))
-                    .text_size(px(12.5))
+                    .h(crate::ui::font(28.))
+                    .text_size(crate::ui::font(12.5))
                     .child(ui::icon("plus", 12., t.dim))
                     .child("Add a computer")
                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| open_pair(cx))),
@@ -1638,7 +1662,7 @@ impl FilesView {
         });
         let header = div()
             .flex_none()
-            .h(px(48.))
+            .h(crate::ui::font(48.))
             .px(px(16.))
             .flex()
             .items_center()
@@ -1647,8 +1671,8 @@ impl FilesView {
             .border_color(t.rule)
             .bg(t.bg2)
             .child(ui::icon("folder", 15., t.accent))
-            .child(div().flex_none().text_size(px(14.)).font_weight(FontWeight::BOLD).child(title))
-            .child(div().text_size(px(12.5)).text_color(t.dim).child(format!("on {label}")))
+            .child(div().flex_none().text_size(crate::ui::font(14.)).font_weight(FontWeight::BOLD).child(title))
+            .child(div().text_size(crate::ui::font(12.5)).text_color(t.dim).child(format!("on {label}")))
             .child(div().flex_1())
             .child(
                 ui::icon_btn(t, "fx-reload", "restore", 28.)
@@ -1671,21 +1695,21 @@ impl FilesView {
                     .flex_1()
                     .min_w_0()
                     .font_family(NUM)
-                    .text_size(px(11.5))
+                    .text_size(crate::ui::font(11.5))
                     .text_color(t.ink2)
                     .child(ui::line(self.choice_text(cx))),
             )
             .child(
                 ui::line_btn(t, "fx-cancel", 32.)
                     .px(px(14.))
-                    .text_size(px(13.))
+                    .text_size(crate::ui::font(13.))
                     .child("Cancel")
                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(FilesEvent::Cancel))),
             )
             .child(
                 ui::primary_btn(t, "fx-choose", 32.)
                     .px(px(16.))
-                    .text_size(px(13.))
+                    .text_size(crate::ui::font(13.))
                     .when(blocked, |d| d.opacity(0.45).cursor_default())
                     .child(match picked_name {
                         Some(n) => format!("{ok} \u{201c}{n}\u{201d}"),
@@ -1962,12 +1986,12 @@ impl PairView {
             .bg(t.bg)
             .font_family(crate::theme::UI)
             .text_color(t.ink)
-            .child(div().text_size(px(18.)).font_weight(FontWeight::BOLD).child("Add a computer"))
-            .child(div().text_size(px(13.)).text_color(t.dim).child(
+            .child(div().text_size(crate::ui::font(18.)).font_weight(FontWeight::BOLD).child("Add a computer"))
+            .child(div().text_size(crate::ui::font(13.)).text_color(t.dim).child(
                 "Connect another computer to your home computer. The new computer makes the connection over your \
                  network or Tailscale. You don't need SSH.",
             ));
-        let err = self.error.clone().map(|e| div().text_size(px(12.5)).text_color(t.bad).child(e));
+        let err = self.error.clone().map(|e| div().text_size(crate::ui::font(12.5)).text_color(t.bad).child(e));
         let Some(r) = self.r.clone() else {
             let steps = [
                 "Get a code. You can use it once within 10 minutes.",
@@ -1979,7 +2003,7 @@ impl PairView {
                     div()
                         .flex()
                         .gap(px(10.))
-                        .text_size(px(13.))
+                        .text_size(crate::ui::font(13.))
                         .child(
                             div()
                                 .flex_none()
@@ -1997,7 +2021,7 @@ impl PairView {
                     div().flex().child(
                         ui::primary_btn(&t, "pair-code", 36.)
                             .px(px(18.))
-                            .text_size(px(13.))
+                            .text_size(crate::ui::font(13.))
                             .child(if self.busy { "Getting a code" } else { "Get a code" })
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.get_code(cx))),
                     ),
@@ -2035,13 +2059,13 @@ impl PairView {
                         ))
                         .flex_1()
                         .min_w(px(200.))
-                        .text_size(px(13.))
+                        .text_size(crate::ui::font(13.))
                         .text_color(t.ink),
                     )
                     .child(
                         ui::line_btn(&t, "pair-linked", 30.)
                             .px(px(12.))
-                            .text_size(px(13.))
+                            .text_size(crate::ui::font(13.))
                             .child("Choose start folder")
                             .on_click(|_: &ClickEvent, _, cx| {
                                 crate::settings::open_at(crate::settings::Section::Machines, cx)
@@ -2059,9 +2083,12 @@ impl PairView {
                 .flex_col()
                 .gap(px(4.))
                 .child(ui::lbl("Code", t.faint))
-                .child(div().font_family(NUM).text_size(px(30.)).child(spaced))
+                .child(div().font_family(NUM).text_size(crate::ui::font(30.)).child(spaced))
                 .child(
-                    div().text_size(px(12.5)).text_color(if left <= 0. { t.bad } else { t.dim }).child(code_left(left)),
+                    div()
+                        .text_size(crate::ui::font(12.5))
+                        .text_color(if left <= 0. { t.bad } else { t.dim })
+                        .child(code_left(left)),
                 ),
         );
         let mut seg = ui::seg_box(&t);
@@ -2080,7 +2107,7 @@ impl PairView {
         let home = self.home.clone();
         let disabled = !current_code(&home, &self.app.read(cx).chat_home(), left, &line);
         col.child(div().flex().child(seg))
-            .child(div().text_size(px(12.5)).text_color(t.dim).child(if self.os == "windows" {
+            .child(div().text_size(crate::ui::font(12.5)).text_color(t.dim).child(if self.os == "windows" {
                 "Run this command in PowerShell on the new computer."
             } else {
                 "Run this command in Terminal on the new computer."
@@ -2093,7 +2120,7 @@ impl PairView {
                     .border_color(t.line)
                     .bg(t.bg2)
                     .font_family(NUM)
-                    .text_size(px(12.))
+                    .text_size(crate::ui::font(12.))
                     .child(line.clone()),
             )
             .children(err)
@@ -2104,7 +2131,7 @@ impl PairView {
                     .child(
                         ui::primary_btn(&t, "pair-copy", 34.)
                             .px(px(16.))
-                            .text_size(px(13.))
+                            .text_size(crate::ui::font(13.))
                             // An expired code's line no longer links anything: New code is the button then.
                             .when(disabled, |d| d.opacity(0.45).cursor_default())
                             .child(ui::icon(if self.copied { "check" } else { "copy" }, 12., t.on_accent))
@@ -2125,12 +2152,12 @@ impl PairView {
                     .child(
                         ui::line_btn(&t, "pair-new", 34.)
                             .px(px(14.))
-                            .text_size(px(13.))
+                            .text_size(crate::ui::font(13.))
                             .child(if self.busy { "Getting a code" } else { "Get a new code" })
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.get_code(cx))),
                     ),
             )
-            .child(div().text_size(px(12.)).text_color(t.faint).child(
+            .child(div().text_size(crate::ui::font(12.)).text_color(t.faint).child(
                 "The command downloads the Switchboard helper, connects it with the code and starts it at login. It \
                  also adds Switchboard to Claude Code if needed. Existing Claude Code integration stays as it is.",
             ))

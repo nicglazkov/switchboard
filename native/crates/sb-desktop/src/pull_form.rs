@@ -256,13 +256,13 @@ impl Render for PullForm {
             let confirm = changes::plain(p.confirm.as_deref().unwrap_or_default());
             format!("{confirm} It goes into {base}.")
         });
-        let label = |text: &'static str| div().text_size(px(12.)).text_color(t.dim).child(text);
+        let label = |text: &'static str| div().text_size(crate::ui::font(12.)).text_color(t.dim).child(text);
         let warn = |text: String| {
             div()
                 .flex()
                 .items_start()
                 .gap(px(7.))
-                .text_size(px(12.5))
+                .text_size(crate::ui::font(12.5))
                 .text_color(t.ink2)
                 .child(div().flex_none().pt(px(2.)).child(ui::icon("warn", 13., t.cold)))
                 .child(ui::wrap(text).flex_1())
@@ -274,7 +274,7 @@ impl Render for PullForm {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child("Open a pull request"))
+            .child(div().text_size(crate::ui::font(14.)).font_weight(FontWeight::SEMIBOLD).child("Open a pull request"))
             .child(div().flex().flex_col().gap(px(4.)).child(label("Title")).child(field(&t, &self.title)))
             .child(
                 div().flex().flex_col().gap(px(4.)).child(label("Description")).child(
@@ -285,7 +285,7 @@ impl Render for PullForm {
                         .border_1()
                         .border_color(t.line2)
                         .bg(t.bg)
-                        .text_size(px(12.5))
+                        .text_size(crate::ui::font(12.5))
                         .line_height(relative(1.45))
                         .child(gpui_base::Textarea::new(&self.text)),
                 ),
@@ -304,7 +304,7 @@ impl Render for PullForm {
             .children(self.note.clone().map(warn))
             .children(error.map(warn))
             .children(missing.map(|m| warn(m.to_string())))
-            .children(where_to.map(|w| ui::wrap(w).text_size(px(12.5)).text_color(t.ink2)))
+            .children(where_to.map(|w| ui::wrap(w).text_size(crate::ui::font(12.5)).text_color(t.ink2)))
             .child(
                 div()
                     .flex()
@@ -327,7 +327,7 @@ impl Render for PullForm {
                             let _ = f.line.update(cx, |l, cx| l.unask(cx));
                         },
                     )))
-                    .children(wrong.map(|w| div().text_size(px(12.5)).text_color(t.dim).child(w))),
+                    .children(wrong.map(|w| div().text_size(crate::ui::font(12.5)).text_color(t.dim).child(w))),
             );
         div()
             .id("pull-form")

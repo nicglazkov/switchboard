@@ -498,13 +498,16 @@ impl SettingsView {
                     .gap(px(2.))
                     .child(
                         div()
-                            .text_size(px(14.))
+                            .text_size(crate::ui::font(14.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.ink)
                             .child(title.to_string()),
                     )
                     .child(
-                        ui::wrap(note.to_string()).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.dim),
+                        ui::wrap(note.to_string())
+                            .text_size(crate::ui::font(12.5))
+                            .line_height(relative(1.45))
+                            .text_color(t.dim),
                     ),
             )
             .into_any_element()
@@ -532,7 +535,14 @@ impl SettingsView {
         }
         let dot = |on: bool| div().flex_none().size(px(8.)).rounded_full().bg(if on { t.warm } else { t.bad });
         let part = |on: bool, text: String| {
-            div().flex().items_center().gap(px(8.)).text_size(px(13.)).text_color(t.ink2).child(dot(on)).child(text)
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_size(crate::ui::font(13.))
+                .text_color(t.ink2)
+                .child(dot(on))
+                .child(text)
         };
         let hub_text = if !i.hub.installed {
             "The terminal service isn't installed. In-app terminals and computers linked through this service are \
@@ -562,7 +572,7 @@ impl SettingsView {
                 Some(
                     div()
                         .font_family(NUM)
-                        .text_size(px(12.5))
+                        .text_size(crate::ui::font(12.5))
                         .text_color(t.ink2)
                         .child(addr.to_string())
                         .into_any_element(),
@@ -603,7 +613,7 @@ impl SettingsView {
                 }),
                 Some(
                     div()
-                        .text_size(px(13.))
+                        .text_size(crate::ui::font(13.))
                         .text_color(if low { t.bad } else { t.ink2 })
                         .child(format!("{} free of {}", size_text(d.free), size_text(d.total)))
                         .into_any_element(),
@@ -643,7 +653,7 @@ impl SettingsView {
                     .flex()
                     .items_start()
                     .gap(px(8.))
-                    .text_size(px(12.5))
+                    .text_size(crate::ui::font(12.5))
                     .text_color(t.bad)
                     .child(ui::icon("warn", 14., t.bad))
                     .child(ui::wrap(e.clone()).line_height(relative(1.45)))
@@ -655,9 +665,9 @@ impl SettingsView {
 
     fn server_offer_row(&self, t: &Theme, ver: &str, cx: &Context<Self>) -> AnyElement {
         let check = ui::ghost(t, "srv-check", Some(if self.srv.checking { "Checking" } else { "Check now" }), None)
-            .h(px(32.))
+            .h(crate::ui::font(32.))
             .px(px(10.))
-            .text_size(px(13.))
+            .text_size(crate::ui::font(13.))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 let ver =
                     this.srv.info.as_ref().and_then(|i| i.as_ref().ok()).map(|i| i.version.clone()).unwrap_or_default();
@@ -674,9 +684,9 @@ impl SettingsView {
                     .when_some(page, |d, p| {
                         d.child(
                             ui::ghost(t, "srv-new", Some("What's new"), None)
-                                .h(px(32.))
+                                .h(crate::ui::font(32.))
                                 .px(px(10.))
-                                .text_size(px(13.))
+                                .text_size(crate::ui::font(13.))
                                 .on_click(move |_, _, cx| crate::state::open_link(cx, &p)),
                         )
                     })
@@ -741,7 +751,7 @@ impl SettingsView {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .text_size(px(12.5))
+                    .text_size(crate::ui::font(12.5))
                     .text_color(c)
                     .when(n == at, |d| d.font_weight(FontWeight::SEMIBOLD))
                     .child(match ic {
@@ -765,7 +775,7 @@ impl SettingsView {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink).child(
+            .child(div().text_size(crate::ui::font(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink).child(
                 if to.is_empty() { "Updating the server".to_string() } else { format!("Updating the server to {to}") },
             ))
             .child(steps)
@@ -778,7 +788,7 @@ impl SettingsView {
                         .child(div().h_full().w(relative(f)).rounded(px(2.)).bg(t.accent)),
                 )
             })
-            .child(div().text_size(px(12.5)).text_color(t.dim).child(note))
+            .child(div().text_size(crate::ui::font(12.5)).text_color(t.dim).child(note))
             .into_any_element()
     }
 
@@ -801,7 +811,7 @@ impl SettingsView {
             .flex()
             .items_start()
             .gap(px(8.))
-            .text_size(px(12.5))
+            .text_size(crate::ui::font(12.5))
             .text_color(if ok { t.ink2 } else { t.bad })
             .child(ui::icon(if ok { "check" } else { "warn" }, 14., if ok { t.warm } else { t.bad }))
             .child(ui::wrap(text).line_height(relative(1.45)))
@@ -826,7 +836,7 @@ impl SettingsView {
                     .border_1()
                     .border_color(t.line)
                     .font_family(NUM)
-                    .text_size(px(12.))
+                    .text_size(crate::ui::font(12.))
                     .text_color(t.ink2)
                     .child(ui::wrap(line.to_string())),
             )
@@ -934,9 +944,9 @@ impl SettingsView {
             Some("Installing, updating and moving the server.".into()),
             Some(
                 ui::ghost(t, "srv-help", Some("Server guide"), Some("docs"))
-                    .h(px(32.))
+                    .h(crate::ui::font(32.))
                     .px(px(10.))
-                    .text_size(px(13.))
+                    .text_size(crate::ui::font(13.))
                     .on_click(|_, _, cx| crate::state::open_link(cx, &sb_core::brand::docs("updates/#the-server")))
                     .into_any_element(),
             ),
@@ -954,13 +964,13 @@ impl SettingsView {
                     .role(gpui::Role::Tab)
                     .aria_label(label)
                     .aria_selected(on)
-                    .h(px(26.))
+                    .h(crate::ui::font(26.))
                     .px(px(10.))
                     .flex()
                     .items_center()
                     .rounded(px(ui::R_ITEM))
                     .cursor_pointer()
-                    .text_size(px(12.5))
+                    .text_size(crate::ui::font(12.5))
                     .when(on, |d| d.bg(sel).text_color(t.ink).font_weight(FontWeight::SEMIBOLD))
                     .when(!on, |d| d.text_color(t.dim).hover(move |s| s.bg(hover)))
                     .active(|d| d.opacity(0.8))
@@ -975,13 +985,17 @@ impl SettingsView {
         };
         let body = match &l.text {
             None => ui::loading(t, "srv-log-loading", "Loading the log").into_any_element(),
-            Some(Err(e)) => div().text_size(px(12.5)).text_color(t.bad).child(e.clone()).into_any_element(),
-            Some(Ok(s)) if s.trim().is_empty() => {
-                div().text_size(px(12.5)).text_color(t.faint).child("No log entries yet.").into_any_element()
+            Some(Err(e)) => {
+                div().text_size(crate::ui::font(12.5)).text_color(t.bad).child(e.clone()).into_any_element()
             }
+            Some(Ok(s)) if s.trim().is_empty() => div()
+                .text_size(crate::ui::font(12.5))
+                .text_color(t.faint)
+                .child("No log entries yet.")
+                .into_any_element(),
             Some(Ok(s)) => div()
                 .font_family(NUM)
-                .text_size(px(11.5))
+                .text_size(crate::ui::font(11.5))
                 .line_height(relative(1.5))
                 .text_color(t.ink2)
                 .children(s.lines().rev().map(|line| ui::wrap(line.to_string())))
@@ -999,15 +1013,15 @@ impl SettingsView {
                     .gap_y(px(6.))
                     .child(tabs)
                     .child(div().flex_1())
-                    .child(div().mr(px(6.)).text_size(px(12.)).text_color(t.faint).child("Newest first"))
+                    .child(div().mr(px(6.)).text_size(crate::ui::font(12.)).text_color(t.faint).child("Newest first"))
                     .child(
                         ui::ghost(t, "srv-log-refresh", Some("Refresh"), Some("update"))
-                            .h(px(28.))
+                            .h(crate::ui::font(28.))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.server_logs(part, cx))),
                     )
                     .child(
                         ui::ghost(t, "srv-log-copy", Some("Copy log"), Some("copy"))
-                            .h(px(28.))
+                            .h(crate::ui::font(28.))
                             .on_click(move |_, _, cx| crate::state::copy_text(cx, text.clone())),
                     ),
             )

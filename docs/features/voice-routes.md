@@ -14,6 +14,14 @@ Choose **Talk** on the desktop board or tap **Talk** in Chats on iPhone. Wait fo
 - “Read the last reply from Work” reads suitable text aloud. Open the chat for anything skipped. Other people nearby can hear the reply.
 - “Stop Work” asks to stop that chat. Listen for its name and say “Yes.” Switchboard checks that the same chat is still working.
 
+Try “Where did we fix the login bug?” Switchboard checks chat titles and available first and last messages. When it offers two chats, say “The second one” or “No, the other one.” Check the name before agreeing.
+
+### Board helper
+
+On desktop or iPhone, turn on **Board helper** in the voice controls if you want help with questions the board doesn’t recognize. It starts off. It uses your Claude plan and needs an available computer that supports the lookup.
+
+Claude Haiku can receive your question, the previous exchange, titles and states for up to 20 live chats and up to three short replies. The helper can answer or suggest opening or starting a chat. You still confirm the action. Say “Cancel” to stop a lookup.
+
 ### Answer Switchboard
 
 Listen to the whole question. Say “Sure, go ahead” or “Not now,” or use the **Yes** or **No** button. The Yes button names the action. If Switchboard asks which chat you mean, say its name or choose a chat on screen.
@@ -32,9 +40,9 @@ On iPhone, a conversation started inside a chat can also offer a spoken choice f
 
 ## Talk inside a desktop chat
 
-Select a chat on the board or open its tab. A floating chat takes priority over the board. In a separate chat window, use the shortcut. In a chat, choose **Voice** or press **F6**. The panel shows the chat title, microphone state and the latest words. You can read the chat while you talk. Choose F7 or F8 in the panel if you use F6 in Terminal.
+Open a chat tab or a floating chat and choose **Talk** in the title bar or press **F6**. In a separate chat window, use the shortcut. With only the board open, both **Talk** and **F6** start with Switchboard even if a row is selected. The panel shows the chat title, microphone state and the latest words. You can read the chat while you talk. Choose F7 or F8 in the panel if you use F6 in Terminal.
 
-The first time you start, allow microphone and speech access. Wait for **Listening**. In hands-free mode you can talk through several turns. A soft sound marks the start. You hear another sound when the message is accepted and a cue when it is your turn again.
+The first time you start, allow microphone and speech access. Wait for **Listening**. **Working** means the request is underway. **Speaking** means the answer is playing. Check the microphone light to see whether you can speak. In hands-free mode you can talk through several turns. A soft sound marks the start. You hear another sound when the message is accepted and a cue when it is your turn again.
 
 - **Take your time** keeps your words together through long pauses. You can also say “Let me talk” or “Wait until I ask you to respond.” Say “I’m done” or “Okay, go ahead” to send, or choose **Finish and send**.
 - **Mute** stops the microphone. You can still hear the answer. If you had started talking, check your words before sending. **Clear words** removes the current draft.

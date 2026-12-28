@@ -201,6 +201,10 @@ fn clipboard_ok(focused: bool) -> bool {
     focused
 }
 
+fn quick_chat_key(key: &str, m: Mods, mac: bool) -> bool {
+    key == "j" && m.shift && !m.alt && m.platform == mac && m.ctrl != mac
+}
+
 /// Enter waits with the keys typed before it only while the link is away and coming back by itself (a dropped
 /// link, or a stopped chat being brought back). On a Failed or "Not running" screen it is always the card's button.
 fn enter_waits(link_away: bool, held: typeahead::Held) -> bool {
@@ -2679,6 +2683,10 @@ impl TermTab {
         let k = &ev.keystroke;
         let m = &k.modifiers;
         // The window owns this key. Never forward it to the agent or hold it for reconnect.
+        let mods = Mods { ctrl: m.control, alt: m.alt, shift: m.shift, platform: m.platform };
+        if quick_chat_key(&k.key, mods, MAC) {
+            return;
+        }
         if !m.modified() && k.key == crate::voice::shortcut(self.app.read(cx).settings.voice_key.as_deref()).1 {
             return;
         }
@@ -3165,7 +3173,7 @@ impl TermTab {
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .text_size(px(11.5))
+                .text_size(crate::ui::font(11.5))
                 .child(
                     div()
                         .flex_none()
@@ -3229,7 +3237,7 @@ impl TermTab {
             ui::focusable(div().id("term-back"), t)
                 .role(gpui::Role::Button)
                 .aria_label("Back to latest output")
-                .h(px(28.))
+                .h(crate::ui::font(28.))
                 .px(px(12.))
                 .flex()
                 .items_center()
@@ -3248,9 +3256,9 @@ impl TermTab {
                     this.term.scroll_display(Scroll::Bottom);
                     cx.notify();
                 }))
-                .child(div().text_size(px(12.)).text_color(t.dim).child(lines))
+                .child(div().text_size(crate::ui::font(12.)).text_color(t.dim).child(lines))
                 .child(div().size(px(3.)).rounded_full().bg(t.faint))
-                .child(div().text_size(px(12.)).text_color(t.accent).child("Back to the bottom"))
+                .child(div().text_size(crate::ui::font(12.)).text_color(t.accent).child("Back to the bottom"))
                 .child(ui::icon("down", 12., t.accent)),
         )
     }
@@ -3426,10 +3434,23 @@ impl TermTab {
                         .occlude()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                        .child(div().flex().items_center().gap(px(10.)).child(ui::icon("term", 16., color)).child(
-                            div().text_size(px(14.)).font_weight(gpui::FontWeight::BOLD).text_color(t.ink).child(title),
-                        ))
-                        .child(div().pl(px(26.)).text_size(px(12.5)).line_height(px(18.)).text_color(t.dim).child(body))
+                        .child(
+                            div().flex().items_center().gap(px(10.)).child(ui::icon("term", 16., color)).child(
+                                div()
+                                    .text_size(crate::ui::font(14.))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(t.ink)
+                                    .child(title),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .pl(px(26.))
+                                .text_size(crate::ui::font(12.5))
+                                .line_height(crate::ui::font(18.))
+                                .text_color(t.dim)
+                                .child(body),
+                        )
                         .when(!connecting, |d| {
                             d.child(
                                 div()
@@ -3513,7 +3534,7 @@ impl TermTab {
             .aria_label("Terminal appearance")
             .aria_expanded(self.colors_open)
             .flex_none()
-            .h(px(24.))
+            .h(crate::ui::font(24.))
             .px(px(8.))
             .flex()
             .items_center()
@@ -3545,7 +3566,7 @@ impl TermTab {
                 .px(px(12.))
                 .pt(px(10.))
                 .pb(px(6.))
-                .text_size(px(12.))
+                .text_size(crate::ui::font(12.))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(t.dim)
                 .child(text.to_string())
@@ -3573,7 +3594,7 @@ impl TermTab {
                 .role(gpui::Role::RadioButton)
                 .aria_label(name.clone())
                 .aria_selected(on)
-                .h(px(34.))
+                .h(crate::ui::font(34.))
                 .px(px(6.))
                 .flex()
                 .items_center()
@@ -3587,7 +3608,7 @@ impl TermTab {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_size(px(13.))
+                        .text_size(crate::ui::font(13.))
                         .text_color(if on { t.ink } else { t.ink2 })
                         .when(on, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
                         .child(name),
@@ -3649,12 +3670,12 @@ impl TermTab {
         let blink = look.blink;
         let line = |label: &str, ctl: AnyElement| {
             div()
-                .h(px(36.))
+                .h(crate::ui::font(36.))
                 .px(px(12.))
                 .flex()
                 .items_center()
                 .gap(px(10.))
-                .child(div().flex_1().text_size(px(13.)).text_color(t.ink2).child(label.to_string()))
+                .child(div().flex_1().text_size(crate::ui::font(13.)).text_color(t.ink2).child(label.to_string()))
                 .child(ctl)
         };
         let close = cx.listener(|this, _: &MouseDownEvent, _, cx| {
@@ -3697,8 +3718,8 @@ impl TermTab {
                             div()
                                 .mx(px(12.))
                                 .mt(px(6.))
-                                .text_size(px(12.))
-                                .line_height(px(17.))
+                                .text_size(crate::ui::font(12.))
+                                .line_height(crate::ui::font(17.))
                                 .text_color(t.dim)
                                 .child("Claude Code draws for a dark terminal. With a light scheme, run /theme in Claude and pick a light theme too."),
                         )
@@ -3711,9 +3732,9 @@ impl TermTab {
                             .items_center()
                             .gap(px(8.))
                             .child(step("term-smaller", "zoomout", false))
-                            .child(div().w(px(30.)).flex().justify_center().text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.ink).child(size.to_string()))
+                            .child(div().w(px(30.)).flex().justify_center().text_size(crate::ui::font(13.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.ink).child(size.to_string()))
                             .child(step("term-bigger", "zoomin", true))
-                            .child(div().text_size(px(11.5)).text_color(t.faint).child(format!("{} {}", ui::mod_cap("+"), ui::mod_cap("-"))))
+                            .child(div().text_size(crate::ui::font(11.5)).text_color(t.faint).child(format!("{} {}", ui::mod_cap("+"), ui::mod_cap("-"))))
                             .into_any_element(),
                     ))
                     .child(line("Cursor", cursors.into_any_element()))
@@ -3741,7 +3762,7 @@ impl TermTab {
                 .role(gpui::Role::Button)
                 .aria_label("Change flags")
                 .flex_none()
-                .h(px(24.))
+                .h(crate::ui::font(24.))
                 .px(px(8.))
                 .flex()
                 .items_center()
@@ -3765,7 +3786,7 @@ impl TermTab {
             .role(gpui::Role::Button)
             .aria_label("Attach files")
             .flex_none()
-            .h(px(24.))
+            .h(crate::ui::font(24.))
             .px(px(8.))
             .flex()
             .items_center()
@@ -3811,7 +3832,7 @@ impl TermTab {
                             .role(gpui::Role::Button)
                             .aria_label("Reconnect now")
                             .flex_none()
-                            .h(px(22.))
+                            .h(crate::ui::font(22.))
                             .px(px(7.))
                             .flex()
                             .items_center()
@@ -3843,7 +3864,7 @@ impl TermTab {
                 .role(gpui::Role::Button)
                 .aria_label("Fit terminal to this window")
                 .flex_none()
-                .h(px(24.))
+                .h(crate::ui::font(24.))
                 .px(px(8.))
                 .flex()
                 .items_center()
@@ -3907,7 +3928,7 @@ impl TermTab {
             .bg(t.bg2)
             .border_t_1()
             .border_color(t.rule)
-            .text_size(px(12.5))
+            .text_size(crate::ui::font(12.5))
             .text_color(t.faint)
             .map(|d| match self.reconnecting(t, cx) {
                 Some(r) => d.child(r),
@@ -4350,7 +4371,7 @@ impl Render for TermTab {
             let no_detail = detail.is_empty();
             div()
                 .flex_none()
-                .h(px(36.))
+                .h(crate::ui::font(36.))
                 .pl(px(14.))
                 .pr(px(14.))
                 .flex()
@@ -4370,14 +4391,18 @@ impl Render for TermTab {
                     div()
                         .flex_none()
                         .whitespace_nowrap()
-                        .text_size(px(14.))
+                        .text_size(crate::ui::font(14.))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(c)
                         .child(word),
                 )
                 .when(!no_detail, |d| {
                     d.child(div().flex_none().size(px(3.)).rounded_full().bg(ct.faint)).child(
-                        ui::line(detail).flex_1().text_size(px(13.)).text_color(detail_c).font_features(ui::tnum()),
+                        ui::line(detail)
+                            .flex_1()
+                            .text_size(crate::ui::font(13.))
+                            .text_color(detail_c)
+                            .font_features(ui::tnum()),
                     )
                 })
                 .when(no_detail, |d| d.child(div().flex_1()))
@@ -4395,7 +4420,7 @@ impl Render for TermTab {
                             .role(gpui::Role::Button)
                             .aria_label("Start fresh")
                             .flex_none()
-                            .h(px(22.))
+                            .h(crate::ui::font(22.))
                             .px(px(8.))
                             .flex()
                             .items_center()
@@ -4403,7 +4428,7 @@ impl Render for TermTab {
                             .rounded(px(11.))
                             .border_1()
                             .border_color(ct.line)
-                            .text_size(px(12.5))
+                            .text_size(crate::ui::font(12.5))
                             .whitespace_nowrap()
                             .text_color(if busy { ct.faint } else { ct.ink2 })
                             .child(ui::icon("fresh", 12., if busy { ct.faint } else { ct.dim }))
@@ -4428,7 +4453,7 @@ impl Render for TermTab {
                             div()
                                 .flex_none()
                                 .whitespace_nowrap()
-                                .text_size(px(13.))
+                                .text_size(crate::ui::font(13.))
                                 .text_color(ct.dim)
                                 .font_features(ui::tnum())
                                 .child(sb_core::live::ctx_label(ctx_k, ctx_max, ctx_short)),
@@ -4839,6 +4864,17 @@ impl EntityInputHandler for TermTab {
 #[cfg(test)]
 mod link_tests {
     use super::*;
+
+    #[test]
+    fn quick_chat_does_not_send_a_line_feed() {
+        for mac in [false, true] {
+            let m = Mods { ctrl: !mac, alt: false, shift: true, platform: mac };
+            assert!(quick_chat_key("j", m, mac));
+            assert!(!quick_chat_key("j", Mods { shift: false, ..m }, mac));
+            assert!(!quick_chat_key("j", Mods { alt: true, ..m }, mac));
+            assert!(!quick_chat_key("k", m, mac));
+        }
+    }
 
     #[test]
     fn hidden_cursor_does_not_redraw_the_grid_on_a_timer() {

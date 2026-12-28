@@ -111,7 +111,7 @@ impl SettingsView {
                 .child(if busy { "Removing" } else { "Remove registration" })
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.phones_remove(id.clone(), cx)));
             let no = ui::ghost(t, SharedString::from(format!("st-ph-no-{i}")), Some("Cancel"), None)
-                .h(px(28.))
+                .h(crate::ui::font(28.))
                 .px(px(8.))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.phones.confirm = None;
@@ -121,7 +121,7 @@ impl SettingsView {
         } else {
             let id = p.id.clone();
             ui::ghost(t, SharedString::from(format!("st-ph-rm-{i}")), Some("Remove"), None)
-                .h(px(28.))
+                .h(crate::ui::font(28.))
                 .px(px(8.))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.phones.confirm = Some(id.clone());

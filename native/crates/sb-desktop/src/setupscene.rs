@@ -1049,7 +1049,7 @@ fn tag(n: Name, (x, y): (f32, f32), most: f32, id: SharedString, calm: bool) -> 
         .rounded(px(6.))
         .bg(gpui::rgb(0xf8f6f0))
         .text_color(gpui::rgb(0x14223d))
-        .text_size(px(13.))
+        .text_size(crate::ui::font(13.))
         .font_weight(FontWeight::SEMIBOLD)
         .child(dot)
         .child(ui::line(n.text));
@@ -1099,7 +1099,7 @@ pub fn main_btn(t: &Theme, id: &'static str, label: impl Into<SharedString>) -> 
 
 /// The strip's other buttons.
 pub fn side_btn(t: &Theme, id: &'static str, label: impl Into<SharedString>) -> Stateful<gpui::Div> {
-    named(ui::line_btn(t, id, 36.).px(px(16.)).text_size(px(13.)), label)
+    named(ui::line_btn(t, id, 36.).px(px(16.)).text_size(crate::ui::font(13.)), label)
 }
 
 /// The months with snow in the picture.
@@ -1180,13 +1180,13 @@ impl BoardView {
                 div().flex().items_start().gap(px(10.)).child(mark).child(
                     ui::wrap(s.title.clone())
                         .min_w_0()
-                        .text_size(px(24.))
+                        .text_size(crate::ui::font(24.))
                         .line_height(relative(1.2))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.ink),
                 ),
             )
-            .child(ui::wrap(s.sub).text_size(px(14.)).line_height(relative(1.5)).text_color(t.ink2));
+            .child(ui::wrap(s.sub).text_size(crate::ui::font(14.)).line_height(relative(1.5)).text_color(t.ink2));
         let words = div()
             .id(SharedString::from(format!("strip-{}", s.title)))
             .min_w_0()
@@ -1209,9 +1209,9 @@ impl BoardView {
                 .items_center()
                 .justify_end()
                 .gap(px(8.))
-                .children(
-                    s.hint.map(|h| div().when(tall, |d| d.flex_1()).text_size(px(13.)).text_color(t.ink2).child(h)),
-                )
+                .children(s.hint.map(|h| {
+                    div().when(tall, |d| d.flex_1()).text_size(crate::ui::font(13.)).text_color(t.ink2).child(h)
+                }))
                 .children(s.buttons)
         });
         let picture = self.picture.clone();

@@ -467,7 +467,7 @@ impl HarborView {
                         .rounded(px(ui::R_ITEM))
                         .bg(gpui::rgb(PILL))
                         .text_color(gpui::rgb(PILL_INK))
-                        .text_size(px(NAME_SIZE))
+                        .text_size(crate::ui::font(NAME_SIZE))
                         .font_weight(FontWeight::SEMIBOLD)
                         .children(dot.map(|c| div().flex_none().size(px(7.)).rounded_full().bg(c)))
                         .child(ui::line(text))
@@ -596,7 +596,7 @@ impl HarborView {
                         .child(
                             ui::wrap(title)
                                 .flex_1()
-                                .text_size(px(15.))
+                                .text_size(crate::ui::font(15.))
                                 .line_height(relative(1.3))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.ink)
@@ -609,7 +609,7 @@ impl HarborView {
                                 .on_click(cx.listener(|h, _: &ClickEvent, _, cx| h.show(None, cx))),
                         ),
                 )
-                .children(sub.map(|s| div().text_size(px(13.)).text_color(t.ink2).child(s)))
+                .children(sub.map(|s| div().text_size(crate::ui::font(13.)).text_color(t.ink2).child(s)))
                 .child(body)
                 .into_any_element(),
         )
@@ -648,7 +648,7 @@ impl HarborView {
                     .flex()
                     .flex_col()
                     .gap(px(3.))
-                    .text_size(px(13.))
+                    .text_size(crate::ui::font(13.))
                     .line_height(relative(1.45))
                     .child(
                         div()
@@ -698,7 +698,7 @@ impl HarborView {
                 .role(Role::Button)
                 .aria_label(s.say())
                 .flex_none()
-                .min_h(px(32.))
+                .min_h(crate::ui::font(32.))
                 .px(px(8.))
                 .when(below, |d| d.pl(px(24.)))
                 .flex()
@@ -709,8 +709,8 @@ impl HarborView {
                 .hover(move |s| s.bg(hover))
                 .active(move |s| s.bg(press))
                 .child(div().flex_none().size(px(8.)).rounded_full().bg(color(t, s.berth)))
-                .child(ui::line(s.name.clone()).flex_1().text_size(px(13.)).text_color(t.ink))
-                .child(div().flex_none().text_size(px(12.)).text_color(t.dim).child(s.berth.word()))
+                .child(ui::line(s.name.clone()).flex_1().text_size(crate::ui::font(13.)).text_color(t.ink))
+                .child(div().flex_none().text_size(crate::ui::font(12.)).text_color(t.dim).child(s.berth.word()))
                 .on_click(cx.listener(move |h, e: &ClickEvent, _, cx| match e {
                     ClickEvent::Keyboard(_) => cx.emit(HarborEvent::Open(key.clone())),
                     e if e.click_count() == 2 => cx.emit(HarborEvent::Open(key.clone())),
@@ -745,7 +745,7 @@ impl HarborView {
             .gap(px(2.))
             .pl(px(12.))
             .pr(px(4.))
-            .h(px(36.))
+            .h(crate::ui::font(36.))
             .rounded(px(ui::R_CARD))
             .bg(t.panel)
             .border_1()
@@ -754,7 +754,7 @@ impl HarborView {
                 ui::line(self.model.sum())
                     .mr(px(8.))
                     .max_w(px((self.size()[0] - 180.).max(80.)))
-                    .text_size(px(13.))
+                    .text_size(crate::ui::font(13.))
                     .text_color(t.ink),
             )
             .child(
@@ -1003,6 +1003,7 @@ pub struct Pier {
     /// The box for a new chat, once someone has clicked into it. It outlives the view: leaving while a chat starts
     /// must not lose what was typed, nor let it start again.
     pub quick: Option<(Entity<NewSheet>, Subscription)>,
+    pub offered_empty: bool,
 }
 
 /// How a key moves the camera.
@@ -1025,6 +1026,9 @@ impl BoardView {
 
     /// Makes or drops the harbor, by what's on the screen. From render, before anything is drawn.
     pub fn harbor_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pier.quick.as_ref().is_some_and(|(q, _)| q.read(cx).home != self.app.read(cx).chat_home()) {
+            self.pier.quick = None;
+        }
         if self.overlay.is_none() && self.pier.quick.as_ref().is_some_and(|(q, _)| q.read(cx).trust_open()) {
             self.quick_whole(window, cx);
         }
@@ -1243,20 +1247,17 @@ impl BoardView {
     }
 
     fn quick_needs(app: &AppState, now: f64) -> impl Iterator<Item = &sb_core::Session> {
-        app.snap.sessions().into_iter().filter(move |s| {
-            !s.stale && s.needs_you(now) && (app.snap.sub_notify || s.parent.is_none()) && !app.is_hidden(&s.key)
-        })
+        app.snap
+            .sessions()
+            .into_iter()
+            .filter(move |s| s.needs_you(now) && (app.snap.sub_notify || s.parent.is_none()) && !app.is_hidden(&s.key))
     }
 
     pub fn quick_page(&self, c: &Ctx) -> AnyElement {
         let t = c.t;
-        let mut panel = div()
-            .w_full()
-            .max_w(px(680.))
-            .flex()
-            .flex_col()
-            .gap(px(14.))
-            .child(ui::wrap("Start a chat").text_size(px(26.)).font_weight(FontWeight::BOLD).text_color(t.ink));
+        let mut panel = div().w_full().max_w(px(680.)).flex().flex_col().gap(px(14.)).child(
+            ui::wrap("Start a chat").text_size(crate::ui::font(26.)).font_weight(FontWeight::BOLD).text_color(t.ink),
+        );
         if let Some((sheet, _)) = &self.pier.quick {
             panel = panel.child(sheet.clone()).child(
                 ui::line_btn(&t, "quick-back", 32.).aria_label("Back to board").child("Back to board").on_click(
@@ -1287,9 +1288,12 @@ impl BoardView {
                     .on_click(c.cx.listener(|v, _: &ClickEvent, window, cx| v.open_quick(window, cx))),
             );
         }
-        for s in Self::quick_needs(c.app, c.now).take(5) {
+        for s in Self::quick_needs(c.app, c.now) {
             let key = s.key.clone();
-            let label = format!("{} · {} · {}", sb_core::chat_states::NEED, s.title, s.machine_label);
+            let mut label = format!("{}, {}", s.word(c.now), s.title);
+            if !sb_core::board::hide_computers(&c.app.snap) {
+                label.push_str(&format!(", {}", s.machine_label));
+            }
             panel = panel.child(
                 ui::line_btn(&t, SharedString::from(format!("quick-{key}")), 36.)
                     .aria_label(label.clone())
@@ -1322,7 +1326,7 @@ impl BoardView {
                 .role(Role::Button)
                 .aria_label("New chat")
                 .w_full()
-                .h(px(48.))
+                .h(crate::ui::font(48.))
                 .px(px(16.))
                 .flex()
                 .items_center()
@@ -1334,7 +1338,7 @@ impl BoardView {
                 .shadow(t.lift())
                 .cursor_text()
                 .child(ui::icon("plus", 14., t.dim))
-                .child(ui::line(QUICK_ASK).text_size(px(14.)).text_color(t.dim))
+                .child(ui::line(QUICK_ASK).text_size(crate::ui::font(14.)).text_color(t.dim))
                 .on_click(c.cx.listener(|this, _: &ClickEvent, window, cx| this.open_quick(window, cx)))
                 .into_any_element(),
         };
@@ -1357,7 +1361,7 @@ impl BoardView {
                         .rounded(px(ui::R_CARD))
                         .bg(gpui::rgb(PILL))
                         .text_color(gpui::rgb(PILL_INK))
-                        .text_size(px(13.)),
+                        .text_size(crate::ui::font(13.)),
                 )
             })
             .child(
@@ -1442,7 +1446,7 @@ mod tests {
         let raw = serde_json::json!({"machines": [{"name": "studio", "label": "Studio", "online": true,
         "sessions": [
             {"sid":"p", "title":"Parent", "kind":"background", "status":"idle", "active":now},
-            {"sid":"c", "title":"Child", "kind":"background", "status":"waiting", "activity":"needs",
+            {"sid":"c", "title":"Child", "kind":"background", "stale":true, "status":"waiting", "activity":"needs",
                 "active":now, "parent":{"machine":"studio","sid":"p"}}
         ]}]});
         app.update(cx, |s, _| {

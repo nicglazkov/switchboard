@@ -255,7 +255,7 @@ impl BoardView {
                 .mt(px(8.))
                 .ml(px(-6.))
                 .max_w_full()
-                .text_size(px(12.5))
+                .text_size(crate::ui::font(12.5))
                 .child(ui::line(summary))
                 .child(ui::icon("chev", 11., c.t.dim).flex_none())
                 .on_click(
@@ -271,7 +271,7 @@ impl BoardView {
             .mt(px(8.))
             .ml(px(-6.))
             .max_w_full()
-            .text_size(px(12.5))
+            .text_size(crate::ui::font(12.5))
             .child(ui::line(format!("Sub-chats of {}", name.unwrap_or_default())))
             .on_click(c.cx.listener(|this, _: &ClickEvent, window, cx| this.sub_list_back(window, cx)))
             .into_any_element()
@@ -289,7 +289,7 @@ impl BoardView {
         let key = parent.key.clone();
         let head = div()
             .flex_none()
-            .h(px(48.))
+            .h(crate::ui::font(48.))
             .pl(px(if l.from_details { 12. } else { 20. }))
             .pr(px(10.))
             .flex()
@@ -305,7 +305,7 @@ impl BoardView {
             .child(
                 div()
                     .flex_1()
-                    .text_size(px(13.))
+                    .text_size(crate::ui::font(13.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.dim)
                     .child("Sub-chats"),
@@ -323,7 +323,7 @@ impl BoardView {
             .aria_label(format!("Open parent chat {}", parent.topic))
             .cursor_pointer()
             .line_clamp(2)
-            .text_size(px(18.))
+            .text_size(crate::ui::font(18.))
             .line_height(relative(1.3))
             .font_weight(FontWeight::BOLD)
             .text_color(t.ink)
@@ -331,7 +331,7 @@ impl BoardView {
             .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| this.select(Some(key.clone()), cx)));
         let search = div()
             .mx(px(20.))
-            .h(px(34.))
+            .h(crate::ui::font(34.))
             .px(px(11.))
             .flex()
             .items_center()
@@ -340,7 +340,7 @@ impl BoardView {
             .border_1()
             .border_color(t.line2)
             .bg(t.bg)
-            .text_size(px(13.))
+            .text_size(crate::ui::font(13.))
             .text_color(t.ink)
             .child(ui::icon("search", 14., t.faint).flex_none())
             .child(div().flex_1().min_w_0().child(gpui_base::input::Input::new(&self.sub_find)));
@@ -369,7 +369,14 @@ impl BoardView {
                 (_, SubFilter::Done) => "No sub-chats have finished.",
                 _ => "No sub-chats yet. Open Models and sub-chats to start one.",
             };
-            div().flex_1().px(px(20.)).pt(px(10.)).text_size(px(13.)).text_color(t.dim).child(why).into_any_element()
+            div()
+                .flex_1()
+                .px(px(20.))
+                .pt(px(10.))
+                .text_size(crate::ui::font(13.))
+                .text_color(t.dim)
+                .child(why)
+                .into_any_element()
         } else {
             let keys: std::rc::Rc<Vec<String>> = std::rc::Rc::new(rows.iter().map(|s| s.key.clone()).collect());
             let list = gpui::uniform_list(
@@ -443,7 +450,7 @@ impl BoardView {
                         .flex()
                         .flex_col()
                         .child(title)
-                        .child(ui::line(line).mt(px(4.)).text_size(px(12.5)).text_color(t.dim)),
+                        .child(ui::line(line).mt(px(4.)).text_size(crate::ui::font(12.5)).text_color(t.dim)),
                 )
                 .child(finder)
                 .into_any_element(),

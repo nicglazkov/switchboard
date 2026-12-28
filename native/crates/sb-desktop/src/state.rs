@@ -216,7 +216,7 @@ fn load_settings(path: &std::path::Path) -> (Settings, Option<SettingsTrouble>) 
         }
         _ => None,
     };
-    (settings.unwrap_or_default(), trouble)
+    (settings.unwrap_or_else(|| Settings { group_by_project: true, ..Settings::default() }), trouble)
 }
 
 /// Writes the settings. `asked`: the user changed something, which also starts a settings file that was lost
@@ -417,6 +417,10 @@ pub struct Settings {
     pub deferred_build: Option<String>,
     #[serde(default)]
     pub pending_queue: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub other_queues: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub other_starts: std::collections::BTreeMap<String, talk::UnsureStart>,
     /// Local view choice, indexed by the full chat key. Absence opens Terminal.
     #[serde(default)]
     pub chat_views: std::collections::BTreeSet<String>,
@@ -446,6 +450,10 @@ pub struct Settings {
     // empty scope. Learning its paired id must not rename any open page.
     #[serde(default)]
     pub chat_scope: String,
+    #[serde(default)]
+    pub draft_origin: Option<String>,
+    #[serde(default)]
+    pub last_chat_home: Option<String>,
     #[serde(default)]
     pub paired_scopes: std::collections::BTreeMap<String, String>,
     #[serde(default)]
@@ -486,7 +494,7 @@ pub struct Settings {
     #[serde(default)]
     pub harbor: bool,
     /// Group board lanes by project across computers instead of by computer (#228).
-    #[serde(default)]
+    #[serde(default = "projects_first")]
     pub group_by_project: bool,
     /// Folded lanes, by machine name.
     #[serde(default)]
@@ -517,6 +525,8 @@ pub struct Settings {
     /// Keep the microphone off between spoken turns until Talk is pressed.
     #[serde(default)]
     pub voice_press: bool,
+    #[serde(default)]
+    pub voice_helper: bool,
     /// The board window's terminal tabs (chat keys, in order) and which one showed (0: the board), reopened on launch.
     #[serde(default)]
     pub tabs: Vec<String>,
@@ -546,6 +556,10 @@ fn notes_key(chat: &str, folder: &str, project: &str) -> String {
 fn verified_replacement(old: Option<u16>, candidate: Option<u16>, answers: impl FnOnce(u16) -> bool) -> Option<u16> {
     let port = candidate?;
     (port != 0 && old? != port && answers(port)).then_some(port)
+}
+
+fn projects_first() -> bool {
+    true
 }
 
 impl Settings {
@@ -2063,7 +2077,13 @@ impl AppState {
 
     /// Where the New session draft is kept: beside the settings.
     pub fn draft_path(&self) -> Option<PathBuf> {
-        self.settings_path.as_deref().and_then(|p| p.parent()).map(|d| d.join("new-draft.json"))
+        let dir = self.settings_path.as_deref()?.parent()?;
+        let scope = &self.settings.chat_scope;
+        if self.settings.draft_origin.as_ref().is_none_or(|origin| origin == scope) {
+            return Some(dir.join("new-draft.json"));
+        }
+        let suffix: String = scope.bytes().map(|byte| format!("{byte:02x}")).collect();
+        Some(dir.join(format!("new-draft-{suffix}.json")))
     }
 
     /// Saves the settings after something the user did.
@@ -2594,6 +2614,26 @@ impl AppState {
 
     // ---------- notifications ----------
 
+    fn alert_rows(snap: &Snapshot) -> HashMap<&str, &sb_core::Session> {
+        let mut rows = HashMap::new();
+        for chat in snap.machines.iter().flat_map(|m| &m.sessions) {
+            rows.entry(chat.key.as_str()).or_insert(chat);
+        }
+        rows
+    }
+
+    fn watching(cx: &mut Context<Self>) -> bool {
+        cx.active_window().is_some_and(|handle| {
+            handle
+                .update(cx, |_, window, _| Self::in_front(window.is_window_active(), window.visibility().is_visible()))
+                .unwrap_or(true)
+        })
+    }
+
+    fn in_front(active: bool, visible: bool) -> bool {
+        active && visible
+    }
+
     fn notification_text(&self, text: &str, hidden: &str) -> String {
         if self.prefs.as_ref().is_none_or(|p| p.hide_alert_text == Some(true)) {
             hidden.to_owned()
@@ -2611,9 +2651,21 @@ impl AppState {
         // A change of who decides hands over what was told, so nothing is told twice and nothing is left out.
         let mut own = None;
         if from != self.asks_from {
-            own = self.needs.take().filter(|_| from);
-            if !from {
-                self.needs = Some(self.alerts.heard());
+            if from {
+                own = self.needs.take();
+                // Held messages stay local. A handoff is not their first board.
+                if let Some(previous) = &mut own {
+                    let now = Self::now();
+                    let mut held = HashSet::new();
+                    for s in self.snap.machines.iter().flat_map(|m| &m.sessions) {
+                        if s.lamp(now) == sb_core::Lamp::Held && previous.remove(&s.key) {
+                            held.insert(s.key.clone());
+                        }
+                    }
+                    self.needs = Some(held);
+                }
+            } else {
+                self.needs.get_or_insert_default().extend(self.alerts.heard());
             }
         }
         self.asks_from = from;
@@ -2622,8 +2674,9 @@ impl AppState {
         let sub_notify = self.sub_notify_on();
         let waits = self
             .snap
-            .sessions()
+            .machines
             .iter()
+            .flat_map(|m| &m.sessions)
             .filter(|s| s.needs_you(now) && (sub_notify || s.parent.is_none()))
             .map(|s| s.key.clone())
             .collect();
@@ -2631,14 +2684,15 @@ impl AppState {
         for tag in &step.gone {
             cx.dismiss_system_notification(tag);
         }
-        if !self.notify_on() || cx.active_window().is_some() {
+        if step.new.is_empty() || !self.notify_on() || Self::watching(cx) {
             return;
         }
+        let rows = Self::alert_rows(&self.snap);
         for a in &step.new {
             let key = a.key();
             // Only a current row can tell us whether this was a message between chats.
-            let Some(chat) = self.snap.session(&key) else {
-                self.alerts.defer_question(a);
+            let Some(chat) = rows.get(key.as_str()) else {
+                self.alerts.defer_alert(a);
                 continue;
             };
             if !crate::alerts::for_person(&a.kind, chat.is_sent(), chat.needs_you(now))
@@ -2668,38 +2722,41 @@ impl AppState {
         let sub_notify = self.sub_notify_on();
         let current: HashSet<String> = self
             .snap
-            .sessions()
-            .into_iter()
+            .machines
+            .iter()
+            .flat_map(|m| &m.sessions)
             // Parked chats (waiting more than a day) neither count nor notify.
             // Sub-chats do not notify unless "Notify me about sub-chats too" is on.
             .filter(|s| !s.stale && !self.is_hidden(&s.key) && s.needs_you(now) && (sub_notify || s.parent.is_none()))
             .filter(|s| !self.asks_from || s.lamp(now) == sb_core::Lamp::Held)
             .map(|s| s.key.clone())
             .collect();
+        // Keep a spell through a brief change of status, but forget it when the chat disappears.
+        let by_key =
+            if current.is_empty() && self.notified.is_empty() { HashMap::new() } else { Self::alert_rows(&self.snap) };
         let spell = |s: &sb_core::Session| s.active.round() as i64;
         let Some(before) = self.needs.replace(current.clone()) else {
             // The first load is not news: what waits now counts as told.
             self.notified =
-                current.iter().filter_map(|k| self.snap.session(k).map(|s| (k.clone(), spell(s)))).collect();
+                current.iter().filter_map(|k| by_key.get(k.as_str()).map(|s| (k.clone(), spell(s)))).collect();
             return;
         };
         for gone in before.difference(&current) {
             cx.dismiss_system_notification(gone);
         }
-        let snap = &self.snap;
-        self.notified.retain(|k, _| snap.session(k).is_some());
+        self.notified.retain(|k, _| by_key.contains_key(k.as_str()));
         let mut new = Vec::new();
         for key in current.difference(&before) {
-            let Some(s) = self.snap.session(key) else { continue };
+            let Some(s) = by_key.get(key.as_str()).copied() else { continue };
             if self.notified.insert(key.clone(), spell(s)) != Some(spell(s)) {
                 new.push(key.clone()); // not the spell it was already told about
             }
         }
-        if !self.notify_on() || cx.active_window().is_some() {
+        if new.is_empty() || !self.notify_on() || Self::watching(cx) {
             return;
         }
         for key in &new {
-            let Some(s) = self.snap.session(key) else { continue };
+            let Some(s) = by_key.get(key.as_str()).copied() else { continue };
             // A sent task says so first: it is not a chat the person started, and they may not know its name.
             let (title, body) = if s.is_sent() {
                 ("A sub-chat needs you".to_string(), format!("{} on {}", s.topic, s.machine_label))
@@ -3030,6 +3087,17 @@ impl AppState {
         self.inactive_pages.retain(|_, v| v.strong_count() > 0);
         self.inactive_pages.insert(self.chat_home(), Arc::downgrade(&self.page_core));
         let previous = std::mem::replace(&mut self.settings.chat_scope, scope);
+        let settings = &mut self.settings;
+        if let Some(start) = settings.unsure_start.take() {
+            settings.other_starts.insert(previous.clone(), start);
+        }
+        if let Some(id) = settings.pending_queue.take() {
+            settings.other_queues.insert(previous.clone(), id);
+        }
+        settings.unsure_start = settings.other_starts.remove(&settings.chat_scope);
+        settings.pending_queue = settings.other_queues.remove(&settings.chat_scope);
+        self.settings.draft_origin.get_or_insert(previous.clone());
+        self.settings.last_chat_home.get_or_insert(previous.clone());
         let routes = self.settings.other_routes.remove(&self.settings.chat_scope).unwrap_or_default();
         self.settings.other_routes.insert(previous, std::mem::replace(&mut self.settings.saved, routes));
         // Retire the old pages' resolver before any new routes are added.
@@ -3052,6 +3120,10 @@ impl AppState {
         self.acp_chats_err = None;
         self.agy_busy.retain(|key| !key.starts_with("chats:") || !key.ends_with(":save"));
         self.snap = Snapshot::empty();
+        self.alerts = Default::default();
+        self.asks_from = false;
+        self.needs = None;
+        self.notified.clear();
         self.live = false;
         self.requests = Default::default();
         self.pending_seq += 1;
@@ -3221,7 +3293,9 @@ impl AppState {
             talk::Outcome::Done => None,
             talk::Outcome::Refused(why) => Some(why),
         };
-        if self.settings.unsure_start.take_if(|u| u.id == id).is_some() {
+        let before = self.settings.other_starts.len();
+        self.settings.other_starts.retain(|_, u| u.id != id);
+        if self.settings.unsure_start.take_if(|u| u.id == id).is_some() || before != self.settings.other_starts.len() {
             self.save_settings();
         }
         said
@@ -4678,13 +4752,35 @@ impl AppState {
         #[cfg(test)]
         self.later_sent.push(body.clone());
         let id = word("id");
+        let receipt = if word("op") == "retry" {
+            let attempt = self.snap.later.iter().find(|item| item.id == id).and_then(|item| item.over);
+            let Some(token) = self.retry_id(&busy, serde_json::json!([body, attempt])) else {
+                self.busy.remove(&busy);
+                self.toast("The previous retry may have arrived. Check the task first.", None, true, cx);
+                self.refresh(cx);
+                cx.notify();
+                return;
+            };
+            Some(token)
+        } else {
+            None
+        };
+        let token = receipt.clone();
         self.later_took.remove(&id);
         cx.notify();
         self.call(
             cx,
-            move |core| core.later_op(&body),
+            move |core| match token {
+                Some(token) => core.later_receipt(&body, &token),
+                None => core.later_op(&body),
+            },
             move |st, res, cx| {
                 st.busy.remove(&busy);
+                if let Some(token) = receipt
+                    && !matches!(talk::outcome(&res), talk::Outcome::Unsure)
+                {
+                    st.finish_retry(&busy, &token);
+                }
                 match res {
                     Ok(items) => {
                         st.snap.later = items;
@@ -5475,13 +5571,19 @@ impl AppState {
     ) {
         let talks = Agent::known(req.agent.as_deref()).filter(|a| a.is_acp());
         let kind = if req.machine == "auto" { JobKind::Auto } else { JobKind::Start };
+        let page = self.page_core.clone();
+        let home = self.chat_home();
         self.call(
             cx,
-            move |core| {
+            move |_| {
                 crate::save::before_send(once.1)?;
-                core.start_once(req, &once.0)
+                page.start_once(req, &once.0)
             },
             move |st, res, cx| {
+                if st.chat_home() != home {
+                    cx.defer(move |cx| done(res, cx));
+                    return;
+                }
                 match res {
                     Ok(Some(jid)) => {
                         if let Some(agent) = talks {
@@ -5724,7 +5826,7 @@ impl AppState {
         // Not watching: the finished job is a notification ("Switchboard tells you when it is done").
         if let Some((jid, head, body)) = note
             && self.notify_on()
-            && cx.active_window().is_none()
+            && !Self::watching(cx)
         {
             cx.show_system_notification(SystemNotification {
                 tag: format!("job:{jid}").into(),
@@ -5838,6 +5940,29 @@ mod tests {
     }
 
     #[gpui::test]
+    fn new_chat_drafts_follow_home_not_route(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(super::init_for_test);
+        app.update(cx, |a, _| {
+            a.settings_path = Some(crate::testdir::path("draft-scope").join("settings.json"));
+            let first = a.chat_home();
+            let path = a.draft_path().unwrap();
+            assert!(path.ends_with("new-draft.json"));
+            a.settings.pending_queue = Some("schedule".into());
+            a.settings.unsure_start =
+                Some(sb_core::talk::UnsureStart { body: "{}".into(), id: "start".into(), at: 1. });
+            a.switch_scope("other".into());
+            assert!(a.settings.pending_queue.is_none());
+            assert!(a.settings.unsure_start.is_none());
+            assert_ne!(a.draft_path().unwrap(), path);
+            assert_eq!(a.settings.last_chat_home.as_ref(), Some(&first));
+            a.switch_scope(first);
+            assert_eq!(a.settings.pending_queue.as_deref(), Some("schedule"));
+            assert_eq!(a.settings.unsure_start.as_ref().unwrap().id, "start");
+            assert_eq!(a.draft_path().unwrap(), path);
+        });
+    }
+
+    #[gpui::test]
     fn a_home_switch_retires_preferences_even_after_switching_back(cx: &mut gpui::TestAppContext) {
         let app = cx.update(super::init_for_test);
         app.update(cx, |a, cx| {
@@ -5847,7 +5972,11 @@ mod tests {
             a.agy_busy.insert("chats:copilot:save".into());
             a.look_edits = 1;
             a.call_prefs(cx, |_| Ok(()), |_, _, _| panic!("reply from the previous visit"));
+            a.asks_from = true;
+            a.needs = Some(Default::default());
+            a.notified.insert("work:one".into(), 1);
             a.switch_scope("another".into());
+            assert!(!a.asks_from && a.needs.is_none() && a.notified.is_empty());
             assert!(a.prefs.is_none());
             assert_eq!(a.prefs_at, 0.);
             assert!(!a.agy_busy.contains("chats:copilot:save"));
@@ -6257,6 +6386,14 @@ mod tests {
     }
 
     #[test]
+    fn projects_first_respects_existing_grouping() {
+        let old: super::Settings = serde_json::from_str("{}").unwrap();
+        assert!(old.group_by_project);
+        let chosen: super::Settings = serde_json::from_str(r#"{"group_by_project":false}"#).unwrap();
+        assert!(!chosen.group_by_project);
+    }
+
+    #[test]
     fn a_settings_file_of_zeros_goes_back_to_the_last_save() {
         use super::{Settings, SettingsTrouble, load_settings};
         let write_settings = |p: &std::path::Path, s: &Settings, asked: bool| {
@@ -6406,6 +6543,31 @@ mod list_tests {
     }
 
     #[gpui::test]
+    fn waiting_spells_follow_a_large_board_through_reordering_and_removal(cx: &mut TestAppContext) {
+        let app = cx.update(init_for_test);
+        app.update(cx, |s, cx| {
+            s.snap = waiting(serde_json::Value::Null);
+            let row = s.snap.machines[0].sessions[0].clone();
+            s.snap.machines[0].sessions = (0..1000)
+                .map(|i| {
+                    let mut chat = row.clone();
+                    chat.sid = i.to_string();
+                    chat.key = format!("studio:{i}");
+                    chat
+                })
+                .collect();
+            s.notify_needs(cx);
+            assert_eq!(s.notified.len(), 1000);
+            s.snap.machines[0].sessions.reverse();
+            s.snap.machines[0].sessions.truncate(500);
+            s.notify_needs(cx);
+            assert_eq!(s.notified.len(), 500);
+            assert!(s.notified.contains_key("studio:999"));
+            assert!(!s.notified.contains_key("studio:0"));
+        });
+    }
+
+    #[gpui::test]
     fn only_the_same_relaunch_can_reuse_the_receipt(cx: &mut TestAppContext) {
         let app = cx.update(init_for_test);
         app.update(cx, |s, _| {
@@ -6414,6 +6576,11 @@ mod list_tests {
             assert!(s.retry_id("a", serde_json::json!("two")).is_none());
             assert_ne!(s.retry_id("a", serde_json::json!("two")).unwrap(), id);
             let choice = serde_json::json!(["fresh", true]);
+            let queue = later_busy("q-1");
+            let first = serde_json::json!([{"op":"retry","id":"q-1"}, 10]);
+            let token = s.retry_id(&queue, first.clone()).unwrap();
+            assert_eq!(s.retry_id(&queue, first).unwrap(), token);
+            assert!(s.retry_id(&queue, serde_json::json!([{"op":"retry","id":"q-1"}, 11])).is_none());
             let prep = s.retry_id("prep:desk", choice.clone()).unwrap();
             s.finish_retry("prep:desk", "stale");
             assert_eq!(s.retry_id("prep:desk", choice.clone()).unwrap(), prep);
@@ -6424,6 +6591,13 @@ mod list_tests {
             s.retry_ids.get_mut("wake:a").unwrap().2 -= std::time::Duration::from_secs(900);
             assert!(s.retry_id("wake:a", choice).is_none());
         });
+    }
+
+    #[test]
+    fn a_minimized_window_cannot_silence_alerts() {
+        assert!(!AppState::in_front(true, false));
+        assert!(!AppState::in_front(false, true));
+        assert!(AppState::in_front(true, true));
     }
 
     #[test]
@@ -6446,6 +6620,27 @@ mod list_tests {
                 s.prefs = Some(sb_core::api::ApiPrefs { hide_alert_text: Some(hide), ..Default::default() });
                 assert_eq!(s.notification_text("draft", "hidden"), if hide { "hidden" } else { "draft" });
             }
+        });
+    }
+
+    #[gpui::test]
+    fn a_new_hold_is_news_on_the_first_server_list_after_local_checks(cx: &mut TestAppContext) {
+        let app = cx.update(init_for_test);
+        app.update(cx, |s, cx| {
+            s.needs = Some(Default::default());
+            s.snap = waiting(serde_json::json!([]));
+            s.snap.machines[0].sessions[0].activity = sb_core::model::Activity::Held;
+            s.prefs = Some(
+                serde_json::from_value(serde_json::json!({
+                    "notify": [{"key": "ask", "label": "Questions", "on": true}]
+                }))
+                .unwrap(),
+            );
+            s.notify_alerts(cx);
+            assert!(s.asks_from);
+            assert!(s.needs.as_ref().is_some_and(|previous| previous.is_empty()));
+            s.notify_needs(cx);
+            assert!(s.notified.contains_key("studio:a"));
         });
     }
 

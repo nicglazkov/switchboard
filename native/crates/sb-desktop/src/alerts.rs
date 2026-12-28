@@ -43,7 +43,8 @@ impl Alerts {
         let first = self.told.is_none();
         let told = self.told.get_or_insert_default();
         let mut out = Step::default();
-        if first {
+        let continuing = own.is_some();
+        if first && !continuing {
             self.heard.extend(waits.iter().cloned());
         }
         for k in own.into_iter().flatten() {
@@ -60,7 +61,9 @@ impl Alerts {
             if ask {
                 self.heard.insert(key);
             }
-            if told.insert(a.id.clone()) && !first && !known && (asks || !ask) {
+            // A first server list after local polling is not the first board.
+            let news = !first || (continuing && ask && waits.contains(&a.key()));
+            if told.insert(a.id.clone()) && news && !known && (asks || !ask) {
                 out.new.push(a.clone());
             }
         }
@@ -85,11 +88,11 @@ impl Alerts {
 
     // An alert can arrive one poll before its chat. Let the next list offer it again
     // only if it is still open. Keep the first-load and local handoff rules in step.
-    pub fn defer_question(&mut self, a: &ApiAlert) {
+    pub fn defer_alert(&mut self, a: &ApiAlert) {
+        if let Some(told) = &mut self.told {
+            told.remove(&a.id);
+        }
         if a.kind == "ask" {
-            if let Some(told) = &mut self.told {
-                told.remove(&a.id);
-            }
             self.heard.remove(&a.key());
         }
     }
@@ -374,10 +377,29 @@ mod tests {
         step(&mut al, &[], None, &[]);
         let list = [a("1", "x")];
         let late = al.step(&list, true, None, &chats(&["x"]));
-        al.defer_question(&late.new[0]);
+        al.defer_alert(&late.new[0]);
         assert!(al.heard().is_empty());
         assert_eq!(step(&mut al, &list, None, &["x"]), is(&["1"], &[]));
         assert_eq!(step(&mut al, &list, None, &["x"]), is(&[], &[]));
+    }
+
+    #[test]
+    fn first_server_list_honors_the_previous_local_board() {
+        let mut al = Alerts::default();
+        let list = [a("1", "x"), a("2", "y"), ApiAlert { kind: "finished".into(), ..a("3", "z") }];
+        assert_eq!(step(&mut al, &list, Some(&["x"]), &["x", "y"]), is(&["2"], &[]));
+        assert_eq!(step(&mut al, &list, None, &["x", "y"]), is(&[], &[]));
+    }
+
+    #[test]
+    fn completion_can_arrive_before_the_chat() {
+        let mut al = Alerts::default();
+        step(&mut al, &[], None, &[]);
+        let list = [ApiAlert { kind: "finished".into(), ..a("1", "x") }];
+        let first = al.step(&list, true, None, &chats(&[]));
+        al.defer_alert(&first.new[0]);
+        assert_eq!(step(&mut al, &list, None, &[]), is(&["1"], &[]));
+        assert_eq!(step(&mut al, &list, None, &[]), is(&[], &[]));
     }
 
     #[test]

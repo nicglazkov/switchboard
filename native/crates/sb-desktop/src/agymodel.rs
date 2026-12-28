@@ -44,6 +44,16 @@ pub(super) struct AgyPick {
 }
 
 impl AgyPick {
+    pub(super) fn saved(&self) -> (String, String) {
+        (self.model.clone(), self.effort.clone())
+    }
+
+    pub(super) fn restore(&mut self, agent: Agent, model: String, effort: String) {
+        self.is_for(Some(agent));
+        (self.model, self.effort) = (model, effort);
+        self.name.clear();
+    }
+
     /// `agent` is picked: what was picked for another one is dropped, and so is its list if that is still on its way.
     pub(super) fn is_for(&mut self, agent: Option<Agent>) {
         if agent.is_some() && self.agent != agent {
@@ -184,7 +194,8 @@ impl NewSheet {
         if self.offline(cx) || self.agy_why_not(cx).is_some() {
             return None;
         }
-        let dim = |text: String| ui::wrap(text).text_size(px(12.)).line_height(relative(1.4)).text_color(t.dim);
+        let dim =
+            |text: String| ui::wrap(text).text_size(crate::ui::font(12.)).line_height(relative(1.4)).text_color(t.dim);
         if !self.agy_takes_model(cx) {
             let m = self.app.read(cx).snap.machine(&self.machine)?;
             return Some(Self::field(t, "Model", dim(handover::no_pick(m, agent))).into_any_element());

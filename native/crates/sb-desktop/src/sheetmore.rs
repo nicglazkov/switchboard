@@ -343,7 +343,7 @@ impl NewSheet {
         div()
             .when_some(w, |d, w| d.w(px(w)).flex_none())
             .when(w.is_none(), |d| d.flex_1().min_w_0())
-            .h(px(30.))
+            .h(crate::ui::font(30.))
             .px(px(10.))
             .flex()
             .items_center()
@@ -357,7 +357,7 @@ impl NewSheet {
                 t.line
             })
             .bg(well)
-            .text_size(px(12.5))
+            .text_size(crate::ui::font(12.5))
             .text_color(t.ink)
             .child(gpui_base::Input::new(e))
     }
@@ -383,7 +383,14 @@ impl NewSheet {
             .flex()
             .items_center()
             .gap(px(10.))
-            .child(div().flex_none().w(px(LABEL_W)).text_size(px(12.)).text_color(t.label).child(label.to_string()))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(LABEL_W))
+                    .text_size(crate::ui::font(12.))
+                    .text_color(t.label)
+                    .child(label.to_string()),
+            )
             .child(body)
     }
 
@@ -391,7 +398,7 @@ impl NewSheet {
         div()
             .pl(px(INDENT))
             .mt(px(-3.))
-            .text_size(px(11.5))
+            .text_size(crate::ui::font(11.5))
             .line_height(relative(1.35))
             .text_color(t.faint)
             .child(ui::wrap(text.into()))
@@ -413,9 +420,9 @@ impl NewSheet {
             .flex()
             .items_center()
             .gap(px(sb_core::chat_states::GAP))
-            .h(px(32.))
+            .h(crate::ui::font(32.))
             .cursor_pointer()
-            .text_size(px(12.))
+            .text_size(crate::ui::font(12.))
             .text_color(t.dim)
             .child(ui::icon(if open { "down" } else { "chev" }, 12., t.faint))
             .child(div().font_weight(FontWeight::SEMIBOLD).child("More options"))
@@ -565,7 +572,7 @@ impl NewSheet {
                         .flex_none()
                         .w(px(LABEL_W))
                         .pt(px(7.))
-                        .text_size(px(12.))
+                        .text_size(crate::ui::font(12.))
                         .text_color(t.label)
                         .child("Extra instructions"),
                 )
@@ -579,7 +586,7 @@ impl NewSheet {
                         .border_1()
                         .border_color(if ap_focus { t.accent } else { t.line })
                         .bg(well)
-                        .text_size(px(12.5))
+                        .text_size(crate::ui::font(12.5))
                         .text_color(t.ink)
                         .child(gpui_base::Textarea::new(&self.more.append)),
                 ),
@@ -599,7 +606,7 @@ impl NewSheet {
             ))
             .child(Self::note(t, "Allowed tools run without asking. Blocked tools are never used in this chat."));
         if let Some(e) = self.more_error(cx) {
-            body = body.child(div().pl(px(INDENT)).text_size(px(12.)).text_color(t.bad).child(e));
+            body = body.child(div().pl(px(INDENT)).text_size(crate::ui::font(12.)).text_color(t.bad).child(e));
         }
         body.into_any_element()
     }
@@ -651,7 +658,7 @@ impl NewSheet {
         let bypass = chip("nw-cx-bypass", m.bypass, "warn", "Skip approvals and the sandbox", |m| m.bypass = !m.bypass)
             .when(m.bypass, |d| d.border_color(t.bad.alpha(0.7)).text_color(t.bad));
         let label = |text: &str| {
-            div().flex_none().w(px(LABEL_W)).text_size(px(12.)).text_color(t.label).child(text.to_string())
+            div().flex_none().w(px(LABEL_W)).text_size(crate::ui::font(12.)).text_color(t.label).child(text.to_string())
         };
         let foc = m.profile.focus_handle(cx).is_focused(window);
         let name_foc = m.name.focus_handle(cx).is_focused(window);
@@ -707,7 +714,7 @@ impl NewSheet {
             )))
             .child(div().flex().items_center().gap(px(10.)).child(label("Also open")).child(self.dirs_row(t, cx)))
             .when_some(self.more_error(cx), |d, e| {
-                d.child(div().pl(px(INDENT)).text_size(px(12.)).text_color(t.bad).child(e))
+                d.child(div().pl(px(INDENT)).text_size(crate::ui::font(12.)).text_color(t.bad).child(e))
             })
             .into_any_element()
     }

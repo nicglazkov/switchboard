@@ -1,5 +1,15 @@
 # Schedules, activity and plan limits
 
+## Check waiting work on desktop
+
+Open **Scheduled work** on the board. The button can show a count such as **2 waiting**, **1 to check** or **3 scheduled**. Tasks that need your attention come first. Each waiting task shows the reason and, when known, the earliest start still ahead.
+
+In **New chat**, choose a computer and pick **When online**, **At a time**, **5-hour reset** or **Weekly reset**. You can change, reorder or cancel a task while the list offers those actions.
+
+On iPhone, search for **Waiting tasks**. Read the reason on the task and check which chat or folder it names. A message waiting for an awake, idle chat won’t wake it.
+
+If a start or message is unconfirmed, check the board or chat first. **Retry** can start a second chat or send the same message twice. Switchboard waits for your answer. If it asks about a folder, check the computer and path before giving the agent access.
+
 ## Start a chat on a schedule
 
 On Mac, Windows or Linux, open **Scheduled work** on the board. On iPhone, open **Chats > Schedules**.
@@ -11,7 +21,7 @@ On Mac, Windows or Linux, open **Scheduled work** on the board. On iPhone, open 
 
 The home computer keeps the instructions, launch settings, times and recent results. It needs to be running to start work. A previous run still working or waiting for you can hold up the next one. Budget limits still apply.
 
-If Switchboard can't confirm that the last run ended, the schedule explains why and skips new starts. Look in Activity for the missed start. Check Starts later and the previous chat on its computer, and reconnect that computer if needed. Once Switchboard sees that the chat is idle or stopped, the next scheduled start can go ahead. Skipped starts stay skipped.
+If Switchboard can't confirm that the last run ended, the schedule explains why and skips new starts. Look in Activity for the missed start. Check the waiting list and the previous chat on its computer, and reconnect that computer if needed. Once Switchboard sees that the chat is idle or stopped, the next scheduled start can go ahead. Skipped starts stay skipped.
 
 Use **Edit** to change future starts. Desktop keeps the schedule’s time zone. If the form offers to keep the current timing, leave the timing blank to change just the instructions. **Pause** keeps the schedule. **Resume** turns it back on. Deleting a schedule removes future starts. To stop a running chat, open that chat. On desktop, **Run now** requests an extra run.
 
@@ -21,7 +31,7 @@ In New chat, pick a computer and an account. Choose the five-hour or weekly rese
 
 An estimate of when you might reach a limit uses recent activity. It can disappear as the readings age. Scheduling uses the reset time, not that estimate.
 
-A chat can stay in **Starts later** past the displayed time if the computer is offline, another limit is full or Switchboard can’t verify the reset. Check the waiting reason. You can cancel or choose a specific time instead. Changing the time does not reset the plan.
+A chat can stay on the waiting list past the displayed time if the computer is offline, another limit is full or Switchboard can’t verify the reset. Check the waiting reason. You can cancel or choose a specific time instead. Changing the time does not reset the plan.
 
 ## Catch up in Activity
 

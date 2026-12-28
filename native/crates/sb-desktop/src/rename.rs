@@ -153,7 +153,7 @@ impl BoardView {
                 spread_radius: px(2.5),
                 inset: false,
             }])
-            .text_size(px(size))
+            .text_size(crate::ui::font(size))
             .text_color(t.ink)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -212,14 +212,14 @@ impl BoardView {
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(
                                 div()
-                                    .text_size(px(15.))
+                                    .text_size(crate::ui::font(15.))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(t.ink)
                                     .child("Rename chat"),
                             )
                             .child(
                                 ui::line(if label.is_empty() { topic } else { format!("{topic}, on {label}") })
-                                    .text_size(px(12.5))
+                                    .text_size(crate::ui::font(12.5))
                                     .text_color(t.dim),
                             )
                             .child(self.chat_name_field(c, "rename-sheet-field", 34., 14.))
@@ -233,9 +233,9 @@ impl BoardView {
                                     // On press, not on click: the field losing focus would save first.
                                     .child(
                                         ui::ghost(&t, "rename-cancel", None, None)
-                                            .h(px(30.))
+                                            .h(crate::ui::font(30.))
                                             .px(px(12.))
-                                            .text_size(px(13.))
+                                            .text_size(crate::ui::font(13.))
                                             .child("Cancel")
                                             .on_mouse_down(
                                                 MouseButton::Left,
@@ -248,7 +248,7 @@ impl BoardView {
                                     .child(
                                         ui::primary_btn(&t, "rename-save", 30.)
                                             .px(px(14.))
-                                            .text_size(px(13.))
+                                            .text_size(crate::ui::font(13.))
                                             .child("Save")
                                             .on_mouse_down(
                                                 MouseButton::Left,
@@ -274,7 +274,7 @@ fn hint(c: &Ctx) -> gpui::Div {
         .items_center()
         .gap_x(px(5.))
         .gap_y(px(2.))
-        .text_size(px(11.5))
+        .text_size(crate::ui::font(11.5))
         .line_height(relative(1.4))
         .text_color(t.faint)
         .child(ui::kbd(&t, "↵"))

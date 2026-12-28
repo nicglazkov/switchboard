@@ -275,7 +275,7 @@ impl BoardView {
         });
         div()
             .flex_none()
-            .h(px(48.))
+            .h(ui::font(48.))
             .pl(px(20.))
             .pr(px(10.))
             .flex()
@@ -330,8 +330,8 @@ impl BoardView {
                 div()
                     .min_w_0()
                     .flex_shrink(1.)
-                    .text_size(px(18.))
-                    .line_height(px(TITLE))
+                    .text_size(crate::ui::font(18.))
+                    .line_height(crate::ui::font(TITLE))
                     .font_weight(FontWeight::BOLD)
                     .text_color(t.ink)
                     .child(topic.to_string()),
@@ -345,7 +345,7 @@ impl BoardView {
         let label = c.app.snap.label_of(machine).unwrap_or_else(|| label.to_string());
         let label = if offline { format!("{label} (offline)") } else { label };
         let ago = fmt::ago(active, c.now);
-        div().mt(px(6.)).text_size(px(12.)).line_height(relative(1.5)).child(ui::mixed(&[
+        div().mt(px(6.)).text_size(crate::ui::font(12.)).line_height(relative(1.5)).child(ui::mixed(&[
             (&label, UI, t.dim),
             (" / ", UI, t.faint),
             (folder, NUM, t.ink2),
@@ -370,7 +370,7 @@ impl BoardView {
                 div()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(13.))
+                    .text_size(crate::ui::font(13.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(lc)
                     .child(state_text(s, &live, now)),
@@ -447,7 +447,7 @@ impl BoardView {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .text_size(px(12.5))
+                    .text_size(crate::ui::font(12.5))
                     .text_color(t.dim)
                     .children(s.acp().map(|a| div().flex_none().mr(px(6.)).child(a.name())))
                     .child(ui::icon("folder", 13., t.faint).flex_none())
@@ -465,7 +465,7 @@ impl BoardView {
                             .id("ins-sent-from")
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(12.5))
+                            .text_size(crate::ui::font(12.5))
                             .text_color(t.dim)
                             .child(ui::line(x.from_line()))
                             .when_some(fk, |d, fk| {
@@ -483,7 +483,7 @@ impl BoardView {
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .text_size(px(12.5))
+                        .text_size(crate::ui::font(12.5))
                         .text_color(t.dim)
                         .child(ui::icon("for", 12., t.faint))
                         .child(ui::wrap(line).flex_1()),
@@ -506,7 +506,7 @@ impl BoardView {
                     .gap(px(6.))
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(crate::ui::font(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.ink)
                             .child("Blocked sub-chats"),
@@ -521,11 +521,11 @@ impl BoardView {
                             .items_center()
                             .justify_between()
                             .gap(px(8.))
-                            .child(ui::wrap(label).flex_1().text_size(px(12.)).text_color(t.dim))
+                            .child(ui::wrap(label).flex_1().text_size(crate::ui::font(12.)).text_color(t.dim))
                             .child(
                                 ui::line_btn(&t, SharedString::from(format!("sub-undec-{i}")), 24.)
                                     .px(px(8.))
-                                    .text_size(px(11.5))
+                                    .text_size(crate::ui::font(11.5))
                                     .child("Take back")
                                     .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         let core = this.app.read(cx).core.clone();
@@ -567,21 +567,21 @@ impl BoardView {
                     .gap(px(6.))
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(crate::ui::font(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.ink)
                             .child("Couldn't sign in after the switch"),
                     )
                     .child(
                         ui::wrap("This chat couldn't sign in, so it couldn't answer. The original chat still works.")
-                            .text_size(px(12.))
+                            .text_size(crate::ui::font(12.))
                             .text_color(t.ink2),
                     )
                     .child(
                         div().flex().child(
                             ui::line_btn(&t, SharedString::from(format!("handover-orig-{}", s.sid)), 26.)
                                 .px(px(10.))
-                                .text_size(px(12.))
+                                .text_size(crate::ui::font(12.))
                                 .child("Open original chat")
                                 .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     cx.stop_propagation();
@@ -595,7 +595,7 @@ impl BoardView {
                 d.child(
                     ui::wrap(state_sentence(s, &live, now))
                         .mt(px(8.))
-                        .text_size(px(13.))
+                        .text_size(crate::ui::font(13.))
                         .line_height(relative(1.5))
                         .text_color(t.ink2),
                 )
@@ -613,12 +613,24 @@ impl BoardView {
                     .flex()
                     .flex_col()
                     .gap(px(3.))
-                    .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.dim).child(label))
+                    .child(
+                        div()
+                            .text_size(crate::ui::font(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.dim)
+                            .child(label),
+                    )
                     .when(!text.is_empty(), |d| {
                         d.child(if command {
-                            ui::wrap(text).font_family(crate::theme::NUM).text_size(px(12.)).text_color(t.ink2)
+                            ui::wrap(text)
+                                .font_family(crate::theme::NUM)
+                                .text_size(crate::ui::font(12.))
+                                .text_color(t.ink2)
                         } else {
-                            ui::wrap(text).text_size(px(13.)).line_height(relative(1.45)).text_color(t.ink2)
+                            ui::wrap(text)
+                                .text_size(crate::ui::font(13.))
+                                .line_height(relative(1.45))
+                                .text_color(t.ink2)
                         })
                     })
             }))
@@ -676,7 +688,7 @@ impl BoardView {
                     .flex()
                     .flex_col()
                     .gap(px(10.))
-                    .child(ui::wrap(why).text_size(px(13.)).line_height(relative(1.45)).text_color(t.ink2))
+                    .child(ui::wrap(why).text_size(crate::ui::font(13.)).line_height(relative(1.45)).text_color(t.ink2))
                     .child(div().flex().child(
                         ui::primary_btn(&t, "ch-chat", 34.).px(px(14.)).child("Open chat").on_click(
                             cx.listener(move |this, _: &ClickEvent, _, cx| this.open_terminal(k.clone(), false, cx)),
@@ -692,7 +704,7 @@ impl BoardView {
                         "{} is offline. Reconnect it to see how you can continue this chat.",
                         s.machine_label
                     ))
-                    .text_size(px(13.))
+                    .text_size(crate::ui::font(13.))
                     .text_color(t.dim),
                 ),
             )
@@ -707,7 +719,12 @@ impl BoardView {
                     .flex()
                     .flex_col()
                     .gap(px(10.))
-                    .child(ui::wrap(g.why.clone()).text_size(px(13.)).line_height(relative(1.45)).text_color(t.ink2))
+                    .child(
+                        ui::wrap(g.why.clone())
+                            .text_size(crate::ui::font(13.))
+                            .line_height(relative(1.45))
+                            .text_color(t.ink2),
+                    )
                     .child(
                         div().flex().child(
                             ui::primary_btn(&t, "ch-term", 34.)
@@ -825,28 +842,39 @@ impl BoardView {
                         .items_center()
                         .gap(px(7.))
                         .child(ui::icon(ic, 15., if sug { t.accent } else { t.dim }))
-                        .child(ui::wrap(h).flex_1().text_size(px(13.5)).font_weight(FontWeight::BOLD).text_color(t.ink))
+                        .child(
+                            ui::wrap(h)
+                                .flex_1()
+                                .text_size(crate::ui::font(13.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(t.ink),
+                        )
                         .when(sug, |d| {
                             d.child(
                                 div()
                                     .flex_none()
                                     .px(px(7.))
-                                    .h(px(18.))
+                                    .h(crate::ui::font(18.))
                                     .flex()
                                     .items_center()
                                     .rounded_full()
                                     .bg(t.accent)
-                                    .text_size(px(10.5))
+                                    .text_size(crate::ui::font(10.5))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(t.on_accent)
                                     .child("Suggested"),
                             )
                         }),
                 )
-                .child(ui::wrap(what).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.dim))
+                .child(ui::wrap(what).text_size(crate::ui::font(12.5)).line_height(relative(1.45)).text_color(t.dim))
                 // (Codex chats have no cost model here: what the next message re-reads, and no meter to compare)
                 .when(codex, |d| {
-                    d.child(ui::wrap(cost.clone()).text_size(px(12.)).line_height(relative(1.45)).text_color(t.ink2))
+                    d.child(
+                        ui::wrap(cost.clone())
+                            .text_size(crate::ui::font(12.))
+                            .line_height(relative(1.45))
+                            .text_color(t.ink2),
+                    )
                 })
                 .when(!codex, |d| {
                     d.child(
@@ -862,13 +890,18 @@ impl BoardView {
                                     .overflow_hidden()
                                     .child(div().h_full().w(relative(w)).rounded_full().bg(bar_c)),
                             )
-                            .child(ui::wrap(cost).text_size(px(12.)).line_height(relative(1.45)).text_color(t.ink2)),
+                            .child(
+                                ui::wrap(cost)
+                                    .text_size(crate::ui::font(12.))
+                                    .line_height(relative(1.45))
+                                    .text_color(t.ink2),
+                            ),
                     )
                 })
                 .child({
                     let b = if sug { ui::primary_btn(&t, id, 32.) } else { ui::line_btn(&t, id, 32.) };
                     b.justify_center()
-                        .text_size(px(13.))
+                        .text_size(crate::ui::font(13.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(ui::icon(ic, 14., if sug { t.on_accent } else { t.dim }))
                         .child(btn)
@@ -903,12 +936,14 @@ impl BoardView {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(div().min_w_0().text_size(px(13.)).line_height(relative(1.45)).text_color(t.ink2).child(
-                ui::runs_text(
-                    &[TextRun { text: head, bold: true }, TextRun { text: format!(" {why}"), bold: false }],
-                    t.ink,
+            .child(
+                div().min_w_0().text_size(crate::ui::font(13.)).line_height(relative(1.45)).text_color(t.ink2).child(
+                    ui::runs_text(
+                        &[TextRun { text: head, bold: true }, TextRun { text: format!(" {why}"), bold: false }],
+                        t.ink,
+                    ),
                 ),
-            ))
+            )
             .child(opt(
                 "ch-resume",
                 Pick::Resume,
@@ -949,7 +984,7 @@ impl BoardView {
                             .items_center()
                             .gap(px(5.))
                             .cursor_pointer()
-                            .text_size(px(12.))
+                            .text_size(crate::ui::font(12.))
                             .text_color(t.dim)
                             .hover(|s| s.opacity(0.8))
                             .child(ui::icon(if how_open { "down" } else { "chev" }, 12., t.dim))
@@ -960,13 +995,15 @@ impl BoardView {
                             })),
                     )
                     .when(how_open, |d| {
-                        d.child(ui::wrap(how).text_size(px(12.)).line_height(relative(1.5)).text_color(t.dim))
+                        d.child(
+                            ui::wrap(how).text_size(crate::ui::font(12.)).line_height(relative(1.5)).text_color(t.dim),
+                        )
                     })
             }))
             .when(!codex, |d| {
                 d.child(
                     ui::wrap("Once the new chat is ready, Switchboard offers to open its terminal.")
-                        .text_size(px(12.))
+                        .text_size(crate::ui::font(12.))
                         .text_color(t.faint),
                 )
             })
@@ -985,11 +1022,13 @@ impl BoardView {
             .flex()
             .flex_col()
             .gap(px(6.))
-            .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.dim).child(if agy {
-                "Open it"
-            } else {
-                "Open its terminal"
-            }))
+            .child(
+                div()
+                    .text_size(crate::ui::font(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.dim)
+                    .child(if agy { "Open it" } else { "Open its terminal" }),
+            )
             .child(div().w_full().min_w_0().flex().flex_wrap().gap(px(6.)).children(
                 [Place::Tab, Place::Window, Place::Float].into_iter().map(|p| {
                     let k = s.key.clone();
@@ -1003,7 +1042,7 @@ impl BoardView {
                         .min_w(px(104.))
                         .px(px(8.))
                         .justify_center()
-                        .text_size(px(12.5))
+                        .text_size(crate::ui::font(12.5))
                         .child(ui::icon(p.icon(), 13., t.dim))
                         .child(label)
                         .tooltip(ui::tip_text(p.keys()))
@@ -1036,11 +1075,16 @@ impl BoardView {
                 .flex()
                 .flex_col()
                 .gap(px(3.))
-                .child(div().text_size(px(11.5)).text_color(t.faint).child(k.to_string()))
+                .child(div().text_size(crate::ui::font(11.5)).text_color(t.faint).child(k.to_string()))
                 .child(v)
         };
         let txt = |v: String| {
-            div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink).child(v).into_any_element()
+            div()
+                .text_size(crate::ui::font(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.ink)
+                .child(v)
+                .into_any_element()
         };
         let frac = s.ctx_frac() as f32;
         let tone = if s.over() {
@@ -1054,11 +1098,13 @@ impl BoardView {
             .flex()
             .flex_col()
             .gap(px(5.))
-            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink).child(if s.ctx > 0 {
-                s.ctx_of_limit()
-            } else {
-                "None yet".into()
-            }))
+            .child(
+                div()
+                    .text_size(crate::ui::font(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.ink)
+                    .child(if s.ctx > 0 { s.ctx_of_limit() } else { "None yet".into() }),
+            )
             .child(
                 div()
                     .relative()
@@ -1129,7 +1175,7 @@ impl BoardView {
                     .child(
                         div()
                             .flex_1()
-                            .text_size(px(12.))
+                            .text_size(crate::ui::font(12.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.dim)
                             .child("Flags"),
@@ -1138,9 +1184,9 @@ impl BoardView {
                     .when(!s.is_codex(), |d| {
                         d.child(
                             ui::ghost(&t, "ins-flags", Some("Change"), Some("flag"))
-                                .h(px(26.))
+                                .h(crate::ui::font(26.))
                                 .px(px(8.))
-                                .text_size(px(12.5))
+                                .text_size(crate::ui::font(12.5))
                                 .on_click(
                                     c.cx.listener(move |this, _: &ClickEvent, _, cx| this.open_flags(k.clone(), cx)),
                                 ),
@@ -1191,6 +1237,21 @@ impl BoardView {
         let machine_for_btn = s.machine.clone();
         let sid = s.sid.clone();
         let label = s.machine_label.clone();
+        let saving = c.app.snap.failover.reply_saves.contains(&s.key);
+        let save_target = (machine.clone(), sid.clone());
+        let fork = c.app.snap.failover.forks.iter().find(|f| {
+            (f.orig_machine == s.machine && f.orig_sid == s.sid) || (f.dst_machine == s.machine && f.dst_sid == s.sid)
+        });
+        let release_target = save_target.clone();
+        let save_status = if c.app.snap.failover.large_saves.contains(&s.key) {
+            "Changes or commit history are too large to save. The previous save is unchanged."
+        } else if c.app.snap.failover.pending_saves.contains(&s.key) {
+            "Latest save unconfirmed. Check the project."
+        } else if c.app.snap.failover.checkpoint_for(&s.key).is_some() {
+            "A saved copy is available."
+        } else {
+            "No confirmed save yet."
+        };
         let next = !safe;
         let status = if machine_on {
             format!("Sleep handover on {label}: on.")
@@ -1204,6 +1265,23 @@ impl BoardView {
                 .flex_col()
                 .gap(px(8.))
                 .child(
+                    div().flex().justify_between().child("Save after replies").child(
+                        ui::switch(&t, SharedString::from(format!("ins-save-{}", s.sid)), saving, false)
+                            .aria_label("Save after replies")
+                            .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                let (m, id) = save_target.clone();
+                                this.app.update(cx, |st, cx| {
+                                    st.call(cx, move |core| core.failover_saves(&m, &id, !saving), |st, res, cx| {
+                                        if let Err(e) = res {
+                                            st.toast("Couldn’t confirm reply saves", Some(e.to_string()), true, cx);
+                                        }
+                                        st.refresh_in(std::time::Duration::from_millis(200), cx);
+                                    });
+                                });
+                            })),
+                    ),
+                )
+                .child(
                     div()
                         .flex()
                         .items_center()
@@ -1211,7 +1289,7 @@ impl BoardView {
                         .gap(px(8.))
                         .child(
                             div()
-                                .text_size(px(12.))
+                                .text_size(crate::ui::font(12.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.dim)
                                 .child("Safe to repeat"),
@@ -1227,9 +1305,44 @@ impl BoardView {
                                 })),
                         ),
                 )
+                .when_some(fork, |d, f| {
+                    d.when(f.state != "resolved", |d| d.child(ui::wrap(f.warning.clone()).text_size(crate::ui::font(12.))))
+                        .when(f.state == "resolved" && f.push_blocked_orig != f.push_blocked_dst, |d| {
+                            let id = f.id.clone();
+                            let (side, label) = if f.push_blocked_orig {
+                                ("original", &f.orig_label)
+                            } else {
+                                ("moved", &f.dst_label)
+                            };
+                            d.child(ui::line_btn(&t, "ins-switch-push", 28.)
+                                .aria_label(format!("Switch pushes to {label}"))
+                                .child(format!("Switch pushes to {label}"))
+                                .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    let id = id.clone();
+                                    this.change_copy(format!("resolve:{id}"), cx, move |core| {
+                                        core.failover_resolve_primary(&id, "keep_both", Some(side))
+                                    });
+                                })))
+                        })
+                        .child(ui::line_btn(&t, "ins-release", 28.).aria_label("Release push guard").child("Release push guard").on_click(
+                            c.cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                let (m, id) = release_target.clone();
+                                this.app.update(cx, |st, cx| {
+                                    st.call(cx, move |core| core.release_push_guard(&m, &id), |st, res, cx| {
+                                        if let Err(e) = res {
+                                            st.toast("Couldn’t confirm release", Some(e.to_string()), true, cx);
+                                        } else {
+                                            st.toast("Release requested", None, false, cx);
+                                        }
+                                    });
+                                });
+                            }),
+                        ))
+                })
+                .when(saving, |d| d.child(ui::wrap(save_status).text_size(crate::ui::font(12.)).text_color(t.dim)))
                 .child(
-                    ui::wrap("A step may run twice if this computer sleeps and the chat carries on elsewhere.")
-                        .text_size(px(12.))
+                    ui::wrap("Saving never pauses pushes. After a move, direct pushes can still go through until the original reconnects and its guard is active. A custom Git hook or outside deployment tool can bypass the pause.")
+                        .text_size(crate::ui::font(12.))
                         .line_height(relative(1.45))
                         .text_color(t.faint),
                 )
@@ -1240,7 +1353,7 @@ impl BoardView {
                         .items_center()
                         .justify_between()
                         .gap(px(8.))
-                        .child(div().text_size(px(12.)).text_color(t.dim).child(status))
+                        .child(div().text_size(crate::ui::font(12.)).text_color(t.dim).child(status))
                         .child(
                             ui::ghost(
                                 &t,
@@ -1248,8 +1361,8 @@ impl BoardView {
                                 Some("Computer settings"),
                                 None,
                             )
-                            .h(px(24.))
-                            .text_size(px(12.))
+                            .h(crate::ui::font(24.))
+                            .text_size(crate::ui::font(12.))
                             .on_click(move |_: &ClickEvent, _, cx| {
                                 crate::settings::open_machine(machine_for_btn.clone(), cx);
                             }),
@@ -1265,17 +1378,26 @@ impl BoardView {
         let on = s.flags.computer;
         let why = crate::flagsui::computer_use_blocker(c.app.snap.machine(&s.machine));
         let working = c.app.busy.contains(&format!("{}:relaunch", s.key));
-        let head = div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.dim).child("Computer use");
-        let line = |text: String| ui::wrap(text).text_size(px(12.)).line_height(relative(1.45)).text_color(t.faint);
+        let head = div()
+            .text_size(crate::ui::font(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(t.dim)
+            .child("Computer use");
+        let line = |text: String| {
+            ui::wrap(text).text_size(crate::ui::font(12.)).line_height(relative(1.45)).text_color(t.faint)
+        };
         let card = div().mt(px(16.)).flex().flex_col().gap(px(8.)).child(head);
         if let Some(why) = why.filter(|_| !on) {
             return card.child(line(why)).into_any_element();
         }
         let k = s.key.clone();
         let btn = if on {
-            ui::line_btn(&t, "ins-computer", 30.).px(px(12.)).text_size(px(12.5)).child(ui::icon("desktop", 13., t.dim))
+            ui::line_btn(&t, "ins-computer", 30.)
+                .px(px(12.))
+                .text_size(crate::ui::font(12.5))
+                .child(ui::icon("desktop", 13., t.dim))
         } else {
-            ui::primary_btn(&t, "ins-computer", 30.).px(px(12.)).text_size(px(12.5)).child(ui::icon(
+            ui::primary_btn(&t, "ins-computer", 30.).px(px(12.)).text_size(crate::ui::font(12.5)).child(ui::icon(
                 "desktop",
                 13.,
                 t.on_accent,
@@ -1318,7 +1440,9 @@ impl BoardView {
                  Recording."
             )
         }))
-        .children(note.map(|n| ui::wrap(n).text_size(px(12.)).line_height(relative(1.45)).text_color(t.need)))
+        .children(
+            note.map(|n| ui::wrap(n).text_size(crate::ui::font(12.)).line_height(relative(1.45)).text_color(t.need)),
+        )
         .child(div().flex().child(btn))
         .into_any_element()
     }
@@ -1341,17 +1465,21 @@ impl BoardView {
             Some(w) => format!("Tools: {w}"),
             None => "Tools".to_string(),
         };
-        let mut head = div()
-            .flex()
-            .items_center()
-            .child(div().flex_1().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.dim).child(title));
+        let mut head = div().flex().items_center().child(
+            div()
+                .flex_1()
+                .text_size(crate::ui::font(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.dim)
+                .child(title),
+        );
         if lib.is_some() && pick.is_none() {
             let (k, cur) = (key.clone(), cur.clone());
             head = head.child(
                 ui::ghost(&t, "ins-tools", Some(if busy { "Attaching" } else { "Attach tool..." }), Some("cube"))
-                    .h(px(26.))
+                    .h(crate::ui::font(26.))
                     .px(px(8.))
-                    .text_size(px(12.5))
+                    .text_size(crate::ui::font(12.5))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.tools_pick =
                             Some(ToolsPick { key: k.clone(), sel: cur.clone(), confirm: false, cmd: None });
@@ -1361,7 +1489,7 @@ impl BoardView {
         }
         let chips = if s.tools.is_empty() {
             div()
-                .text_size(px(12.5))
+                .text_size(crate::ui::font(12.5))
                 .text_color(t.faint)
                 .child("None. Tools that are on for every new chat get added when it starts.")
                 .into_any_element()
@@ -1384,12 +1512,14 @@ impl BoardView {
         let t = c.t;
         let cx = c.cx;
         let close = |id: &'static str, label: &'static str| {
-            ui::ghost(&t, id, Some(label), None).h(px(30.)).px(px(10.)).text_size(px(12.5)).on_click(cx.listener(
-                |this, _: &ClickEvent, _, cx| {
+            ui::ghost(&t, id, Some(label), None)
+                .h(crate::ui::font(30.))
+                .px(px(10.))
+                .text_size(crate::ui::font(12.5))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.tools_pick = None;
                     cx.notify();
-                },
-            ))
+                }))
         };
         let card = div()
             .p(px(12.))
@@ -1404,7 +1534,12 @@ impl BoardView {
         if let Some((cmd, err)) = &p.cmd {
             let c2 = cmd.clone();
             return card
-                .child(ui::wrap(err.clone()).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.ink2))
+                .child(
+                    ui::wrap(err.clone())
+                        .text_size(crate::ui::font(12.5))
+                        .line_height(relative(1.45))
+                        .text_color(t.ink2),
+                )
                 .child(
                     div()
                         .px(px(10.))
@@ -1413,7 +1548,9 @@ impl BoardView {
                         .bg(t.panel)
                         .border_1()
                         .border_color(t.line2)
-                        .child(ui::wrap(cmd.clone()).font_family(NUM).text_size(px(12.)).text_color(t.ink)),
+                        .child(
+                            ui::wrap(cmd.clone()).font_family(NUM).text_size(crate::ui::font(12.)).text_color(t.ink),
+                        ),
                 )
                 .child(div().flex().justify_end().gap(px(6.)).child(close("ins-tools-done", "Done")).child(
                     ui::line_btn(&t, "ins-tools-copy", 30.).child(ui::icon("copy", 13., t.dim)).child("Copy").on_click(
@@ -1449,7 +1586,7 @@ impl BoardView {
         if lib.tools.is_empty() {
             chips = chips.child(
                 div()
-                    .text_size(px(12.5))
+                    .text_size(crate::ui::font(12.5))
                     .text_color(t.faint)
                     .child("Your Library is empty. Open Settings > Library to add a tool."),
             );
@@ -1478,7 +1615,7 @@ impl BoardView {
                         .child(
                             ui::wrap("Attaching restarts this chat, and it re-reads its whole context.")
                                 .flex_1()
-                                .text_size(px(12.5))
+                                .text_size(crate::ui::font(12.5))
                                 .line_height(relative(1.4))
                                 .text_color(t.ink),
                         ),
@@ -1487,7 +1624,7 @@ impl BoardView {
                     div().flex().justify_end().gap(px(6.)).child(close("ins-tools-x", "Cancel")).child(
                         ui::primary_btn(&t, "ins-tools-restart", 30.)
                             .px(px(12.))
-                            .text_size(px(12.5))
+                            .text_size(crate::ui::font(12.5))
                             .child(ui::icon("relaunch", 13., t.on_accent))
                             .child("Restart and attach")
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1506,14 +1643,14 @@ impl BoardView {
                     } else {
                         "It loads them the next time it starts."
                     })
-                    .text_size(px(12.))
+                    .text_size(crate::ui::font(12.))
                     .text_color(t.faint),
                 )
                 .child(
                     div().flex().justify_end().gap(px(6.)).child(close("ins-tools-x", "Cancel")).child(
                         ui::primary_btn(&t, "ins-tools-go", 30.)
                             .px(px(12.))
-                            .text_size(px(12.5))
+                            .text_size(crate::ui::font(12.5))
                             .when(!changed, |d| d.opacity(0.5))
                             .child("Attach")
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1554,7 +1691,7 @@ impl BoardView {
             keys = keys.child(
                 ui::seg_btn(&t, SharedString::from(format!("ins-chrome-{}", m.name)), on, false)
                     .h_auto()
-                    .min_h(px(24.))
+                    .min_h(crate::ui::font(24.))
                     .py(px(3.))
                     .rounded(px(ui::R_CTRL))
                     .border_1()
@@ -1575,8 +1712,8 @@ impl BoardView {
                 .flex()
                 .flex_col()
                 .gap(px(8.))
-                .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.dim).child("Chrome computer"))
-                .child(div().text_size(px(12.)).text_color(t.faint).child("This chat only. Start fresh and Continue keep it."))
+                .child(div().text_size(crate::ui::font(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.dim).child("Chrome computer"))
+                .child(div().text_size(crate::ui::font(12.)).text_color(t.faint).child("This chat only. Start fresh and Continue keep it."))
                 .when(s.chrome_missing, |d| {
                     d.child(
                         div()
@@ -1584,7 +1721,7 @@ impl BoardView {
                             .items_start()
                             .gap(px(6.))
                             .child(ui::icon("warn", 13., t.need).mt(px(2.)))
-                            .child(ui::wrap("Claude in Chrome isn't connected. Claude Code started this chat without it, so it can't use your browser. Start it in a terminal with claude --chrome to connect it.").flex_1().text_size(px(12.)).line_height(relative(1.45)).text_color(t.ink2)),
+                            .child(ui::wrap("Claude in Chrome isn't connected. Claude Code started this chat without it, so it can't use your browser. Start it in a terminal with claude --chrome to connect it.").flex_1().text_size(crate::ui::font(12.)).line_height(relative(1.45)).text_color(t.ink2)),
                     )
                 })
                 .child(keys)
@@ -1600,7 +1737,7 @@ impl BoardView {
         let mrow = |id: String, ic: &'static str, title: &'static str, sub: String| {
             div()
                 .id(SharedString::from(id))
-                .min_h(px(46.))
+                .min_h(ui::font(46.))
                 .px(px(10.))
                 .py(px(6.))
                 .flex()
@@ -1618,9 +1755,13 @@ impl BoardView {
                         .flex_col()
                         .gap(px(1.))
                         .child(
-                            div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink).child(title),
+                            div()
+                                .text_size(crate::ui::font(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.ink)
+                                .child(title),
                         )
-                        .child(ui::wrap(sub).text_size(px(12.)).text_color(t.faint)),
+                        .child(ui::wrap(sub).text_size(crate::ui::font(12.)).text_color(t.faint)),
                 )
         };
         let (k1, k2) = (s.key.clone(), s.key.clone());
@@ -1692,7 +1833,7 @@ impl BoardView {
             let k3 = s.key.clone();
             more = more.child(
                 div()
-                    .min_h(px(46.))
+                    .min_h(ui::font(46.))
                     .px(px(10.))
                     .py(px(6.))
                     .flex()
@@ -1708,12 +1849,12 @@ impl BoardView {
                             .gap(px(1.))
                             .child(
                                 div()
-                                    .text_size(px(13.))
+                                    .text_size(crate::ui::font(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.ink)
                                     .child("Stop it"),
                             )
-                            .child(ui::wrap(frees).text_size(px(12.)).text_color(t.faint)),
+                            .child(ui::wrap(frees).text_size(crate::ui::font(12.)).text_color(t.faint)),
                     )
                     .child(self.stop_btn(c, format!("ins-{}", s.key), "Stop", move |this, cx| {
                         let k = k3.clone();
@@ -1764,7 +1905,7 @@ impl BoardView {
             .child(
                 div()
                     .mt(px(12.))
-                    .text_size(px(13.))
+                    .text_size(crate::ui::font(13.))
                     .line_height(relative(1.55))
                     .text_color(t.ink2)
                     .child(ui::runs_text(&runs, t.ink)),
@@ -1816,10 +1957,10 @@ impl BoardView {
         }
         list.child(
             div()
-                .min_h(px(34.))
+                .min_h(crate::ui::font(34.))
                 .mt(px(6.))
                 .px(px(9.))
-                .text_size(px(12.))
+                .text_size(crate::ui::font(12.))
                 .line_height(relative(1.4))
                 .text_color(t.faint)
                 .child(hint),
@@ -1865,14 +2006,14 @@ impl BoardView {
             let hover = t.hover;
             div()
                 .id(el_id)
-                .h(px(30.))
+                .h(crate::ui::font(30.))
                 .pl(px(9.))
                 .pr(px(6.))
                 .flex()
                 .items_center()
                 .gap(px(10.))
                 .rounded(px(ui::R_ITEM))
-                .text_size(px(13.))
+                .text_size(crate::ui::font(13.))
                 .text_color(ink)
                 .when(open_cont, |d| d.bg(t.press))
                 .when(!a.disabled, |d| d.cursor_pointer().hover(move |s| s.bg(hover)))
@@ -1918,7 +2059,12 @@ impl BoardView {
             .child(ui::lbl("Continue on", t.label).px(px(8.)).pt(px(2.)).pb(px(6.)));
         if others.is_empty() {
             menu = menu.child(
-                div().px(px(8.)).pb(px(2.)).text_size(px(12.)).text_color(t.dim).child("No other computer is online."),
+                div()
+                    .px(px(8.))
+                    .pb(px(2.))
+                    .text_size(crate::ui::font(12.))
+                    .text_color(t.dim)
+                    .child("No other computer is online."),
             );
         }
         for m in others {
@@ -1927,7 +2073,7 @@ impl BoardView {
                 ui::focusable_flat(div().id(SharedString::from(format!("cont-{key}-{}", m.name))), &t)
                     .role(gpui::Role::Button)
                     .aria_label(format!("Continue on {}", m.label))
-                    .min_h(px(30.))
+                    .min_h(crate::ui::font(30.))
                     .py(px(5.))
                     .px(px(8.))
                     .flex()
@@ -1935,7 +2081,7 @@ impl BoardView {
                     .gap(px(10.))
                     .rounded(px(ui::R_ITEM))
                     .cursor_pointer()
-                    .text_size(px(13.))
+                    .text_size(crate::ui::font(13.))
                     .text_color(t.ink)
                     .hover(move |st| st.bg(press))
                     .active(|d| d.opacity(0.8))
@@ -1953,7 +2099,7 @@ impl BoardView {
             div()
                 .px(px(8.))
                 .pt(px(6.))
-                .text_size(px(12.))
+                .text_size(crate::ui::font(12.))
                 .line_height(relative(1.4))
                 .text_color(t.dim)
                 .child(format!("Writes a handoff on {}, then starts it there.", s.machine_label)),
@@ -1985,12 +2131,12 @@ impl BoardView {
         if earlier.is_empty() {
             list = list.child(match tv {
                 Some(v) if !v.loading && v.failed.is_some() => {
-                    div().py(px(6.)).text_size(px(12.)).text_color(t.faint).child(format!(
+                    div().py(px(6.)).text_size(crate::ui::font(12.)).text_color(t.faint).child(format!(
                         "Couldn't load the earlier chats. {} Reopen the chat details to try again.",
                         v.failed.clone().unwrap_or_default()
                     ))
                 }
-                _ => ui::loading(&t, "ins-hist-load", "Loading the thread").py(px(6.)).text_size(px(12.)),
+                _ => ui::loading(&t, "ins-hist-load", "Loading the thread").py(px(6.)).text_size(crate::ui::font(12.)),
             });
         }
         for i in earlier {
@@ -2010,7 +2156,7 @@ impl BoardView {
                         .child(ui::icon("history", 13., t.label))
                         .child(ui::lbl("History", t.label)),
                 )
-                .child(div().mt(px(8.)).text_size(px(13.)).text_color(t.ink2).child(sum))
+                .child(div().mt(px(8.)).text_size(crate::ui::font(13.)).text_color(t.ink2).child(sum))
                 .child(list)
                 .into_any_element(),
         )
@@ -2068,7 +2214,7 @@ impl BoardView {
                     .w(px(92.))
                     .pt(px(1.))
                     .font_family(NUM)
-                    .text_size(px(11.5))
+                    .text_size(crate::ui::font(11.5))
                     .text_color(t.dim)
                     .child(when),
             )
@@ -2088,13 +2234,15 @@ impl BoardView {
                             .child(
                                 ui::wrap(topic)
                                     .flex_shrink(1.)
-                                    .text_size(px(12.5))
+                                    .text_size(crate::ui::font(12.5))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(t.ink),
                             )
                             .when_some(tag, |d, tg| d.child(ui::name_tag(&t, &tg, kind))),
                     )
-                    .child(div().text_size(px(11.5)).line_height(relative(1.4)).text_color(t.dim).child(sub)),
+                    .child(
+                        div().text_size(crate::ui::font(11.5)).line_height(relative(1.4)).text_color(t.dim).child(sub),
+                    ),
             )
             .when_some(action, |d, (go, go_icon)| {
                 d.child(
@@ -2104,7 +2252,7 @@ impl BoardView {
                         .flex()
                         .items_center()
                         .gap(px(3.))
-                        .text_size(px(12.))
+                        .text_size(crate::ui::font(12.))
                         .font_weight(FontWeight::BOLD)
                         .text_color(t.accent)
                         .child(go)
@@ -2165,7 +2313,7 @@ impl BoardView {
                         .py(px(1.))
                         .rounded(px(4.))
                         .bg(t.bg2)
-                        .text_size(px(10.5))
+                        .text_size(crate::ui::font(10.5))
                         .text_color(t.faint)
                         .child("Originals stay read-only"),
                 ),
@@ -2181,27 +2329,30 @@ impl BoardView {
             )));
 
         let body: AnyElement = match cur {
-            None => {
-                ui::wrap("Refresh to check project notes.").text_size(px(12.)).text_color(t.faint).into_any_element()
-            }
+            None => ui::wrap("Refresh to check project notes.")
+                .text_size(crate::ui::font(12.))
+                .text_color(t.faint)
+                .into_any_element(),
             Some((_, None)) => div()
-                .text_size(px(12.))
+                .text_size(crate::ui::font(12.))
                 .text_color(t.faint)
                 .child(format!("Checking notes for {project}…"))
                 .into_any_element(),
             Some((_, Some(Err(e)))) => div()
-                .text_size(px(12.))
+                .text_size(crate::ui::font(12.))
                 .text_color(t.bad)
                 .child(ui::wrap(format!("Couldn't check project notes: {e}")))
                 .into_any_element(),
             Some((_, Some(Ok(data)))) => {
                 let mut col = div().flex().flex_col().gap(px(8.));
                 if data.notes.is_empty() {
-                    col = col.child(div().text_size(px(12.)).text_color(t.dim).child(if data.incomplete() {
-                        format!("Couldn’t check all computers for {project} notes.")
-                    } else {
-                        format!("No notes found for {project}.")
-                    }));
+                    col = col.child(div().text_size(crate::ui::font(12.)).text_color(t.dim).child(
+                        if data.incomplete() {
+                            format!("Couldn’t check all computers for {project} notes.")
+                        } else {
+                            format!("No notes found for {project}.")
+                        },
+                    ));
                 } else {
                     for (index, note) in data.notes.iter().enumerate() {
                         let nk = format!("{index}-{}-{}-{}-{:?}", note.machine, note.agent, note.name, note.note_id);
@@ -2236,7 +2387,7 @@ impl BoardView {
                                     .child(
                                         ui::line(note.name.clone())
                                             .font_family(NUM)
-                                            .text_size(px(11.5))
+                                            .text_size(crate::ui::font(11.5))
                                             .text_color(t.ink),
                                     ),
                             );
@@ -2269,14 +2420,17 @@ impl BoardView {
                         }
                         if let Some(why) = &note.refused {
                             card = card.child(
-                                div().text_size(px(11.5)).text_color(t.bad).child(ui::wrap(format!("Hidden: {why}"))),
+                                div()
+                                    .text_size(crate::ui::font(11.5))
+                                    .text_color(t.bad)
+                                    .child(ui::wrap(format!("Hidden: {why}"))),
                             );
                         } else if let Some(txt) = preview
                             && !comparing
                         {
                             card = card.child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(crate::ui::font(12.))
                                     .line_height(relative(1.45))
                                     .text_color(t.ink2)
                                     .child(ui::wrap(txt)),
@@ -2288,7 +2442,7 @@ impl BoardView {
                                         .aria_label(if open { "Show less" } else { "Show more" })
                                         .aria_expanded(open)
                                         .cursor_pointer()
-                                        .text_size(px(11.5))
+                                        .text_size(crate::ui::font(11.5))
                                         .text_color(t.accent)
                                         .child(if open { "Show less" } else { "Show more" })
                                         .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2388,7 +2542,7 @@ impl BoardView {
                                                 .flex_col()
                                                 .gap(px(6.))
                                                 .child(ui::wrap(format!("{label} · {source}")).text_color(t.dim))
-                                                .child(ui::wrap(text.to_owned()).text_size(px(12.)))
+                                                .child(ui::wrap(text.to_owned()).text_size(crate::ui::font(12.)))
                                                 .child(review("Keep this", &format!("{i}-{side}"), body)),
                                         );
                                     }
@@ -2439,7 +2593,7 @@ impl BoardView {
                 for sk in data.offline.iter().chain(&data.unsupported) {
                     col = col.child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(crate::ui::font(11.5))
                             .text_color(t.faint)
                             .child(format!("Couldn't check {} ({}).", sk.label, sk.reason)),
                     );
@@ -2468,18 +2622,18 @@ impl BoardView {
 fn fact(c: &Ctx, k: &str, v: String, mono: bool) -> impl IntoElement {
     let t = c.t;
     div()
-        .h(px(30.))
+        .h(crate::ui::font(30.))
         .flex()
         .items_center()
         .justify_between()
         .gap(px(12.))
         .border_t_1()
         .border_color(t.rule)
-        .child(div().flex_none().text_size(px(12.)).text_color(t.dim).child(k.to_string()))
+        .child(div().flex_none().text_size(crate::ui::font(12.)).text_color(t.dim).child(k.to_string()))
         .child(
             ui::line(v)
                 .text_color(t.ink2)
-                .when(mono, |d| d.font_family(NUM).text_size(px(12.)))
-                .when(!mono, |d| d.text_size(px(12.5))),
+                .when(mono, |d| d.font_family(NUM).text_size(crate::ui::font(12.)))
+                .when(!mono, |d| d.text_size(crate::ui::font(12.5))),
         )
 }

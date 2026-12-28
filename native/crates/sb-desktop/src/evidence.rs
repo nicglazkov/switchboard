@@ -409,7 +409,7 @@ impl Render for Evidence {
             .p(px(20.))
             .bg(t.bg)
             .text_color(t.ink)
-            .text_size(px(14.))
+            .text_size(crate::ui::font(14.))
             .flex()
             .flex_col()
             .gap(px(12.));
@@ -514,8 +514,8 @@ impl Render for Evidence {
             .child(card().child("Show me")
                 .child(ui::wrap("Export the same view and theme as a PNG in the project root before and after editing. Preview reads that file only. Saving Before replaces both saved pictures. No agent receives them."))
                 .when(!draft, |d| d
-                    .child(div().h(px(34.)).p(px(6.)).bg(t.bg).child(gpui_base::Input::new(&self.source)))
-                    .child(div().h(px(34.)).p(px(6.)).bg(t.bg).child(gpui_base::Input::new(&self.description))))
+                    .child(div().h(crate::ui::font(34.)).p(px(6.)).bg(t.bg).child(gpui_base::Input::new(&self.source)))
+                    .child(div().h(crate::ui::font(34.)).p(px(6.)).bg(t.bg).child(gpui_base::Input::new(&self.description))))
                 .when(!draft && p.is_null(), |d| d.child(row()
                     .child(button("before","Preview Before")).child(button("after","Preview After"))
                     .when(!self.saved["before"].is_null() && !self.confirm_delete, |r| r.child(button("ask_delete","Delete saved pictures")))

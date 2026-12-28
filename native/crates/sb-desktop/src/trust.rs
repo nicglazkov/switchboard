@@ -134,7 +134,7 @@ pub fn card(
                     ui::wrap(w.title)
                         .flex_1()
                         .min_w_0()
-                        .text_size(px(15.))
+                        .text_size(crate::ui::font(15.))
                         .line_height(relative(1.35))
                         .font_weight(FontWeight::BOLD)
                         .text_color(t.ink),
@@ -149,11 +149,11 @@ pub fn card(
                 .border_1()
                 .border_color(t.line)
                 .font_family(NUM)
-                .text_size(px(12.))
+                .text_size(crate::ui::font(12.))
                 .text_color(t.ink2)
                 .child(ui::wrap(shown.to_string())),
         )
-        .child(lines(&w.body).text_size(px(12.5)).line_height(relative(1.5)).text_color(t.dim))
+        .child(lines(&w.body).text_size(crate::ui::font(12.5)).line_height(relative(1.5)).text_color(t.dim))
         .children(w.declined.map(|d| {
             div()
                 .px(px(10.))
@@ -164,7 +164,9 @@ pub fn card(
                 .items_start()
                 .gap(px(8.))
                 .child(div().pt(px(1.)).child(ui::icon("info", 13., warm)))
-                .child(ui::wrap(d).flex_1().text_size(px(12.)).line_height(relative(1.45)).text_color(t.ink2))
+                .child(
+                    ui::wrap(d).flex_1().text_size(crate::ui::font(12.)).line_height(relative(1.45)).text_color(t.ink2),
+                )
         }))
         .child(
             div()
@@ -176,14 +178,14 @@ pub fn card(
                 .child(
                     ui::line_btn(t, gpui::ElementId::from(format!("{id}-no")), 32.)
                         .px(px(14.))
-                        .text_size(px(13.))
+                        .text_size(crate::ui::font(13.))
                         .child("Not now")
                         .on_click(no),
                 )
                 .child(
                     ui::primary_btn(t, gpui::ElementId::from(format!("{id}-yes")), 32.)
                         .px(px(16.))
-                        .text_size(px(13.))
+                        .text_size(crate::ui::font(13.))
                         .child(w.yes)
                         .on_click(yes),
                 ),

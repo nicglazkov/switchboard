@@ -377,7 +377,7 @@ impl SaidView {
             .gap(px(10.))
             .rounded(px(ui::R_ITEM))
             .cursor_pointer()
-            .text_size(px(12.5))
+            .text_size(crate::ui::font(12.5))
             .line_height(relative(1.45))
             .when(on, |d| d.bg(t.sel))
             .when(!on, |d| d.hover(move |s| s.bg(hover)))
@@ -419,7 +419,7 @@ impl SaidView {
                     .child(
                         named(t, c)
                             .flex_1()
-                            .text_size(px(13.5))
+                            .text_size(crate::ui::font(13.5))
                             .line_height(relative(1.35))
                             .font_weight(FontWeight::MEDIUM),
                     )
@@ -427,8 +427,8 @@ impl SaidView {
                         div()
                             .flex_none()
                             .max_w(relative(0.45))
-                            .text_size(px(12.))
-                            .line_height(px(13.5 * 1.35))
+                            .text_size(crate::ui::font(12.))
+                            .line_height(crate::ui::font(13.5 * 1.35))
                             .text_color(t.faint)
                             .line_clamp(1)
                             .text_ellipsis()
@@ -436,7 +436,7 @@ impl SaidView {
                     ),
             )
             .children(c.hits.iter().enumerate().map(|(n, h)| self.hit(t, c, n, h, now, cx)))
-            .children(more.map(|m| div().pl(px(66.)).text_size(px(12.)).text_color(t.faint).child(m)))
+            .children(more.map(|m| div().pl(px(66.)).text_size(crate::ui::font(12.)).text_color(t.faint).child(m)))
     }
 
     fn runs(&self, c: &Chat, cx: &App) -> sb_core::accounts::Runs {
@@ -465,7 +465,7 @@ impl SaidView {
                 .flex()
                 .flex_col()
                 .gap(px(3.))
-                .text_size(px(12.5))
+                .text_size(crate::ui::font(12.5))
                 .line_height(relative(1.4))
                 .text_color(t.chip_ink)
                 .children(gaps.into_iter().map(ui::wrap))
@@ -502,13 +502,20 @@ impl SaidView {
                     .flex()
                     .flex_col()
                     .gap(px(2.))
-                    .child(named(t, &o.chat).text_size(px(14.5)).font_weight(FontWeight::BOLD))
-                    .child(div().text_size(px(12.)).text_color(t.dim).line_clamp(1).text_ellipsis().child(sub)),
+                    .child(named(t, &o.chat).text_size(crate::ui::font(14.5)).font_weight(FontWeight::BOLD))
+                    .child(
+                        div()
+                            .text_size(crate::ui::font(12.))
+                            .text_color(t.dim)
+                            .line_clamp(1)
+                            .text_ellipsis()
+                            .child(sub),
+                    ),
             )
             .child(
                 ui::line_btn(t, "said-term", 30.)
                     .px(px(12.))
-                    .text_size(px(12.5))
+                    .text_size(crate::ui::font(12.5))
                     .child(ui::icon("term", 13., t.dim))
                     .child("Open terminal")
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -555,7 +562,7 @@ impl SaidView {
                         .py(px(8.))
                         .rounded(px(ui::R_CARD))
                         .bg(t.sel)
-                        .text_size(px(13.5))
+                        .text_size(crate::ui::font(13.5))
                         .line_height(relative(1.5))
                         .child(text(s)),
                 ),
@@ -582,12 +589,12 @@ impl SaidView {
                             .flex_col()
                             .items_start()
                             .gap(px(4.))
-                            .child(div().text_size(px(11.5)).text_color(t.faint).child("Pasted"))
+                            .child(div().text_size(crate::ui::font(11.5)).text_color(t.faint).child("Pasted"))
                             .child(
                                 div()
                                     .w_full()
                                     .min_w_0()
-                                    .text_size(px(12.5))
+                                    .text_size(crate::ui::font(12.5))
                                     .line_height(relative(1.5))
                                     .text_color(t.ink2)
                                     .child(marked(t, text, marks)),
@@ -599,13 +606,13 @@ impl SaidView {
                     .flex_none()
                     .w_full()
                     .min_w_0()
-                    .text_size(px(13.5))
+                    .text_size(crate::ui::font(13.5))
                     .line_height(relative(1.55))
                     .child(text(s)),
                 Line::Note(s) | Line::Steps(s) => div()
                     .flex_none()
                     .w_full()
-                    .text_size(px(12.5))
+                    .text_size(crate::ui::font(12.5))
                     .text_color(t.dim)
                     .line_clamp(1)
                     .text_ellipsis()
@@ -619,7 +626,8 @@ impl SaidView {
             col = col.child(note(t, e.clone(), true));
         } else if o.going == Some(Way::Hit) && none {
             col = col.child(
-                ui::loading(t, "said-read", format!("Loading messages from {}", o.chat.label)).text_size(px(12.5)),
+                ui::loading(t, "said-read", format!("Loading messages from {}", o.chat.label))
+                    .text_size(crate::ui::font(12.5)),
             );
         }
         div()
@@ -666,24 +674,25 @@ fn when(t: &Theme, ts: Option<f64>, now: f64) -> Div {
         .flex()
         .justify_end()
         .font_family(NUM)
-        .text_size(px(11.5))
+        .text_size(crate::ui::font(11.5))
         .text_color(t.faint)
         .children(ts.map(|x| fmt::sago(x, now)))
 }
 
 fn note(t: &Theme, text: impl Into<SharedString>, bad: bool) -> Div {
-    ui::wrap(text).px(px(10.)).py(px(18.)).text_size(px(13.)).line_height(relative(1.45)).text_color(if bad {
-        t.bad
-    } else {
-        t.dim
-    })
+    ui::wrap(text)
+        .px(px(10.))
+        .py(px(18.))
+        .text_size(crate::ui::font(13.))
+        .line_height(relative(1.45))
+        .text_color(if bad { t.bad } else { t.dim })
 }
 
 /// Why a button's page didn't come. It stands at that button, which tries again.
 fn beside(t: &Theme, id: &'static str, text: &str) -> Div {
     ui::wrap(text.to_string())
         .debug_selector(move || format!("{id}-error"))
-        .text_size(px(12.5))
+        .text_size(crate::ui::font(12.5))
         .line_height(relative(1.45))
         .text_color(t.bad)
 }
@@ -718,7 +727,7 @@ impl Render for SaidView {
                 let line = if ix < this.found.chats.len() {
                     this.chat(&t, ix, AppState::now(), cx)
                 } else {
-                    let b = ui::line_btn(&t, "said-more", 30.).px(px(12.)).text_size(px(12.5));
+                    let b = ui::line_btn(&t, "said-more", 30.).px(px(12.)).text_size(crate::ui::font(12.5));
                     let error =
                         this.more_error.as_ref().map(|e| format!("Couldn't load more results. {e} Choose Try again."));
                     let label = match &error {

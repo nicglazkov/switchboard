@@ -1092,7 +1092,19 @@ impl Client {
 
     /// POST /api/shared_files/diff (#222)
     pub fn shared_file_diff(&self, id: &str, source: &str) -> Result<crate::shared_files::ApiSharedDiff, CoreError> {
-        let body = serde_json::json!({"id": id, "source": source});
+        self.shared_diff_for(id, source, None)
+    }
+
+    pub fn shared_diff_for(
+        &self,
+        id: &str,
+        source: &str,
+        target: Option<&str>,
+    ) -> Result<crate::shared_files::ApiSharedDiff, CoreError> {
+        let mut body = serde_json::json!({"id": id, "source": source});
+        if let Some(target) = target {
+            body["targets"] = serde_json::json!([target]);
+        }
         self.with_base(|base| {
             let raw = self.post_json(base, "/api/shared_files/diff", &body)?;
             serde_json::from_slice(&raw).map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))
@@ -1461,8 +1473,17 @@ impl Client {
 
     /// POST /api/later with {op, ...}: the list after the change.
     pub fn later_op(&self, body: &serde_json::Value) -> Result<Vec<crate::later::Item>, CoreError> {
+        self.later_receipt(body, None)
+    }
+
+    pub(crate) fn later_receipt(
+        &self,
+        body: &serde_json::Value,
+        id: Option<&str>,
+    ) -> Result<Vec<crate::later::Item>, CoreError> {
         self.with_base(|base| {
-            let out = self.post_json(base, "/api/later", body)?;
+            let (status, out) = self.post_raw_as(base, "/api/later", body, id)?;
+            check(status, &out)?;
             list_receipt::<crate::later::ApiDone>(&out, "items").map(|d| d.items)
         })
     }
@@ -1940,7 +1961,7 @@ impl Client {
             }) {
                 Ok(())
             } else {
-                Err(CoreError::Bad("Check Starts later before trying again.".into()))
+                Err(CoreError::Bad("Check Scheduled work on the board before trying again.".into()))
             }
         })
     }
@@ -2316,6 +2337,16 @@ impl Client {
         })
     }
 
+    pub fn prep_hint(&self, machine: &str, folder: &str) -> Option<String> {
+        let body = serde_json::json!({"op": "hint", "machine": machine, "folder": folder});
+        let reply = self.with_base(|base| self.post_json(base, "/api/prep", &body)).ok()?;
+        let value: serde_json::Value = serde_json::from_slice(&reply).ok()?;
+        if value["ok"] != true || value["machine"] != machine || value["folder"] != folder {
+            return None;
+        }
+        value["hint"].as_str().filter(|s| !s.is_empty()).map(str::to_owned)
+    }
+
     pub fn prep_run(
         &self,
         req: &crate::prep::PrepRunRequest,
@@ -2330,6 +2361,16 @@ impl Client {
 
     pub fn failover_set_machine(&self, machine: &str, enabled: bool) -> Result<(), CoreError> {
         let body = serde_json::json!({"op": "setting", "machine": machine, "enabled": enabled});
+        self.with_base(|base| self.post_json(base, "/api/failover", &body).map(|_| ()))
+    }
+
+    pub fn release_push_guard(&self, machine: &str, sid: &str) -> Result<(), CoreError> {
+        let body = serde_json::json!({"op":"release_guard", "machine":machine, "sid":sid});
+        self.with_base(|base| self.post_json(base, "/api/failover", &body).map(|_| ()))
+    }
+
+    pub fn failover_saves(&self, machine: &str, sid: &str, enabled: bool) -> Result<(), CoreError> {
+        let body = serde_json::json!({"op":"reply_saves", "machine":machine, "sid":sid, "enabled":enabled});
         self.with_base(|base| self.post_json(base, "/api/failover", &body).map(|_| ()))
     }
 
@@ -2368,8 +2409,9 @@ impl Client {
         primary: Option<&str>,
     ) -> Result<crate::failover::ForkSummary, CoreError> {
         let body = crate::failover::resolve_body(fork_id, choice, primary);
+        let id = crate::talk::new_id();
         self.with_base(|base| {
-            let (status, out) = self.post_raw_as(base, "/api/failover", &body, None)?;
+            let (status, out) = self.post_raw_as(base, "/api/failover", &body, Some(&id))?;
             check(status, &out)?;
             let r: crate::failover::ForkReply =
                 serde_json::from_slice(&out).map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))?;
@@ -2972,7 +3014,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let client = client_at(&format!("http://{}", listener.local_addr().unwrap()));
         let server = thread::spawn(move || {
-            for stream in listener.incoming().take(4) {
+            for stream in listener.incoming().take(6) {
                 let mut stream = stream.unwrap();
                 let mut reader = std::io::BufReader::new(&stream);
                 let headers: Vec<_> = reader
@@ -2986,12 +3028,16 @@ mod tests {
                 }
                 let expected = if headers[0].starts_with("post /api/prep ") {
                     "x-request-id: 0123456789abcdef0123456789abcdef"
+                } else if headers[0].starts_with("post /api/later ") {
+                    "x-request-id: 0123456789abcdef0000000000000000"
                 } else {
                     "x-request-id: fedcba9876543210fedcba9876543210"
                 };
                 assert!(headers.iter().any(|l| l == expected));
                 let reply = if headers[0].starts_with("post /api/prep ") {
                     r#"{"ok":true}"#
+                } else if headers[0].starts_with("post /api/later ") {
+                    r#"{"ok":true,"items":[]}"#
                 } else {
                     r#"{"ok":true,"schedules":[]}"#
                 };
@@ -3014,6 +3060,8 @@ mod tests {
         };
         for _ in 0..2 {
             assert!(client.prep_run(&req, "0123456789abcdef0123456789abcdef").unwrap().ok);
+            let retry = serde_json::json!({"op":"retry","id":"q-1"});
+            client.later_receipt(&retry, Some("0123456789abcdef0000000000000000")).unwrap();
             client.schedules_receipt(&serde_json::json!({"op":"create"}), "fedcba9876543210fedcba9876543210").unwrap();
         }
         server.join().unwrap();

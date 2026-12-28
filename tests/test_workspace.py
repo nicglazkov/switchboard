@@ -208,6 +208,129 @@ class WorkspaceSnapshotTests(unittest.TestCase):
                                        approved_commands=[s['command'] for s in plan['steps']]))
         self.assertEqual(res['need'], 'replan')
 
+    def test_reply_save_allows_push_and_only_moving_and_reconnecting_install_hooks(self):
+        src, dst, _ = self._make_pair('reply')
+        token = 'a' * 32
+        (src / 'keep.txt').write_text('updated')
+        (src / '.env').write_text('private')
+        have = self._rpc('ws_have', folder='reply-dst')['have']
+        (src / 'local.txt').write_text('only here')
+        _git(src, 'add', 'local.txt')
+        _git(src, 'commit', '-m', 'unpublished')
+        snap = self._rpc('ws_snapshot', folder='reply-src', checkpoint=True, have=have)
+        hook = src / '.git/hooks/pre-push'
+        self.assertFalse(hook.exists())
+        self.assertFalse(list((src / '.git').glob('switchboard-carry-*')))
+        _git(src, 'push', 'origin', 'HEAD:refs/heads/saving')
+        _git(src, 'push', 'origin', 'HEAD:refs/heads/another-chat')
+        self.assertTrue(snap['incremental'])
+        self.assertNotIn('.env', snap['manifest']['files'])
+        applied = self._rpc('ws_apply', folder='reply-dst', guard=token, **{k: snap[k] for k in
+                            ('snap_id', 'bundle_b64', 'manifest', 'repo', 'head', 'branch')})
+        work = Path(applied['path'])
+        self.assertEqual((work / 'keep.txt').read_text(), 'updated')
+        self.assertEqual((work / 'local.txt').read_text(), 'only here')
+        self.assertTrue(applied['paused'])
+        self.assertFalse(_git(dst, 'for-each-ref', 'refs/switchboard/snap').strip())
+        unrelated = dst / '.git/switchboard-carry-notes'
+        unrelated.touch()
+        _git(src, 'push', 'origin', 'HEAD:refs/heads/before-reconnect')
+        self.assertTrue(self._rpc('ws_guard', folder='reply-src', guard=token)['paused'])
+        for path in (src, work):
+            with self.assertRaisesRegex(RuntimeError, 'paused pushes'):
+                _git(path, 'push', 'origin', 'HEAD:refs/heads/guarded')
+        _git(dst, 'push', 'origin', 'HEAD:refs/heads/other')
+        self._rpc('ws_guard', folder=applied['folder'], guard=token, release=True)
+        _git(work, 'push', 'origin', 'HEAD:refs/heads/selected')
+        self.assertFalse((dst / '.git/hooks/pre-push').exists())
+        self.assertTrue(unrelated.exists())
+        self.assertIn(b'Release push guard', hook.read_bytes())
+        second = 'b' * 32
+        self._rpc('ws_guard', folder='reply-src', guard=second)
+        self._rpc('ws_guard', folder='reply-src', guard=token, release=True)
+        self.assertTrue(hook.exists())
+        hook.write_bytes(b'custom')
+        self._rpc('ws_guard', folder='reply-src', guard=second, release=True)
+        self.assertFalse(self._rpc('ws_guard', folder='reply-src', guard=token)['paused'])
+        self.assertEqual(hook.read_bytes(), b'custom')
+
+    def test_guard_programming_error_is_not_a_custom_hook(self):
+        self._make_pair('bug')
+        with mock.patch.object(sb, '_carry_guard', side_effect=ValueError('bad unpack')):
+            with self.assertRaisesRegex(ValueError, 'bad unpack'):
+                sb.rpc_workspace('ws_guard', dict(folder='bug-src', guard='a' * 32))
+
+    def test_failed_marker_creation_leaves_no_hook(self):
+        src, _, _ = self._make_pair('locked')
+        original = Path.open
+
+        def locked(p, *args, **kwargs):
+            if p.name.startswith('switchboard-carry-'):
+                raise PermissionError()
+            return original(p, *args, **kwargs)
+
+        with mock.patch.object(Path, 'open', locked):
+            result = self._rpc('ws_guard', folder='locked-src', guard='e' * 32)
+        self.assertFalse(result['paused'])
+        self.assertFalse((src / '.git/hooks/pre-push').exists())
+
+    def test_carry_drop_releases_the_linked_checkout(self):
+        src, dst, _ = self._make_pair('cancel')
+        snap = self._rpc('ws_snapshot', folder='cancel-src', checkpoint=True)
+        applied = self._rpc('ws_apply', folder='cancel-dst', guard='f' * 32, **{k: snap[k] for k in
+                            ('snap_id', 'bundle_b64', 'manifest', 'repo', 'head', 'branch')})
+        self.assertTrue(applied['paused'])
+        self.assertTrue(self._rpc('ws_drop', snap_id=snap['snap_id'])['ok'])
+        self.assertFalse((dst / '.git/hooks/pre-push').exists())
+        self.assertFalse(Path(applied['path']).exists())
+
+    def test_history_checks_each_name_even_for_a_reused_blob(self):
+        src, _, _ = self._make_pair('alias')
+        (src / '.env').write_bytes((src / 'README.md').read_bytes())
+        _git(src, 'add', '-f', '.env')
+        _git(src, 'commit', '-m', 'extra name')
+        with self.assertRaisesRegex(sb.RpcError, 'secret'):
+            sb.rpc_workspace('ws_snapshot', dict(folder='alias-src', checkpoint=True,
+                                                 have=self._rpc('ws_have', folder='alias-dst')['have']))
+
+    def test_checkpoint_detects_index_change_before_staging(self):
+        src, _, _ = self._make_pair('during')
+        def edit(_):
+            (src / 'new.txt').write_text('new')
+            _git(src, 'add', 'new.txt')
+        with self.assertRaises(sb.RpcError):
+            sb.rpc_workspace('ws_snapshot', dict(folder='during-src', checkpoint=True, _test_hook=edit))
+
+    def test_custom_hooks_path_still_creates_the_copy(self):
+        src, dst, _ = self._make_pair('custom')
+        _git(dst, 'config', 'core.hooksPath', 'my-hooks')
+        snap = self._rpc('ws_snapshot', folder='custom-src', checkpoint=True)
+        applied = self._rpc('ws_apply', folder='custom-dst', guard='b' * 32, **{k: snap[k] for k in
+                            ('snap_id', 'bundle_b64', 'manifest', 'repo', 'head', 'branch')})
+        self.assertTrue(applied['ok'])
+        self.assertFalse(applied['paused'])
+        self.assertEqual(_git(dst, 'config', 'core.hooksPath').strip(), 'my-hooks')
+
+    def test_unpublished_history_with_a_deleted_secret_is_not_saved(self):
+        src, dst, _ = self._make_pair('history')
+        (src / '.env').write_text('private')
+        _git(src, 'add', '-f', '.env')
+        _git(src, 'commit', '-m', 'first')
+        _git(src, 'rm', '.env')
+        _git(src, 'commit', '-m', 'second')
+        with self.assertRaisesRegex(sb.RpcError, 'secret'):
+            sb.rpc_workspace('ws_snapshot', dict(folder='history-src', checkpoint=True,
+                                                 have=self._rpc('ws_have', folder='history-dst')['have']))
+
+    def test_oversize_unpushed_commit_fails_at_save(self):
+        src, dst, _ = self._make_pair('large')
+        (src / 'data.bin').write_bytes(os.urandom(5 * 1024 * 1024))
+        _git(src, 'add', 'data.bin')
+        _git(src, 'commit', '-m', 'large')
+        with self.assertRaisesRegex(sb.RpcError, 'too large'):
+            sb.rpc_workspace('ws_snapshot', dict(folder='large-src', checkpoint=True,
+                                                 have=self._rpc('ws_have', folder='large-dst')['have']))
+
     def test_full_roundtrip_preserves_source_and_dest_and_incremental_bundle(self):
         from tests.helpers import fixture_symlink
         src, dst, _ = self._make_pair('roundtrip')

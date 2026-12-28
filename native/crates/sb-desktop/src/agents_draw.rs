@@ -32,15 +32,15 @@ fn os_word(os: &str) -> &'static str {
 }
 
 fn small(t: &Theme, text: impl Into<SharedString>) -> Div {
-    ui::wrap(text).text_size(px(12.)).text_color(t.dim)
+    ui::wrap(text).text_size(crate::ui::font(12.)).text_color(t.dim)
 }
 
 fn say(t: &Theme, text: impl Into<SharedString>) -> Div {
-    ui::wrap(text).text_size(px(13.)).text_color(t.ink2)
+    ui::wrap(text).text_size(crate::ui::font(13.)).text_color(t.ink2)
 }
 
 fn head(t: &Theme, text: impl Into<SharedString>) -> Div {
-    ui::wrap(text).text_size(px(18.)).font_weight(FontWeight::BOLD).text_color(t.ink)
+    ui::wrap(text).text_size(crate::ui::font(18.)).font_weight(FontWeight::BOLD).text_color(t.ink)
 }
 
 fn command(t: &Theme, cmd: &str) -> Div {
@@ -50,7 +50,7 @@ fn command(t: &Theme, cmd: &str) -> Div {
         .rounded(px(ui::R_CTRL))
         .bg(t.bg2)
         .font_family(NUM)
-        .text_size(px(12.))
+        .text_size(crate::ui::font(12.))
         .text_color(t.ink)
         .child(ui::wrap(cmd.to_string()))
 }
@@ -60,7 +60,7 @@ fn note(t: &Theme, ic: &str, color: Hsla, text: impl IntoElement) -> Div {
         .flex()
         .items_start()
         .gap(px(8.))
-        .text_size(px(12.5))
+        .text_size(crate::ui::font(12.5))
         .text_color(t.ink2)
         .child(div().flex_none().pt(px(2.)).child(ui::icon(ic, 13., color)))
         .child(div().flex_1().min_w_0().child(text))
@@ -224,7 +224,7 @@ impl AgentsView {
                             .min_w_0()
                             .child(
                                 ui::line(m.label.clone())
-                                    .text_size(px(13.))
+                                    .text_size(crate::ui::font(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(if faint { t.dim } else { t.ink }),
                             )
@@ -441,7 +441,13 @@ impl AgentsView {
                                 .flex()
                                 .items_center()
                                 .gap(px(16.))
-                                .child(div().font_family(NUM).text_size(px(30.)).text_color(t.ink).child(code.clone()))
+                                .child(
+                                    div()
+                                        .font_family(NUM)
+                                        .text_size(crate::ui::font(30.))
+                                        .text_color(t.ink)
+                                        .child(code.clone()),
+                                )
                                 .child(
                                     ui::line_btn(t, "ag-copy", 28.)
                                         .child(ui::icon(if self.copied { "check" } else { "copy" }, 13., t.ink2))
@@ -467,7 +473,7 @@ impl AgentsView {
         let field = div()
             .flex_1()
             .min_w_0()
-            .h(px(32.))
+            .h(crate::ui::font(32.))
             .px(px(10.))
             .flex()
             .items_center()
@@ -475,7 +481,7 @@ impl AgentsView {
             .border_1()
             .border_color(t.line2)
             .bg(t.bg)
-            .text_size(px(13.))
+            .text_size(crate::ui::font(13.))
             .text_color(t.ink)
             .overflow_hidden()
             .child(div().flex_1().min_w_0().child(gpui_base::Input::new(&self.code)));

@@ -338,7 +338,7 @@ impl View {
             .child(seg("changes-own", true, "Not committed".into(), cx));
         div()
             .flex_none()
-            .h(px(44.))
+            .h(crate::ui::font(44.))
             .px(px(10.))
             .flex()
             .items_center()
@@ -354,7 +354,13 @@ impl View {
                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ChangesEvent::Close { esc: false }))),
             )
             .when(w >= NARROW, |d| {
-                d.child(div().flex_none().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child("Code changes"))
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_size(crate::ui::font(14.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Code changes"),
+                )
             })
             .when_some(branch, |d, b| {
                 d.child(
@@ -363,14 +369,14 @@ impl View {
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .text_size(px(12.5))
+                        .text_size(crate::ui::font(12.5))
                         .text_color(t.ink2)
                         .child(ui::icon("branch", 13., t.dim))
                         .child(ui::line(b)),
                 )
             })
             .when_some(list.filter(|c| c.repo && w >= NARROW), |d, c| {
-                d.child(div().flex_none().text_size(px(12.5)).text_color(t.dim).child(c.files_word()))
+                d.child(div().flex_none().text_size(crate::ui::font(12.5)).text_color(t.dim).child(c.files_word()))
                     .child(counts(t, c.add, c.del, 12.5))
             })
             .child(ui::spacer())
@@ -408,7 +414,7 @@ impl View {
                 .gap_y(px(4.))
                 .border_b_1()
                 .border_color(t.line)
-                .text_size(px(12.5))
+                .text_size(crate::ui::font(12.5))
                 .text_color(t.dim)
         };
         let ask = |cx: &mut Context<Self>| {
@@ -553,7 +559,7 @@ impl View {
                         .py(px(6.))
                         .border_t_1()
                         .border_color(t.line)
-                        .text_size(px(12.))
+                        .text_size(crate::ui::font(12.))
                         .text_color(t.dim)
                         .child(format!("Only the first {n} files are listed.")),
                 )
@@ -583,7 +589,7 @@ impl View {
             .items_center()
             .gap(px(8.))
             .cursor_pointer()
-            .text_size(px(12.5))
+            .text_size(crate::ui::font(12.5))
             .when(on, |d| d.bg(sel))
             .when(!on, |d| d.hover(move |s| s.bg(hover)))
             .child(
@@ -591,13 +597,13 @@ impl View {
                     .flex_none()
                     .w(px(12.))
                     .font_family(NUM)
-                    .text_size(px(11.5))
+                    .text_size(crate::ui::font(11.5))
                     .font_weight(FontWeight::BOLD)
                     .text_color(c)
                     .child(mark),
             )
             .child(ui::line(name).flex_shrink(0.).max_w(px(190.)).text_color(t.ink))
-            .child(ui::line(dir).flex_1().text_size(px(11.5)).text_color(t.faint))
+            .child(ui::line(dir).flex_1().text_size(crate::ui::font(11.5)).text_color(t.faint))
             .child(counts(t, f.add.unwrap_or(0), f.del.unwrap_or(0), 11.5))
             .tooltip(ui::tip_text(tip))
             .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.pick(path.clone(), cx)))
@@ -608,14 +614,14 @@ impl View {
         let Some(f) = self.at().map(|i| self.all()[i].clone()) else { return div().into_any_element() };
         let title = div()
             .flex_none()
-            .h(px(32.))
+            .h(crate::ui::font(32.))
             .px(px(12.))
             .flex()
             .items_center()
             .gap(px(8.))
             .border_b_1()
             .border_color(t.line)
-            .text_size(px(12.5))
+            .text_size(crate::ui::font(12.5))
             .child(ui::line(changes::plain(&f.path)).text_color(t.ink).font_weight(FontWeight::SEMIBOLD))
             .when_some(f.old.as_deref(), |d, o| {
                 d.child(ui::line(format!("was {}", changes::plain(o))).text_color(t.dim))
@@ -623,7 +629,12 @@ impl View {
             .child(ui::spacer())
             .child(div().flex_none().text_color(t.dim).child(mark(t, &f).1));
         let say = |text: String| {
-            div().flex_1().flex().justify_center().p(px(28.)).child(ui::wrap(text).text_size(px(13.)).text_color(t.dim))
+            div()
+                .flex_1()
+                .flex()
+                .justify_center()
+                .p(px(28.))
+                .child(ui::wrap(text).text_size(crate::ui::font(13.)).text_color(t.dim))
         };
         let body = match self.read.get(&f.path) {
             None | Some(Read::Going) => div().p(px(18.)).child(ui::loading(t, "changes-read", "Reading the file")),
@@ -634,7 +645,7 @@ impl View {
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .text_size(px(13.))
+                    .text_size(crate::ui::font(13.))
                     .child(ui::wrap(e.clone()).text_color(t.dim))
                     .child(ui::line_btn(t, "changes-retry", 26.).child("Reload changes").on_click(cx.listener(
                         move |v, _: &ClickEvent, _, cx| {
@@ -677,7 +688,7 @@ impl View {
                         .py(px(6.))
                         .border_t_1()
                         .border_color(t.line)
-                        .text_size(px(12.))
+                        .text_size(crate::ui::font(12.))
                         .text_color(t.dim)
                         .child(ui::wrap(after.join(" "))),
                 )
@@ -686,7 +697,14 @@ impl View {
 
     fn body(&self, t: &Theme, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
         let say = |text: String| {
-            div().flex_1().p(px(28.)).flex().justify_center().text_size(px(13.)).text_color(t.dim).child(ui::wrap(text))
+            div()
+                .flex_1()
+                .p(px(28.))
+                .flex()
+                .justify_center()
+                .text_size(crate::ui::font(13.))
+                .text_color(t.dim)
+                .child(ui::wrap(text))
         };
         let Some(c) = &self.list else {
             return match &self.error {
@@ -760,7 +778,7 @@ fn mark(t: &Theme, f: &File) -> (&'static str, &'static str, Hsla) {
 }
 
 fn code_row(t: &Theme, (kind, old, new, text): &(char, u32, u32, SharedString), gutter: f32) -> AnyElement {
-    let row = div().h(px(ROW_H)).min_w_full().flex().items_center().font_family(NUM).text_size(px(12.));
+    let row = div().h(px(ROW_H)).min_w_full().flex().items_center().font_family(NUM).text_size(crate::ui::font(12.));
     if *kind == 'g' {
         return row.bg(t.bg2).child(div().pl(px(gutter)).text_color(t.faint).child("\u{22ef}")).into_any_element();
     }
@@ -776,7 +794,7 @@ fn code_row(t: &Theme, (kind, old, new, text): &(char, u32, u32, SharedString), 
             .pr(px(8.))
             .flex()
             .justify_end()
-            .text_size(px(11.))
+            .text_size(crate::ui::font(11.))
             .text_color(t.faint)
             .child(if n > 0 { n.to_string() } else { String::new() })
     };
@@ -836,7 +854,7 @@ impl Render for View {
                     .gap(px(7.))
                     .border_b_1()
                     .border_color(t.line)
-                    .text_size(px(12.5))
+                    .text_size(crate::ui::font(12.5))
                     .text_color(t.ink2)
                     .child(ui::icon(if warn { "warn" } else { "info" }, 13., c))
                     .child(ui::wrap(text))

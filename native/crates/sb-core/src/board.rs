@@ -491,7 +491,9 @@ fn place(
     for m in snap.machines.iter().filter(|m| only.is_none_or(|o| o == m.name)) {
         let mut all = current(snap, &m.name, hidden);
         all.retain(|s| !under.contains_key(&s.key) || Column::of(s.lamp(now)) == Column::Need);
-        all.extend(m.sessions.iter().filter(|s| s.stale && here(s) && !under.contains_key(&s.key)));
+        all.extend(m.sessions.iter().filter(|s| {
+            s.stale && !hidden.contains(&s.key) && (s.needs_you(now) || (here(s) && !under.contains_key(&s.key)))
+        }));
         // A torn-off lane uses the same columns for every matching tree. Include its
         // parent and questions from other computers, leaving other descendants nested.
         if let Some(machine) = only {
@@ -525,7 +527,12 @@ fn place(
             plain.sort_by(newest);
             if plain.len() < QUIET_KEEP {
                 let rest = |s: &&Session| {
-                    s.stale && !s.is_sent() && !hidden.contains(&s.key) && !under.contains_key(&s.key) && !here(s)
+                    s.stale
+                        && !s.is_sent()
+                        && !s.needs_you(now)
+                        && !hidden.contains(&s.key)
+                        && !under.contains_key(&s.key)
+                        && !here(s)
                 };
                 let mut old: Vec<&Session> = m.sessions.iter().filter(rest).collect();
                 old.sort_by(newest);
@@ -913,6 +920,16 @@ mod tests {
         assert_eq!((b.lanes[0].tally.n, b.lanes[1].tally.n), (1, 0));
         assert_eq!(b.locate("laptop:far"), Some((0, Column::Run, 0)), "it is where its parent is");
         assert_eq!(b.parent_of("laptop:far"), Some("studio:boss"));
+    }
+
+    #[test]
+    fn six_old_questions_stay_in_needs_you_once() {
+        let chats = ["a", "b", "c", "d", "e", "f"].map(|id| ("studio", id, "needs", 300_000., None));
+        let s = snap(&chats);
+        assert_eq!(s.needs_count(NOW, None, |_| false), 6);
+        assert_eq!(on(&s).column_counts, [6, 0, 0, 0, 0]);
+        let hidden = HashSet::from(["studio:a".to_string()]);
+        assert_eq!(build(&s, NOW, &hidden, None).column_counts[0], 5);
     }
 
     #[test]
@@ -1311,13 +1328,13 @@ mod tests {
                         for (set, h) in [None, Some(true), Some(false)].into_iter().flat_map(|x| [(x, 500.), (x, 900.)])
                         {
                             let all = s.machines.iter().flat_map(|m| &m.sessions).filter(|x| asks(&s, &x.key, NOW));
-                            // (an old one with no chat above it here is in History, like any chat)
+                            // (an old one that still asks stays here too, whether or not the chat above it is known)
                             let all: Vec<_> = all
                                 .filter(|x| {
                                     if boss != "gone" && (x.parent.is_some() || x.sid == "boss") {
                                         true // the tree has both a local worker and a held message elsewhere
                                     } else {
-                                        !x.stale && only.is_none_or(|m| m == x.machine)
+                                        only.is_none_or(|m| m == x.machine)
                                     }
                                 })
                                 .collect();

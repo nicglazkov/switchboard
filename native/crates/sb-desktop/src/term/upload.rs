@@ -591,15 +591,23 @@ impl TermTab {
                             .flex_col()
                             .gap(px(2.))
                             .child(
-                                ui::wrap(title).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink),
+                                ui::wrap(title)
+                                    .text_size(crate::ui::font(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.ink),
                             )
-                            .child(ui::wrap(sub).text_size(px(12.)).line_height(relative(1.35)).text_color(t.dim))
+                            .child(
+                                ui::wrap(sub)
+                                    .text_size(crate::ui::font(12.))
+                                    .line_height(relative(1.35))
+                                    .text_color(t.dim),
+                            )
                             .children(wrote.clone().map(|text| {
                                 ui::wrap(text)
                                     .id(SharedString::from(format!("up-text-{id}")))
                                     .max_h(px(120.))
                                     .overflow_y_scroll()
-                                    .text_size(px(12.5))
+                                    .text_size(crate::ui::font(12.5))
                                     .line_height(relative(1.4))
                                     .text_color(t.ink)
                             })),
@@ -644,8 +652,10 @@ impl TermTab {
             .invisible()
             .group_drag_over::<gpui::ExternalPaths>("term-drop", |s| s.visible())
             .child(ui::icon("upload", 24., t.accent))
-            .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink).child(head))
-            .child(div().text_size(px(12.5)).text_color(t.dim).child(sub))
+            .child(
+                div().text_size(crate::ui::font(15.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink).child(head),
+            )
+            .child(div().text_size(crate::ui::font(12.5)).text_color(t.dim).child(sub))
             .into_any_element()
     }
 }

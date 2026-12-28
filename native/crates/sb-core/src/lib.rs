@@ -443,6 +443,15 @@ impl Core {
         self.client.shared_file_diff(id, source)
     }
 
+    pub fn shared_diff_for(
+        &self,
+        id: &str,
+        source: &str,
+        target: &str,
+    ) -> Result<shared_files::ApiSharedDiff, CoreError> {
+        self.client.shared_diff_for(id, source, Some(target))
+    }
+
     /// POST /api/shared_files/apply (#222): write a shared file to other online computers with backup.
     pub fn shared_file_apply(
         &self,
@@ -706,6 +715,10 @@ impl Core {
     /// list after it.
     pub fn later_op(&self, body: &serde_json::Value) -> Result<Vec<later::Item>, CoreError> {
         self.client.later_op(body)
+    }
+
+    pub fn later_receipt(&self, body: &serde_json::Value, id: &str) -> Result<Vec<later::Item>, CoreError> {
+        self.client.later_receipt(body, Some(id))
     }
 
     pub fn schedules_op(&self, body: &serde_json::Value) -> Result<Vec<later::Schedule>, CoreError> {
@@ -1175,12 +1188,24 @@ impl Core {
         self.client.prep_plan(machine, folder, project)
     }
 
+    pub fn prep_hint(&self, machine: &str, folder: &str) -> Option<String> {
+        self.client.prep_hint(machine, folder)
+    }
+
     pub fn prep_run(&self, req: &prep::PrepRunRequest, id: &str) -> Result<prep::PrepRunResult, CoreError> {
         self.client.prep_run(req, id)
     }
 
     pub fn failover_set_machine(&self, machine: &str, enabled: bool) -> Result<(), CoreError> {
         self.client.failover_set_machine(machine, enabled)
+    }
+
+    pub fn release_push_guard(&self, machine: &str, sid: &str) -> Result<(), CoreError> {
+        self.client.release_push_guard(machine, sid)
+    }
+
+    pub fn failover_saves(&self, machine: &str, sid: &str, enabled: bool) -> Result<(), CoreError> {
+        self.client.failover_saves(machine, sid, enabled)
     }
 
     pub fn failover_mark_safe(&self, machine: &str, sid: &str, safe: bool) -> Result<(), CoreError> {

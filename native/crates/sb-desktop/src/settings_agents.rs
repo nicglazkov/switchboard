@@ -272,7 +272,7 @@ impl SettingsView {
                 .gap(px(10.))
                 .child(
                     ui::wrap(agy_off_says(agent.name(), all, working, asks, queued))
-                        .text_size(px(12.5))
+                        .text_size(crate::ui::font(12.5))
                         .line_height(relative(1.45))
                         .text_color(t.ink2),
                 )
@@ -300,7 +300,7 @@ impl SettingsView {
         });
         let err = app.acp_chats_err.as_ref().filter(|e| e.0 == agent).map(|(_, e)| {
             let why = format!("Couldn't save this setting. {} Try again.", crate::term::ensure_stop(e));
-            ui::wrap(why).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.bad)
+            ui::wrap(why).text_size(crate::ui::font(12.5)).line_height(relative(1.45)).text_color(t.bad)
         });
         Some(div().w_full().flex().flex_col().gap(px(10.)).child(row).children(err).children(ask).into_any_element())
     }
@@ -315,7 +315,7 @@ impl SettingsView {
         let name = m.name.clone();
         let key = agent.answers();
         let ctl = if row.answer_file {
-            div().text_size(px(13.)).text_color(t.dim).child("On").into_any_element()
+            div().text_size(crate::ui::font(13.)).text_color(t.dim).child("On").into_any_element()
         } else {
             ui::switch(t, gpui::SharedString::from(format!("st-answers-{}", agent.key())), on, false)
                 .aria_label(format!("Answer questions from {}", agent.name()))
@@ -470,7 +470,9 @@ impl SettingsView {
             .gap(px(10.))
             .child(row)
             .children(
-                said.into_iter().map(|s| ui::wrap(s).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.bad)),
+                said.into_iter().map(|s| {
+                    ui::wrap(s).text_size(crate::ui::font(12.5)).line_height(relative(1.45)).text_color(t.bad)
+                }),
             )
             .children(card.map(|(op, say, cmd, go)| {
                 let (name, anyway) = (m.name.clone(), asked.is_some());
@@ -482,9 +484,15 @@ impl SettingsView {
                     .flex()
                     .flex_col()
                     .gap(px(10.))
-                    .child(ui::wrap(say).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.ink2))
+                    .child(
+                        ui::wrap(say).text_size(crate::ui::font(12.5)).line_height(relative(1.45)).text_color(t.ink2),
+                    )
                     .children(cmd.map(|c| {
-                        ui::wrap(c).font_family(NUM).text_size(px(12.)).line_height(relative(1.45)).text_color(t.ink)
+                        ui::wrap(c)
+                            .font_family(NUM)
+                            .text_size(crate::ui::font(12.))
+                            .line_height(relative(1.45))
+                            .text_color(t.ink)
                     }))
                     .child(
                         div()

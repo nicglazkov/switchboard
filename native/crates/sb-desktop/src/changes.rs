@@ -94,7 +94,7 @@ pub fn counts(t: &Theme, add: u64, del: u64, size: f32) -> gpui::Div {
         .flex_none()
         .flex()
         .gap(px(6.))
-        .text_size(px(size))
+        .text_size(crate::ui::font(size))
         .font_features(ui::tnum())
         .whitespace_nowrap()
         .when(add > 0, |d| d.child(n(format!("+{}", thousands(add as i64)), t.warm)))
@@ -410,7 +410,7 @@ impl Line {
             .border_b_1()
             .border_color(t.line)
             .bg(t.panel)
-            .text_size(px(12.5))
+            .text_size(crate::ui::font(12.5))
             .text_color(t.dim);
         if let Some(c) = list.filter(|c| !c.repo) {
             let text = self.no_repo(c)?;
@@ -445,7 +445,7 @@ impl Line {
                         .role(Role::Button)
                         .aria_label(format!("Show the code changes: {}", c.files_word()))
                         .flex_none()
-                        .h(px(22.))
+                        .h(crate::ui::font(22.))
                         .px(px(6.))
                         .flex()
                         .items_center()
@@ -498,7 +498,7 @@ impl Line {
                 b.role(Role::Link)
                     .aria_label(name.clone())
                     .flex_none()
-                    .h(px(22.))
+                    .h(crate::ui::font(22.))
                     .px(px(6.))
                     .flex()
                     .items_center()

@@ -1291,7 +1291,13 @@ impl ModelSwitch {
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.back(window, cx))),
             )
             .children(mark.map(|a| au::outline_mark(t, self.whose(a, cx).1, 17., t.ink2)))
-            .child(ui::line(title).flex_1().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink))
+            .child(
+                ui::line(title)
+                    .flex_1()
+                    .text_size(crate::ui::font(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.ink),
+            )
     }
 
     /// The first page in three parts: the model it runs on, the models (they scroll), and the sub-chat.
@@ -1310,7 +1316,7 @@ impl ModelSwitch {
                 .aria_label(format!("{word} {name}"))
                 .track_focus(&self.stop(cx))
                 .w_full()
-                .text_size(px(12.5))
+                .text_size(crate::ui::font(12.5))
                 .child(ui::line(format!("{word} {name}")));
             match key {
                 Some(k) => {
@@ -1348,9 +1354,16 @@ impl ModelSwitch {
                     .flex_1()
                     .min_w_0()
                     .child(
-                        ui::line(name.clone()).text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink),
+                        ui::line(name.clone())
+                            .text_size(crate::ui::font(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.ink),
                     )
-                    .child(ui::line(on_now).text_size(px(12.)).text_color(if spent { t.bad } else { t.dim })),
+                    .child(ui::line(on_now).text_size(crate::ui::font(12.)).text_color(if spent {
+                        t.bad
+                    } else {
+                        t.dim
+                    })),
             )
             .child(
                 ui::line_btn(t, "ms-keep", 30.)
@@ -1388,7 +1401,7 @@ impl ModelSwitch {
                 .flex()
                 .flex_col()
                 .gap(px(6.))
-                .child(ui::wrap(sw.note.clone()).text_size(px(12.)).text_color(if interrupted {
+                .child(ui::wrap(sw.note.clone()).text_size(crate::ui::font(12.)).text_color(if interrupted {
                     t.cold
                 } else {
                     t.dim
@@ -1402,7 +1415,7 @@ impl ModelSwitch {
                         .child(
                             ui::line_btn(t, "ms-finish-interrupted", 26.)
                                 .px(px(8.))
-                                .text_size(px(12.))
+                                .text_size(crate::ui::font(12.))
                                 .child("Finish switch")
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     this.recover(m1.clone(), sid1.clone(), "finish", cx);
@@ -1410,8 +1423,8 @@ impl ModelSwitch {
                         )
                         .child(
                             ui::ghost(t, "ms-dismiss-interrupted", Some("Dismiss"), None)
-                                .h(px(26.))
-                                .text_size(px(12.))
+                                .h(crate::ui::font(26.))
+                                .text_size(crate::ui::font(12.))
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     this.recover(m2.clone(), sid2.clone(), "dismiss", cx);
                                 })),
@@ -1450,7 +1463,7 @@ impl ModelSwitch {
                 rows.push(
                     ui::wrap("Switching now restarts the chat and drops the open question.")
                         .px(px(8.))
-                        .text_size(px(12.))
+                        .text_size(crate::ui::font(12.))
                         .text_color(t.need)
                         .into_any_element(),
                 );
@@ -1458,7 +1471,7 @@ impl ModelSwitch {
         }
         if !now.is_acp() {
             let cost = reread_cost(s.cost_line(AppState::now()), s.ctx);
-            rows.push(ui::wrap(cost).px(px(8.)).text_size(px(12.)).text_color(t.dim).into_any_element());
+            rows.push(ui::wrap(cost).px(px(8.)).text_size(crate::ui::font(12.)).text_color(t.dim).into_any_element());
         }
         for g in groups {
             let (name, runs) = self.whose(g.agent, cx);
@@ -1470,14 +1483,14 @@ impl ModelSwitch {
                 div()
                     .mt(px(10.))
                     .px(px(8.))
-                    .h(px(24.))
+                    .h(crate::ui::font(24.))
                     .flex()
                     .items_center()
                     .gap(px(8.))
                     .child(au::outline_mark(t, runs.clone(), 15., t.dim))
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(crate::ui::font(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.ink2)
                             .child(name.clone()),
@@ -1488,7 +1501,12 @@ impl ModelSwitch {
                                 .then(|| self.account_pick(t, &g, &self.pick, Some(rows.len()), cx)),
                         ),
                     )
-                    .child(div().text_size(px(12.)).text_color(if g.same { t.warm } else { t.dim }).child(word))
+                    .child(
+                        div()
+                            .text_size(crate::ui::font(12.))
+                            .text_color(if g.same { t.warm } else { t.dim })
+                            .child(word),
+                    )
                     .into_any_element(),
             );
             if let Some(why) = why {
@@ -1497,11 +1515,17 @@ impl ModelSwitch {
                     div()
                         .pl(px(31.))
                         .pr(px(8.))
-                        .min_h(px(30.))
+                        .min_h(crate::ui::font(30.))
                         .flex()
                         .items_center()
                         .gap(px(10.))
-                        .child(ui::wrap(why).flex_1().text_size(px(12.5)).line_height(relative(1.35)).text_color(t.dim))
+                        .child(
+                            ui::wrap(why)
+                                .flex_1()
+                                .text_size(crate::ui::font(12.5))
+                                .line_height(relative(1.35))
+                                .text_color(t.dim),
+                        )
                         .when_some(g.fix, |d, f| {
                             d.child(
                                 ui::line_btn(t, SharedString::from(format!("ms-fix-{}", agent.key())), 26.)
@@ -1519,12 +1543,12 @@ impl ModelSwitch {
                 continue;
             }
             if let Some(w) = g.login().and_then(|a| a.spent.as_ref().map(|w| format!("{}: {w}", a.name))) {
-                let w = ui::line(w).text_size(px(12.)).text_color(t.bad);
+                let w = ui::line(w).text_size(crate::ui::font(12.)).text_color(t.bad);
                 rows.push(div().pl(px(31.)).pb(px(2.)).child(w).into_any_element());
             }
             if g.loading {
-                let w = ui::line("Loading").text_size(px(12.5)).text_color(t.dim);
-                rows.push(div().h(px(30.)).pl(px(31.)).flex().items_center().child(w).into_any_element());
+                let w = ui::line("Loading").text_size(crate::ui::font(12.5)).text_color(t.dim);
+                rows.push(div().h(crate::ui::font(30.)).pl(px(31.)).flex().items_center().child(w).into_any_element());
                 continue;
             }
             if let Some(d) = self.only_default(t, &g, Some(rows.len()), cx) {
@@ -1565,7 +1589,7 @@ impl ModelSwitch {
                     let off = self.press.sending;
                     let seg =
                         ui::effort_seg(t, cx, "ms-own-effort", &m.efforts, false, cur, off, stop, Self::own_effort);
-                    let word = div().flex_none().text_size(px(12.5)).text_color(t.dim).child("Effort");
+                    let word = div().flex_none().text_size(crate::ui::font(12.5)).text_color(t.dim).child("Effort");
                     let row = div().pl(px(31.)).pr(px(8.)).py(px(3.)).flex().items_center().gap(px(10.));
                     rows.push(row.child(word).child(seg).into_any_element());
                 } else if g.same && !m.efforts.is_empty() && !on {
@@ -1612,14 +1636,14 @@ impl ModelSwitch {
                 .id("ms-subs")
                 .role(Role::Button)
                 .aria_label(line.clone())
-                .h(px(32.))
+                .h(crate::ui::font(32.))
                 .px(px(8.))
                 .flex()
                 .items_center()
                 .gap(px(10.))
                 .rounded(px(ui::R_ITEM))
                 .child(ui::icon("list", 15., t.ink2))
-                .child(ui::line(line).flex_1().text_size(px(13.5)).text_color(t.ink))
+                .child(ui::line(line).flex_1().text_size(crate::ui::font(13.5)).text_color(t.ink))
                 .child(ui::icon("chev", 11., t.dim).flex_none());
             let key = s.key.clone();
             ui::focusable_flat(row, t)
@@ -1651,10 +1675,10 @@ impl ModelSwitch {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(div().text_size(px(13.5)).text_color(t.ink).child("Start a sub-chat"))
+                        .child(div().text_size(crate::ui::font(13.5)).text_color(t.ink).child("Start a sub-chat"))
                         .child(
                             ui::wrap("Runs alongside this chat and appears below it on the board.")
-                                .text_size(px(12.))
+                                .text_size(crate::ui::font(12.))
                                 .text_color(t.dim),
                         ),
                 );
@@ -1669,7 +1693,7 @@ impl ModelSwitch {
         let head = div().p(px(8.)).pb_0().flex().flex_col().children(ties).child(current).child(line().mt(px(6.)));
         let upgrade = (sub.is_none() && self.session(cx).is_some_and(|s| s.parent.is_none())).then(|| {
             ui::wrap("Update Switchboard on this computer and at home to start sub-chats.")
-                .text_size(px(12.))
+                .text_size(crate::ui::font(12.))
                 .text_color(t.dim)
         });
         let foot = have.is_some() || sub.is_some() || upgrade.is_some();
@@ -1755,7 +1779,13 @@ impl ModelSwitch {
             .flex()
             .flex_col()
             .gap(px(5.))
-            .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink2).child(label))
+            .child(
+                div()
+                    .text_size(crate::ui::font(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.ink2)
+                    .child(label),
+            )
             .child(
                 div()
                     .id(label)
@@ -1768,7 +1798,7 @@ impl ModelSwitch {
                     .border_1()
                     .border_color(t.line2)
                     .bg(t.bg)
-                    .text_size(px(13.))
+                    .text_size(crate::ui::font(13.))
                     .line_height(relative(1.45))
                     .text_color(t.ink)
                     .child(gpui_base::Textarea::new(f)),
@@ -1789,7 +1819,8 @@ impl ModelSwitch {
                 .child("Reload models")
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.again(cx)))
         });
-        let say = ui::wrap(note).flex_1().text_size(px(12.5)).line_height(relative(1.35)).text_color(t.dim);
+        let say =
+            ui::wrap(note).flex_1().text_size(crate::ui::font(12.5)).line_height(relative(1.35)).text_color(t.dim);
         Some(div().flex().items_center().gap(px(10.)).child(say).children(again))
     }
 
@@ -1828,7 +1859,7 @@ impl ModelSwitch {
         });
         let trust = ask.is_some();
         let say = |text: String, ink| {
-            crate::trust::lines(&text).text_size(px(12.5)).line_height(relative(1.4)).text_color(ink)
+            crate::trust::lines(&text).text_size(crate::ui::font(12.5)).line_height(relative(1.4)).text_color(ink)
         };
         let word = match (self.press.sending, trust) {
             (true, _) => "Checking folder access".to_string(),
@@ -1873,13 +1904,16 @@ impl ModelSwitch {
     }
 
     fn hand_step(&self, t: &Theme, h: &Hand, cx: &Context<Self>) -> Div {
-        let small = |text: String| ui::wrap(text).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.ink2);
+        let small = |text: String| {
+            ui::wrap(text).text_size(crate::ui::font(12.5)).line_height(relative(1.45)).text_color(t.ink2)
+        };
         let group = self.groups(cx).into_iter().find(|g| g.agent == h.agent);
         let only = group.as_ref().filter(|_| h.model.is_none()).and_then(|g| self.only_default(t, g, None, cx));
         let group = group.filter(|g| g.accounts.len() > 1);
         let spent = group.as_ref().and_then(|g| g.login()?.spent.clone());
-        let bold =
-            |w: &'static str| div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink2).child(w);
+        let bold = |w: &'static str| {
+            div().text_size(crate::ui::font(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink2).child(w)
+        };
         let body = match &h.view {
             None => div().h(px(60.)).flex().items_center().child(small("Preparing the handoff".into())),
             Some(Err(why)) => {
@@ -1900,7 +1934,7 @@ impl ModelSwitch {
                             .gap(px(3.))
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(crate::ui::font(12.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.ink2)
                                     .child(head),
@@ -1932,7 +1966,7 @@ impl ModelSwitch {
                                     .gap(px(6.))
                                     .child(
                                         div()
-                                            .text_size(px(13.))
+                                            .text_size(crate::ui::font(13.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(t.ink)
                                             .child(ch.label.clone()),
@@ -1944,7 +1978,7 @@ impl ModelSwitch {
                                                 .py(px(1.))
                                                 .rounded(px(99.))
                                                 .bg(t.accent.alpha(0.16))
-                                                .text_size(px(11.))
+                                                .text_size(crate::ui::font(11.))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(t.accent)
                                                 .child("Recommended"),
@@ -1955,12 +1989,15 @@ impl ModelSwitch {
                             )
                             .child(
                                 ui::wrap(ch.line.clone())
-                                    .text_size(px(12.))
+                                    .text_size(crate::ui::font(12.))
                                     .line_height(relative(1.35))
                                     .text_color(t.dim),
                             )
                             .children(ch.reason.as_ref().filter(|_| !ch.available).map(|why| {
-                                ui::wrap(why.clone()).text_size(px(12.)).line_height(relative(1.35)).text_color(t.bad)
+                                ui::wrap(why.clone())
+                                    .text_size(crate::ui::font(12.))
+                                    .line_height(relative(1.35))
+                                    .text_color(t.bad)
                             }));
                         if ch.available && !self.press.sending {
                             card.cursor_pointer().on_click(
@@ -1982,13 +2019,13 @@ impl ModelSwitch {
                             .gap(px(10.))
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(crate::ui::font(12.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.ink2)
                                     .child("Account"),
                             )
                             .child(self.account_pick(t, &g, &h.pick, None, cx))
-                            .children(spent.map(|w| ui::line(w).flex_1().text_size(px(12.)).text_color(t.bad)))
+                            .children(spent.map(|w| ui::line(w).flex_1().text_size(crate::ui::font(12.)).text_color(t.bad)))
                     }))
                     .children(only)
                     .children(self.effort_row(t, bold("Effort"), cx))
@@ -2081,7 +2118,7 @@ impl ModelSwitch {
         let spent = group.as_ref().and_then(|g| g.login()?.spent.clone());
         // (as wide as the longer one, so the two boxes line up)
         let word = |w: &'static str| {
-            let d = div().w(px(56.)).flex_none().text_size(px(12.5));
+            let d = div().w(px(56.)).flex_none().text_size(crate::ui::font(12.5));
             d.font_weight(FontWeight::SEMIBOLD).text_color(t.ink2).child(w)
         };
         div()
@@ -2104,13 +2141,13 @@ impl ModelSwitch {
             .children(group.map(|g| {
                 let pick = self.account_pick(t, &g, &sub.pick, None, cx);
                 let row = div().flex().items_center().gap(px(10.)).child(word("Account")).child(pick);
-                row.children(spent.map(|w| ui::line(w).flex_1().text_size(px(12.)).text_color(t.bad)))
+                row.children(spent.map(|w| ui::line(w).flex_1().text_size(crate::ui::font(12.)).text_color(t.bad)))
             }))
             .child(
                 ui::wrap(format!(
                     "{place} The sub-chat starts with your task in the same folder. It doesn't receive this chat's conversation. It can read files and instructions available to the selected agent."
                 ))
-                    .text_size(px(12.5))
+                    .text_size(crate::ui::font(12.5))
                     .line_height(relative(1.45))
                     .text_color(t.dim),
             )
@@ -2125,7 +2162,12 @@ impl ModelSwitch {
             .items_start()
             .gap(px(10.))
             .child(self.head(t, None, "Change the model in the chat's terminal".into(), cx).ml(px(-6.)))
-            .child(ui::wrap(why.to_string()).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.ink2))
+            .child(
+                ui::wrap(why.to_string())
+                    .text_size(crate::ui::font(12.5))
+                    .line_height(relative(1.45))
+                    .text_color(t.ink2),
+            )
             .child(
                 ui::wrap(command.to_string())
                     .w_full()
@@ -2134,7 +2176,7 @@ impl ModelSwitch {
                     .rounded(px(ui::R_CTRL))
                     .bg(t.bg)
                     .font_family(NUM)
-                    .text_size(px(12.))
+                    .text_size(crate::ui::font(12.))
                     .text_color(t.ink),
             )
             .child(
@@ -2255,7 +2297,7 @@ impl ModelSwitch {
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(ui::wrap(w).flex_1().text_size(px(12.5)).text_color(t.ink2))
+                        .child(ui::wrap(w).flex_1().text_size(crate::ui::font(12.5)).text_color(t.ink2))
                         .when(again, |d| {
                             d.child(
                                 ui::line_btn(&t, "ms-lists", 26.)
@@ -2351,7 +2393,7 @@ impl Render for ModelSwitch {
         let open = self.open;
         let button = ui::focusable(div().id("ms-open"), &t)
             .flex_none()
-            .h(px(26.))
+            .h(crate::ui::font(26.))
             .px(px(9.))
             .flex()
             .items_center()
@@ -2360,7 +2402,7 @@ impl Render for ModelSwitch {
             .border_1()
             .border_color(t.line2)
             .bg(if open { t.press } else { t.panel2 })
-            .text_size(px(13.))
+            .text_size(crate::ui::font(13.))
             .text_color(t.ink)
             .cursor_pointer()
             .role(Role::Button)
@@ -2407,13 +2449,13 @@ impl Render for ModelSwitch {
 pub(crate) fn model_button(t: &Theme, id: SharedString, label: &str, on: bool, soon: bool) -> gpui::Stateful<Div> {
     let hover = t.hover;
     ui::focusable_flat(div().id(id), t)
-        .min_h(px(30.))
+        .min_h(crate::ui::font(30.))
         .px(px(8.))
         .flex()
         .items_center()
         .gap(px(8.))
         .rounded(px(ui::R_ITEM))
-        .text_size(px(13.5))
+        .text_size(crate::ui::font(13.5))
         .text_color(t.ink)
         .role(Role::Button)
         .aria_label(label.to_string())
@@ -2423,7 +2465,7 @@ pub(crate) fn model_button(t: &Theme, id: SharedString, label: &str, on: bool, s
         .active(|d| d.opacity(0.8))
         .children(crate::provider_icons::maker(label, t.dark, 14.))
         .child(ui::wrap(label.to_string()).flex_1().min_w_0().when(on, |d| d.font_weight(FontWeight::SEMIBOLD)))
-        .when(soon, |d| d.child(ui::line("Next message").text_size(px(12.)).text_color(t.dim)))
+        .when(soon, |d| d.child(ui::line("Next message").text_size(crate::ui::font(12.)).text_color(t.dim)))
         .when(on, |d| d.child(ui::icon("check", 13., t.accent)))
 }
 

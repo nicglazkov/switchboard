@@ -1,6 +1,6 @@
 """Shared instruction and rule files across computers (#222).
 
-Manages only the person's own instruction files:
+Manages the person's own instructions, skill Markdown and selected Claude and Codex preferences:
   - ~/.claude/CLAUDE.md
   - ~/.claude/rules/<rel>.md (and .txt)
   - ~/.claude/agents/<rel>.md
@@ -26,6 +26,8 @@ BACKUP_KEEP = 20
 FIXED_IDS = {
     'claude:CLAUDE.md': ('~/.claude/CLAUDE.md', 'claude', 'Instructions'),
     'codex:AGENTS.md': ('~/.codex/AGENTS.md', 'codex', 'Instructions'),
+    'claude:preferences': ('~/.claude/settings.json (preferences)', 'claude', 'Preferences'),
+    'codex:preferences': ('~/.codex/config.toml (preferences)', 'codex', 'Preferences'),
     'gemini:GEMINI.md': ('~/.gemini/GEMINI.md', 'gemini', 'Instructions'),
 }
 _SEG_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$')
@@ -60,6 +62,8 @@ def scan_secret(text):
     """Return a plain refusal reason if text looks like it holds a key or secret, else None."""
     if not isinstance(text, str) or not text:
         return None
+    if re.search(r"""(?im)(?:^|[\s{"'])(?:[\w-]*[_-])?(?:api[_-]?key|token|password|passwd|secret|access[_-]?key|auth[_-]?token)["']?\s*[:=]\s*["']?(?!your[_-]|example|placeholder|changeme|xxx+|\$|<)[^\s"']+""", text):
+        return 'Looks like it contains a hardcoded key, token or password.'
     for rx, reason in _SECRET_RULES:
         for m in rx.finditer(text):
             val = m.group(1) if m.lastindex else m.group(0)
@@ -226,17 +230,23 @@ class SharedFiles:
 
     def _fetch_all(self, names=None, meta_only=False, file_id=None):
         """Query online computers for their allowlisted files in parallel. Returns (machines_info, per_machine_files)."""
-        snap = self.app.fleet.snapshot()['machines']
+        fleet = self.app.fleet
+        snap = fleet.snapshot()['machines']
+        gone = set(getattr(fleet, 'unlinked', ()))
         wanted = set(names) if names is not None else None
         machines_info, online = [], []
         for m in snap:
             n = m['name']
             if wanted is not None and n not in wanted:
                 continue
+            if n in gone and str((fleet.machines.get(n) or {}).get('target') or '').startswith('node:'):
+                continue
             label = m.get('label') or n
             is_on = bool(m.get('online'))
             feats = m.get('features') or []
             supported = (not feats) or ('shared_files' in feats)
+            if file_id and file_id.endswith(':preferences') and 'share_prefs' not in feats:
+                supported = False
             info = {'name': n, 'label': label, 'online': is_on, 'supported': supported, 'error': None}
             machines_info.append(info)
             if is_on and supported:
@@ -359,12 +369,16 @@ class SharedFiles:
                 error = m['error']
                 if not m['online'] or not m['supported']:
                     error = error or ('Offline' if not m['online'] else 'Update needed')
+                    incomplete = True
                 elif error:
                     incomplete = True
                 else:
                     # Helpers stop discovery at 200 entries. Fixed files always have an explicit answer.
                     omitted = row is None and (fid in FIXED_IDS or len(rows) >= 200)
-                    if omitted or (row and row['exists'] and not row['refused']
+                    if omitted and fid.endswith(':preferences'):
+                        error = 'Update the helper to check preferences.'
+                        incomplete = True
+                    elif omitted or (row and row['exists'] and not row['refused']
                                    and not re.fullmatch('[0-9a-f]{64}', str(row['sha256']))):
                         incomplete = True
                         error = 'Could not check this file on this computer.'
@@ -407,7 +421,7 @@ class SharedFiles:
             hist = history.get(fid) or []
             last = hist[-1] if hist else None
             src = sources.get(fid)
-            if not src or not any(c['machine'] == src and c['exists'] for c in copies):
+            if not src and modes.get(fid) != 'shared':
                 src = next((c['machine'] for c in copies if c['exists'] and not c['refused']), None)
             out_files.append({
                 'id': fid,
@@ -423,7 +437,38 @@ class SharedFiles:
                 'last_apply': {'batch_id': last['batch_id'], 'at': last['at'], 'source': last['source'],
                                'targets': sorted((last.get('backups') or {}).keys())} if last else None,
             })
-        return {'ok': True, 'machines': machines_info, 'files': out_files}
+        attention = {}
+        library = getattr(getattr(self.app, 'feat', None), 'library', None)
+        try:
+            catalog = library.view() if library else {}
+        except (OSError, ValueError, self.HttpError):
+            catalog = None
+        for m in machines_info:
+            state = self.app.fleet.state.get(m['name']) or {}
+            if not m['online'] or state.get('agents_ok') is False:
+                continue
+            lines = []
+            for account in state.get('accounts') or []:
+                if not isinstance(account, dict):
+                    continue
+                if account.get('error'):
+                    continue
+                need = self.app._account_need(account)
+                if need:
+                    action = {'key': 'Add a key', 'replace_key': 'Check the key',
+                              'install': 'Install the agent', 'sign_in': 'Sign in'}[need]
+                    lines.append('{}, {}, {}: {}'.format(m['label'], account.get('agent') or 'claude',
+                                                          account.get('id') or 'default', action))
+            if catalog is None:
+                lines.append('Could not check Library tools.')
+            for tool, status in (catalog or {}).get('machines', {}).get(m['name'], {}).items():
+                if not status.get('connected') and tool in catalog.get('defaults', []):
+                    lines.append(f"{m['label']}, {tool}: Review this tool in Library to add it here.")
+                elif status.get('connected') and status.get('missing_secrets') and not status.get('error'):
+                    lines.append(f"{m['label']}, {tool}: Add keys in Library: " + ', '.join(status['missing_secrets']))
+            if lines:
+                attention[m['name']] = lines
+        return {'ok': True, 'machines': machines_info, 'files': out_files, 'attention': attention}
 
     def set_mode(self, body, origin):
         self.app._by_person(origin)
@@ -602,17 +647,22 @@ class SharedFiles:
                 continue
             try:
                 r = self.app._call(t, req, timeout=20)
-                backups[t] = r.get('backup_id')
+                if r.get('id') != fid or not isinstance(r.get('backup_id'), str) or not r['backup_id']:
+                    raise self.HttpError(502, 'Could not confirm the write or its backup. Check the copy.')
+                backups[t] = r['backup_id']
                 written_hashes[t] = _sha256(proposed)
                 written.append(t)
             except Exception as e:
                 if isinstance(e, self.HttpError) and e.code < 500 and not getattr(e, 'maybe_delivered', False):
                     self._retire_backup(batch_id, t, fid)
-                refused.append({'machine': t, 'label': t_info['label'], 'reason': str(e)[:200]})
+                    reason = str(e)[:200]
+                else:
+                    reason = 'Could not confirm the write or its backup. Check the copy.'
+                refused.append({'machine': t, 'label': t_info['label'], 'reason': reason})
         with self._record_changes(written):
-            self.state['modes'][fid] = 'shared'
-            self.state['sources'][fid] = source
             if written or unchanged:
+                self.state['modes'][fid] = 'shared'
+                self.state['sources'][fid] = source
                 smap = self.state['synced'].setdefault(fid, {})
                 smap[source] = src_sha
                 for m in written + unchanged:
@@ -621,6 +671,7 @@ class SharedFiles:
             if backups:
                 hist = self.state['history'].setdefault(fid, [])
                 hist.append({'batch_id': batch_id, 'at': self.app.clock(), 'source': source, 'backups': backups,
+                             'previous': {m: synced_map[m] for m in written if m in synced_map},
                              'written_sha256': src_sha, 'written_hashes': written_hashes})
                 retired = hist[:-BACKUP_KEEP]
                 del hist[:-BACKUP_KEEP]
@@ -673,7 +724,9 @@ class SharedFiles:
                 remaining[m] = bid
                 continue
             try:
-                self.app._call(m, {'verb': 'sync_file_undo', 'id': fid, 'backup_id': bid}, timeout=20)
+                reply = self.app._call(m, {'verb': 'sync_file_undo', 'id': fid, 'backup_id': bid}, timeout=20)
+                if reply.get('id') != fid or reply.get('restored') is not True:
+                    raise self.HttpError(502, 'Could not confirm the restore. Check the copy.')
                 restored.append(m)
             except Exception as e:
                 errors.append({'machine': m, 'label': self.app._label(m), 'reason': str(e)[:200]})
@@ -690,7 +743,11 @@ class SharedFiles:
             smap = self.state['synced'].get(fid)
             if isinstance(smap, dict):
                 for m in restored:
-                    smap.pop(m, None)
+                    previous = entry.get('previous')
+                    if isinstance(previous, dict) and isinstance(previous.get(m), str):
+                        smap[m] = previous[m]
+                    else:
+                        smap.pop(m, None)
         for machine in restored:
             self._retire_backup(entry.get('batch_id'), machine, fid)
         return {'ok': True, 'id': fid, 'path_shown': path_shown, 'restored': restored, 'offline': offline, 'errors': errors}

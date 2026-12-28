@@ -895,6 +895,10 @@ class Server(unittest.TestCase):
         self.partial, self.rows['tower'] = False, [{'folder': 'work/App', 'git': False, 'unread': True}]
         self.look()
         self.assertEqual(len(self.view()[0]['copies']), 2)
+        self.assertTrue(next(c for c in self.view()[0]['copies'] if c['machine'] == 'tower')['unread'])
+        self.rows['tower'] = [row('work/App', **APP, chat_at=200)]
+        self.look()
+        self.assertFalse(next(c for c in self.view()[0]['copies'] if c['machine'] == 'tower')['unread'])
         self.rows['tower'] = []
         self.look()
         self.assertEqual(len(self.view()[0]['copies']), 1)

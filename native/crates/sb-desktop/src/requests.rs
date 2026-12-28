@@ -236,11 +236,15 @@ pub struct RequestForm {
 }
 
 fn small(t: &Theme, text: impl Into<SharedString>) -> gpui::Div {
-    ui::wrap(text).text_size(px(12.)).line_height(relative(1.45)).text_color(t.dim)
+    ui::wrap(text).text_size(crate::ui::font(12.)).line_height(relative(1.45)).text_color(t.dim)
 }
 
 fn heading(t: &Theme, text: String, size: f32) -> gpui::Div {
-    ui::wrap(text).text_size(px(size)).line_height(relative(1.4)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink)
+    ui::wrap(text)
+        .text_size(crate::ui::font(size))
+        .line_height(relative(1.4))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(t.ink)
 }
 
 /// Text exactly as it is: line breaks included, and no characters joined into one the way this font does with "--" or "!=".
@@ -253,7 +257,7 @@ fn exact(t: &Theme, text: String) -> gpui::Div {
         .bg(t.bg2)
         .font_family(crate::theme::NUM)
         .font_features(ui::no_ligatures())
-        .text_size(px(12.))
+        .text_size(crate::ui::font(12.))
         .line_height(relative(1.5))
         .text_color(t.ink)
 }
@@ -299,7 +303,7 @@ impl BoardView {
             || (unsure && reply.as_ref().is_some_and(Reply::has_text));
         let (key, seen) = (s.key.clone(), r.clone());
         btn(&t, SharedString::from(format!("req-{}-{at}-{}", choice.key(), r.id)), false, false)
-            .when(at == "b", |d| d.min_h(px(28.)).py(px(3.)).text_size(px(12.5)))
+            .when(at == "b", |d| d.min_h(crate::ui::font(28.)).py(px(3.)).text_size(crate::ui::font(12.5)))
             .role(Role::Button)
             .aria_label(format!("{word}. {}", r.heading()))
             .child(label(word.to_string()))
@@ -337,7 +341,7 @@ impl BoardView {
     fn open_terminal_btn(&self, c: &Ctx, s: &Session, at: &str) -> AnyElement {
         let key = s.key.clone();
         btn(&c.t, SharedString::from(format!("req-term-{at}-{}", s.key)), false, false)
-            .when(at == "b", |d| d.min_h(px(28.)).py(px(3.)).text_size(px(12.5)))
+            .when(at == "b", |d| d.min_h(crate::ui::font(28.)).py(px(3.)).text_size(crate::ui::font(12.5)))
             .role(Role::Button)
             .aria_label("Open the terminal")
             .child(label("Open the terminal"))
@@ -357,7 +361,8 @@ impl BoardView {
             Stand::Other => return None,
             Stand::Sent => return Some(small(&t, "Answer sent.").into_any_element()),
             Stand::Terminal { why, open: can, .. } => {
-                let what = s.needs.clone().map(|n| ui::wrap(n).text_size(px(12.5)).line_clamp(2).text_ellipsis());
+                let what =
+                    s.needs.clone().map(|n| ui::wrap(n).text_size(crate::ui::font(12.5)).line_clamp(2).text_ellipsis());
                 return Some(
                     col.children(what.map(|w| w.text_color(t.ink2)))
                         .when(!open, |d| {
@@ -384,7 +389,11 @@ impl BoardView {
             col.child(head)
                 .children(line.map(|l| {
                     // (a line that a yes is offered beside is never cut)
-                    let l = if mono { exact(&t, l) } else { ui::wrap(l).text_size(px(12.5)).text_color(t.ink2) };
+                    let l = if mono {
+                        exact(&t, l)
+                    } else {
+                        ui::wrap(l).text_size(crate::ui::font(12.5)).text_color(t.ink2)
+                    };
                     l.when(whole, |d| d.line_clamp(3).text_ellipsis())
                 }))
                 .child(
@@ -397,9 +406,9 @@ impl BoardView {
                         .when(whole, |d| {
                             d.child(
                                 btn(&t, SharedString::from(format!("req-more-{}", r.id)), true, false)
-                                    .min_h(px(28.))
+                                    .min_h(crate::ui::font(28.))
                                     .py(px(3.))
-                                    .text_size(px(12.5))
+                                    .text_size(crate::ui::font(12.5))
                                     .role(Role::Button)
                                     .aria_label(word.to_string())
                                     .child(label(word))

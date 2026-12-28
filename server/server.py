@@ -1926,12 +1926,23 @@ class App:
         'no, do this instead' (never yes) for a permission/plan prompt. Returns (result_or_None, extra_note_dict)."""
         try:
             r = self._call(name, {'verb': 'asks', 'sid': sid}, timeout=20)
-            asks = r.get('asks') or []
-        except HttpError:
+            asks = r.get('asks')
+        except HttpError as e:
+            # Older helpers can send messages but do not know the lookup verb.
+            if e.code == 400 and str(e).strip().lower().startswith('unknown verb'):
+                return None, {}
+            raise HttpError(502, 'Could not read the question. Nothing was sent. Try again when connected.',
+                            {'before_send': True}) from e
+        if asks == []:  # the computer answered: nothing is open any more, so what was typed is a message
             return None, {}
-        if not asks or not isinstance(asks[0], dict) or not asks[0].get('id'):
-            return None, {}
+        if not isinstance(asks, list) or not isinstance(asks[0], dict) or not asks[0].get('id'):
+            raise HttpError(409, 'The question changed. Nothing was sent. Check the chat.',
+                            {'before_send': True})
         q = asks[0]
+        shown = s.get('asks')
+        if isinstance(shown, list) and shown and isinstance(shown[0], dict) and shown[0].get('id') not in (None, '', q['id']):
+            raise HttpError(409, 'The question changed. Nothing was sent. Check the chat.',
+                            {'before_send': True})
         qid, kind, acp = q['id'], q.get('kind'), s.get('agent') in fleet_mod.ACP
         send_after = False
         if kind == 'question' and isinstance(q.get('questions'), list) and q['questions']:
@@ -1954,9 +1965,7 @@ class App:
         self.alerts.soon(0)
         self.bump()
         if ans.get('already'):
-            if send_after:
-                raise HttpError(409, 'Already answered. Check the chat before sending your message.')
-            return {'ok': True, 'already': True, 'id': qid, 'note': 'Already answered.'}, {}
+            raise HttpError(409, 'Already answered. Check the chat before sending your message.')
         if send_after:
             return None, {'answered': True, 'answered_id': qid}
         return {'ok': True, 'answered': True, 'id': qid, 'choice': req['choice']}, {}
@@ -1994,7 +2003,11 @@ class App:
         wait_awake = when == 'idle' and body.get('wake') is False and not body.get('voice')
         if wait_awake and 'wait_awake' not in (self.fleet.state.get(name, {}).get('features') or []):
             raise HttpError(409, 'Update this computer before queuing a message without waking the chat.')
-        if not wait_awake and (s.get('status') == 'waiting' or waiting_ov or s.get('asks') or s.get('waiting')) and not fleet_mod.allows_control(
+        # A transcript card (ask) can outlive the prompt. Only live waiting signals
+        # or the helper's open requests (asks) route a typed message to an answer.
+        blocked = s.get('state') == 'blocked' and s.get('status') not in ('done', 'stopped')
+        waiting = s.get('status') == 'waiting' or waiting_ov or s.get('asks') or s.get('waiting') or (blocked and s.get('ask'))
+        if not wait_awake and waiting and not fleet_mod.allows_control(
                 self.fleet.state.get(name) or {}, s.get('agent') or 'claude', 'answer'):
             why = ('Open Terminal and answer the current Codex question there.' if s.get('agent') == 'codex'
                    else 'Answer the question on the chat computer first.')
@@ -2010,7 +2023,7 @@ class App:
         if origin in features_mod.APP_ORIGINS:
             self.feat.subs.wrote(name, sid)
         extra_out = {}
-        if s.get('status') == 'waiting' and not wait_awake:
+        if not wait_awake and waiting:
             if body.get('voice') or origin in ('master_event', 'subchat', 'queue'):
                 raise HttpError(409, 'Answer the question in the chat first.')
             done_ans, extra_out = self._answer_waiting(name, sid, s, text.strip(), self._who(body, origin, peer), as_parent=(origin == 'chat'))
@@ -2863,6 +2876,8 @@ class App:
             self.feat.subs.wrote(name, sid, typed=True)
         if why in ('prompt', 'stop'):
             self.feat.todo.heard(name, body)
+            if why == 'stop' and getattr(self.feat, 'failover', None):
+                self.feat.failover.replied(name, sid)
         if why == 'status' and body.get('model_changed') is True:
             self._poll_soon(name, 0.12)
         elif why != 'status':  # the status line changes all the time; its numbers need no confirming
@@ -6069,6 +6084,9 @@ def make_handler(app):
                         body['message_id'] = rid
                     return app.post(path, body, self.headers.get('User-Agent') or '', self.headers.get('Host') or '',
                                     self.client_address[0] if self.client_address else '')
+                if path == '/api/failover' and body.get('op') == 'resolve':
+                    rid = self.headers.get('X-Request-Id') or ''
+                    body['_choice_request'] = rid if REQUEST_RE.fullmatch(rid) else ''
                 return app.once(self.headers.get('X-Request-Id'), lambda: app.post(
                     path, body, self.headers.get('User-Agent') or '', self.headers.get('Host') or '',
                     self.client_address[0] if self.client_address else ''), path, body)

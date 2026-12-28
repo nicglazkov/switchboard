@@ -381,11 +381,19 @@ class Restart(Base):
                 g.rows = {n: [dict(r) for r in rows] for n, rows in f.rows.items()}
             return g
 
+        def text(path):
+            for _ in range(100):
+                try:
+                    return path.read_text()
+                except PermissionError:  # (Windows, while another thread is replacing this very file)
+                    time.sleep(0.01)
+            return path.read_text()
+
         def put(path, *a, **k):
             out = real(path, *a, **k)
             if Path(path).parent == self.state and Path(path).name in self.FILES:
                 with seen:
-                    kept.append(({x: (self.state / x).read_text() for x in self.FILES if (self.state / x).exists()}, copy(self.f), self.now[0]))
+                    kept.append(({x: text(self.state / x) for x in self.FILES if (self.state / x).exists()}, copy(self.f), self.now[0]))
             return out
 
         def settle(app):

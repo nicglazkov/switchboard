@@ -86,7 +86,7 @@ impl BoardView {
                     div()
                         .px(px(12.))
                         .py(px(18.))
-                        .text_size(px(13.))
+                        .text_size(crate::ui::font(13.))
                         .text_color(t.faint)
                         .child(if tab == ArcTab::Older { "No older chats." } else { "No replaced chats." }),
                 )
@@ -110,7 +110,7 @@ impl BoardView {
                                 .aria_label(topic.clone())
                                 .tooltip(ui::tip_text(topic.clone()))
                                 .active(|d| d.opacity(0.8))
-                                .h(px(40.))
+                                .h(crate::ui::font(40.))
                                 .px(px(10.))
                                 .flex()
                                 .items_center()
@@ -143,11 +143,11 @@ impl BoardView {
                                     None => ui::ring_lamp(&t, 8.).into_any_element(),
                                 })
                                 .child(crate::acct_ui::said_mark(&t, runs, 20.))
-                                .child(ui::line(topic).flex_1().text_size(px(13.)))
+                                .child(ui::line(topic).flex_1().text_size(crate::ui::font(13.)))
                                 .child(
                                     div()
                                         .flex_none()
-                                        .text_size(px(11.5))
+                                        .text_size(crate::ui::font(11.5))
                                         .text_color(t.faint)
                                         .whitespace_nowrap()
                                         .child(meta),
@@ -188,12 +188,12 @@ impl BoardView {
                             .gap(px(4.))
                             .child(
                                 div()
-                                    .text_size(px(15.))
+                                    .text_size(crate::ui::font(15.))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(t.ink)
                                     .child("Archive"),
                             )
-                            .child(div().text_size(px(12.)).text_color(t.faint).child(
+                            .child(div().text_size(crate::ui::font(12.)).text_color(t.faint).child(
                                 "These chats haven't been deleted. A chat returns to the board when its agent \
                                          replies again.",
                             )),
@@ -223,7 +223,7 @@ impl BoardView {
                                     .flex_none()
                                     .px(px(16.))
                                     .pb(px(8.))
-                                    .text_size(px(12.))
+                                    .text_size(crate::ui::font(12.))
                                     .text_color(t.faint)
                                     .child(note),
                             )

@@ -388,9 +388,11 @@ impl BoardView {
             return;
         }
         let me = cx.entity().downgrade();
+        let session = s.session.clone();
+        let base = s.base.clone();
         let (id, new) = (of.clone(), name.clone());
         let done = move |res: Result<(), String>, cx: &mut App| {
-            let _ = me.update(cx, |v, cx| v.name_said(&id, &was, &new, res, cx));
+            let _ = me.update(cx, |v, cx| v.name_reply(&session, &id, &was, &new, res, cx));
         };
         match of {
             Of::Account(id) => {
@@ -415,7 +417,7 @@ impl BoardView {
                 let core = self.app.read(cx).core.clone();
                 let app = self.app.clone();
                 cx.spawn(async move |_, cx| {
-                    let res = cx.background_executor().spawn(async move { core.machines_edit(&body) }).await;
+                    let res = cx.background_executor().spawn(async move { core.machines_edit_at(&base, &body) }).await;
                     cx.update(|cx| {
                         if res.is_ok() {
                             app.update(cx, |a, cx| a.refresh_in(Duration::from_millis(300), cx));
@@ -426,6 +428,21 @@ impl BoardView {
                 .detach();
             }
         }
+    }
+
+    pub(super) fn name_reply(
+        &mut self,
+        session: &Arc<()>,
+        of: &Of,
+        was: &str,
+        name: &str,
+        res: Result<(), String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.setup.as_ref().is_some_and(|current| !Arc::ptr_eq(&current.session, session)) {
+            return;
+        }
+        self.name_said(of, was, name, res, cx);
     }
 
     /// A name was saved, or not. One that wasn't stays in its field with the reason, and says so on another page.
@@ -508,14 +525,14 @@ impl BoardView {
             .flex_1()
             .min_w(px(120.))
             .max_w(px(300.))
-            .h(px(32.))
+            .h(crate::ui::font(32.))
             .px(px(10.))
             .flex()
             .items_center()
             .rounded(px(ui::R_CTRL))
             .bg(t.panel)
             .shadow(vec![Theme::ring(t.line2)])
-            .text_size(px(13.5))
+            .text_size(crate::ui::font(13.5))
             .text_color(t.ink)
             .map(|d| match f {
                 Some(f) => d.child(gpui_base::Input::new(&f.input)),
@@ -529,7 +546,7 @@ impl BoardView {
         let here = |w: &&Wrong| s.fields.iter().any(|f| f.of == w.of);
         let mut all: Vec<String> = s.wrong.iter().filter(here).map(|w| w.why.clone()).collect();
         all.extend(s.err.clone().or_else(|| app.acct_err.clone().filter(|_| s.page == Page::Account)));
-        let all = all.into_iter().map(|e| ui::wrap(e).text_size(px(13.)).text_color(t.bad));
+        let all = all.into_iter().map(|e| ui::wrap(e).text_size(crate::ui::font(13.)).text_color(t.bad));
         let some = all.len() > 0;
         some.then(|| div().flex().flex_col().gap(px(4.)).children(all).into_any_element())
     }
@@ -544,7 +561,7 @@ impl BoardView {
                 .flex()
                 .flex_col()
                 .gap(px(8.))
-                .child(div().text_size(px(13.)).text_color(t.ink2).child("Name on the board"))
+                .child(div().text_size(crate::ui::font(13.)).text_color(t.ink2).child("Name on the board"))
                 .child(div().flex().child(self.name_box(
                     c,
                     s,
@@ -573,7 +590,7 @@ impl BoardView {
 
     pub(super) fn setup_connections(&self, c: &Ctx, s: &Setup) -> Strip {
         let t = c.t;
-        let mut body = div().flex().flex_col().gap(px(8.)).text_size(px(13.)).text_color(t.ink2);
+        let mut body = div().flex().flex_col().gap(px(8.)).text_size(crate::ui::font(13.)).text_color(t.ink2);
         for (id, label, detail) in keys::CONNECTIONS {
             if id == "switchboard" && keys::offered_relay().is_none() {
                 body = body.child(ui::wrap(keys::NO_RELAY));
@@ -593,7 +610,9 @@ impl BoardView {
                 && selected
                 && let Some(field) = &s.relay_field
             {
-                body = body.child(div().h(px(34.)).border_1().border_color(t.line).child(gpui_base::Input::new(field)));
+                body = body.child(
+                    div().h(crate::ui::font(34.)).border_1().border_color(t.line).child(gpui_base::Input::new(field)),
+                );
             }
         }
         let mut links = div().flex().flex_wrap();
@@ -806,9 +825,9 @@ impl BoardView {
         let rows = mine.iter().map(|(a, st)| self.account_row(c, s, a, st, there));
         self.agent_box(&t, agent, go)
             .children(rows)
-            .children(how.map(|h| ui::wrap(h).text_size(px(12.5)).text_color(t.ink2)))
+            .children(how.map(|h| ui::wrap(h).text_size(crate::ui::font(12.5)).text_color(t.ink2)))
             .children(command.map(|cmd| Self::runs(&t, cmd)))
-            .children(failed.map(|f| ui::wrap(f.0).text_size(px(12.5)).text_color(t.bad)))
+            .children(failed.map(|f| ui::wrap(f.0).text_size(crate::ui::font(12.5)).text_color(t.bad)))
             .children(help)
             .children(self.setup_never_ask(c, agent))
             .into_any_element()
@@ -842,8 +861,13 @@ impl BoardView {
                         .flex()
                         .flex_col()
                         .gap(px(2.))
-                        .child(div().text_size(px(12.5)).text_color(t.ink).child(label))
-                        .child(ui::wrap(note).text_size(px(11.5)).line_height(relative(1.35)).text_color(t.dim)),
+                        .child(div().text_size(crate::ui::font(12.5)).text_color(t.ink).child(label))
+                        .child(
+                            ui::wrap(note)
+                                .text_size(crate::ui::font(11.5))
+                                .line_height(relative(1.35))
+                                .text_color(t.dim),
+                        ),
                 )
                 .child(sw)
                 .into_any_element(),
@@ -856,8 +880,12 @@ impl BoardView {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(ui::wrap("This command will run in a terminal you can see.").text_size(px(12.5)).text_color(t.ink2))
-            .child(ui::wrap(command).font_family(NUM).text_size(px(12.)).text_color(t.ink2))
+            .child(
+                ui::wrap("This command will run in a terminal you can see.")
+                    .text_size(crate::ui::font(12.5))
+                    .text_color(t.ink2),
+            )
+            .child(ui::wrap(command).font_family(NUM).text_size(crate::ui::font(12.)).text_color(t.ink2))
     }
 
     /// A card with an agent's name, and what its button is.
@@ -871,7 +899,7 @@ impl BoardView {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_size(px(14.5))
+                    .text_size(crate::ui::font(14.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.ink)
                     .child(agent.name()),
@@ -940,7 +968,7 @@ impl BoardView {
                     .items_center()
                     .gap(px(6.))
                     .when(ready, |d| d.child(badge(t.warm, "check")))
-                    .child(ui::wrap(said.to_string()).text_size(px(12.5)).text_color(t.ink2)),
+                    .child(ui::wrap(said.to_string()).text_size(crate::ui::font(12.5)).text_color(t.ink2)),
             )
             .children(again)
             .children(cancel)
@@ -1063,17 +1091,17 @@ impl BoardView {
             _ => "Remove a device here or in Settings > Devices to block its access to your chats.",
         };
         let body = if n == 0 {
-            let tip = ui::wrap(hostsetup::find_tip(s.os)).text_size(px(13.)).line_height(relative(1.5));
+            let tip = ui::wrap(hostsetup::find_tip(s.os)).text_size(crate::ui::font(13.)).line_height(relative(1.5));
             tip.text_color(t.ink2).into_any_element()
         } else {
             let rows = s.phones.iter().map(|p| {
                 div()
-                    .min_h(px(40.))
+                    .min_h(crate::ui::font(40.))
                     .flex()
                     .items_center()
                     .gap(px(10.))
                     .child(badge(t.warm, "check"))
-                    .child(ui::wrap(p.name.clone()).flex_1().text_size(px(14.)).text_color(t.ink))
+                    .child(ui::wrap(p.name.clone()).flex_1().text_size(crate::ui::font(14.)).text_color(t.ink))
                     .child(self.drop_btn(c, s, p))
             });
             div().flex().flex_col().gap(px(4.)).children(rows).children(Self::said_err(&t, s, c.app)).into_any_element()
@@ -1173,14 +1201,15 @@ impl BoardView {
                 "Get a connection command here. Run it in a terminal on the other computer to install the Switchboard \
                  helper and connect it.",
             )
-            .text_size(px(13.))
+            .text_size(crate::ui::font(13.))
             .line_height(relative(1.5))
             .text_color(t.ink2)
             .into_any_element()
         } else {
             let rows = others.iter().map(|(name, label, on)| {
                 let of = Of::Computer(name.clone());
-                let off = (!on && n > 1).then(|| ui::wrap("Offline").text_size(px(12.5)).text_color(t.ink2));
+                let off =
+                    (!on && n > 1).then(|| ui::wrap("Offline").text_size(crate::ui::font(12.5)).text_color(t.ink2));
                 let name = self.name_box(c, s, &of, label, "Computer name".into());
                 div().flex().items_center().gap(px(10.)).child(name).children(off)
             });
@@ -1318,12 +1347,11 @@ impl BoardView {
             ));
         }
         let undo_install = s.undo.iter().any(|step| matches!(step, undo::Change::Install(_)));
-        if !s.again && !s.before && !undo_install {
+        if !s.again && !s.before {
             for step in s.install.steps.iter().rev().filter(|step| step.state == StepState::Done) {
                 v.push((
                     format!("Completed setup step: {}", step.title),
-                    "Undo keeps installed files and services. Setup cannot verify which files were already here."
-                        .into(),
+                    "Undo keeps installed files and services so the home computer stays available.".into(),
                     None,
                 ));
             }

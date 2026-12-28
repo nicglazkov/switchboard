@@ -665,14 +665,20 @@ impl Render for AccountsView {
                     .items_baseline()
                     .flex_wrap()
                     .gap(px(10.))
-                    .child(div().text_size(px(20.)).font_weight(FontWeight::BOLD).text_color(t.ink).child("Accounts"))
-                    .child(div().text_size(px(13.)).text_color(t.dim).child(sub)),
+                    .child(
+                        div()
+                            .text_size(crate::ui::font(20.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(t.ink)
+                            .child("Accounts"),
+                    )
+                    .child(div().text_size(crate::ui::font(13.)).text_color(t.dim).child(sub)),
             )
             .child(ui::spacer())
             .child(
                 ui::line_btn(&t, "acct-refresh", 32.)
                     .px(px(12.))
-                    .text_size(px(13.))
+                    .text_size(crate::ui::font(13.))
                     .child(ui::icon("relaunch", 13., t.ink2))
                     .child("Check again")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -682,7 +688,7 @@ impl Render for AccountsView {
             .child(
                 ui::line_btn(&t, "acct-many", 32.)
                     .px(px(12.))
-                    .text_size(px(13.))
+                    .text_size(crate::ui::font(13.))
                     .child(crate::agents_win::TITLE)
                     .tooltip(ui::tip(crate::agents_win::ABOUT))
                     .on_click(|_: &ClickEvent, _, cx| crate::agents_win::open(None, None, cx)),
@@ -705,7 +711,7 @@ impl Render for AccountsView {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .text_size(px(12.5))
+                    .text_size(crate::ui::font(12.5))
                     .text_color(t.bad)
                     .child(ui::icon("warn", 13., t.bad))
                     .child(ui::wrap(e)),
@@ -812,7 +818,7 @@ fn cols(narrow: bool, spend: bool) -> Vec<(&'static str, f32)> {
 
 fn group_row(t: &Theme, agent: Agent) -> AnyElement {
     div()
-        .h(px(40.))
+        .h(crate::ui::font(40.))
         .mt(px(6.))
         .px(px(14.))
         .flex()
@@ -820,21 +826,27 @@ fn group_row(t: &Theme, agent: Agent) -> AnyElement {
         .pb(px(8.))
         .gap(px(8.))
         .child(au::outline_mark(t, agent, 15., t.ink2))
-        .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink2).child(agent.name()))
+        .child(
+            div()
+                .text_size(crate::ui::font(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.ink2)
+                .child(agent.name()),
+        )
         .into_any_element()
 }
 
 impl AccountsView {
     fn head_row(&self, t: &Theme, narrow: bool) -> AnyElement {
         let mut row = div()
-            .h(px(32.))
+            .h(crate::ui::font(32.))
             .px(px(14.))
             .flex()
             .items_center()
             .gap(px(12.))
             .border_b_1()
             .border_color(t.line)
-            .text_size(px(11.5))
+            .text_size(crate::ui::font(11.5))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(t.dim)
             .child(div().flex_1().min_w(px(if narrow { 156. } else { 180. })).pl(px(41.)).child("Profile"));
@@ -888,7 +900,7 @@ impl AccountsView {
                             last_group = Some(g);
                             col = col.child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(crate::ui::font(11.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.dim)
                                     .child(g.to_string()),
@@ -902,7 +914,13 @@ impl AccountsView {
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))
-                                .child(div().w(px(36.)).text_size(px(11.5)).text_color(t.dim).child(win.label()))
+                                .child(
+                                    div()
+                                        .w(px(36.))
+                                        .text_size(crate::ui::font(11.5))
+                                        .text_color(t.dim)
+                                        .child(win.label()),
+                                )
                                 .child(div().w(px(90.)).child(au::win_meter(
                                     t,
                                     format!("acct-agy-{name}-{k}"),
@@ -921,18 +939,21 @@ impl AccountsView {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_size(px(11.5))
+                                        .text_size(crate::ui::font(11.5))
                                         .text_color(t.dim)
                                         .child(win.short_reset(now)),
                                 ),
                         );
                     }
                     if let Some(age) = agy_age {
-                        col = col.child(div().text_size(px(11.5)).text_color(t.dim).child(age));
+                        col = col.child(div().text_size(crate::ui::font(11.5)).text_color(t.dim).child(age));
                     }
                     if let Some(err) = agy_err {
                         col = col.child(
-                            div().text_size(px(11.5)).text_color(t.cold).child(format!("Couldn't refresh: {err}")),
+                            div()
+                                .text_size(crate::ui::font(11.5))
+                                .text_color(t.cold)
+                                .child(format!("Couldn't refresh: {err}")),
                         );
                     }
                     col.into_any_element()
@@ -944,11 +965,11 @@ impl AccountsView {
                     } else {
                         line
                     };
-                    ui::wrap(text).flex_1().text_size(px(12.5)).text_color(t.dim).into_any_element()
+                    ui::wrap(text).flex_1().text_size(crate::ui::font(12.5)).text_color(t.dim).into_any_element()
                 };
                 Some(
                     div()
-                        .min_h(px(56.))
+                        .min_h(crate::ui::font(56.))
                         .px(px(14.))
                         .py(px(8.))
                         .flex()
@@ -966,14 +987,14 @@ impl AccountsView {
                                 .gap(px(2.))
                                 .child(
                                     ui::wrap(places)
-                                        .text_size(px(14.))
+                                        .text_size(crate::ui::font(14.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(t.ink),
                                 )
                                 .children(
                                     version
                                         .filter(|_| account.is_none_or(|a| a.machines.len() == 1))
-                                        .map(|v| ui::line(v).text_size(px(12.)).text_color(t.dim)),
+                                        .map(|v| ui::line(v).text_size(crate::ui::font(12.)).text_color(t.dim)),
                                 ),
                         )
                         .child(div().flex_none().w(px(span)).flex().items_center().gap(px(12.)).child(right).children(
@@ -1000,7 +1021,8 @@ impl AccountsView {
         let m = app.snap.machine(machine)?;
         let (line, cmd) = missing(m, agent)?;
         let agent = program(agent);
-        let small = |s: String| ui::wrap(s).text_size(px(12.5)).line_height(relative(1.4)).text_color(t.ink2);
+        let small =
+            |s: String| ui::wrap(s).text_size(crate::ui::font(12.5)).line_height(relative(1.4)).text_color(t.ink2);
         let asked = app.setup_asks(machine, agent).map(|a| (a.op.anyway(), a.why.clone()));
         let why = app.setup_why(machine, agent).filter(|_| asked.is_none()).map(str::to_string);
         let (opening, tab) = (app.setup_opening(machine, agent), app.setup_tab(machine, agent));
@@ -1032,7 +1054,7 @@ impl AccountsView {
                 })
             };
             card = card
-                .child(ui::wrap(cmd).font_family(NUM).text_size(px(12.)).text_color(t.ink))
+                .child(ui::wrap(cmd).font_family(NUM).text_size(crate::ui::font(12.)).text_color(t.ink))
                 .children(asked.map(|(_, why)| small(why)))
                 .children(why.map(|w| small(w).text_color(t.bad)))
                 .child(div().flex().child(b));
@@ -1078,17 +1100,17 @@ impl AccountsView {
                             .gap(px(7.))
                             .child(
                                 ui::wrap(a.name.clone())
-                                    .text_size(px(14.))
+                                    .text_size(crate::ui::font(14.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.ink),
                             )
                             .when(a.default_tag(), |d| d.child(ui::tag(t, "Default"))),
                     )
-                    .child(ui::line(a.plan_long()).text_size(px(12.)).text_color(t.dim))
+                    .child(ui::line(a.plan_long()).text_size(crate::ui::font(12.)).text_color(t.dim))
                     .when(a.agent == Agent::Codex, |d| {
                         d.child(
                             ui::wrap(a.machines.iter().map(|m| m.label.as_str()).collect::<Vec<_>>().join(", "))
-                                .text_size(px(12.))
+                                .text_size(crate::ui::font(12.))
                                 .text_color(t.dim),
                         )
                     }),
@@ -1136,14 +1158,16 @@ impl AccountsView {
                         .flex()
                         .items_center()
                         .gap(px(12.))
-                        .child(ui::wrap(line).flex_1().text_size(px(12.5)).text_color(if a.state.alarm() {
-                            t.bad
-                        } else {
-                            t.dim
-                        }))
+                        .child(
+                            ui::wrap(line).flex_1().text_size(crate::ui::font(12.5)).text_color(if a.state.alarm() {
+                                t.bad
+                            } else {
+                                t.dim
+                            }),
+                        )
                         .children(action.map(|label| {
                             ui::line_btn(t, SharedString::from(format!("acct-act-{}", ac::usage_key(a))), 28.)
-                                .text_size(px(12.5))
+                                .text_size(crate::ui::font(12.5))
                                 .aria_label(format!("{label} for {}", a.name))
                                 .child(label)
                                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -1160,7 +1184,7 @@ impl AccountsView {
                     div()
                         .flex_none()
                         .w(px(span))
-                        .text_size(px(12.5))
+                        .text_size(crate::ui::font(12.5))
                         .text_color(if a.usage_error.is_some() { t.bad } else { t.dim })
                         .child(a.unread_line()),
                 )
@@ -1179,12 +1203,13 @@ impl AccountsView {
                         div()
                             .font_family(NUM)
                             .font_weight(FontWeight::BOLD)
-                            .text_size(px(13.))
+                            .text_size(crate::ui::font(13.))
                             .text_color(if a.balance.is_some() { t.ink } else { t.faint })
                             .child(a.balance.clone().unwrap_or_else(|| "--".into())),
                     )
                     .children(
-                        main.and_then(|w| w.sub.clone()).map(|x| div().text_size(px(12.)).text_color(t.dim).child(x)),
+                        main.and_then(|w| w.sub.clone())
+                            .map(|x| div().text_size(crate::ui::font(12.)).text_color(t.dim).child(x)),
                     )
                     .into_any_element(),
             )
@@ -1202,23 +1227,28 @@ impl AccountsView {
                 div()
                     .flex_none()
                     .w(px(118.))
-                    .text_size(px(12.5))
+                    .text_size(crate::ui::font(12.5))
                     .text_color(if a.limit(now).is_some() { t.bad } else { t.ink2 })
                     .child(reset),
             );
         }
         row = row.child(div().flex_none().w(px(84.)).child(match a.activity() {
             Some((words, run)) => au::run_text(t, words, run).into_any_element(),
-            None => div().text_size(px(12.5)).text_color(t.faint).child("Idle").into_any_element(),
+            None => div().text_size(crate::ui::font(12.5)).text_color(t.faint).child("Idle").into_any_element(),
         }));
         if !narrow && self.spend {
-            row =
-                row.child(div().flex_none().w(px(92.)).font_family(NUM).text_size(px(12.5)).text_color(t.ink2).child(
-                    match a.week_cost {
+            row = row.child(
+                div()
+                    .flex_none()
+                    .w(px(92.))
+                    .font_family(NUM)
+                    .text_size(crate::ui::font(12.5))
+                    .text_color(t.ink2)
+                    .child(match a.week_cost {
                         Some(c) => format!("${c:.2}"),
                         None => "--".into(),
-                    },
-                ));
+                    }),
+            );
         }
         row.into_any_element()
     }
@@ -1270,21 +1300,21 @@ impl AccountsView {
             .child(marks)
             .child(
                 div()
-                    .text_size(px(15.))
+                    .text_size(crate::ui::font(15.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.ink)
                     .child("Only the default account so far."),
             )
             .child(
                 ui::wrap("Add a second account, like Work, to keep its chats, limits and budget apart.")
-                    .text_size(px(13.))
+                    .text_size(crate::ui::font(13.))
                     .text_color(t.dim),
             )
             .child(
                 ui::line_btn(t, "acct-add-empty", 32.)
                     .mt(px(4.))
                     .px(px(14.))
-                    .text_size(px(13.))
+                    .text_size(crate::ui::font(13.))
                     .child(ui::icon("plus", 13., t.ink2))
                     .child("Add account")
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.start_add(window, cx))),
@@ -1310,8 +1340,8 @@ fn cell_meter(t: &Theme, id: String, epoch: u64, delay: u64, w: &ac::Win, label:
                 .child(div().flex_1().child(au::win_meter(t, id, epoch, delay, w, 6.)))
                 .child(div().w(px(38.)).flex().justify_end().child(au::value(t, w.value(), w.tone(), 12.5))),
         )
-        .when(!label.is_empty(), |d| d.child(div().text_size(px(11.5)).text_color(t.dim).child(label)))
-        .children(w.sub.clone().map(|s| div().text_size(px(11.5)).text_color(t.dim).child(s)))
+        .when(!label.is_empty(), |d| d.child(div().text_size(crate::ui::font(11.5)).text_color(t.dim).child(label)))
+        .children(w.sub.clone().map(|s| div().text_size(crate::ui::font(11.5)).text_color(t.dim).child(s)))
         .into_any_element()
 }
 
@@ -1349,10 +1379,15 @@ impl AccountsView {
                     .flex()
                     .flex_col()
                     .gap(px(4.))
-                    .child(ui::wrap(a.usage_name()).text_size(px(16.)).font_weight(FontWeight::BOLD).text_color(t.ink))
+                    .child(
+                        ui::wrap(a.usage_name())
+                            .text_size(crate::ui::font(16.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(t.ink),
+                    )
                     .child(
                         ui::line(format!("{}, {}", a.agent.name(), a.plan_long()))
-                            .text_size(px(12.5))
+                            .text_size(crate::ui::font(12.5))
                             .text_color(t.dim),
                     )
                     .child(div().pt(px(4.)).flex().child(au::state_pill(t, a, now))),
@@ -1377,7 +1412,7 @@ impl AccountsView {
                     .flex()
                     .items_start()
                     .gap(px(8.))
-                    .text_size(px(12.5))
+                    .text_size(crate::ui::font(12.5))
                     .text_color(t.ink2)
                     .child(ui::icon("info", 13., t.dim))
                     .child(ui::wrap(n.clone()).flex_1()),
@@ -1387,7 +1422,7 @@ impl AccountsView {
         if a.state.ok() && !a.checking() {
             let mut lim = section(t, "Limits");
             if a.reports_nothing() {
-                lim = lim.child(ui::wrap(QUIET_LINE).text_size(px(12.5)).text_color(t.dim));
+                lim = lim.child(ui::wrap(QUIET_LINE).text_size(crate::ui::font(12.5)).text_color(t.dim));
             }
             if let Some(b) = &a.balance {
                 lim = lim.child(big_line(t, "Balance", b.clone(), None));
@@ -1403,7 +1438,9 @@ impl AccountsView {
                             .gap(px(4.))
                             .child(big_line(t, "Plan", left.replace(" of the plan left", " left"), None))
                             .when(!w.short_reset(now).is_empty(), |d| {
-                                d.child(div().text_size(px(12.)).text_color(t.dim).child(w.short_reset(now)))
+                                d.child(
+                                    div().text_size(crate::ui::font(12.)).text_color(t.dim).child(w.short_reset(now)),
+                                )
                             }),
                     );
                     continue;
@@ -1422,7 +1459,7 @@ impl AccountsView {
                             .gap(px(8.))
                             .child(
                                 div()
-                                    .text_size(px(13.))
+                                    .text_size(crate::ui::font(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.ink)
                                     .child(crate::usage::kind_title(w.kind)),
@@ -1436,14 +1473,15 @@ impl AccountsView {
                     note = format!("{note}. On pace for {}%", (p * 100.).round() as i64);
                 }
                 if !note.is_empty() {
-                    col = col.child(div().text_size(px(12.)).text_color(t.dim).child(note));
+                    col = col.child(div().text_size(crate::ui::font(12.)).text_color(t.dim).child(note));
                 }
                 lim = lim.child(col);
             }
             body = body.child(lim);
         } else {
             let line = a.state_line().unwrap_or_else(|| a.unread_line());
-            body = body.child(section(t, "Limits").child(ui::wrap(line).text_size(px(12.5)).text_color(t.dim)));
+            body = body
+                .child(section(t, "Limits").child(ui::wrap(line).text_size(crate::ui::font(12.5)).text_color(t.dim)));
         }
         // Use by day
         let usage = if a.default { app.usage.as_ref() } else { app.acct_usage.get(&a.id) };
@@ -1474,7 +1512,8 @@ impl AccountsView {
             if a.week_cost.is_some() {
                 week = week.child(stats);
             }
-            week = week.child(ui::wrap(line).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.dim));
+            week = week
+                .child(ui::wrap(line).text_size(crate::ui::font(12.5)).line_height(relative(1.45)).text_color(t.dim));
         } else {
             let (daily, hard, today) = match &budget {
                 Some(b) => {
@@ -1497,7 +1536,7 @@ impl AccountsView {
             week = week.child(stats);
             if a.default {
                 week =
-                    week.child(ui::link(t, "ins-budget", "Budget settings").text_size(px(12.)).on_click(
+                    week.child(ui::link(t, "ins-budget", "Budget settings").text_size(crate::ui::font(12.)).on_click(
                         |_: &ClickEvent, _, cx| crate::settings::open_at(crate::settings::Section::Budget, cx),
                     ));
             }
@@ -1507,7 +1546,7 @@ impl AccountsView {
         if let Some(x) = sb_core::usage::extra_view(usage.filter(|_| extra).and_then(|u| u.account.as_ref())) {
             let mut ex = section(t, "Extra usage").child(
                 div()
-                    .text_size(px(12.5))
+                    .text_size(crate::ui::font(12.5))
                     .text_color(match x.tone {
                         sb_core::Tone::Bad => t.bad,
                         sb_core::Tone::Warn => t.cold,
@@ -1536,7 +1575,9 @@ impl AccountsView {
             .collect();
         let mut run = section(t, "Running now");
         if chats.is_empty() {
-            run = run.child(div().text_size(px(12.5)).text_color(t.faint).child("No chats are using this account."));
+            run = run.child(
+                div().text_size(crate::ui::font(12.5)).text_color(t.faint).child("No chats are using this account."),
+            );
         }
         for (topic, label, working) in chats {
             run = run.child(
@@ -1544,7 +1585,7 @@ impl AccountsView {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .text_size(px(12.5))
+                    .text_size(crate::ui::font(12.5))
                     .child(div().flex_none().size(px(6.)).rounded_full().bg(if working { t.run } else { t.faint }))
                     .child(ui::line(topic).flex_1().text_color(t.ink2))
                     .child(div().flex_none().text_color(t.dim).child(label)),
@@ -1561,7 +1602,7 @@ impl AccountsView {
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .text_size(px(12.5))
+                .text_size(crate::ui::font(12.5))
                 .child(ui::machine_icon(&m.machine, 13., t.dim))
                 .child(ui::line(m.label.clone()).flex_1().text_color(t.ink2))
                 .child(div().flex_none().text_color(if m.state.alarm() { t.bad } else { t.dim }).child(a.word_on(m)));
@@ -1645,7 +1686,7 @@ impl AccountsView {
         if a.folders.is_empty() {
             s = s.child(
                 div()
-                    .text_size(px(12.5))
+                    .text_size(crate::ui::font(12.5))
                     .text_color(t.faint)
                     .child("New chats in a tied folder start on this account."),
             );
@@ -1655,7 +1696,7 @@ impl AccountsView {
             let (acct, gone) = (a.on_computer(m), f.clone());
             chips = chips.child(
                 div()
-                    .h(px(26.))
+                    .h(crate::ui::font(26.))
                     .pl(px(8.))
                     .pr(px(4.))
                     .flex()
@@ -1663,7 +1704,7 @@ impl AccountsView {
                     .gap(px(6.))
                     .rounded(px(ui::R_CHIP))
                     .bg(t.chip_bg)
-                    .text_size(px(12.))
+                    .text_size(crate::ui::font(12.))
                     .text_color(t.ink2)
                     .child(ui::icon("lock", 11., t.dim))
                     .child(ui::line(format!("{}: {}", m.label, sb_core::fmt::last_seg(f))).max_w(px(200.)))
@@ -1689,13 +1730,13 @@ impl AccountsView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .h(px(30.))
+                            .h(crate::ui::font(30.))
                             .px(px(8.))
                             .rounded(px(ui::R_CTRL))
                             .shadow(vec![Theme::ring(t.line2)])
                             .flex()
                             .items_center()
-                            .text_size(px(12.5))
+                            .text_size(crate::ui::font(12.5))
                             .child(gpui_base::Input::new(&self.tie)),
                     )
                     .flex_wrap()
@@ -1715,12 +1756,12 @@ impl AccountsView {
                     })),
             );
         } else {
-            s = s.child(ui::link(t, "tie-open", "Tie a folder").text_size(px(12.5)).on_click(cx.listener(
-                |this, _: &ClickEvent, _, cx| {
+            s = s.child(ui::link(t, "tie-open", "Tie a folder").text_size(crate::ui::font(12.5)).on_click(
+                cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.tying = true;
                     cx.notify();
-                },
-            )));
+                }),
+            ));
         }
         s
     }
@@ -1729,7 +1770,7 @@ impl AccountsView {
 fn section(t: &Theme, title: &str) -> gpui::Div {
     div().pt(px(16.)).flex().flex_col().gap(px(10.)).child(
         div()
-            .text_size(px(11.5))
+            .text_size(crate::ui::font(11.5))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(t.dim)
             .child(SharedString::from(title.to_string())),
@@ -1741,10 +1782,23 @@ fn big_line(t: &Theme, label: &str, value: String, sub: Option<String>) -> gpui:
         .flex()
         .items_baseline()
         .gap(px(8.))
-        .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink).child(label.to_string()))
+        .child(
+            div()
+                .text_size(crate::ui::font(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.ink)
+                .child(label.to_string()),
+        )
         .child(ui::spacer())
-        .child(div().font_family(NUM).font_weight(FontWeight::BOLD).text_size(px(13.)).text_color(t.ink).child(value))
-        .children(sub.map(|s| div().text_size(px(12.)).text_color(t.dim).child(s)))
+        .child(
+            div()
+                .font_family(NUM)
+                .font_weight(FontWeight::BOLD)
+                .text_size(crate::ui::font(13.))
+                .text_color(t.ink)
+                .child(value),
+        )
+        .children(sub.map(|s| div().text_size(crate::ui::font(12.)).text_color(t.dim).child(s)))
 }
 
 fn stat(t: &Theme, name: &'static str, value: String) -> gpui::Div {
@@ -1754,11 +1808,11 @@ fn stat(t: &Theme, name: &'static str, value: String) -> gpui::Div {
         .flex()
         .flex_col()
         .gap(px(3.))
-        .child(div().text_size(px(11.5)).text_color(t.dim).child(name))
+        .child(div().text_size(crate::ui::font(11.5)).text_color(t.dim).child(name))
         .child(
             div()
                 .when(value.starts_with(|c: char| c.is_ascii_digit() || c == '$'), |d| d.font_family(NUM))
-                .text_size(px(14.))
+                .text_size(crate::ui::font(14.))
                 .font_weight(FontWeight::BOLD)
                 .text_color(t.ink)
                 .child(value),
@@ -1797,7 +1851,7 @@ fn day_bars(t: &Theme, a: &Account, days: &[sb_core::usage::DaySlot], epoch: u64
                 .child(div().w_full().h(px(h)).flex().flex_col().justify_end().child(bar))
                 .child(
                     div()
-                        .text_size(px(10.5))
+                        .text_size(crate::ui::font(10.5))
                         .font_weight(if d.today { FontWeight::BOLD } else { FontWeight::NORMAL })
                         .text_color(if d.today { t.ink } else { t.dim })
                         .child(d.label),
@@ -1871,19 +1925,25 @@ impl AccountsView {
             .flex()
             .items_center()
             .gap(px(10.))
-            .child(div().text_size(px(16.)).font_weight(FontWeight::BOLD).text_color(t.ink).child(if f.replace {
-                "Replace key"
-            } else {
-                "Add account"
-            }))
+            .child(
+                div()
+                    .text_size(crate::ui::font(16.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(t.ink)
+                    .child(if f.replace { "Replace key" } else { "Add account" }),
+            )
             .child(ui::spacer())
-            .when(!f.replace, |d| d.child(div().text_size(px(12.)).text_color(t.dim).child(format!("Step {n} of 3"))));
+            .when(!f.replace, |d| {
+                d.child(div().text_size(crate::ui::font(12.)).text_color(t.dim).child(format!("Step {n} of 3")))
+            });
         let mut body = div().px(px(22.)).pb(px(20.)).flex().flex_col().gap(px(14.));
         let mut foot =
             div().px(px(22.)).py(px(14.)).border_t_1().border_color(t.line).flex().items_center().gap(px(8.));
         match step {
             Step::Agent => {
-                body = body.child(div().text_size(px(13.)).text_color(t.dim).child("Which agent is the account for?"));
+                body = body.child(
+                    div().text_size(crate::ui::font(13.)).text_color(t.dim).child("Which agent is the account for?"),
+                );
                 let mut grid = div().flex().flex_wrap().gap(px(10.));
                 let codex_here = !self.goes_on_there(Agent::Codex, cx);
                 let app = self.app.read(cx);
@@ -1918,12 +1978,12 @@ impl AccountsView {
                                 .gap(px(2.))
                                 .child(
                                     div()
-                                        .text_size(px(13.))
+                                        .text_size(crate::ui::font(13.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(t.ink)
                                         .child(agent.name()),
                                 )
-                                .child(div().text_size(px(11.5)).text_color(t.dim).child(match agent {
+                                .child(div().text_size(crate::ui::font(11.5)).text_color(t.dim).child(match agent {
                                     Agent::Claude => "Its own sign-in",
                                     Agent::Codex if codex_here => "ChatGPT or an API key",
                                     Agent::Codex => "See what each computer needs",
@@ -1965,20 +2025,20 @@ impl AccountsView {
                     .child(field_lbl(t, "Name"))
                     .child(
                         div()
-                            .h(px(34.))
+                            .h(crate::ui::font(34.))
                             .px(px(10.))
                             .rounded(px(ui::R_CTRL))
                             .shadow(vec![Theme::ring(if taken { t.bad } else { t.line2 })])
                             .bg(t.panel)
                             .flex()
                             .items_center()
-                            .text_size(px(13.5))
+                            .text_size(crate::ui::font(13.5))
                             .child(gpui_base::Input::new(&self.name)),
                     )
                     .when(taken, |d| {
                         d.child(
                             div()
-                                .text_size(px(12.))
+                                .text_size(crate::ui::font(12.))
                                 .text_color(t.bad)
                                 .child("There is already an account with that name on this computer."),
                         )
@@ -2033,16 +2093,16 @@ impl AccountsView {
                 } else if machines.is_empty() {
                     let (why, bad) = none_can(self.app.read(cx));
                     let c = if bad { t.bad } else { t.dim };
-                    body = body.child(ui::wrap(why).text_size(px(12.5)).text_color(c));
+                    body = body.child(ui::wrap(why).text_size(crate::ui::font(12.5)).text_color(c));
                 }
                 // The computers that aren't there to pick, and why. (Not before the list is here: nobody knows yet.)
                 let app = self.app.read(cx);
                 let agent = f.agent;
                 if app.accounts_list.is_some() {
                     let out = app.snap.machines.iter().filter_map(|m| cant_add(app, m, agent));
-                    body = body.children(
-                        out.map(|w| ui::wrap(w).text_size(px(12.)).line_height(relative(1.4)).text_color(t.dim)),
-                    );
+                    body = body.children(out.map(|w| {
+                        ui::wrap(w).text_size(crate::ui::font(12.)).line_height(relative(1.4)).text_color(t.dim)
+                    }));
                 }
                 let install = self.install_first(t, &picked, agent, cx);
                 let there = install.is_none();
@@ -2066,10 +2126,9 @@ impl AccountsView {
                         How::Device => "Codex shows a code to enter on another device. Good for a computer far away.",
                         How::Key => "The key goes into that computer's keychain and nowhere else.",
                     };
-                    body = body
-                        .child(field_lbl(t, "Sign in with"))
-                        .child(seg)
-                        .child(ui::wrap(hint).text_size(px(12.)).line_height(relative(1.4)).text_color(t.faint));
+                    body = body.child(field_lbl(t, "Sign in with")).child(seg).child(
+                        ui::wrap(hint).text_size(crate::ui::font(12.)).line_height(relative(1.4)).text_color(t.faint),
+                    );
                 }
                 if f.agent == Agent::Silk {
                     body = body.child(
@@ -2077,7 +2136,7 @@ impl AccountsView {
                             "Claude Code runs on Silk Compute's models and pays from its credit. Paste the API key \
                              from your Silk Compute account in the next step.",
                         )
-                        .text_size(px(12.))
+                        .text_size(crate::ui::font(12.))
                         .line_height(relative(1.4))
                         .text_color(t.faint),
                     );
@@ -2108,10 +2167,10 @@ impl AccountsView {
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.))
-                                    .child(div().text_size(px(13.)).text_color(t.ink).child(label))
+                                    .child(div().text_size(crate::ui::font(13.)).text_color(t.ink).child(label))
                                     .child(
                                         ui::wrap(note)
-                                            .text_size(px(11.5))
+                                            .text_size(crate::ui::font(11.5))
                                             .line_height(relative(1.4))
                                             .text_color(t.faint),
                                     ),
@@ -2132,7 +2191,7 @@ impl AccountsView {
                         .flex()
                         .items_center()
                         .gap(px(10.))
-                        .text_size(px(12.5))
+                        .text_size(crate::ui::font(12.5))
                         .text_color(t.dim)
                         .child(au::acct_mark(t, &preview, 22.))
                         .child(format!("{} on {}", preview.name, f.agent.name())),
@@ -2140,10 +2199,10 @@ impl AccountsView {
                 let busy = self.app.read(cx).acct_busy > 0;
                 let can = !typed.is_empty() && !taken && !machines.is_empty() && !busy && there;
                 if let Some(e) = self.app.read(cx).acct_err.clone() {
-                    body = body.child(ui::wrap(e).text_size(px(12.5)).text_color(t.bad));
+                    body = body.child(ui::wrap(e).text_size(crate::ui::font(12.5)).text_color(t.bad));
                 }
                 foot = foot
-                    .child(ui::link(t, "add-back", "Back").text_size(px(12.5)).on_click(cx.listener(
+                    .child(ui::link(t, "add-back", "Back").text_size(crate::ui::font(12.5)).on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| {
                             if let Some(f) = this.add.as_mut() {
                                 f.step = Step::Agent;
@@ -2177,24 +2236,24 @@ impl AccountsView {
                 body = body
                     .child(
                         ui::wrap(format!("Paste {name}'s API key. It goes into {where_to} and nowhere else."))
-                            .text_size(px(13.))
+                            .text_size(crate::ui::font(13.))
                             .line_height(relative(1.45))
                             .text_color(t.dim),
                     )
                     .child(
                         div()
-                            .h(px(34.))
+                            .h(crate::ui::font(34.))
                             .px(px(10.))
                             .rounded(px(ui::R_CTRL))
                             .shadow(vec![Theme::ring(t.line2)])
                             .bg(t.panel)
                             .flex()
                             .items_center()
-                            .text_size(px(13.5))
+                            .text_size(crate::ui::font(13.5))
                             .children(f.key.as_ref().map(gpui_base::Input::new)),
                     );
                 if let Some(e) = self.app.read(cx).acct_err.clone() {
-                    body = body.child(ui::wrap(e).text_size(px(12.5)).text_color(t.bad));
+                    body = body.child(ui::wrap(e).text_size(crate::ui::font(12.5)).text_color(t.bad));
                 }
                 let can = typed && !busy;
                 foot = foot.child(ui::spacer()).child(cancel_btn(t, cx)).child(
@@ -2222,7 +2281,7 @@ impl AccountsView {
                                     .child(ui::spinner("signin-spin", 18., t.accent))
                                     .child(
                                         div()
-                                            .text_size(px(14.))
+                                            .text_size(crate::ui::font(14.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(t.ink)
                                             .child(format!("Waiting for {} to say it's signed in", agent.name())),
@@ -2233,7 +2292,7 @@ impl AccountsView {
                                     "{}'s own sign-in is open in a terminal tab in the main window. Finish it there and this updates by itself.",
                                     agent.name()
                                 ))
-                                .text_size(px(12.5))
+                                .text_size(crate::ui::font(12.5))
                                 .line_height(relative(1.45))
                                 .text_color(t.dim),
                             );
@@ -2256,7 +2315,7 @@ impl AccountsView {
                                 .child(ui::icon("check", 18., t.warm))
                                 .child(
                                     div()
-                                        .text_size(px(14.))
+                                        .text_size(crate::ui::font(14.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(t.ink)
                                         .child(format!("{name} is signed in")),
@@ -2282,7 +2341,7 @@ impl AccountsView {
                                     .child(ui::icon("warn", 18., t.bad))
                                     .child(
                                         div()
-                                            .text_size(px(14.))
+                                            .text_size(crate::ui::font(14.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(t.ink)
                                             .child(why),
@@ -2292,7 +2351,7 @@ impl AccountsView {
                                 ui::wrap(format!(
                                     "{name} was added. Sign in to it from here or from its row any time."
                                 ))
-                                .text_size(px(12.5))
+                                .text_size(crate::ui::font(12.5))
                                 .text_color(t.dim),
                             );
                         foot = foot.child(ui::spacer()).child(cancel_btn(t, cx)).child(
@@ -2357,7 +2416,7 @@ impl AccountsView {
             .items_center()
             .gap(px(8.))
             .cursor_pointer()
-            .text_size(px(13.))
+            .text_size(crate::ui::font(13.))
             .text_color(t.ink2)
             .child(
                 div()
@@ -2396,7 +2455,7 @@ impl AccountsView {
                             .items_center()
                             .gap(px(10.))
                             .child(au::acct_mark(t, a, 26.))
-                            .child(div().text_size(px(16.)).font_weight(FontWeight::BOLD).text_color(t.ink).child(format!("Remove {}?", a.name))),
+                            .child(div().text_size(crate::ui::font(16.)).font_weight(FontWeight::BOLD).text_color(t.ink).child(format!("Remove {}?", a.name))),
                     )
                     .child(
                         ui::wrap(format!(
@@ -2404,12 +2463,12 @@ impl AccountsView {
                             line,
                             if a.running > 0 { " Stop its running chats first." } else { "" }
                         ))
-                        .text_size(px(13.))
+                        .text_size(crate::ui::font(13.))
                         .line_height(relative(1.45))
                         .text_color(t.dim),
                     )
                     .when(!everywhere, |d| d.child(check))
-                    .children(err.map(|e| ui::wrap(e).text_size(px(12.5)).text_color(t.bad))),
+                    .children(err.map(|e| ui::wrap(e).text_size(crate::ui::font(12.5)).text_color(t.bad))),
             )
             .child(
                 div()
@@ -2473,7 +2532,7 @@ impl AccountsView {
 }
 
 fn field_lbl(t: &Theme, text: &'static str) -> gpui::Div {
-    div().mt(px(2.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.dim).child(text)
+    div().mt(px(2.)).text_size(crate::ui::font(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.dim).child(text)
 }
 
 fn cancel_btn(t: &Theme, cx: &Context<AccountsView>) -> gpui::Stateful<gpui::Div> {

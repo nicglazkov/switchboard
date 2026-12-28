@@ -293,6 +293,20 @@ impl Mind {
             }
     }
 
+    /// A later recognition can arrive while the board is answering.
+    pub fn finish_board_words(&mut self, sent: &str) {
+        if self.words == sent {
+            self.clear();
+            self.suppressed = false;
+        } else {
+            for words in [&mut self.words, &mut self.committed] {
+                if let Some(rest) = words.strip_prefix(sent) {
+                    *words = rest.trim_start().to_owned();
+                }
+            }
+        }
+    }
+
     pub fn clear(&mut self) {
         self.words.clear();
         self.committed.clear();
@@ -736,6 +750,19 @@ mod tests {
         m.seal();
         m.recognize("Now I’m done.", 31., None);
         assert!(m.due(32.));
+    }
+
+    #[test]
+    fn a_board_reply_leaves_the_next_sentence_alone() {
+        let mut m = Mind { words: "Show me the board".into(), ..Default::default() };
+        m.seal();
+        m.recognize("Open Garden", 10., None);
+        m.finish_board_words("Show me the board");
+        assert_eq!(m.words, "Open Garden");
+        m.recognize("Open Garden please", 11., None);
+        assert_eq!(m.words, "Open Garden please");
+        m.finish_board_words("Open Garden please");
+        assert!(m.words.is_empty());
     }
 
     #[test]

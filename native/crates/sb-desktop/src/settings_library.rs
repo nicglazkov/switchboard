@@ -258,7 +258,7 @@ impl SettingsView {
                 .child(
                     ui::primary_btn(t, "lib-import", 34.)
                         .px(px(14.))
-                        .text_size(px(13.))
+                        .text_size(crate::ui::font(13.))
                         .when(!has_lib, |d| d.opacity(0.5))
                         .child(ui::icon("plus", 14., t.on_accent))
                         .child("Import a tool")
@@ -271,7 +271,7 @@ impl SettingsView {
                 .child(
                     ui::line_btn(t, "lib-new", 34.)
                         .px(px(14.))
-                        .text_size(px(13.))
+                        .text_size(crate::ui::font(13.))
                         .when(!has_lib, |d| d.opacity(0.5))
                         .child(ui::icon("spark", 14., t.dim))
                         .child("Build a tool")
@@ -306,7 +306,7 @@ impl SettingsView {
                         Some(
                             ui::line_btn(t, "lib-again", 30.)
                                 .px(px(12.))
-                                .text_size(px(13.))
+                                .text_size(crate::ui::font(13.))
                                 .child("Try again")
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.app.update(cx, |s, cx| s.load_library(cx))
@@ -362,23 +362,28 @@ impl SettingsView {
             div().mt(px(16.)).rounded(px(ui::R_CARD)).border_1().border_color(t.line).bg(t.bg).flex().flex_col();
 
         // What it is
-        let mut title = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(7.))
-            .child(ui::wrap(name.clone()).text_size(px(15.)).font_weight(FontWeight::BOLD).text_color(t.ink));
+        let mut title = div().flex().flex_wrap().items_center().gap(px(7.)).child(
+            ui::wrap(name.clone()).text_size(crate::ui::font(15.)).font_weight(FontWeight::BOLD).text_color(t.ink),
+        );
         for k in &tool.kinds {
             title = title.child(soft_tag(t, &kind_label(k)));
         }
         if tool.latest > 0 {
-            title = title
-                .child(div().font_family(NUM).text_size(px(12.)).text_color(t.dim).child(format!("v{}", tool.latest)));
+            title = title.child(
+                div()
+                    .font_family(NUM)
+                    .text_size(crate::ui::font(12.))
+                    .text_color(t.dim)
+                    .child(format!("v{}", tool.latest)),
+            );
         }
         let desc = if tool.description.trim().is_empty() {
-            ui::wrap("No description yet").text_size(px(13.)).text_color(t.faint)
+            ui::wrap("No description yet").text_size(crate::ui::font(13.)).text_color(t.faint)
         } else {
-            ui::wrap(tool.description.clone()).text_size(px(13.)).line_height(relative(1.45)).text_color(t.dim)
+            ui::wrap(tool.description.clone())
+                .text_size(crate::ui::font(13.))
+                .line_height(relative(1.45))
+                .text_color(t.dim)
         };
         card = card.child(
             div()
@@ -405,7 +410,11 @@ impl SettingsView {
         // The keys it needs, and the warning for a skill that holds them
         if !tool.secrets.is_empty() {
             let mut keys = div().flex().flex_col().gap(px(6.)).child(
-                div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.dim).child("Keys it needs"),
+                div()
+                    .text_size(crate::ui::font(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.dim)
+                    .child("Keys it needs"),
             );
             for s in &tool.secrets {
                 keys = keys.child(
@@ -415,9 +424,15 @@ impl SettingsView {
                         .items_center()
                         .gap(px(8.))
                         .child(ui::icon("lock", 12., t.faint))
-                        .child(div().font_family(NUM).text_size(px(12.5)).text_color(t.ink).child(s.name.clone()))
+                        .child(
+                            div()
+                                .font_family(NUM)
+                                .text_size(crate::ui::font(12.5))
+                                .text_color(t.ink)
+                                .child(s.name.clone()),
+                        )
                         .when(!s.about.is_empty(), |d| {
-                            d.child(ui::wrap(s.about.clone()).text_size(px(12.5)).text_color(t.faint))
+                            d.child(ui::wrap(s.about.clone()).text_size(crate::ui::font(12.5)).text_color(t.faint))
                         }),
                 );
             }
@@ -427,7 +442,7 @@ impl SettingsView {
                      names and which keys are missing. Switchboard doesn't send it the saved values. Saving a key \
                      uses none of your plan.",
                 )
-                .text_size(px(12.))
+                .text_size(crate::ui::font(12.))
                 .text_color(t.faint),
             );
             card = card.child(Self::card_row(t, false, keys));
@@ -450,7 +465,7 @@ impl SettingsView {
                              server that handles the keys itself.",
                         )
                         .flex_1()
-                        .text_size(px(12.5))
+                        .text_size(crate::ui::font(12.5))
                         .line_height(relative(1.4))
                         .text_color(t.ink),
                     ),
@@ -529,23 +544,26 @@ impl SettingsView {
                             .flex()
                             .flex_col()
                             .gap(px(2.))
-                            .child(div().text_size(px(13.5)).text_color(t.ink).child("When to use"))
+                            .child(div().text_size(crate::ui::font(13.5)).text_color(t.ink).child("When to use"))
                             .child(if when.trim().is_empty() {
                                 ui::wrap(
                                     "Without a hint, the agent uses the tool's description. Add a short instruction \
                                      about when to use it. Your home computer saves the instruction and shares it \
                                      with chats that use the tool.",
                                 )
-                                .text_size(px(12.5))
+                                .text_size(crate::ui::font(12.5))
                                 .text_color(t.faint)
                             } else {
-                                ui::wrap(when.clone()).text_size(px(12.5)).line_height(relative(1.4)).text_color(t.dim)
+                                ui::wrap(when.clone())
+                                    .text_size(crate::ui::font(12.5))
+                                    .line_height(relative(1.4))
+                                    .text_color(t.dim)
                             }),
                     )
                     .child(
                         ui::line_btn(t, SharedString::from(format!("lib-when-edit-{name}")), 30.)
                             .px(px(12.))
-                            .text_size(px(13.))
+                            .text_size(crate::ui::font(13.))
                             .child("Edit")
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 this.start_edit(Edit::When(n3.clone()), when.clone(), window, cx)
@@ -558,7 +576,12 @@ impl SettingsView {
 
         // Each machine
         let mut machines = div().flex().flex_col().gap(px(2.)).child(
-            div().mb(px(4.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.dim).child("Computers"),
+            div()
+                .mb(px(4.))
+                .text_size(crate::ui::font(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.dim)
+                .child("Computers"),
         );
         for m in &app.snap.machines {
             machines = machines.child(self.machine_line(t, lib, tool, m, app, window, cx));
@@ -612,35 +635,37 @@ impl SettingsView {
             .flex_wrap()
             .items_center()
             .gap(px(8.))
-            .child(div().text_size(px(12.5)).text_color(tone).child(status));
+            .child(div().text_size(crate::ui::font(12.5)).text_color(tone).child(status));
         if on {
             for s in &st.missing_secrets {
                 let showing = self.lib_key.as_ref().is_some_and(|(a, b, c)| *a == name && *b == m.name && c == s);
                 let (n2, m2, s2) = (name.clone(), m.name.clone(), s.clone());
-                note = note.child(div().text_size(px(12.5)).text_color(t.need).child(format!("needs {s}"))).child(
-                    ui::ghost(
-                        t,
-                        SharedString::from(format!("lib-key-{name}-{}-{s}", m.name)),
-                        Some("Set key"),
-                        Some("lock"),
-                    )
-                    .text_color(t.accent)
-                    .when(showing, |d| d.bg(t.sel))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        let k = (n2.clone(), m2.clone(), s2.clone());
-                        this.lib_key = if this.lib_key.as_ref() == Some(&k) { None } else { Some(k) };
-                        this.lib_key_err = None;
-                        // The field starts empty each time, and has focus when it is this Mac's.
-                        let open = this.lib_key.is_some();
-                        this.lib_secret.update(cx, |f, cx| {
-                            f.set_value("", window, cx);
-                            if open && here {
-                                f.focus(window, cx);
-                            }
-                        });
-                        cx.notify();
-                    })),
-                );
+                note = note
+                    .child(div().text_size(crate::ui::font(12.5)).text_color(t.need).child(format!("needs {s}")))
+                    .child(
+                        ui::ghost(
+                            t,
+                            SharedString::from(format!("lib-key-{name}-{}-{s}", m.name)),
+                            Some("Set key"),
+                            Some("lock"),
+                        )
+                        .text_color(t.accent)
+                        .when(showing, |d| d.bg(t.sel))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            let k = (n2.clone(), m2.clone(), s2.clone());
+                            this.lib_key = if this.lib_key.as_ref() == Some(&k) { None } else { Some(k) };
+                            this.lib_key_err = None;
+                            // The field starts empty each time, and has focus when it is this Mac's.
+                            let open = this.lib_key.is_some();
+                            this.lib_secret.update(cx, |f, cx| {
+                                f.set_value("", window, cx);
+                                if open && here {
+                                    f.focus(window, cx);
+                                }
+                            });
+                            cx.notify();
+                        })),
+                    );
             }
         }
         let row = div()
@@ -656,7 +681,7 @@ impl SettingsView {
                     .flex()
                     .flex_col()
                     .gap(px(2.))
-                    .child(ui::wrap(m.label.clone()).text_size(px(13.5)).text_color(t.ink))
+                    .child(ui::wrap(m.label.clone()).text_size(crate::ui::font(13.5)).text_color(t.ink))
                     .child(note),
             )
             .child(
@@ -692,7 +717,7 @@ impl SettingsView {
                                 "Paste the value of {secret}. This computer saves it in the system credential store. \
                                  Switchboard doesn't send the value to your home computer."
                             ))
-                            .text_size(px(12.5))
+                            .text_size(crate::ui::font(12.5))
                             .line_height(relative(1.4))
                             .text_color(t.dim),
                         )
@@ -707,7 +732,7 @@ impl SettingsView {
                                         .id(SharedString::from(format!("lib-secret-{name}")))
                                         .flex_1()
                                         .min_w(px(160.))
-                                        .h(px(32.))
+                                        .h(crate::ui::font(32.))
                                         .px(px(10.))
                                         .flex()
                                         .items_center()
@@ -716,14 +741,14 @@ impl SettingsView {
                                         .border_color(if focused { t.accent } else { t.line2 })
                                         .bg(t.bg)
                                         .font_family(NUM)
-                                        .text_size(px(13.))
+                                        .text_size(crate::ui::font(13.))
                                         .text_color(t.ink)
                                         .child(gpui_base::Input::new(&self.lib_secret)),
                                 )
                                 .child(
                                     ui::primary_btn(t, SharedString::from(format!("lib-secret-save-{name}")), 32.)
                                         .px(px(12.))
-                                        .text_size(px(13.))
+                                        .text_size(crate::ui::font(13.))
                                         .when(saving, |d| d.opacity(0.6))
                                         .child(if saving { "Saving" } else { "Save" })
                                         .on_click(
@@ -737,9 +762,9 @@ impl SettingsView {
                                         Some("Cancel"),
                                         None,
                                     )
-                                    .h(px(32.))
+                                    .h(crate::ui::font(32.))
                                     .px(px(10.))
-                                    .text_size(px(13.))
+                                    .text_size(crate::ui::font(13.))
                                     .on_click(cx.listener(
                                         |this, _: &ClickEvent, window, cx| {
                                             this.lib_key = None;
@@ -751,7 +776,12 @@ impl SettingsView {
                                 ),
                         )
                         .when_some(self.lib_key_err.clone(), |d, e| {
-                            d.child(ui::wrap(e).text_size(px(12.5)).line_height(relative(1.4)).text_color(t.bad))
+                            d.child(
+                                ui::wrap(e)
+                                    .text_size(crate::ui::font(12.5))
+                                    .line_height(relative(1.4))
+                                    .text_color(t.bad),
+                            )
                         }),
                 )
                 .into_any_element();
@@ -778,7 +808,7 @@ impl SettingsView {
                              type and is saved in that computer's keychain.",
                             m.label
                         ))
-                        .text_size(px(12.5))
+                        .text_size(crate::ui::font(12.5))
                         .line_height(relative(1.4))
                         .text_color(t.dim),
                     )
@@ -797,7 +827,12 @@ impl SettingsView {
                                     .bg(t.bg)
                                     .border_1()
                                     .border_color(t.line2)
-                                    .child(ui::wrap(cmd).font_family(NUM).text_size(px(12.)).text_color(t.ink)),
+                                    .child(
+                                        ui::wrap(cmd)
+                                            .font_family(NUM)
+                                            .text_size(crate::ui::font(12.))
+                                            .text_color(t.ink),
+                                    ),
                             )
                             .child(
                                 ui::line_btn(t, SharedString::from(format!("lib-copy-{name}-{}", m.name)), 30.)
@@ -830,9 +865,9 @@ impl SettingsView {
             .child(
                 ui::ghost(t, SharedString::from(format!("lib-hist-{name}")), None, None)
                     .ml(px(-6.))
-                    .h(px(28.))
+                    .h(crate::ui::font(28.))
                     .px(px(6.))
-                    .text_size(px(12.5))
+                    .text_size(crate::ui::font(12.5))
                     .child(ui::icon(if open { "down" } else { "chev" }, 12., t.dim))
                     .child(match n {
                         0 => "Versions".to_string(),
@@ -850,7 +885,7 @@ impl SettingsView {
             .child(
                 ui::line_btn(t, SharedString::from(format!("lib-del-{name}")), 28.)
                     .px(px(10.))
-                    .text_size(px(12.5))
+                    .text_size(crate::ui::font(12.5))
                     .text_color(t.bad)
                     .when(arming, |d| d.bg(t.bad.alpha(0.12)))
                     .when(deleting, |d| d.opacity(0.55))
@@ -887,7 +922,7 @@ impl SettingsView {
                     "Delete every version from the Library. Running chats keep their copy until they end. Offline \
                      computers remove it when they reconnect.",
                 )
-                .text_size(px(12.))
+                .text_size(crate::ui::font(12.))
                 .text_color(t.faint),
             );
         }
@@ -922,7 +957,7 @@ impl SettingsView {
                                 .flex_none()
                                 .w(px(36.))
                                 .font_family(NUM)
-                                .text_size(px(13.))
+                                .text_size(crate::ui::font(13.))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(if latest { t.ink } else { t.dim })
                                 .child(format!("v{}", v.v)),
@@ -934,9 +969,11 @@ impl SettingsView {
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.))
-                                .child(div().text_size(px(12.5)).text_color(t.dim).child(sub.join(", ")))
+                                .child(div().text_size(crate::ui::font(12.5)).text_color(t.dim).child(sub.join(", ")))
                                 .when(!v.note.is_empty(), |d| {
-                                    d.child(ui::wrap(v.note.clone()).text_size(px(12.5)).text_color(t.ink2))
+                                    d.child(
+                                        ui::wrap(v.note.clone()).text_size(crate::ui::font(12.5)).text_color(t.ink2),
+                                    )
                                 }),
                         )
                         .child(if latest {
@@ -944,7 +981,7 @@ impl SettingsView {
                         } else {
                             ui::line_btn(t, SharedString::from(format!("lib-roll-{name}-{}", v.v)), 28.)
                                 .px(px(10.))
-                                .text_size(px(12.5))
+                                .text_size(crate::ui::font(12.5))
                                 .when(rolling, |d| d.opacity(0.5))
                                 .child("Use this version as latest")
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -958,8 +995,9 @@ impl SettingsView {
                 );
             }
             if n == 0 {
-                list =
-                    list.child(div().py(px(6.)).text_size(px(12.5)).text_color(t.faint).child("No versions listed."));
+                list = list.child(
+                    div().py(px(6.)).text_size(crate::ui::font(12.5)).text_color(t.faint).child("No versions listed."),
+                );
             }
             out = out.child(list).child(
                 ui::wrap(
@@ -967,7 +1005,7 @@ impl SettingsView {
                      latest version when they're online. Running chats keep the version they started with.",
                 )
                 .mt(px(2.))
-                .text_size(px(12.))
+                .text_size(crate::ui::font(12.))
                 .text_color(t.faint),
             );
         }
@@ -1007,14 +1045,14 @@ impl SettingsView {
                             .gap(px(3.))
                             .child(
                                 div()
-                                    .text_size(px(14.))
+                                    .text_size(crate::ui::font(14.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.ink)
                                     .child(title.to_string()),
                             )
                             .child(
                                 ui::wrap(sub.to_string())
-                                    .text_size(px(12.5))
+                                    .text_size(crate::ui::font(12.5))
                                     .line_height(relative(1.45))
                                     .text_color(t.dim),
                             ),
@@ -1044,7 +1082,7 @@ impl SettingsView {
             let (name, pick) = (m.name.clone(), pick.clone());
             seg = seg.child(
                 ui::seg_btn(t, SharedString::from(format!("{prefix}-{}", m.name)), on, off)
-                    .h(px(30.))
+                    .h(crate::ui::font(30.))
                     .px(px(10.))
                     .rounded(px(ui::R_CTRL))
                     .border_1()
@@ -1090,14 +1128,14 @@ impl SettingsView {
             Some(Err(e)) => {
                 p = p.child(
                     ui::wrap(format!("Couldn't load tools from {label}. {e} Check that it's online and try again."))
-                        .text_size(px(13.))
+                        .text_size(crate::ui::font(13.))
                         .text_color(t.bad),
                 )
             }
             Some(Ok(s)) if s.skills.is_empty() && s.mcp.is_empty() => {
                 p = p.child(
                     div()
-                        .text_size(px(13.))
+                        .text_size(crate::ui::font(13.))
                         .text_color(t.faint)
                         .child(format!("{label} has no skills or MCP servers to import.")),
                 )
@@ -1129,7 +1167,7 @@ impl SettingsView {
                                         .gap(px(8.))
                                         .child(
                                             ui::wrap(title.clone())
-                                                .text_size(px(13.5))
+                                                .text_size(crate::ui::font(13.5))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(t.ink),
                                         )
@@ -1138,7 +1176,7 @@ impl SettingsView {
                                 .child(
                                     ui::wrap(detail)
                                         .font_family(NUM)
-                                        .text_size(px(11.5))
+                                        .text_size(crate::ui::font(11.5))
                                         .line_height(relative(1.4))
                                         .text_color(t.faint),
                                 ),
@@ -1146,7 +1184,7 @@ impl SettingsView {
                         .child(
                             ui::line_btn(t, SharedString::from(id), 30.)
                                 .px(px(12.))
-                                .text_size(px(13.))
+                                .text_size(crate::ui::font(13.))
                                 .when(busy, |d| d.opacity(0.55))
                                 .child(if busy {
                                     "Importing".to_string()
@@ -1213,12 +1251,12 @@ impl SettingsView {
                 .flex()
                 .flex_col()
                 .gap(px(5.))
-                .child(div().text_size(px(12.)).text_color(t.dim).child(l.to_string()))
+                .child(div().text_size(crate::ui::font(12.)).text_color(t.dim).child(l.to_string()))
                 .child(el)
         };
         let name_box = div()
             .w(px(240.))
-            .h(px(32.))
+            .h(crate::ui::font(32.))
             .px(px(10.))
             .flex()
             .items_center()
@@ -1233,7 +1271,7 @@ impl SettingsView {
             })
             .bg(t.bg)
             .font_family(NUM)
-            .text_size(px(13.))
+            .text_size(crate::ui::font(13.))
             .text_color(t.ink)
             .child(gpui_base::Input::new(&self.lib_name));
         let brief_box = div()
@@ -1243,7 +1281,7 @@ impl SettingsView {
             .border_1()
             .border_color(if brief_focused { t.accent } else { t.line2 })
             .bg(t.bg)
-            .text_size(px(13.))
+            .text_size(crate::ui::font(13.))
             .line_height(relative(1.5))
             .text_color(t.ink)
             .child(gpui_base::Textarea::new(&self.lib_brief));
@@ -1268,7 +1306,7 @@ impl SettingsView {
                 .child(name_box)
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(crate::ui::font(12.))
                         .text_color(if bad_name { t.bad } else { t.faint })
                         .child("Use up to 40 lowercase letters, digits or dashes."),
                 )
@@ -1284,7 +1322,7 @@ impl SettingsView {
                 cx.notify();
             }),
         ))
-        .when_some(n.error.clone(), |d, e| d.child(ui::wrap(e).text_size(px(13.)).text_color(t.bad)))
+        .when_some(n.error.clone(), |d, e| d.child(ui::wrap(e).text_size(crate::ui::font(13.)).text_color(t.bad)))
         .child(
             div()
                 .flex()
@@ -1292,9 +1330,9 @@ impl SettingsView {
                 .gap(px(8.))
                 .child(
                     ui::ghost(t, "lib-new-cancel", Some("Cancel"), None)
-                        .h(px(32.))
+                        .h(crate::ui::font(32.))
                         .px(px(10.))
-                        .text_size(px(13.))
+                        .text_size(crate::ui::font(13.))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.lib_new = None;
                             cx.notify();
@@ -1303,7 +1341,7 @@ impl SettingsView {
                 .child(
                     ui::primary_btn(t, "lib-new-go", 32.)
                         .px(px(14.))
-                        .text_size(px(13.))
+                        .text_size(crate::ui::font(13.))
                         .when(sending, |d| d.opacity(0.6))
                         .child(ui::icon("spark", 14., t.on_accent))
                         .child(if sending { "Starting" } else { "Start chat to build tool" })

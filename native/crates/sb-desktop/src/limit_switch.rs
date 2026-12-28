@@ -292,20 +292,26 @@ impl LimitSwitch {
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
-                    .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink).child(title))
+                    .child(
+                        div()
+                            .text_size(crate::ui::font(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.ink)
+                            .child(title),
+                    )
                     .when(c.available, |d| {
                         d.child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(crate::ui::font(11.5))
                                 .text_color(if picked { t.accent } else { t.dim })
                                 .child(if picked { "Selected" } else { "Available" }),
                         )
                     }),
             )
-            .child(div().text_size(px(12.)).text_color(if c.at_limit { t.bad } else { t.dim }).child(lim))
+            .child(div().text_size(crate::ui::font(12.)).text_color(if c.at_limit { t.bad } else { t.dim }).child(lim))
             .child(
                 ui::wrap(c.why.clone().unwrap_or_else(|| c.cost_note.clone()))
-                    .text_size(px(11.5))
+                    .text_size(crate::ui::font(11.5))
                     .line_height(relative(1.35))
                     .text_color(if c.why.is_some() { t.bad } else { t.faint }),
             );
@@ -353,7 +359,9 @@ impl Render for LimitSwitch {
             .gap(px(10.));
 
         if self.candidates.is_empty() {
-            body = body.child(ui::wrap(empty_accounts(self.candidates_checked)).text_size(px(12.5)).text_color(t.dim));
+            body = body.child(
+                ui::wrap(empty_accounts(self.candidates_checked)).text_size(crate::ui::font(12.5)).text_color(t.dim),
+            );
         } else {
             for (idx, c) in self.candidates.iter().enumerate() {
                 body = body.child(self.candidate_row(&t, now, idx, c, cx));
@@ -373,14 +381,14 @@ impl Render for LimitSwitch {
             if self.loading_preview {
                 details = details.child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(crate::ui::font(12.))
                         .text_color(t.dim)
                         .child("Checking transcript size and what comes along..."),
                 );
             } else if let Some(Ok(p)) = &self.preview {
                 details = details.child(
                     ui::wrap(limit_switch::cost_line(p, c))
-                        .text_size(px(12.5))
+                        .text_size(crate::ui::font(12.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.ink),
                 );
@@ -404,14 +412,14 @@ impl Render for LimitSwitch {
                             .gap(px(2.))
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(crate::ui::font(12.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.ink)
                                     .child(title),
                             )
                             .child(
                                 ui::wrap(ch.reason.clone().unwrap_or_else(|| ch.line.clone()))
-                                    .text_size(px(11.5))
+                                    .text_size(crate::ui::font(11.5))
                                     .text_color(if ch.available { t.dim } else { t.bad }),
                             );
                         if ch.available {
@@ -432,41 +440,38 @@ impl Render for LimitSwitch {
                     details = details
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(crate::ui::font(11.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.dim)
                                 .child("Comes along"),
                         )
-                        .children(
-                            p.carries
-                                .iter()
-                                .map(|line| ui::wrap(format!("• {line}")).text_size(px(11.5)).text_color(t.dim)),
-                        );
+                        .children(p.carries.iter().map(|line| {
+                            ui::wrap(format!("• {line}")).text_size(crate::ui::font(11.5)).text_color(t.dim)
+                        }));
                 }
                 if !p.lost.is_empty() {
                     details = details
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(crate::ui::font(11.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.dim)
                                 .child("Stays behind"),
                         )
-                        .children(
-                            p.lost
-                                .iter()
-                                .map(|line| ui::wrap(format!("• {line}")).text_size(px(11.5)).text_color(t.faint)),
-                        );
+                        .children(p.lost.iter().map(|line| {
+                            ui::wrap(format!("• {line}")).text_size(crate::ui::font(11.5)).text_color(t.faint)
+                        }));
                 }
             } else if let Some(Err(e)) = &self.preview {
-                details = details
-                    .child(ui::wrap(format!("Could not read preview: {e}")).text_size(px(12.)).text_color(t.bad));
+                details = details.child(
+                    ui::wrap(format!("Could not read preview: {e}")).text_size(crate::ui::font(12.)).text_color(t.bad),
+                );
             }
             body = body.child(details);
         }
 
         if let Some(err) = &self.error {
-            body = body.child(ui::wrap(err.clone()).text_size(px(12.)).text_color(t.bad));
+            body = body.child(ui::wrap(err.clone()).text_size(crate::ui::font(12.)).text_color(t.bad));
         }
 
         let card = div()
@@ -505,14 +510,14 @@ impl Render for LimitSwitch {
                             .gap(px(2.))
                             .child(
                                 div()
-                                    .text_size(px(13.5))
+                                    .text_size(crate::ui::font(13.5))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(t.ink)
                                     .child("Switch account for this chat"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(crate::ui::font(12.))
                                     .text_color(t.dim)
                                     .child("Pick another account to carry on. Nothing switches by itself."),
                             ),
@@ -537,9 +542,9 @@ impl Render for LimitSwitch {
                     .child(
                         ui::ghost(&t, "ls-cancel", None, None)
                             .aria_label("Cancel")
-                            .h(px(30.))
+                            .h(crate::ui::font(30.))
                             .px(px(12.))
-                            .text_size(px(12.5))
+                            .text_size(crate::ui::font(12.5))
                             .text_color(t.dim)
                             .role(Role::Button)
                             .child("Cancel")
@@ -548,7 +553,7 @@ impl Render for LimitSwitch {
                     .child(
                         ui::primary_btn(&t, "ls-confirm", 30.)
                             .px(px(12.))
-                            .text_size(px(12.5))
+                            .text_size(crate::ui::font(12.5))
                             .role(Role::Button)
                             .aria_label("Confirm switch")
                             .when(!can_confirm, |d| d.opacity(ui::OFF).cursor_default())

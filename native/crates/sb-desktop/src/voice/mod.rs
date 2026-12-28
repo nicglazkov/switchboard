@@ -20,6 +20,7 @@ mod system;
 use system::Audio;
 
 use crate::{state::AppState, theme::Theme, ui};
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     ClickEvent, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
     StatefulInteractiveElement, Styled, Window, div, px, relative,
@@ -259,6 +260,7 @@ struct Call {
     board_id: String,
     ticket: Option<String>,
     watching: bool,
+    looking: bool,
     heard_prompt: bool,
     prompt_ticket: Option<String>,
     /// The open question and what a click can answer: the button's words and what it says.
@@ -324,6 +326,17 @@ fn a_status_question_keeps_the_request_being_watched() {
     assert!(!continuing_watch(false, Some("job"), &reply));
     assert!(!continuing_watch(true, Some("old"), &reply));
     assert!(!continuing_watch(true, Some("job"), &json!({"ticket":"job","confirm":true})));
+}
+
+fn retain_board_request(reply: &serde_json::Value) -> bool {
+    reply["watch"] == true || reply["confirm"] == true || reply["keep"] == true
+}
+
+#[test]
+fn lookup_keeps_the_question_through_a_delayed_confirmation() {
+    assert!(retain_board_request(&json!({"watch":true,"looking":true})));
+    assert!(retain_board_request(&json!({"confirm":true})));
+    assert!(!retain_board_request(&json!({"say":"Done."})));
 }
 
 fn board_review(reply: &serde_json::Value, watching: bool, words: &str) -> bool {
@@ -621,6 +634,7 @@ fn board_status(request: &str) -> bool {
 fn board_command(text: &str) -> bool {
     static COMMAND: std::sync::LazyLock<regex::RegexSet> = std::sync::LazyLock::new(|| {
         regex::RegexSet::new([
+            r"^(?:(?:(?:wait|no|sorry|actually|i meant|i mean)[, ]+)*(?:read )?(?:the )?(?:that one|this one|first one|second one|other one|one that asked(?: me)?(?: something)?|last (?:thing|chat) i started)$|(?:where did (?:we|i)|(?:in )?which chat did (?:we|i)|where was (?:that|the) chat|(?:find|show me|look for|search for) (?:my |the |that |a )?(?:chat|conversation)|search (?:my |the )?chats for|(?:which|what|how many) (?:of my |of the |my )?chats|go to (?:the )?chat) )",
             r"^(?:open|talk to|switch to|take me to|let me talk to|tell|ask|answer|message|send to|stop|cancel)[ ,]+",
             r"^(?:(?:start|create) (?:a new |a |another )?|new )(?:(?:claude code|claude|codex|copilot|opencode|antigravity) )?chat(?:$| (?:about|to|with|using|on|in|for) )",
             r"^start (?:work )?(?:in|for|on) .+? (?:to|and) ",
@@ -733,6 +747,11 @@ fn board_navigation_requires_a_whole_command() {
     assert!(!board_command("Go back to the old version"));
     assert!(board_command("Go back."));
     assert!(board_command("Open Work"));
+    assert!(board_command("Where did we fix the login bug?"));
+    assert!(board_command("Wait, no, the other one"));
+    assert!(board_command("Read the first one"));
+    assert!(board_command("Sorry, the second one"));
+    assert!(!board_command("Read the first one again and edit it"));
     assert!(!board_command("Please go back to the earlier test"));
 }
 
@@ -763,6 +782,22 @@ fn changing_focus_keeps_the_unfinished_turn_but_not_the_old_reply() {
 }
 
 impl Call {
+    fn cancel_lookup(&mut self, cx: &mut Context<Voice>) {
+        self.looking = false;
+        self.watching = false;
+        self.polling = false;
+        self.proposal = None;
+        self.save();
+        let Some(ticket) = self.ticket.take() else { return };
+        let cancel = json!({"op":"board","session":self.board_id,"ticket":ticket,"text":"cancel"});
+        let (core, base) = (self.core.clone(), self.base.clone());
+        cx.background_executor()
+            .spawn(async move {
+                let _ = core.spoken(&base, &cancel, &new_id());
+            })
+            .detach();
+    }
+
     // Keep the audio owner, clock and recognized words. Rotate only chat state.
     fn move_to(&mut self, key: String) -> bool {
         use std::hash::{Hash, Hasher};
@@ -792,6 +827,7 @@ impl Call {
         self.lease("off");
         self.ticket = None;
         self.watching = false;
+        self.looking = false;
         self.prompt_ticket = None;
         self.heard_prompt = false;
         self.chime = None;
@@ -1307,6 +1343,7 @@ impl Voice {
             board_id: new_id(),
             ticket: None,
             watching: false,
+            looking: false,
             heard_prompt: false,
             prompt_ticket: None,
             ask: String::new(),
@@ -1460,6 +1497,9 @@ impl Voice {
                 }
                 c.ready = true;
             } else if event == "V" {
+                if c.looking {
+                    c.cancel_lookup(cx);
+                }
                 #[cfg(target_os = "macos")]
                 if !c.speaking.is_empty() && c.active_until <= time {
                     self.audio.duck(true);
@@ -1821,10 +1861,15 @@ impl Voice {
             cx.notify();
             return;
         }
-        let defaults = self.app.read(cx).settings.last_chat.as_ref().map(|(machine, folder, agent, account, model, _)| {
-            json!({"machine":machine,"folder":folder,"agent":agent,"account":account,"model":model})
-        });
-        let body = json!({"op":"board","session":c.board_id,"defaults":defaults,"ticket":c.ticket,
+        let settings = &self.app.read(cx).settings;
+        let defaults = settings.last_chat.as_ref()
+            .filter(|_| settings.last_chat_home.as_ref().is_none_or(|home| home == &settings.chat_scope))
+            .map(|(machine, folder, agent, account, model, _)| {
+                json!({"machine":machine,"folder":folder,"agent":agent,"account":account,"model":model})
+            });
+        let lookup_poll = (poll && c.looking).then(|| c.ticket.clone());
+        let last_voice = c.active_until;
+        let body = json!({"op":"board","helper":self.app.read(cx).settings.voice_helper,"session":c.board_id,"defaults":defaults,"ticket":c.ticket,
                           "heard":c.heard_prompt,"text":if poll { "" } else { c.mind.words.as_str() }});
         // Send the answer, but recover the actual request if the call ends before the reply.
         if !poll {
@@ -1840,6 +1885,7 @@ impl Voice {
             }
         }
         let (core, base, epoch) = (c.core.clone(), c.base.clone(), self.epoch);
+        let submitted = if poll { String::new() } else { c.mind.words.clone() };
         c.polling = poll;
         c.sending = !poll;
         if !poll {
@@ -1852,6 +1898,9 @@ impl Voice {
                     return;
                 }
                 let c = v.call.as_mut().unwrap();
+                if lookup_poll.is_some_and(|ticket| !c.looking || ticket != c.ticket) {
+                    return;
+                }
                 c.polling = false;
                 c.sending = false;
                 c.poll_at = c.clock.elapsed().as_secs_f64() + 1.5;
@@ -1884,25 +1933,30 @@ impl Voice {
                 c.ticket = r["ticket"].as_str().map(str::to_owned);
                 c.choices = board_choices(&r);
                 c.ask = if c.choices.is_empty() { String::new() } else { r["say"].as_str().unwrap_or("").to_owned() };
+                c.looking = r["looking"] == true;
                 c.watching = r["watch"] == true;
-                if poll && !c.watching {
+                if c.looking && (c.active_until > last_voice || (!poll && c.mind.words != submitted)) {
+                    if !poll {
+                        c.mind.finish_board_words(&submitted);
+                    }
+                    c.cancel_lookup(cx);
+                    return;
+                }
+                if poll && !retain_board_request(&r) {
                     c.proposal = None;
                     c.save();
                 }
                 if !poll {
                     if !same_watch {
-                        c.proposal = if c.watching || r["confirm"] == true || r["keep"] == true {
-                            Some(c.mind.words.clone())
-                        } else {
-                            None
-                        };
+                        c.proposal = if retain_board_request(&r) { Some(submitted.clone()) } else { None };
                     }
-                    c.mind.clear();
-                    c.mind.suppressed = false;
+                    c.mind.finish_board_words(&submitted);
                     c.save();
                 }
                 if let (Some(machine), Some(sid)) = (r["focus"]["machine"].as_str(), r["focus"]["sid"].as_str()) {
-                    if poll && (!c.mind.words.is_empty() || c.active_until > c.clock.elapsed().as_secs_f64()) {
+                    if !c.mind.words.is_empty()
+                        || (c.active_until > last_voice && c.active_until > c.clock.elapsed().as_secs_f64())
+                    {
                         v.pause("You started speaking before the chat opened. Check your words here.", cx);
                         return;
                     }
@@ -2243,6 +2297,9 @@ impl Render for Voice {
         let press = self.call.as_ref().map_or(app.settings.voice_press, |c| c.manual);
         let mut panel = div()
             .id("voice-panel")
+            .role(gpui::Role::Group)
+            .aria_label("Talk")
+            .key_context("TalkPanel")
             .occlude()
             .w(px(330.))
             .max_w_full()
@@ -2256,7 +2313,7 @@ impl Render for Voice {
             .flex_col()
             .gap(px(10.))
             .text_color(t.ink2)
-            .text_size(px(13.))
+            .text_size(crate::ui::font(13.))
             .line_height(relative(1.4));
         let mut action: &'static str = if self.note.is_empty() { "Talk" } else { "Resume" };
         if let Some(c) = &self.call {
@@ -2268,12 +2325,10 @@ impl Render for Voice {
                 "Speaking"
             } else if c.failed {
                 "Check the chat"
-            } else if c.sending {
-                "Sending"
-            } else if c.mind.waiting {
-                "Waiting for a reply"
             } else if c.mind.muted {
                 "Muted"
+            } else if c.sending || c.mind.waiting || c.watching || c.feed.working {
+                "Working"
             } else if c.ready && !c.monitored {
                 "Waiting for words"
             } else if c.ready {
@@ -2285,6 +2340,7 @@ impl Render for Voice {
             } else {
                 "Connecting"
             };
+            panel = panel.child(ui::spoken("talk-state", status));
             action = if !c.speaking.is_empty() {
                 "Interrupt"
             } else if c.mind.muted {
@@ -2305,7 +2361,7 @@ impl Render for Voice {
                             .flex_1()
                             .text_color(t.ink)
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(18.))
+                            .text_size(crate::ui::font(18.))
                             .child(status),
                     )
                     .child(if c.ready && c.monitored {
@@ -2325,7 +2381,8 @@ impl Render for Voice {
                 panel = panel.child(ui::wrap(s.title.clone()));
             }
             let line = if c.speaking.is_empty() { &c.previous } else { &c.speaking };
-            if !line.is_empty() {
+            let question_shown = c.ticket.is_some() && !c.sending && !c.choices.is_empty();
+            if !line.is_empty() && !(question_shown && line == &c.ask) {
                 panel = panel.child(ui::wrap(line.clone()).text_color(t.ink));
             }
             if let Some(d) = &c.pending {
@@ -2346,10 +2403,16 @@ impl Render for Voice {
             }
         }
         if !self.note.is_empty() {
-            panel = panel.child(ui::wrap(self.note.clone()).text_color(t.need));
+            panel = panel
+                .child(ui::spoken("talk-notice", self.note.clone()))
+                .child(ui::wrap(self.note.clone()).text_color(t.need));
         }
         if let Some(c) = self.call.as_ref().filter(|c| c.ticket.is_some() && !c.sending && !c.choices.is_empty()) {
             let mut row = div().flex().flex_wrap().gap(px(6.));
+            let busy = c.polling
+                || c.sealing.is_some()
+                || c.finish_requested
+                || c.active_until > c.clock.elapsed().as_secs_f64();
             for (i, (label, say)) in c.choices.iter().enumerate() {
                 let say = say.clone();
                 let shown = c.ticket.clone().unwrap_or_default();
@@ -2357,7 +2420,12 @@ impl Render for Voice {
                     ui::line_btn(&t, ("voice-choice", i), 32.)
                         .role(gpui::Role::Button)
                         .aria_label(label.clone())
-                        .child(label.clone())
+                        .max_w_full()
+                        .tooltip(ui::tip_text(label.clone()))
+                        .child(ui::line(label.clone()))
+                        .when(!choice_ready(&c.mind, busy, c.ticket.as_deref(), &shown), |d| {
+                            d.opacity(ui::OFF).cursor_default()
+                        })
                         .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| s.choose(&say, &shown, cx))),
                 );
             }
@@ -2472,52 +2540,70 @@ impl Render for Voice {
         panel = panel.child(buttons);
         let mut choices = div().flex().flex_wrap().gap(px(4.));
         for (label, manual) in [("Hands-free", false), ("Press each turn", true)] {
-            choices = choices.child(ui::seg_btn(&t, label, press == manual, false).child(label).on_click(cx.listener(
-                move |s, _: &ClickEvent, _, cx| {
-                    if let Some(c) = &mut s.call {
-                        c.manual = manual;
-                        c.armed = false;
-                        if manual {
-                            c.finish_requested = false;
-                            c.drain_input(&mut s.audio);
-                            c.stop_mic(&mut s.audio);
-                            if !c.mind.words.is_empty() {
-                                c.mind.hold();
-                            }
+            let option = ui::seg_btn(&t, label, press == manual, false).aria_label(label).child(label);
+            choices = choices.child(option.on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                if let Some(c) = &mut s.call {
+                    c.manual = manual;
+                    c.armed = false;
+                    if manual {
+                        c.finish_requested = false;
+                        c.drain_input(&mut s.audio);
+                        c.stop_mic(&mut s.audio);
+                        if !c.mind.words.is_empty() {
+                            c.mind.hold();
                         }
                     }
-                    s.app.update(cx, |app, cx| {
-                        app.settings.voice_press = manual;
-                        app.save_settings();
-                        cx.notify();
-                    });
+                }
+                s.app.update(cx, |app, cx| {
+                    app.settings.voice_press = manual;
+                    app.save_settings();
                     cx.notify();
-                },
-            )));
+                });
+                cx.notify();
+            })));
         }
         for k in ["F6", "F7", "F8"] {
-            choices = choices.child(ui::seg_btn(&t, k, key == k, false).child(k).on_click(cx.listener(
-                move |s, _: &ClickEvent, _, cx| {
-                    s.app.update(cx, |app, cx| {
-                        app.settings.voice_key = Some(k.into());
-                        app.save_settings();
-                        cx.notify();
-                    });
+            let option = ui::seg_btn(&t, k, key == k, false).aria_label(format!("Talk shortcut {k}")).child(k);
+            choices = choices.child(option.on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                s.app.update(cx, |app, cx| {
+                    app.settings.voice_key = Some(k.into());
+                    app.save_settings();
                     cx.notify();
-                },
-            )));
+                });
+                cx.notify();
+            })));
         }
         let tip = if self.call.as_ref().is_some_and(|c| c.key.is_empty()) {
             "Ask “What needs me?” When Switchboard asks a question, speak or choose an answer."
         } else {
             "Choose Take your time for longer pauses. Say “I’m done” to send. Answer agent questions in the chat."
         };
-        panel = panel.child(choices).child(ui::wrap(tip));
+        let helper = self.app.read(cx).settings.voice_helper;
+        let toggle = ui::line_btn(&t, "voice-helper", 26.)
+            .role(gpui::Role::CheckBox)
+            .aria_toggled(if helper { gpui::Toggled::True } else { gpui::Toggled::False })
+            .aria_label(if helper { "Board helper on" } else { "Board helper off" })
+            .child(if helper { "Board helper on" } else { "Board helper off" })
+            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                s.app.update(cx, |app, cx| {
+                    app.settings.voice_helper = !helper;
+                    app.save_settings();
+                    cx.notify();
+                });
+                cx.notify();
+            }));
+        panel = panel
+            .child(choices)
+            .child(ui::wrap(tip))
+            .child(toggle)
+            .child(ui::wrap("When the board needs help, it sends your question, the last exchange, chat titles, states and up to three short replies to Claude Haiku. This uses your Claude plan."));
         #[cfg(target_os = "linux")]
         if !std::path::Path::new("/usr/bin/aplay").is_file() {
             panel = panel.child(ui::wrap("Install aplay for sound cues. Until then, watch the microphone light."));
         }
-        if !cfg!(target_os = "macos") {
+        if cfg!(target_os = "macos") {
+            panel = panel.child(ui::wrap("If the microphone picks up replies, use headphones."));
+        } else {
             panel = panel.child(ui::wrap("The microphone turns off during playback. Press the shortcut to interrupt. Sounds need a system audio player."));
         }
         div().absolute().left(px(12.)).top(px(54.)).bottom(px(42.)).max_w_full().child(panel)

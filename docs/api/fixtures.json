@@ -304,6 +304,11 @@
     "job/cancel": {
       "job": "example"
     },
+    "prep": {
+      "op": "hint",
+      "machine": "studio",
+      "folder": "example"
+    },
     "shared_files/apply": {
       "id": "claude:CLAUDE.md",
       "source": "studio",
