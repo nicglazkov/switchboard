@@ -141,11 +141,11 @@ const OFF_W: f32 = 420.;
 /// Column names as the board heads say them.
 pub fn col_name(c: Column) -> &'static str {
     match c {
-        Column::Need => "Needs you",
-        Column::Run => "Working",
-        Column::Warm => "Ready to resume",
-        Column::Cold => "Cache expired",
-        Column::Quiet => "Quiet",
+        Column::Need => sb_core::chat_states::NEED,
+        Column::Run => sb_core::chat_states::RUN,
+        Column::Warm => sb_core::chat_states::WARM,
+        Column::Cold => sb_core::chat_states::COLD,
+        Column::Quiet => sb_core::chat_states::IDLE,
     }
 }
 
@@ -897,8 +897,10 @@ impl BoardView {
         let open = self.sent_open.contains(&lane.machine);
         let m = lane.machine.clone();
         let hover = t.hover;
-        let head = div()
-            .id(SharedString::from(format!("sent-{m}")))
+        let head = ui::focusable_flat(div().id(SharedString::from(format!("sent-{m}"))), &t)
+            .role(gpui::Role::Button)
+            .aria_label(format!("Sent chats on {m}, {working} working, {n} total"))
+            .aria_expanded(open)
             .h(px(30.))
             .px(px(6.))
             .rounded(px(ui::R_ITEM))
@@ -985,8 +987,10 @@ impl BoardView {
             .child(ui::lamp(&t, lamp, 7.))
             .child(crate::acct_ui::said_mark(&t, c.app.runs(s), 20.))
             .child(
-                div()
-                    .id(SharedString::from(format!("sent-n-{}", s.key)))
+                ui::focusable_flat(div().id(SharedString::from(format!("sent-n-{}", s.key))), &t)
+                    .role(gpui::Role::RadioButton)
+                    .aria_label(s.topic.clone())
+                    .aria_selected(on)
                     .flex_basis(px(0.))
                     .flex_grow(1.3)
                     .min_w_0()
@@ -1012,6 +1016,9 @@ impl BoardView {
             .child(
                 div()
                     .id(SharedString::from(format!("sent-f-{}", s.key)))
+                    .when(from_key.is_some(), |d| {
+                        ui::focusable_flat(d, &t).role(gpui::Role::Button).aria_label(format!("Go to {from}"))
+                    })
                     .flex_basis(px(0.))
                     .flex_grow(1.3)
                     .min_w_0()
@@ -1260,8 +1267,9 @@ impl BoardView {
             if rest > 0 {
                 let hover = t.ink;
                 cell = cell.child(
-                    div()
-                        .id(SharedString::from(format!("q-hist-{machine}")))
+                    ui::focusable_flat(div().id(SharedString::from(format!("q-hist-{machine}"))), &t)
+                        .role(gpui::Role::Button)
+                        .aria_label(format!("Show {rest} more in History"))
                         .mt(px(2.))
                         .px(px(6.))
                         .py(px(4.))
@@ -1567,6 +1575,8 @@ impl BoardView {
                 d.child(
                     div()
                         .id(SharedString::from(format!("from-{}", s.key)))
+                        .when(up.is_some(), |d| ui::focusable_flat(d, &t).role(gpui::Role::Button)
+                            .aria_label(format!("Go to {f}")))
                         .min_w_0()
                         .text_size(px(12.))
                         .text_color(t.faint)
@@ -1715,8 +1725,9 @@ impl BoardView {
         let t = c.t;
         let key = s.key.clone();
         let hover = t.hover;
-        div()
-            .id(SharedString::from(format!("flags-{}", s.key)))
+        ui::focusable_flat(div().id(SharedString::from(format!("flags-{}", s.key))), &t)
+            .role(gpui::Role::Button)
+            .aria_label(format!("{} launch flags for {}", s.flags.count(), s.topic))
             .flex_none()
             .h(px(22.))
             .px(px(4.))
@@ -1764,8 +1775,10 @@ impl BoardView {
         }
         let live = c.app.live_of(s, c.now, None);
         let (pill, pill_c) = (live.pill, crate::chrome::pill_color(&t, &live));
-        div()
-            .id(SharedString::from(format!("q-{}", s.key)))
+        ui::focusable_flat(div().id(SharedString::from(format!("q-{}", s.key))), &t)
+            .role(gpui::Role::RadioButton)
+            .aria_label(format!("{}, {tip}", s.topic))
+            .aria_selected(on)
             .h(px(26.))
             .px(px(6.))
             .rounded(px(ui::R_ITEM))
@@ -1853,11 +1866,14 @@ impl BoardView {
         let compact = statusbar_compact(w);
         let [jobs_w, replaced_w, notices_w] = footer_slots(w);
         let slot = |el: Option<AnyElement>, width: f32| div().flex_none().w(px(width)).children(el);
-        let jobs = (!c.app.snap.master_jobs.is_empty()).then(|| {
-            link("sb-master", "list", "Jobs".into())
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_master(String::new(), window, cx)))
-                .into_any_element()
-        });
+        let jobs =
+            (!c.app.snap.master_jobs.is_empty() || c.app.snap.features.iter().any(|f| f == "master_jobs")).then(|| {
+                link("sb-master", "list", "Jobs".into())
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, window, cx| this.open_master(String::new(), window, cx)),
+                    )
+                    .into_any_element()
+            });
         let replaced = (rep > 0).then(|| {
             link("sb-rep", "swap", format!("Replaced {rep}"))
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {

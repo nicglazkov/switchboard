@@ -248,6 +248,8 @@ class MarksTest(RpcBase):
         with shut(rp), mock.patch.object(self.sb, 'codex_runs', return_value=[{'run': run, 'sid': SID_A}]):
             with self.assertRaisesRegex(self.sb.RpcError, 'could not be saved'):
                 self.sb.rpc_codex('rename', {'sid': SID_A, 'name': 'New'}, 100.0, {'run': run, 'sid': SID_A}, alive=set())
+        with shut(rp), self.assertRaises(self.sb.RpcError):
+            self.sb.rpc_codex('rename', {'sid': SID_A, 'name': 'Work'}, 100.0, {'run': run, 'sid': SID_A}, alive=set())
         # codex_stop_run refuses to kill tmux if process list ('left') couldn't be saved
         with shut(rp), mock.patch.object(self.sb, 'IS_WIN', False), \
                 mock.patch.object(self.sb, '_codex_ps', return_value=[]), \

@@ -10,8 +10,7 @@
 #   Switchboard-linux-x86_64         (from build-linux.sh)
 #   Switchboard-linux-x86_64.tar.gz  (optional)
 #   Switchboard-linux-x86_64.deb     (optional)
-#   Switchboard-android.apk          (optional; android/dist/, else the copy on the publish
-#                                     host in ~/switchboard-android from android/scripts/build.sh)
+#   Switchboard-android.apk          (optional, stage the native release here)
 #
 # Here it makes latest.json (each build's size, SHA-256 and build id) and signs it with the update key, so the
 # key never leaves this computer. Then it uploads, and the publish host checks latest.json against the files,
@@ -86,7 +85,7 @@ done
 for f in Switchboard-linux-x86_64.tar.gz Switchboard-linux-x86_64.deb; do
   [ ! -f "$DIST/$f" ] || FILES+=("$DIST/$f")
 done
-APK="$NATIVE/../android/dist/Switchboard-android.apk"
+APK="$DIST/Switchboard-android.apk"
 [ -f "$APK" ] && FILES+=("$APK")
 
 if [ ${#MISSING[@]} -gt 0 ]; then
@@ -106,6 +105,13 @@ KIT="$NATIVE/../dist/server-kit/switchboard-server-kit.tar.gz"  # scripts/instal
 CHECK=("${FILES[@]}")
 for f in "$KIT" "$DIST/switchboard-node-mac" "$DIST/switchboard-node-linux" "$DIST/switchboard-node.exe"; do
   [ -f "$f" ] && CHECK+=("$f")
+done
+for file in "${FILES[@]}"; do
+  case "$file" in
+    *-mac.zip|*-windows.zip|*-linux-x86_64)
+      build="$(cat "$file.build")" || exit 1
+      python3 "$NATIVE/../scripts/check-budgets.py" --release "$build" || exit 1 ;;
+  esac
 done
 python3 "$HERE/artifact_paths.py" "${CHECK[@]}" || { echo "publish: nothing was signed or uploaded" >&2; exit 1; }
 
@@ -144,7 +150,6 @@ ssh "$H" "mkdir -p '$STAGE'"
 # Page assets first (with --delete, so the staging folder starts clean), then the apps.
 rsync -a --delete --exclude '.DS_Store' "$HERE/download/" "$H:$STAGE/"
 rsync -a --progress "${FILES[@]}" "$H:$STAGE/"
-[ -f "$APK" ] || ssh "$H" "[ ! -f ~/switchboard-android/Switchboard-android.apk ] || cp ~/switchboard-android/Switchboard-android.apk '$STAGE/'"
 ssh "$H" "cd ~ && python3 - --dest '$DEST' --base '$BASE' --version '$VERSION' $ALLOW" < "$HERE/publish_render.py"
 
 # Tell the Switchboard server where the page is, so the desktop apps can offer the newest build.

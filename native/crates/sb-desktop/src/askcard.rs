@@ -434,6 +434,7 @@ impl BoardView {
         if let Some(ticket) = a.source.as_deref().and_then(|s| s.strip_prefix("writing:")) {
             let (machine, sid, ticket) = (s.machine.clone(), s.sid.clone(), ticket.to_owned());
             let cancel = btn(&t, SharedString::from(format!("cancel-card-{}", s.key)), false, false)
+                .aria_label("Cancel card")
                 .child(label("Cancel card".to_string()))
                 .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let core = this.app.read(cx).core.clone();
@@ -457,6 +458,7 @@ impl BoardView {
         if a.todo.is_some() {
             let key = s.key.clone();
             let b = btn(&t, SharedString::from(format!("ask-list-{}", s.key)), true, false)
+                .aria_label("View tasks")
                 .child(ui::icon("list", 14., t.on_accent))
                 .child(label("View tasks".to_string()))
                 .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| this.open_list(key.clone(), cx)));
@@ -473,6 +475,7 @@ impl BoardView {
             let ready = msg.is_some() && live;
             let k = key.clone();
             btn(&t, SharedString::from(format!("ask-{id}-{}", s.key)), true, false)
+                .aria_label(if ready { text.to_string() } else { format!("{text}, unavailable") })
                 .child(ui::icon("send", 14., t.on_accent))
                 .child(label(text.to_string()))
                 .when(!ready, |d| d.opacity(0.45).cursor_default())
@@ -529,6 +532,7 @@ impl BoardView {
                     let on = f.pick == i;
                     row = row.child(
                         btn(&t, SharedString::from(format!("ask-opt-{i}-{}", s.key)), false, on)
+                            .aria_label(if o.recommended { format!("{}, suggested", o.label) } else { o.label.clone() })
                             .child(label(o.label.clone()).text_color(if on { t.ink } else { t.ink2 }))
                             .when(o.recommended, |d| {
                                 d.child(
@@ -593,8 +597,23 @@ impl BoardView {
                         let multi = q.multi;
                         let hover = t.hover;
                         chips = chips.child(
-                            div()
-                                .id(SharedString::from(format!("ask-q{qi}-{oi}-{}", s.key)))
+                            ui::focusable_flat(div().id(SharedString::from(format!("ask-q{qi}-{oi}-{}", s.key))), &t)
+                                .aria_label(format!(
+                                    "{}: {o}{}",
+                                    q.q,
+                                    if q.recommended == Some(oi) { ", suggested" } else { "" }
+                                ))
+                                .map(|d| {
+                                    if multi {
+                                        d.role(gpui::Role::CheckBox).aria_toggled(if on {
+                                            gpui::Toggled::True
+                                        } else {
+                                            gpui::Toggled::False
+                                        })
+                                    } else {
+                                        d.role(gpui::Role::RadioButton).aria_selected(on)
+                                    }
+                                })
                                 .flex_none()
                                 .max_w_full()
                                 .min_h(px(26.))
@@ -703,6 +722,7 @@ impl BoardView {
                         .when(!f.free_open, |d| {
                             d.child(
                                 btn(&t, SharedString::from(format!("ask-problem-{}", s.key)), false, false)
+                                    .aria_label("Report a problem")
                                     .child(label("Report a problem"))
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         if let Some(f) = this.form_mut(&k) {
@@ -730,6 +750,7 @@ impl BoardView {
                         .gap(px(6.))
                         .child(
                             btn(&t, SharedString::from(format!("ask-fix-{}", s.key)), true, false)
+                                .aria_label(label_text.to_string())
                                 .child(ui::icon("relaunch", 14., t.on_accent))
                                 .child(label(label_text))
                                 .when(!live, |d| d.opacity(0.45).cursor_default())
@@ -742,6 +763,7 @@ impl BoardView {
                         .children(ask::compose_fix_alt(&a).map(|alt| {
                             let k = key.clone();
                             btn(&t, SharedString::from(format!("ask-alt-{}", s.key)), false, false)
+                                .aria_label(alt.to_string())
                                 .child(label(alt.clone()))
                                 .when(!live, |d| d.opacity(0.45).cursor_default())
                                 .when(live, |d| {
@@ -817,6 +839,7 @@ impl BoardView {
             .child(
                 div().w_full().min_w_0().flex().child(
                     btn(&t, SharedString::from(format!("quick-{}", s.key)), primary, false)
+                        .aria_label(text.to_string())
                         .min_h(px(28.))
                         .py(px(3.))
                         .px(px(10.))

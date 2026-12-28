@@ -5,7 +5,7 @@ base64url(json {m, b, x, n}) + "." + base64url(HMAC-SHA256(key, first part)), go
 The key is 32 random bytes in ~/.config/switchboard/term.key (mode 600), made by whichever of server or hub starts
 first. The hub reads machines (name -> ssh target) and extra web origins from machines.json, written here at start.
 """
-import base64, hashlib, hmac, json, os, re, secrets, time
+import base64, hashlib, hmac, json, os, re, secrets, threading, time
 from pathlib import Path
 
 import durable
@@ -60,7 +60,7 @@ def load_or_create_key(path):
     except OSError:
         pass
     key = secrets.token_bytes(KEY_LEN)
-    tmp = path.with_name(f'.term.key.{os.getpid()}.tmp')
+    tmp = path.with_name(f'.term.key.{os.getpid()}.{secrets.token_hex(6)}.tmp')
     # O_BINARY: without it Windows writes a key byte of 0x0A as two bytes, and the next start finds 33 bytes, calls
     # it no key and makes another, so every open terminal's ticket stops working.
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0), 0o600)
@@ -134,6 +134,7 @@ class Terms:
         self.hub_port = hub_port or HUB_PORT
         self.origins = [o.rstrip('/').lower() for o in origins] + extra_origins(env)
         self._key = None
+        self._key_lock = threading.Lock()
 
     def write_machines(self):
         """At start and after every change in Settings: the hub resolves machine names to ssh targets from this file."""
@@ -141,9 +142,10 @@ class Terms:
         write_machines(self.state_dir / 'machines.json', machines, self.origins)
 
     def key(self):
-        if self._key is None:
-            self._key = load_or_create_key(self.key_path)
-        return self._key
+        with self._key_lock:
+            if self._key is None:
+                self._key = load_or_create_key(self.key_path)
+            return self._key
 
     def ticket(self, body, host, sid_re):
         """POST /api/term: {"machine", "sid"} or {"machine", "bg"} -> a WebSocket URL, or why it can't open."""
@@ -153,7 +155,9 @@ class Terms:
         bg, sid = body.get('bg'), body.get('sid')
 
         def look():
-            snap = next(m for m in self.fleet.snapshot()['machines'] if m['name'] == name)
+            snap = next((m for m in self.fleet.snapshot()['machines'] if m['name'] == name), None)
+            if snap is None:
+                raise BadRequest('unknown computer')
             return snap, list(snap.get('sessions') or []) + list(snap.get('replaced') or [])
         snap, chats = look()
         label = snap.get('label') or name

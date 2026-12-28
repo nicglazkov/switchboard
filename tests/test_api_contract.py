@@ -42,6 +42,29 @@ class ApiContractTest(unittest.TestCase):
                 'Run python3 scripts/api_spec.py --write.',
             )
 
+    def test_operations_and_uncovered_paths(self):
+        schema = api_spec.build_schema()
+        self.assertEqual(schema, self.saved)
+        ops = schema['operations']
+        self.assertEqual(ops['POST /api/schedules']['body']['rule']['tz'], 'str')
+        self.assertEqual(ops['POST /api/master/<mid>/checks']['body']['worker'], 'str')
+        self.assertEqual(ops['GET /api/transcript/<id>/<sid>']['response']['items'], 'list')
+        self.assertTrue(all(o['version'] >= 1 for o in ops.values()))
+        self.assertEqual(self.fixtures, api_spec.build_fixtures())
+
+    def test_wrong_nested_list_element_cannot_hide_behind_another_struct(self):
+        from unittest.mock import patch
+        original = Path.read_text
+        def changed(path, *args, **kwargs):
+            text = original(path, *args, **kwargs)
+            if path.name == 'api.rs':
+                text = text.replace('pub sessions: Vec<ApiSession>', 'pub sessions: Vec<String>')
+                text += '\nstruct Other { pub sessions: Vec<ApiSession> }'
+            return text
+        with patch.object(Path, 'read_text', changed):
+            errors = api_spec.check_client_types()
+        self.assertTrue(any('ApiMachine.sessions' in e for e in errors), errors)
+
     def test_rust_swift_and_kotlin_clients_match_contract(self):
         skipped = {}
         errs = api_spec.check_client_types(skipped=skipped)

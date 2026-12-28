@@ -48,11 +48,19 @@ class ServerDurableTest(unittest.TestCase):
         self.assertEqual(os.listdir(self.d), ['a.json'])
 
     def test_every_store_saves_that_way(self):
-        for save in (features.jsave, lambda p, d: durable.Memory(p, lambda *a: None).save(d), budget._jsave):
+        # Reusing x.json would also measure the atomic replacement of its backup.
+        for i, save in enumerate((features.jsave, lambda p, d: durable.Memory(p, lambda *a: None).save(d), budget._jsave)):
+            path = self.d / f'{i}.json'
             with Order() as seen:
-                save(self.d / 'x.json', {'k': [1, 2]})
+                save(path, {'k': [1, 2]})
             self.assertEqual(seen, ['fsync', 'replace'], save)
-            self.assertEqual(json.loads((self.d / 'x.json').read_text()), {'k': [1, 2]})
+            self.assertEqual(json.loads(path.read_text()), {'k': [1, 2]})
+            with Order() as seen:
+                save(path, {'k': [3]})
+            self.assertEqual(seen[0], 'fsync')
+            self.assertEqual(seen[-1], 'replace')
+            self.assertEqual(json.loads(path.read_text()), {'k': [3]})
+            self.assertEqual(json.loads(path.with_name(path.name + '.bak').read_text()), {'k': [1, 2]})
 
     def test_bytes_and_permissions(self):
         durable.put(self.d / 'b.bin', b'\x00\x01', mode=0o600)

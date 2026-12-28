@@ -46,6 +46,30 @@ pub type Release = (&'static str, &'static [Group]);
 /// "Android:", "Server:"). scripts/changelog.py writes CHANGELOG.md from this list.
 pub const RELEASES: &[Release] = &[
     (
+        "0.9.43",
+        &[
+            Added(&[
+                "Ask Claude Code to review a summary of a Codex change. Compare pictures you saved before and after.",
+                "Choose which copy of a project Auto uses. A computer can keep its own version of a shared file.",
+                "Settings has a notice for updates on each home computer, and setup can undo a step where it stopped.",
+                "iPhone: nearly every setting the desktop has, such as keep awake, answers for each agent, server logs, saved setups and the order of computers.",
+                "iPhone: voice keeps listening through long pauses, stops when you talk over it, and picks up again after a call or a lost connection.",
+            ]),
+            Changed(&[
+                "iPhone: taps answer right away. A change no longer waits for every computer, and pages you've opened before show at once.",
+                "iPhone: the agent's icon is on every chat, wherever it's listed.",
+                "Activity keeps one line per chat that another chat started, so your own entries stay in the list.",
+                "The helper on each computer wakes up less often.",
+            ]),
+            Fixed(&[
+                "Drafts, waiting messages and answers stay with their home computer and project after you switch.",
+                "If Switchboard can’t confirm a message, schedule or job was saved, it asks you to check.",
+                "When delivery is unclear, check the chat before sending again.",
+                "The installer runs one at a time and leaves nothing beside the app.",
+            ]),
+        ],
+    ),
+    (
         "0.9.42",
         &[
             Added(&[

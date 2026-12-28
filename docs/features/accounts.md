@@ -67,8 +67,9 @@ tab. Remove asks first, and can delete the account's folder too.
    the account signed in.
 
 A Codex account signs in with ChatGPT, with a device code (for a computer that isn't in front of you), or with an
-API key. For a key, paste it in the last step. It goes into that computer's keychain and nowhere else. Replace
-key on the account's row does the same later, on every computer the account is on, and says which.
+API key. For a key, paste it in the last step. The home computer forwards it to the selected computer.
+Each destination stores the key in its own keychain. Check the list of destinations before confirming
+**Replace key** on the account row. If a computer was offline, run **Replace key** again after it reconnects.
 
 A Silk Compute account is Claude Code on Silk's models, paid from its credit. It has no sign-in: name it, then
 paste its API key. Its row shows the balance and what is left of its plan in place of the limit meters. With no

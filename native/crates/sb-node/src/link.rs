@@ -381,18 +381,34 @@ async fn link_for(
                 match m {
                     Some(Ok(Message::Text(t))) => match serde_json::from_str::<ToNode>(t.as_str()) {
                         Ok(ToNode::Rpc { id, req, timeout }) => {
+                            // Finished replies can be stuck behind a slow writer even after
+                            // releasing their lane. Refuse before starting any more work.
+                            while rpcs.try_join_next().is_some() {}
+                            if reply_line_full(rpcs.len(), &req) {
+                                let busy = json!({"ok":false,"node_busy":true,"error":"Waiting for the hub."});
+                                match tx.try_send(Message::Text(result_message(id, busy).into())) {
+                                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => continue,
+                                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                                        break Ok("the hub stopped taking replies".into());
+                                    }
+                                }
+                            }
+                            let came = Instant::now();
                             let (tx, cfg, lanes) = (tx.clone(), cfg.clone(), lanes.clone());
                             let own = answered_here(keys, &req);
                             rpcs.spawn(async move {
                                 let res = match own {
                                     Some(res) => res,
                                     None => {
-                                        let came = Instant::now();
                                         match lanes.enter(&req, timeout).await {
                                             // (the wait counts: the hub gives up at `timeout` from when it asked)
                                             Ok(_turn) => {
-                                                let left = timeout.saturating_sub(came.elapsed().as_secs()).max(1);
-                                                rpc(&cfg, &req, left).await
+                                                let left = timeout.saturating_sub(came.elapsed().as_secs());
+                                                if left == 0 {
+                                                    json!({"ok":false,"node_busy":true,"error":"No time left to start."})
+                                                } else {
+                                                    rpc(&cfg, &req, left).await
+                                                }
                                             }
                                             Err(busy) => busy,
                                         }
@@ -543,6 +559,11 @@ impl Drop for Open {
     fn drop(&mut self) {
         self.term.hang_up(); // the input task may still hold the terminal for a moment
     }
+}
+
+fn reply_line_full(waiting: usize, req: &Value) -> bool {
+    // Reserve room for stop and pass even when ordinary requests have filled the line.
+    waiting >= LINK_BACKLOG && (!Lanes::quick(req) || waiting >= LINK_BACKLOG + 32)
 }
 
 /// The `rpc.result` message for the hub. An answer too large for the link becomes an error instead, so one
@@ -1199,10 +1220,10 @@ mod tests {
     async fn five_hundred_requests_at_once_leave_the_computer_usable() {
         let hub = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = hub.local_addr().unwrap().to_string();
-        // every request but a stop is slow: it goes on until the file `go` is there
+        // every list request is slow: it goes on until the file `go` is there
         let sb = script(
             "crowd",
-            "cd \"$(dirname \"$0\")\"; case \"$(cat)\" in *stop*) ;; *) touch \"ran.$$\"; \
+            "cd \"$(dirname \"$0\")\"; case \"$(cat)\" in *stop*|*asks*|*answer*) ;; *) touch \"ran.$$\"; \
              while [ ! -f go ]; do sleep 0.2; done ;; esac; echo '{\"ok\": true}'\n",
         );
         let dir = sb.parent().unwrap().to_path_buf();
@@ -1225,16 +1246,21 @@ mod tests {
             ws.send(ask(id, "list")).await.unwrap();
         }
         ws.send(ask(500, "stop")).await.unwrap();
+        ws.send(ask(501, "asks")).await.unwrap();
+        ws.send(ask(502, "answer")).await.unwrap();
+        let mut quick = [false; 2];
         let term = ToNode::TermOpen { ch: 9, bg: "not-a-bg".into(), cols: 80, rows: 24 };
         ws.send(Message::Text(link_proto::encode(&term).into())).await.unwrap();
 
         let (mut ok, mut busy, mut stopped, mut term) = (0, 0, false, false);
         let all = async {
-            while ok + busy < 500 || !stopped || !term {
+            while ok + busy < 500 || !stopped || !term || quick.contains(&false) {
                 let Some(Ok(m)) = ws.next().await else { panic!("the link ended") };
                 let Message::Text(t) = m else { continue };
                 match serde_json::from_str::<FromNode>(t.as_str()) {
                     Ok(FromNode::RpcResult { id: 500, res }) => stopped = res["ok"] == true,
+                    Ok(FromNode::RpcResult { id: 501, res }) => quick[0] = res["ok"] == true,
+                    Ok(FromNode::RpcResult { id: 502, res }) => quick[1] = res["ok"] == true,
                     Ok(FromNode::RpcResult { res, .. }) if res["node_busy"] == true => busy += 1,
                     Ok(FromNode::RpcResult { res, .. }) => {
                         assert_eq!(res["ok"], true, "{res}");
@@ -1243,7 +1269,7 @@ mod tests {
                     Ok(FromNode::TermExit { ch: 9, .. }) => term = true,
                     _ => {}
                 }
-                if stopped && term && !dir.join("go").exists() {
+                if stopped && term && quick == [true; 2] && !dir.join("go").exists() {
                     assert_eq!(ok, 0, "the stop and the terminal did not wait for the slow ones");
                     assert!(started() <= crate::lanes::at_once(), "{} at once", started());
                     std::fs::write(dir.join("go"), "").unwrap();
@@ -1256,6 +1282,16 @@ mod tests {
         drop(ws);
         assert!(link.await.unwrap());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stalled_replies_are_bounded_with_room_for_stop() {
+        let ordinary = json!({"verb":"list"});
+        let stop = json!({"verb":"stop"});
+        assert!(!reply_line_full(LINK_BACKLOG - 1, &ordinary));
+        assert!(reply_line_full(LINK_BACKLOG, &ordinary));
+        assert!(!reply_line_full(LINK_BACKLOG, &stop));
+        assert!(reply_line_full(LINK_BACKLOG + 32, &stop));
     }
 
     #[test]

@@ -271,9 +271,7 @@ impl BoardView {
             .flex_col()
             .child(item("am-new", "plus", "New chat", ui::term_cap("N"), || Box::new(crate::view::NewSession)))
             .child(item("am-term", "term", "New terminal", ui::term_cap("T"), || Box::new(crate::view::NewTerminal)))
-            .child(item("am-chat", "search", "Open a chat in a terminal", ui::term_cap("O"), || {
-                Box::new(crate::view::ChatPalette)
-            }))
+            .child(item("am-chat", "search", "Open a chat", ui::term_cap("O"), || Box::new(crate::view::ChatPalette)))
             .child(item("am-palette", "cmd", "Command palette", ui::term_cap("K"), || {
                 Box::new(crate::view::TogglePalette)
             }))
@@ -1061,6 +1059,8 @@ impl BoardView {
             .shadow(vec![Theme::ring(t.line2)])
             .child(
                 half("tab-add", "plus", 28., 14., self.add_open && !self.add_terms)
+                    .role(gpui::Role::Button)
+                    .aria_label("Chat actions")
                     .when_some(c.app.away_reason(), |d, why| d.opacity(ui::OFF).tooltip(ui::tip_text(why)))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         // (the chevron beside it still opens a terminal on this computer)
@@ -1074,17 +1074,21 @@ impl BoardView {
                     })),
             )
             .child(div().flex_none().w(px(1.)).h(px(16.)).bg(t.line2))
-            .child(half("tab-add-more", "down", 20., 11., self.add_open && self.add_terms).on_click(cx.listener(
-                |this, _: &ClickEvent, _, cx| {
-                    this.add_open = !(this.add_open && this.add_terms);
-                    this.add_terms = true;
-                    if this.add_open {
-                        crate::state::find_shells(cx);
-                    }
-                    this.plan_open = false;
-                    cx.notify();
-                },
-            )))
+            .child(
+                half("tab-add-more", "down", 20., 11., self.add_open && self.add_terms)
+                    .role(gpui::Role::Button)
+                    .aria_label("Choose a terminal on this computer")
+                    .tooltip(ui::tip("New terminal on this computer"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.add_open = !(this.add_open && this.add_terms);
+                        this.add_terms = true;
+                        if this.add_open {
+                            crate::state::find_shells(cx);
+                        }
+                        this.plan_open = false;
+                        cx.notify();
+                    })),
+            )
     }
 
     /// One end of the tab row: `dir` -1 moves toward the first tab, 1 toward the last. `live`: there is more that way.
@@ -1441,7 +1445,7 @@ impl BoardView {
 
     /// The "+" menu under the header: a new session (a terminal on any machine and folder), or attach to a chat.
     /// From the chevron beside it, the same under "Claude", after the shells on this computer under "Terminal".
-    pub fn add_menu(&self, c: &Ctx, win_w: f32) -> Option<AnyElement> {
+    pub fn add_menu(&self, c: &Ctx, win_w: f32, win_h: f32) -> Option<AnyElement> {
         if !self.add_open {
             return None;
         }
@@ -1449,8 +1453,10 @@ impl BoardView {
         let cx = c.cx;
         let row = |id: gpui::ElementId, ic: &'static str, title: String, sub: String, keys: Option<String>| {
             let hover = t.hover;
-            div()
-                .id(id)
+            ui::focusable(div().id(id), &t)
+                .role(gpui::Role::Button)
+                .aria_label(format!("{title}, {sub}"))
+                .flex_none()
                 .px(px(10.))
                 .py(px(8.))
                 .flex()
@@ -1525,6 +1531,8 @@ impl BoardView {
                 .child(
                     div()
                         .id("add-menu")
+                        .max_h(px((win_h - ui::header() - 12.).max(1.)))
+                        .overflow_y_scroll()
                         .absolute()
                         .top(px(ui::header() + 4.))
                         .left(px(x))
@@ -1539,13 +1547,17 @@ impl BoardView {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .flex()
                         .flex_col()
-                        .when(grouped, |d| d.child(head("Terminal", true)).children(terms).child(head("Claude", false)))
+                        .when(grouped, |d| {
+                            d.child(head("New terminal on this computer", true))
+                                .children(terms)
+                                .child(head("Chats", false))
+                        })
                         .child(
                             row(
                                 "add-new".into(),
                                 "plus",
                                 "New chat".into(),
-                                "Any computer and folder, with a terminal".into(),
+                                "Choose a computer, folder and agent".into(),
                                 Some(ui::term_cap("N")),
                             )
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -1557,8 +1569,8 @@ impl BoardView {
                             row(
                                 "add-attach".into(),
                                 "term",
-                                "Open a chat in a terminal".into(),
-                                "Attach to one that's running".into(),
+                                "Open a chat".into(),
+                                "Find a running or sleeping chat".into(),
                                 Some(ui::term_cap("O")),
                             )
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -1571,7 +1583,7 @@ impl BoardView {
                                 "add-history".into(),
                                 "history",
                                 "Find an older chat".into(),
-                                "Every chat on every computer".into(),
+                                "Search chat names and messages".into(),
                                 Some(ui::term_cap("B")),
                             )
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1946,7 +1958,7 @@ fn add_menu_width(win_w: f32) -> f32 {
     w.min(win_w - 16.).max(240.)
 }
 
-/// The app menu's width (Windows and Linux only): its longest row, "Open a chat in a terminal" with
+/// The app menu's width (Windows and Linux only): its longest row, "Open a chat" with
 /// "Ctrl Shift O", fits with room to spare.
 const APP_MENU_W: f32 = 324.;
 

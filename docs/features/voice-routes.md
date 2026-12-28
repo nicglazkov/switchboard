@@ -30,3 +30,11 @@ Each turn has a new message ID before preparation. The `next` request carries th
 The first transcript read establishes a starting point. The panel reads new prose from subsequent updates. After sending, it waits for the matching user entry so an interrupted reply cannot become the next answer. It never uses spoken text as an approval or types it into a terminal. A chat that only accepts terminal input needs the keyboard.
 
 The older `/api/voice` ticket route is separate. This panel does not send commands there.
+
+## On iPhone
+
+Wait for **Listening** or the start sound. The phone needs microphone and speech permission and downloads Apple’s speech model for your language the first time. For a long explanation, choose **Take your time** before you start and tap **Send** when you finish. In **Hold to talk**, press and keep holding while you speak.
+
+The first sound after you finish means the phone heard your turn. Check the chat if delivery is uncertain. During long work you may hear a short update or a soft sound. You can speak again. Say “Hold on” to quiet the reply. In a working chat, say “Stop”, “Stop working” or “Cancel that” on its own to request cancellation. Tap to grant permission.
+
+Both voices use the phone for recognition. Microphone audio stays on the phone. Recognized text goes to your chat. If you choose ChatGPT voice, OpenAI receives text to read aloud through your plan. If that reader disconnects, the phone takes over. You may hear the current sentence again. Ending voice leaves work already sent running.

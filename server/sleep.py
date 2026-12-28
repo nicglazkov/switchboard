@@ -83,6 +83,7 @@ def offers(agent, ctx=0, limit=None, warm=False, cost=None):
 class Wakes:
     def __init__(self, app, http_error):
         self.app, self.HttpError = app, http_error
+        self.gates = {}
         self.lock = threading.Lock()  # one start at a time is decided on: a second click finds the first one's job
 
     def post(self, body):
@@ -95,16 +96,28 @@ class Wakes:
             raise self.HttpError(400, 'how is "whole" or "summary"')
         if how is None:
             return self.ask(name, sid)
+        key = name, sid
         with self.lock:
-            now = self.ask(name, sid, how)
-            if now.get('job'):
-                return {'ok': True, 'job': now['job'], 'machine': now['job_machine']}
-            if not now['asleep']:
-                return {'ok': True, 'asleep': False}
-            if not any(o['how'] == how for o in now['offers']):
-                raise self.HttpError(409, "This chat can't start from a summary. Choose Resume instead." if now['offers'] else now['why'])
-            return self.app.post('/api/action', {'machine': name, 'sid': sid, 'verb': 'resume' if how == 'whole' else 'fresh'})
+            gate = self.gates.setdefault(key, [threading.Lock(), 0])
+            gate[1] += 1
+        try:
+            with gate[0]:
+                return self._wake(name, sid, how)
+        finally:
+            with self.lock:
+                gate[1] -= 1
+                if not gate[1]:
+                    self.gates.pop(key)
 
+    def _wake(self, name, sid, how):
+        now = self.ask(name, sid, how)
+        if now.get('job'):
+            return {'ok': True, 'job': now['job'], 'machine': now['job_machine']}
+        if not now['asleep']:
+            return {'ok': True, 'asleep': False}
+        if not any(o['how'] == how for o in now['offers']):
+            raise self.HttpError(409, "This chat can't start from a summary. Choose Resume instead." if now['offers'] else now['why'])
+        return self.app.post('/api/action', {'machine': name, 'sid': sid, 'verb': 'resume' if how == 'whole' else 'fresh'})
     def ask(self, name, sid, how=None):
         m, s = self.app._session(name, sid, look=True)
         job = self.job(name, sid, how)
@@ -135,6 +148,8 @@ class Wakes:
             recent, checked = None, False
             for jid, j in reversed(list(self.app.jobs.items())):
                 if j.get('kind') not in JOBS or j.get('cancel') or self.app._chat_of(j['kind'], j.get('machine'), j.get('plan')) != (name, sid):
+                    continue
+                if (j.get('plan') or {}).get('wait_awake') and not j.get('started'):
                     continue
                 if ((j.get('plan') or {}).get('req') or {}).get('fork'):
                     continue  # a copy: this chat stays asleep

@@ -96,18 +96,38 @@ fn still_while_reading_motion_preference() {
 /// What a program prints. None if it can't be started or isn't done in time: then it's ended.
 #[cfg(target_os = "linux")]
 fn said_within(mut cmd: std::process::Command, limit: Duration) -> Option<String> {
+    use std::io::{ErrorKind, Read};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
     use std::process::Stdio;
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+
+    // Only a boolean is expected. A descendant can keep stdout open even after the program exits.
+    let (mut output, writer) = UnixStream::pair().ok()?;
+    output.set_nonblocking(true).ok()?;
+    let mut child = cmd.stdin(Stdio::null()).stdout(OwnedFd::from(writer)).stderr(Stdio::null()).spawn().ok()?;
+    drop(cmd);
     let start = std::time::Instant::now();
-    while matches!(child.try_wait(), Ok(None)) {
-        if start.elapsed() >= limit {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                let mut bytes = Vec::new();
+                match output.by_ref().take(129).read_to_end(&mut bytes) {
+                    Ok(n) if n <= 128 => return String::from_utf8(bytes).ok(),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock && bytes.len() <= 128 => {
+                        return String::from_utf8(bytes).ok();
+                    }
+                    _ => return None,
+                }
+            }
+            Ok(Some(_)) => return None,
+            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
         }
-        std::thread::sleep(Duration::from_millis(10));
     }
-    std::io::read_to_string(child.stdout.take()?).ok()
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -122,6 +142,10 @@ fn a_program_that_hangs_is_ended() {
     let start = std::time::Instant::now();
     assert_eq!(said_within(cmd("sleep", "30"), Duration::from_millis(100)), None);
     assert!(start.elapsed() < Duration::from_secs(20));
+    let mut failed = cmd("sh", "-c");
+    failed.arg("echo true && exit 1");
+    assert_eq!(said_within(failed, Duration::from_secs(2)), None);
+    assert_eq!(said_within(cmd("echo", &"x".repeat(200)), Duration::from_secs(2)), None);
     assert_eq!(said_within(cmd("no-such-program", ""), Duration::from_secs(1)), None);
 }
 

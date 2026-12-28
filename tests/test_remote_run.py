@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+import threading
 from pathlib import Path
 from unittest import mock
 
@@ -387,6 +388,7 @@ class RemoteCommandTests(unittest.TestCase):
 
         # Non-app origins (MCP tool / chat / agent) cannot enable remote_run on the server
         fake_srv = srv.App.__new__(srv.App)
+        fake_srv._machine_edits = threading.Lock()
         for bad_origin in ('mcp', 'tool', 'agent', 'hook', ''):
             with self.assertRaises(srv.HttpError) as ctx_o:
                 fake_srv.machines_post({'op': 'remote_run', 'machine': 'studio', 'remote_run': True}, origin=bad_origin)

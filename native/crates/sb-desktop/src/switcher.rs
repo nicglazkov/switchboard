@@ -31,7 +31,7 @@ const RIGHT_NOTE_H: f32 = 34.;
 /// scrolls inside instead of jumping up over the button.
 fn menu_room(win_h: f32, bottom: f32, has_banner: bool, has_note: bool) -> (f32, f32, f32) {
     let panel = if win_h > 0. && bottom > 0. {
-        (win_h - bottom - MENU_GAP - MENU_MARGIN).clamp(72., MENU_MAX_H)
+        (win_h - bottom - MENU_GAP - MENU_MARGIN).clamp(40., MENU_MAX_H)
     } else {
         MENU_MAX_H
     };
@@ -415,6 +415,9 @@ impl NewSheet {
         let accent = t.accent;
         let (bot, win_h) = (self.switch_bottom.clone(), self.switch_win_h.clone());
         let trigger = ui::focusable(div().id(ID), t)
+            .role(gpui::Role::Button)
+            .aria_label(format!("Account and model, {}, {model}{suffix}", shown.name))
+            .aria_expanded(open)
             .relative()
             .h(px(32.))
             .pl(px(7.))
@@ -458,6 +461,20 @@ impl NewSheet {
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.drop.toggle(ID);
                 if this.drop.is_open(ID) {
+                    // Reveal room below the button when the sheet itself has scrolled.
+                    let bottom = this.switch_bottom.get();
+                    let h = this.switch_win_h.get();
+                    if h > 0. && bottom > 0. {
+                        let top = f32::from(this.body_scroll.bounds().top());
+                        let off = this.body_scroll.offset();
+                        let available = f32::from(this.body_scroll.max_offset().y + off.y).max(0.);
+                        let shift = (bottom + MENU_GAP + MENU_MARGIN + 230. - h)
+                            .clamp(0., (bottom - top - 44.).max(0.).min(available));
+                        if shift > 0. {
+                            this.body_scroll.set_offset(gpui::point(off.x, off.y - px(shift)));
+                            this.switch_bottom.set(bottom - shift);
+                        }
+                    }
                     this.scroll_acct.set(true);
                     this.scroll_model.set(true);
                 }
@@ -545,8 +562,9 @@ impl NewSheet {
             }
             let hover = t.hover;
             left = left.child(
-                div()
-                    .id(SharedString::from(format!("sw-add-{}", agent.name())))
+                ui::focusable_flat(div().id(SharedString::from(format!("sw-add-{}", agent.name()))), t)
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("Add a {} account", agent.name()))
                     .h(px(34.))
                     .px(px(8.))
                     .flex()
@@ -575,7 +593,7 @@ impl NewSheet {
         let mut models = div()
             .id("start-models")
             .flex_shrink(1.)
-            .min_h_0()
+            .min_h(px(40.))
             .max_h(px(models_max))
             .overflow_y_scroll()
             .track_scroll(&self.model_scroll)
@@ -660,8 +678,9 @@ impl NewSheet {
         let right = div()
             .flex_none()
             .w(px(276.))
+            .id("start-model-options")
             .max_h(px(left_max))
-            .overflow_hidden()
+            .overflow_y_scroll()
             .p(px(6.))
             .border_l_1()
             .border_color(t.line)
@@ -703,7 +722,7 @@ impl NewSheet {
             .id("nw-acct-menu")
             .w(px(580.))
             .max_h(px(panel_max))
-            .overflow_hidden()
+            .overflow_y_scroll()
             .rounded(px(ui::R_POP))
             .bg(t.panel2)
             .shadow({
@@ -817,6 +836,9 @@ impl NewSheet {
             return row.into_any_element();
         }
         ui::focusable(row, t)
+            .role(gpui::Role::RadioButton)
+            .aria_label(format!("{} account, {}", a.agent.name(), a.name))
+            .aria_selected(on)
             .cursor_pointer()
             .when(!on, |d| d.hover(move |s| s.bg(hover)))
             .active(|d| d.opacity(0.8))
@@ -858,6 +880,15 @@ mod tests {
         assert_eq!(panel_s, 222.);
         assert!(400. + MENU_GAP + panel_s + MENU_MARGIN <= 640. + 0.01);
         assert!(left_s <= panel_s && models_s >= 40.);
+
+        // A minimum panel height must not push the popup back over its trigger.
+        let (tiny, _, _) = menu_room(480., 420., true, true);
+        assert_eq!(tiny, 42.);
+        assert!(420. + MENU_GAP + tiny + MENU_MARGIN <= 480.);
+
+        // Even when the trigger sits at the bottom edge of the window, the menu never collapses to 0px.
+        let (bottom_edge, _, _) = menu_room(480., 470., true, true);
+        assert_eq!(bottom_edge, 40.);
 
         // Before the first paint (0, 0), uses the full default cap.
         let (panel_0, left_0, models_0) = menu_room(0., 0., false, false);

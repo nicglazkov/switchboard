@@ -205,7 +205,9 @@ impl TermTab {
             }
         }
         let (app, machine) = (self.app.clone(), self.machine.clone());
-        if let Some((old, _)) = &self.asleep.page {
+        if let Some((old, _)) = &self.asleep.page
+            && self.same_home(cx)
+        {
             // what is in the box goes along to the chat that this tab holds now
             let (from, to) = (old.read(cx).chat(), format!("{machine}:{sid}"));
             app.update(cx, |a, cx| a.typed_carry(&from, &to, cx));
@@ -236,7 +238,8 @@ impl TermTab {
     /// Asks the server what it offers, once there is a server to ask.
     fn ask_wake(&mut self, cx: &mut Context<Self>) {
         let Some(sid) = self.sid.clone() else { return };
-        if self.asleep.asking
+        if !self.same_home(cx)
+            || self.asleep.asking
             || self.asleep.no_answer
             || (self.asleep.card.is_some() && !self.asleep.stale)
             || self.unchecked
@@ -253,7 +256,7 @@ impl TermTab {
             cx.spawn(async move |this, cx| {
                 let _ = this.update(cx, |t, cx| {
                     t.asleep.asking = false;
-                    if t.sid.as_deref() == Some(of.as_str()) {
+                    if t.same_home(cx) && t.sid.as_deref() == Some(of.as_str()) {
                         t.took_offer(res, cx);
                     }
                     cx.notify();
@@ -262,14 +265,15 @@ impl TermTab {
             .detach();
             return;
         }
-        let core = self.app.read(cx).core.clone();
+        let app = self.app.read(cx);
+        let core = app.page_core.clone();
         let m = self.machine.clone();
         let of = sid.clone();
         cx.spawn(async move |this, cx| {
             let res = cx.background_executor().spawn(async move { core.ask_wake(&m, &sid) }).await;
             let _ = this.update(cx, |t, cx| {
                 t.asleep.asking = false;
-                if t.sid.as_deref() == Some(of.as_str()) {
+                if t.same_home(cx) && t.sid.as_deref() == Some(of.as_str()) {
                     t.took_offer(res, cx);
                 }
                 cx.notify();
@@ -552,7 +556,7 @@ impl TermTab {
             return gpui::Task::ready(Some(false));
         }
         let Some((machine, sid)) = chat.split_once(':') else { return gpui::Task::ready(None) };
-        let (core, machine, sid) = (app.core.clone(), machine.to_string(), sid.to_string());
+        let (core, machine, sid) = (app.page_core.clone(), machine.to_string(), sid.to_string());
         cx.background_executor()
             .spawn(async move { core.requests(&machine, &sid).ok().map(|r| !r.asks.is_empty() || r.why.is_some()) })
     }
@@ -570,6 +574,9 @@ impl TermTab {
     }
 
     fn box_text(&self, chat: &str, cx: &App) -> Option<String> {
+        if !self.same_home(cx) {
+            return None;
+        }
         self.app.read(cx).typed(chat).map(str::to_string)
     }
 
@@ -597,6 +604,9 @@ impl TermTab {
 
     /// Only what went in is dropped. What was written in another tab since is next.
     fn box_done(&mut self, h: Hand, cx: &mut Context<Self>) {
+        if !self.same_home(cx) {
+            return;
+        }
         let Hand { chat, text, hold, .. } = h;
         self.app.update(cx, |a, cx| a.typed_taken(&chat, &text, cx));
         drop(hold);
@@ -2218,7 +2228,7 @@ mod tests {
     fn a_message_in_doubt_stays_in_view_over_the_terminal(cx: &mut TestAppContext) {
         let (tab, app, cx) = asleep_tab("claude", cx);
         app.update(cx, |a, _| {
-            let (chat, id, text) = ("studio:a".into(), "m".into(), "deploy it".into());
+            let (chat, id, text) = (a.storage_key("studio:a"), "m".into(), "deploy it".into());
             a.settings.unsent.push(Unsent { chat, id, text, at: AppState::now(), why: None });
         });
         tab.update(cx, |t, _| t.asleep.page = None); // (opened again)

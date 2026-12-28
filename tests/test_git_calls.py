@@ -68,6 +68,7 @@ class GitCalls(unittest.TestCase):
                     found.append(f'{p.relative_to(ROOT)}:{i}')
         self.assertEqual(found, [])
 
+    @unittest.skipUnless((ROOT / 'agent' / 'sb.py').is_file(), 'Requires helper source')
     def test_only_changes_pull_requests_and_master_jobs_start_it(self):
         """The whole way from a request to git, so no other code can take a part of it. pull_request_again, which the server
         asks for by itself, isn't on it."""
@@ -82,7 +83,12 @@ class GitCalls(unittest.TestCase):
         })
         self.assertEqual(users(tree, '_Git'), {'_change_open', '_ws_open', '_git_run', 'ws_apply', '_tidy_snapshots'})
         self.assertEqual(users(tree, '_tidy_snapshots'), {'ws_apply'})
-        self.assertEqual(users(tree, '_change_open'), asked)
+        self.assertEqual(users(tree, '_change_open'), asked | {'_idea_chat', '_idea_revision', '_idea_line', '_folder_checks'})
+        self.assertEqual(users(tree, '_folder_checks'), {'_idea_chat'})
+        self.assertEqual(users(tree, '_idea_revision'), {'_idea_line', '_idea_chat'})
+        self.assertEqual(users(tree, '_idea_line'), {'_idea_chat'})
+        self.assertEqual(users(tree, '_idea_chat'), {'chat_evidence'})
+        self.assertEqual(users(tree, 'chat_evidence'), {'rpc_changes'})
         self.assertEqual(users(tree, '_ws_open'), ws_asked)
         for name in asked:
             self.assertEqual(users(tree, name), {'rpc_changes'}, name)

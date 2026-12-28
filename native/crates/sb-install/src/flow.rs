@@ -126,6 +126,31 @@ fn dirs_for(p: &dyn Platform, dest: Option<&Path>) -> Vec<Dir> {
     }
 }
 
+// One installer or uninstaller at a time per place. The lock lives in the temporary folder, so nothing stays behind
+// beside the app. It is never unlinked: that would let a second opener lock another inode. `dest` may be empty (an
+// uninstall that finds the app gone already).
+fn destination_lock(dest: &Path) -> Result<std::fs::File, String> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    dest.hash(&mut h);
+    let path = std::env::temp_dir().join(format!("switchboard-install-{:016x}.lock", h.finish()));
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|e| format!("Couldn't lock the installation folder. {e}"))?;
+    // A program being started holds a copy of every open file for a moment, also of a lock just let go.
+    for _ in 0..20 {
+        if lock.try_lock().is_ok() {
+            return Ok(lock);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Err("Another installer may be using this folder. Try again when it finishes.".into())
+}
+
 /// Puts back an app that an install which was cut short (a crash, the power) left moved aside with nothing in its
 /// place. Without this the next install saw no app, called itself a fresh install, and left the old copy hidden
 /// in the folder for good.
@@ -134,6 +159,10 @@ fn put_back(p: &dyn Platform, dirs: &[Dir]) {
         let dest = d.path.join(p.bundle_name());
         let Some(aside) = swap::plan(&dest, &dest, true).backup else { continue };
         if dest.symlink_metadata().is_err() && aside.symlink_metadata().is_ok() {
+            let Ok(_lock) = destination_lock(&dest) else { continue };
+            if dest.symlink_metadata().is_ok() {
+                continue;
+            }
             let _ = p.rename(&aside, &dest); // (if it cannot be, the install goes on as before)
         }
     }
@@ -356,6 +385,11 @@ pub fn install(
         return Err(no);
     }
     let mut out = Outcome::default();
+    let _lock = destination_lock(&s.dest)?;
+    let installed = s.dest.exists().then(|| p.bundle_version(&s.dest).and_then(|v| Version::parse(&v)));
+    if installed != s.installed {
+        return Err("The installed app changed. Start the installer again.".into());
+    }
     quit_running(p, &s.dest, stop, ask_force, ev)?;
 
     let plan = swap::plan(&s.payload, &s.dest, s.dest.symlink_metadata().is_ok());
@@ -455,6 +489,7 @@ pub fn uninstall(
 ) -> Result<Outcome, String> {
     use uninstall::What;
     let app = plan.remove.iter().find(|i| i.what == What::App).map(|i| i.path.clone()).unwrap_or_default();
+    let _lock = destination_lock(&app)?;
     quit_running(p, &app, stop, ask_force, ev)?;
     let mut out = Outcome::default();
     // The app first, so a failed removal (such as a file in the app folder held open on Windows) leaves the
@@ -748,6 +783,17 @@ mod tests {
         assert!(no.contains("Applications/Switchboard.app") && no.ends_with("Nothing changed."), "{no}");
         // (and no second copy went into the home folder)
         assert!(!t.root.join("home/Applications/Switchboard.app").exists());
+    }
+
+    #[test]
+    fn only_one_writer_per_destination() {
+        let t = setup("lock", false);
+        let s = prepare(&t, &opts(&t, "0.9.0")).unwrap();
+        let guard = destination_lock(&s.dest).unwrap();
+        assert!(install(&t, &s, Choices::default(), &|| false, &mut || false, &mut |_| {}).is_err());
+        assert!(destination_lock(&s.dest.with_file_name("other")).is_ok());
+        drop(guard);
+        assert!(destination_lock(&s.dest).is_ok());
     }
 
     #[test]

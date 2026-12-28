@@ -786,9 +786,10 @@ impl SettingsView {
             let _ = this.update(cx, |v, cx| {
                 v.dev.pairing = false;
                 match res {
-                    Ok((_, here)) => {
+                    Ok((joined, here)) => {
                         v.devices_load(cx);
                         v.app.update(cx, |s, cx| {
+                            s.paired_home(joined.home_id.as_deref());
                             s.load_keys(cx);
                             // From now on the node carries the home computer to a port on this computer (the one
                             // it says): the app knows that address too, so it keeps working once the network port

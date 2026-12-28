@@ -436,6 +436,7 @@ impl SettingsView {
                 }),
                 Some(
                     ui::switch(t, SharedString::from(format!("lib-def-{name}")), def, def_busy)
+                        .aria_label(format!("Add {name} to every new chat"))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.app.update(cx, |s, cx| s.lib_default(&n1, !def, cx))
                         }))
@@ -463,6 +464,7 @@ impl SettingsView {
                     }),
                     Some(
                         ui::switch(t, SharedString::from(format!("lib-auto-{name}")), auto, busy)
+                            .aria_label(format!("Include {name} in Auto"))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.app.update(cx, |s, cx| s.lib_auto(&n2, !auto, &w2, cx));
                             }))
@@ -619,6 +621,7 @@ impl SettingsView {
             )
             .child(
                 ui::switch(t, SharedString::from(format!("lib-on-{name}-{}", m.name)), on, busy || (offline && !on))
+                    .aria_label(format!("Use {name} on {}", m.label))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if !busy {
                             this.app.update(cx, |s, cx| s.lib_connect(&n1, &m1, !on, cx))

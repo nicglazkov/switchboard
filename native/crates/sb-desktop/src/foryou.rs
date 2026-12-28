@@ -113,6 +113,8 @@ pub enum TodoEvent {
 }
 
 pub struct Todos {
+    scope_id: String,
+    core: std::sync::Arc<sb_core::Core>,
     app: Entity<AppState>,
     lists: HashMap<String, List>,
     /// Answers being typed, by chat and item. They outlive the list closing.
@@ -128,17 +130,29 @@ pub struct SendAsleep(pub String);
 
 impl EventEmitter<SendAsleep> for ForYou {}
 
-struct Shared(Entity<Todos>);
+struct Shared(Entity<AppState>, RefCell<HashMap<String, Entity<Todos>>>);
 impl Global for Shared {}
 
 impl Todos {
     pub fn of(app: &Entity<AppState>, cx: &mut App) -> Entity<Todos> {
-        if let Some(s) = cx.try_global::<Shared>() {
-            return s.0.clone();
+        let scope_id = app.read(cx).chat_home();
+        if cx.try_global::<Shared>().is_none() {
+            cx.set_global(Shared(app.clone(), RefCell::default()));
         }
+        if let Some(saved) = cx.global::<Shared>().1.borrow().get(&scope_id) {
+            return saved.clone();
+        }
+        let core = app.read(cx).page_core.clone();
         let app = app.clone();
-        let t = cx.new(|_| Todos { app, lists: HashMap::new(), drafts: HashMap::new(), folded: HashSet::new() });
-        cx.set_global(Shared(t.clone()));
+        let t = cx.new(|_| Todos {
+            app,
+            core,
+            scope_id: scope_id.clone(),
+            lists: HashMap::new(),
+            drafts: HashMap::new(),
+            folded: HashSet::new(),
+        });
+        cx.global::<Shared>().1.borrow_mut().insert(scope_id, t.clone());
         t
     }
 
@@ -169,7 +183,7 @@ impl Todos {
         let l = self.lists.entry(key.clone()).or_default();
         (l.loading, l.seen) = (true, Some(at));
         let epoch = l.epoch;
-        let core = self.app.read(cx).core.clone();
+        let core = self.core.clone();
         cx.spawn(async move |this, cx| {
             let res = cx.background_executor().spawn(async move { core.todo(&m, &sid) }).await;
             let failed = res.is_err();
@@ -284,6 +298,9 @@ impl Todos {
     }
 
     fn row(&self, key: &str, cx: &App) -> Option<Count> {
+        if self.app.read(cx).chat_home() != self.scope_id {
+            return None;
+        }
         self.app.read(cx).snap.session(key).and_then(|s| s.todo.clone())
     }
 
@@ -302,7 +319,7 @@ impl Todos {
             return;
         }
         l.marks.insert(id.to_string(), Mark::Going { act: act.clone(), then: None });
-        let core = self.app.read(cx).core.clone();
+        let core = self.core.clone();
         let (k, i, a, r) = (key.to_string(), id.to_string(), act.clone(), rev.clone());
         cx.spawn(async move |this, cx| {
             let i2 = i.clone();
@@ -431,7 +448,7 @@ impl Todos {
             return;
         }
         let app = self.app.read(cx);
-        let core = app.core.clone();
+        let core = self.core.clone();
         let busy = app.snap.session(key).is_some_and(|s| s.lamp(AppState::now()) == Lamp::Run);
         self.lists.entry(key.to_string()).or_default();
         self.sent(key, Sending::Going, "", cx);
@@ -551,6 +568,8 @@ pub struct ForYou {
     /// Long ones that show whole.
     full: HashSet<String>,
     copied: Option<String>,
+    reply: Option<(Item, String, String)>,
+    reply_request: u64,
     said: (usize, String),
     line_w: Rc<Cell<f32>>,
     /// What the buttons of the line and of the list are for: when that changes, a press may be meant for what was there.
@@ -566,11 +585,17 @@ impl ForYou {
         let todos = Todos::of(&app, cx);
         let subs = [
             cx.observe(&app, |s: &mut ForYou, _, cx| {
-                if !s.review.is_empty() && s.app.read(cx).core.server() != s.review_home {
-                    s.review.clear();
-                    s.selected.clear();
-                    s.receipts.clear();
-                    s.review_home = None;
+                if s.todos.read(cx).scope_id != s.app.read(cx).chat_home() {
+                    // Old loads and receipts finish on their original entity. Keep its drafts
+                    // for a return visit, but retire all controls bound to those items.
+                    let mut next = ForYou::new(s.app.clone(), cx);
+                    next.reply_request = s.reply_request;
+                    next.scope = s.scope.take();
+                    next.bar = s.bar.take();
+                    next.home = s.home.take();
+                    next.asleep = s.asleep;
+                    next.hushed = s.hushed;
+                    *s = next;
                 }
                 cx.notify();
             }),
@@ -608,6 +633,8 @@ impl ForYou {
             inputs: HashMap::new(),
             full: HashSet::new(),
             copied: None,
+            reply: None,
+            reply_request: 0,
             said: (0, String::new()),
             line_w: Rc::new(Cell::new(0.)),
             line_for: Default::default(),
@@ -620,6 +647,7 @@ impl ForYou {
     pub fn set(&mut self, scope: Option<Scope>, bar: Option<Theme>) {
         if self.scope != scope {
             self.scope = scope;
+            self.reply = None;
             self.open = false;
             self.inputs.clear();
             self.full.clear();
@@ -746,6 +774,7 @@ impl ForYou {
         if !std::mem::take(&mut self.open) {
             return;
         }
+        self.reply = None;
         (self.go, self.at) = (None, None);
         self.full.clear();
         if let Some(f) = self.before.take() {
@@ -917,8 +946,9 @@ impl ForYou {
         cx: &Context<Self>,
         does: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        let scope = self.todos.read(cx).scope_id.clone();
         cx.listener(move |this, ev: &ClickEvent, window, cx| {
-            if !this.dead(line, Some(ev)) {
+            if scope == this.app.read(cx).chat_home() && !this.dead(line, Some(ev)) {
                 does(this, window, cx)
             }
         })
@@ -972,6 +1002,42 @@ impl ForYou {
             let _ = this.update(cx, |s, cx| {
                 if s.copied.as_ref() == Some(&id) {
                     s.copied = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn show_reply(&mut self, item: Item, cx: &mut Context<Self>) {
+        if self.reply.as_ref().is_some_and(|(shown, _, _)| shown == &item) {
+            self.reply = None;
+            cx.notify();
+            return;
+        }
+        let (Some(source), Some(id)) = (item.source.clone(), item.reply.clone()) else { return };
+        let core = self.todos.read(cx).core.clone();
+        let home = self.todos.read(cx).scope_id.clone();
+        self.reply_request += 1;
+        let request = self.reply_request;
+        self.reply = Some((item.clone(), home.clone(), "Loading reply…".into()));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let text = cx
+                .background_executor()
+                .spawn(async move {
+                    let page = core.transcript_from(&source.machine, &source.sid, "at", source.at).ok()?;
+                    source.read(&id, &page)
+                })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                if s.app.read(cx).chat_home() == home
+                    && s.reply_request == request
+                    && let Some((shown, from, value)) = &mut s.reply
+                    && *shown == item
+                    && *from == home
+                {
+                    *value = text.unwrap_or_else(|| "Couldn’t load the original reply. Close it and try again.".into());
                     cx.notify();
                 }
             });
@@ -1105,6 +1171,17 @@ impl ForYou {
                         .into_any_element(),
                 );
             }
+        }
+        if !line && it.source.is_some() && it.reply.is_some() {
+            let item = it.clone();
+            let label =
+                if self.reply.as_ref().is_some_and(|(shown, _, _)| shown == it) { "Hide reply" } else { "Show reply" };
+            out.push(
+                btn(&format!("reply:{who}"), label.into())
+                    .child(label)
+                    .on_click(self.press(false, cx, move |this, _, cx| this.show_reply(item.clone(), cx)))
+                    .into_any_element(),
+            );
         }
         if let Some(l) = &it.link {
             let url = l.url.clone();
@@ -1352,6 +1429,19 @@ impl ForYou {
         .when(!ctl.is_empty(), |d| {
             d.child(div().mt(px(8.)).flex().flex_wrap().items_center().gap(px(6.)).children(ctl))
         })
+        .children(self.reply.as_ref().filter(|(shown, _, _)| shown == it).map(|(_, _, text)| {
+            div()
+                .id(SharedString::from(format!("original:{who}")))
+                .mt(px(7.))
+                .max_h(px(200.))
+                .overflow_y_scroll()
+                .p(px(9.))
+                .rounded(px(ui::R_CTRL))
+                .bg(t.bg)
+                .text_size(px(13.))
+                .text_color(t.ink2)
+                .child(ui::wrap(text.clone()))
+        }))
         .children(s.changed.map(|say| small(t, say).mt(px(6.)).text_color(t.need)))
         .children(failed)
         .child(
@@ -1388,6 +1478,14 @@ impl ForYou {
 
     fn permissions(&self, t: &Theme, cx: &Context<Self>) -> Div {
         let mut list = div().flex().flex_col().gap(px(6.)).text_color(t.ink);
+        let app = self.app.read(cx);
+        let home = app.chat_home();
+        if review_waiting(app.review_wait.get(&home), app.snap.fetched_at) {
+            if self.review.is_empty() {
+                return list.child(ui::wrap("Waiting for updated questions before another review."));
+            }
+            list = list.child(ui::wrap("Waiting for updated questions."));
+        }
         if self.review.is_empty() {
             for group in &self.app.read(cx).snap.matching {
                 let Some(first) = group.first() else { continue };
@@ -1397,7 +1495,7 @@ impl ForYou {
                         .child(format!("Review together ({})", rows.len()))
                         .on_click(self.press(false, cx, move |v, _, cx| {
                             v.review = rows.clone();
-                            v.review_home = v.app.read(cx).core.server();
+                            v.review_home = Some(v.app.read(cx).chat_home());
                             v.selected.clear();
                             v.receipts.clear();
                             cx.notify();
@@ -1455,12 +1553,16 @@ impl ForYou {
 
     fn send_permissions(&mut self, choice: &'static str, cx: &mut Context<Self>) {
         let home = self.review_home.clone();
-        if self.app.read(cx).core.server() != home {
+        if Some(self.app.read(cx).chat_home()) != home {
             self.review.clear();
             self.selected.clear();
             self.receipts.clear();
             self.review_home = None;
             cx.notify();
+            return;
+        }
+        let app = self.app.read(cx);
+        if review_waiting(app.review_wait.get(&app.chat_home()), app.snap.fetched_at) {
             return;
         }
         let selected = std::mem::take(&mut self.selected);
@@ -1478,12 +1580,27 @@ impl ForYou {
                 continue;
             }
             self.receipts.insert(id.clone(), "Sending…".into());
-            let core = self.app.read(cx).core.clone();
+            let core = self.todos.read(cx).core.clone();
             let target_home = home.clone();
+            let app = self.app.clone();
+            let scope = app.read(cx).chat_home();
+            app.update(cx, |a, cx| {
+                a.review_wait.entry(scope.clone()).or_default().0 += 1;
+                cx.notify();
+            });
             cx.spawn(async move |this, cx| {
                 let result = cx.background_executor().spawn(async move { core.review_answer(&row, choice) }).await;
+                app.update(cx, |a, cx| {
+                    if let Some((count, until)) = a.review_wait.get_mut(&scope) {
+                        *count = count.saturating_sub(1);
+                        if result.is_err() {
+                            *until = a.snap.fetched_at;
+                        }
+                    }
+                    cx.notify();
+                });
                 let _ = this.update(cx, |v, cx| {
-                    if v.app.read(cx).core.server() != target_home {
+                    if Some(v.app.read(cx).chat_home()) != target_home {
                         return;
                     }
                     let text = if result.is_ok() { "Answered" } else { "Check the chat before answering again." };
@@ -2103,8 +2220,10 @@ pub fn chip(t: &Theme, id: String, n: &Count, small: bool) -> Stateful<Div> {
 
 /// What a chat's row says is open. Nothing when the only thing is already its Needs you card.
 pub fn on_row(s: &Session, cx: &App) -> Option<Count> {
-    let n = match cx.try_global::<Shared>() {
-        Some(t) => t.0.read(cx).count(&s.key, cx),
+    let active =
+        cx.try_global::<Shared>().and_then(|shared| shared.1.borrow().get(&shared.0.read(cx).chat_home()).cloned());
+    let n = match active {
+        Some(t) => t.read(cx).count(&s.key, cx),
         None => s.todo.clone()?,
     };
     let card = s.ask_now(AppState::now()).is_some_and(|a| a.todo.is_some());
@@ -2168,6 +2287,38 @@ mod tests {
 
     fn at(f: &Entity<ForYou>, cx: &mut gpui::VisualTestContext) -> String {
         f.read_with(cx, |f, _| f.at.clone()).map(|(s, _)| s).unwrap_or_default()
+    }
+
+    #[gpui::test]
+    fn identical_chat_keys_at_another_home_do_not_share_items(cx: &mut TestAppContext) {
+        let (f, first, cx) = page(three(), cx);
+        let app = f.read_with(cx, |f, _| f.app.clone());
+        for (id, count) in [("first", 3), ("second", 0), ("first", 3)] {
+            app.update(cx, |a, cx| {
+                a.paired_home(Some(id));
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert_eq!(f.read_with(cx, |f, cx| f.todos.read(cx).shown(KEY).len()), count);
+        }
+        assert_eq!(first.read_with(cx, |t, _| t.shown(KEY).len()), 3);
+    }
+
+    #[gpui::test]
+    fn closing_the_list_discards_a_pending_reply(cx: &mut TestAppContext) {
+        let mut rows = three();
+        rows[0]["reply"] = "3.0".into();
+        rows[0]["source"] = serde_json::json!({"machine":"desk","sid":"old","at":3,"digest":"a"});
+        let (f, todos, cx) = page(rows, cx);
+        let item = todos.read_with(cx, |t, _| t.shown(KEY).into_iter().find(|s| s.item.id == "tick").unwrap().item);
+        f.update_in(cx, |f, window, cx| {
+            f.show(window, cx);
+            f.show_reply(item, cx);
+            assert!(f.reply.is_some());
+            f.close(window, cx);
+        });
+        cx.run_until_parked();
+        assert!(f.read_with(cx, |f, _| f.reply.is_none()));
     }
 
     #[gpui::test]
@@ -2610,4 +2761,15 @@ mod tests {
             assert!(!f.is_asleep("studio:a3", cx));
         });
     }
+}
+
+fn review_waiting(wait: Option<&(usize, f64)>, fetched: f64) -> bool {
+    wait.is_some_and(|&(count, at)| count > 0 || (at > 0. && fetched <= at))
+}
+
+#[test]
+fn lost_permission_reply_waits_for_a_new_list_even_after_closing() {
+    assert!(review_waiting(Some(&(1, 0.)), 20.));
+    assert!(review_waiting(Some(&(0, 20.)), 20.));
+    assert!(!review_waiting(Some(&(0, 20.)), 21.));
 }

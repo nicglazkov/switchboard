@@ -550,7 +550,10 @@ fn a_changed_network_dials_again_on_the_same_ports() {
     let ports = phone.start(info.clone()).unwrap();
     assert!(ok(ports.api, &ports.gate));
     phone.network_changed();
-    assert!(ok(ports.api, &ports.gate), "the next request waits for the new connection");
+    // dial starts the tunnel task. The old peer may still be closing at home, and the state can still be its own.
+    until("the original port carries the new connection", || {
+        phone.status().state == LinkState::Connected && ok(ports.api, &ports.gate)
+    });
     assert_eq!(phone.start(info).unwrap(), ports);
     until("one connection at home", || home.ep.peers().len() == 1);
 }

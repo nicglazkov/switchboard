@@ -122,6 +122,12 @@ class ManageTest(unittest.TestCase):
             self.assertTrue((self.d / 'update' / f).is_file(), 'it runs from a copy')
         self.assertEqual(serverctl.update_state(self.d)['version'], '0.8.11')
 
+    def test_update_retry_keeps_hub(self):
+        with self.installed(), mock.patch.object(serverctl, 'detach') as det, mock.patch.object(serverctl.releases_mod, 'repo', return_value='acme/board'):
+            (serverctl.BIN / 'switchboard-hub').rename(serverctl.BIN / 'switchboard-hub.old')
+            serverctl.start_update(self.d, '0.8.11', SHA)
+        self.assertNotIn('--no-hub', det.call_args.args[0])
+
     def test_a_server_with_no_release_key_says_what_to_do(self):
         with self.installed(), mock.patch.object(serverctl, 'detach') as det, \
                 mock.patch.object(serverctl, 'update_keys', return_value=[]), \

@@ -466,13 +466,16 @@ def derive(s, now, skew=0.0, held=False, hook=None, updated=None):
             'working_since': round(since, 3) if since and activity == 'working' else None}
 
 
-def mark_age(s, now):
+def mark_age(s, now, *, owned=False):
     """Older (stale) sessions stay out of the way by default; stalled ones say busy, but nothing has happened for hours."""
     quiet = now - max(s.get('mtime') or 0, s.get('active') or 0)
     stalled = s['activity'] == 'stalled' if 'activity' in s else s.get('status') == 'busy' and quiet > STALLED
     is_open = bool(s.get('kind')) and s.get('status') not in (None, 'stopped') and not stalled
     idle = now - (s.get('active') or s.get('mtime') or now)
-    return dict(s, stale=idle > (STALE_OPEN if is_open else STALE_CLOSED), stalled=stalled)
+    if not owned:
+        s = dict(s)
+    s.update(stale=idle > (STALE_OPEN if is_open else STALE_CLOSED), stalled=stalled)
+    return s
 
 
 def ssh_transport(target, req, timeout):
@@ -515,7 +518,7 @@ def ssh_transport(target, req, timeout):
 
 
 def matching_permissions(machines):
-    groups = {}
+    groups, seen = {}, set()
     for m in machines:
         if not m.get('online') or 'answer' not in (m.get('features') or []):
             continue
@@ -529,6 +532,10 @@ def matching_permissions(machines):
                     or any(a.get(k) for k in ('more', 'cut', 'hidden'))
                     or not all(isinstance(a.get(k), str) and a[k] for k in ('review', 'id', 'line', 'folder'))):
                 continue
+            identity = (m['name'], s.get('sid'))
+            if not identity[1] or identity in seen:
+                continue
+            seen.add(identity)
             key = a['review'], a['line'], a['folder']
             groups.setdefault(key, []).append(dict(machine=m['name'], sid=s['sid'], id=a['id'],
                 review=a['review'], command=a['line'], folder=a['folder'], title=s.get('title') or s['sid']))
@@ -541,21 +548,24 @@ class Forecast:
         self.rows = {}
         self.lock = threading.Lock()
 
-    def read(self, account, limits, now):
+    def read(self, account, limits, now, provider="claude", group=""):
         estimates = []
         with self.lock:
             for window, key, duration in [('five', 'five_hour', FIVE_HOURS), ('week', 'seven_day', WEEK)]:
                 pct, end, at = limits.get(key), limits.get(key + '_reset'), limits.get(key + '_seen', limits.get('updated'))
                 if not (_num(end) and _num(at) and end - duration <= at <= now < end
-                        and now - at <= LIMITS_FRESH and _num(pct) and 0 <= pct <= 100):
+                        and now - at <= LIMITS_FRESH and _isnum(pct) and 0 <= pct <= 100):
                     continue
-                slot = (account, window)
-                reset, start, base, last, prev = self.rows.get(slot, (end, at, pct, at, pct))
+                slot = (provider, account, group, window)
+                reset, start, base, last, prev, changed = self.rows.get(slot, (end, at, pct, at, pct, at))
                 if at < last:
                     continue
-                if end != reset or pct < prev or (last == at and prev != pct) or (last < at and pct == prev and at - last >= 900):
+                # Frequent polls must not keep an old pace alive while usage stays flat.
+                if end != reset or pct < prev or (last == at and prev != pct) or (pct == prev and at - changed >= 900):
                     start, base = at, pct
-                self.rows[slot] = end, start, base, at, pct
+                if end != reset or pct != prev or start == at:
+                    changed = at
+                self.rows[slot] = end, start, base, at, pct, changed
                 if pct == 100:
                     eta = at
                 elif at - start >= 900 and pct > base:
@@ -563,7 +573,7 @@ class Forecast:
                 else:
                     continue
                 if eta < end and (eta > now or pct == 100):
-                    estimates.append(dict(account=account, window=window, reset=end, at=eta,
+                    estimates.append(dict(account=account, provider=provider, group=group, window=window, reset=end, at=eta,
                                           first=start, last=at, reached=pct == 100))
         return min(estimates, key=lambda x: x['at'], default=None)
 
@@ -576,7 +586,12 @@ class Fleet:
         self.order = [m['name'] for m in machines]
         self.transport = transport
         self.forecast = Forecast()
+        self._poll_serial = 0
+        self._published = {}
+        self._publish_locks = {}
         self.account_epochs = {}
+        self.selection_epochs = {}
+        self.selection_serial = 0
         self.state = {n: self._blank() for n in self.order}
         self.lock = threading.Lock()
         self.history = None  # a WeekHistory, attached by the server: the week's samples for the iPhone widgets
@@ -711,6 +726,8 @@ class Fleet:
             self.order = [n for n in self.order if n != name]
             self.machines = {k: v for k, v in self.machines.items() if k != name}
             self.state.pop(name, None)
+            self.account_epochs[name] = self.account_epochs.get(name, 0) + 1
+            self.selection_epochs.pop(name, None)
             self._full_list_due.pop(name, None)
             self._digest.pop(name, None)
             self.unlinked.discard(name)
@@ -1032,13 +1049,18 @@ class Fleet:
                     'pending': len(pending)}
 
     def _poll_one(self, name, timeout, count=True):
-        m = self.machines.get(name)
-        if m is None:  # unpaired while the round ran
+        with self.lock:
+            m = self.machines.get(name)
+            row = self.state.get(name)
+            self._poll_serial += 1
+            serial = self._poll_serial
+            gate = self._publish_locks.setdefault(name, threading.Lock())
+        if m is None or row is None:  # unpaired while the round ran
             return
         if name in self.unlinked and m['target'].startswith('node:'):  # the hub does not list it: there is nobody to ask (nodes.sync says so, and why)
             return
         asked = self.clock()  # live guesses older than this are settled by the answer (server.App overlay)
-        r = None
+        r, invalid_delta = None, False
         try:
             req = self._list_req(m)
             with self.lock:
@@ -1054,8 +1076,7 @@ class Fleet:
             try:
                 r = _expand_sessions(r, base)
             except ValueError:
-                with self.lock:
-                    self._full_list_due.pop(name, None)
+                invalid_delta = True
                 raise
             got = self.clock()
             sent = _num(r.get('clock')) or _num(r.get('now'))  # the machine's own clock as it answered
@@ -1083,28 +1104,38 @@ class Fleet:
                    'accounts': clean_accounts(r.get('accounts')),
                    **{a: clean_acp(r.get(a), a) for a in ACP}, 'agent_setup': clean_setup(r.get('agent_setup')),
                    'boot': self._boot(name, got, r.get('up'))}
-        except Exception as e:
-            r = None
-            if self._slow(name, e, count):  # it is there and did not answer in time: what it last said stands for now
-                if self._late.get(name, 0) >= SLOW_POLLS:
-                    self.store(name, {'slow': True})
-                elif isinstance(e, Busy) and (self.state.get(name) or {}).get('slow'):  # it answered
-                    self.store(name, {'slow': False})
-                return
-            upd = {'online': False, 'slow': False, 'error': _short(e), 'asked': asked}
-        else:
-            self._late.pop(name, None)
-        if r is not None:
-            self.learn(name, r)
-            if 'spend' in req:
-                self._spend_got(name, r.get('spend'), upd['as_of'])
-        self.store(name, upd)
-        if r is not None:
-            if 'session_changes' not in r:
-                with self.lock:
-                    if name in self.state:
-                        self._full_list_due[name] = asked + 300
-            self._keep_known(name, upd)
+        except Exception as exc:
+            r, failure = None, exc
+        # Apply one computer's answer as a unit, after all remote work. Wall
+        # time may repeat or move backwards, and the name can be paired again.
+        with gate:
+            with self.lock:
+                if (self.state.get(name) is not row or serial <= self._published.get(name, 0)
+                        or (self.machines.get(name) or {}).get('target') != m['target']):
+                    return
+                self._published[name] = serial
+                if invalid_delta:
+                    self._full_list_due.pop(name, None)
+            if r is None:
+                if self._slow(name, failure, count):
+                    if self._late.get(name, 0) >= SLOW_POLLS:
+                        self.store(name, {'slow': True})
+                    elif isinstance(failure, Busy) and row.get('slow'):
+                        self.store(name, {'slow': False})
+                    return
+                upd = {'online': False, 'slow': False, 'error': _short(failure), 'asked': asked}
+            else:
+                self._late.pop(name, None)
+                self.learn(name, r)
+                if 'spend' in req:
+                    self._spend_got(name, r.get('spend'), upd['as_of'])
+            self.store(name, upd, poll_row=row)
+            if r is not None:
+                if 'session_changes' not in r:
+                    with self.lock:
+                        if self.state.get(name) is row:
+                            self._full_list_due[name] = asked + 300
+                self._keep_known(name, upd)
 
     def _slow(self, name, e, count=True):
         """True when a failed poll says the machine is slow, not gone: the request reached it and no answer came
@@ -1144,11 +1175,15 @@ class Fleet:
             had = (self.state.get(name) or {}).get('boot')
         return had if isinstance(had, (int, float)) and abs(had - boot) < 120 else boot
 
-    def store(self, name, upd):
+    def store(self, name, upd, poll_row=None):
         """Keep what a machine said; tell the server when it differs from last time (not just its timestamps)."""
         said = {k: v for k, v in upd.items() if k not in ('updated', 'asked', 'as_of', 'skew')}
         with self.lock:
             if name not in self.state:
+                return
+            if poll_row is not None and self.state[name] is not poll_row:
+                return
+            if poll_row is None and 'asked' in upd and (upd['asked'] or 0) < (self.state[name].get('asked') or 0):
                 return
             lim = said.get('limits')
             if isinstance(lim, dict) and not lim.get('merged'):
@@ -1159,7 +1194,20 @@ class Fleet:
                 said['limits'] = [shown.get(k) for k in ('seven_day', 'seven_day_reset', 'five_hour', 'five_hour_reset')] \
                     + [(_num(shown.get('updated')) or 0) // LIMITS_STEP]
             digest = json.dumps(said, sort_keys=True, default=str)
-            if 'online' in upd and upd['online'] != self.state[name].get('online'):
+            old = self.state[name]
+            if 'accounts' in upd:
+                def identities(rows):
+                    keys = ('agent', 'auth', 'signed_in', 'has_key', 'method', 'installed', 'endpoint', 'home')
+                    return {a['id']: tuple(a.get(k) for k in keys)
+                            for a in rows or [{'id': ACCOUNT_DEFAULT}]}
+                before, after = identities(old.get('accounts')), identities(upd['accounts'])
+                if before != after:
+                    self.selection_serial += 1
+                    prior = self.selection_epochs.get(name, {})
+                    self.selection_epochs[name] = {
+                        aid: prior.get(aid) if before.get(aid) == value else self.selection_serial
+                        for aid, value in after.items()}
+            if 'online' in upd and upd['online'] != old.get('online'):
                 self.account_epochs[name] = self.account_epochs.get(name, 0) + 1
             self.state[name].update(upd)
             for row in (self.state[name].get('sessions') or []) + (self.state[name].get('replaced') or []):
@@ -1172,7 +1220,7 @@ class Fleet:
             except Exception:
                 pass
 
-    KNOWN = ('features', 'versions', 'models', 'accounts')
+    KNOWN = ('features', 'agent_features', 'versions', 'models', 'accounts')
 
     def keep_known(self, path):
         """What each computer said it can do, and its accounts, outlive a restart of the server: work can be queued for one
@@ -1230,6 +1278,43 @@ class Fleet:
         except Exception:
             log('usage history failed: ' + traceback.format_exc())
 
+    def _forecasts(self, snap, now, newest):
+        # Keep each provider's account-wide windows apart from named pools.
+        accounts = {('claude', ACCOUNT_DEFAULT): []}
+        pools = {}
+        for machine in snap:
+            rows = self._usage_rows(machine)
+            agy = machine.get(AGY) or {}
+            if agy.get('signed_in') is True and agy.get('state') == 'ok':
+                rows.append(dict(id=f"acp:{AGY}:{machine['name']}", agent=AGY, usage=agy.get('usage')))
+            for row in rows:
+                provider, aid = row.get('agent') or 'claude', row.get('id')
+                if not aid or row.get('metered') or row.get('signed_in') is False or row.get('auth') == 'api_key':
+                    continue
+                if provider != AGY:
+                    accounts.setdefault((provider, aid), []).append(dict(machine, accounts=[row]))
+                report = row.get('usage') or {}
+                if not _num(report.get('at')) or report.get('error'):
+                    continue
+                at = report['at'] + (machine.get('skew') or 0)
+                for limit in report.get('limits') or []:
+                    group = limit.get('label')
+                    key = {'session_scoped': 'five_hour', 'weekly_scoped': 'seven_day'}.get(limit.get('kind'))
+                    if not key or not group:
+                        continue
+                    pool = pools.setdefault((provider, aid, group), {})
+                    if at > pool.get(key + '_seen', 0):
+                        pool[key] = limit.get('pct')
+                        pool[key + '_reset'] = limit.get('reset')
+                        pool[key + '_seen'] = at
+        for (provider, aid), machines in accounts.items():
+            if aid == ACCOUNT_DEFAULT and provider != 'claude':
+                continue
+            pools[provider, aid, ''] = newest if aid == ACCOUNT_DEFAULT else self.limits(now, machines, account=aid)
+        estimates = [self.forecast.read(aid, data or {}, now, provider, group)
+                     for (provider, aid, group), data in sorted(pools.items())]
+        return sorted((e for e in estimates if e), key=lambda e: e['at'])
+
     def _record_week(self):
         if self.history is None and not any(SPEND_FEATURE in (st.get('features') or []) for st in self.state.values()):
             return
@@ -1237,6 +1322,7 @@ class Fleet:
         snap = self._machine_snap()
         lim = self.limits(now, snap)
         self._since = week_start(lim.get('seven_day_reset'), now)  # the next poll asks the machines from here
+        self._forecasts(snap, now, lim)
         if self.history is not None:
             groups = {ACCOUNT_DEFAULT: snap}
             for machine in snap:
@@ -1247,7 +1333,6 @@ class Fleet:
                 try:
                     if aid != ACCOUNT_DEFAULT:
                         lim = self.limits(now, machines, account=aid)
-                    self.forecast.read(aid, lim or {}, now)
                     h = self.history_for(aid)
                     if h is not None and (lim or aid == ACCOUNT_DEFAULT):
                         h.record(lim.get('seven_day'), lim.get('seven_day_reset'), now, self.said(machines, aid))
@@ -1272,7 +1357,7 @@ class Fleet:
         st = self.state[n]
         s = self._overlay(n, s, now)
         s = dict(s, **derive(s, now, st.get('skew') or 0.0, updated=st.get('updated')))
-        return mark_age(s, now)
+        return mark_age(s, now, owned=True)
 
     def snapshot(self):
         """Every machine and its sessions, each with its live state (derive; the server adds held chats and hook
@@ -1280,7 +1365,7 @@ class Fleet:
         now = self.clock()
         with self.lock:
             return {'machines': [dict(self.machines[n], **dict(self.state[n], sessions=[self._live(n, s, now) for s in self.state[n]['sessions']],
-                                                                 replaced=[self._overlay(n, r, now) for r in self.state[n].get('replaced') or []]),
+                                                                 replaced=[dict(self._overlay(n, r, now)) for r in self.state[n].get('replaced') or []]),
                                       target=None, icon=icon_of(self.machines[n]))
                                  for n in self.order], 'now': now}
 
@@ -1319,6 +1404,28 @@ class Fleet:
             return None
         return {aid: dict({k: v for k, v in r.items() if k != 'said'}, updated=round(r['updated'] - skew, 1))
                 for aid, r in rows.items() if r} or None
+
+    @staticmethod
+    def _usage_rows(machine):
+        rows = list(machine.get('accounts') or [])
+        report = machine.get('account')
+        if not isinstance(report, dict):
+            return rows
+        for i, row in enumerate(rows):
+            if row.get('id') == ACCOUNT_DEFAULT:
+                if not row.get('usage'):
+                    rows[i] = dict(row, usage=report)
+                return rows
+        if report.get('usage_id'):
+            rows.append(dict(id=ACCOUNT_DEFAULT, agent='claude', name='Default', default=True, usage=report))
+        return rows
+
+    def account_snapshot(self):
+        """Only the fields /api/accounts consumes. Never retain session arrays for this request."""
+        with self.lock:
+            return [dict(name=n, label=self.state[n].get('label') or self.machines[n].get('label'),
+                         online=self.state[n].get('online'), features=self.state[n].get('features'),
+                         accounts=self._usage_rows(self.state[n])) for n in self.order]
 
     def _machine_snap(self):
         """Lightweight per-machine metadata snapshot without deriving every session (#212)."""
@@ -1460,7 +1567,10 @@ class Fleet:
                 return False
             if other:  # kept in that machine's row for the account
                 with self.lock:
-                    rows = [dict(a) for a in self.state[name].get('accounts') or []]
+                    st = self.state.get(name)
+                    if st is None:
+                        return False
+                    rows = [dict(a) for a in st.get('accounts') or []]
                 for a in rows:
                     if a['id'] == account:
                         a['usage'] = clean_account(r.get('account'))
@@ -1565,13 +1675,7 @@ class Fleet:
         week, reset = newest.get('seven_day'), newest.get('seven_day_reset')
         daily, trace = self.history.view(week, reset, now) if self.history is not None else ([], [])
         since = self.history.since(reset) if hasattr(self.history, 'since') else None
-        accounts = {a['id'] for m in snap for a in m.get('accounts') or [] if a.get('id')}
-        forecasts = []
-        for aid in sorted(accounts | {ACCOUNT_DEFAULT}):
-            data = newest if aid == ACCOUNT_DEFAULT else self.limits(now, snap, account=aid)
-            estimate = self.forecast.read(aid, data, now)
-            if estimate:
-                forecasts.append(estimate)
+        forecasts = self._forecasts(snap, now, newest)
         return {**({'forecasts': forecasts} if forecasts else {}),
                 'five_hour': newest.get('five_hour'), 'seven_day': week,
                 'five_hour_reset': newest.get('five_hour_reset'), 'seven_day_reset': reset,
@@ -1814,33 +1918,51 @@ ACP = {AGY: {'name': 'Antigravity', 'cmd': 'agy', 'page': 'https://antigravity.g
 NOT_WINDOWS = (OPENCODE, COPILOT)  # their chats run on macOS and Linux for now
 
 
-def allows_start(machine, agent):
-    """Old helpers have no per-agent row. An explicit row takes precedence."""
+# Compatibility with helpers that predate per-agent rows or overreported
+# controls. Apply the same exclusions to the board and direct requests.
+def excluded_controls(agent, features):
+    excluded = set()
+    if 'model_once' not in features:
+        excluded.add('model_once')
+    if 'fork' not in features:
+        excluded.add('fork')
+    if agent in ACP:
+        excluded.update(('terminal', 'summary', 'compact', 'fresh', 'handoff', 'fork'))
+    elif agent == 'codex':
+        excluded.update(('answer', 'interrupt'))
+        if 'codex_fresh' not in features:
+            excluded.update(('fresh', 'compact', 'handoff'))
+        if 'codex_fork' not in features:
+            excluded.add('fork')
+    return excluded
+
+
+def allows_control(machine, agent, action):
+    """An absent row needs the old protocol. An empty row grants nothing."""
     actions = (machine.get('agent_features') or {}).get(agent)
-    return actions is None or 'start' in actions
+    if actions is not None and action not in actions:
+        return False
+    if actions is None and action == 'model_once':
+        return True  # older servers restore native models themselves, ACP has its own protocol check
+    return action not in excluded_controls(agent, machine.get('features') or ())
+
+
+def allows_start(machine, agent):
+    return allows_control(machine, agent, 'start')
 
 
 def agent_controls(raw, features, prefs, os_name):
     """Narrow older helpers' claims. Never turn an absent action on."""
     out = {}
     for agent, actions in Fleet._clean_agent_features(raw).items():
-        exclude = set()
+        exclude = excluded_controls(agent, features)
         if agent in ACP:
             # Keep an explicit empty row so clients do not fall back to machine flags.
             if not prefs.get(agent) or agent not in features or (os_name == 'windows' and agent in NOT_WINDOWS):
                 out[agent] = []
                 continue
-            exclude.update(('terminal', 'summary', 'compact', 'fresh', 'handoff', 'fork'))
             if ACP[agent]['feature'] not in features or os_name == 'windows':
                 exclude.update(('model_once', 'relaunch'))
-            if 'model_once' not in features:
-                exclude.add('model_once')
-        elif agent == 'codex':
-            exclude.update(('answer', 'interrupt'))
-            if 'codex_fresh' not in features:
-                exclude.update(('fresh', 'compact', 'handoff'))
-            if 'fork' not in features or 'codex_fork' not in features:
-                exclude.add('fork')
         out[agent] = [f for f in actions if f not in exclude]
     return out
 

@@ -310,14 +310,16 @@ impl ContextPage {
             .into_any_element();
         };
         let on = o.on;
-        let sw = ui::switch(t, "st-cx-old", on, false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            this.app.update(cx, |s, cx| {
-                if let Some(p) = s.prefs.as_mut() {
-                    p.set_option(SWITCH, !on);
-                }
-                s.save_prefs(sb_core::api::option_body(SWITCH, !on), Some("Saved".into()), cx)
-            });
-        }));
+        let sw = ui::switch(t, "st-cx-old", on, false).aria_label("Use 300k context").on_click(cx.listener(
+            move |this, _: &ClickEvent, _, cx| {
+                this.app.update(cx, |s, cx| {
+                    if let Some(p) = s.prefs.as_mut() {
+                        p.set_option(SWITCH, !on);
+                    }
+                    s.save_prefs(sb_core::api::option_body(SWITCH, !on), Some("Saved".into()), cx)
+                });
+            },
+        ));
         div()
             .flex()
             .flex_col()

@@ -19,6 +19,10 @@ pub enum Mode {
 impl Mode {
     pub fn parse(s: Option<&str>) -> Mode {
         match s {
+            #[cfg(feature = "shots")]
+            Some("graphite-dark" | "harbor-dark") => Mode::Dark,
+            #[cfg(feature = "shots")]
+            Some("graphite-light" | "harbor-light") => Mode::Light,
             Some("dark") => Mode::Dark,
             Some("light") => Mode::Light,
             _ => Mode::System,
@@ -295,6 +299,38 @@ impl Theme {
         t
     }
 
+    // Surface studies for the review build. State colors always come from chat_states.
+    #[cfg(any(test, feature = "shots"))]
+    fn review_colors(mut self, name: &str) -> Self {
+        let [bg, card, ink, dim, line, soft, accent, on, tint] = match name {
+            "graphite-light" => {
+                [0xf5f5f4, 0xffffff, 0x18181a, 0x5c5c60, 0xe1e1df, 0xebebe9, 0x242427, 0xffffff, 0xe6e6e4]
+            }
+            "graphite-dark" => {
+                [0x0f0f10, 0x1a1a1c, 0xf1f1f0, 0xa7a7ab, 0x2d2d30, 0x262629, 0xececea, 0x161618, 0x333337]
+            }
+            "harbor-light" => {
+                [0xf2f5f9, 0xffffff, 0x131c28, 0x536072, 0xdce3ec, 0xe5ebf3, 0x0b57a4, 0xffffff, 0xdfebf9]
+            }
+            "harbor-dark" => [0x0b1118, 0x151d27, 0xebf1f8, 0x9dabbc, 0x27323f, 0x1f2935, 0x85bdfa, 0x04203f, 0x17304d],
+            _ => return self,
+        }
+        .map(c);
+        self.bg = bg;
+        self.bg2 = bg;
+        self.panel = card;
+        self.panel2 = card;
+        self.panel3 = soft;
+        self.line = line;
+        self.rule = line;
+        self.ink = ink;
+        self.dim = dim;
+        self.accent = accent;
+        self.on_accent = on;
+        self.sel = tint;
+        self
+    }
+
     pub fn get(cx: &App) -> Theme {
         *cx.global::<Theme>()
     }
@@ -302,6 +338,8 @@ impl Theme {
     /// Installs the theme and hands the same colors to gpui-base's inputs.
     pub fn install(self, cx: &mut App) {
         let t = self;
+        #[cfg(feature = "shots")]
+        let t = t.review_colors(std::env::var("SB_THEME").as_deref().unwrap_or(""));
         cx.set_global(t);
         let tok = &mut gpui_base::Theme::global_mut(cx).tokens.colors;
         tok.background = t.bg2;
@@ -506,6 +544,18 @@ mod tests {
     }
 
     #[test]
+    fn a_fixed_season_survives_reopening_dates_and_hemispheres() {
+        for season in Season::ALL {
+            let fixed = SeasonPref::parse(SeasonPref::Fixed(season).key());
+            for month in 0..12 {
+                for south in [true, false] {
+                    assert_eq!(fixed.resolve(month, south), Some(season));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn seasonal_themes_default_off_and_flip_for_southern_hemisphere() {
         assert_eq!(SeasonPref::parse(None), SeasonPref::Off);
         assert_eq!(SeasonPref::Off.resolve(0, false), None);
@@ -526,10 +576,24 @@ mod tests {
     }
 
     #[test]
+    fn workspace_reviews_keep_legible_states_and_buttons() {
+        for name in ["graphite-dark", "graphite-light", "harbor-dark", "harbor-light"] {
+            let base = Theme::for_look(name.ends_with("dark"), None);
+            let t = base.review_colors(name);
+            assert!(contrast(t.accent, t.on_accent) >= 4.5);
+            for bg in [t.panel, t.bg] {
+                for ink in [t.ink, t.dim, t.need, t.run, t.warm, t.cold, t.idle, t.stall, t.bad] {
+                    assert!(contrast(ink, bg) >= 4.5, "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn every_seasonal_theme_keeps_text_contrast_readable() {
         for dark in [false, true] {
-            for s in Season::ALL {
-                let t = Theme::for_look(dark, Some(s));
+            for s in std::iter::once(None).chain(Season::ALL.into_iter().map(Some)) {
+                let t = Theme::for_look(dark, s);
                 for (sname, surf) in [("bg", t.bg), ("panel", t.panel), ("panel3", t.panel3)] {
                     for (tname, ink) in [
                         ("ink", t.ink),

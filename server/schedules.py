@@ -236,7 +236,11 @@ def parse_rule(spec, default_tz, now, bad):
             out['time'] = f'{hm[0]:02d}:{hm[1]:02d}'
             anchor = spec.get('anchor')
             if isinstance(anchor, str) and DATE_RE.fullmatch(anchor.strip()):
-                out['anchor'] = anchor.strip()
+                y, mo, da = (int(x) for x in anchor.strip().split('-'))
+                try:
+                    out['anchor'] = date(y, mo, da).isoformat()
+                except ValueError:
+                    raise bad('Pick a valid start date (YYYY-MM-DD).')
             else:
                 out['anchor'] = datetime.fromtimestamp(now, zone).date().isoformat()
         else:
@@ -419,6 +423,7 @@ class Schedules:
     def __init__(self, app, later, http_error):
         self.app, self.later, self.HttpError = app, later, http_error
         self.path = app.state_dir / FILE
+        self.submitting = set()
         self.lock = threading.RLock()
         self.items = []
         self.mem = durable.Memory(self.path, self._take, bak=False)
@@ -499,19 +504,26 @@ class Schedules:
 
     def _is_running(self, sc):
         """True if this schedule's last run is still queued, starting, or actively working/waiting."""
+        if sc['id'] in self.submitting:
+            return True
         lid = sc.get('active_later')
+        chat = sc.get('active_chat')
         if lid:
             with self.later.lock:
                 it = next((x for x in self.later.items if x['id'] == lid), None)
-                if it and it['state'] in ('waiting', 'starting'):
+                # Later can save the start just before a restart interrupts its callback.
+                if it and it['state'] == 'started' and it.get('machine') and it.get('sid'):
+                    chat = {'machine': it['machine'], 'sid': it['sid']}
+                elif not it or it['state'] not in ('failed', 'cancelled'):
                     return True
-        chat = sc.get('active_chat')
         if isinstance(chat, dict) and chat.get('machine') and chat.get('sid'):
             st = self.app.fleet.state.get(chat['machine']) or {}
+            if not st.get('online') or st.get('slow') or st.get('error'):
+                return True
             for s in st.get('sessions') or []:
                 if isinstance(s, dict) and s.get('sid') == chat['sid']:
-                    if s.get('status') in ('busy', 'waiting') or s.get('state') == 'running':
-                        return True
+                    return s.get('state') == 'running' or s.get('status') not in ('idle', 'stopped', 'done', 'sleeping')
+            return True
         return False
 
     def _record(self, sc, entry):
@@ -574,7 +586,19 @@ class Schedules:
         if op == 'run':
             return self.run_now(sid)
         if op == 'update':
-            self._change(lambda: self._update(self._get(sid), body, origin=origin))
+            self.need()
+            with self.lock:
+                before = json.loads(json.dumps(self._get(sid)))
+            updated = json.loads(json.dumps(before))
+            self._update(updated, body, origin=origin)
+
+            def install():
+                current = self._get(sid)
+                if current != before:
+                    raise self.HttpError(409, 'The schedule changed. Open it again before saving.')
+                current.clear()
+                current.update(updated)
+            self._change(install)
             return {'ok': True, 'schedules': self.all()}
         fn = {
             'pause': self._pause,
@@ -612,6 +636,17 @@ class Schedules:
                 'machine': new_machine, 'folder': new_folder or '', 'prompt': new_prompt,
                 'when': {'kind': 'on'} if (new_machine or 'auto') != 'auto' else {'kind': 'at', 'at': now + 3600},
             }
+            if not agent_changed:
+                for k in ('flags', 'mode', 'effort', 'chrome', 'computer'):
+                    if k in req:
+                        plan_body[k] = req[k]
+                for k in ('tools', 'chrome_machine'):
+                    if sc['plan'].get(k):
+                        plan_body[k] = sc['plan'][k]
+                if req.get('codex'):
+                    plan_body['codex'] = {k: v for k, v in req['codex'].items() if k != 'model'}
+                if (new_machine, new_folder, new_acct) == (sc['machine'], cur_folder, cur_acct) and req.get('trust'):
+                    plan_body['trust'] = True
             if new_agent and new_agent != 'claude':
                 plan_body['agent'] = new_agent
             if new_model:
@@ -676,7 +711,7 @@ class Schedules:
         with self.lock:
             sc = self._get(sid)
             if self._is_running(sc):
-                raise self.HttpError(409, 'The previous run of this schedule is still going.')
+                raise self.HttpError(409, 'The previous run may still be going. Check its chat before starting another run.')
             block = self._budget_block(sc, now)
             if block:
                 raise self.HttpError(409, block)
@@ -685,6 +720,7 @@ class Schedules:
         return {'ok': True, 'schedules': self.all()}
 
     def _prepare_launch(self, sc, now, scheduled_for, advance=True, late=False):  # caller holds lock
+        before = json.loads(json.dumps(sc))
         lid = self.later.new_id()
         run_id = 'r-' + uuid.uuid4().hex[:10]
         sc['active_later'] = lid
@@ -699,9 +735,15 @@ class Schedules:
             sc['next_at'] = next_run(sc['rule'], now)
             if sc['rule']['kind'] == 'once':
                 sc['enabled'] = False
-        self._save()
-        title = sc.get('name') or str(sc['plan']['req'].get('prompt') or '').splitlines()[0][:60] or 'Scheduled chat'
+        try:
+            self._save()
+        except OSError:
+            sc.clear()
+            sc.update(before)
+            raise
+        title = sc.get('name') or str(sc['plan']['req'].get('prompt') or '').partition('\n')[0][:60] or 'Scheduled chat'
         when = {'kind': 'on'} if sc['machine'] != 'auto' else {'kind': 'at', 'at': now}
+        self.submitting.add(sc['id'])
         return (sc['id'], run_id, lid, sc['machine'], json.loads(json.dumps(sc['plan'])), title, when)
 
     def _submit_launch(self, launch):
@@ -709,28 +751,73 @@ class Schedules:
         try:
             self.later.add('start', machine, plan, title, when, lid=lid, schedule={'id': sch_id, 'run': run_id})
         except Exception as e:
+            # Later may already have committed the item before tick or view failed.
+            with self.later.lock:
+                accepted = next((dict(x) for x in self.later.items if x['id'] == lid), None)
+            if accepted:
+                if accepted['state'] not in ('waiting', 'starting'):
+                    self.on_later_done(accepted)
+                return
             with self.lock:
                 sc = next((x for x in self.items if x['id'] == sch_id), None)
                 if sc:
-                    if sc.get('active_later') == lid:
+                    if sc.get('active_later') == lid and not getattr(e, 'maybe_delivered', False):
                         sc.pop('active_later', None)
                     for h in reversed(sc.get('history') or []):
                         if h.get('id') == run_id:
-                            h.update(state='failed', error=str(e), over=self.app.clock())
+                            h.update(state='unclear' if getattr(e, 'maybe_delivered', False) else 'failed',
+                                     error=str(e), over=self.app.clock())
                             break
                     try:
                         self._save()
                     except OSError:
                         pass
             raise
+        finally:
+            with self.lock:
+                self.submitting.discard(sch_id)
+
+    def _recover_started(self):
+        """A restart can split the saves of the job, queue item and schedule. Only restore links."""
+        with self.lock:
+            active = {sc['active_later'] for sc in self.items if isinstance(sc.get('active_later'), str)}
+        if not active:
+            return
+        with self.later.lock:
+            started = [dict(it) for it in self.later.items if it['id'] in active and it['state'] == 'started']
+        for it in started:
+            if it.get('sid'):
+                self.on_later_done(it)
+                continue
+            jid = it.get('job')
+            if not isinstance(jid, str) or not it.get('bg_id'):
+                continue
+            with self.app.jobs_lock:
+                job = dict(self.app.jobs.get(jid) or {})
+            if (job.get('state') == 'done' and job.get('machine') == it['machine']
+                    and job.get('bg_id') == it['bg_id'] and job.get('sid')):
+                self.later.late_id(jid, it['machine'], it['bg_id'], job['sid'])
 
     # ---- tick & callbacks from Later
     def tick(self):
         """Check enabled schedules and enqueue due runs via Later."""
         if not self.ready() or not self.app.jobs_open():
             return
-        now = self.app.clock()
-        launches = []
+        launches, changed = [], False
+        try:
+            self._recover_started()
+            changed = self._collect_due(self.app.clock(), launches)
+        finally:
+            # A later schedule can fail after we reserved an earlier one.
+            for launch in launches:
+                try:
+                    self._submit_launch(launch)
+                except Exception:
+                    log('scheduled run failed to queue: ' + traceback.format_exc(limit=2))
+            if changed or launches:
+                self.app.bump()
+
+    def _collect_due(self, now, launches):
         changed = False
         with self.lock:
             for sc in self.items:
@@ -742,7 +829,7 @@ class Schedules:
                 # 1. Never two at once.
                 if self._is_running(sc):
                     self._record(sc, {'id': 'r-' + uuid.uuid4().hex[:10], 'at': now, 'scheduled_for': nxt,
-                                      'state': 'skipped', 'reason': 'Previous run is still going.'})
+                                      'state': 'skipped', 'reason': 'The previous run may still be going. Check its chat.'})
                     sc['next_at'] = next_run(sc['rule'], now)
                     if sc['rule']['kind'] == 'once':
                         sc['enabled'] = False
@@ -772,20 +859,18 @@ class Schedules:
                         changed = True
                     continue
                 # 4. Due now (or running late because missed=='run').
-                launches.append(self._prepare_launch(sc, now, nxt, advance=True, late=is_late))
+                try:
+                    launches.append(self._prepare_launch(sc, now, nxt, advance=True, late=is_late))
+                except OSError:
+                    log('could not save a scheduled run')
+                    break
                 changed = False  # _prepare_launch already saved
             if changed:
                 try:
                     self._save()
                 except OSError:
                     log('could not save schedules.json: ' + traceback.format_exc(limit=1))
-        for launch in launches:
-            try:
-                self._submit_launch(launch)
-            except Exception:
-                log('scheduled run failed to queue: ' + traceback.format_exc(limit=2))
-        if changed or launches:
-            self.app.bump()
+        return changed
 
     def on_later_done(self, it):
         """Called by Later when a scheduled queue item finishes (started, failed, unclear, cancelled)."""
@@ -799,9 +884,16 @@ class Schedules:
             if not sc:
                 return
             if sc.get('active_later') == it.get('id'):
-                sc.pop('active_later', None)
-            if it['state'] == 'started' and it.get('sid'):
-                sc['active_chat'] = {'machine': it['machine'], 'sid': it['sid']}
+                if it['state'] in ('failed', 'cancelled'):
+                    sc.pop('active_later', None)
+                elif it['state'] == 'started' and it.get('sid') and it.get('machine'):
+                    sc.pop('active_later', None)
+                    sc['active_chat'] = {'machine': it['machine'], 'sid': it['sid']}
+            elif (not sc.get('active_chat') and not sc.get('active_later')
+                  and it['state'] == 'started' and it.get('sid')):
+                latest = (sc.get('history') or [None])[-1]
+                if latest and (latest.get('id') == run_id or latest.get('later') == it.get('id')):
+                    sc['active_chat'] = {'machine': it['machine'], 'sid': it['sid']}
             for h in reversed(sc.get('history') or []):
                 if h.get('id') == run_id or h.get('later') == it.get('id'):
                     h['state'] = it['state']

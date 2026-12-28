@@ -40,6 +40,7 @@ pub(super) struct Pane {
     info: Option<Result<ApiServer, String>>,
     old: bool,
     loading: bool,
+    load_ticket: u64,
     offer: Option<Result<Option<ServerOffer>, String>>,
     checking: bool,
     /// An update or a restart was asked for at this time, and the page is watching for the server to come back.
@@ -52,6 +53,21 @@ pub(super) struct Pane {
     logs: Option<Logs>,
     /// Bumped when the page closes or starts watching anew, so an older watch stops.
     watch: u64,
+}
+
+impl Pane {
+    fn cancel_load(&mut self) {
+        self.load_ticket = self.load_ticket.wrapping_add(1);
+        self.loading = false;
+    }
+
+    fn finish_load(&mut self, ticket: u64) -> bool {
+        if self.load_ticket != ticket {
+            return false;
+        }
+        self.loading = false;
+        true
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -136,6 +152,7 @@ impl SettingsView {
     }
 
     pub(super) fn server_close(&mut self) {
+        self.srv.cancel_load();
         self.srv.watch += 1;
         self.srv.waiting = None;
         self.srv.restart_armed = None;
@@ -146,11 +163,14 @@ impl SettingsView {
             return;
         }
         self.srv.loading = true;
+        let ticket = self.srv.load_ticket;
         let core = self.app.read(cx).core.clone();
         cx.spawn(async move |this, cx| {
             let res = cx.background_executor().spawn(async move { core.server_info() }).await;
             let _ = this.update(cx, |v, cx| {
-                v.srv.loading = false;
+                if !v.srv.finish_load(ticket) {
+                    return;
+                }
                 v.srv.old = matches!(&res, Err(sb_core::net::CoreError::Server { status: 404, .. }));
                 let ver = res.as_ref().map(|i| i.version.clone()).unwrap_or_default();
                 // An update already under way (started from this page before it was left, or from another device)
@@ -1039,6 +1059,17 @@ fn server_details(i: &ApiServer, addr: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_closed_page_cannot_restart_its_watch_or_clear_a_new_load() {
+        let mut pane = super::Pane::default();
+        let old = pane.load_ticket;
+        pane.cancel_load();
+        pane.loading = true;
+        assert!(!pane.finish_load(old));
+        assert!(pane.loading);
+        assert!(pane.finish_load(pane.load_ticket));
+    }
 
     #[test]
     fn an_update_is_over_when_its_own_record_has_an_outcome() {

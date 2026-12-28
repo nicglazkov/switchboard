@@ -48,7 +48,8 @@ def older(a, b):
 
 def app_item(latest, notes, version, build, system, device=''):
     """The app that asks, from what it says it is. It still checks the signed list itself before it offers it."""
-    f = (latest.get('files') or {}).get(system)
+    files = latest.get('files') if isinstance(latest.get('files'), dict) else {}
+    f = files.get(system)
     want = latest.get('version')
     if not isinstance(f, dict) or not serverctl.vkey(version) or older(want, version) or not serverctl.vkey(want):
         return None
@@ -66,7 +67,8 @@ def app_item(latest, notes, version, build, system, device=''):
 def server_item(latest, notes, have, state, why_not, host):
     """The home server: `state` is serverctl.update_state, `why_not` why it can't update itself."""
     want = latest.get('version')
-    if not isinstance((latest.get('files') or {}).get('server'), dict) or not serverctl.vkey(want):
+    files = latest.get('files') if isinstance(latest.get('files'), dict) else {}
+    if not isinstance(files.get('server'), dict) or not serverctl.vkey(want):
         return None
     if have and not older(have, want):
         return None

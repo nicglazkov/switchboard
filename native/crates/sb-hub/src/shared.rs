@@ -93,6 +93,7 @@ struct Waiting {
 #[derive(Default)]
 pub struct Queue {
     q: Mutex<Waiting>,
+    behind: Arc<AtomicBool>,
     more: Notify,
 }
 
@@ -100,12 +101,17 @@ impl Queue {
     /// Adds `o`. False, with nothing added, when the queue is at its bound.
     fn push(&self, o: Out) -> bool {
         let mut q = lock(&self.q);
+        // Publish overflow before the reader can drain the last queued frame.
+        let full = || {
+            self.behind.store(true, Ordering::Relaxed);
+            false
+        };
         if q.closed {
             return true;
         }
         if let Out::Bytes(b) = &o {
             if q.bytes + b.len() > VIEWER_BACKLOG_BYTES {
-                return false;
+                return full();
             }
             if let Some(Out::Bytes(last)) = q.items.back_mut()
                 && last.len() + b.len() <= MERGE_MAX
@@ -116,7 +122,7 @@ impl Queue {
             }
         }
         if q.items.len() >= VIEWER_BACKLOG {
-            return false;
+            return full();
         }
         if let Out::Bytes(b) = &o {
             q.bytes += b.len();
@@ -124,7 +130,7 @@ impl Queue {
         if let Out::Snapshot(b) = &o {
             // Always admit one screen, even when its history alone exceeds the budget.
             if q.snapshot_bytes != 0 && q.snapshot_bytes + b.len() > VIEWER_BACKLOG_BYTES {
-                return false;
+                return full();
             }
             q.snapshot_bytes += b.len();
         }
@@ -199,9 +205,7 @@ impl Viewer {
         if matches!(o, Out::Bytes(_) | Out::Snapshot(_)) {
             self.has_screen = true;
         }
-        if !self.queue.push(o) {
-            self.behind.store(true, Ordering::Relaxed);
-        }
+        self.queue.push(o);
     }
 }
 
@@ -294,7 +298,7 @@ impl Shared {
     pub fn join(&self, hello: Hello) -> Seat {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let rx = Arc::new(Queue::default());
-        let behind = Arc::new(AtomicBool::new(false));
+        let behind = rx.behind.clone();
         let mut st = lock(&self.st);
         st.tick += 1;
         let active = st.tick;
@@ -632,6 +636,7 @@ mod tests {
         let q = Queue::default();
         assert!(q.push(Out::Snapshot(vec![0; VIEWER_BACKLOG_BYTES + 1])));
         assert!(!q.push(Out::Snapshot(vec![1])));
+        assert!(q.behind.load(Ordering::Relaxed));
         assert!(q.push(Out::Bytes(vec![2])));
         assert!(matches!(q.try_recv(), Some(Out::Snapshot(_))));
         assert!(q.push(Out::Snapshot(vec![3])));

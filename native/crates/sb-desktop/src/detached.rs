@@ -142,6 +142,7 @@ impl BoardView {
                 )
                 .child(
                     ui::icon_btn(&t, "ins-dock-empty", "sidebar", 26.)
+                        .aria_label("Dock panel")
                         .on_click(c.cx.listener(|this, _: &gpui::ClickEvent, _, cx| this.dock(cx))),
                 )
                 .into_any_element(),

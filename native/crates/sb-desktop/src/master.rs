@@ -23,6 +23,9 @@ pub struct Page {
     id: String,
     job: Value,
     pictures: Vec<std::sync::Arc<gpui::RenderImage>>,
+    history: Vec<(String, std::sync::Arc<gpui::RenderImage>)>,
+    show_history: bool,
+    visible: [usize; 6],
     seq: u64,
     pending: Option<&'static str>,
     error: Option<String>,
@@ -38,9 +41,31 @@ pub struct Page {
     tasks: Entity<InputState>,
     command: Entity<InputState>,
     comments: bool,
+    creating: bool,
+    goal: Entity<InputState>,
+    folder: Entity<InputState>,
+    branch: Entity<InputState>,
+    total: Entity<InputState>,
+    concurrent: Entity<InputState>,
+    plan_tasks: Entity<InputState>,
+    computer: String,
+    agent: &'static str,
+    allow_home: bool,
+    one_machine: bool,
+    github: bool,
+    proposed: Value,
+    estimate: Value,
+    submitted: bool,
     scroll: ScrollHandle,
     changes: Option<(Entity<changes_view::View>, Subscription)>,
     _board: Subscription,
+}
+
+fn clear_create_draft(creating: &mut bool, submitted: &mut bool, proposed: &mut Value, estimate: &mut Value) {
+    *creating = false;
+    *submitted = false;
+    *proposed = Value::Null;
+    *estimate = Value::Null;
 }
 
 impl Page {
@@ -59,6 +84,9 @@ impl Page {
             id,
             job: Value::Null,
             pictures: Vec::new(),
+            history: Vec::new(),
+            show_history: false,
+            visible: [10; 6],
             seq: 0,
             pending: None,
             error: None,
@@ -68,6 +96,21 @@ impl Page {
             folded: [false, false, false, false, false, true],
             expanded: None,
             comments: false,
+            creating: false,
+            goal: cx.new(|cx| InputState::new(window, cx).placeholder("Goal")),
+            folder: cx.new(|cx| InputState::new(window, cx).placeholder("Project in the shared folder")),
+            branch: cx.new(|cx| InputState::new(window, cx).placeholder("Integration branch")),
+            total: cx.new(|cx| InputState::new(window, cx).placeholder("Total workers")),
+            concurrent: cx.new(|cx| InputState::new(window, cx).placeholder("Workers at once")),
+            plan_tasks: cx.new(|cx| InputState::new(window, cx).placeholder("Optional tasks separated by commas")),
+            computer: String::new(),
+            agent: "",
+            allow_home: false,
+            one_machine: false,
+            github: false,
+            proposed: Value::Null,
+            estimate: Value::Null,
+            submitted: false,
             retries: cx.new(|cx| InputState::new(window, cx).placeholder("Retries")),
             repo: cx.new(|cx| InputState::new(window, cx).placeholder("Owner/repository")),
             tasks: cx.new(|cx| InputState::new(window, cx).placeholder("Tasks separated by commas")),
@@ -84,7 +127,9 @@ impl Page {
 
     fn request(&mut self, op: &'static str, body: Value, cx: &mut Context<Self>) {
         let Some(home) = self.home.clone() else { return };
-        if self.id.is_empty() || self.pending.is_some_and(|active| !active.is_empty() || op.is_empty()) {
+        if (self.id.is_empty() && !matches!(op, "estimate" | "create"))
+            || self.pending.is_some_and(|active| !active.is_empty() || op.is_empty())
+        {
             return;
         }
         let core = self.app.read(cx).core.clone();
@@ -92,10 +137,15 @@ impl Page {
             return;
         }
         let id = self.id.clone();
+        let old_images = self.job["final_report"]["pictures"].clone();
+        let old_history = self.job["picture_history"].clone();
         // A click can overtake a refresh. Never let its older reply undo the change.
         self.seq += 1;
         let seq = self.seq;
         self.pending = Some(op);
+        if op == "create" {
+            self.submitted = true;
+        }
         if !op.is_empty() {
             self.confirm = false;
             self.invalid = None;
@@ -107,12 +157,23 @@ impl Page {
                 .background_executor()
                 .spawn(async move {
                     core.master_job(&home, &id, op, &body).map(|job| {
+                        if job["final_report"]["pictures"] == old_images && job["picture_history"] == old_history {
+                            return (job, None);
+                        }
+                        let history = rows(&job, "picture_history")
+                            .iter()
+                            .take(8)
+                            .filter_map(|item| {
+                                let head = text(item, "head").chars().take(12).collect::<String>();
+                                Some((head, thumbnail(item["picture"].as_str()?)?))
+                            })
+                            .collect::<Vec<_>>();
                         let images = rows(&job["final_report"], "pictures")
                             .iter()
                             .take(8)
                             .filter_map(|item| thumbnail(item.as_str()?))
                             .collect::<Vec<_>>();
-                        (job, images)
+                        (job, Some((images, history)))
                     })
                 })
                 .await;
@@ -123,13 +184,37 @@ impl Page {
                 page.pending = None;
                 match result {
                     Ok((job, images)) => {
+                        if op == "estimate" {
+                            page.estimate = job;
+                            cx.notify();
+                            return;
+                        }
+                        if op == "create" {
+                            page.id = text(&job, "id").to_owned();
+                            page.scroll = ScrollHandle::new();
+                            clear_create_draft(
+                                &mut page.creating,
+                                &mut page.submitted,
+                                &mut page.proposed,
+                                &mut page.estimate,
+                            );
+                        }
                         page.job = job;
-                        for old in std::mem::replace(&mut page.pictures, images) {
-                            cx.drop_image(old, None);
+                        if let Some((current, history)) = images {
+                            for old in std::mem::replace(&mut page.pictures, current) {
+                                cx.drop_image(old, None);
+                            }
+                            for (_, old) in std::mem::replace(&mut page.history, history) {
+                                cx.drop_image(old, None);
+                            }
                         }
                     }
                     Err(e) => {
-                        let what = if op.is_empty() {
+                        let what = if op == "create" {
+                            "The job may have started. Retry here with the same request."
+                        } else if op == "estimate" {
+                            "Could not estimate the job."
+                        } else if op.is_empty() {
                             "Could not refresh the job."
                         } else {
                             "Change unconfirmed. Reload before trying again."
@@ -183,6 +268,180 @@ impl Page {
         self.changes = Some((view, sub));
     }
 
+    fn new_job(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
+        let mut d = div().flex_none().flex().flex_col().gap(px(10.));
+        if let Some(error) = &self.error {
+            d = d.child(ui::wrap(error.clone()).text_color(t.bad));
+        }
+        if let Some(error) = self.invalid {
+            d = d.child(ui::wrap(error).text_color(t.bad));
+        }
+        if self.pending.is_some() {
+            return d.child("Waiting for the home computer…").into_any_element();
+        }
+        if !self.estimate.is_null() {
+            let b = &self.proposed;
+            let e = &self.estimate["estimate"];
+            let count = |key: &str| b["limits"][key].as_u64().map_or_else(|| "unlimited".to_owned(), |n| n.to_string());
+            d = d.child(ui::wrap(text(b, "goal").to_owned()))
+                .child(ui::wrap(format!("{} on {}, {}, {}", self.agent, self.computer, text(b, "folder"), text(b, "base_branch"))))
+                .child(ui::wrap(format!("Workers at once {}, total {}. Home workers {}.", count("max_workers"), count("total_workers"),
+                    if self.allow_home { "allowed" } else { "excluded" })))
+                .child(ui::wrap(format!("Rough estimate for {} workers, {} tokens and {} minutes. Reviews and retries can use more of your plans.",
+                    e["planned_workers"], e["estimated_total_tokens"], e["estimated_minutes"])));
+            if self.one_machine {
+                d = d.child("Workers use only the selected computer.");
+            }
+            if self.github {
+                d = d.child(ui::wrap(format!(
+                    "GitHub: {}, {}. The estimate uses a sample until issues load at start.",
+                    text(b, "github"),
+                    self.selection.read(cx).value()
+                )));
+            }
+            for task in rows(b, "tasks") {
+                d = d.child(ui::wrap(task.as_str().unwrap_or_default().to_owned()));
+            }
+            for warning in rows(&self.estimate, "warnings") {
+                d = d.child(ui::wrap(warning.as_str().unwrap_or_default().to_owned()).text_color(t.bad));
+            }
+            if !self.submitted {
+                d = d.child(self.button(t, "edit-plan", "Edit job", cx, |p, _, _| {
+                    p.estimate = Value::Null;
+                    p.error = None;
+                    p.invalid = None;
+                }));
+            } else {
+                d = d.child(self.button(t, "start-over", "Start over", cx, |p, _, _| {
+                    clear_create_draft(&mut p.creating, &mut p.submitted, &mut p.proposed, &mut p.estimate);
+                    p.creating = true;
+                    p.error = None;
+                    p.invalid = None;
+                }));
+            }
+            for m in rows(e, "machines").iter().filter(|m| m["allowed"] == true) {
+                d = d.child(ui::wrap(format!("Available for workers: {}", text(m, "label"))));
+            }
+            let back = self.button(t, "back-jobs", "Back to jobs", cx, |p, _, _| p.creating = false);
+            if !self.submitted && !rows(e, "machines").iter().any(|m| m["allowed"] == true) {
+                return d.child(back).into_any_element();
+            }
+            return d
+                .child(self.button(
+                    t,
+                    "create-job",
+                    if self.submitted { "Retry same start" } else { "Start job" },
+                    cx,
+                    |p, _, cx| {
+                        p.request("create", p.proposed.clone(), cx);
+                    },
+                ))
+                .child(back)
+                .into_any_element();
+        }
+        d = d.child(self.field(t, &self.goal, 420.)).child("Master agent");
+        for (key, name) in [("claude", "Claude Code"), ("codex", "Codex")] {
+            let mark = if self.agent == key { "Selected: " } else { "" };
+            d = d.child(self.button(t, key, format!("{mark}{name}"), cx, move |p, _, _| p.agent = key));
+        }
+        d = d.child("Computer for the master and integration branch");
+        for m in &self.app.read(cx).snap.machines {
+            if m.is_offline() || !m.features.iter().any(|f| f == "master_pinned") {
+                continue;
+            }
+            let key = m.name.clone();
+            let mark = if self.computer == key { "Selected: " } else { "" };
+            d = d.child(self.button(t, format!("pick-{key}"), format!("{mark}{}", m.label), cx, move |p, _, _| {
+                p.computer = key.clone()
+            }));
+        }
+        d = d.child(self.button(
+            t,
+            "job-source",
+            if self.github { "Use a plain list" } else { "Use GitHub issues" },
+            cx,
+            |p, _, _| p.github = !p.github,
+        ));
+        if self.github {
+            d = d.child(self.field(t, &self.repo, 320.))
+                .child("Enter issue numbers separated by commas or a label starting with @. Starting reads issues through GitHub CLI.")
+                .child(self.field(t, &self.selection, 320.));
+        } else {
+            d = d.child(self.field(t, &self.plan_tasks, 420.));
+        }
+        d.child(self.field(t, &self.folder, 360.))
+            .child("Choose an existing branch that is not checked out. Workers need the same project and branch.")
+            .child(self.field(t, &self.branch, 260.))
+            .child(self.button(
+                t,
+                "one-machine",
+                if self.one_machine { "Allow other computers" } else { "Use only this computer" },
+                cx,
+                |p, _, _| p.one_machine = !p.one_machine,
+            ))
+            .child("Leave a worker limit blank for no limit.")
+            .child(self.field(t, &self.concurrent, 200.))
+            .child(self.field(t, &self.total, 200.))
+            .child(self.button(
+                t,
+                "home-workers",
+                if self.allow_home { "Exclude home workers" } else { "Allow home workers" },
+                cx,
+                |p, _, _| p.allow_home = !p.allow_home,
+            ))
+            .child(self.button(t, "preview", "Estimate job", cx, |p, _, cx| {
+                if p.agent.is_empty() || p.computer.is_empty() {
+                    p.invalid = Some("Choose a master agent and an online computer.");
+                    return;
+                }
+                let value = |input: &Entity<InputState>| input.read(cx).value().to_string();
+                let tasks = if p.github { String::new() } else { value(&p.plan_tasks) };
+                match master::job_plan(
+                    &value(&p.goal),
+                    &value(&p.folder),
+                    &value(&p.branch),
+                    &tasks,
+                    &value(&p.concurrent),
+                    &value(&p.total),
+                ) {
+                    Ok(mut body) => {
+                        if p.github {
+                            let pick = value(&p.selection);
+                            let pick = pick.trim();
+                            let label = pick.strip_prefix('@');
+                            let repo = value(&p.repo);
+                            if repo.trim().is_empty() {
+                                p.invalid = Some("Enter the GitHub owner and repository.");
+                                return;
+                            }
+                            match master::issue_pick(&repo, label.unwrap_or(pick), label.is_some(), false) {
+                                Ok(issues) => {
+                                    for key in ["github", "label", "numbers"] {
+                                        if !issues[key].is_null() {
+                                            body[key] = issues[key].clone();
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    p.invalid = Some(e);
+                                    return;
+                                }
+                            }
+                        }
+                        body["one_machine"] = json!(p.one_machine);
+                        body["machine"] = json!(p.computer);
+                        body["agent"] = json!(p.agent);
+                        body["limits"]["allow_home"] = json!(p.allow_home);
+                        p.proposed = body.clone();
+                        p.request("estimate", body, cx);
+                    }
+                    Err(e) => p.invalid = Some(e),
+                }
+            }))
+            .child(self.button(t, "back-jobs", "Back to jobs", cx, |p, _, _| p.creating = false))
+            .into_any_element()
+    }
+
     fn controls(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
         let state = text(&self.job, "state");
         let mut bar = div().flex_none().flex().flex_wrap().items_center().gap(px(8.));
@@ -195,6 +454,12 @@ impl Page {
         }
         if self.error.is_some() || self.pending.is_some_and(|op| !op.is_empty()) || state == "stopped" {
             return bar.into_any_element();
+        }
+        if state == "running" && text(master, "status") == "dead" {
+            let expected = master["job"].clone();
+            bar = bar.child(self.button(t, "replace-master", "Start a replacement master", cx, move |p, _, cx| {
+                p.request("replace_master", json!({"expected_job":expected}), cx);
+            }));
         }
         if self.confirm {
             return bar
@@ -328,6 +593,21 @@ impl Page {
         let pending = rows(&j["final_report"], "needs_person").iter().filter_map(Value::as_str).collect::<Vec<_>>();
         if !pending.is_empty() {
             d = d.child(ui::wrap(format!("Needs a person, {}", pending.join(", "))));
+        }
+        if !self.history.is_empty() {
+            let label = if self.show_history { "Hide earlier pictures" } else { "Show earlier pictures" };
+            d = d.child(self.button(t, "picture-history", label, cx, |p, _, _| p.show_history = !p.show_history));
+            if self.show_history {
+                for (commit, image) in &self.history {
+                    d = d
+                        .child(ui::line(format!("Earlier attachment for {commit}")))
+                        .child(gpui::img(image.clone()).w_full().h(px(220.)).object_fit(gpui::ObjectFit::Contain));
+                }
+            }
+        }
+        if !self.pictures.is_empty() {
+            let commit = text(last, "head").chars().take(12).collect::<String>();
+            d = d.child(ui::line(format!("Attached for {commit}. Check the pictures yourself.")));
         }
         for image in &self.pictures {
             d = d.child(gpui::img(image.clone()).w_full().h(px(220.)).object_fit(gpui::ObjectFit::Contain));
@@ -468,6 +748,16 @@ impl Page {
             row = row.child(if open { ui::wrap(why) } else { ui::line(why) }.text_color(t.ink2));
         }
         if open {
+            if w["state"] == "merged" && w["worktree"].is_string() {
+                let body = json!({"action":"cleanup", "worker":wid});
+                row = row.child(self.button(
+                    t,
+                    format!("cleanup-{wid}"),
+                    "Remove clean folder, keep branch",
+                    cx,
+                    move |p, _, cx| p.request("checks", body.clone(), cx),
+                ));
+            }
             if check["status"] == "checking"
                 && let Some(chat) = key(check)
             {
@@ -623,7 +913,10 @@ impl Render for Page {
             .pb(px(12.));
         if !same {
             body = body.child("Reconnect and reopen the job from the board.");
+        } else if self.id.is_empty() && self.creating {
+            body = body.child(self.new_job(&t, cx));
         } else if self.id.is_empty() {
+            body = body.child(self.button(&t, "new-job", "New job", cx, |p, _, _| p.creating = true));
             if self.app.read(cx).snap.master_jobs.is_empty() {
                 body = body.child(ui::wrap("No jobs to show.").text_color(t.dim));
             }
@@ -754,7 +1047,18 @@ impl Render for Page {
                         move |p, _, _| p.folded[i] = !p.folded[i],
                     ));
                     if !self.folded[i] {
-                        body = body.children(group.iter().map(|w| self.worker(w, &t, cx)));
+                        let shown = self.visible[i];
+                        body = body.children(group.iter().take(shown).map(|w| self.worker(w, &t, cx)));
+                        if group.len() > shown {
+                            let next = (group.len() - shown).min(10);
+                            body = body.child(self.button(
+                                &t,
+                                format!("more-{i}"),
+                                format!("Show {next} more ({shown} of {} shown)", group.len()),
+                                cx,
+                                move |p, _, _| p.visible[i] += 10,
+                            ));
+                        }
                     }
                 }
             }
@@ -769,5 +1073,23 @@ impl Render for Page {
             .child(head)
             .child(div().relative().child(body).child(ui::scrollbar(&self.scroll)))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_create_draft_resets_submitted_estimate_and_proposed_request() {
+        let mut creating = true;
+        let mut submitted = true;
+        let mut proposed = json!({"request_id": "req-123456789012", "goal": "Test"});
+        let mut estimate = json!({"ok": true, "preview": true});
+        clear_create_draft(&mut creating, &mut submitted, &mut proposed, &mut estimate);
+        assert!(!creating);
+        assert!(!submitted);
+        assert!(proposed.is_null());
+        assert!(estimate.is_null());
     }
 }

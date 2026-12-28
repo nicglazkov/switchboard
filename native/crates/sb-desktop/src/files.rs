@@ -1759,7 +1759,12 @@ fn remote_path(root: &str, folder: &str, name: &str) -> String {
 
 const OSES: [(&str, &str); 3] = [("mac", "Mac"), ("linux", "Linux"), ("windows", "Windows")];
 
+fn current_code(home: &str, current: &str, left: f64, line: &str) -> bool {
+    home == current && left > 0. && !line.trim().is_empty()
+}
+
 pub struct PairView {
+    home: String,
     app: Entity<AppState>,
     focus: FocusHandle,
     os: &'static str,
@@ -1803,6 +1808,7 @@ impl PairView {
             cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
             // The board's machines: the window says so when the new one has joined.
             cx.observe(&app, |this: &mut PairView, _, cx| {
+                this.sync_home(cx);
                 this.note_known(cx);
                 cx.notify()
             }),
@@ -1815,6 +1821,7 @@ impl PairView {
             "linux"
         };
         PairView {
+            home: app.read(cx).chat_home(),
             app,
             focus: cx.focus_handle(),
             os,
@@ -1837,7 +1844,21 @@ impl PairView {
         self.known = known_machines(app.live, app.snap.machines.iter().map(|m| m.name.as_str()));
     }
 
+    fn sync_home(&mut self, cx: &mut Context<Self>) {
+        let home = self.app.read(cx).chat_home();
+        if self.home != home {
+            self.home = home;
+            self.ticks += 1;
+            self.busy = false;
+            self.copied = false;
+            self.r = None;
+            self.known = None;
+            self.error = None;
+        }
+    }
+
     fn get_code(&mut self, cx: &mut Context<Self>) {
+        self.sync_home(cx);
         if self.busy {
             return;
         }
@@ -1845,9 +1866,15 @@ impl PairView {
         self.error = None;
         cx.notify();
         let core = self.app.read(cx).core.clone();
+        let ticket = self.ticks;
         cx.spawn(async move |this, cx| {
             let res = cx.background_executor().spawn(async move { core.pair() }).await;
             let _ = this.update(cx, |s, cx| {
+                s.sync_home(cx);
+                if s.ticks != ticket {
+                    cx.notify();
+                    return;
+                }
                 s.busy = false;
                 s.copied = false;
                 match res {
@@ -1892,6 +1919,7 @@ impl PairView {
 
 impl Render for PairView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_home(cx);
         let body = self.body(window, cx);
         crate::frame::framed(window, &Theme::get(cx), "Add a computer", body)
     }
@@ -1957,7 +1985,7 @@ impl PairView {
                 .into_any_element();
         };
         let left = pair_expiry(r.expires) - now;
-        let expired = left <= 0.;
+
         let spaced: String = r.code.chars().map(|c| c.to_string()).collect::<Vec<_>>().join(" ");
         // The computer the code was for has joined: say so here, where the user is looking.
         let joined: Vec<String> = {
@@ -2013,7 +2041,7 @@ impl PairView {
                 .child(ui::lbl("Code", t.faint))
                 .child(div().font_family(NUM).text_size(px(30.)).child(spaced))
                 .child(
-                    div().text_size(px(12.5)).text_color(if expired { t.bad } else { t.dim }).child(code_left(left)),
+                    div().text_size(px(12.5)).text_color(if left <= 0. { t.bad } else { t.dim }).child(code_left(left)),
                 ),
         );
         let mut seg = ui::seg_box(&t);
@@ -2029,6 +2057,8 @@ impl PairView {
             );
         }
         let line = self.line().unwrap_or_default();
+        let home = self.home.clone();
+        let disabled = !current_code(&home, &self.app.read(cx).chat_home(), left, &line);
         col.child(div().flex().child(seg))
             .child(div().text_size(px(12.5)).text_color(t.dim).child(if self.os == "windows" {
                 "Run this command in PowerShell on the new computer."
@@ -2056,11 +2086,15 @@ impl PairView {
                             .px(px(16.))
                             .text_size(px(13.))
                             // An expired code's line no longer links anything: New code is the button then.
-                            .when(expired, |d| d.opacity(0.45).cursor_default())
+                            .when(disabled, |d| d.opacity(0.45).cursor_default())
                             .child(ui::icon(if self.copied { "check" } else { "copy" }, 12., t.on_accent))
                             .child(if self.copied { "Copied" } else { "Copy command" })
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                if expired {
+                                let left = pair_expiry(r.expires) - AppState::now();
+                                if !current_code(&home, &this.app.read(cx).chat_home(), left, &line)
+                                    || this.line().as_ref() != Some(&line)
+                                {
+                                    cx.notify();
                                     return;
                                 }
                                 copy_text(cx, line.clone());
@@ -2126,6 +2160,15 @@ mod tests {
         assert!(still_asked((1, 2), (1, 2)));
         assert!(!still_asked((1, 1), (1, 2)), "A picked, then B: A's preview is dropped");
         assert!(!still_asked((1, 2), (2, 2)), "another folder");
+    }
+
+    #[test]
+    fn copy_checks_the_home_and_expiry_at_click_time() {
+        use super::current_code;
+        assert!(current_code("one", "one", 1., "install"));
+        assert!(!current_code("one", "two", 1., "install"));
+        assert!(!current_code("one", "one", 0., "install"));
+        assert!(!current_code("one", "one", 1., ""));
     }
 
     #[test]

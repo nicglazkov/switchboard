@@ -192,6 +192,38 @@ class TranscriptTest(RpcBase):
         self.assertEqual(r['items'][-1]['text'], 'the rest')
         self.assertTrue(self.read(after=0)['reset'])  # too far behind to send in one answer
 
+    def test_around_end_without_room_for_the_previous_record(self):
+        path = self.write([assistant('2026-10-01T00:00:01Z', 'last message')])
+        end = path.stat().st_size
+        with mock.patch.object(self.sb, 'CHAT_BUDGET', 12):
+            page = self.read(at=end)
+        self.assertEqual((page['items'], page['start'], page['end']), ([], end, end))
+        self.assertTrue(page['more'])
+        self.assertEqual(self.read(before=end)['items'][0]['text'], 'last message')
+
+    def test_follow_replays_lost_page_and_drains_backlog_in_order(self):
+        rows = [assistant('2026-10-01T00:00:01Z', f'{i} ' + 'x' * 3000) for i in range(400)]
+        p = self.write(rows)
+        with open(p, 'ab') as out:
+            out.write(b'{"type":"assistant","message":')
+        cursor, seen = 0, []
+        while True:
+            page = self.read(after=cursor, follow=True)
+            self.assertEqual(page['items'], self.read(after=cursor, follow=True)['items'])
+            self.assertTrue(page['follow'])
+            self.assertNotIn('reset', page)
+            self.assertEqual(page['start'], cursor)
+            self.assertGreater(page['end'], cursor)
+            cursor = page['end']
+            seen.extend(int(i['text'].split()[0]) for i in page['items'])
+            if not page.get('newer'):
+                break
+        self.assertEqual(seen, list(range(400)))
+        with open(p, 'ab') as out:
+            out.write(b'{"content":[{"type":"text","text":"last"}]}}\n')
+        self.assertEqual([i['text'] for i in self.read(after=cursor, follow=True)['items']], ['last'])
+        self.assertTrue(self.read(after=cursor - 1, follow=True)['reset'])
+
     def test_an_answer_stays_small_and_never_holds_half_a_record(self):
         sb = self.sb
         blocks = [{'type': 'text', 'text': f'part {n} ' + 'z' * 20_000} for n in range(4)]
@@ -290,6 +322,23 @@ class TranscriptTest(RpcBase):
         r = self.read()
         self.assertEqual([i['text'] for i in r['items']], ['last'])
         self.assertEqual([i['text'] for i in self.read(before=r['start'])['items']], ['first'])
+
+    def test_older_crosses_multiple_empty_scan_windows(self):
+        from unittest.mock import patch
+        with patch.object(self.sb, 'CHAT_SCAN', self.sb.CHAT_WINDOW):
+            noise = [{'type': 'file-history-snapshot', 'data': 'n' * 5000}] * (self.sb.CHAT_WINDOW * 8 // 5000)
+            self.write([assistant('2026-10-01T00:00:01Z', 'first')] + noise + [user('2026-10-01T00:00:02Z', 'last')])
+            r = self.read()
+            empty = 0
+            while r['more']:
+                before = r['start']
+                r = self.read(before=before)
+                self.assertLess(r['start'], before)
+                if r['items']:
+                    break
+                empty += 1
+            self.assertGreater(empty, 0)
+            self.assertEqual(r['items'][0]['text'], 'first')
 
     def test_a_first_look_has_what_the_person_asked(self):
         # one long file read after the only message: what Claude Code writes down with it fills a window by itself

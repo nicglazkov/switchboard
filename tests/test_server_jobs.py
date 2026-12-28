@@ -998,8 +998,20 @@ class WaitRestartTest(unittest.TestCase):
         for kw in ({'wait_from': None}, {'cancel': True}, {'started': True}):
             app = self.restart(('idle',), jobs=self.waiting_on_disk(**kw))
             self.assertEqual(self.wait(app, self.WAIT, ('error',))['state'], 'error', kw)
-            time.sleep(0.05)
+            if not kw.get('cancel'):
+                until(lambda: bool(self.pushes), 'the failure notification')
+            time.sleep(0.05)  # retain the observation window for duplicate notifications
             self.assertEqual((self.sent(), len(self.pushes)), (0, 0 if kw.get('cancel') else 1), kw)
+
+    def test_unsaved_cancel_is_not_confirmed(self):
+        app, jid = self.before()
+        until(lambda: app.jobs[jid].get('step') == 'waiting', 'the wait')
+        try:
+            with mock.patch.object(app, '_jobs_save', return_value=False), self.assertRaises(server.HttpError):
+                app.post('/api/job/cancel', {'job': jid})
+            self.assertFalse(app.jobs[jid].get('cancel'))
+        finally:
+            app.post('/api/job/cancel', {'job': jid})
 
     def test_a_cancel_and_a_now_are_on_disk_before_they_are_answered(self):
         app, jid = self.before()

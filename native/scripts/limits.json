@@ -1,0 +1,67 @@
+{
+  "synthetic": {
+    "server_start_ms": 5000.0,
+    "soak_rss_growth_mb": 64,
+    "soak_files_growth": 200,
+    "soak_child_growth": 0,
+    "server_300_disk_mb": 128.0,
+    "server_rest_rss_mb": 95.0,
+    "server_rest_cpu_pct": 3.0,
+    "server_rest_sessions_ms": 40.0,
+    "server_300_rss_mb": 115.0,
+    "server_300_cpu_pct": 5.0,
+    "server_300_sessions_ms": 85.0,
+    "helper_rest_rss_mb": 70.0,
+    "helper_rest_cpu_pct": 3.0,
+    "helper_rest_list_ms": 60.0,
+    "helper_300_rss_mb": 85.0,
+    "helper_300_list_ms": 140.0,
+    "node_rest_rss_mb": 60.0,
+    "node_rest_cpu_pct": 2.0,
+    "node_rest_status_ms": 25.0
+  },
+  "systems": {
+    "linux": {
+      "download_mib": 512,
+      "expanded_mib": 1536,
+      "synthetic": {},
+      "live": {
+        "rss_mib": 1024,
+        "cpu_pct": 15,
+        "files": 4096,
+        "threads": 256,
+        "children": 64,
+        "disk_mib": 4096,
+        "processes": 64
+      }
+    },
+    "mac": {
+      "download_mib": 512,
+      "expanded_mib": 1536,
+      "synthetic": {},
+      "live": {
+        "rss_mib": 1024,
+        "cpu_pct": 15,
+        "files": 4096,
+        "threads": 256,
+        "children": 64,
+        "disk_mib": 4096,
+        "processes": 64
+      }
+    },
+    "windows": {
+      "download_mib": 512,
+      "expanded_mib": 1536,
+      "synthetic": {},
+      "live": {
+        "rss_mib": 1024,
+        "cpu_pct": 15,
+        "files": 8192,
+        "threads": 256,
+        "children": 64,
+        "disk_mib": 4096,
+        "processes": 64
+      }
+    }
+  }
+}

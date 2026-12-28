@@ -162,11 +162,16 @@ class Direct:
             self.since = float(self.clock())
             self._write(force=status == durable.BROKEN)
 
-    def _write(self, force=False):
-        seen = dict(self.seen)
+    def _write(self, force=False, since=None, seen=None, locked=True):
+        if seen is None:
+            since, seen = self.since, dict(self.seen)
         try:
-            self.mem.save({'since': self.since, 'seen': seen}, force=force)
-            self._saved = seen
+            self.mem.save({'since': since, 'seen': seen}, force=force)
+            if locked:
+                self._saved = seen
+            else:
+                with self._lock:
+                    self._saved = seen
         except OSError:
             pass  # still right in memory, and the next change tries again
 
@@ -206,8 +211,9 @@ class Direct:
         with self._disk:  # not under _lock: once the store is loaded, only this writes it
             with self._lock:
                 due = self.mem.open() and self.seen != self._saved
+                since, seen = (self.since, dict(self.seen)) if due else (None, None)
             if due:
-                self._write()
+                self._write(since=since, seen=seen, locked=False)
 
     def view(self):
         with self._lock:

@@ -207,7 +207,8 @@ impl TermTab {
         let home = self.focus.clone();
         let (source, view, hay) = (self.find_source(cx), view(&self.term), self.finding.hay.clone());
         self.find.update(cx, |b, cx| {
-            (b.hidden, b.theme, b.home, b.cut) = (false, Some(theme), Some(home), false);
+            b.set_hidden(false, cx);
+            (b.theme, b.home, b.cut) = (Some(theme), Some(home), false);
             b.source(source, cx);
             if wrote {
                 b.wrote();

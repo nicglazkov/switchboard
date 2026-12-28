@@ -1,15 +1,20 @@
 # Platform support
 
-This table describes the source tree after 0.9.41. It does not promise a download or a release date.
+This table describes the 0.9.43 source tree. It does not promise a download or a release date.
 See [The apps](apps.md) for availability. Phone clients control chats running on computers.
 
 **Done** means the main action is implemented. **Partial** means controls or coverage differ.
 **Planned** means the client lacks the feature today and has no promised delivery date.
 **N/A** means the named system facility does not apply. **Code** records source review only.
 Use **Tried** only with a platform, build and result in the notes.
+Include all five platforms in the pull request's Platform support section for code changes, even without a feature label. Say which apps stay the same.
 
 | Feature | Mac | Windows | Linux | iPhone | Android | Check | Scope |
 |---|---|---|---|---|---|---|---|
+| Chat and Terminal switch | Done | Done | Done | N/A | N/A | Code | Desktop Claude Code and Codex tabs require both controls. Phone apps use separate views. |
+| Independent folder checks | Partial | Partial | Partial | Planned | Planned | Code | Run enabled Git checks from Review & pictures. No automatic test run. |
+| Review imported pictures | Done | Done | Done | Done | Planned | Code | Import PNG files. Desktop compares side by side. |
+| Quick chat | Done | Done | Done | Partial | Planned | Code | Press Command or Control with Shift and J on desktop. On iPhone use Command with Shift and J. Choose a computer for files and send them in More options. The retired web app is outside this table. |
 | Board by state | Done | Done | Done | Partial | Partial | Code | Phones group chats in a list. |
 | Chat states | Done | Done | Done | Done | Partial | Code | Android shows fewer agent details. |
 | Chats sent by agents | Done | Done | Done | Done | Done | Code | Expand a group to see its chats. |
@@ -26,8 +31,10 @@ Use **Tried** only with a platform, build and result in the notes.
 | Stop and dismiss | Done | Done | Done | Done | Done | Code | Actions depend on the chat state. |
 | Rename a chat | Done | Done | Done | Done | Planned | Code | Names are saved on the server. |
 | Link related chats | Done | Done | Done | Done | Planned | Code | Threads keep earlier chats together. |
+| [Second opinion](features/review-and-pictures.md) | Partial | Partial | Partial | Partial | Planned | Code | One summary review on the same computer. |
+| [Show me](features/review-and-pictures.md) | Partial | Partial | Partial | Partial | Planned | Code | Compare still PNG files exported by the project. |
 | Send messages | Done | Done | Done | Done | Done | Code | The computer running the chat must be reachable. |
-| Composer shortcuts | Partial | Partial | Partial | Partial | Partial | Code | File mentions and model choices vary by agent. |
+| Composer shortcuts | Partial | Partial | Partial | Done | Partial | Code | Claude Code and Codex slash commands, file mentions, and mode controls on iPhone. |
 | Attach files | Done | Done | Done | Done | Done | Code | File pickers vary by system. |
 | Question cards | Done | Done | Done | Done | Partial | Code | Some questions still need the terminal. |
 | Permissions and plans | Done | Done | Done | Done | Partial | Code | Requires a matching prompt. |
@@ -48,9 +55,10 @@ Use **Tried** only with a platform, build and result in the notes.
 | Library secrets | Done | Partial | Partial | Done | Planned | Code | Windows and Linux may show a command to run. |
 | Attach a tool | Done | Done | Done | Done | Planned | Code | Availability depends on the chat. |
 | Server notes | Done | Done | Done | Partial | Planned | Code | Phone screens show fewer details. |
-| Shared agent context | Done | Done | Done | Done | Planned | Code | On iPhone open Settings, then Chats and server. |
-| Context window settings | Done | Done | Done | Done | Planned | Code | On iPhone open Settings, then Chats and server. |
-| Idle cleanup | Partial | Partial | Partial | Partial | Partial | Code | On iPhone set idle and leftover command waits in Chats and server. |
+| Shared agent context | Done | Done | Done | Done | Planned | Code | On iPhone open Settings, then Chats and home computer. |
+| Shared files | Done | Done | Done | Done | Planned | Code | Compare instruction files, keep local copies, review batches, and restore backups. |
+| Context window settings | Done | Done | Done | Done | Planned | Code | On iPhone open Settings, then Chats and home computer. |
+| Idle cleanup | Partial | Partial | Partial | Partial | Partial | Code | On iPhone set idle and leftover command waits in Chats and home computer. |
 | Notifications | Partial | Partial | Partial | Done | Planned | Code | Desktop needs a running app. iPhone needs push setup. |
 | Alert choices | Partial | Partial | Partial | Done | Planned | Code | iPhone offers separate switches. |
 | Widgets | Planned | Planned | Planned | Done | Planned | Code | The widget extension ships with the iPhone app. |
@@ -60,12 +68,12 @@ Use **Tried** only with a platform, build and result in the notes.
 | Find or host a server | Done | Done | Done | Partial | Partial | Code | Phones connect to a home computer. |
 | Remove paired devices | Done | Done | Done | Done | Planned | Code | Managed through the home computer. |
 | Add a computer | Done | Done | Done | Done | Done | Code | Requires a reachable helper. |
-| Computer settings | Done | Done | Done | Partial | Planned | Code | Phone setup options are limited. |
+| Computer settings | Done | Done | Done | Done | Planned | Code | Folder, roaming, kind, rename, keep awake, agent questions, editable capabilities, reorder and remove. |
 | Connect away from home | Done | Done | Done | Done | Done | Code | Pair devices first. |
 | Change home computer | Partial | Partial | Partial | Planned | Planned | Code | Setup and recovery still require desktop steps. |
-| Server settings and updates | Done | Done | Done | Partial | Partial | Code | iPhone can check and install an offered server update. Use desktop for maintenance. |
+| Server settings and updates | Done | Done | Done | Done | Partial | Code | iPhone shows server status, restart, logs, details copy, model notes updates and server updates. |
 | Appearance and text size | Done | Done | Done | Done | Partial | Code | Android has fewer themes. |
-| Chrome integration | Done | Done | Done | Partial | Planned | Code | Claude Code and the Codex bridge use Claude in Chrome. |
+| Chrome integration | Done | Done | Done | Done | Planned | Code | iPhone shows Chrome status across computers, sets the default Chrome computer and picks per chat. |
 | Computer use settings | Done | Done | Done | Planned | Planned | Code | Depends on the agent and operating system. |
 | App updates | Done | Partial | Done | Planned | Planned | Code | Windows uses an installer. Phone distribution is separate. |
 | Codex details | Done | Done | Done | Done | Partial | Code | The available controls differ from Claude Code. |
@@ -77,7 +85,7 @@ Use **Tried** only with a platform, build and result in the notes.
 | Command palette and menus | Done | Done | Done | Partial | Partial | Code | Phones offer contextual menus. |
 | Sub-chat trees | Done | Done | Done | Done | Partial | Code | Android has fewer management controls. |
 | Schedule a chat | Done | Done | Done | Done | Planned | Code | The server holds the start request. |
-| Projects | Done | Done | Done | Done | Planned | Code | Group related folders across computers. |
+| Projects | Done | Done | Done | Done | Planned | Code | Group folders across computers, set preferred Auto copy, split folders and compare notes. |
 | Master jobs | Done | Done | Done | Done | Planned | Code | Review progress and waiting workers. |
 | Connections | Done | Done | Done | Done | Planned | Code | Inspect the route to a paired computer. |
 | Change model and effort | Done | Done | Done | Done | Planned | Code | Only supported choices are offered. |

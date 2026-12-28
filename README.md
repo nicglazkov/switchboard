@@ -23,12 +23,16 @@ terminals and start new ones. [Compare platform support](docs/platforms.md).
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/board-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/board-light.png">
-  <img alt="The Switchboard board: chats from three computers sorted into Needs you, Working, Warm now, Gone cold and Quiet" src="docs/screenshots/board-light.png" width="900">
+  <img alt="The Switchboard board: chats from three computers sorted into Needs you, Working, Warm, Cold and Quiet" src="docs/screenshots/board-light.png" width="900">
 </picture>
 
 </div>
 
-It runs on your own computers. There is no account and no cloud service.
+Switchboard runs on your computers. You don’t need a Switchboard account.
+
+In **Accounts**, choose the computer where the chat will run. Install the agent there and sign in with that provider. A sign-in on another computer doesn’t carry over. If you have several accounts, check the account and folder in **New chat** before starting.
+
+Claude Code and Codex can switch between Chat and Terminal when the helper supports both. Antigravity, OpenCode and GitHub Copilot open as chats without a terminal. Available models and controls depend on the agent and computer. See [platform support](docs/platforms.md) for exceptions.
 
 ## What it runs on
 
@@ -51,8 +55,7 @@ The installers bring their own Python. Where that build doesn't run, the compute
 One computer can be all three. The chats stay where they are: a chat on your desktop still runs on your desktop,
 with its files and tools.
 
-The board has a row for each computer and sorts each chat into **Needs you**, **Working**, **Warm now**, **Gone
-cold** or **Quiet**. From it you can:
+The board has a row for each computer and sorts each chat into **Needs you**, **Working**, **Warm**, **Cold** or **Quiet**. From it you can:
 
 - Answer a chat's question from its card.
 - Open a chat's terminal in a tab, a window or a floating sheet.

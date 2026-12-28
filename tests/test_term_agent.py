@@ -1,5 +1,11 @@
 import io, json, os, sys, tempfile, unittest
 from unittest import mock
+from pathlib import Path
+
+_PRIVATE = ('agent/sb.py',)
+if not all((Path(__file__).resolve().parents[1] / path).is_file() for path in _PRIVATE):
+    raise unittest.SkipTest('Private files are missing from this export.')
+
 from tests.helpers import fresh_sb
 
 
@@ -9,6 +15,29 @@ class TermModeTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.sb = fresh_sb(self.tmp)
+
+    @unittest.skipIf(os.name == 'nt', 'Windows uses the console')
+    def test_closed_while_starting_and_reaped_after_kill(self):
+        import signal
+        proc = mock.Mock(pid=42)
+        expired = self.sb.subprocess.TimeoutExpired('attach', 1)
+        proc.wait.side_effect = [expired, -9]
+
+        def start(*args, **kwargs):
+            signal.getsignal(signal.SIGHUP)(signal.SIGHUP, None)
+            return proc
+
+        watch = self.sb.attach_watch
+        with mock.patch.object(self.sb, 'GONE_S', 0), mock.patch.object(self.sb, 'IS_WIN', False), \
+                mock.patch.object(self.sb, '_claude_exe', return_value='/x/claude'), \
+                mock.patch.object(self.sb.os, 'chdir'), mock.patch.object(self.sb, 'attach_watch', lambda *a, **kw: watch(*a, popen=start, children=self.fail, **kw)):
+            self.assertEqual(self.sb.run_term('term c03ef0d9', isatty=lambda: True), 137)
+        proc.send_signal.assert_called_once_with(signal.SIGHUP)
+        proc.kill.assert_called_once_with()
+        proc.wait.side_effect = [expired, expired, -9]
+        with mock.patch.object(self.sb.os, 'kill'):
+            self.sb.attach_watch(['attach'], {}, popen=lambda *a, **k: proc, children=lambda pid: [43])
+        proc.wait.assert_called_with()
 
     def test_what_counts_as_a_terminal_request(self):
         tr = self.sb.term_request

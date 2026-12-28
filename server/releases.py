@@ -28,6 +28,8 @@ def page(r, version=None):
 
 
 def asset(r, version, name):
+    if not isinstance(version, str) or not FILE_RE.fullmatch(version) or not FILE_RE.fullmatch(name):
+        raise ValueError('bad release version or filename')
     return f'https://github.com/{r}/releases/download/v{version}/{name}'
 
 
@@ -54,8 +56,18 @@ def context():
     return _CTX
 
 
+class _SecureRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.lower().startswith('https://'):
+            fp.close()
+            raise OSError('The release redirected to an insecure address.')
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _open(req, timeout, opener):
-    return opener(req, timeout=timeout) if opener else urllib.request.urlopen(req, timeout=timeout, context=context())
+    if not opener:
+        opener = urllib.request.build_opener(_SecureRedirect(), urllib.request.HTTPSHandler(context=context())).open
+    return opener(req, timeout=timeout)
 
 
 def _get(url, limit, opener):
@@ -72,10 +84,10 @@ def latest(r, opener=None):
     if not isinstance(d, dict) or not isinstance(d.get('version'), str) or not isinstance(d.get('files'), dict):
         raise ValueError('the newest release has no list of builds')
     try:
-        sig = _get(f'https://github.com/{r}/releases/latest/download/latest.json.sig', 1000, opener).decode('ascii').strip()
-    except OSError:
+        sig = _get(asset(r, d['version'], 'latest.json.sig'), 1000, opener).decode('ascii').strip()
+    except (OSError, UnicodeDecodeError):
         sig = None
-    names = {f.get('file') for f in d['files'].values() if isinstance(f, dict)}
+    names = {f.get('file') for f in d['files'].values() if isinstance(f, dict) and isinstance(f.get('file'), str)}
     return {'manifest': text, 'sig': sig or None, 'version': d['version'],
             'files': sorted(n for n in names if isinstance(n, str) and FILE_RE.fullmatch(n))}
 

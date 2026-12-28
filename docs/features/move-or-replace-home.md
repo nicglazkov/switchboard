@@ -323,3 +323,12 @@ computer itself.
 
 Switchboard can't tell a wrong recovery code from a damaged file, so the message names both. Check the code first,
 one group at a time. A restore that fails changes nothing.
+
+## Check a move before relying on it
+
+Use disposable homes and sample chats. Keep a local record of the date, platform, app and helper versions, elapsed time and outcome for each step. Leave names, addresses and codes out of shared results.
+
+1. Pair a phone before moving. Keep a chat open on each computer. Move home, reconnect without pairing again and compare the displayed home name with the new name. Check that both chats still open. Move back and repeat. A saved name can be out of date.
+2. Restore a backup to a clean installation. Time from starting the restore to opening a chat from the old board. Keep the previous host offline while its replacement runs.
+3. Switch between two distinct homes on the same phone, including two with the same display name. Check chats, drafts and pending messages stay on their own board.
+4. With a terminal open on each phone platform and desktop, make home unreachable and bring it back. Check the connection notice and verify that no uncertain send repeats. Block a test device, confirm it loses access, then unblock it and check access again.

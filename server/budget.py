@@ -368,12 +368,12 @@ class Budget:
         return self.view()
 
     # ---- status
-    def status(self, now=None):
+    def status(self, now=None, settings=None):
         now = self.app.clock() if now is None else now
         f = self.app.fleet
         other = self.account != ACCOUNT_DEFAULT
         lim = (f.limits(now, account=self.account) if other else f.limits(now)) if hasattr(f, 'limits') else {}
-        s = self.settings()
+        s = self.settings() if settings is None else settings
         lim = self._keep(s, lim, now)
         week, reset = lim.get('seven_day'), lim.get('seven_day_reset')
         h = f.history_for(self.account) if other and hasattr(f, 'history_for') else getattr(f, 'history', None)
@@ -451,12 +451,14 @@ class Budget:
 
     def view(self):
         now = self.app.clock()
-        return {'ok': True, 'settings': self.settings_view(now), 'status': self.status(now),
+        settings = self.settings_view(now)
+        return {'ok': True, 'settings': settings, 'status': self.status(now, settings),
                 'events': list(reversed(_jload(self.events_path, [])))[:10]}
 
     def decorate(self, snap):
         now = self.app.clock()
-        snap['budget'] = {'settings': self.settings_view(now), 'status': self.status(now)}
+        settings = self.settings_view(now)
+        snap['budget'] = {'settings': settings, 'status': self.status(now, settings)}
 
     # ---- the hard limit: stop busy background chats once, the first time a day it is crossed
     def _state(self):
@@ -477,7 +479,7 @@ class Budget:
             rows.append(e)
             try:
                 _jsave(self.events_path, rows[-EVENTS_KEEP:])
-            except durable.Broken as err:  # a line less in the list never stops what it is about
+            except (durable.Broken, OSError) as err:  # a line less in the list never stops what it is about
                 log(f'budget event not kept: {err}')
 
     def after_poll(self):
@@ -503,7 +505,7 @@ class Budget:
             state['hard_day'] = self.hard = st['day']
             try:
                 _jsave(self.state_path, state)
-            except durable.Broken as e:  # the limit holds all the same
+            except (durable.Broken, OSError) as e:  # the limit holds all the same
                 log(f'budget: {e}')
         stopped, failed = self.stop_all()
         n = len(stopped)

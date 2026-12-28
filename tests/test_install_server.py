@@ -24,6 +24,8 @@ socket.getfqdn = lambda *a: ""  # (http.server looks up a name before it listens
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         body = VERSION.encode()
+        if self.path == '/api/summary':
+            body = b'{"sessions": 0, "running": 0, "cold": 0, "online": 0, "machines": 0}'
         self.send_response(200)
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
@@ -201,6 +203,50 @@ class Scripts(unittest.TestCase):
 
     def installed_version(self):
         return (self.share / 'app' / 'VERSION').read_text().split()[0]
+
+
+class StartupWait(unittest.TestCase):
+    def test_only_a_summary_counts_as_installed(self):
+        from unittest import mock
+        import io
+        script = (INSTALL / 'install-server.sh').read_text(encoding='utf-8')
+        probe = script.split("answers() {", 1)[1].split(" -c '", 1)[1].split("\n'", 1)[0]
+        data = dict(sessions=0, running=0, cold=0, online=0, machines=0)
+        with mock.patch.object(sys, 'argv', ['probe', 'http://localhost/api/summary']), \
+                mock.patch.object(urllib.request, 'build_opener') as opener:
+            for body in ({}, {'sessions': 1}, data):
+                opener.return_value.open.return_value = io.BytesIO(json.dumps(body).encode())
+                if body == data:
+                    exec(probe, {})
+                else:
+                    with self.assertRaises(SystemExit):
+                        exec(probe, {})
+
+
+    def test_last_interval_counts_before_rollback(self):
+        # Exercise the installer's actual wait with a fake clock and no listener.
+        script = (INSTALL / 'install-server.sh').read_text(encoding='utf-8')
+        start = script.index('wait_for_answer() {')
+        wait = script[start:script.index('\n}', start) + 2]
+        result = subprocess.run(['bash', '-c', wait + '''
+ANSWER_WAIT=3
+calls=0
+answers() { SECONDS=$((SECONDS + 2)); calls=$((calls + 1)); return 1; }
+sleep() { :; }
+wait_for_answer
+echo "$? $calls"
+'''], text=True, capture_output=True, check=True)
+        self.assertEqual(result.stdout.strip(), '1 2', result.stderr)
+        for ready, code, elapsed in [(0, 0, 0), (1, 0, 1), (2, 1, 1)]:
+            result = subprocess.run(['bash', '-c', wait + '''
+ANSWER_WAIT=1
+now=0
+answers() { [ "$now" -ge "$ready" ]; }
+sleep() { now=$((now + $1)); }
+wait_for_answer
+echo "$? $now"
+'''], env=dict(os.environ, ready=str(ready)), text=True, capture_output=True, check=True)
+            self.assertEqual(result.stdout.strip(), f'{code} {elapsed}', result.stderr)
 
 
 class PortLease(unittest.TestCase):
@@ -520,6 +566,18 @@ while not pathlib.Path({str(flag_go)!r}).exists() and time.time() < end:
 
 
 class ServerUpdate(Installs):
+    def test_downloads_discard_a_killed_copy_before_hashing(self):
+        stage = self.share / 'downloads/node.new'
+        stage.mkdir(parents=True)
+        (stage / 'SHA256SUMS').write_text('partial')
+        (stage / 'stale').write_text('partial')
+        code, out = self.install('1.0.0', '--no-hub')
+        self.assertEqual(code, 0, out)
+        live = stage.with_name('node')
+        self.assertFalse((live / 'stale').exists())
+        self.assertNotIn('SHA256SUMS', (live / 'SHA256SUMS').read_text())
+
+
     def test_an_update_that_does_not_start_puts_the_old_server_back(self):
         code, out = self.install('1.0.0', '--hub-binary', self.hub('A'))
         self.assertEqual(code, 0, out)
@@ -1226,6 +1284,19 @@ class Command(Scripts):
         (self.share / 'downloads').mkdir()
         (self.share / 'run').mkdir()
 
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux procfs')
+    def test_stale_pid_without_ps(self):
+        self.lay_out()
+        self.shim('ps', '#!/bin/sh\nexit 1\n')
+        with subprocess.Popen(['sleep', '60']) as other:
+            try:
+                (self.share / 'run/server.pid').write_text(str(other.pid))
+                code, out = self.run_script(INSTALL / 'switchboard', 'stop')
+                self.assertEqual(code, 0, out)
+                self.assertIsNone(other.poll())
+            finally:
+                other.kill()
+
     def test_a_pid_file_that_now_names_another_program_is_not_believed(self):
         self.lay_out()
         other = subprocess.Popen(['sleep', '300'])
@@ -1467,7 +1538,10 @@ class ServiceFiles(Scripts):
             for name, text in (('uname', UNAME % 'Darwin'), ('launchctl', LOGGED), ('systemctl', LOGGED)):
                 self.shim(name, text)
             code, out = self.run_script(self.kit(version), '--yes', '--no-setup', '--plain', '--no-hub', *args,
-                                        SWITCHBOARD_INSTALL_WAIT='1')
+                                        SWITCHBOARD_INSTALL_WAIT='1' if '--service' in args else '20')
+            # The login managers are fakes. Plain mode starts a real test server.
+            if '--service' not in args:
+                self.assertEqual(code, 0, out)
             return out
         agents = self.home / 'Library/LaunchAgents'
         out = go('1.0.0', '--service')  # (launchctl is a stand-in, so nothing answers and the script stops there)
@@ -1490,8 +1564,13 @@ class ServiceFiles(Scripts):
             def go(version, *args):
                 for name, text in (('uname', UNAME % system), ('launchctl', LOGGED), ('systemctl', LOGGED)):
                     self.shim(name, text)
-                return self.run_script(self.kit(f'{version}-{system}'), '--yes', '--no-setup', '--plain', '--hub-binary',
-                                       str(self.shim('hub-A', HUB % 'A')), *args, SWITCHBOARD_INSTALL_WAIT='1')[1]
+                # Allow the plain server to answer before testing the saved address.
+                code, out = self.run_script(self.kit(f'{version}-{system}'), '--yes', '--no-setup', '--plain', '--hub-binary',
+                                            str(self.shim('hub-A', HUB % 'A')), *args,
+                                            SWITCHBOARD_INSTALL_WAIT='20' if '--no-service' in args else '1')
+                if '--no-service' in args:
+                    self.assertEqual(code, 0, out)
+                return out
             unit, env = self.home / where, self.share / 'env'
             go('1.0.0', '--service')
             self.assertIn(f'0.0.0.0:{port}', unit.read_text())

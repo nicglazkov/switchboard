@@ -25,9 +25,11 @@ rsync -a --delete --exclude __pycache__ ../scripts/install $H:$REMOTE/kit/script
 # its pinned SHA-256. Without it the installer uses the computer's own Python, or downloads the pinned build itself.
 if [ "${SB_KIT_PYTHON:-0}" = 1 ]; then
   PYTMP=$(mktemp -d)
+  trap 'rm -rf "${PYTMP:?}"' EXIT
   bash ../scripts/install/fetch-python.sh "$PYTMP" mac-arm64 mac-x86_64
   rsync -a --delete "$PYTMP/" $H:$REMOTE/kit/python/
   rm -rf "$PYTMP"
+  trap - EXIT
 else
   ssh -q $H "rm -rf $REMOTE/kit/python"
 fi

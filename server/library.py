@@ -110,8 +110,11 @@ def _gunzip_capped(data):
     """The tar inside a bundle, refused once it passes the unpacked cap. tarfile reads a PAX or long-name header
     whole before any file size is counted, so a few hundred KB of gzip could otherwise ask for gigabytes."""
     cap = BUNDLE_UNPACKED_MAX + BUNDLE_FILES_MAX * 2048 + 1024 * 1024
-    out, size, rest = [], 0, bytes(data)
+    out, size, rest, members = [], 0, bytes(data), 0
     while rest:
+        members += 1
+        if members > 64:
+            raise ValueError('Too many gzip members in the bundle.')
         d = zlib.decompressobj(16 + zlib.MAX_WBITS)
         chunk = d.decompress(rest, cap - size + 1)
         size += len(chunk)
@@ -345,9 +348,11 @@ class Library:
 
     def _push_all(self, tool):
         """Every machine that has the tool gets its latest version; one that is offline gets it when it is back."""
-        for m in self._connected(tool):
+        with self.lock:
+            connected = self._connected(tool)
+        for m in connected:
             if (self.app.fleet.state.get(m) or {}).get('online') and self.has_feature(m):
-                self.background(lambda m=m: self._try(self.push, m, tool))
+                self.background(lambda m=m: self._try(self._update_connected, m, tool))
 
     def _try(self, fn, *a):
         try:
@@ -375,7 +380,7 @@ class Library:
             raise self._err(500, "That tool's files are missing on the server. Publish it again.")
         sha, step = hashlib.sha256(data).hexdigest(), self._step(name)
         with self.lock:
-            lk = self.push_locks.setdefault((name, tool), threading.Lock())
+            lk = self.push_locks.setdefault((name, tool), threading.RLock())
         try:
             with lk:
                 for off in range(0, len(data), step):
@@ -433,13 +438,30 @@ class Library:
                 self._try(self._drop, name, tool)
         for tool in want:
             if ((st.get('tools') or {}).get(tool) or {}).get('installed') != latest[tool]:
-                self._try(self.push, name, tool, False)
+                self._try(self._update_connected, name, tool, False)
+
+    def _update_connected(self, name, tool, refresh=True):
+        # A queued publish can outlive a disconnect. Pick the version only
+        # after earlier transfers and removals have finished.
+        with self.lock:
+            gate = self.push_locks.setdefault((name, tool), threading.RLock())
+        with gate:
+            with self.lock:
+                if tool not in (self.d['machines'].get(name) or []):
+                    return
+            self.push(name, tool, refresh)
 
     def _drop(self, name, tool):
-        self.app._call(name, {'verb': 'library_drop', 'tool': tool}, timeout=60)
         with self.lock:
-            ((self.states.get(name) or {}).get('tools') or {}).pop(tool, None)
-        self._dropped(name, tool)
+            gate = self.push_locks.setdefault((name, tool), threading.RLock())
+        with gate:
+            with self.lock:
+                if tool in (self.d['machines'].get(name) or []):
+                    return
+            self.app._call(name, {'verb': 'library_drop', 'tool': tool}, timeout=60)
+            with self.lock:
+                ((self.states.get(name) or {}).get('tools') or {}).pop(tool, None)
+            self._dropped(name, tool)
 
     def _to_drop(self, name, tool):  # caller holds lock, inside _change
         if tool not in self.d['drops'].setdefault(name, []):
@@ -553,8 +575,11 @@ class Library:
             if fresh:
                 continue
             try:
-                self.push(name, tool, refresh=False)
-                self._connect_record(name, tool)
+                with self.lock:
+                    gate = self.push_locks.setdefault((name, tool), threading.RLock())
+                with gate:
+                    self.push(name, tool, refresh=False)
+                    self._connect_record(name, tool)
             except (self.HttpError, OSError) as e:  # the chat still starts; the agent names what it could not find
                 log(f'library: {tool} to {name} before a start: {e}')
         out = dict(req, tools=list(tools), tools_meta=self.tools_meta(tools))
@@ -565,6 +590,8 @@ class Library:
     def _connect_record(self, name, tool):
         with self.lock:
             self.mem.need()
+            if tool not in self.d['tools']:
+                raise self._err(409, 'This tool was deleted while it was being sent.')
             drop = tool in (self.d['drops'].get(name) or [])
             if drop or tool not in self.d['machines'].get(name, []):
                 with self._change():
@@ -733,8 +760,11 @@ class Library:
             raise self._err(400, 'on must be true or false')
         if on:
             self._ready(name)
-            v = self.push(name, tool)
-            self._connect_record(name, tool)
+            with self.lock:
+                gate = self.push_locks.setdefault((name, tool), threading.RLock())
+            with gate:
+                v = self.push(name, tool)
+                self._connect_record(name, tool)
             self.app.bump()
             return {'ok': True, 'tool': tool, 'machine': name, 'connected': True, 'installed': v}
         with self.lock:
@@ -824,7 +854,7 @@ class Library:
                         ts.remove(tool)
             for k in [k for k, e in self.errors.items() if k[1] == tool]:
                 del self.errors[k]
-        shutil.rmtree(self.root / tool, ignore_errors=True)
+            shutil.rmtree(self.root / tool, ignore_errors=True)
         for m in had:
             if (self.app.fleet.state.get(m) or {}).get('online') and self.has_feature(m):
                 self.background(lambda m=m: self._try(self._drop, m, tool))
@@ -838,6 +868,8 @@ class Library:
         if not isinstance(sid, str) or not SID_RE.fullmatch(sid):
             raise self._err(400, 'bad session id')
         tools = self.check_tools(body.get('tools'))
+        if tools == 'auto':
+            raise self._err(400, 'tools must be a list of tool names')
         if tools and not self.has_feature(name):
             raise self._err(409, f'Update Switchboard on {self._label(name)} to use tools from the library.')
         with self.lock:

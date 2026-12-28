@@ -23,7 +23,12 @@ pub enum Closed {
     Error(String),
 }
 
+fn current_request(sent: u64, latest: u64, home: &str, current: &str) -> bool {
+    sent == latest && home == current
+}
+
 pub struct Nav {
+    places_seq: u64,
     app: Entity<AppState>,
     pub machine: String,
     /// The sidebar, by machine (kept so going back to a machine paints at once).
@@ -44,6 +49,7 @@ impl Nav {
             app,
             machine: String::new(),
             places: HashMap::new(),
+            places_seq: 0,
             folder,
             listing: None,
             error: None,
@@ -97,12 +103,17 @@ impl Nav {
             self.folder.clear();
         }
         self.listing = None;
+        self.loading = false;
+        self.error = None;
         self.privacy_opened = None;
         self.load_places(cx);
         self.load(cx);
     }
 
     pub fn load_places(&mut self, cx: &mut Context<Self>) {
+        self.places_seq += 1;
+        let seq = self.places_seq;
+        let home = self.app.read(cx).chat_home();
         if self.machine.is_empty() {
             return;
         }
@@ -111,6 +122,9 @@ impl Nav {
             let m2 = m.clone();
             let res = cx.background_executor().spawn(async move { core.places(&m2) }).await;
             let _ = this.update(cx, |n, cx| {
+                if !current_request(seq, n.places_seq, &home, &n.app.read(cx).chat_home()) {
+                    return;
+                }
                 // A server too old for places: the Claude folder is the only place, as before.
                 let res = match res {
                     Ok(p) => Ok(p),
@@ -157,10 +171,12 @@ impl Nav {
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
+        self.seq += 1;
         if self.machine.is_empty() {
+            cx.notify();
             return;
         }
-        self.seq += 1;
+        let home = self.app.read(cx).chat_home();
         let seq = self.seq;
         self.loading = true;
         self.error = None;
@@ -173,6 +189,12 @@ impl Nav {
                     return;
                 }
                 n.loading = false;
+                if home != n.app.read(cx).chat_home() {
+                    n.listing = None;
+                    n.places.clear();
+                    cx.notify();
+                    return;
+                }
                 match res {
                     Ok(r) => n.listing = Some(r),
                     Err(e) => {
@@ -219,9 +241,14 @@ impl Nav {
     pub fn open_privacy(&mut self, cx: &mut Context<Self>) {
         let (core, m, f) = (self.app.read(cx).core.clone(), self.machine.clone(), self.folder.clone());
         let label = self.machine_label(cx);
+        let home = self.app.read(cx).chat_home();
+        let seq = self.seq;
         cx.spawn(async move |this, cx| {
             let res = cx.background_executor().spawn(async move { core.privacy_settings(&m) }).await;
             let _ = this.update(cx, |n, cx| {
+                if !current_request(seq, n.seq, &home, &n.app.read(cx).chat_home()) {
+                    return;
+                }
                 match res {
                     Ok(true) => n.privacy_opened = Some(f),
                     Ok(false) => n.app.update(cx, |s, cx| {
@@ -242,4 +269,11 @@ impl Nav {
         })
         .detach();
     }
+}
+
+#[test]
+fn only_the_latest_folder_request_on_this_home_counts() {
+    assert!(current_request(2, 2, "studio", "studio"));
+    assert!(!current_request(1, 2, "studio", "studio"));
+    assert!(!current_request(2, 2, "studio", "laptop"));
 }

@@ -11,7 +11,7 @@ does not take its word for it: it reads that list and its signature itself, chec
 server was installed with (update.pub, which pack-server-kit.sh puts in the kit), and installs the kit only when its
 SHA-256 is the one in the signed list.
 """
-import hashlib, json, os, platform, re, shutil, socket, subprocess, sys, threading, time, urllib.request
+import hashlib, json, os, platform, re, shlex, shutil, socket, subprocess, sys, threading, time, urllib.request
 from pathlib import Path
 
 import winhome
@@ -305,7 +305,7 @@ def detach(argv, name, log_to=None):
         return
     env = dict(os.environ, PATH=f"{BIN}:{os.environ.get('PATH') or '/usr/bin:/bin'}")
     if mode() == 'systemd' and shutil.which('systemd-run'):
-        unit = f'{name}-{int(time.time())}'
+        unit = f'{name}-{os.urandom(8).hex()}'
         r = subprocess.run(['systemd-run', '--user', '--collect', '--quiet', f'--unit={unit}',
                             f'--setenv=PATH={env["PATH"]}', '--', *argv], capture_output=True, text=True, timeout=20)
         if r.returncode == 0:
@@ -332,7 +332,7 @@ def restart():
         detach(winhome.shell() + ['-Command', 'Start-Sleep 1; & (Join-Path $env:LOCALAPPDATA "Switchboard\\switchboard.ps1") restart'],
                'switchboard-restart')
         return {'ok': True}
-    detach(['/bin/sh', '-c', f'sleep 1; exec "{BIN / "switchboard"}" restart'], 'switchboard-restart')
+    detach(['/bin/sh', '-c', f'sleep 1; exec {shlex.quote(str(BIN / "switchboard"))} restart'], 'switchboard-restart')
     return {'ok': True}
 
 
@@ -408,7 +408,7 @@ def start_update(state, want, sha, busy_ok=False, now=None):
                     argv.append('--no-logon')
                 if not hub_installed():
                     argv.append('--no-hub')
-            elif not (BIN / 'switchboard-hub').is_file():
+            elif not any((BIN / n).is_file() for n in ('switchboard-hub', 'switchboard-hub.old')):
                 argv.append('--no-hub')
             detach(argv, 'switchboard-update', log_to=d / 'update.log')
         except BaseException as e:  # it never started: nothing is left that says an update is running

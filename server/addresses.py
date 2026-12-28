@@ -97,7 +97,10 @@ class Addresses:
             stale = self._at is None or self.clock() - self._at >= self.ttl
             if stale and not self._busy:
                 self._busy = True
-                threading.Thread(target=self._refresh_bg, name='sb-addresses', daemon=True).start()
+                try:
+                    threading.Thread(target=self._refresh_bg, name='sb-addresses', daemon=True).start()
+                except RuntimeError:
+                    self._busy = False
             return self._value if self._value is not None else {'port': self.port, 'list': []}
 
     def _refresh_bg(self):

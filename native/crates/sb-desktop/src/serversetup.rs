@@ -443,7 +443,13 @@ enum Said {
 impl BoardView {
     fn remember_setup(&self, cx: &mut Context<Self>) {
         let Some(s) = self.setup.as_ref().filter(|s| !s.shot) else { return };
-        let page = s.behind();
+        // Undo from the last page is still work in progress. Keep its
+        // remaining receipts if the app quits between two reversals.
+        let page = if s.page == Page::SoFar && s.from == Page::Done && !s.undo.is_empty() {
+            Page::Options
+        } else {
+            s.behind()
+        };
         let picks = s
             .choices
             .as_ref()
@@ -1506,7 +1512,7 @@ impl BoardView {
                 let url = h.url.clone();
                 ui::line_btn(&t, "setup-use-here", 28.)
                     .px(px(12.))
-                    .child("Connect to existing server")
+                    .child("Use this server")
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.setup = None;
                         this.use_found(&url, cx);
@@ -2232,6 +2238,24 @@ mod tests {
 
     fn page(v: &Entity<BoardView>, cx: &mut VisualTestContext) -> Option<Page> {
         v.read_with(cx, |v, _| v.setup.as_ref().map(|s| s.page))
+    }
+
+    #[gpui::test]
+    fn closing_during_final_review_preserves_remaining_undo(cx: &mut TestAppContext) {
+        let (v, _, cx) = in_setup(cx);
+        v.update(cx, |v, cx| {
+            let s = v.setup.as_mut().unwrap();
+            s.page = Page::SoFar;
+            s.from = Page::Done;
+            undo::record_switch(&mut s.undo, "ai_chat_names", "Chat names", true);
+            v.remember_setup(cx);
+            let saved = v.app.read(cx).settings.setup_progress.clone().unwrap();
+            assert_eq!(saved.page, Page::Options);
+            assert_eq!(saved.undo.len(), 1);
+            v.setup.as_mut().unwrap().undo.clear();
+            v.remember_setup(cx);
+            assert!(v.app.read(cx).settings.setup_progress.is_none());
+        });
     }
 
     #[gpui::test]

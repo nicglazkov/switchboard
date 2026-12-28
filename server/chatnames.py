@@ -64,7 +64,7 @@ def name_wrong(name):
 def name_clean(s, room=None):
     """Text made into a name: what is refused becomes a space, spaces are squeezed, and it is cut at a word (or, in a
     language without spaces, between two characters) to fit `room`."""
-    t = re.sub(f'{NAME_FLAG_RE.pattern}|{NAME_HIDDEN_RE.pattern}', lambda m: m.group(0) if len(m.group(0)) > 1 else ' ', s or '')
+    t = re.sub(f'{NAME_FLAG_RE.pattern}|{NAME_HIDDEN_RE.pattern}', lambda m: m.group(0) if 1 < len(m.group(0)) <= 16 else ' ', s or '')
     letters = [x[:16] for x in name_letters(' '.join(t.split()))]
     if room is not None and len(letters) > room:
         cut = letters[:room + 1]

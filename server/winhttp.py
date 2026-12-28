@@ -86,7 +86,8 @@ def post(url, heads, body):
         _ok(d.WinHttpSetTimeouts(s, 5000, 5000, 5000, 10000))  # to look the name up, connect, send, get an answer
         tls = u.scheme == 'https'
         c = keep(d.WinHttpConnect(s, u.hostname, u.port or (443 if tls else 80), 0))
-        r = keep(d.WinHttpOpenRequest(c, 'POST', u.path, None, None, None, 0x800000 if tls else 0))  # WINHTTP_FLAG_SECURE
+        target = (u.path or '/') + (f'?{u.query}' if u.query else '')
+        r = keep(d.WinHttpOpenRequest(c, 'POST', target, None, None, None, 0x800000 if tls else 0))  # WINHTTP_FLAG_SECURE
         _ok(_option(d, r, OFF, 1 | 2 | 4))  # no cookies, no going on to another address with our token, no sign-in
         if tls:  # Apple's server asks for a certificate of ours but doesn't need one, and Windows stops with 12044 unless told
             _ok(d.WinHttpSetOption(r, CERT, None, 0))

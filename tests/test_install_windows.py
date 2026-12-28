@@ -129,7 +129,7 @@ class Encodings(unittest.TestCase):
         inst = (INSTALL / 'install-server.ps1').read_text(encoding='utf-8')
         self.assertIn('$OurPorts = if ($NotedPort) { @($NotedPort) } elseif ($env:SWITCHBOARD_PORT) { @($env:SWITCHBOARD_PORT) } else { @() }', inst)
         self.assertIn('$d.ParentProcessId -eq $_.ProcessId', inst)
-        self.assertIn('$d.CreationDate -ge $_.CreationDate', inst)
+        self.assertIn('$d.CreationDate -gt $_.CreationDate', inst)
 
     def test_windows_login_choice_survives_update_and_tolerates_omitted_enabled(self):
         inst = (INSTALL / 'install-server.ps1').read_text(encoding='utf-8')
@@ -479,7 +479,7 @@ class Announcer(Windows):
         """With only SWITCHBOARD_BASE set (no port noted), dns-sd is matched by its server parent PID and start time."""
         kit, second = self.kit('1.0.0'), self.home / 'second-base-only'
         second.mkdir()
-        ps = [subprocess.Popen(['sleep', '600']) for _ in range(3)]
+        ps = [subprocess.Popen(['sleep', '600']) for _ in range(7)]
         for p in ps:
             self.addCleanup(lambda p=p: (p.kill(), p.wait()))
         # Match Join-Path in StopServer. On the Linux PowerShell runner a literal
@@ -495,11 +495,17 @@ class Announcer(Windows):
             {'Name': 'dns-sd.exe', 'ProcessId': ps[2].pid, 'ParentProcessId': 9999, 'CreationDate': '2026-12-27T10:00:05',
              'CommandLine': 'dns-sd.exe -R x _switchboard._tcp local 8130 url=http://192.0.2.5'},  # other server
         ]
+        for i, command in enumerate((srv_cmd.replace('server.py', 'server.py.old'), srv_cmd, srv_cmd,
+                                     srv_cmd.replace('second-base-only', 'second-base-only-copy'))):
+            rows.extend([dict(rows[0], ProcessId=800+i, CommandLine=command,
+                              CreationDate=None if i == 1 else rows[0]['CreationDate']),
+                         dict(rows[1], ProcessId=ps[3+i].pid, ParentProcessId=800+i,
+                              CreationDate=None if i == 2 else rows[1]['CreationDate'])])
         Path(f'{self.log}.procs').write_text(json.dumps(rows))
         code, out = self.install(kit, '-Uninstall', SWITCHBOARD_BASE=str(second), SWITCHBOARD_PORT=None, FAKE_LOG=str(self.log))
         self.assertEqual(code, 0, out)
         ps[0].wait(5)
-        self.assertEqual([p.poll() is None for p in ps], [False, True, True])
+        self.assertEqual([p.poll() is None for p in ps], [False] + [True] * 6)
 
 
 class Again(Windows):

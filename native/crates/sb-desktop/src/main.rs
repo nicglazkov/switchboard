@@ -18,6 +18,7 @@ mod chatpage;
 mod chrome;
 mod claude_app;
 mod detached;
+mod evidence;
 mod files;
 mod find;
 mod firstrun;

@@ -226,7 +226,7 @@ class SettingsApiTest(unittest.TestCase):
                                'feed': {'manifest': text, 'sig': 'c2lnbmF0dXJl'},
                                'page': 'https://github.com/acme/board/releases/tag/v0.9.0'})
         self.assertEqual(asked[:2], [('https://github.com/acme/board/releases/latest/download/latest.json', None),
-                                     ('https://github.com/acme/board/releases/latest/download/latest.json.sig', None)])
+                                     ('https://github.com/acme/board/releases/download/v0.9.0/latest.json.sig', None)])
         self.assertEqual(asked[-1], ('https://github.com/acme/board/releases/download/v0.9.0/Switchboard-mac.zip', 'bytes=4-'))
         self.assertEqual((st, resp.read()), (206, b'456789'))  # a stopped download resumes
 

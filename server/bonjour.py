@@ -41,7 +41,13 @@ def _origins(cfg):
 def reachable(cfg):
     """Whether another device can reach this server by address: it listens on more than this computer's own 127.0.0.1,
     or server.json names an address that something else passes on to it (a proxy, `tailscale serve`)."""
-    return any(not ipaddress.ip_address(b).is_loopback for b in cfg.bind) or bool(_origins(cfg))
+    for b in cfg.bind:
+        try:
+            if not ipaddress.ip_address(b).is_loopback:
+                return True
+        except ValueError:
+            continue
+    return bool(_origins(cfg))
 
 
 def _url(port, cfg):
@@ -111,6 +117,7 @@ def announce(port, cfg, log, which=shutil.which, popen=subprocess.Popen, zerocon
     url = _url(port, cfg)
     ServiceInfo, Zeroconf = zeroconf()
     if Zeroconf:
+        zc = None
         try:
             zc = Zeroconf()
             ip = _lan_ip()
@@ -122,6 +129,11 @@ def announce(port, cfg, log, which=shutil.which, popen=subprocess.Popen, zerocon
             log(f'bonjour: announcing {url} (zeroconf)')
             return 'zeroconf'
         except Exception as e:
+            if zc is not None:
+                try:
+                    zc.close()
+                except Exception:
+                    pass
             log(f'bonjour: zeroconf failed ({e})')
     for tool, args in (('dns-sd', ['-R', _name(), TYPE, 'local', str(port), f'url={url}']),
                        ('avahi-publish-service', [_name(), TYPE, str(port), f'url={url}'])):

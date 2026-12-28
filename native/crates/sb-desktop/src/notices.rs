@@ -192,11 +192,13 @@ impl BoardView {
                         .into_any_element()
                 })
             })
-            .child(ui::icon_btn(&t, "tray-x", "x", 24.).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.notices_open = false;
-                this.ignore_armed = None;
-                cx.notify();
-            })));
+            .child(ui::icon_btn(&t, "tray-x", "x", 24.).aria_label("Close notifications").on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    this.notices_open = false;
+                    this.ignore_armed = None;
+                    cx.notify();
+                },
+            )));
         let mut list = div()
             .id("tray-list")
             .max_h(px(460.))

@@ -117,10 +117,21 @@ pub fn save(settings_dir: &Path, choices: Choices, version: &str, at: u64) -> st
     std::fs::create_dir_all(settings_dir)?;
     let rec = Record { choices, version: version.to_string(), at };
     let body = serde_json::to_vec_pretty(&rec).map_err(std::io::Error::other)?;
-    match std::fs::OpenOptions::new().write(true).create_new(true).open(path(settings_dir)) {
+    create_record(&path(settings_dir), |f| {
+        f.write_all(&body)?;
+        f.write_all(b"\n")
+    })
+}
+
+fn create_record(path: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<bool> {
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
         Ok(mut f) => {
-            f.write_all(&body)?;
-            f.write_all(b"\n")?;
+            if let Err(e) = write(&mut f).and_then(|_| f.sync_all()) {
+                drop(f);
+                // A damaged record counts as an earlier install. Allow a retry.
+                let _ = std::fs::remove_file(path);
+                return Err(e);
+            }
             Ok(true)
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
@@ -138,6 +149,21 @@ mod tests {
 
     fn dir(tag: &str) -> PathBuf {
         crate::testdir::path(&format!("sb-install-record-{tag}"))
+    }
+
+    #[test]
+    fn a_short_write_does_not_claim_the_first_install() {
+        use std::io::Write;
+        let d = dir("partial");
+        std::fs::create_dir_all(&d).unwrap();
+        let result = create_record(&path(&d), |f| {
+            f.write_all(b"{")?;
+            Err(std::io::Error::other("disk full"))
+        });
+        assert!(result.is_err());
+        assert!(!path(&d).exists());
+        assert!(save(&d, Choices::default(), "1", 1).unwrap());
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

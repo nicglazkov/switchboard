@@ -77,7 +77,7 @@ struct Lane {
 /// paste in one terminal holds up neither the others nor the requests.
 #[derive(Default)]
 struct Waiting {
-    requests: VecDeque<(tokio::time::Instant, Message)>,
+    requests: VecDeque<(Option<u64>, tokio::time::Instant, tokio::time::Instant, Message)>,
     request_bytes: usize,
     lanes: HashMap<u32, Lane>,
     /// The terminals with something waiting, next one first.
@@ -95,6 +95,20 @@ fn size_of(m: &Message) -> usize {
         Message::Binary(b) => b.len(),
         _ => 0,
     }
+}
+
+// Keep the existing wire field for older nodes. The final three seconds
+// belong to the reply, not to a fresh helper timeout.
+fn remaining(m: Message, until: tokio::time::Instant) -> Message {
+    let left = until.saturating_duration_since(tokio::time::Instant::now());
+    let seconds = left.as_secs().saturating_sub(3) + u64::from(left.subsec_nanos() != 0);
+    if let Message::Text(t) = &m
+        && let Ok(ToNode::Rpc { id, req, timeout }) = serde_json::from_str(t.as_str())
+        && seconds < timeout
+    {
+        return Message::Text(link_proto::encode(&ToNode::Rpc { id, req, timeout: seconds.max(1) }).into());
+    }
+    m
 }
 
 impl Waiting {
@@ -119,12 +133,18 @@ impl Waiting {
         Ok(())
     }
 
-    fn request(&mut self, until: tokio::time::Instant, m: Message) -> Result<(), Message> {
+    fn request(
+        &mut self,
+        id: Option<u64>,
+        began: tokio::time::Instant,
+        until: tokio::time::Instant,
+        m: Message,
+    ) -> Result<(), Message> {
         if self.request_bytes > 0 && self.request_bytes + size_of(&m) > REQUEST_BYTES {
             return Err(m);
         }
         self.request_bytes += size_of(&m);
-        self.requests.push_back((until, m));
+        self.requests.push_back((id, began, until, m));
         Ok(())
     }
 
@@ -137,14 +157,27 @@ impl Waiting {
     }
 
     /// The next message to send.
+    #[cfg(test)]
     fn next(&mut self) -> Option<Message> {
+        self.next_live(|_| true)
+    }
+
+    fn next_live(&mut self, live_rpc: impl Fn(u64) -> bool) -> Option<Message> {
         if !self.request_was_last || self.turns.is_empty() {
-            while let Some((until, m)) = self.requests.pop_front() {
+            while let Some((id, began, until, m)) = self.requests.pop_front() {
                 self.request_bytes -= size_of(&m);
-                // A stalled link must not start an action after the hub reported a timeout.
-                if tokio::time::Instant::now() < until {
+                if let Some(id) = id
+                    && !live_rpc(id)
+                {
+                    continue;
+                }
+                // A stalled link must not start an action once its helper budget is gone
+                // (the final 3 seconds of `until` belong to the reply, not a fresh start).
+                let now = tokio::time::Instant::now();
+                let still_live = if id.is_some() { now + Duration::from_secs(3) < until } else { now < until };
+                if still_live {
                     self.request_was_last = true;
-                    return Some(m);
+                    return Some(if began.elapsed().as_secs() == 0 { m } else { remaining(m, until) });
                 }
             }
         }
@@ -252,7 +285,7 @@ impl Link {
                     return None;
                 }
                 let before = w.request_bytes;
-                let next = w.next();
+                let next = w.next_live(|id| lock(&self.rpcs).contains_key(&id));
                 if next.is_some() || w.request_bytes < before {
                     self.room.notify_waiters();
                 }
@@ -316,9 +349,10 @@ impl Link {
         lock(&self.rpcs).insert(id, tx);
         let _pending = PendingRpc(self, id);
         let m = Message::Text(link_proto::encode(&ToNode::Rpc { id, req, timeout: timeout.as_secs().max(1) }).into());
-        let until = tokio::time::Instant::now() + timeout + Duration::from_secs(3);
+        let began = tokio::time::Instant::now();
+        let until = began + timeout + Duration::from_secs(3);
         let answer = async {
-            if !self.queue_when_room(m, |w, m| w.request(until, m), || true).await {
+            if !self.queue_when_room(m, |w, m| w.request(Some(id), began, until, m), || true).await {
                 return None;
             }
             rx.await.ok()
@@ -519,15 +553,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queued_time_is_deducted_from_the_wire_timeout() {
+        let rpc = ToNode::Rpc { id: 4, req: serde_json::json!({"job":"0123456789ab"}), timeout: 60 };
+        let m = Message::Text(link_proto::encode(&rpc).into());
+        let sent = remaining(m, tokio::time::Instant::now() + Duration::from_secs(10));
+        let ToNode::Rpc { id, req, timeout } = text(sent) else { panic!() };
+        assert_eq!((id, timeout), (4, 7));
+        assert_eq!(req["job"], "0123456789ab");
+    }
+
+    #[tokio::test]
     async fn a_stalled_link_skips_expired_actions_and_keeps_the_next_request() {
         let mut w = Waiting::default();
         let now = tokio::time::Instant::now();
-        w.request(now, Message::Text("expired".into())).unwrap();
+        w.request(None, now, now, Message::Text("expired".into())).unwrap();
         assert!(w.next().is_none());
         assert_eq!(w.request_bytes, 0);
-        w.request(now, Message::Text("expired".into())).unwrap();
-        w.request(now + Duration::from_secs(60), Message::Text("live".into())).unwrap();
-        assert!(matches!(w.next(), Some(Message::Text(t)) if t.as_str() == "live"));
+        w.request(Some(1), now, now + Duration::from_secs(2), Message::Text("only-margin".into())).unwrap();
+        assert!(w.next().is_none());
+        assert_eq!(w.request_bytes, 0);
+        w.request(None, now, now, Message::Text("expired".into())).unwrap();
+        w.request(Some(2), now, now + Duration::from_secs(60), Message::Text("cancelled".into())).unwrap();
+        w.request(Some(3), now, now + Duration::from_secs(60), Message::Text("live".into())).unwrap();
+        assert!(matches!(w.next_live(|id| id == 3), Some(Message::Text(t)) if t.as_str() == "live"));
         assert_eq!(w.request_bytes, 0);
     }
 
@@ -607,7 +655,7 @@ mod tests {
         assert!(w.input_bytes <= INPUT_BYTES && w.input_bytes + crate::pty::INPUT_PIECE > INPUT_BYTES);
         let big = || Message::Text("x".repeat(3 << 20).into());
         let until = tokio::time::Instant::now() + Duration::from_secs(60);
-        while w.request(until, big()).is_ok() {}
+        while w.request(None, tokio::time::Instant::now(), until, big()).is_ok() {}
         assert!(w.request_bytes <= REQUEST_BYTES);
         // it is all counted out again
         while w.next().is_some() {}

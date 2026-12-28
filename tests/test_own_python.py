@@ -187,6 +187,45 @@ class AgentPython(scripts.Scripts):
         sb.write_text('import sys\nprint("agent set up with", sys.argv[0])\n')
         return self.run_script(INSTALL / 'install-agent.sh', '--server', '10.0.0.5', '--sb', str(sb), FAKE_DL=str(dl))
 
+    def test_interrupted_agent_python_swap_restores_previous_directory(self):
+        own = self.home / '.local' / 'share' / 'switchboard' / 'python'
+        own.mkdir(parents=True)
+        (own / 'marker').write_text('old')
+        self.shim('mv', """#!/bin/sh
+case "$2" in */python.stage.*/previous)
+  /bin/mv "$@" || exit 1
+  kill -TERM "$PPID"
+  exit 0 ;;
+esac
+exec /bin/mv "$@"
+""")
+        code, out = self.agent(OWN % ('new', sys.executable))
+        self.assertNotEqual(code, 0, out)
+        self.assertEqual((own / 'marker').read_text(), 'old')
+        self.assertFalse((own.parent / 'python.installing').exists())
+
+    def test_agent_does_not_take_another_installs_lock(self):
+        lock = self.home / '.local' / 'share' / 'switchboard' / 'python.installing'
+        lock.mkdir(parents=True)
+        code, out = self.agent(OWN % ('new', sys.executable))
+        self.assertNotEqual(code, 0, out)
+        self.assertTrue(lock.is_dir())
+        self.assertFalse(list(lock.parent.glob('python.stage.*')))
+
+    def test_failed_agent_python_swap_keeps_previous_directory(self):
+        own = self.home / '.local' / 'share' / 'switchboard' / 'python'
+        own.mkdir(parents=True)
+        marker = own / 'mine'
+        marker.write_text('old', encoding='utf-8')
+        self.shim('mv', """#!/bin/sh
+case "$1" in */python.new|*/python.stage.*/new) exit 1 ;; esac
+exec /bin/mv "$@"
+""")
+        code, out = self.agent(OWN % ('new', sys.executable))
+        self.assertNotEqual(code, 0, out)
+        self.assertEqual(marker.read_text(encoding='utf-8'), 'old')
+        self.assertFalse(list(own.parent.glob('python.stage.*')))
+
     def test_the_servers_python_is_downloaded_checked_and_used(self):
         own = self.home / '.local' / 'share' / 'switchboard' / 'python'
         code, out = self.agent(OWN % ('one', sys.executable))
@@ -232,6 +271,22 @@ class Fetch(scripts.Scripts):
     def write_pins(self, **wrong):
         self.pins.write_text(f'# test pins\nrelease 20990101\nversion 9.9.9\nbase file://{self.site}\n' + ''.join(
             f'{k} {wrong.get(k.replace("-", "_"), sha(d))} cpython-9.9.9+20990101-{k}.tar.gz\n' for k, d in self.data.items()))
+
+    def test_failed_fetch_leaves_previous_kit_and_other_downloads_alone(self):
+        out_dir = self.tmp / 'out'
+        out_dir.mkdir()
+        archive_path = out_dir / 'python-mac-arm64.tar.gz'
+        archive_path.write_bytes(b'previous')
+        cache = self.tmp / 'cache'
+        cache.mkdir(exist_ok=True)
+        other = cache / 'cpython-9.9.9+20990101-mac-arm64.tar.gz.part'
+        other.write_bytes(b'busy')
+        self.write_pins(linux_x86_64='0' * 64)
+        code, out = self.run_script(INSTALL / 'fetch-python.sh', str(out_dir))
+        self.assertNotEqual(code, 0, out)
+        self.assertEqual(archive_path.read_bytes(), b'previous')
+        self.assertEqual(other.read_bytes(), b'busy')
+        self.assertEqual(list(out_dir.iterdir()), [archive_path])
 
     def test_downloads_are_checked_and_kept_for_the_next_time(self):
         out_dir = self.tmp / 'out'
@@ -347,7 +402,8 @@ class Pack(Fetch):
         repo = self.tmp / 'repo'
         for d in ('server', 'agent', 'scripts/install'):
             shutil.copytree(scripts.ROOT / d, repo / d, ignore=shutil.ignore_patterns('__pycache__'))
-        for f in ('LICENSE', 'native/Cargo.toml', 'native/scripts/artifact_paths.py', 'native/crates/sb-core/src/term/schemes.json'):
+        for f in ('LICENSE', 'native/Cargo.toml', 'native/scripts/artifact_paths.py', 'native/scripts/limits.json',
+                  'native/crates/sb-core/src/term/schemes.json'):
             (repo / f).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(scripts.ROOT / f, repo / f)
         (repo / 'native/spikes').mkdir()

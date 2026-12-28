@@ -167,6 +167,16 @@ class ChatView(Chats):
             r = self.rpc('transcript', before=r['start'])
             seen = name(r) + seen
         self.assertEqual(seen, [k for i in range(120) for k in (f'ask {i}', 'said')])
+        cursor, replay = 0, []
+        while cursor < end:
+            page = self.rpc('transcript', after=cursor, follow=True)
+            self.assertEqual(page['items'], self.rpc('transcript', after=cursor, follow=True)['items'])
+            self.assertEqual(page['start'], cursor)
+            self.assertGreater(page['end'], cursor)
+            self.assertFalse(page.get('reset'))
+            replay.extend(name(page))
+            cursor = page['end']
+        self.assertEqual(replay, seen)
         with open(p, 'ab') as f:
             f.write(json.dumps(step('AgentMessage', 200, id='new', content=[{'type': 'Text', 'text': 'more'}])).encode() + b'\n{"half')
         self.assertEqual([i['text'] for i in self.rpc('transcript', after=end)['items']], ['more'])

@@ -184,7 +184,8 @@ pub struct StandIn {
     away: watch::Sender<Option<u64>>,
     last_seen: AtomicU64,
     hub_port: AtomicU16,
-    merged: tokio::sync::Mutex<Option<(Instant, Arc<Merged>)>>,
+    generation: AtomicU64,
+    merged: tokio::sync::Mutex<Option<(u64, Instant, Arc<Merged>)>>,
     last: Mutex<Option<Arc<Merged>>>,
     rounds: AtomicU64,
     room: Arc<Semaphore>,
@@ -249,6 +250,7 @@ impl StandIn {
             away: watch::Sender::new(None),
             last_seen: AtomicU64::new(0),
             hub_port: AtomicU16::new(0),
+            generation: AtomicU64::new(0),
             merged: tokio::sync::Mutex::new(None),
             last: Mutex::new(None),
             rounds: AtomicU64::new(0),
@@ -275,6 +277,7 @@ impl StandIn {
                     self.last_seen.store(self.backend.now(), Ordering::Relaxed);
                 }
                 if self.away.borrow().is_some() {
+                    self.generation.fetch_add(1, Ordering::SeqCst);
                     self.away.send_replace(None);
                     *self.away_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     *self.last.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -287,6 +290,7 @@ impl StandIn {
                 let since = *down.get_or_insert_with(Instant::now);
                 if self.away.borrow().is_none() && since.elapsed() >= self.opts.away_after {
                     *self.away_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                    self.generation.fetch_add(1, Ordering::SeqCst);
                     self.away.send_replace(Some(self.backend.now()));
                     self.backend.away_changed(true);
                 }
@@ -374,7 +378,8 @@ impl StandIn {
         if self.backend.removed() {
             return;
         }
-        if self.away_since().is_none() {
+        let mut ends = self.away.subscribe();
+        if ends.borrow_and_update().is_none() {
             // as the forwarder does: one stream to home, and bytes both ways
             let opened = tokio::time::timeout(tunnel::OPEN_TIMEOUT, self.backend.open_home(target)).await;
             if let Ok(Ok(stream)) = opened {
@@ -382,11 +387,11 @@ impl StandIn {
             }
             return;
         }
-        let mut ends = self.away.subscribe();
         tokio::select! {
+            biased;
+            // Even if home already went away again, this connection belongs to the old round.
+            _ = ends.changed() => {}
             _ = self.answer(target, local) => {}
-            // home is back: this connection goes, and the program behind it connects again
-            _ = ends.wait_for(|a| a.is_none()) => {}
         }
     }
 
@@ -400,7 +405,11 @@ impl StandIn {
         match target {
             Target::Api => {
                 let (status, body) = self.api(&head, &mut local).await;
-                say(&mut local, status, &body).await;
+                // The device may have been removed while we read the body or waited for a peer.
+                // The old connection closes too, even before the away watcher has woken up.
+                if !self.backend.removed() {
+                    say(&mut local, status, &body).await;
+                }
             }
             Target::Hub => self.hub(head, local).await,
             Target::Own => {}
@@ -461,16 +470,22 @@ impl StandIn {
 
     /// Every computer on the roster asked for its chats, at most `board_for` ago.
     async fn merged(&self, fresh: bool) -> Arc<Merged> {
+        let generation = self.generation.load(Ordering::SeqCst);
         let mut slot = self.merged.lock().await;
         if !fresh
-            && let Some((at, m)) = &*slot
+            && let Some((era, at, m)) = &*slot
+            && *era == generation
+            && generation == self.generation.load(Ordering::SeqCst)
             && at.elapsed() < self.opts.board_for
         {
             return m.clone();
         }
         let m = Arc::new(self.merge().await);
-        *slot = Some((Instant::now(), m.clone()));
-        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(m.clone());
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if generation == self.generation.load(Ordering::SeqCst) && self.away_since().is_some() {
+            *slot = Some((generation, Instant::now(), m.clone()));
+            *last = Some(m.clone());
+        }
         m
     }
 

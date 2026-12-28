@@ -132,9 +132,15 @@ pub fn read(data: &[u8]) -> Result<Vec<Frame>, String> {
         let ms: u64 = ms.parse().map_err(|_| format!("a bad time: {head:?}"))?;
         let kind = Kind::parse(kind).ok_or_else(|| format!("a bad kind: {head:?}"))?;
         let len: usize = len.parse().map_err(|_| format!("a bad length: {head:?}"))?;
-        let body = rest.get(nl + 1..nl + 1 + len).ok_or("a frame cut short")?;
+        let payload = &rest[nl + 1..];
+        let body = payload.get(..len).ok_or("a frame cut short")?;
         frames.push(Frame { ms, kind, bytes: body.to_vec() });
-        rest = rest.get(nl + 2 + len..).unwrap_or(&[]);
+        // A capture may end just before the final newline if the process died.
+        rest = match &payload[len..] {
+            [] => &[],
+            [b'\n', tail @ ..] => tail,
+            _ => return Err("missing frame separator".into()),
+        };
     }
     Ok(frames)
 }
@@ -150,6 +156,13 @@ mod tests {
         assert!(!dir.exists(), "not even an empty capture");
         assert!(Recorder::unless(false, Some(dir.clone()), "term").is_some());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn corrupt_lengths_and_missing_separators() {
+        assert!(read(format!("SBREC1\n5 o {}\n", usize::MAX).as_bytes()).is_err());
+        assert!(read(b"SBREC1\n5 o 1\nx!6 o 1\ny\n").is_err());
+        assert_eq!(read(b"SBREC1\n5 o 1\nx").unwrap()[0].bytes, b"x");
     }
 
     #[test]

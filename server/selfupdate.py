@@ -70,7 +70,15 @@ class State:
             f.write(json.dumps(self.s))
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, self.f)
+        end = time.monotonic() + 2
+        while self.ours():
+            try:
+                os.replace(tmp, self.f)
+                return
+            except OSError as exc:
+                if getattr(exc, 'winerror', None) not in (5, 32) or time.monotonic() >= end:
+                    raise
+                time.sleep(0.01)
 
 
 def ed25519():
@@ -110,6 +118,9 @@ def signed_sha(url, keys, version):
     return sha
 
 
+MAX_KIT = 1024 ** 3
+
+
 def download(url, to, st):
     req = urllib.request.Request(url, headers={'User-Agent': 'Switchboard-server'})
     h = hashlib.sha256()
@@ -120,6 +131,8 @@ def download(url, to, st):
             b = r.read(256 * 1024)
             if not b:
                 break
+            if got + len(b) > MAX_KIT:
+                raise ValueError('Server kit exceeds 1 GiB.')
             out.write(b)
             h.update(b)
             got += len(b)
@@ -306,7 +319,10 @@ def windows_install(top, no_hub, no_logon, st, log):
     for line in p.stdout:
         log.write(line)
         if line.startswith('== Running it'):
-            st.put(step='restarting')
+            try:
+                st.put(step='restarting')
+            except OSError:
+                pass  # keep draining and wait for the installer
     return p.wait(), []
 
 
@@ -366,6 +382,8 @@ def clear_old(running):
     for new, old in replaced():
         if old.exists() and not new.exists():
             old.rename(new)
+        elif old.is_symlink():
+            old.unlink()
         elif old.is_dir():
             shutil.rmtree(old)
         elif old.exists():
@@ -419,9 +437,22 @@ def own_folder(d):
     if sys.platform == 'win32':
         # os.kill(pid, 0) on Windows can end a process. Never probe other workers here.
         import tempfile
-        return Path(tempfile.mkdtemp(prefix='work-', dir=d))
+        # Under the install lock. A PowerShell child can outlive its parent,
+        # so reclaim only a staging directory that never reached installer launch.
+        for old in d.glob('work-*'):
+            try:
+                if (not old.is_symlink() and not getattr(old.lstat(), 'st_file_attributes', 0) & 1024
+                        and (old / '.sb-staging').is_file()):
+                    shutil.rmtree(old, ignore_errors=True)
+            except OSError:
+                pass
+        work = Path(tempfile.mkdtemp(prefix='work-', dir=d))
+        (work / '.sb-staging').touch()
+        return work
     for p in [d / 'work', *d.glob('work-*')]:
         pid = p.name.partition('-')[2]
+        if p.name != 'work' and (not pid.isascii() or not pid.isdigit() or len(pid) > 10 or not 0 < int(pid) < 2**31):
+            continue
         try:
             if pid.isdigit() and int(pid) != os.getpid():
                 os.kill(int(pid), 0)
@@ -484,6 +515,7 @@ def main():
         if not st.ours():
             raise RuntimeError('another update took over')
         if sys.platform == 'win32':
+            (work / '.sb-staging').unlink()
             code, tail = windows_install(top, a.no_hub, a.no_logon, st, log)
         else:
             clear_old(st.s.get('from'))

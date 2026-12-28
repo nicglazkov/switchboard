@@ -34,7 +34,6 @@ TEXT_LIMIT = 20 * 1024 * 1024
 SKIP_DIRS = {'.git', 'target', 'node_modules', '__pycache__', '.pytest_cache', 'dist', 'build', '.gradle'}
 
 # Addresses and names that are fine to publish.
-DOC_IPS = re.compile(r'^(192\.0\.2|198\.51\.100|203\.0\.113)\.')
 PLACEHOLDER_USERS = {'you', 'yourname', 'shared', 'public', 'runner', 'example'}
 # Not folders: the paths of the helper's own API for the home computer (sb-node control.rs, own.rs).
 HOME_ROUTES = {'status', 'stay', 'stay-checked', 'checked', 'move', 'backup', 'restore', 'receive', 'commit', 'discard', 'holds', 'left'}

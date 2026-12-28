@@ -198,6 +198,307 @@
     "offline": [],
     "unsupported": []
   },
+  "requests": {
+    "route": {
+      "prompt": "Check tests",
+      "rules": true
+    },
+    "tabs": {
+      "device": "work",
+      "tabs": [
+        "studio/11111111-2222-3333-4444-555555555555"
+      ],
+      "drafts": []
+    },
+    "prefs": {
+      "show_all_chats": true
+    },
+    "alerts": {
+      "machine": "studio",
+      "sid": "11111111-2222-3333-4444-555555555555"
+    },
+    "schedules": {
+      "op": "create",
+      "machine": "studio",
+      "folder": "example",
+      "prompt": "Check the preview",
+      "rule": {
+        "kind": "daily",
+        "time": "09:00",
+        "tz": "local"
+      },
+      "missed": "skip"
+    },
+    "master/estimate": {
+      "goal": "Check the preview",
+      "folder": "example",
+      "machine": "studio"
+    },
+    "master": {
+      "goal": "Check the preview",
+      "folder": "example",
+      "machine": "studio",
+      "request_id": "example-start",
+      "base_branch": "stage"
+    },
+    "master/<mid>/limits": {
+      "limits": {
+        "max_workers": 3
+      }
+    },
+    "master/<mid>/replace_master": {
+      "expected_job": "0123456789ab",
+      "machine": "studio"
+    },
+    "library/import": {
+      "machine": "studio",
+      "kind": "skill",
+      "source": "example"
+    },
+    "groups": {
+      "op": "create",
+      "name": "Work"
+    },
+    "library/publish": {
+      "upload": "example",
+      "offset": 0,
+      "data": ""
+    },
+    "library/new": {
+      "machine": "studio",
+      "tool": "example",
+      "brief": "Check the preview"
+    },
+    "library/connect": {
+      "machine": "studio",
+      "tool": "example",
+      "on": true
+    },
+    "library/defaults": {
+      "tool": "example",
+      "on": true
+    },
+    "library/rollback": {
+      "tool": "example",
+      "version": 1
+    },
+    "library/update": {
+      "tool": "example",
+      "description": "Check the preview"
+    },
+    "library/delete": {
+      "tool": "example"
+    },
+    "library/attach": {
+      "machine": "studio",
+      "sid": "11111111-2222-3333-4444-555555555555",
+      "tools": [
+        "example"
+      ]
+    },
+    "continue/preview": {
+      "machine": "studio",
+      "sid": "11111111-2222-3333-4444-555555555555",
+      "to": "laptop",
+      "folder": "example"
+    },
+    "relaunch": {
+      "machine": "studio",
+      "sid": "11111111-2222-3333-4444-555555555555",
+      "flags": {},
+      "when": "idle"
+    },
+    "master/<mid>/pause": {},
+    "master/<mid>/resume": {},
+    "master/<mid>/stop": {},
+    "master/<mid>/checks": {
+      "action": "cleanup",
+      "worker": "w-0123456789ab"
+    },
+    "master/tool": {
+      "do": "start",
+      "from": {
+        "machine": "studio",
+        "sid": "11111111-2222-3333-4444-555555555555"
+      },
+      "task": "Review the page",
+      "machine": "studio"
+    },
+    "new": {
+      "machine": "studio",
+      "folder": "example",
+      "prompt": "Check tests"
+    },
+    "message": {
+      "machine": "studio",
+      "sid": "11111111-2222-3333-4444-555555555555",
+      "text": "Check tests",
+      "id": "message-01",
+      "when": "idle"
+    },
+    "answer": {
+      "machine": "studio",
+      "sid": "11111111-2222-3333-4444-555555555555",
+      "id": "question-1",
+      "choice": "deny"
+    },
+    "dispatch": {
+      "from": {
+        "machine": "studio",
+        "sid": "11111111-2222-3333-4444-555555555555"
+      },
+      "task": "Check tests",
+      "machine": "laptop",
+      "id": "d-0123456789ab"
+    },
+    "action": {
+      "machine": "studio",
+      "sid": "11111111-2222-3333-4444-555555555555",
+      "verb": "stop"
+    },
+    "interrupt": {
+      "machine": "studio",
+      "sid": "11111111-2222-3333-4444-555555555555"
+    },
+    "compact": {
+      "machine": "studio",
+      "sid": "11111111-2222-3333-4444-555555555555"
+    },
+    "wake": {
+      "machine": "studio",
+      "sid": "11111111-2222-3333-4444-555555555555"
+    },
+    "handover": {
+      "machine": "studio",
+      "sid": "11111111-2222-3333-4444-555555555555",
+      "agent": "codex",
+      "preview": true
+    },
+    "flags": {
+      "machine": "studio",
+      "sid": "11111111-2222-3333-4444-555555555555",
+      "want": {}
+    },
+    "usage/refresh": {
+      "account": "default"
+    },
+    "chrome": {
+      "machine": "studio",
+      "sid": "11111111-2222-3333-4444-555555555555",
+      "chrome_machine": "laptop"
+    },
+    "privacy_settings": {
+      "machine": "studio"
+    },
+    "push/devices": {
+      "remove": "example"
+    },
+    "push/test": {},
+    "dispatch/<did>/stop": {
+      "from": {
+        "machine": "studio",
+        "sid": "11111111-2222-3333-4444-555555555555"
+      }
+    },
+    "dispatch/<did>/pass_on": {
+      "from": {
+        "machine": "studio",
+        "sid": "11111111-2222-3333-4444-555555555555"
+      }
+    },
+    "projects": {
+      "op": "join",
+      "projects": [
+        "personal",
+        "work"
+      ]
+    },
+    "later": {
+      "op": "continue",
+      "machine": "studio",
+      "sid": "11111111-2222-3333-4444-555555555555"
+    },
+    "keys/devices": {
+      "stay": true
+    }
+  },
+  "jobs": [
+    {
+      "state": "running",
+      "id": "m-0123456789ab",
+      "workers": [
+        {
+          "id": "w-0123456789ab",
+          "state": "working"
+        }
+      ]
+    },
+    {
+      "state": "paused",
+      "id": "m-0123456789ab",
+      "workers": [
+        {
+          "id": "w-0123456789ab",
+          "state": "asked"
+        }
+      ]
+    },
+    {
+      "state": "running",
+      "id": "m-0123456789ab",
+      "workers": [
+        {
+          "id": "w-0123456789ab",
+          "state": "conflict"
+        }
+      ]
+    },
+    {
+      "state": "stopped",
+      "id": "m-0123456789ab",
+      "workers": [
+        {
+          "id": "w-0123456789ab",
+          "state": "merged"
+        }
+      ]
+    }
+  ],
+  "delivery": [
+    {
+      "state": "waiting"
+    },
+    {
+      "state": "starting"
+    },
+    {
+      "state": "started"
+    },
+    {
+      "state": "unclear"
+    },
+    {
+      "state": "failed"
+    },
+    {
+      "state": "cancelled"
+    }
+  ],
+  "transcript": {
+    "ok": true,
+    "sid": "11111111-2222-3333-4444-555555555555",
+    "start": 5,
+    "end": 12,
+    "size": 12,
+    "more": true,
+    "items": [
+      {
+        "k": "text",
+        "text": "Ready",
+        "o": 5
+      }
+    ]
+  },
   "errors": {
     "forbidden_non_person": {
       "ok": false,

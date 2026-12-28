@@ -82,17 +82,34 @@ $('input').oninput=filter
 $('#size').onchange=$('#layout').onchange=reset
 reset()
 if(location.hash==='#check'){
- for(const mode of ['side','list','cards']){
+ const key=k=>$('#rows').dispatchEvent(new KeyboardEvent('keydown',{key:k,cancelable:true}))
+ for(const mode of ['side','list','cards']) for(const count of [1,12,3000]){
   $('#layout').value=mode
+  $('#size').value=String(count)
   reset()
   selectAccount('Work')
-  $('#rows').dispatchEvent(new KeyboardEvent('keydown',{key:'End'}))
+  key('End')
   if(document.documentElement.scrollWidth>document.documentElement.clientWidth) throw Error('Layout too wide: '+mode)
-  if(index!==2999 || $('#rows').children.length>limit || document.activeElement!==$('#rows').lastChild) throw Error(mode)
-  $('input').value='3000'
+  if(index!==count-1 || $('#rows').children.length>limit || document.activeElement!==$('#rows').lastChild) throw Error(mode)
+  key('Home')
+  key('PageDown')
+  if(index!==Math.min(count-1,limit)) throw Error('Page down')
+  key('PageUp')
+  key('Home')
+  key('ArrowDown')
+  if(index!==Math.min(1,count-1)) throw Error('Arrow down')
+  key('ArrowUp')
+  if(index!==0 || matches.some(d=>d.account!==account)) throw Error('Account scope')
+  $('input').value=String(count).padStart(4,'0')
   filter()
   $('#rows button').click()
   if(matches.length!==1 || !$('output').value.endsWith('Work account')) throw Error(mode)
+  selectAccount('Personal')
+  if($('output').value || matches.length!==1 || matches[0].account!=='Personal') throw Error('Stale selection')
+  $('input').value='no match'
+  filter()
+  key('End')
+  if($('#rows').children.length || !$('#next').disabled || !$('#prev').disabled) throw Error('Empty list')
   $('input').value=''
  }
  reset()

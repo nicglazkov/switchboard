@@ -32,34 +32,59 @@ def switch(path, limit=None):
     """Moves a log's text to <path>.1 and empties the log. Of one that grew far past the limit (from before this was
     here) only the end is kept. OSError when it can't: the log is then as it was."""
     path, limit = Path(path), limit or MAX_BYTES
-    tmp = old(path, 'new')
+    tmp, reserve = old(path, 'new'), old(path, 'reserve')
+    moved, emptied = [], False
+
+    def move(a, b):
+        os.replace(a, b)
+        moved.append((a, b))
+
     try:
         with open(path, 'r+b') as src, open(tmp, 'wb') as out:
             size = src.seek(0, 2)
-            src.seek(max(0, size - limit * 2))
-            if size > limit * 2:
-                src.readline()  # to the start of a line
-            shutil.copyfileobj(src, out)
+            start = max(0, size - limit * 2)
+            if start:
+                src.seek(start - 1)
+                src.readline(limit * 2 + 1)
+                if src.tell() >= size:  # one very long line
+                    src.seek(start)
+            else:
+                src.seek(0)
+            out.write(src.read(limit * 2))
             shutil.copymode(path, tmp)
             out.close()
+            if old(path, KEEP).exists():
+                move(old(path, KEEP), reserve)
             for n in range(KEEP, 1, -1):
                 if old(path, n - 1).exists():
-                    os.replace(old(path, n - 1), old(path, n))
+                    move(old(path, n - 1), old(path, n))
             with open(tmp, 'ab') as out:
-                shutil.copyfileobj(src, out)  # what was written meanwhile
-            os.replace(tmp, old(path, 1))
+                out.write(src.read(limit))  # what was written meanwhile
+            move(tmp, old(path, 1))
             with open(old(path, 1), 'ab') as out:
-                while rest := src.read():  # and what came since, up to the moment the log is emptied
+                for _ in range(4):
+                    rest = src.read(limit)
+                    if not rest:
+                        break
                     out.write(rest)
                     out.flush()
+                else:
+                    return  # retry rotation later without truncating unread data
                 # A line written right here, after the read that found nothing more, is lost. No file can be read and
                 # emptied in one step, so any log that's copied and emptied has this gap. Nothing may come between.
                 src.truncate(0)
+                emptied = True
     finally:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
+        if not emptied:
+            # Undo only successful moves, including publication of the new copy.
+            for a, b in reversed(moved):
+                os.replace(b, a)
+        for scratch in (tmp, reserve if emptied else None):
+            if scratch is not None:
+                try:
+                    scratch.unlink()
+                except OSError:
+                    pass
 
 
 def appends_to(path, fd=1):
@@ -90,6 +115,8 @@ def tail(path, lines, most=400_000):
         with open(p, 'rb') as f:
             f.seek(max(0, f.seek(0, 2) - most))
             return f.read().decode('utf-8', 'replace').splitlines()
+    if lines <= 0:
+        return []
     out = end(path)
     if len(out) < lines:
         try:

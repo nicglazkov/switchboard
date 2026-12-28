@@ -47,7 +47,8 @@ pub fn find(cells: &[char], col: usize) -> Option<Found> {
         SCHEMES.iter().filter_map(|s| lower.find(s)).min().or_else(|| {
             lower.find("www.").filter(|&i| !lower[..i].chars().next_back().is_some_and(char::is_alphanumeric))
         });
-    let (mut s, mut e) = (0usize, chars.len());
+    let mut s;
+    let mut e = chars.len();
     let url = if let Some(i) = at {
         s = lower[..i].chars().count();
         true
@@ -58,9 +59,7 @@ pub fn find(cells: &[char], col: usize) -> Option<Found> {
         if edge(chars[k]) {
             return None;
         }
-        while s < k && chars[..k].iter().skip(s).any(|&c| edge(c)) {
-            s += 1;
-        }
+        s = chars[..k].iter().rposition(|&c| edge(c)).map_or(0, |i| i + 1);
         e = (k..chars.len()).find(|&i| edge(chars[i])).unwrap_or(chars.len());
         false
     };
@@ -68,17 +67,24 @@ pub fn find(cells: &[char], col: usize) -> Option<Found> {
     while s < e && matches!(chars[s], '(' | '[') {
         s += 1;
     }
+    let count = |c: char| chars[s..e].iter().filter(|&&x| x == c).count();
+    let mut round = count(')').saturating_sub(count('('));
+    let mut square = count(']').saturating_sub(count('['));
     loop {
         if s >= e {
             return None;
         }
         let c = chars[e - 1];
-        let open = |o: char| chars[s..e].iter().filter(|&&x| x == o).count();
-        let close = |x: char| chars[s..e].iter().filter(|&&y| y == x).count();
         let trim = match c {
             '.' | ',' | ';' | ':' | '!' | '?' | '*' => true,
-            ')' => close(')') > open('('),
-            ']' => close(']') > open('['),
+            ')' if round > 0 => {
+                round -= 1;
+                true
+            }
+            ']' if square > 0 => {
+                square -= 1;
+                true
+            }
             _ => false,
         };
         if !trim {
@@ -148,6 +154,15 @@ mod tests {
             Target::Path(p) => Some(p),
             _ => None,
         }
+    }
+
+    #[test]
+    fn long_prefix_and_extra_brackets_keep_the_link() {
+        let link = "https://example.com/日本語([x])";
+        let line = format!("{link}{}", "])".repeat(8192));
+        assert_eq!(url(&line, "日本").as_deref(), Some(link));
+        let line = format!("{}(src/a.ts)", "筆".repeat(8192));
+        assert_eq!(path(&line, "src").as_deref(), Some("src/a.ts"));
     }
 
     #[test]

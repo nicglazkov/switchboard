@@ -959,6 +959,17 @@ async fn a_home_computer_that_knows_none_of_the_devices_hears_of_the_newer_list_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backup_never_uses_an_existing_sibling_as_scratch() {
+    let t = three().await;
+    let out = t.hd.join("manual.sbk");
+    let sibling = out.with_extension("sbk.part");
+    std::fs::write(&sibling, b"keep").unwrap();
+    t.home.home_backup(Some(out.clone())).await.unwrap();
+    assert!(out.is_file());
+    assert_eq!(std::fs::read(sibling).unwrap(), b"keep");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_backup_opens_with_its_code_only_and_the_restored_home_takes_removals_made_after_it() {
     let t = three().await;
     // the first backup makes the recovery code, and says it once
@@ -2518,4 +2529,43 @@ async fn a_restored_home_goes_above_whatever_an_older_version_answers_with_and_r
     for k in [&new, &t.home, &t.tower, &t.laptop] {
         k.shutdown().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn backup_rejects_a_destination_under_scratch() {
+    let t = three().await;
+    let folder = t.hd.join("home-outgoing/nested");
+    std::fs::create_dir_all(&folder).unwrap();
+    let out = folder.join("keep.sbk");
+    std::fs::write(&out, b"keep").unwrap();
+    assert!(t.home.home_backup(Some(out.clone())).await.is_err());
+    assert_eq!(std::fs::read(out).unwrap(), b"keep");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restore_write_failures_leave_the_running_role_alone() {
+    let t = three().await;
+    let backup = t.home.home_backup(None).await.unwrap();
+    let file = PathBuf::from(backup["file"].as_str().unwrap());
+    let code = backup["code"].as_str().unwrap();
+    for step in ["restore journal", "restore key"] {
+        *t.tower.kit.full_at.lock().unwrap() = Some(step);
+        let before = t.tower.runtime().unwrap();
+        let error = t.tower.home_restore(&file, code).await.unwrap_err();
+        assert!(error.text.contains("disk is full"));
+        assert!(Arc::ptr_eq(&before, &t.tower.runtime().unwrap()));
+        assert_eq!(key_id(&t.td), Some(t.tower_id));
+        assert!(!t.td.join("home-arrive.json").exists());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stalled_move_releases_the_archive_and_lock() {
+    let t = three().await;
+    let body = axum::body::Body::from_stream(futures_util::stream::pending::<Result<Vec<u8>, std::io::Error>>());
+    let receive = t.tower.take_state("", "", body, Duration::from_millis(10));
+    let error = tokio::time::timeout(Duration::from_secs(3), receive).await.unwrap().unwrap_err();
+    assert!(error.text.contains("stalled"));
+    assert!(!t.td.join("home-incoming/state.tar").exists());
+    assert!(t.tower.kit.one.try_lock().is_ok());
 }

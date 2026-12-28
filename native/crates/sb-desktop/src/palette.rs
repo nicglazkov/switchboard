@@ -18,7 +18,7 @@ use crate::view::{BoardView, Ctx};
 /// words start one space in and the caret stands before them, not across the first letter.
 pub const HINT: &str = " Search chats and commands";
 /// The same for the palette of chats alone.
-pub const HINT_CHATS: &str = " Open a chat in a terminal";
+pub const HINT_CHATS: &str = " Search chats by name, computer or agent";
 
 #[derive(Clone)]
 pub enum PalIcon {
@@ -100,13 +100,7 @@ impl BoardView {
         let snap = &app.snap;
         let now = crate::state::AppState::now();
         let mut out = vec![row("New chat", None, PalIcon::Icon("plus".into()), Some("N"), PalRun::New(None))];
-        out.push(row(
-            "Open a chat in a terminal",
-            None,
-            PalIcon::Icon("term".into()),
-            Some(&ui::term_cap("O")),
-            PalRun::Chats,
-        ));
+        out.push(row("Open a chat", None, PalIcon::Icon("term".into()), Some(&ui::term_cap("O")), PalRun::Chats));
         out.push(row(
             "Browse every chat",
             Some("Search, threads, summaries".into()),
@@ -288,14 +282,14 @@ impl BoardView {
                 let group = app.snap.group_of(s).map(|g| g.name.as_str()).unwrap_or("");
                 let under = app.parent_name(s).unwrap_or_default();
                 let text = format!(
-                    "{} {} {} {} {} {} {group} {under}{}",
+                    "{} {} {} {} {} {} {group} {under} {}",
                     s.topic,
                     s.machine_label,
                     s.project,
                     s.folder,
                     s.tag.as_deref().unwrap_or(""),
                     chips.join(" "),
-                    s.acp().map(|a| format!(" {}", a.name())).unwrap_or_default()
+                    app.runs(s).name()
                 );
                 let sc = search::score(&text, q);
                 (sc > 0).then_some((sc, s))
@@ -325,7 +319,7 @@ impl BoardView {
                     } else if s.alive {
                         ", open on its computer"
                     } else {
-                        ", resumes first"
+                        ", opens asleep"
                     };
                     (
                         format!("{under}{}, {}{how}", s.phrase(now), s.machine_label),
@@ -364,7 +358,7 @@ impl BoardView {
             if chats.is_empty() {
                 return Vec::new();
             }
-            let mut out = vec![PalItem::Head("Open in a terminal")];
+            let mut out = vec![PalItem::Head("Open a chat")];
             out.extend(chats.into_iter().map(PalItem::Row));
             return out;
         }
@@ -660,6 +654,9 @@ fn pal_row(t: &Theme, r: &PalRow, i: usize, on: bool, cx: &mut gpui::Context<Boa
     };
     div()
         .id(("pal-row", i))
+        .role(gpui::Role::ListBoxOption)
+        .aria_selected(on)
+        .aria_label(r.sub.as_ref().map_or_else(|| r.title.clone(), |sub| format!("{}, {sub}", r.title)))
         .w_full()
         .h(px(PAL_ROW))
         .px(px(10.))
@@ -679,7 +676,7 @@ fn pal_row(t: &Theme, r: &PalRow, i: usize, on: bool, cx: &mut gpui::Context<Boa
         }))
         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.pal_run(i, window, cx)))
         .overflow_hidden()
-        .child(icon)
+        .when(r.runs.is_none(), |d| d.child(icon))
         .children(r.runs.clone().map(|runs| crate::acct_ui::said_mark(t, runs, 20.)))
         // one line each: the name keeps at least half the row, a long status ("Needs: ...") ends in an ellipsis
         // instead of pushing the name into a column of letters

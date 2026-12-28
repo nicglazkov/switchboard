@@ -140,3 +140,16 @@ Off by default on every computer until a person turns it on in Settings. Saves c
 - `{"op": "checkpoint", "machine": "laptop", "sid": "<sid>"}`: save a checkpoint now (HTTP 409 if the chat is mid-step).
 - `{"op": "carry_on", "machine": "laptop", "sid": "<sid>", "to": "studio"}`: materialize the saved checkpoint in an isolated worktree on `studio`, start a copy with a warning, and pause pushing/deploying on both copies.
 - `{"op": "resolve", "fork_id": "f-...", "choice": "keep_moved" | "keep_original" | "keep_both", "primary": "moved" | "original"}`: resolve a diverged wake without deleting either copy's files; unblocks pushing/deploying on at most one copy.
+
+### Preparing accounts and waiting for a chat
+
+When a computer reports `prep_accounts`, preparation checks accounts assigned to that folder.
+A caller can also pass `need_accounts` with the same account IDs for preview and approval.
+For a project copied from elsewhere, the destination checks sign-in before running the commands.
+An unknown sign-in means the check needs another try.
+
+Check for `wait_awake` on both the server and the computer before sending a waiting message.
+For a non-voice message to a listed chat, send `when` set to `idle`, `wake` set to false and
+a stable message ID. The job waits for an online computer and an awake, idle chat.
+Answer pending questions separately. The ordinary job timeout still applies. Check the
+job before trying again if the connection drops.

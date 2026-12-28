@@ -374,6 +374,17 @@ async fn a_server_that_goes_silent_after_the_request_ended_does_not_hold_the_oth
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_stalled_shutdown_is_not_a_successful_copy() {
+    let (stream, _peer) = duplex(1);
+    let mut writer = tokio::io::BufWriter::new(stream);
+    writer.write_all(b"ab").await.unwrap();
+    let result =
+        one_way(&mut tokio::io::empty(), &mut writer, &quick(), &Done::default(), &Done::default(), &AtomicU64::new(0))
+            .await;
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+}
+
 #[tokio::test]
 async fn the_copy_itself() {
     // both directions, each ending on its own

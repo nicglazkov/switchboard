@@ -33,4 +33,10 @@ jobs:
               note = re.search(r"(?im)^## Platform support[ \t]*$([\s\S]*?)(?=^## |\Z)", body)
               if not note or not note.group(1).strip():
                   raise SystemExit("Describe the effect on each app under ## Platform support.")
+              platforms = {"Mac": "mac(?:os)?", "Windows": "windows", "Linux": "linux",
+                           "iPhone": "(?:iphone|ios)", "Android": "android"}
+              missing = [name for name, pattern in platforms.items()
+                         if not re.search(r"\b" + pattern + r"\b", note.group(1), re.I)]
+              if missing:
+                  raise SystemExit("Include a decision for " + ", ".join(missing) + " under ## Platform support.")
           PY

@@ -17,6 +17,13 @@ def plain(s):
         r"(?i)\b(token|secret|password|passphrase|api key|bearer|https?|www)\b|\.\S|--|\S{32}|\d{7}", s)
 
 
+def spoken_reply(text):
+    """A short answer from a watched chat, never a command or numbered list."""
+    return (plain(text) and len(text.split()) <= 32
+            and len(re.split(r'[.?!]\s+(?=\S)', text)) <= 2
+            and not re.search(r'(?i)^\s*(?:- |\d+\. |(?:git|npm|sudo|curl|pip|python3?|echo|cd|cargo|ssh|docker) )|_', text))
+
+
 def harmless(q):
     if (not q.get('id') or q.get('agent') != 'claude' or q.get('cut') or q.get('hidden')
             or q.get('by') is not None or q.get('note') is not None):
@@ -48,9 +55,14 @@ class Voice:
         self.app, self.clock = app, clock
         self.lock, self.tickets = threading.Lock(), {}
 
-    def keep(self, owner, data, say, seconds=45, **extra):
+    def keep(self, owner, data, say, seconds=45, replacing=None, **extra):
         token = secrets.token_urlsafe(24)
         with self.lock:
+            if replacing:
+                current = self.tickets.get(replacing)
+                if not current or current[0] != owner or current[1] <= self.clock():
+                    return reply('That request expired or was already used.', keep=owner[3])
+                del self.tickets[replacing]
             if owner[3]:
                 self.tickets = {k: v for k, v in self.tickets.items() if v[0] != owner}
             if len(self.tickets) >= 512:
@@ -66,12 +78,17 @@ class Voice:
 
     def turn(self, body, origin, peer, ua):
         board_mode = body.get('op') == 'board'
-        owner = (origin, peer, body['session'], board_mode)
+        owner = (origin, peer, body.get('session'), board_mode)
         if not isinstance(owner[2], str) or not re.fullmatch('[A-Za-z0-9_-]{16,80}', owner[2]):
+            return reply('Open voice again.')
+        if not isinstance(body.get('text', ''), str) or (body.get('ticket') is not None and not isinstance(body['ticket'], str)):
             return reply('Open voice again.')
         text = body.get('text', '').strip()
         if len(text) > (LONGEST if board_mode else 4000) or not text.isprintable():
             return reply('Try a shorter message.', keep=True)
+        if not text and not body.get('ticket'):
+            # A silent poll needs a ticket. Never clear pending words on empty input.
+            return reply('What would you like to do?')
         word = text.lower().rstrip('?.!')
         if board_mode and len(text) <= 500:
             polite = re.sub(r'^please +', '', word)
@@ -80,7 +97,7 @@ class Voice:
                 text = re.sub(r'^please +', '', text, flags=re.I)
         # Lowercasing can expand one character into two. Capture message offsets
         # in the original text so no leading character gets dropped.
-        token = body.get('ticket')
+        token = body.get('ticket') or None
         if board_mode and word in ('stop talking', 'end voice', 'go back', 'back to the board'):
             with self.lock:
                 self.tickets = {k: v for k, v in self.tickets.items() if v[0] != owner}
@@ -90,28 +107,35 @@ class Voice:
             item = self.tickets.get(token)
             if token and (not item or item[0] != owner):
                 return reply('That request expired or was already used.', keep=board_mode)
-            if token and (not item[2].get('watch') or (board_mode and word) or word in ('cancel', 'no', 'stop')):
+            if token and not text and not item[2].get('watch'):
+                return reply('I didn’t hear an answer. Please say it again.', keep=True, ticket=token)
+            if token and (not item[2].get('watch') or word in ('cancel', 'no', 'stop')):
                 del self.tickets[token]
         if board_mode and token and item[2].get('watch') and word in ('cancel that', 'stop working'):
-            return reply('Check the chat to stop work that already started.', keep=True)
+            return reply('Check the chat to stop work that already started.', keep=True, watch=True, ticket=token)
         if word in ('cancel', 'no', 'stop') or (board_mode and token and word in ('cancel that', 'stop working')):
             return reply('Cancelled.')
         if token and item[2].get('watch'):
             if board_mode and word:
                 if self.command(word):
                     return self.turn(dict(body, ticket=None, heard=False, text=text), origin, peer, ua)
-                data = item[2]
+                data = dict(item[2])
                 if data.get('job'):
                     job = self.app.job('server', data['job'])
-                    if job.get('state') != 'done' or job.get('maybe_sent') or job.get('machine') != data['machine']:
-                        return reply('Still waiting for the chat. Your words are saved.', keep=True)
+                    if job.get('state') == 'error' or job.get('maybe_sent') or (
+                            job.get('state') == 'done' and job.get('machine') != data['machine']):
+                        with self.lock:
+                            self.tickets.pop(token, None)
+                        return reply('Check the chat before sending. Your new words were not sent.', keep=True)
+                    if job.get('state') != 'done':
+                        return reply('Still waiting for the chat. Your words are saved.', keep=True, watch=True, ticket=token)
                     data = dict(data, sid=job.get('sid') or data['sid'])
                 rows = [c for c in self.chats() if (c['machine'], c['sid']) == (data['machine'], data['sid'])]
                 if len(rows) != 1 or text.startswith(('/', '!')) or word in ('yes', 'allow once', 'deny'):
-                    return reply('Check the chat before sending.', keep=True)
+                    return reply('Check the chat before sending.', keep=True, watch=True, ticket=token)
                 c = rows[0]
                 label = self.label(c)
-                return self.confirm(owner, dict(name=label, label=label, text=text, chat=self.identity(c)), 'Send this reply')
+                return self.confirm(owner, dict(name=label, label=label, text=text, chat=self.identity(c)), 'Send this reply', replacing=token)
             result = self.watch(owner, token, item[2])
             if not result.get('watch'):
                 with self.lock:
@@ -229,10 +253,12 @@ class Voice:
             if word in ('open', 'switch to', 'talk to', 'tell', 'ask', 'message', 'send'):
                 return reply('Which chat did you mean?')
             defaults = body.get('defaults') or {}
+            if not isinstance(defaults, dict):
+                return reply('Check New chat settings.', keep=True)
             agents = {'claude': 'Claude Code', 'codex': 'Codex', 'antigravity': 'Antigravity',
                       'opencode': 'OpenCode', 'copilot': 'GitHub Copilot'}
             agent = defaults.get('agent') or 'claude'
-            if agent not in agents:
+            if not isinstance(agent, str) or agent not in agents:
                 return reply('Choose an agent in New chat.', keep=True)
             # Never replay trust, flags, tools, approvals or the old prompt.
             options = {k: defaults[k] for k in ('agent', 'account', 'model')
@@ -358,14 +384,28 @@ class Voice:
                 for p in self.app.feat.projects.view()['projects'] for c in p['copies']]
         return self.matches(rows, name)
 
+    def project_pick(self, rows, text):
+        if len(rows) == 1:
+            return rows[0]
+        if (not rows or len({r['project'] for r in rows}) != 1 or len({r['folder'] for r in rows}) != 1
+                or len({r['machine'] for r in rows}) != len(rows)):
+            return None
+        try:
+            pick = self.app.feat.auto.route(text, folder=rows[0]['folder'], rules_only=True,
+                                            only=[r['machine'] for r in rows])
+        except Exception:
+            return None
+        return next((r for r in rows if not pick.get('create') and r['machine'] == pick.get('machine')
+                     and r['folder'] == pick.get('folder')), None)
+
     def project(self, owner, name, text):
         rows = self.projects(name)
-        if len(rows) != 1:
+        c = self.project_pick(rows, text)
+        if not c:
             return self.clarify(rows)
-        c = rows[0]
         return self.confirm(owner, dict(project=c, name=name, label=self.label(c), text=text), 'Start a new chat with Claude Code')
 
-    def confirm(self, owner, action, what):
+    def confirm(self, owner, action, what, replacing=None):
         if not plain(action['label']) or action['label'] == 'a chat with a private title' or action.get('text', '').lstrip().startswith(('/', '!')):
             return reply('Open the chat to do that.', keep=owner[3])
         if len(action.get('text', '')) > LONG:
@@ -374,7 +414,7 @@ class Voice:
         ending = '?' if owner[3] else '? Say yes or no.'
         if what == 'Talk':
             return self.keep(owner, action, f"Talk to {action['label']}{ending}", confirm=True)
-        return self.keep(owner, action, f"{what} in {action['label']}{ending}", confirm=True)
+        return self.keep(owner, action, f"{what} in {action['label']}{ending}", confirm=True, replacing=replacing)
 
     def ask(self, c):
         result = self.app.get('/api/asks/{machine}/{sid}'.format(**c))
@@ -402,7 +442,7 @@ class Voice:
             result = self.app.post('/api/new', dict(machine=c['machine'], folder=c['folder'], prompt=board_text(self.app, c['machine'], a['text']), **a['options']), ua, peer=peer)
         elif 'project' in a:
             c = a['project']
-            if self.projects(a['name']) != [c] or self.projects(a['label']) != [c]:
+            if self.project_pick(self.projects(a['name']), a['text']) != c or self.projects(a['label']) != [c]:
                 return stale
             result = self.app.post('/api/new', dict(machine=c['machine'], folder=c['folder'], prompt=board_text(self.app, c['machine'], a['text'])), ua, peer=peer)
         else:
@@ -456,7 +496,10 @@ class Voice:
             if job['state'] != 'done':
                 return reply('', watch=True, ticket=token)
             # The job may expire long before a long-running chat finishes.
-            data.update(sid=job.get('sid') or data['sid'], job=None)
+            with self.lock:
+                if token not in self.tickets:
+                    return reply('That request expired or was already used.', keep=owner[3])
+                data.update(sid=job.get('sid') or data['sid'], job=None)
         for c in self.chats():
             if (c['machine'], c['sid']) != (data['machine'], data['sid']):
                 continue
@@ -468,7 +511,8 @@ class Voice:
             if (c.get('status') in ('idle', 'done', 'stopped') and not c.get('turn_open')
                     and c.get('last_ts') and c['last_ts'] != data['last']):
                 rows = self.app.get('/api/transcript/{machine}/{sid}'.format(**c)).get('items', [])
-                if rows and rows[-1].get('k') == 'note' and rows[-1].get('what') == 'turn':
+                ended = rows and rows[-1].get('k') == 'note' and rows[-1].get('what') == 'turn'
+                if ended:
                     rows = rows[:-1]
                 if rows and data['last'] and rows[-1].get('ts') and rows[-1]['ts'] <= data['last']:
                     break
@@ -476,17 +520,18 @@ class Voice:
                     return reply(data['label'] + ' reported an error. Check the chat.')
                 if rows and rows[-1].get('k') == 'text':
                     text = rows[-1]['text']
-                    brief = plain(text) and (not owner[3] or not re.search(r'[.?!]\s+\S', text))
+                    brief = spoken_reply(text) if owner[3] else plain(text)
                     line = data['label'] + ' replied. ' + (text if brief else 'The answer is in the chat.')
                     label = self.label(c)
                     if owner[3] and (not plain(label) or len(self.matches(self.chats(), label)) != 1):
                         return reply(line, focus=dict(machine=c['machine'], sid=c['sid']))
                     if plain(label) and len(self.matches(self.chats(), label)) == 1:
                         action = dict(follow=True, chat=self.identity(c), name=label, label=label)
-                        return self.keep(owner, action, line if owner[3] else line + ' What should I say back?', 3600 if owner[3] else 45, follow=owner[3],
+                        return self.keep(owner, action, line if owner[3] else line + ' What should I say back?', 3600 if owner[3] else 45, follow=owner[3], replacing=token,
                                          **({'focus': dict(machine=c['machine'], sid=c['sid'])} if owner[3] else {}))
                     return reply(line)
-                if owner[3] and rows and rows[-1].get('k') not in ('user', 'tool'):
+                if owner[3] and rows and (rows[-1].get('k') not in ('user', 'tool') or
+                                          (ended and rows[-1].get('k') == 'tool')):
                     return reply(data['label'] + ' finished. Check the chat.')
             break
         return reply('', watch=True, ticket=token)
@@ -538,7 +583,15 @@ def mode(app, body, HttpError):
             if op == 'next':
                 req.update(message_id=mid, typed=body.get('typed') is True, text=prompt(path), heard=heard[-2000:],
                            cut=body.get('cut') is True, more=body.get('more') is True)
-            app._call(name, req, timeout=10)
+            try:
+                result = app._call(name, req, timeout=10)
+                known = result.get('hidden', True) is True
+            except HttpError as error:
+                # A missing style hint cannot undo a completed upload. Keep its
+                # receipt so a retry uses exactly the same file and message.
+                if not path or getattr(error, 'code', None) != 502:
+                    raise
+                known = False
         return {'path': path, 'hidden': known}
 
     # Keep the upload path and a digest, never the transcript. A retry must not re-arm a used note.
@@ -598,13 +651,19 @@ class VoicePlan:
             if op == 'renew' and self.trial:
                 raise self.error(409, 'The trial cannot be extended.')
             req['secret'] = self.secret
-            try:
-                reply = self.app._call(name, req, timeout=28 if op == 'start' else 9)
-            except Exception:
-                # A lost answer can mean it started. Reserve the slot until End or expiry.
-                raise self.error(502, 'ChatGPT voice is unavailable.') from None
+        try:
+            reply = self.app._call(name, req, timeout=28 if op == 'start' else 9)
+        except Exception as exc:
+            with self.lock:
+                if self.secret == req['secret'] and (op == 'end' or (
+                        op == 'start' and isinstance(exc, self.error) and not getattr(exc, 'maybe_delivered', True))):
+                    self.owner = self.secret = None
+            raise self.error(502, 'ChatGPT voice is unavailable.') from None
+        with self.lock:
+            if self.secret != req['secret']:
+                raise self.error(409, 'ChatGPT voice ended.')
             if op == 'end':
                 self.owner = self.secret = None
-            elif op == 'renew':
-                self.until = now + 60
+            elif op in ('start', 'renew'):
+                self.until = self.clock() + 60
             return {k: reply[k] for k in ('ok', 'events', 'sdp') if k in reply}

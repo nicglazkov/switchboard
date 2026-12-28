@@ -2,7 +2,7 @@
 one --settings value), the saved agents and styles the pickers list, and forking a chat."""
 import json
 import sys
-import time
+from tests.helpers import until
 import unittest
 from pathlib import Path
 
@@ -100,12 +100,7 @@ class SettingsFlagsAgentTest(RpcBase):
 
 class SettingsFlagsHttpTest(ServerBase):
     def wait(self, verb):
-        for _ in range(50):
-            got = [r for n, r in self.f.calls if r['verb'] == verb]
-            if got:
-                return got
-            time.sleep(0.05)
-        return []
+        return until(lambda: [r for n, r in self.f.calls if r['verb'] == verb], verb)
 
     def test_an_older_agent_is_told_to_update(self):
         self.app.fleet.poll()

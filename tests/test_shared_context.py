@@ -443,6 +443,18 @@ class ForCodexTest(Base):
         self.assertIn(r'@C:\outside\secret.md', left)
         self.assertIn(r'@\\srv\share\c.md', left)
 
+        allowed.unlink()
+        allowed_fwd.write_bytes(b'x' * (self.sb.SHARE_FILE_MAX + 1))
+        drive_map['C:/denied.md'] = denied = self.repo / 'denied.md'
+        denied.write_text('private')
+        (self.repo / 'CLAUDE.md').write_text(r'@C:\notes\a.md @C:/notes/b.md @C:/denied.md')
+        read = self.sb._share_read
+        with mock.patch.object(self.sb, 'IS_WIN', True), mock.patch.object(self.sb, 'Path', side_effect=fake_path), \
+                mock.patch.object(self.sb, '_share_read', side_effect=lambda p: None if p == denied else read(p)):
+            left = self.for_codex().split('Left out', 1)[1]
+        for ref in (r'C:\notes\a.md', 'C:/notes/b.md', 'C:/denied.md'):
+            self.assertIn('@' + ref, left)
+
     def test_a_home_folder_that_is_a_repository_opens_nothing(self):
         self.private()
         (self.home / '.git').mkdir()

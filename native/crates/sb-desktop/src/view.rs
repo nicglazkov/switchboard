@@ -77,6 +77,10 @@ actions!(
         TurnRight,
         TurnUp,
         TurnDown,
+        PanLeft,
+        PanRight,
+        PanUp,
+        PanDown,
         ZoomIn,
         ZoomOut,
         ResetView
@@ -155,6 +159,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("right", TurnRight, s),
         KeyBinding::new("up", TurnUp, s),
         KeyBinding::new("down", TurnDown, s),
+        KeyBinding::new("shift-left", PanLeft, s),
+        KeyBinding::new("shift-right", PanRight, s),
+        KeyBinding::new("shift-up", PanUp, s),
+        KeyBinding::new("shift-down", PanDown, s),
         KeyBinding::new("=", ZoomIn, s),
         KeyBinding::new("+", ZoomIn, s),
         KeyBinding::new("-", ZoomOut, s),
@@ -584,6 +592,7 @@ pub struct BoardView {
     /// The details panel, the flags drawer and the notices tray: each wears the shared scrollbar.
     pub ins_scroll: ScrollHandle,
     /// Project notes from other computers for the selected chat (#223, read-only): (chat key, result).
+    pub proj_notes_request: u64,
     pub proj_notes: Option<(String, Option<Result<sb_core::project_notes::ApiProjectNotes, String>>)>,
     /// Expanded note keys ("machine:agent:name") in the project notes card.
     pub proj_notes_open: HashSet<String>,
@@ -1135,6 +1144,7 @@ impl BoardView {
             board_scroll: ScrollHandle::new(),
             lanes_x: ScrollHandle::new(),
             ins_scroll: ScrollHandle::new(),
+            proj_notes_request: 0,
             proj_notes: None,
             proj_notes_open: HashSet::new(),
             flags_scroll: ScrollHandle::new(),
@@ -1323,7 +1333,8 @@ impl BoardView {
         self.harbor_pick(key.as_ref());
         self.sub_list_follow(key.as_deref(), cx);
         if let Some(k) = &key {
-            let need = self.proj_notes.as_ref().is_none_or(|(pk, _)| pk != k);
+            let need =
+                self.proj_notes.as_ref().is_none_or(|(pk, _)| self.app.read(cx).notes_key(k).as_ref() != Some(pk));
             if need
                 && let Some(s) = self.app.read(cx).snap.session(k).cloned()
                 && (!s.project.is_empty() || !s.folder.is_empty())
@@ -2824,6 +2835,19 @@ impl BoardView {
                     }
                 }
                 // term=<machine:sid>: open that chat's terminal; term without a key, the selected chat's.
+                #[cfg(feature = "shots")]
+                "formatted" | "grid" => {
+                    // Use the same fixture and the normal provider gate for both views.
+                    let key = arg.replacen('/', ":", 1);
+                    self.app.update(cx, |s, _| {
+                        if what == "formatted" {
+                            s.settings.chat_views.insert(key.clone());
+                        } else {
+                            s.settings.chat_views.remove(&key);
+                        }
+                    });
+                    self.open_terminal(key, false, cx);
+                }
                 "term" => {
                     // (machine/sid also works: the shots script splits its arguments on ':')
                     if let Some(k) = if arg.is_empty() {
@@ -2988,6 +3012,7 @@ impl BoardView {
                 "add" => self.add_open = true,
                 // addterm: the chevron's menu, the shells first. local=<n>: n tabs with a shell on this computer.
                 "addterm" => {
+                    crate::state::find_shells(cx);
                     self.add_open = true;
                     self.add_terms = true;
                 }
@@ -3879,6 +3904,10 @@ impl Render for BoardView {
             .on_action(cx.listener(|this, _: &TurnRight, _, cx| this.on_steer(Steer::Turn(-STEER[0], 0.), cx)))
             .on_action(cx.listener(|this, _: &TurnUp, _, cx| this.on_steer(Steer::Turn(0., STEER[1]), cx)))
             .on_action(cx.listener(|this, _: &TurnDown, _, cx| this.on_steer(Steer::Turn(0., -STEER[1]), cx)))
+            .on_action(cx.listener(|this, _: &PanLeft, _, cx| this.on_steer(Steer::Pan(-36., 0.), cx)))
+            .on_action(cx.listener(|this, _: &PanRight, _, cx| this.on_steer(Steer::Pan(36., 0.), cx)))
+            .on_action(cx.listener(|this, _: &PanUp, _, cx| this.on_steer(Steer::Pan(0., -36.), cx)))
+            .on_action(cx.listener(|this, _: &PanDown, _, cx| this.on_steer(Steer::Pan(0., 36.), cx)))
             .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.on_steer(Steer::Zoom(NEARER), cx)))
             .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.on_steer(Steer::Zoom(1. / NEARER), cx)))
             .on_action(cx.listener(|this, _: &ResetView, _, cx| this.on_steer(Steer::Reset, cx)))
@@ -4031,7 +4060,7 @@ impl Render for BoardView {
         }
         root = root.children(self.group_menu_el(&c, w));
         root = root.children(self.float_layer(&c, w, h));
-        root = root.children(self.add_menu(&c, w));
+        root = root.children(self.add_menu(&c, w, h));
         root = root.children(self.all_tabs_menu(&c, w, h));
         root = root.children(self.app_menu(&c, decorations));
         root = root.children(self.update_pop(&c, w));
@@ -4784,7 +4813,7 @@ impl BoardView {
                 let waiting = j.waiting.is_some() && !ended;
                 let id = j.id.clone();
                 let url = j.url.clone();
-                let steps = j.kind.steps(&j.label).len().max(2) as f32 - 1.0;
+                let steps = j.steps().len().max(2) as f32 - 1.0;
                 let frac = if done {
                     1.0
                 } else {

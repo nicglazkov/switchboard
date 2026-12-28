@@ -443,6 +443,7 @@ pub enum TermEvent {
 }
 
 pub struct TermTab {
+    chat_home: String,
     app: Entity<AppState>,
     /// The board key ("machine:sid") once known.
     pub key: Option<String>,
@@ -631,6 +632,11 @@ impl Focusable for TermTab {
 #[cfg(test)]
 pub const TEST_WS: &str = "ws://127.0.0.1:1/term?t=fixture";
 
+// Bound paste memory independently of the input channel so a key or Ctrl-C can still go through.
+const PASTE_SLOTS: usize = 4;
+const PASTE_BYTES: usize = 4 * 1024 * 1024;
+const PASTE_BUSY: &str = "The paste is too large or the terminal is busy. Wait or paste a smaller part.";
+
 impl TermTab {
     pub fn new(start: Start, cx: &mut Context<Self>) -> TermTab {
         let app = crate::state::app(cx);
@@ -660,6 +666,7 @@ impl TermTab {
         let finds = cx.subscribe(&find, |this, bar, ev, cx| this.on_find(&bar, ev, cx));
         let found = cx.observe(&find, |_, _, cx| cx.notify());
         let mut tab = TermTab {
+            chat_home: app.read(cx).chat_home(),
             app: app.clone(),
             key: None,
             machine: String::new(),
@@ -936,8 +943,9 @@ impl TermTab {
     /// The tab is no longer on screen (another tab shows, or it closed): it stops counting as focused, so its bell
     /// shows on the tab again. Hidden, it gets no frame to notice by itself.
     pub fn hide(&mut self, cx: &mut Context<Self>) {
+        self.grid_view.update(cx, |g, _| g.hidden = true);
         self.close_colors(cx);
-        self.find.update(cx, |b, _| b.hidden = true);
+        self.find.update(cx, |b, cx| b.set_hidden(true, cx));
         self.changes.update(cx, |c, _| c.hide());
         if let Some(p) = &self.page {
             self.focused = false;
@@ -1429,6 +1437,9 @@ impl TermTab {
     }
 
     fn dial_again(&mut self, cx: &mut Context<Self>) {
+        if !self.same_home(cx) {
+            return;
+        }
         self.epoch += 1;
         let epoch = self.epoch;
         self.quiet = false;
@@ -1444,7 +1455,8 @@ impl TermTab {
             );
             return self.changed(cx);
         };
-        let core = self.app.read(cx).core.clone();
+        let app = self.app.read(cx);
+        let core = app.page_core.clone();
         cx.spawn(async move |this, cx| {
             let res = cx.background_executor().spawn(async move { core.term_ticket(&req) }).await;
             let _ = this.update(cx, |t, cx| t.took_ticket(epoch, res, cx));
@@ -1454,7 +1466,7 @@ impl TermTab {
     }
 
     fn took_ticket(&mut self, epoch: u64, res: Result<TermTicket, TermError>, cx: &mut Context<Self>) {
-        if epoch != self.epoch {
+        if epoch != self.epoch || !self.same_home(cx) {
             return;
         }
         match res {
@@ -1645,6 +1657,11 @@ impl TermTab {
                     }
                 }
                 FromHub::CutOff => self.paste_stopped_note(cx),
+                FromHub::InputFailed => self.note(
+                    "Some input did not reach the terminal",
+                    "Check what the shell received before typing it again.",
+                    cx,
+                ),
                 FromHub::SnapshotBegin => {
                     // the screen follows, for a clean grid: this view's scrollback stays above it
                     self.rebuild();
@@ -2136,8 +2153,12 @@ impl TermTab {
 
     /// Reads what the chat runs with, for the bar's flags summary.
     pub fn load_flags(&mut self, cx: &mut Context<Self>) {
+        if !self.same_home(cx) {
+            return;
+        }
         let (Some(sid), m) = (self.sid.clone(), self.machine.clone()) else { return };
-        let core = self.app.read(cx).core.clone();
+        let app = self.app.read(cx);
+        let core = app.page_core.clone();
         cx.spawn(async move |this, cx| {
             let res = cx.background_executor().spawn(async move { core.flags_view(&m, &sid) }).await;
             if let Ok(v) = res {
@@ -2230,27 +2251,6 @@ impl TermTab {
                 }
                 cx.background_executor().timer(Duration::from_millis(500)).await;
             }
-        })
-        .detach();
-    }
-
-    /// Types them once the tab is attached (it may still be connecting, or bringing a stopped chat back), giving up
-    /// after a couple of minutes.
-    pub fn type_when_open(&mut self, cmds: Vec<String>, cx: &mut Context<Self>) {
-        if self.stopped() {
-            self.start_way(Way::Whole, cx);
-        }
-        cx.spawn(async move |this, cx| {
-            for _ in 0..OPEN_WAIT_TICKS {
-                match this.update(cx, |t, _| t.ready()) {
-                    Ok(true) => break,
-                    Ok(false) => cx.background_executor().timer(Duration::from_millis(500)).await,
-                    Err(_) => return,
-                }
-            }
-            // Claude Code draws its prompt a moment after the attach.
-            cx.background_executor().timer(Duration::from_millis(1200)).await;
-            let _ = this.update(cx, |t, cx| t.type_cmds(cmds, cx));
         })
         .detach();
     }
@@ -2506,28 +2506,41 @@ impl TermTab {
     }
 
     /// As `send`, and the hub says when it has all of it (a shell on this computer has no link to lose).
-    fn send_paste(&mut self, bytes: Vec<u8>) {
-        if self.local.is_some() {
-            return self.send(bytes);
+    fn send_paste(&mut self, bytes: Vec<u8>) -> bool {
+        if bytes.len() > PASTE_BYTES || self.pasting >= PASTE_SLOTS {
+            return false;
         }
         self.last_key.set(AppState::now());
-        if let Some(tx) = &self.conn
-            && tx.try_send(ToHub::Paste(bytes)).is_ok()
-        {
-            self.pasting += 1;
+        let Some(tx) = &self.conn else { return false };
+        if self.local.is_some() {
+            return self.pty.as_ref().is_some_and(|pty| pty.paste(tx, bytes));
         }
+        if tx.try_send(ToHub::Paste(bytes)).is_err() {
+            return false;
+        }
+        self.pasting += 1;
+        true
     }
 
     /// Typing: back to the bottom, selection gone, bytes out.
     pub(crate) fn typed(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
         self.typing(cx);
-        self.send(bytes);
+        self.send_keys(bytes, cx);
+    }
+
+    fn send_keys(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        self.last_key.set(AppState::now());
+        if !self.same_home(cx) || self.conn.as_ref().is_none_or(|tx| tx.try_send(ToHub::Input(bytes)).is_err()) {
+            self.note("Keys weren’t sent", "Check the connection and type them again.", cx);
+        }
     }
 
     fn pasted(&mut self, text: &str, bracketed: bool, cx: &mut Context<Self>) {
+        if !self.same_home(cx) || text.len() > PASTE_BYTES || !self.send_paste(keys::paste(text, bracketed)) {
+            return self.not_pasted_note(PASTE_BUSY, cx);
+        }
         self.line.pasted();
         self.typing(cx);
-        self.send_paste(keys::paste(text, bracketed));
     }
 
     fn typing(&mut self, cx: &mut Context<Self>) {
@@ -2637,9 +2650,11 @@ impl TermTab {
                 self.line.pasted();
             }
             if paste {
-                self.send_paste(bytes)
+                if !self.send_paste(bytes) {
+                    self.not_pasted_note(PASTE_BUSY, cx);
+                }
             } else {
-                self.send(bytes)
+                self.send_keys(bytes, cx);
             }
             self.tell_draft(cx);
         } else if paste {
@@ -3582,6 +3597,7 @@ impl TermTab {
         let size = look.size.unwrap_or(sb_core::term::scheme::SIZE_DEFAULT);
         let step = |id: &'static str, ic: &'static str, up: bool| {
             ui::icon_btn(t, id, ic, 26.)
+                .aria_label(if up { "Increase terminal text size" } else { "Decrease terminal text size" })
                 .shadow(vec![Theme::ring(t.line2)])
                 .on_click(cx.listener(move |_, _: &gpui::ClickEvent, _, cx| step_size(Some(up), cx)))
         };
@@ -3941,6 +3957,10 @@ fn clipboard_text(cx: &App) -> Option<String> {
 }
 
 impl TermTab {
+    fn same_home(&self, cx: &App) -> bool {
+        self.local.is_some() || self.chat_home == self.app.read(cx).chat_home()
+    }
+
     fn visible_page(&self) -> Option<Entity<ChatPage>> {
         self.page.clone().or_else(|| {
             let (key, chat) = self.view_choice.as_ref()?;
@@ -3949,6 +3969,19 @@ impl TermTab {
             }
             self.conversation.clone()
         })
+    }
+
+    fn supports_conversation(&self, key: &str, cx: &App) -> bool {
+        let Some(s) = self.chat(cx).filter(|s| s.key == key) else { return false };
+        let Some(m) = self.app.read(cx).snap.machine(&s.machine) else { return false };
+        let agent = s.agent.as_deref().unwrap_or("claude");
+        let runtime = if agent == "silk" { "claude" } else { agent };
+        matches!(runtime, "claude" | "codex")
+            && (m.agent_features.is_empty()
+                || m.agent_features
+                    .get(agent)
+                    .or_else(|| m.agent_features.get(runtime))
+                    .is_some_and(|row| row.iter().any(|v| v == "transcript") && row.iter().any(|v| v == "terminal")))
     }
 
     fn sync_conversation(&mut self, cx: &mut Context<Self>) {
@@ -3968,18 +4001,7 @@ impl TermTab {
         }
         // A background process can have moved to another session after /clear.
         // Keep the existing terminal until the board identifies this exact chat.
-        if self.chat(cx).is_none_or(|s| {
-            let snap = &self.app.read(cx).snap;
-            let agent = s.agent.as_deref().unwrap_or("claude");
-            let runtime = if agent == "silk" { "claude" } else { agent };
-            s.key != key
-                || !matches!(runtime, "claude" | "codex")
-                || snap.machine(machine).is_some_and(|m| {
-                    m.agent_features.get(agent).or_else(|| m.agent_features.get(runtime)).is_some_and(|row| {
-                        !row.iter().any(|v| v == "transcript") || !row.iter().any(|v| v == "terminal")
-                    })
-                })
-        }) {
+        if !self.supports_conversation(&key, cx) {
             self.view_choice = None;
             self.conversation = None;
             return;
@@ -4077,7 +4099,9 @@ impl TermTab {
     /// Recheck identity, input ownership and the actual screen after the asynchronous question check.
     /// One channel write keeps Return with its paste. Neither part is queued for a reconnect.
     pub(crate) fn chat_input(&mut self, key: &str, epoch: u64, text: &str, cx: &App) -> bool {
-        if self.epoch != epoch
+        if !self.same_home(cx)
+            || self.epoch != epoch
+            || !self.supports_conversation(key, cx)
             || self.chat_wait().is_some()
             || self.visible_page().is_none()
             || self.key.as_deref() != Some(key)
@@ -4090,9 +4114,7 @@ impl TermTab {
         }
         let Some(bytes) = keys::chat_input(text) else { return false };
         self.take_size();
-        let before = self.pasting;
-        self.send_paste(bytes);
-        self.pasting > before
+        self.send_paste(bytes)
     }
 
     pub(crate) fn chat_check(&self, key: &str, cx: &App) -> (u64, gpui::Task<Option<bool>>) {
@@ -4102,6 +4124,12 @@ impl TermTab {
 
 impl Render for TermTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.same_home(cx) {
+            if let Some(page) = self.visible_page() {
+                page.update(cx, |p, _| p.hide());
+            }
+            return div().p(px(16.)).child("The home changed. Close this tab and reopen the chat.").into_any_element();
+        }
         // Screenshots: a faked live state stands for an open terminal, whatever the (fixture) connection did.
         if self.fake_live.is_some() {
             self.phase = Phase::Open;
@@ -4544,19 +4572,24 @@ pub struct GridView {
     look: Option<(colors::Palette, grid::CursorLook, f32)>,
     /// The tab's output count (`TermTab::content`) this view last drew.
     drawn: u64,
+    hidden: bool,
     _sub: Subscription,
 }
 
 impl GridView {
     fn new(tab: Entity<TermTab>, cx: &mut Context<Self>) -> GridView {
-        let _sub = cx.observe(&tab, |_, _, cx| cx.notify());
-        GridView { tab: tab.downgrade(), look: None, drawn: 0, _sub }
+        let _sub = cx.observe(&tab, |grid, _, cx| {
+            if !grid.hidden {
+                cx.notify();
+            }
+        });
+        GridView { tab: tab.downgrade(), look: None, drawn: 0, hidden: false, _sub }
     }
 
     /// What the grid paints with; a change re-renders it.
     fn set(&mut self, pal: colors::Palette, cursor: grid::CursorLook, font: f32, cx: &mut Context<Self>) {
         let look = Some((pal, cursor, font));
-        if self.look != look {
+        if std::mem::take(&mut self.hidden) || self.look != look {
             self.look = look;
             cx.notify();
         }
@@ -5299,6 +5332,26 @@ mod held_paste_tests {
     }
 
     #[gpui::test]
+    fn another_agents_controls_never_enable_chat_input(cx: &mut TestAppContext) {
+        let (tab, _) = attached_chat(cx);
+        tab.update(cx, |t, cx| {
+            let key = t.key.clone().unwrap();
+            t.view_choice = Some((key.clone(), true));
+            t.sync_conversation(cx);
+            assert!(t.visible_page().is_some());
+            t.app.update(cx, |app, _| {
+                let rows = &mut app.snap.machines[0].agent_features;
+                rows.clear();
+                rows.insert("codex".into(), vec!["terminal".into(), "transcript".into()]);
+            });
+            assert!(!t.supports_conversation(&key, cx));
+            assert!(!t.chat_input(&key, t.epoch, "late", cx));
+            t.sync_conversation(cx);
+            assert!(t.visible_page().is_none());
+        });
+    }
+
+    #[gpui::test]
     fn codex_uses_its_own_capabilities_and_transcript(cx: &mut TestAppContext) {
         let (tab, _) = attached_chat(cx);
         tab.update(cx, |t, cx| {
@@ -5452,6 +5505,12 @@ mod held_paste_tests {
             assert!(!t.chat_input(&key, epoch, "message", cx));
             assert!(t.line.draft());
             assert!(sent(&rx).is_empty());
+            t.detach();
+            assert!(t.conn.is_none());
+            assert_ne!(t.epoch, epoch);
+            assert!(!t.chat_input(&key, epoch, "late", cx));
+            assert_eq!(page.read(cx).typed(), "draft");
+            assert!(matches!(rx.try_recv(), Ok(ToHub::Close)));
         });
     }
 
@@ -5855,6 +5914,65 @@ mod held_paste_tests {
     }
 
     #[gpui::test]
+    fn a_card_cannot_replace_held_keys_or_finish_on_another_link(cx: &mut TestAppContext) {
+        let (tab, rx) = attached_chat(cx);
+        tab.update(cx, |t, cx| {
+            t.hold(b"mine", cx);
+            t.reply_when_open("yes".into(), |ok, _| assert!(!ok), cx);
+            assert!(t.waits_behind());
+            t.ahead.clear();
+            t.reply_when_open("yes".into(), |ok, _| assert!(!ok), cx);
+        });
+        cx.run_until_parked();
+        tab.update(cx, |t, _| t.epoch += 1);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert!(!sent(&rx).contains('\r'));
+    }
+
+    #[gpui::test]
+    fn a_replaced_home_cannot_take_a_ticket_or_file(cx: &mut TestAppContext) {
+        let (tab, _rx) = attached_chat(cx);
+        tab.update(cx, |t, cx| {
+            let epoch = t.epoch;
+            t.app.update(cx, |a, _| {
+                a.paired_home(Some("first"));
+                a.paired_home(Some("second"));
+            });
+            t.dial_again(cx);
+            assert_eq!(t.epoch, epoch);
+            let (machine, key) = (t.machine.clone(), t.key.clone());
+            assert!(!t.deliver_upload(&machine, key.as_deref(), "file", cx));
+        });
+    }
+
+    #[gpui::test]
+    fn a_closed_writer_reports_unsent_keys(cx: &mut TestAppContext) {
+        let (tab, rx) = attached(cx);
+        rx.close();
+        tab.update(cx, |t, cx| {
+            t.typed(vec![b'x'], cx);
+            assert_eq!(notes(t), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn full_paste_queue_reports_refusal_and_keeps_keys(cx: &mut TestAppContext) {
+        let (tab, rx) = attached(cx);
+        tab.update(cx, |t, cx| {
+            for _ in 0..PASTE_SLOTS {
+                assert!(t.send_paste(vec![b'a']));
+            }
+            t.pasted("extra", false, cx);
+            assert!(notes(t) > 0);
+            t.send(vec![b'x']);
+            t.hear(vec![FromHub::Pasted], cx);
+            assert!(t.send_paste(vec![b'b']));
+        });
+        assert_eq!(sent(&rx), format!("{}xb", "a".repeat(PASTE_SLOTS)));
+    }
+
+    #[gpui::test]
     fn a_paste_waits_for_a_dropped_link_in_order(cx: &mut TestAppContext) {
         let (tab, rx) = attached(cx);
         tab.update(cx, |t, cx| {
@@ -5908,12 +6026,40 @@ mod held_paste_tests {
     }
 
     #[gpui::test]
+    fn a_failed_local_write_is_visible(cx: &mut TestAppContext) {
+        let (tab, _rx) = attached(cx);
+        tab.update(cx, |t, cx| {
+            t.on_hub(t.epoch, vec![FromHub::InputFailed], cx);
+            assert_eq!(notes(t), 1);
+        });
+    }
+
+    #[gpui::test]
     fn a_paste_that_ctrl_c_stopped_is_said_at_once(cx: &mut TestAppContext) {
         let (tab, _rx) = attached(cx);
         tab.update(cx, |t, cx| {
             t.on_hub(t.epoch, vec![FromHub::CutOff], cx);
             assert_eq!(notes(t), 1);
         });
+    }
+
+    #[gpui::test]
+    fn switching_tabs_does_not_invalidate_the_hidden_grid(cx: &mut TestAppContext) {
+        let (tab, _rx) = attached(cx);
+        let grid = tab.update(cx, |t, cx| {
+            t.hide(cx);
+            t.grid_view.clone()
+        });
+        let count = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = count.clone();
+        let _sub = tab.update(cx, |_, cx| cx.observe(&grid, move |_, _, _| seen.set(seen.get() + 1)));
+        for _ in 0..8 {
+            tab.update(cx, |_, cx| cx.notify());
+        }
+        assert_eq!(count.get(), 0);
+        grid.update(cx, |g, _| g.hidden = false);
+        tab.update(cx, |_, cx| cx.notify());
+        assert!(count.get() > 0);
     }
 
     #[gpui::test]

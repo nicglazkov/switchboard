@@ -295,7 +295,8 @@ class Places:
 class SubChats:
     def __init__(self, app, dispatch, http_error, log):
         self.app, self.dispatch, self.HttpError, self.log = app, dispatch, http_error, log
-        self.going = threading.Lock()  # one start or message at a time: what is counted and compared can't change meanwhile
+        self.going = threading.Lock()  # serialize admission against starts
+        self.telling = {}  # one preflight and delivery at a time per task
         self.lock = threading.Lock()   # the links. Nothing else is locked while it is held
         # {"machine/sid" (or "machine/bg:<id>", until its chat has an id): {'machine', 'sid', 'by', 'id'?, 'at'}}
         self.links, self.mem = {}, durable.Memory(app.state_dir / 'subs.json', self._take)
@@ -427,7 +428,10 @@ class SubChats:
         machines, threads, me = self.app.fleet.snapshot()['machines'], self.dispatch.threads, ck(name, sid)
         if threads:
             threads.observe(machines, save=False)
-        parents, chats = self.dispatch._parents(), dict(threads.chats) if threads else {}
+        parents, chats = self.dispatch._parents(), {}
+        if threads:
+            with threads.lock:
+                chats = dict(threads.chats)
         rows = {ck(m['name'], s['sid']): (m, s) for m in machines for s in m.get('sessions') or [] if isinstance(s.get('sid'), str)}
         took = {}  # {chat: the one it took over from}, as the computers say it
         for k, c in [*chats.items(), *((k, dict(s, machine=m['name'])) for k, (m, s) in rows.items())]:
@@ -612,7 +616,10 @@ class SubChats:
         answer, {chat: (the one it goes on from, what started it, is it a copy)} as the launches themselves say)."""
         launches = self._launches()  # (before the links are read: what a job has made is in one of the two)
         threads, parents = self.dispatch.threads, self.dispatch._parents()
-        store, chats = threads.store() if threads else {'auto': {}, 'unlinked': {}}, dict(threads.chats) if threads else {}
+        store, chats = threads.store() if threads else {'auto': {}, 'unlinked': {}}, {}
+        if threads:
+            with threads.lock:
+                chats = dict(threads.chats)
         with self.dispatch.lock:
             origins = dict(self.dispatch.o)
         with self.lock:
@@ -1627,7 +1634,7 @@ class SubChats:
             there_is = self._again(home, up['sid'], (key, alternate), did)
             if there_is:
                 return there_is
-            self._room(home, up['sid'], did, target)
+            self._room(home, up['sid'], did, target, rec)
             plan['req'].update(self._agreed(needs))
             needs = self._open_needs(home, up['sid'], needs)
             if needs:
@@ -1635,7 +1642,7 @@ class SubChats:
                                   {'model': body.get('model') or None, 'effort': effort, 'machine': target, 'folder': folder},
                                   key=key, name=title, routed=routed)
             with d.placing:
-                self._room(home, up['sid'], did, target)  # (a task may have taken the last place since)
+                self._room(home, up['sid'], did, target, rec)  # (a task may have taken the last place since)
                 with d.lock:  # before its launch goes out: a server that ends in between still knows it
                     d.d[did] = rec
                     d._save()
@@ -1847,9 +1854,12 @@ class SubChats:
             return f"{says(n)} all chats {'is' if n == 1 else 'are'} waiting already, the most at a time. This one was not sent. Try again when some have started."
         return None
 
-    def _room(self, name, sid, did, machine):
+    def _room(self, name, sid, did, machine, rec):
         """May one more of this chat's sub-chats work, on that computer? Called for a start and for a message, which wakes one.
         One that waited for the person's yes had its place when it was asked about, so a yes is never lost to a full computer."""
+        block = self.dispatch.later.dispatch_block(rec)
+        if block:
+            raise self.HttpError(409, block)
         p = self.dispatch.later.places()
         if p is None:
             raise self.HttpError(503, "Couldn't check which chats are running. Nothing started or was sent. Wait a moment and try again.")
@@ -1890,7 +1900,7 @@ class SubChats:
     def tell(self, did, body):
         """POST /api/subchats/<id>/tell {from, text, id?}: the caller's own sub-chat, or the chat of a task it sent, gets a message. The
         same id is one message."""
-        d, text, mid = self.dispatch, body.get('text'), body.get('id')
+        text, mid = body.get('text'), body.get('id')
         if not isinstance(text, str) or not text.strip() or len(text) > SAY_MAX:
             raise self.HttpError(400, f'Write a message of up to {SAY_MAX} characters.')
         if mid is not None and not (isinstance(mid, str) and MESSAGE_RE.fullmatch(mid)):
@@ -1899,104 +1909,138 @@ class SubChats:
         self.app.need_jobs()
         if not self.woken(did, body.get('from')):
             raise self.HttpError(409, f'{NOT_YET} Nothing was sent. Send it again in a few seconds.')
-        with self.going:
-            last = self.mine(did, body.get('from'), True).get('tell') or {}
-            self._on()
-            self.app.need_jobs()  # a switch may be on its way
-            self.app.fleet.look(self.mine(did, body.get('from'), True)['machine'])
-            try:
-                self.follow(did)
-            except Unsure as e:
-                raise self.HttpError(409, f"{e} So nothing was sent. {'Try again in a minute.' if e.soon else 'Ask the user which chat to use.'}")
-            d.status(did)  # what it does now
-            rec = self.mine(did, body.get('from'), True)
-            why = None if rec.get('sub') else d.sent.persons(rec)
-            if why:
-                raise self.HttpError(409, f'{why} So only they can write to it, and nothing was sent.')
-            if rec.get('stop'):
-                raise self.HttpError(409, "It's being stopped, so nothing was sent.")
-            told = {'note': self.switch_note(rec)} if rec.get('switched') else {}
-            state, lost = rec['state'], rec['state'] == 'failed' and bool(rec.get('unsent'))
-            if lost and rec.get('unsure') and last.get('text') == said and self.app.clock() - last['at'] < SAY_SAME:
-                raise self.HttpError(409, 'Nobody knows whether this message arrived. Ask the user to look at that chat before you send it again.')
-            if mid and mid == last.get('id') and (not lost or last.get('text') != said):
-                if last.get('text') != said:
-                    raise self.HttpError(409, 'That message id was used for another message.')
-                return {'ok': True, 'id': did, 'state': 'working', **told}
-            if not lost and last.get('text') == said and (state in ('starting', 'working') or self.app.clock() - last['at'] < SAY_SAME):
-                return {'ok': True, 'id': did, 'state': state if state != 'starting' else 'working', 'again': True,
-                        'note': 'You sent this message already, so it was not sent again.'}
-            if not rec.get('sid'):
-                raise self.HttpError(409, "It hasn't started yet. Call check first." if state == 'starting' else
-                                     f"It didn't start, so there is nobody to tell. {rec.get('error') or ''}".strip())
-            if state in ('starting', 'working'):
-                raise self.HttpError(409, 'It is still working. Wait for its report with check, then tell it more.')
-            home, up = self._live(body.get('from'))
+        with self.lock:
+            gate = self.telling.setdefault(did, [threading.Lock(), 0])
+            gate[1] += 1
+        try:
+            with gate[0]:
+                return self._tell(did, body, text, mid, said)
+        finally:
             with self.lock:
-                held = self.held.get(did)
-            if held and not held.get('over') and held.get('said') != said:
-                raise self.HttpError(409, 'Another message to that chat waits for the user. Wait with check until they answered.')
-            self._room(home, up['sid'], did, rec['machine'])
-            needs = self._tell_needs(home, up, rec, said)
-            agreed, needs = self._agreed(needs), self._open_needs(home, up['sid'], needs)
-            if needs:
+                gate[1] -= 1
+                if not gate[1]:
+                    self.telling.pop(did)
+
+    def _tell(self, did, body, text, mid, said):
+        d = self.dispatch
+        self.mine(did, body.get('from'), True)
+        self._on()
+        self.app.need_jobs()  # a switch may be on its way
+        self.app.fleet.look(self.mine(did, body.get('from'), True)['machine'])
+        try:
+            self.follow(did)
+        except Unsure as e:
+            raise self.HttpError(409, f"{e} So nothing was sent. {'Try again in a minute.' if e.soon else 'Ask the user which chat to use.'}")
+        d.status(did)  # what it does now
+        rec = self.mine(did, body.get('from'), True)
+        last = rec.get('tell') or {}
+        if mid and mid in (rec.get('past_tells') or {}):
+            raise self.HttpError(409, 'That message id belongs to an earlier turn. Check the chat. Nothing was sent again.')
+        why = None if rec.get('sub') else d.sent.persons(rec)
+        if why:
+            raise self.HttpError(409, f'{why} So only they can write to it, and nothing was sent.')
+        if rec.get('stop'):
+            raise self.HttpError(409, "It's being stopped, so nothing was sent.")
+        told = {'note': self.switch_note(rec)} if rec.get('switched') else {}
+        state, lost = rec['state'], rec['state'] == 'failed' and bool(rec.get('unsent'))
+        if lost and rec.get('unsure') and last.get('text') == said and (
+                (mid and mid == last.get('id')) or self.app.clock() - last['at'] < SAY_SAME):
+            raise self.HttpError(409, 'Nobody knows whether this message arrived. Ask the user to look at that chat before you send it again.')
+        if mid and mid == last.get('id') and (not lost or last.get('text') != said):
+            if last.get('text') != said:
+                raise self.HttpError(409, 'That message id was used for another message.')
+            return {'ok': True, 'id': did, 'state': 'working', **told}
+        if not lost and last.get('text') == said and (state in ('starting', 'working') or self.app.clock() - last['at'] < SAY_SAME):
+            return {'ok': True, 'id': did, 'state': state if state != 'starting' else 'working', 'again': True,
+                    'note': 'You sent this message already, so it was not sent again.'}
+        if not rec.get('sid'):
+            raise self.HttpError(409, "It hasn't started yet. Call check first." if state == 'starting' else
+                                 f"It didn't start, so there is nobody to tell. {rec.get('error') or ''}".strip())
+        if state in ('starting', 'working'):
+            raise self.HttpError(409, 'It is still working. Wait for its report with check, then tell it more.')
+        home, up = self._live(body.get('from'))
+        with self.lock:
+            held = self.held.get(did)
+        if held and not held.get('over') and held.get('said') != said:
+            raise self.HttpError(409, 'Another message to that chat waits for the user. Wait with check until they answered.')
+        self._room(home, up['sid'], did, rec['machine'], rec)
+        needs = self._tell_needs(home, up, rec, said)
+        agreed, needs = self._agreed(needs), self._open_needs(home, up['sid'], needs)
+        if needs:
+            with self.going:
+                self._on()
+                self._room(home, up['sid'], did, rec['machine'], rec)
                 return self._hold('tell', did, dict(body, id=mid or 'm-' + os.urandom(8).hex()), home, up, rec.get('agent') or CLAUDE, needs,
                                   {'model': None, 'machine': rec['machine'], 'folder': rec.get('folder') or ''}, said=said, name=rec.get('name'),
                                   switched=told.get('note'))
-            st = self.app.fleet.state.get(rec['machine']) or {}
-            row = next((s for s in st.get('sessions') or () if s.get('sid') == rec['sid']), None)
-            if not row or row.get('status') in (None, 'stopped') or st.get('agents_ok') is False:
-                self._opens(rec['machine'], rec.get('agent') or CLAUDE, verb='sent')
-            try:  # what it said last, so that this isn't taken for its answer
-                r = self.app._call(rec['machine'], {'verb': 'report', 'sid': rec['sid']}, timeout=20)
-                old = {'text': r.get('text') or '', 'at': r.get('at')}
-                if row and row.get('turn_error'):
-                    old.update(failure=row['turn_error'], failed_at=row.get('last_ts'))
-                elif not row and rec.get('error') and rec.get('failed_at') is not None:  # off the list since it failed
-                    old.update(failure=rec['error'], failed_at=rec['failed_at'])
-            except self.HttpError as e:
-                raise self.HttpError(409, f"{self.app._label(rec['machine'])} can't reach that chat right now, so nothing was sent. {e}")
-            with d.placing:
-                self._room(home, up['sid'], did, rec['machine'])  # (a task may have taken the last place since)
-                with d.lock:  # written down before it goes out: after a restart in between it counts as maybe sent, not as not sent
-                    was = d.d.get(did)
-                    if was is None:
-                        raise self.HttpError(404, NO_CHAT)
-                    if was.get('stop') or any(was.get(k) != rec.get(k) for k in ('state', 'sid', 'job')):
-                        raise self.HttpError(409, 'It was stopped or changed meanwhile, so nothing was sent. Call check to see where it stands.')
-                    # (later: how its first launch went. This message has a job of its own)
-                    new = {k: v for k, v in was.items() if k not in d.PER_TURN + ('sid', 'url', 'bg_id', 'later')}
-                    new.update(state='starting', job=None, told=(was.get('told') or 0) + 1,
-                               tell={'id': mid, 'text': said, 'at': self.app.clock(), 'from': {'machine': home, 'sid': up['sid']}}, old=old,
-                               before={k: was.get(k) for k in ('sid', 'url')})
-                    d.d[did], d.arriving[did] = new, threading.Event()  # (arriving: it is not lost for having no job yet)
-                    d._save()
-            try:
-                r = self._say(rec, SAID.format(text=text.strip()), 'm-' + os.urandom(8).hex() if lost else mid, agreed)  # (the job of the old id failed)
-                if r.get('ok') is False:
-                    raise self.HttpError(409, r.get('error') or 'It could not take the message.')
-                with d.lock:
-                    if r.get('job'):
-                        d.d[did]['job'] = r['job']  # (not `new`: a stop meanwhile puts another one in its place)
-                    elif r.get('answered'):
-                        # Answered an open prompt directly (without launching a new resume job): restore sid and mark working
-                        d.d[did].update(state='working', sid=rec['sid'], url=rec.get('url'), launched=self.app.clock())
-                    d._save()
-                if r.get('already'):
-                    told['already'] = True
-                if r.get('note'):
-                    told['note'] = ' '.join(x for x in (told.get('note'), r['note']) if x)
-                if r.get('answered'):
-                    told['answered'] = True
-            except Exception:
-                with d.lock:  # it never went out: a job is what goes out, and there is none
-                    stop = d.d[did].get('stop')  # asked for meanwhile: one that isn't over is still to be stopped
-                    d.d[did] = dict(was, stop=stop) if stop and was['state'] in ('asked', 'working') else was
-                    d._save()
-                raise
-            finally:
-                with d.lock:
-                    d.arriving.pop(did).set()
+        st = self.app.fleet.state.get(rec['machine']) or {}
+        row = next((s for s in st.get('sessions') or () if s.get('sid') == rec['sid']), None)
+        if not row or row.get('status') in (None, 'stopped') or st.get('agents_ok') is False:
+            self._opens(rec['machine'], rec.get('agent') or CLAUDE, verb='sent')
+        try:  # what it said last, so that this isn't taken for its answer
+            r = self.app._call(rec['machine'], {'verb': 'report', 'sid': rec['sid']}, timeout=20)
+            old = {'text': r.get('text') or '', 'at': r.get('at')}
+            if row and row.get('turn_error'):
+                old.update(failure=row['turn_error'], failed_at=row.get('last_ts'))
+            elif not row and rec.get('error') and rec.get('failed_at') is not None:  # off the list since it failed
+                old.update(failure=rec['error'], failed_at=rec['failed_at'])
+        except self.HttpError as e:
+            raise self.HttpError(409, f"{self.app._label(rec['machine'])} can't reach that chat right now, so nothing was sent. {e}")
+        with self.going, d.placing:
+            self._on()
+            self.mine(did, body.get('from'), True)
+            self._room(home, up['sid'], did, rec['machine'], rec)  # (a task may have taken the last place since)
+            with d.lock:  # written down before it goes out: after a restart in between it counts as maybe sent, not as not sent
+                was = d.d.get(did)
+                if was is None:
+                    raise self.HttpError(404, NO_CHAT)
+                if was.get('stop') or any(was.get(k) != rec.get(k) for k in ('state', 'sid', 'job', 'machine', 'agent', 'folder', 'account', 'tell')):
+                    raise self.HttpError(409, 'It was stopped or changed meanwhile, so nothing was sent. Call check to see where it stands.')
+                # (later: how its first launch went. This message has a job of its own)
+                new = {k: v for k, v in was.items() if k not in d.PER_TURN + ('sid', 'url', 'bg_id', 'later')}
+                # A delayed retry can outlive both the short text window and
+                # the job record. Keep only previous ids with this dispatch.
+                if last.get('id') and last['id'] != mid and (not lost or rec.get('unsure')):
+                    new['past_tells'] = dict(was.get('past_tells') or {})
+                    new['past_tells'][last['id']] = True
+                new.update(state='starting', job=None, told=(was.get('told') or 0) + 1,
+                           tell={'id': mid, 'text': said, 'at': self.app.clock(), 'from': {'machine': home, 'sid': up['sid']}}, old=old,
+                           before={k: was.get(k) for k in ('sid', 'url')})
+                with d.mem.change(d._held):
+                    d.d[did] = new
+                d.arriving[did] = threading.Event()
+        accepted = False
+        try:
+            r = self._say(rec, SAID.format(text=text.strip()), 'm-' + os.urandom(8).hex() if lost else mid, agreed)  # (the job of the old id failed)
+            if r.get('ok') is False:
+                raise self.HttpError(409, r.get('error') or 'It could not take the message.')
+            accepted = bool(r.get('job') or r.get('answered'))
+            with d.lock:
+                if r.get('job'):
+                    d.d[did]['job'] = r['job']  # (not `new`: a stop meanwhile puts another one in its place)
+                elif r.get('answered'):
+                    # Answered an open prompt directly (without launching a new resume job): restore sid and mark working
+                    d.d[did].update(state='working', sid=rec['sid'], url=rec.get('url'), launched=self.app.clock())
+                else:
+                    raise self.HttpError(409, r.get('note') or 'It could not take the message.')
+                d._save()
+            if r.get('already'):
+                told['already'] = True
+            if r.get('note'):
+                told['note'] = ' '.join(x for x in (told.get('note'), r['note']) if x)
+            if r.get('answered'):
+                told['answered'] = True
+        except Exception as exc:
+            if accepted or not isinstance(exc, self.HttpError) or getattr(exc, 'maybe_delivered', False):
+                raise  # preserve the tell id and the saved reservation
+            with d.lock:  # no job was accepted
+                stop = d.d[did].get('stop')  # asked for meanwhile: one that isn't over is still to be stopped
+                d.d[did] = dict(was, stop=stop) if stop and was['state'] in ('asked', 'working') else was
+                d._save()
+            raise
+        finally:
+            with d.lock:
+                d.arriving.pop(did).set()
         self._went(did)
         self.mark_read(did, was)
         return {'ok': True, 'id': did, 'state': 'working', **told}
@@ -2181,6 +2225,9 @@ class SubChats:
             return
 
         def fire():
+            with self.up_lock:
+                if self._up_timer is threading.current_thread():
+                    self._up_timer = None
             try:
                 self.deliver_up()
             except Exception:
@@ -2601,9 +2648,13 @@ class SubChats:
             rows, heads, parents = self._up_rows_heads()
             active_wakes = self._active_wake_lines(parents)
             now = self.app.clock()
-            by_head, inflight = {}, set()
+            by_head, inflight, resolved = {}, set(), {}
             for it in pending:
-                head = self._resolve_parent_head(it['parent'], rows, parents)
+                parent = it['parent']
+                key = parent['machine'], parent['sid']
+                if key not in resolved:
+                    resolved[key] = self._resolve_parent_head(parent, rows, parents)
+                head = resolved[key]
                 if head is None:
                     if it.get('job') is None:
                         soonest = 2.0 if soonest is None else min(soonest, 2.0)

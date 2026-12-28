@@ -36,6 +36,12 @@ class JobBase(RpcBase):
 
 
 class LaunchArgvTest(JobBase):
+    def test_queued_message_requires_positive_idle_at_launch(self):
+        for status in (None, 'stopped', 'waiting', 'busy'):
+            with self.assertRaises(self.sb.RpcError):
+                self.sb.message_ok({'status': status}, False, True)
+        self.sb.message_ok({'status': 'idle'}, False, True)
+
     def test_start_argv_is_a_list_with_marker_prompt(self):
         argv = self.sb.launch_argv({'name': 'My task', 'model': 'sonnet', 'prompt': '-rf "quoted"; rm x', 'id': 'j1'}, exe='claude')
         self.assertEqual(argv[:4], ['claude', '--bg', '--remote-control', '--name'])
@@ -114,6 +120,28 @@ class StartJobTest(JobBase):
             self.drain(runner=lambda *a: tries.pop(0), live=dead)
         r = self.sb.rpc({'verb': 'job', 'id': jid}, NOW + 6, agents=[])
         self.assertEqual((r['state'], tries, r.get('unstarted') is True), ('error', [], False), r)
+
+    def test_result_retry_does_not_launch_again(self):
+        jid = self.job({'verb': 'start', 'folder': 'proj', 'prompt': 'hello'})
+        save, tries = self.sb._jput, []
+
+        def flaky(p, row, *args, **kw):
+            if p.name == jid + '.result.json' and row.get('state') == 'done':
+                tries.append(row)
+                if len(tries) == 1:
+                    raise OSError('busy')
+            return save(p, row, *args, **kw)
+        with mock.patch.object(self.sb, '_jput', flaky):
+            self.drain()
+        self.assertEqual((len(tries), len(self.launched)), (2, 1))
+
+    def test_late_result_requires_both_chat_ids(self):
+        jid = 'a' * 12
+        self.sb._jput(self.sb.paths_q()['queue'] / (jid + '.result.json'),
+                      dict(state='running', started=NOW - 9999, sid=SID_A, bg_id='3022c163'))
+        for sid, expected in ((SID_A, 'done'), ('other', 'error')):
+            with mock.patch.object(self.sb, 'bg_session_id', return_value=sid):
+                self.assertEqual(self.sb.rpc({'verb': 'job', 'id': jid}, NOW, agents=[])['state'], expected)
 
     def test_worker_start_failure_answers_the_job(self):
         jid = self.job({'verb': 'start', 'folder': 'proj', 'prompt': 'hello'})

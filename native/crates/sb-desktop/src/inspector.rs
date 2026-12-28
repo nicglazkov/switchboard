@@ -34,7 +34,7 @@ fn state_text(s: &Session, l: &Live, now: f64) -> String {
             format!("Waiting {d} {}", if d == 1 { "day" } else { "days" })
         }
         LiveKind::Wait => format!("Needs you, waiting {}", fmt::mins((now - s.waits_since()).max(60.) as u64)),
-        LiveKind::Run => "Working".into(),
+        LiveKind::Run => sb_core::chat_states::RUN.into(),
         LiveKind::Warm => format!("Warm, {} left", sb_core::live::clock(l.left)),
         LiveKind::Cold => format!("Cold, {} to re-read", s.ctx_label()),
         LiveKind::Stall | LiveKind::Idle => l.text(),
@@ -2073,13 +2073,16 @@ impl BoardView {
 
     /// Fetch read-only project notes from other computers for this chat's project (#223).
     pub(crate) fn load_project_notes(&mut self, key: String, machine: String, sid: String, cx: &mut Context<Self>) {
+        let Some(key) = self.app.read(cx).notes_key(&key) else { return };
+        self.proj_notes_request += 1;
+        let request = self.proj_notes_request;
         self.proj_notes = Some((key.clone(), None));
-        let core = self.app.read(cx).core.clone();
+        let core = self.app.read(cx).page_core.clone();
         cx.spawn(async move |this, cx| {
             let (m2, s2) = (machine.clone(), sid.clone());
             let res = cx.background_executor().spawn(async move { core.project_notes(&m2, &s2) }).await;
             let _ = this.update(cx, |v, cx| {
-                if v.proj_notes.as_ref().is_some_and(|(k, _)| k == &key) {
+                if v.proj_notes_request == request && v.proj_notes.as_ref().is_some_and(|(k, _)| k == &key) {
                     v.proj_notes = Some((key, Some(res.map_err(|e| e.to_string()))));
                     cx.notify();
                 }
@@ -2095,7 +2098,9 @@ impl BoardView {
         }
         let t = c.t;
         let project = if s.project.is_empty() { s.folder_short.as_str() } else { s.project.as_str() };
-        let cur = self.proj_notes.as_ref().filter(|(k, _)| k == &s.key);
+        let scope = c.app.notes_key(&s.key)?;
+        let refresh_scope = scope.clone();
+        let cur = self.proj_notes.as_ref().filter(|(k, _)| k == &scope);
         let key_ref = s.key.clone();
         let mach_ref = s.machine.clone();
         let sid_ref = s.sid.clone();
@@ -2118,6 +2123,9 @@ impl BoardView {
             )
             .child(ui::ghost(&t, "ins-pnotes-refresh", Some("Refresh"), None).on_click(c.cx.listener(
                 move |this, _: &ClickEvent, _, cx| {
+                    if this.app.read(cx).notes_key(&key_ref).as_ref() != Some(&refresh_scope) {
+                        return;
+                    }
                     this.load_project_notes(key_ref.clone(), mach_ref.clone(), sid_ref.clone(), cx);
                     cx.notify();
                 },
@@ -2245,23 +2253,34 @@ impl BoardView {
                                     "machine": s.machine, "sid": s.sid
                                 });
                                 let (key, machine, sid) = (s.key.clone(), s.machine.clone(), s.sid.clone());
+                                let scope = scope.clone();
                                 let button = SharedString::from(format!("note-{index}-{action}"));
                                 card = card.child(ui::ghost(&t, button, Some(label), None).on_click(c.cx.listener(
                                     move |this, _: &ClickEvent, _, cx| {
                                         let (key, machine, sid) = (key.clone(), machine.clone(), sid.clone());
-                                        let core = this.app.read(cx).core.clone();
+                                        let scope = scope.clone();
+                                        if this.app.read(cx).notes_key(&key).as_ref() != Some(&scope) {
+                                            return;
+                                        }
+                                        let core = this.app.read(cx).page_core.clone();
                                         let edit = body.clone();
-                                        this.proj_notes = Some((key.clone(), None));
+                                        this.proj_notes_request += 1;
+                                        let request = this.proj_notes_request;
+                                        this.proj_notes = Some((scope.clone(), None));
                                         cx.spawn(async move |this, cx| {
                                             let res = cx
                                                 .background_executor()
                                                 .spawn(async move { core.review_note(&edit) })
                                                 .await;
                                             let _ = this.update(cx, |v, cx| {
-                                                if v.proj_notes.as_ref().is_some_and(|(k, _)| k == &key) {
+                                                if v.proj_notes_request == request
+                                                    && v.app.read(cx).notes_key(&key).as_ref() == Some(&scope)
+                                                {
                                                     match res {
                                                         Ok(()) => v.load_project_notes(key, machine, sid, cx),
-                                                        Err(e) => v.proj_notes = Some((key, Some(Err(e.to_string())))),
+                                                        Err(e) => {
+                                                            v.proj_notes = Some((scope, Some(Err(e.to_string()))))
+                                                        }
                                                     }
                                                     cx.notify();
                                                 }

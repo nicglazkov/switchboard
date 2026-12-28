@@ -1083,8 +1083,10 @@ impl SettingsView {
                     )
             };
             preview = preview.child(
-                div()
-                    .id(("st-season-prev", i))
+                ui::focusable_flat(div().id(("st-season-prev", i)), t)
+                    .role(gpui::Role::RadioButton)
+                    .aria_label(s.label().to_string())
+                    .aria_selected(picked)
                     .flex_none()
                     .w(px(SEASON_TILE_W))
                     .overflow_hidden()
@@ -1793,8 +1795,9 @@ impl SettingsView {
             let (up, down) = (m.name.clone(), m.name.clone());
             let folder = m.root_shown.clone().unwrap_or_else(|| "Home folder".into());
             card = card.child(
-                div()
-                    .id(SharedString::from(format!("st-m-{}", m.name)))
+                ui::focusable_flat(div().id(SharedString::from(format!("st-m-{}", m.name))), t)
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("Computer settings for {}", m.name))
                     .px(px(14.))
                     .py(px(12.))
                     .flex()
@@ -2688,6 +2691,9 @@ impl SettingsView {
             crumbs = crumbs.child(
                 div()
                     .id(SharedString::from(format!("st-crumb-{i}")))
+                    .when(!last, |d| {
+                        ui::focusable_flat(d, t).role(gpui::Role::Button).aria_label(format!("Go to {label}"))
+                    })
                     .px(px(5.))
                     .py(px(2.))
                     .rounded(px(ui::R_CHIP))
@@ -2722,14 +2728,17 @@ impl SettingsView {
                 )
             }
             Some(Ok(d)) if d.folders.is_empty() => {
-                list = list.child(div().py(px(10.)).text_size(px(13.)).text_color(t.faint).child("No subfolders"))
+                list = list.child(
+                    div().py(px(10.)).text_size(px(13.)).text_color(t.faint).child("This folder has no subfolders."),
+                )
             }
             Some(Ok(d)) => {
                 for (i, f) in d.folders.iter().enumerate() {
                     let (m2, to) = (machine.clone(), f.path.clone());
                     list = list.child(
-                        div()
-                            .id(SharedString::from(format!("st-dir-{i}")))
+                        ui::focusable_flat(div().id(SharedString::from(format!("st-dir-{i}"))), t)
+                            .role(gpui::Role::Button)
+                            .aria_label(format!("Open {}", f.name))
                             .flex_none()
                             .h(px(32.))
                             .px(px(8.))
@@ -2757,7 +2766,7 @@ impl SettingsView {
                             .py(px(8.))
                             .text_size(px(12.))
                             .text_color(t.faint)
-                            .child("Showing the first 400 folders. Choose Type a path for another folder."),
+                            .child("Showing 400 folders. Choose Type a path to open another."),
                     );
                 }
             }
@@ -3912,7 +3921,10 @@ impl SettingsView {
             return box_.child(choose("review", "Review app removal")).into_any_element();
         };
         box_ = box_.child(ui::wrap(
-            "Only the app moves to the Trash. The helper, home server, chats, settings, sign-ins, keys, caches and shortcuts stay.",
+            "Only the app moves to the Trash. The helper, login items, home server, chats, settings, sign-ins, keys, caches and shortcuts stay.",
+        ));
+        box_ = box_.child(ui::wrap(
+            "If this is your home computer, other devices still use it. Move your home server before removing it or those devices will lose their connection.",
         ));
         for (verb, items) in [("Remove", &plan.files.remove), ("Keep", &plan.files.keep)] {
             for item in items {

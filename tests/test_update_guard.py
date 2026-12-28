@@ -14,6 +14,21 @@ SHA = 'a' * 64
 
 
 class UpdateGuardTest(unittest.TestCase):
+    def test_only_abandoned_staging_is_collected(self):
+        personal = self.d / 'work-personal'
+        personal.mkdir()
+        with mock.patch.object(selfupdate.sys, 'platform', 'win32'):
+            stale = selfupdate.own_folder(self.d)
+            installer = self.d / 'work-active'
+            installer.mkdir()
+            new = selfupdate.own_folder(self.d)
+            self.assertFalse(stale.exists())
+            self.assertTrue(new.is_dir())
+        with mock.patch.object(selfupdate.sys, 'platform', 'linux'):
+            selfupdate.own_folder(self.d)
+        self.assertTrue(personal.is_dir())
+        self.assertTrue(installer.is_dir())
+
     def test_long_error_keeps_every_restart_detail(self):
         detail = 'put back, but did not start: helper, hub, server. Run: switchboard start --missing'
         self.assertTrue(selfupdate.installer_error('x' * 600 + detail + ')').endswith(detail))

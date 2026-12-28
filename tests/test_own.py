@@ -186,6 +186,11 @@ class OwnReadOnlyTest(OwnBase):
     def test_a_failure_inside_still_ends_read_only(self):
         self.sb.list_sessions = lambda *a, **k: (_ for _ in ()).throw(RuntimeError('boom'))
         r = self.sb.rpc({'verb': 'own'}, NOW, agents=self.agents)
+        self.assertTrue(r.get('ok'))  # one agent that fails doesn't hide the computer,
+        self.assertFalse(r['machine']['agents_ok'])  # but the list says it isn't whole
+        self.assertFalse(self.sb._READ_ONLY)
+        self.sb.uptime_s = lambda: (_ for _ in ()).throw(RuntimeError('boom'))
+        r = self.sb.rpc({'verb': 'own'}, NOW, agents=self.agents)
         self.assertFalse(r.get('ok'))
         self.assertFalse(self.sb._READ_ONLY)
 

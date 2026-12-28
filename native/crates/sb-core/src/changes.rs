@@ -469,6 +469,15 @@ pub enum Opened {
     Look(String),
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct WatchEvent {
+    pub source: Option<String>,
+    pub id: String,
+    pub label: String,
+    pub preview: String,
+    pub result: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -563,17 +572,20 @@ mod tests {
     #[test]
     fn review_and_forecast_keep_server_identities() {
         let summary: crate::api::ApiSummary = serde_json::from_value(serde_json::json!({
-            "forecasts":[{"account":"a","window":"five","first":10,"last":1000,"at":1500,"reset":1800,"reached":false}],
+            "forecasts":[{"account":"a","provider":"codex","group":"Models","window":"five","first":10,"last":1000,"at":1500,"reset":1800,"reached":false}],
             "matching":[[{"id":"q1","machine":"a","sid":"s","title":"Chat","folder":"/work","command":"make","review":"scope"}]]
         })).unwrap();
         assert_eq!(summary.forecasts[0].at, 1500.);
+        assert_eq!(summary.forecasts[0].provider, "codex");
+        assert_eq!(summary.forecasts[0].group, "Models");
         assert_eq!(summary.matching[0][0].review, "scope");
         let pull: Pull = serde_json::from_value(serde_json::json!({
-            "watching":true,"watch_events":[{"id":"e","label":"Failed","preview":"Review","result":"Ready"}]
+            "watching":true,"watch_events":[{"id":"e","source":"https://github.com/example/shop/runs/2","label":"Failed","preview":"Review","result":"Ready"}]
         }))
         .unwrap();
         assert!(pull.watching);
         assert_eq!(pull.watch_events[0].id, "e");
+        assert_eq!(pull.watch_events[0].source.as_deref(), Some("https://github.com/example/shop/runs/2"));
     }
 
     #[test]
@@ -595,12 +607,4 @@ mod tests {
         let g: Git = serde_json::from_value(json!({"branch": "main", "shared": "x", "pr": {"number": "x"}})).unwrap();
         assert_eq!(g, Git { branch: Some("main".into()), ..Default::default() });
     }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct WatchEvent {
-    pub id: String,
-    pub label: String,
-    pub preview: String,
-    pub result: String,
 }

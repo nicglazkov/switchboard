@@ -1323,6 +1323,8 @@ s_hub() {
 }
 
 s_downloads() {
+  # A killed copy can leave partial binaries or the last kit's checksum list.
+  rm -rf "${DL:?}.new"
   mkdir -p "$DL.new"
   cp "$REPO/agent/sb.py" "$DL.new/sb.py"
   for f in switchboard-node-mac switchboard-node-linux switchboard-node.exe; do
@@ -1446,7 +1448,22 @@ services_off() {  # $1 = where the hub listened
 }
 
 ANSWER_URL="${SWITCHBOARD_INSTALL_CHECK_URL:-http://127.0.0.1:$PORT/api/summary}"
-answers() { "$PY" -c 'import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=2).close()' "${1:-$ANSWER_URL}" 2>/dev/null; }
+answers() {
+  "$PY" -c '
+import json, sys, urllib.request
+class Direct(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+url = sys.argv[1]
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), Direct())
+with opener.open(url, timeout=2) as response:
+    if url.endswith("/api/summary"):
+        data = json.loads(response.read(2 << 20))
+        if not isinstance(data, dict) or not all(type(data.get(k)) is int for k in
+                ("sessions", "running", "cold", "online", "machines")):
+            sys.exit(1)
+' "${1:-$ANSWER_URL}" 2>/dev/null
+}
 # Whether the server that is here runs: it is on the ports from before, not on the ones this install gives it.
 was_running() { answers "${SWITCHBOARD_INSTALL_CHECK_URL:-http://127.0.0.1:${PORTS_WAS%%,*}/api/summary}"; }
 
@@ -1535,15 +1552,20 @@ ok=""
 # (the two settings are for this script's own tests)
 ANSWER_WAIT="${SWITCHBOARD_INSTALL_WAIT:-60}"
 case "$ANSWER_WAIT" in ''|*[!0-9]*) ANSWER_WAIT=60 ;; esac
+wait_for_answer() {
+  # Check immediately and after each sleep, including the last one. Giving up
+  # without that last check can roll back a server that has just come up.
+  local left=$ANSWER_WAIT deadline=$((SECONDS + 10#$ANSWER_WAIT))
+  while ! answers; do
+    [ "$left" -gt 0 ] && [ "$SECONDS" -lt "$deadline" ] || return 1
+    sleep 1
+    left=$((10#$left - 1))
+  done
+  return 0
+}
 s_start() {
   start_parts >/dev/null
-
-  # The server answers within a few seconds of starting. An update waits a good while before it gives the new one
-  # up, since giving up puts the old one back.
-  for _ in $(seq 1 "$ANSWER_WAIT"); do
-    if answers; then ok=1; break; fi
-    sleep 1
-  done
+  if wait_for_answer; then ok=1; fi
   "$BIN/switchboard" status
   # On a terminal a failure shows the end of this step's output, so put the server's own last lines there.
   [ -n "$ok" ] || [ "$FANCY" = 0 ] || "$BIN/switchboard" logs 8 2>&1 | grep -v '^== ' || true

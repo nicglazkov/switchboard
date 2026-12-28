@@ -223,6 +223,15 @@ pub struct Job {
     /// A failed switch that stopped the old chat's reply: that chat, to carry on there.
     #[serde(default)]
     pub stopped: Option<String>,
+    /// True once a cross-computer Continue job runs whole-chat steps (`reading` / `transfer`).
+    #[serde(default)]
+    pub whole: bool,
+    /// What came along when a move finished (`server/server.py` `_move_done_summary`).
+    #[serde(default)]
+    pub carried: Vec<String>,
+    /// What stayed behind when a move finished (e.g. uncommitted files).
+    #[serde(default)]
+    pub not_carried: Vec<String>,
 }
 
 impl Job {
@@ -261,6 +270,9 @@ impl Job {
             cancelled: false,
             note: None,
             stopped: None,
+            whole: false,
+            carried: Vec::new(),
+            not_carried: Vec::new(),
         }
     }
 
@@ -324,8 +336,19 @@ impl Job {
             }
         }
         if matches!(self.kind, JobKind::Switch | JobKind::Continue) {
+            if self.kind == JobKind::Continue && matches!(j.step.as_deref(), Some("reading" | "transfer")) {
+                self.whole = true;
+            }
             let said = j.note.clone().filter(|n| !n.trim().is_empty());
             self.note = said.filter(|_| self.state == JobState::Done);
+            if self.kind == JobKind::Continue && self.state == JobState::Done {
+                if !j.carried.is_empty() {
+                    self.carried = j.carried.clone();
+                }
+                if !j.not_carried.is_empty() {
+                    self.not_carried = j.not_carried.clone();
+                }
+            }
             if self.kind == JobKind::Switch {
                 self.stopped = j.stopped.as_ref().and_then(|c| c.key()).filter(|_| self.state == JobState::Error);
             }
@@ -367,9 +390,22 @@ impl Job {
         self.ended = Some(now);
     }
 
+    /// The steps shown while this job runs (4 steps when moving a whole chat, otherwise `kind.steps`).
+    pub fn steps(&self) -> Vec<String> {
+        if self.kind == JobKind::Continue && self.whole {
+            return vec![
+                "Reading the chat".into(),
+                format!("Copying to {}", self.label),
+                format!("Starting on {}", self.label),
+                "Ready".into(),
+            ];
+        }
+        self.kind.steps(&self.label)
+    }
+
     /// Index of the current step.
     pub fn at(&self, now: f64) -> usize {
-        let steps = self.kind.steps(&self.label);
+        let steps = self.steps();
         let last = steps.len() - 1;
         if self.state == JobState::Done {
             return last;
@@ -392,9 +428,15 @@ impl Job {
                 Some("summary") => 1,
                 _ => 2,
             }
+        } else if self.kind == JobKind::Continue && self.whole {
+            match self.step.as_deref() {
+                None | Some("reading") | Some("copying_files") | Some("sent") => 0,
+                Some("transfer") => 1,
+                _ => 2,
+            }
         } else if self.kind == JobKind::Continue {
             match self.step.as_deref() {
-                None | Some("handoff") | Some("reading") | Some("transfer") | Some("sent") => 0,
+                None | Some("handoff") | Some("copying_files") | Some("sent") => 0,
                 _ => 1,
             }
         } else if self.kind == JobKind::Switch {
@@ -459,6 +501,9 @@ impl Job {
                 None => format!("On {}. Open the chat to read it or resume it.", self.label),
             },
             JobState::Done if self.note.is_some() => self.note.clone().unwrap_or_default(),
+            JobState::Done if !self.carried.is_empty() || !self.not_carried.is_empty() => {
+                self.carried.iter().chain(&self.not_carried).cloned().collect::<Vec<_>>().join(" ")
+            }
             JobState::Done => {
                 let topic = self.name.as_deref().map(|n| names::split(n).0);
                 match topic {
@@ -481,12 +526,13 @@ impl Job {
                 if self.kind == JobKind::Continue {
                     match self.step.as_deref() {
                         Some("reading") => return format!("Reading the chat on {}", self.src),
+                        Some("copying_files") => return format!("Copying uncommitted files to {}", self.label),
                         Some("transfer") => return format!("Sending the chat to {}", self.label),
                         Some("starting") => return format!("Starting on {}", self.label),
                         _ => {}
                     }
                 }
-                let steps = self.kind.steps(&self.label);
+                let steps = self.steps();
                 steps[self.at(now).min(steps.len() - 1)].clone()
             }
         }
@@ -681,6 +727,38 @@ mod tests {
         );
         assert_eq!(j.headline(), "Continue elsewhere didn't finish");
         assert_eq!(j.detail(4.0), "Laptop is offline");
+    }
+
+    #[test]
+    fn whole_chat_continue_advances_steps_and_reports_carried_summary() {
+        let mut j = Job::new("s-9", JobKind::Continue, None, "Tower", "Studio", None, None, 0.0);
+        j.update(&ApiJob { state: Some("running".into()), step: Some("reading".into()), ..Default::default() }, 1.0);
+        assert_eq!(j.steps().len(), 4);
+        assert_eq!(j.at(1.0), 0);
+        assert_eq!(j.detail(1.0), "Reading the chat on Studio");
+        j.update(
+            &ApiJob { state: Some("running".into()), step: Some("copying_files".into()), ..Default::default() },
+            2.0,
+        );
+        assert_eq!(j.detail(2.0), "Copying uncommitted files to Tower");
+        j.update(&ApiJob { state: Some("running".into()), step: Some("transfer".into()), ..Default::default() }, 3.0);
+        assert_eq!(j.at(3.0), 1);
+        assert_eq!(j.detail(3.0), "Sending the chat to Tower");
+        j.update(&ApiJob { state: Some("running".into()), step: Some("starting".into()), ..Default::default() }, 4.0);
+        assert_eq!(j.at(4.0), 2);
+        j.update(
+            &ApiJob {
+                state: Some("done".into()),
+                carried: vec!["The chat's own file moved to Tower.".into()],
+                not_carried: vec!["2 uncommitted files stayed on Studio.".into()],
+                ..Default::default()
+            },
+            5.0,
+        );
+        assert_eq!(j.at(5.0), 3);
+        assert_eq!(j.carried, ["The chat's own file moved to Tower."]);
+        assert_eq!(j.not_carried, ["2 uncommitted files stayed on Studio."]);
+        assert_eq!(j.detail(5.0), "The chat's own file moved to Tower. 2 uncommitted files stayed on Studio.");
     }
 
     #[test]

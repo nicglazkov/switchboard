@@ -181,12 +181,15 @@ def _efforts(v):
 def _catalog(machines):
     """The newest model catalog any machine reported: {'targets': {alias: id}, 'names': {id: name}, 'main': [ids],
     'efforts': {id: [levels]}, 'default_effort': {id: level}, 'family': {id: family}}."""
-    best = None
+    best, best_at = None, -1
     for m in machines or []:
         info = m.get('models') if isinstance(m.get('models'), dict) else {}
         c = info.get('catalog')
-        if isinstance(c, dict) and isinstance(c.get('models'), list) and (not best or (c.get('fetched') or 0) > (best.get('fetched') or 0)):
-            best = c
+        if isinstance(c, dict) and isinstance(c.get('models'), list):
+            raw_at = c.get('fetched')
+            at = raw_at if isinstance(raw_at, (int, float)) and not isinstance(raw_at, bool) else 0
+            if best is None or at > best_at:
+                best, best_at = c, at
     if not best:
         return {'targets': {}, 'names': {}, 'descs': {}, 'main': [], 'all': [], 'efforts': {}, 'default_effort': {}, 'family': {}}
     rows = [x for x in best['models'] if isinstance(x, dict) and isinstance(x.get('id'), str) and REPORTED_MODEL_RE.fullmatch(x['id'])]

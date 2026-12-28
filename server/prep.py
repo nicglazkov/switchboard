@@ -87,6 +87,7 @@ class Prep:
             'machine': one('machine'),
             'folder': one('folder') or '',
             'project': one('project') or '',
+            'need_accounts': query.get('need_accounts', []),
         })
 
     def post(self, body, origin='web'):
@@ -100,6 +101,20 @@ class Prep:
             self.app._by_person(origin)
             return self.run(body)
         raise self.HttpError(400, 'unknown prep action')
+
+    def _requirements(self, body, machine, folder):
+        names = body.get('need_accounts', [])
+        if not isinstance(names, list) or len(names) > 16 or not all(
+                isinstance(n, str) and n.strip() and n == n.strip() for n in names):
+            raise self.HttpError(400, 'Check the required account names.')
+        state = self._state(machine)
+        if folder and 'prep_accounts' in (state.get('features') or []):
+            names = names + [a['id'] for a in state.get('accounts') or []
+                             if isinstance(a, dict) and isinstance(a.get('id'), str)
+                             and folder in (a.get('folders') or [])]
+        if names and 'prep_accounts' not in (self._state(machine).get('features') or []):
+            raise self.HttpError(409, 'Update the destination before checking required accounts.')
+        return sorted(set(names))
 
     def plan(self, body):
         """Read-only inspection of what a computer needs for a project. Never runs any install."""
@@ -141,9 +156,9 @@ class Prep:
             raise self.HttpError(400, 'Choose a project folder to inspect.')
 
         req = {'verb': 'project_prep_plan', 'folder': inspect_folder, 'copy_plan': bool(copy_src)}
-        need_accounts = body.get('need_accounts')
-        if isinstance(need_accounts, list) and all(isinstance(x, str) for x in need_accounts):
-            req['need_accounts'] = need_accounts[:16]
+        names = self._requirements(body, machine, target_folder)
+        if names and not copy_src:
+            req['need_accounts'] = names
         res = self.app._call(inspect_machine, req, timeout=30)
         if not isinstance(res, dict) or not res.get('ok'):
             raise self.HttpError(502, (res or {}).get('error') or f'Could not inspect {inspect_folder} on {label}.')
@@ -157,7 +172,7 @@ class Prep:
         plan_hash = res.get('plan_hash') or ''
         ready = bool(res.get('ready')) if not copy_src else False
         ready_at = res.get('ready_at') if not copy_src else None
-        if not copy_src and plan_hash and 'ready' not in res:
+        if not names and not copy_src and plan_hash and 'ready' not in res:
             with self.lock:
                 self.mem.open()
                 kept = self.ready_map.get(self._ready_key(machine, inspect_folder))
@@ -197,6 +212,7 @@ class Prep:
                 if hasattr(e, 'maybe_delivered'):
                     err = self.HttpError(502, str(e))
                     err.maybe_delivered = bool(e.maybe_delivered)
+                    err.before_send = e.maybe_delivered is False
                     raise err from e
                 raise
         return self.app._call(machine, req, timeout=timeout)
@@ -254,10 +270,15 @@ class Prep:
                 raise self.HttpError(409, 'Copying a project before preparing is not available on this server.')
             src_copy = (ws, src_m, src_f.strip())
 
-        rkey = (machine, folder)
+        import posixpath
+        path = folder
+        if self._state(machine).get('os') == 'windows':
+            path = path.replace(chr(92), '/').casefold()
+        rkey = (machine, posixpath.normpath(path))
         with self.lock:
             if rkey in self._running:
                 raise self.HttpError(409, 'Preparation is already running for this folder.')
+            names = self._requirements(body, machine, folder)
             self._running.add(rkey)
         work = None
         run_folder = folder
@@ -274,6 +295,8 @@ class Prep:
                 'plan_hash': plan_hash,
                 'approved_commands': approved_commands,
             }
+            if names:
+                req['need_accounts'] = names
             if isinstance(body.get('timeout_s'), (int, float)) and not isinstance(body.get('timeout_s'), bool):
                 req['timeout_s'] = body['timeout_s']
             res = self._call_raw(machine, req, timeout=360)
@@ -281,7 +304,7 @@ class Prep:
             if work is not None and src_copy is not None:
                 refused_before_run = (
                     isinstance(e, self.HttpError)
-                    and e.code < 500
+                    and (e.code < 500 or getattr(e, 'before_send', False))
                     and not getattr(e, 'maybe_delivered', False)
                 )
                 if refused_before_run:
@@ -325,11 +348,12 @@ class Prep:
         ready_at = (res.get('ready_at') or self.app.clock()) if ready else None
         with self.lock:
             if ready and self.mem.open():
-                self.ready_map[self._ready_key(machine, run_folder)] = {
-                    'plan_hash': plan_hash,
-                    'at': ready_at,
-                }
-                self._save_ready()
+                before = self.ready_map.copy()
+                self.ready_map[self._ready_key(machine, run_folder)] = {'plan_hash': plan_hash, 'at': ready_at}
+                try:
+                    self._save_ready()
+                except OSError:
+                    self.ready_map = before  # the commands still completed
         out = {
             'ok': True,
             'machine': machine,

@@ -152,7 +152,7 @@ function StopServer {
         try {
             $srvPath = Join-Path $App 'server\server.py'
             $srvProcs = @(Get-CimInstance Win32_Process -Filter "Name = 'python.exe' OR Name = 'pythonw.exe'" |
-                Where-Object { $_.CommandLine -and $_.CommandLine -like "*$srvPath*" })
+                Where-Object { $_.CommandLine -and $_.CommandLine -match ('(?:^|\s)(?:"' + [regex]::Escape($srvPath) + '"|' + [regex]::Escape($srvPath) + ')(?=\s|$)') })
         } catch { $srvProcs = @() }
     }
     if (Test-Path $Ctl) {
@@ -173,7 +173,7 @@ function StopServer {
             Get-CimInstance Win32_Process -Filter "Name = 'dns-sd.exe'" | Where-Object {
                 $d = $_
                 $d.CommandLine -like '* _switchboard._tcp local * url=*' -and ($srvProcs | Where-Object {
-                    $d.ParentProcessId -eq $_.ProcessId -and (-not $_.CreationDate -or -not $d.CreationDate -or $d.CreationDate -ge $_.CreationDate)
+                    $d.ParentProcessId -eq $_.ProcessId -and ($_.CreationDate -and $d.CreationDate -and $d.CreationDate -gt $_.CreationDate)
                 })
             } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
         }

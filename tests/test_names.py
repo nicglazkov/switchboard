@@ -3,7 +3,7 @@ from pathlib import Path
 from unittest import mock
 from tests.test_jobs import JobBase
 from tests.test_rpc import NOW, SID_A
-from tests.helpers import write_transcript, sb_options
+from tests.helpers import write_transcript, sb_options, until
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'server'))
@@ -268,7 +268,7 @@ class OlderHelperNameTest(unittest.TestCase):
         fleet.state['studio']['features'] = ['any_name']
         app._name_tries[f'studio/{SID_A}'] = time.time() - 120
         app._deliver_name(fleet.state['studio'], f'studio/{SID_A}', 'Починить вход')
-        time.sleep(0.1)
+        until(lambda: len(fleet.calls) >= 2, 'rename delivery')
         self.assertEqual(len(fleet.calls), 2, 'updated helper with any_name must retry previously refused rename')
 
         # A 400 on an already-updated helper must not claim it needs an update or permanently block retries.
@@ -283,7 +283,7 @@ class OlderHelperNameTest(unittest.TestCase):
         app.set_name(f'studio/{SID_A}', 'Other name')
         app._name_tries[f'studio/{SID_A}'] = time.time() - 120
         app._deliver_name(fleet.state['studio'], f'studio/{SID_A}', 'Other name')
-        time.sleep(0.1)
+        until(lambda: len(fleet.calls) >= 4, 'rename delivery')
         self.assertEqual(len(fleet.calls), 4, 'offline computer should still be retried')
 
         # Starting a new chat with a new-style name on an older helper says it needs an update.

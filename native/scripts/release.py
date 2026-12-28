@@ -690,6 +690,7 @@ class Release:
         for system in SYSTEMS:  # (a run whose builds were done before has none yet, and another computer may be publishing)
             self.take(system)
         self.whole()
+        self.run(step, [sys.executable, 'scripts/check-budgets.py', '--release', self.state['build']])
         newer = newer_release(github_releases(self.github_repo()), self.version)
         if newer:
             raise Stop(newer)
@@ -727,6 +728,9 @@ class Release:
             names = t.getnames()
             for group, size in kit_sizes(t.getmembers()).items():
                 say(f'Server kit {group} before compression: {size} bytes')
+            for group, size in compressed_groups(t).items():
+                say(f'Server kit {group} estimated compressed payload {size} bytes')
+        say(f'Server kit actual download {os.path.getsize(kit)} bytes')
         # (a practice of one system too: without them a server only installs where Python already is)
         lack = [k for k in KIT_PYTHONS if not any(n.endswith(f'/python/python-{k}.tar.gz') for n in names)]
         if lack:
@@ -923,6 +927,23 @@ def github_release(repo, number):
     if len(rows) != 1:
         raise Stop("GitHub's answer about the release could not be read")
     return rows[0]
+
+
+def compressed_groups(archive):
+    # A single gzip stream shares its dictionary. Compress each group independently for an estimate.
+    import zlib
+    streams, sizes = {}, {}
+    for member in archive:
+        if not member.isfile():
+            continue
+        group = next(iter(kit_sizes([member])))
+        if group not in streams:
+            streams[group] = zlib.compressobj(6, wbits=31)
+            sizes[group] = 0
+        with archive.extractfile(member) as source:
+            for block in iter(lambda: source.read(256 * 1024), b''):
+                sizes[group] += len(streams[group].compress(block))
+    return {g: sizes[g] + len(stream.flush()) for g, stream in streams.items()}
 
 
 def kit_sizes(members):

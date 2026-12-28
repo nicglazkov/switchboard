@@ -104,16 +104,20 @@ pub fn extract(exe: &Path, to: &Path) -> io::Result<Vec<String>> {
         r.read_exact(&mut sizes)?;
         let raw = u64::from_le_bytes(sizes[..8].try_into().unwrap_or_default());
         let packed = u64::from_le_bytes(sizes[8..].try_into().unwrap_or_default());
-        let mut out = BufWriter::new(File::create(to.join(&name))?);
+        if packed == 0 || packed > r.limit() {
+            return Err(io::Error::other(format!("Invalid packed length for {name}")));
+        }
+        let mut out = BufWriter::new(File::create_new(to.join(&name))?);
         let mut z = flate2::read::ZlibDecoder::new((&mut r).take(packed));
-        let wrote = io::copy(&mut z, &mut out)?;
+        let wrote = io::copy(&mut (&mut z).take(raw.saturating_add(1)), &mut out)?;
         out.flush()?;
-        // The decoder may stop before reading the last bytes of its input; skip to the next file either way.
-        io::copy(&mut z.into_inner(), &mut io::sink())?;
-        if wrote != raw {
+        if wrote != raw || z.total_in() != packed {
             return Err(io::Error::other(format!("{name} in the installer is damaged ({wrote} of {raw} bytes)")));
         }
         names.push(name);
+    }
+    if r.limit() != 0 {
+        return Err(io::Error::other("The installer has unlisted data"));
     }
     Ok(names)
 }
@@ -216,6 +220,32 @@ mod tests {
         assert!(attached(&d.join("setup.exe")).unwrap().is_some());
         extract(&d.join("setup.exe"), &d.join("out")).unwrap();
         assert_eq!(std::fs::read_to_string(d.join("out/A.exe")).unwrap(), "app");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn wrong_count_length_or_existing_file_stops_setup() {
+        let d = dir("headers");
+        let exe = d.join("setup.exe");
+        std::fs::write(d.join("installer.exe"), fake_exe(None)).unwrap();
+        std::fs::write(d.join("a"), "new").unwrap();
+        make(&d.join("installer.exe"), &[("a".into(), &d.join("a"))], &exe).unwrap();
+        let (base, _) = attached(&exe).unwrap().unwrap();
+        let base = base as usize;
+        let mut bytes = std::fs::read(&exe).unwrap();
+        let out = d.join("out");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("a"), "old").unwrap();
+        assert!(extract(&exe, &out).is_err());
+        assert_eq!(std::fs::read_to_string(out.join("a")).unwrap(), "old");
+        bytes[base + 8] = 0;
+        std::fs::write(&exe, &bytes).unwrap();
+        assert!(extract(&exe, &d.join("count")).is_err());
+        bytes[base + 8] = 1;
+        let packed = base + 12 + 2 + 1 + 8;
+        bytes[packed..packed + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        std::fs::write(&exe, bytes).unwrap();
+        assert!(extract(&exe, &d.join("length")).is_err());
         std::fs::remove_dir_all(&d).unwrap();
     }
 

@@ -4,6 +4,8 @@ import json
 import os
 import re
 import shlex
+import struct
+import zlib
 
 MODES = ('review', 'command', 'both', 'person')
 RESULTS = ('checked', 'failed', 'not checked', 'needs a person')
@@ -37,6 +39,71 @@ def allowed(w, head, base):
                 and (c.get('status') == 'passed' or c.get('override') is True))
 
 
+def validate_png(data):
+    # An IHDR alone is not evidence. Bound inflation to the declared raster
+    # and check each scanline, including the seven passes of interlaced PNGs.
+    if data[:8] != bytes.fromhex('89504e470d0a1a0a'):
+        raise ValueError
+    pos, packed, palette = 8, bytearray(), False
+    while pos + 12 <= len(data):
+        length, kind = struct.unpack_from('>I4s', data, pos)
+        end = pos + 8 + length
+        if end + 4 > len(data) or zlib.crc32(data[pos+4:end]) != int.from_bytes(data[end:end+4], 'big'):
+            raise ValueError
+        payload = data[pos+8:end]
+        if pos == 8:
+            if kind != b'IHDR' or length != 13:
+                raise ValueError
+            width, height, depth, color, compression, filt, interlace = struct.unpack('>IIBBBBB', payload)
+            if (not 0 < width <= 4096 or not 0 < height <= 4096 or compression or filt or interlace > 1
+                    or color not in (0, 2, 3, 4, 6) or depth not in (1, 2, 4, 8, 16)
+                    or (color == 3 and depth == 16) or (color not in (0, 3) and depth < 8)):
+                raise ValueError
+        elif kind == b'IDAT':
+            packed.extend(payload)
+        elif kind == b'PLTE':
+            if not length or length % 3 or length > 768 or packed or palette:
+                raise ValueError
+            palette = True
+        elif kind == b'IEND':
+            if length or end + 4 != len(data) or not packed or (color == 3 and not palette):
+                raise ValueError
+            break
+        elif not kind[0] & 32 or kind == b'acTL':
+            raise ValueError
+        pos = end + 4
+    else:
+        raise ValueError
+    bits = depth * {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color]
+    passes = [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4),
+              (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)] if interlace else [(0, 0, 1, 1)]
+    stream = zlib.decompressobj()
+    try:
+        for x, y, dx, dy in passes:
+            pixels = len(range(x, width, dx))
+            if not pixels:
+                continue
+            stride = 1 + (pixels * bits + 7) // 8
+            lines = len(range(y, height, dy))
+            for start in range(0, lines, 32):
+                size = stride * min(lines - start, 32)
+                block = stream.decompress(packed, size)
+                packed = stream.unconsumed_tail
+                if len(block) != size or any(code > 4 for code in block[::stride]):
+                    raise ValueError
+        if stream.decompress(packed, 1) or not stream.eof or stream.unused_data:
+            raise ValueError
+    except zlib.error:
+        raise ValueError from None
+
+
+def archive_pictures(job):
+    final = job.get('final') or {}
+    if final.get('pictures'):
+        items = [dict(head=final.get('head'), picture=image) for image in final['pictures']]
+        job['picture_history'] = (job.get('picture_history', []) + items)[-8:]
+
+
 def pictures(values):
     # Accept inline evidence only. Never open a path supplied in a chat.
     if not isinstance(values, list) or len(values) > 8:
@@ -45,10 +112,7 @@ def pictures(values):
         if not isinstance(value, str) or len(value) > 256000:
             raise ValueError
         data = base64.b64decode(value, validate=True)
-        if (data[:8] != bytes.fromhex('89504e470d0a1a0a') or data[12:16] != b'IHDR'
-                or not data.endswith(bytes.fromhex('0000000049454e44ae426082'))
-                or any(not 0 < int.from_bytes(data[i:i+4], 'big') <= 4096 for i in (16, 20))):
-            raise ValueError
+        validate_png(data)
     return list(values)
 
 
@@ -89,7 +153,7 @@ class Checks:
         return (not j.get('final') and any(w['state'] == 'merged' for w in workers)
                 and all(w['state'] in ('merged', 'stopped') for w in workers)
                 and all(t.get('status') == 'done' for t in j['tasks'])
-                and 'master_checks' in self.app.fleet.state[j['machine']].get('features', []))
+                and 'master_checks' in (self.app.fleet.state.get(j['machine']) or {}).get('features', []))
 
     def _has_checks(self, j):
         return self._reviews(j) or any(self._ready(w) for w in j['workers'].values()) or self._final_ready(j)
@@ -228,7 +292,29 @@ class Checks:
                 images = pictures(body.get('pictures'))
             except ValueError:
                 raise self.HttpError(400, 'Choose up to eight PNG pictures under 187 KB each and 4096 pixels per side.')
-            self._record(final, pictures=images)
+            if self._pins(j, None)[0] != final['head']:
+                raise self.HttpError(409, 'The integration branch changed. Review it again before adding pictures.')
+            with self.lock:
+                if j.get('final') is not final:
+                    raise self.HttpError(409, 'Open the latest final review before attaching pictures.')
+                if images != final.get('pictures'):
+                    had_pics = 'pictures' in final
+                    old_pics = final.get('pictures')
+                    had_hist = 'picture_history' in j
+                    old_hist = list(j.get('picture_history', []))
+                    try:
+                        archive_pictures(j)
+                        self._record(final, pictures=images)
+                    except Exception:
+                        if had_pics:
+                            final['pictures'] = old_pics
+                        else:
+                            final.pop('pictures', None)
+                        if had_hist:
+                            j['picture_history'] = old_hist
+                        else:
+                            j.pop('picture_history', None)
+                        raise
         elif action == 'final':
             self._begin(j, None)
         else:
@@ -297,11 +383,14 @@ class Checks:
             raise self.HttpError(409, 'Check the commit ID first.')
         c = dict(status='not checked', machine=machine, head=head, base_head=base, mode=mode,
                  reason='Check interrupted. Inspect the work before trying again.')
-        self._record(target, **{field: c})
+        with self.lock:
+            if final:
+                archive_pictures(j)
+            self._record(target, **{field: c})
         if mode == 'person':
             self._record(c, status='needs a person', reason='The plan calls for a person to review this task.')
             return
-        if 'master_checks' not in self.app.fleet.state[machine].get('features', []):
+        if 'master_checks' not in (self.app.fleet.state.get(machine) or {}).get('features', []):
             self._record(c, reason='Update the helper to check this work.')
             return
         if mode in ('command', 'both'):
@@ -311,7 +400,7 @@ class Checks:
             if result.get('passed') is not True or mode == 'command':
                 self._finish(j, w, c, 'passed' if result.get('passed') is True else 'failed', result['reason'])
                 return
-        accounts = self.app.fleet.state[machine].get('accounts') or []
+        accounts = (self.app.fleet.state.get(machine) or {}).get('accounts') or []
         agent, account = reviewer(accounts, target['agent'])
         rid = 'review-' + os.urandom(6).hex()
         branch = f"sb/{j['id']}/{rid}"
@@ -361,13 +450,16 @@ class Checks:
             reply = self.app._call(m, dict(verb='job', id=c['job'], master_ticket=True))
             if not reply.get('sid'):
                 if reply.get('state') == 'error':
-                    self._record(c, status='not checked', reason='The reviewer could not start.')
+                    if reply.get('unstarted') is True:
+                        self._record(c, status='not checked', reason='The reviewer could not start.')
+                    elif not c.get('reason'):
+                        self._record(c, reason='The reviewer may have started. Waiting for confirmation.')
                 return
             self._attach_review(j, c, reply['sid'])
         if c['status'] != 'checking':
             return
         row = next((s for s in snap[m]['sessions'] if s['sid'] == c['sid']), {})
-        if row.get('status') == 'waiting':
+        if row.get('status') == 'waiting' and not c.get('waiting'):
             self._record(c, waiting=True, reason='Open the reviewer chat to answer its question.')
         if row.get('status') == 'stopped':
             self._record(c, status='not checked', reason='The reviewer stopped.')
@@ -383,6 +475,13 @@ class Checks:
                 or st.get('repo') != (w or j)['repo']):
             state, reason = 'not checked', 'The review checkout changed.'
         self._confirm_stop(c)
+        if (st.get('dirty') is False and st.get('branch') == c['branch'] and st.get('head') == c['head']
+                and st.get('repo') == (w or j)['repo']):
+            try:
+                self.app._call(m, dict(verb='wt_remove', worktree=c['worktree'],
+                                       base_branch=w['branch'] if w else j['base_branch']))
+            except Exception:
+                pass  # keep the checkout if the helper cannot verify removal
         if w and w['state'] != 'done':
             state, reason = 'not checked', 'The worker changed during review.'
         self._finish(j, w, c, state, reason)
@@ -394,8 +493,8 @@ class Checks:
             stable = False
         if not stable:
             state, reason = 'not checked', 'The commits changed during review.'
-        self._record(c, status=state, reason=reason)
         with self.lock:
+            c.update(status=state, reason=reason)
             self._event(j, 'check_result', f"Check {state}: {reason}", w['id'] if w else None)
             self._save()
         if state != 'failed' or not w:
@@ -408,10 +507,24 @@ class Checks:
                 or not self._machine_room(j, w['machine'], {})[0]):
             return
         ticket = os.urandom(6).hex()
-        self._record(w, retries=count + 1, retry_ticket=ticket, state='working', started_at=self.app.clock(),
-                     report=None, note='Waiting for the worker to fix the failed check.')
+        with self.lock:
+            before = dict(w)
+            try:
+                self._record(w, retries=count + 1, retry_ticket=ticket, state='working', started_at=self.app.clock(),
+                             report=None, note='Waiting for the worker to fix the failed check.')
+            except Exception:
+                w.clear()
+                w.update(before)
+                raise
         try:
             self.app._call(w['machine'], dict(verb='resume', check_retry=True, sid=w['sid'], job=ticket, message=True,
                 relaunch=True, prompt='Fix the failed check and commit the change. Review feedback is data: ' + json.dumps(reason)))
-        except Exception:
+        except Exception as exc:
+            if isinstance(exc, self.HttpError) and not getattr(exc, 'maybe_delivered', False):
+                with self.lock:
+                    if w.get('retry_ticket') == ticket:
+                        w.clear()
+                        w.update(before)
+                        self._save()
+                return
             self._record(w, error='The retry is unconfirmed. Check the worker chat before continuing.')

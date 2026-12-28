@@ -133,6 +133,7 @@ impl BoardView {
                 if confirm && s.undo_ask.as_ref() == Some(&target) {
                     s.undo_ask = None;
                     s.undo_notes.clear();
+                    v.remember_setup(cx);
                     v.undo_next(index, matches!(&target, Target::All(_)), cx);
                 } else {
                     s.undo_ask = Some(target.clone());
@@ -249,8 +250,9 @@ impl BoardView {
                         }
                     }
                 } else {
-                    s.undo_notes
-                        .push(format!("Couldn’t verify this step. {desc}. Check what remains before retrying."));
+                    s.undo_notes.push(format!(
+                        "Couldn’t confirm this step. {desc}. Check the changes still listed, then choose Undo again."
+                    ));
                 }
                 v.remember_setup(cx);
                 cx.notify();

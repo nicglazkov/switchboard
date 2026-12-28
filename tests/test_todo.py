@@ -3,6 +3,11 @@ import json, os, threading, time, unittest
 from pathlib import Path
 from tempfile import mkdtemp
 from unittest import mock
+
+_PRIVATE = ('agent/sb.py', 'server/server.py', 'server/fleet.py', 'server/todo.py')
+if not all((Path(__file__).resolve().parents[1] / path).is_file() for path in _PRIVATE):
+    raise unittest.SkipTest('Private files are missing from this export.')
+
 from tests.helpers import fresh_sb, until
 from tests.test_acp_chats import ChatBase
 from tests.test_sub_chats import CHILD, FEATURES, FROM, OTHER, Base, Three, chat
@@ -182,6 +187,23 @@ class Lists(Base):
         self.me('answer', self.add('Which?', answer='text'), answer='Blue')
         for _ in range(2):
             self.assertEqual([i.get('user_said') for i in self.agent('list')['items']], ['Blue'])
+
+    def test_only_the_exact_tool_request_gets_a_reply(self):
+        self.ping('prompt')
+        tid = self.add('Please sign in.')
+        self.ping('stop', todo_found=[{'text': 'Please sign in.'}, {'text': 'Something else.'}],
+                  todo_reply='3.0', todo_offset=3, todo_digest='b' * 64)
+        self.assertEqual([(i['id'], i['reply']) for i in self.items()], [(tid, '3.0')])
+        self.agent('change', id=tid, text='Please sign out.')
+        self.assertIsNone(self.items()[0]['source'])
+
+    def test_reply_keeps_its_original_chat(self):
+        self.ping('stop', todo_found=[{'text': 'Please sign in.'}], todo_reply='42.0', todo_offset=42, todo_digest='a' * 64)
+        self.f.rows['desk'].append(chat(NEW, status='idle', started=self.now))
+        self.app.fleet.poll()
+        self.app.feat.threads.record(f'desk/{NEW}', f'desk/{FROM}', 'fresh')
+        self.app.feat.after_poll()
+        self.assertEqual(self.items(NEW)[0]['source'], dict(machine='desk', sid=FROM, at=42, digest='a' * 64))
 
     def test_a_replaced_chat_uses_nothing_up(self):
         a = self.add()
@@ -429,6 +451,25 @@ class Helper(unittest.TestCase):
         for p, want in (("Done!", True), ("it's done", True), ('I did it.', True), ('done with that, now the other one', None), ('yes', None)):
             self.assertEqual(self.hook('UserPromptSubmit', prompt=p)[1].get('todo_done'), want, p)
 
+    def test_reply_locations_use_real_line_offsets(self):
+        tp = self.sb.paths()['state'].parent / 'reply.jsonl'
+        tp.parent.mkdir(parents=True, exist_ok=True)
+        said = 'Please restart the printer.'
+        for codex, row in [
+            (False, dict(type='assistant', message=dict(role='assistant', content=[dict(type='text', text=said)]))),
+            (True, dict(type='event_msg', payload=dict(type='agent_message', message=said))),
+        ]:
+            tp.write_bytes(b'{}\n' + json.dumps(row).encode() + b'\n')
+            inp = dict(transcript_path=str(tp), last_assistant_message=said)
+            ping = self.sb.todo_ping('stop', FROM, inp, codex=codex)
+            self.assertEqual((ping['todo_reply'], ping['todo_offset']), ('3.0', 3))
+            self.assertIsNone(self.sb._todo_reply(str(tp), said + ' Later.', codex)['todo_reply'])
+        tp.write_bytes(b'{}\n' + json.dumps(dict(k='text', text=said)).encode() + b'\n')
+        it = self.sb.AcpItems(tp).last()
+        with mock.patch.object(self.sb, 'mask_keys', return_value=('hidden', 1)):
+            self.assertIsNone(self.sb._todo_source(it)['todo_reply'])
+        self.assertEqual((it['id'], it['o']), ('3.0', 3))
+
     def test_a_finished_reply(self):
         _, ping = self.hook('Stop', last_assistant_message='Built.\n\nPlease run `make install` in the repo.')
         self.assertEqual(ping['todo_found'], [{'text': 'Please run make install in the repo.', 'command': 'make install', 'cut': False}])
@@ -600,6 +641,21 @@ class Codex(CodexBase):
         env = {'CODEX_HOME': self.sb.any_account(self.acct['id'])['home']}
         return self.sb.codex_hook(dict(kw, session_id=FROM, hook_event_name=ev), time.time(), env=env, ping=self.pings.append, budget={'blocking': False, 'block': None})
 
+    def test_codex_mcp_adds_to_its_own_chat(self):
+        record = dict(sid=FROM, account='work', cwd='.')
+        msg = dict(jsonrpc='2.0', id=1, method='tools/call',
+                   params=dict(name='user_todo', arguments=dict(do='add', text='Sign in to the store')))
+        with mock.patch.object(self.sb, 'codex_run_get', return_value=record), \
+                mock.patch.object(self.sb, 'machine_name', return_value='desk'), \
+                mock.patch.object(self.sb, 'hub', return_value=dict(ok=True, items=[dict(id='t-1')])) as hub, \
+                mock.patch.dict(os.environ, SB_MASTER_JOB='0'):
+            result = self.sb.mcp_handle(msg, tool=self.sb.codex_tool('ab' * 10), only=self.sb.CODEX_TOOLS)['result']
+        self.assertFalse(result['isError'])
+        self.assertEqual(result['structuredContent']['items'], [dict(id='t-1')])
+        self.assertEqual(hub.call_count, 1)
+        self.assertEqual(hub.call_args.args[1], '/api/todo/agent')
+        self.assertEqual(hub.call_args.args[2]['from'], dict(machine='desk', sid=FROM))
+
     def test_a_codex_chat(self):
         self.acct = self.sb.account_add({'name': 'Work', 'agent': 'codex'}, time.time())['account']
         self.sb.rpc_todo_marks({'sid': FROM, 'marks': [{'key': 'a', 'line': '- a'}]}, time.time())
@@ -630,6 +686,14 @@ class Codex(CodexBase):
                     f.write_text(f'{before}\n{own}\n')
                     self.assertEqual(modes(), [], f"the person's own rule counts: {f.name}, {own}")
                     f.write_text(before)
+            with mock.patch.object(Path, 'lstat', side_effect=PermissionError()):
+                self.assertEqual(modes(), [])
+            (proj / '.codex' / 'rules.TOML').write_text('[mcp_servers.switchboard]')
+            self.assertEqual(modes(), [])
+            (proj / '.codex' / 'rules.TOML').unlink()
+            (home / 'MANAGED_CONFIG.TOML').write_text('')
+            self.assertEqual(modes(), [])
+            (home / 'MANAGED_CONFIG.TOML').unlink()
             (home / 'requirements.toml').write_text('')
             self.assertEqual(modes(), [])
         self.assertFalse([f for f in self.sb.codex_tool_flags('cd' * 10) if 'approval' in f], 'a run nobody knows')

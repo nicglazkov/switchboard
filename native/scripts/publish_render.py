@@ -38,7 +38,7 @@ ARTIFACTS = {  # placeholder prefix -> file name
     'WIN': 'Switchboard-windows.zip',
     'LINUX': 'Switchboard-linux-x86_64',
 }
-OPTIONAL = {'ANDROID': 'Switchboard-android.apk'}  # built by android/scripts/build.sh
+OPTIONAL = {'ANDROID': 'Switchboard-android.apk'}  # only when staged with this release
 LINUX_TGZ = 'Switchboard-linux-x86_64.tar.gz'
 PAGE_FILES = ('index.html', 'favicon.svg', 'icon-macos.svg', 'manrope.woff2', 'Manrope-OFL.txt')
 TZ = ZoneInfo(os.environ.get('SWITCHBOARD_TZ') or 'UTC')  # dates on the download page

@@ -136,6 +136,9 @@ impl AppState {
     /// failed), one look at a time.
     pub fn check_update(&mut self, cx: &mut Context<Self>) {
         let now = AppState::now();
+        if self.pending_at.is_none_or(|at| now < at || now - at >= 120.) {
+            self.check_computers(cx);
+        }
         if up::check_due(now, self.update_started, self.update_at, self.update_fails, self.update_busy) {
             self.check_offers(cx);
         }
@@ -146,31 +149,45 @@ impl AppState {
         if self.settings.deferred_build.take().is_some() {
             self.save_settings();
         }
+        self.check_computers(cx);
         self.check_offers(cx);
+    }
+
+    // A package-managed desktop still has a home server and helpers.
+    fn check_computers(&mut self, cx: &mut Context<Self>) {
+        self.pending_at = Some(AppState::now());
+        self.pending_seq += 1;
+        let seq = self.pending_seq;
+        let client = self.page_core.clone();
+        cx.spawn(async move |this, cx| {
+            let pending = cx.background_executor().spawn(async move { client.pending_updates() }).await;
+            let _ = this.update(cx, |app, cx| {
+                if app.pending_seq != seq {
+                    return;
+                }
+                let Ok(list) = pending else {
+                    if !app.pending_updates.is_empty() {
+                        app.pending_warning = Some("Couldn’t check updates. Showing the last list.".into());
+                        cx.notify();
+                    }
+                    return;
+                };
+                app.pending_warning = list
+                    .error
+                    .as_ref()
+                    .filter(|e| !e.is_empty())
+                    .map(|_| "Couldn’t check the server release. The list may be out of date.".into());
+                app.pending_updates = computer_offers(list, &app.pending_updates);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn check_offers(&mut self, cx: &mut Context<Self>) {
         if up::off_reason().is_some() || self.update_busy {
             return;
         }
-        let source = self.core.clone();
-        let client = source.clone();
-        cx.spawn(async move |this, cx| {
-            let pending = cx.background_executor().spawn(async move { client.pending_updates() }).await;
-            let _ = this.update(cx, |app, cx| {
-                if Arc::ptr_eq(&source, &app.core)
-                    && let Ok(list) = pending
-                {
-                    app.pending_updates = list
-                        .updates
-                        .into_iter()
-                        .filter(|i| !i.later && matches!(i.kind.as_str(), "helper" | "server"))
-                        .collect();
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
         self.update_at = Some(AppState::now());
         self.update_busy = true;
         cx.notify();
@@ -660,8 +677,14 @@ impl BoardView {
             return None;
         }
         let t = c.t;
-        let failed = matches!(c.app.upd, Upd::Failed(_));
-        let label = if !show_offer(c.app) { "Computer updates".into() } else { chip_label(&c.app.upd) };
+        let failed = matches!(c.app.upd, Upd::Failed(_)) || c.app.pending_updates.iter().any(|i| i.state == "failed");
+        let label = if failed {
+            "Update failed".into()
+        } else if !show_offer(c.app) {
+            "Computer updates".into()
+        } else {
+            chip_label(&c.app.upd)
+        };
         let tint = if failed { t.bad } else { t.accent };
         Some(
             div()
@@ -806,8 +829,10 @@ impl BoardView {
                 .child(ui::wrap(note).text_size(px(13.)).line_height(relative(1.45)).text_color(t.dim))
                 .child(body)
         });
+        let source = c.app.page_core.clone();
         let computers = c.app.pending_updates.iter().enumerate().map(|(index, item)| {
             let item = item.clone();
+            let source = source.clone();
             let notes = item.notes.clone().filter(|url| url.starts_with("https://github.com/"));
             div()
                 .flex()
@@ -819,32 +844,42 @@ impl BoardView {
                     ui::link(&t, ("changes", index), "What's new")
                         .on_click(move |_, _, cx| crate::state::open_link(cx, &url))
                 }))
-                .child(ui::link(&t, ("defer", index), "Later").on_click(cx.listener(
-                    move |this, _: &ClickEvent, _, cx| {
-                        let core = this.app.read(cx).core.clone();
-                        let target = item.clone();
-                        let client = core.clone();
-                        let request = target.clone();
-                        this.app.update(cx, |_, cx| {
-                            cx.spawn(async move |app, cx| {
-                                let result =
-                                    cx.background_executor().spawn(async move { client.defer_update(&request) }).await;
-                                let _ = app.update(cx, |s, cx| {
-                                    if Arc::ptr_eq(&core, &s.core) {
-                                        match result {
-                                            Ok(()) => s
-                                                .pending_updates
-                                                .retain(|i| i.id != target.id || i.target != target.target),
-                                            Err(e) => s.update_err = Some(e.to_string()),
+                .when(item.state != "running", |row| {
+                    row.child(ui::link(&t, ("defer", index), "Later").on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            let core = this.app.read(cx).page_core.clone();
+                            if !Arc::ptr_eq(&source, &core) {
+                                return;
+                            }
+                            let target = item.clone();
+                            let client = core.clone();
+                            let request = target.clone();
+                            this.app.update(cx, |_, cx| {
+                                cx.spawn(async move |app, cx| {
+                                    let result = cx
+                                        .background_executor()
+                                        .spawn(async move { client.defer_update(&request) })
+                                        .await;
+                                    let _ = app.update(cx, |s, cx| {
+                                        if Arc::ptr_eq(&core, &s.page_core) {
+                                            s.pending_seq += 1;
+                                            match result {
+                                                Ok(()) => s
+                                                    .pending_updates
+                                                    .retain(|i| i.id != target.id || i.target != target.target),
+                                                Err(_) => {
+                                                    s.pending_warning = Some("Couldn’t save Later. Try again.".into());
+                                                }
+                                            }
+                                            cx.notify();
                                         }
-                                        cx.notify();
-                                    }
-                                });
-                            })
-                            .detach();
-                        });
-                    },
-                )))
+                                    });
+                                })
+                                .detach();
+                            });
+                        },
+                    )))
+                })
         });
         Some(
             div()
@@ -880,11 +915,22 @@ impl BoardView {
                         .flex_col()
                         .gap(px(8.))
                         .children(app_offer)
+                        .children(c.app.pending_warning.clone().map(ui::wrap))
                         .children(computers),
                 )
                 .into_any_element(),
         )
     }
+}
+
+fn computer_offers(mut list: up::PendingList, previous: &[up::ComputerUpdate]) -> Vec<up::ComputerUpdate> {
+    if list.error.as_ref().is_some_and(|e| !e.is_empty()) && !list.updates.iter().any(|i| i.kind == "server") {
+        list.updates.extend(previous.iter().filter(|i| i.kind == "server").cloned());
+    }
+    list.updates
+        .into_iter()
+        .filter(|i| (!i.later || i.state == "running") && matches!(i.kind.as_str(), "helper" | "server"))
+        .collect()
 }
 
 fn deferred(build: &str, later: Option<&str>, state: &Upd) -> bool {
@@ -953,6 +999,20 @@ pub fn status_line(app: &AppState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn running_updates_survive_later_and_only_a_good_check_clears_the_list() {
+        let list = serde_json::from_str(r#"{"updates":[
+            {"id":"server","target":"2","kind":"server","state":"running","later":true,"label":"Home","chats":1,"restarts":[]},
+            {"id":"helper:w","target":"2","kind":"helper","state":"off","later":true,"label":"Work","chats":0,"restarts":[]}
+        ]}"#).unwrap();
+        let before = computer_offers(list, &[]);
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].kind, "server");
+        let empty = |error| up::PendingList { updates: vec![], error };
+        assert_eq!(computer_offers(empty(Some("offline".into())), &before).len(), 1);
+        assert!(computer_offers(empty(None), &before).is_empty());
+    }
 
     #[test]
     fn later_only_hides_the_same_idle_build() {

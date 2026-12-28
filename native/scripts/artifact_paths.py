@@ -17,6 +17,8 @@ Names that are nobody's (/Users/you, the build machines of other projects) are i
 prints the path unless --show is given. Exit status: 0 clean, 1 something was found or a file couldn't be read.
 """
 import argparse
+from pathlib import Path
+import json
 import bz2
 import gzip
 import io
@@ -264,16 +266,30 @@ def scan(path, commit=None):
     return out
 
 
+# None until a limit is set here; each package has its own in limits.json.
+DOWNLOAD_BYTES = EXPANDED_BYTES = None
+
+
+def policy():
+    """The size limits. Read only for a finished package: build-device.sh sends this file alone over ssh."""
+    return json.loads(Path(__file__).with_name('limits.json').read_text(encoding='utf-8'))['systems']
+
+
 # Both release commands already pass the final downloads through this gate.
-DOWNLOAD_BYTES = 512 * 1024 * 1024
-EXPANDED_BYTES = 1536 * 1024 * 1024
-
-
 def package_limit(path):
     if not os.path.isfile(path):
-        return None
-    if os.path.getsize(path) > DOWNLOAD_BYTES:
-        return 'download exceeds 512 MiB'
+        return None if os.path.isdir(path) else 'missing package'
+    name, rules = os.path.basename(path).lower(), policy()
+    systems = [s for s in rules if '-' + s in name]
+    if name.endswith('.dmg'):
+        systems = ['mac']
+    if name.endswith('.exe'):
+        systems = ['windows']
+    limits = [rules[s] for s in systems] or list(rules.values())
+    download = DOWNLOAD_BYTES or min(p['download_mib'] for p in limits) << 20
+    expanded = EXPANDED_BYTES or min(p['expanded_mib'] for p in limits) << 20
+    if os.path.getsize(path) > download:
+        return f'download exceeds {download} bytes'
     try:
         if str(path).endswith('.zip'):
             with zipfile.ZipFile(path) as archive:
@@ -285,7 +301,7 @@ def package_limit(path):
             return None
     except (OSError, EOFError, tarfile.TarError, zipfile.BadZipFile):
         return 'could not measure expanded package'
-    return 'expanded package exceeds 1536 MiB' if size > EXPANDED_BYTES else None
+    return f'expanded package exceeds {expanded} bytes' if size > expanded else None
 
 
 def main(argv=None):

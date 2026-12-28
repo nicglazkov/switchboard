@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
-from voice import Voice  # noqa: E402
+from voice import Voice, spoken_reply  # noqa: E402
 
 
 class Conversation(unittest.TestCase):
@@ -285,6 +285,11 @@ class Conversation(unittest.TestCase):
             self.board('yes', token)
         self.assertFalse(self.sent)
 
+    def test_board_only_reads_short_prose(self):
+        self.assertTrue(spoken_reply('Tests passed. Ready to ship?'))
+        for line in ('1. Step one.', '- Step two', 'git status', 'some_variable', 'a ' * 33, 'One. Two. Three.'):
+            self.assertFalse(spoken_reply(line), line)
+
     def test_board_permissions_always_need_a_tap(self):
         for tool in ('Read', 'Bash'):
             self.q['tool'] = tool
@@ -339,6 +344,35 @@ class Conversation(unittest.TestCase):
         watch = self.board('yes', proposal['ticket'])
         self.assertTrue(self.board('', watch['ticket'])['keep'])
         self.assertNotIn('watch', self.board('yes', proposal['ticket']))
+
+    def test_board_brief_reply_and_tool_only_turn(self):
+        self.post = lambda *args, **kw: dict(ok=True, job='test')
+        self.job = lambda *args: dict(machine='desk', state='done', sid='new')
+        self.get = lambda path: dict(items=rows)
+        rows = [dict(k='tool')]
+        t = self.board('Go check on the CI for Atlas')['ticket']
+        w = self.board('yes', t)['ticket']
+        self.rows.append(dict(title='Build', sid='new', last_ts=100, status='idle'))
+        self.assertTrue(self.board('', w)['watch'])
+        rows.append(dict(k='note', what='turn'))
+        self.assertIn('Check the chat', self.board('', w)['say'])
+        for text, expected in [('Tests passed. Deploy is pending.', 'Deploy is pending.'),
+                               ('One. Two. Three.', 'in the chat'),
+                               ('Tests passed. Password secret.', 'in the chat')]:
+            t = self.board('Go check on the CI for Atlas')['ticket']
+            w = self.board('yes', t)['ticket']
+            rows[:] = [dict(k='text', text=text)]
+            self.assertIn(expected, self.board('', w)['say'])
+
+    def test_multiple_project_copies_recheck_the_confirmed_computer(self):
+        self.projects[0]['copies'].append(dict(machine='other', folder='atlas'))
+        pick = dict(machine='desk', folder='atlas')
+        self.feat.auto = SimpleNamespace(route=lambda text, **kw: pick)
+        proposal = self.board('Go check on the CI for Atlas')
+        self.assertIn('desk', proposal['say'])
+        pick['machine'] = 'other'
+        self.assertIn('Nothing sent', self.board('yes', proposal['ticket'])['say'])
+        self.assertFalse(self.sent)
 
     def test_board_project_reply_and_follow_up(self):
         self.post = lambda *args, **kw: dict(ok=True, job='test')

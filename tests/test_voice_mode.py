@@ -60,6 +60,12 @@ class Helper(unittest.TestCase):
         self.rpc('off', id='d' * 32)
         self.assertTrue(self.note('Hi'))
 
+    def test_short_result_keeps_caveat(self):
+        self.rpc('on')
+        note = self.note('Check the build')
+        self.assertIn('One or two short sentences', note)
+        self.assertIn('important caveat together', note)
+
     def test_cut_off(self):
         self.rpc('next', text='No, the other one', heard='I changed the header and', cut=True)
         n = self.note('No,  the other one\n')
@@ -302,6 +308,7 @@ class Server(unittest.TestCase):
         app.jobs_lock, app.overlay_lock, app.overlay = mock.MagicMock(), mock.MagicMock(), {}
         app._answerable.return_value = ('work', SID)
         app._sent_before.return_value = None
+        app.fleet.state = {}
         for status in ('stopped', None, 'waiting'):
             app._session.return_value = ({}, {'status': status})
             with self.assertRaises(server_mod.HttpError) as error:
@@ -339,6 +346,23 @@ class Server(unittest.TestCase):
         self.assertLess(len(r['send']), 20_000)
         self.assertIn('/up/spoken-message.txt', r['send'])
         self.assertEqual(self.calls[-1]['text'], r['send'])
+
+    def test_completed_upload_survives_lost_helper_response(self):
+        said = 'start ' * 4000 + 'last'
+        with mock.patch.object(self, '_call', side_effect=HttpError(502, 'offline')):
+            result = self.ask(op='next', text=said)
+            self.assertFalse(result['hidden'])
+            self.assertIn('/up/spoken-message.txt', result['send'])
+            self.assertEqual(self.files, [said.encode()])
+            with self.assertRaises(HttpError):
+                self.ask(op='on')
+        with mock.patch.object(self, '_call', side_effect=HttpError(409, 'blocked')):
+            with self.assertRaises(HttpError):
+                self.ask(op='next', text=said)
+
+    def test_helper_can_decline_hidden_context(self):
+        with mock.patch.object(self, '_call', return_value=dict(ok=True, hidden=False)):
+            self.assertEqual(self.ask(op='next', text='Again'), dict(ok=True, send='Again', hidden=False))
 
     def test_an_older_computer(self):
         self.features.remove('voice_turn')

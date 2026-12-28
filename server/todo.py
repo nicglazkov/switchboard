@@ -57,6 +57,7 @@ class Todo:
         self.lists, self.mem = {}, durable.Memory(app.state_dir / 'todo.json', self._take)
         self.turns = {}   # {chat: when its user last wrote}, to tell what the agent added in this turn
         self.pushed = {}  # {chat: (what its helper holds, when it was sent)}
+        self.clear_pending = set()
         self.pushing = {}  # {computer: a lock}: one push at a time there
         self.spawn = lambda fn: threading.Thread(target=fn, daemon=True).start()
         with self.lock:
@@ -112,7 +113,7 @@ class Todo:
 
     @staticmethod
     def _view(i):
-        return {**{k: i.get(k) for k in ('id', 'text', 'command', 'link', 'answer', 'at', 'reply', 'state', 'said')}, 'by': i.get('by') or 'agent', 'rev': i.get('rev') or 0,
+        return {**{k: i.get(k) for k in ('id', 'text', 'command', 'link', 'answer', 'at', 'reply', 'source', 'state', 'said')}, 'by': i.get('by') or 'agent', 'rev': i.get('rev') or 0,
                 'blocks': bool(i.get('blocks')), 'sent': i['state'] in BY_PERSON and not i.get('key') and not i.get('job'),
                 **({'command_cut': True} if i.get('cut') else {})}
 
@@ -164,11 +165,14 @@ class Todo:
             return
         heads, rows = self.where(machines), {}
         with self.lock:
+            grouped = {}
+            for k, v in self.lists.items():
+                grouped.setdefault(heads.get(k, k), []).extend((k, i) for i in v['items'])
             seen, now = False, self.app.clock()
             for m in machines:
                 for s in m.get('sessions') or []:
                     key = ck(m['name'], s.get('sid'))
-                    pairs = self._of(key, heads)
+                    pairs = sorted(grouped.get(key, ()), key=lambda x: x[1]['at'])
                     rows[key] = (s, self._count(pairs))
                     for k in {k for k, _ in pairs}:
                         if now - self.lists[k]['seen'] > DAY:
@@ -237,6 +241,7 @@ class Todo:
         return got
 
     def _changed(self, k):  # caller holds lock
+        self.lists[k]['seen'] = self.app.clock()
         self.lists[k]['rev'] = max(v['rev'] for v in self.lists.values()) + 1
 
     def act(self, body):
@@ -385,6 +390,8 @@ class Todo:
         """An item as the agent has it now. rev counts what the person can see of it, so that a yes to the old words isn't one to these."""
         if any(i.get(k) != new[k] for k in ('text', 'command', 'link', 'answer', 'cut') if k in new):
             i['rev'] = (i.get('rev') or 0) + 1
+            i.pop('source', None)
+            i['reply'] = None
         i.update(new, touched=self.app.clock(), **more)
 
     @staticmethod
@@ -428,15 +435,34 @@ class Todo:
                 moved = True
             # what the agent put on the list itself in this turn is the better version of what its reply says
             since = self.turns.get(own, now - 3600)
-            if why == 'stop' and isinstance(found, list) and not any(i.get('by') != 'reply' and max(i['at'], i.get('touched') or 0) >= since for _, i in pairs):
+            used_tool = any(i.get('by') != 'reply' and max(i['at'], i.get('touched') or 0) >= since for _, i in pairs)
+            if why == 'stop' and isinstance(found, list):
+                reply, offset, digest = body.get('todo_reply'), body.get('todo_offset'), body.get('todo_digest')
+                if not isinstance(reply, str) or len(reply) > 128:
+                    reply = None
+                source = None
+                if (reply and type(offset) is int and 0 <= offset < 10**15
+                        and isinstance(digest, str) and re.fullmatch('[a-f0-9]{64}', digest)):
+                    source = dict(machine=name, sid=body['session_id'], at=offset, digest=digest)
                 for f in found[:FOUND_MAX]:
                     try:
                         new = dict(self._clean({x: f[x] for x in ('text', 'command', 'link', 'cut') if f.get(x)}), answer=None, blocks=False)
                     except (self.HttpError, AttributeError, TypeError):
                         continue
+                    if used_tool:
+                        for k, item in opened:
+                            if (source and k == own and item.get('by') == 'agent' and not item.get('source')
+                                    and max(item['at'], item.get('touched') or 0) >= since
+                                    and all(item.get(field) == new.get(field) for field in ('text', 'command', 'link'))):
+                                item.update(reply=reply, source=source)
+                                self._changed(k)
+                                moved = True
+                        continue
                     if len(opened) < FOUND_MAX and not any(alike(new, i) for _, i in pairs if self._kept(i, now)):
-                        reply = body['todo_reply'][:64] if isinstance(body.get('todo_reply'), str) else None
-                        pairs.append((own, self._add(own, new, 'reply', reply)))
+                        item = self._add(own, new, 'reply', reply)
+                        if source:
+                            item['source'] = source
+                        pairs.append((own, item))
                         opened.append(pairs[-1])
                         moved = True
             if moved:
@@ -484,6 +510,11 @@ class Todo:
         nothing anymore. An Antigravity or OpenCode chat has no terminal: its messages all come through the server (attach)."""
         name, sid = key.split('/', 1)
         with self.pushing.setdefault(name, threading.Lock()):
+            # A chat can go offline before the RPC. Keep its previous marks due
+            # even when the last list item has already been removed.
+            with self.lock:
+                if (self.pushed.get(key) or [None])[0]:
+                    self.clear_pending.add(key)
             try:
                 m, s = self.app._session(name, sid)
             except self.HttpError:
@@ -493,20 +524,27 @@ class Todo:
             heads = self.where()
             with self.lock:
                 marks = self._marks(key, heads)
-            if not marks and not now and not (self.pushed.get(key) or [None])[0]:
+                had = (self.pushed.get(key) or [None])[0]
+                retry_clear = key in self.clear_pending
+            if not marks and not now and not had and not retry_clear:
                 return
             try:
                 r = self.app._call(name, {'verb': 'todo_marks', 'sid': sid, 'marks': marks}, timeout=20)
             except self.HttpError:
-                self.pushed[key] = ([m['key'] for m in marks], self.app.clock())  # tried again by tick()
+                with self.lock:
+                    self.pushed[key] = (had or [m['key'] for m in marks], self.app.clock())
+                    if not marks:
+                        self.clear_pending.add(key)
                 return
-            self.pushed[key] = ([m['key'] for m in marks], self.app.clock())
+            with self.lock:
+                self.clear_pending.discard(key)
+                self.pushed[key] = ([m['key'] for m in marks], self.app.clock())
         if isinstance(r.get('told'), list) and r['told']:
             self.told([t for t in r['told'] if isinstance(t, str)])
 
     def tick(self):
         """After each poll: what a computer didn't take, or delivered without the server hearing of it."""
-        if not self.lists:
+        if not self.lists and not self.clear_pending:
             return
         now, heads = self.app.clock(), self.where()
         with self.lock:
@@ -519,11 +557,15 @@ class Todo:
             if lost:
                 self._save()
             due = {heads.get(k, k) for k, v in self.lists.items() if any(i.get('key') and not i.get('job') for i in v['items'])}
-        for key in due:
-            had, at = self.pushed.get(key) or (None, 0)
-            if now - at > PUSH_AGAIN:
-                self.pushed[key] = (had, now)  # (a slow computer isn't asked twice at once, and holds up no other)
-                self.spawn(lambda key=key: self.push(key))
+            due.update(self.clear_pending)
+            ready = []
+            for key in due:
+                had, at = self.pushed.get(key) or (None, 0)
+                if now - at > PUSH_AGAIN:
+                    self.pushed[key] = (had, now)
+                    ready.append(key)
+        for key in ready:
+            self.spawn(lambda key=key: self.push(key))
 
     def attach(self, jid, name, plan, req):
         """A message is about to go to a chat (App._drive): what the person did on its list goes along, once."""

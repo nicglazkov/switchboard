@@ -54,7 +54,7 @@ pub fn menus() -> Vec<Menu> {
         ]),
         Menu::new("Terminal").items([
             MenuItem::action("New Terminal", view::NewTerminal),
-            MenuItem::action("Open a Chat in a Terminal\u{2026}", view::ChatPalette),
+            MenuItem::action("Open a Chat\u{2026}", view::ChatPalette),
             MenuItem::separator(),
             MenuItem::action("Increase Text Size", term::TermBigger),
             MenuItem::action("Decrease Text Size", term::TermSmaller),

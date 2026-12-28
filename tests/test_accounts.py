@@ -5,6 +5,8 @@ import contextlib, io, json, os, subprocess, sys, tempfile, unittest
 from pathlib import Path
 from tempfile import mkdtemp
 from unittest import mock
+if not all((Path(__file__).resolve().parents[1] / f).is_file() for f in ('agent/sb.py', 'server/server.py')):
+    raise unittest.SkipTest('Account sources missing')
 from tests.helpers import fresh_sb, user, assistant, entry, write_transcript
 from tests.test_library import FakeKeys
 from tests.test_rpc import NOW, SID_A, SID_B
@@ -65,6 +67,45 @@ class AccountsBase(unittest.TestCase):
 
 
 class RegistryTest(AccountsBase):
+    def test_incomplete_folder_install_retries_on_save(self):
+        sb = self.sb
+        with self.assertRaises(sb.RpcError):
+            sb.account_add(dict(name='Work'), NOW, install=mock.Mock(side_effect=OSError()))
+        self.assertTrue(sb.account_get('work')['setup'])
+        with mock.patch.object(sb, 'install_account_folder') as install:
+            sb.account_set(dict(account='work'), NOW)
+        install.assert_called_once_with(self.work_home())
+        self.assertNotIn('repair', sb.account_get('work'))
+
+    def test_failed_endpoint_write_is_repaired_on_save(self):
+        sb = self.sb
+        self.add_work()
+        with mock.patch.object(sb, 'write_endpoint_settings', side_effect=OSError()):
+            with self.assertRaises(sb.RpcError):
+                sb.account_set(dict(account='work', endpoint=dict(preset='silk')), NOW)
+        with self.assertRaises(sb.RpcError):
+            sb.resolve_account('work')
+        sb.account_set(dict(account='work'), NOW)
+        self.assertNotIn('repair', sb.account_get('work'))
+        self.assertIn('ANTHROPIC_BASE_URL', json.loads((self.work_home() / 'settings.json').read_text())['env'])
+
+    def test_failed_endpoint_cleanup_blocks_launch_until_saved_again(self):
+        sb = self.sb
+        with mock.patch.object(sb, 'drop_endpoint_settings', side_effect=OSError()):
+            with self.assertRaises(sb.RpcError):
+                self.add_work()
+            with self.assertRaises(sb.RpcError):
+                sb.account_set(dict(account='work', endpoint=None), NOW)
+        self.assertTrue(sb.account_wire(sb.account_get('work'), NOW)['repair'])
+        with self.assertRaises(sb.RpcError):
+            sb.resolve_account(None, str(self.home / 'work'))
+        with self.assertRaises(sb.RpcError):
+            sb.account_env('work', {})
+        self.assertEqual(sb.account_env('work', {}, management=True)['CLAUDE_CONFIG_DIR'], str(self.work_home()))
+        sb.account_set(dict(account='work'), NOW)
+        self.assertEqual(sb.resolve_account('work'), 'work')
+
+
     def test_no_registry_is_exactly_today(self):
         self.assertEqual(self.sb.account_ids(), ['default'])
         self.assertEqual(self.sb.claude_dir(), self.cdir)
@@ -165,6 +206,23 @@ class RegistryTest(AccountsBase):
             self.assertTrue(self.sb.pretrust(self.root / 'proj'))
         self.assertIn(self.sb.trust_key(self.root / 'proj'), json.loads((self.work_home() / '.claude.json').read_text())['projects'])
         self.assertFalse(self.cjson.exists())
+
+    def test_required_registry_write_never_runs_without_the_claim(self):
+        change = mock.Mock(return_value={'accounts': []})
+        with mock.patch.object(self.sb, 'lock_take', return_value=False), mock.patch.object(self.sb, 'UPDATE_LOCK_WAIT', 0):
+            with self.assertRaises(OSError):
+                self.sb.locked_update(self.sb.accounts_file(), change, must=True)
+        change.assert_not_called()
+
+    def test_remove_preserves_a_second_account_inside_the_folder(self):
+        self.add_work()
+        nested = self.work_home() / 'nested'
+        self.sb.account_add({'name': 'Other', 'home': str(nested)}, NOW,
+                            install=lambda p: p.mkdir(parents=True, exist_ok=True))
+        (nested / 'keep').touch()
+        result = self.sb.account_remove({'account': 'work', 'delete': True}, NOW, lambda: [])
+        self.assertFalse(result['deleted'])
+        self.assertTrue((nested / 'keep').exists())
 
     def test_remove_keeps_the_folder_unless_asked(self):
         self.add_work()
@@ -433,6 +491,11 @@ class LaunchTest(AccountsBase):
             for word in ('limits', 'budget', 'usage', 'seven_day', 'five_hour'):
                 self.assertNotIn(word, src.split('"""')[-1], (fn.__name__, word))
 
+    def test_non_token_never_opens_a_login_record(self):
+        with mock.patch.object(self.sb, '_jget') as read:
+            self.assertIsNone(self.sb.login_take('z' * 32, NOW))
+            read.assert_not_called()
+
     def test_sign_in_opens_claude_codes_own_login_for_that_account(self):
         self.add_work()
         import time
@@ -686,6 +749,74 @@ class ServerAccountsTest(unittest.TestCase):
                               pusher=lambda *a: None)
         self.app._refresh_soon = lambda *a, **k: None
         self.f.poll()
+
+    def test_pages_follow_ids_across_reorder_and_refuse_stale_edits(self):
+        page = {'limit': ['1']}
+        first = self.app.get('/api/machines', page)
+        self.assertEqual(first['after'], 'desk')
+        self.f.order.reverse()
+        more = self.app.get('/api/machines', dict(page, after=[first['after']]))
+        self.assertEqual([m['name'] for m in more['machines']], ['tower'])
+        self.assertIsNone(more['after'])
+        self.assertNotIn('after', self.app.get('/api/machines'))
+        self.assertIn('accounts', self.app.get('/api/accounts'))
+        pair = self.app.get('/api/accounts', dict(page, machine=['desk'], account=['work']))['rows'][0]
+        self.assertEqual((pair['machine'], pair['account']), ('desk', 'work'))
+        self.assertFalse(self.app.get('/api/accounts', dict(page, machine=['tower'], account=['work']))['rows'])
+        before = self.f.machines['desk']['label']
+        self.f.store('desk', {'online': False})
+        self.f.store('desk', {'online': True})
+        with self.assertRaises(server.HttpError) as err:
+            self.app.machines_post(dict(op='rename', machine='desk', label='Changed',
+                                        machine_version=first['machines'][0]['machine_version']))
+        self.assertEqual(err.exception.code, 409)
+        self.assertEqual(self.f.machines['desk']['label'], before)
+        self.f.unlinked.add('desk')
+        self.assertEqual(self.app.get('/api/machines', page)['machines'], more['machines'])
+        for path in ('/api/machines', '/api/accounts'):
+            with self.assertRaises(server.HttpError) as err:
+                self.app.get(path, {'limit': ['101']})
+            self.assertEqual(err.exception.code, 400)
+
+    def test_reused_account_id_does_not_revive_a_selection(self):
+        def selected():
+            return self.app.get('/api/accounts', {'limit': ['1'], 'machine': ['desk'], 'account': ['work']})['rows'][0]
+        old = selected()
+        other = {'limit': ['1'], 'machine': ['desk'], 'account': ['default']}
+        unchanged = self.app.get('/api/accounts', other)['rows'][0]
+        rows = self.f.state['desk']['accounts']
+        self.f.store('desk', {'accounts': [dict(a, limits={}) for a in reversed(rows)]})
+        self.assertEqual(old, selected())
+        self.f.store('desk', {'accounts': [a for a in rows if a['id'] != 'work']})
+        self.f.store('desk', {'accounts': rows})
+        self.assertEqual(self.app.get('/api/accounts', other)['rows'][0], unchanged)
+        self.assertNotEqual(old['destination_version'], selected()['destination_version'])
+        with self.assertRaises(server.HttpError) as err:
+            self.app.post('/api/new', old)
+        self.assertEqual(err.exception.code, 409)
+
+    def test_reused_machine_name_cannot_revive_an_old_selection(self):
+        def selected():
+            return self.app.get('/api/accounts', {'limit': ['1'], 'machine': ['desk']})['rows'][0]
+        old = selected()
+        machine = self.f.machines['desk']
+        state = self.f.state['desk']
+        self.f.drop_machine('desk', save=False)
+        self.f.add_machine(machine, save=False)
+        self.f.state['desk'] = state
+        self.assertNotEqual(old['destination_version'], selected()['destination_version'])
+        with self.assertRaises(server.HttpError) as err:
+            self.app.post('/api/new', old)
+        self.assertEqual(err.exception.code, 409)
+
+    def test_find_one_destination_by_agent_name_and_computer(self):
+        path = '/api/accounts/destinations'
+        for m in ('desk', 'tower'):
+            self.f.state[m]['accounts'] = [dict(id=i, name='Research', agent=a) for i, a in [('one', 'claude'), ('two', 'codex')]]
+        query = {'q': ['CODEX research Desk']}
+        rows = self.app.get(path, query)['rows']
+        self.assertEqual([(r['machine'], r['account']) for r in rows], [('desk', 'two')])
+        self.assertFalse(self.app.get(path, dict(query, account=['one']))['rows'])
 
     def test_menu_without_chat_reads_and_stale_destinations(self):
         path = '/api/accounts/destinations'

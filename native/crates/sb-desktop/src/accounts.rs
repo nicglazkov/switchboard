@@ -833,9 +833,8 @@ impl AccountsView {
         cx: &App,
     ) -> Option<AnyElement> {
         let app = self.app.read(cx);
-        if app.acp_chats(agent) != Some(true) {
-            return None;
-        }
+        // Turning off new chats does not sign the person out.
+        let chats_off = app.acp_chats(agent) == Some(false);
         let now = AppState::now();
         // (from the State column to the end)
         let w = cols(narrow, self.spend);
@@ -843,6 +842,7 @@ impl AccountsView {
         let on = app.snap.machines.iter().filter_map(|m| Some((m, crate::agents_win::stands(m, agent)?)));
         let rows: Vec<AnyElement> = on
             .filter_map(|(m, (line, press))| {
+                let (line, press) = account_status(line, press, chats_off);
                 let name = m.name.clone();
                 let key = format!("{}{}:{}", ac::ACP_FOCUS, agent.key(), name);
                 let group = groups.iter().find(|g| g.matches(&key));
@@ -959,7 +959,7 @@ impl AccountsView {
                             press.map(|label| {
                                 ui::line_btn(t, SharedString::from(format!("acct-{}-{name}", agent.key())), 28.)
                                     .aria_label(format!("{label} on {}", m.label))
-                                    .child(label)
+                                    .child(format!("{label} on {}", m.label))
                                     .on_click(move |_: &ClickEvent, _, cx| {
                                         crate::agents_win::open(Some(agent), Some(name.clone()), cx)
                                     })
@@ -1515,7 +1515,7 @@ impl AccountsView {
             .collect();
         let mut run = section(t, "Running now");
         if chats.is_empty() {
-            run = run.child(div().text_size(px(12.5)).text_color(t.faint).child("No chats running on it."));
+            run = run.child(div().text_size(px(12.5)).text_color(t.faint).child("No chats are using this account."));
         }
         for (topic, label, working) in chats {
             run = run.child(
@@ -2240,7 +2240,7 @@ impl AccountsView {
                                 ),
                         );
                         foot = foot.child(ui::spacer()).child(
-                            ui::primary_btn(t, "signin-done", 30.).child("Done").on_click(cx.listener(
+                            ui::primary_btn(t, "signin-done", 30.).child("Close").on_click(cx.listener(
                                 |this, _: &ClickEvent, _, cx| {
                                     this.add = None;
                                     cx.notify();
@@ -2273,7 +2273,7 @@ impl AccountsView {
                                 .text_color(t.dim),
                             );
                         foot = foot.child(ui::spacer()).child(cancel_btn(t, cx)).child(
-                            ui::primary_btn(t, "signin-again", 30.).child("Try again").on_click(cx.listener(
+                            ui::primary_btn(t, "signin-again", 30.).child("Retry sign-in").on_click(cx.listener(
                                 |this, _: &ClickEvent, _, cx| {
                                     let of = this.add.as_ref().and_then(|f| f.signing.as_ref());
                                     let si = of.and_then(|(m, a)| this.app.read(cx).sign_in_of(m, a)).cloned();
@@ -2712,4 +2712,15 @@ mod tests {
         assert!(app.read_with(cx, |s, _| s.acct_err.is_some() && s.acct_busy == 0));
         w.update(cx, |v, _, cx| assert_eq!(typed(v, cx).as_deref(), Some("pasted for work"))).unwrap();
     }
+}
+
+fn account_status(line: String, press: Option<&'static str>, off: bool) -> (String, Option<&'static str>) {
+    if off { (format!("{line}. Chats are off in Settings."), None) } else { (line, press) }
+}
+
+#[test]
+fn turning_chats_off_keeps_the_real_sign_in_state() {
+    assert_eq!(account_status("Signed in".into(), None, true), ("Signed in. Chats are off in Settings.".into(), None));
+    assert_eq!(account_status("Signed out".into(), Some("Sign in"), true).1, None);
+    assert_eq!(account_status("Signed out".into(), Some("Sign in"), false).1, Some("Sign in"));
 }

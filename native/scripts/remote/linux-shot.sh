@@ -15,6 +15,13 @@ mkdir -p "$O"
 export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json
 export SWITCHBOARD_URL="$url" SWITCHBOARD_CACHE="$O/cache" SB_SETTINGS="$O/settings.json"
 export SB_SHOT="$state" SB_THEME="$theme" SB_SIZE="$size" SB_SHOT_OUT="$O/$name.png" SB_TIMING=1
+# A separate window must be captured by its own handle, not the board behind it.
+case "$state" in
+  settings=*|accounts|accounts=*|about|agents=*|files)
+    if [ -z "$drive" ] && [ -z "${SB_DRIVE:-}" ]; then
+      export SB_DRIVE="winshot ${state%%=*} $O/$name.png;quit"
+    fi ;;
+esac
 if [ -n "${SB_SHOT_SETTINGS:-}" ]; then
   printf '%s' "$SB_SHOT_SETTINGS" >"$O/settings.json"
 fi

@@ -6,10 +6,33 @@ server saves the job, worker launch tickets, task list, events and merge queue i
 
 ## Starting and stopping
 
+On the desktop, open Jobs, then New job. Choose the master agent and computer.
+Enter a project folder and integration branch. Give a list of tasks, choose
+GitHub issues, or leave tasks blank for the master to plan. The new form
+keeps a list you supply fixed. Choose **Use only this computer** to restrict
+worker placement. Home workers need separate permission. Review **Estimate job**
+before choosing **Start job**. The estimate covers workers. The master,
+reviewers and retries also use the selected accounts. After a lost reply,
+retry the same start on that page or check Jobs before starting again.
+
+On Android, open the chat filter menu and choose Jobs. Open a job to see its
+workers, open their chats, refresh, pause, resume or stop. On iPhone open
+the job from its master chat.
+
+Stop keeps the report and launch and merge receipts. The server retains
+the job in `master_jobs.json` and normally keeps the previous file in
+`master_jobs.json.bak`. These files may include private reports, issue
+text, folder paths and pictures. There is no automatic expiry.
+
+
 Choose a repository inside the shared folder and a local integration branch that
 is not checked out anywhere. Send a unique `request_id` of 12 to 80 letters,
 digits, underscores or hyphens. Repeat the same body and ID if the reply is lost.
 To replace a confirmed dead master, send its current `master.job` as `expected_job`.
+
+With no computer selected, the master uses Auto among eligible computers that meet the job
+limits. It will not create a project folder. The job event records the reason for the choice.
+A retry of the same request returns the saved job even if that computer goes offline.
 
 Pause blocks new launches and merges. Running workers continue. Stop cancels
 queued work and asks each computer to stop its chats. Retry after reconnecting if
@@ -26,9 +49,10 @@ are not isolated from one another's files. Nested delegation through this tool i
   Each worker gets a branch under `sb/<job>/<worker>` and a folder under
   `.switchboard-worktrees/<job>/<worker>` inside the shared folder.
 - Poll `list` for workers and events. Ignore event sequence numbers already seen.
-  Use `read` to check a report. A waiting worker appears on the board.
+  Use `read` to check a report. Workers stay on the job page. A waiting worker can appear on the board if the master stops.
   Use `escalate` for a question that needs attention. Answer directly in the
-  worker chat. Use `message` with a stable `call_id` for a finished, idle worker.
+  worker chat. Use `message` with a stable `call_id` for an idle worker, including
+  one that ended its report with a question. Live prompts need a person.
   Check the worker chat if delivery is uncertain. A follow-up requires a fresh review.
 - Use `stop` or `replace` for an individual worker. Review the saved folder
   before removing it. Switchboard keeps branches and worktrees.
@@ -53,7 +77,14 @@ Failed work goes back to the same chat up to `retries` times (default two).
 An unconfirmed start keeps its ticket. Check the chat before acting again.
 The job lists checked, failed, unchecked and manual work separately. A final
 review checks the integration branch against the job's starting commit.
-The job keeps the review folders. Review them before removing them.
+The helper removes a clean, unchanged review checkout after a review. If it
+cannot verify the checkout, it keeps it for you to inspect.
+
+Attach up to eight PNG pictures to the final report. The home computer
+saves them with the integration commit and keeps the last eight earlier
+attachments. Anyone who can open the job can see them. Check the pictures
+yourself. Switchboard checks the file and commit, but cannot tell what the
+picture shows. Attaching pictures does not use an agent plan.
 
 ## Choosing tasks
 
@@ -76,9 +107,22 @@ starting commit. The helper sends the branch as a Git bundle.
 
 The queue runs in order. Git prepares the merge without changing a checkout.
 The helper updates the integration branch only from the reviewed commit.
+A conflict sends the worker one follow-up with the file names while the job is running.
+If the worker cannot take it, check the job events and the worker chat.
 Review changes again after a conflict. If the reply was lost, a retry can only
 check whether the branch already contains the reviewed work. An unresolved
 merge holds the queue for manual inspection.
+
+Open a merged worker's details to remove its clean folder and keep its branch.
+Its computer must confirm that every commit is in the integration branch.
+Changes, extra files and ignored files keep the folder in place.
+
+## If the master stops answering
+
+A worker with an unanswered question can appear separately on the board when the master dies
+or a stop is incomplete. Open the question there. The job keeps its saved tasks and folders.
+Replacement requires an explicit request after the old master is confirmed stopped. Check the
+job before requesting a replacement.
 
 ## Limits and usage
 
@@ -91,7 +135,9 @@ workers running. These settings apply only to the job's workers.
 
 The server refuses `time_s` and `usage_tokens` at creation and on edits.
 It cannot enforce those budgets. Usage is partial. Weekly weighted figures
-and raw tokens are separate, and missing readings can be null.
+and raw tokens are separate. Totals include review chats and previous masters when their
+readings are available. A missing reading makes the corresponding total unknown. Estimates
+describe likely work and cannot cap provider charges or elapsed time.
 
 ## HTTP API for apps
 
@@ -103,7 +149,7 @@ and raw tokens are separate, and missing readings can be null.
 | `GET /api/master/<id>` | `{ok, job: {...}}` full job detail including hidden `workers`, `tasks`, `merge_queue`, `events`, `limits`, `usage`, and `escalated_questions`. |
 | `POST /api/master/estimate` | Body: `{goal, folder?, tasks?, planned_workers?, limits?}`. Returns `{ok, preview: true, limits, home_machine, home_excluded_by_default, estimate: {planned_workers, estimated_tokens_per_worker, estimated_total_tokens, estimated_minutes, machines}, warnings}`. |
 | `POST /api/master` | Body: `{request_id, goal, folder, base_branch, machine?, agent?, model?, account?, tasks?, limits?, preview?}`. Starts a master job (or returns the estimate when `preview: true`). |
-| `POST /api/master/<id>/checks` | App only. Actions are `tasks`, `issues`, `mode`, `command`, `retries`, `check`, `inspect`, `override`, `pr` and `final`. Override and PR require the displayed worker and both commit IDs. |
+| `POST /api/master/<id>/checks` | App only. Use `cleanup` with `worker` to remove a merged folder. Other actions are `tasks`, `issues`, `mode`, `command`, `retries`, `check`, `inspect`, `override`, `pr` and `final`. Override and PR require the displayed worker and both commit IDs. |
 | `POST /api/master/<id>/pause` | Pause the job. Starts nothing new; running workers continue. |
 | `POST /api/master/<id>/resume` | Resume a paused job and drain queued workers and merges. |
 | `POST /api/master/<id>/stop` | Stop all workers and the master, cancel queued work, and keep the worktrees. |

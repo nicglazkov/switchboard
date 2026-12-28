@@ -236,6 +236,7 @@ class FailoverTests(unittest.TestCase):
 
         self.app._call_fn = wake
         self.fo.after_poll()
+        self.assertEqual(sum(req['verb'] == 'ws_drop' for _, req in self.calls), 1)
         self.assertTrue(any(req['verb'] == 'ws_apply' for _, req in self.calls))
         self.assertFalse(any(req['verb'] == 'start' for _, req in self.calls))
 
@@ -250,6 +251,37 @@ class FailoverTests(unittest.TestCase):
         for _ in range(3):
             self.fo.after_poll()
         self.assertEqual(asked, ['ws_snapshot'])
+
+        self.state['laptop']['sessions'][0]['last_say'] = 'Another reply in the same second'
+        self.fo.after_poll()
+        self.assertEqual(asked, ['ws_snapshot', 'ws_snapshot'])
+
+    def test_unknown_busy_state_is_not_a_checkpoint(self):
+        self.app.busy = lambda *args: {'unknown': True, 'live': False}
+        self.assertFalse(self.fo.checkpoint('laptop', SID1)['ok'])
+        self.assertFalse(self.calls)
+
+    def test_failed_new_checkpoint_does_not_auto_start_an_old_copy(self):
+        self.fo.post({'op': 'setting', 'machine': 'laptop', 'enabled': True}, origin='web')
+        self.fo.after_poll()
+        key = self.fo._key('laptop', SID1)
+        self.assertIn(key, self.fo.data['checkpoints'])
+        self.fo.data['safe_to_repeat'][key] = True
+        self.fo.failed[key] = (self.app.clock(), (1001, 'New work'))
+        self.state['laptop']['online'] = False
+        self.fo.away['laptop'] = self.app.clock() - failover_mod.ASLEEP_AFTER - 1
+        attempts = []
+        self.fo.carry_on = lambda *a, **kw: attempts.append(a)
+        self.fo.after_poll()
+        self.assertFalse(attempts)
+
+    def test_reply_with_unchanged_timestamp_gets_checkpoint(self):
+        self.fo.post({'op': 'setting', 'machine': 'laptop', 'enabled': True}, origin='web')
+        self.fo.after_poll()
+        self.state['laptop']['sessions'][0]['last_say'] = 'Finished another step'
+        self.fo.after_poll()
+        self.fo.after_poll()
+        self.assertEqual(sum(r['verb'] == 'ws_snapshot' for _, r in self.calls), 2)
 
     def test_auto_carry_on_requires_both_setting_and_safe_to_repeat(self):
         # Take checkpoint while online & idle

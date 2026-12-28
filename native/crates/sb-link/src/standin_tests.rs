@@ -390,6 +390,21 @@ async fn away_the_board_is_what_the_other_computers_say_and_who_is_missing_has_a
 }
 
 #[tokio::test]
+async fn a_late_board_cannot_fill_the_next_offline_cache() {
+    let (lab, s) = lab();
+    go_away(&lab, &s).await;
+    lab.slow.lock().unwrap().insert("tower".into(), Duration::from_millis(250));
+    let other = s.clone();
+    let refresh = tokio::spawn(async move { other.merged(true).await });
+    until("asked tower", || lab.asked.lock().unwrap().iter().any(|a| a.0 == "tower")).await;
+    lab.up.store(true, Ordering::Relaxed);
+    until("home is back", || s.away_since().is_none()).await;
+    refresh.await.unwrap();
+    assert!(s.last.lock().unwrap().is_none());
+    assert!(s.merged.lock().await.is_none());
+}
+
+#[tokio::test]
 async fn a_cached_board_cannot_route_actions_after_the_roster_goes_away() {
     let (lab, s) = lab();
     go_away(&lab, &s).await;
@@ -399,6 +414,29 @@ async fn a_cached_board_cannot_route_actions_after_the_roster_goes_away() {
     let action = json!({"machine":"tower", "sid":"tow-1", "verb":"stop"});
     assert_eq!(s.action(&action).await.0, 404);
     assert!(lab.asked.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn removal_during_an_offline_post_closes_without_a_503() {
+    let (lab, s) = lab();
+    // With a one-byte buffer the reader must take the headers before this write finishes.
+    let (mut near, far) = tokio::io::duplex(1);
+    let mut post = request("POST", "/api/event", Some(&json!({})));
+    let last = post.pop().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let serve = s.answer(Target::Api, far);
+        let client = async {
+            near.write_all(&post).await.unwrap();
+            lab.removed.store(true, Ordering::Relaxed);
+            near.write_all(&[last]).await.unwrap();
+            let mut out = Vec::new();
+            near.read_to_end(&mut out).await.unwrap();
+            assert!(out.is_empty(), "{out:?}");
+        };
+        tokio::join!(serve, client);
+    })
+    .await
+    .expect("the removed connection closes");
 }
 
 #[tokio::test]

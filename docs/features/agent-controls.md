@@ -91,3 +91,24 @@ Record one decision per plan, client and use. Keep the provider's published term
 | GitHub Copilot CLI | Plan and organization restrictions on ACP and unattended work |
 
 This list records outstanding checks. No new sign-in route is enabled by this change.
+
+## Control and recovery audit, 2026-12-28
+
+Source baseline `0e54282d`. The version and browser tables above use repository evidence. Installed versions, current vendor terms, enterprise exclusions and live results remain unknown. No provider or new sign-in method was enabled in this review.
+
+| Operation | Evidence from code | Conditional or unavailable behavior |
+|---|---|---|
+| Start and switch | `agent/sb.py` adapter registry, `server/fleet.py` agent_controls and allows_control, `server/server.py` handover | Check start for the target and relaunch for an existing chat. Keep the current chat visible. A missing row uses legacy checks. An empty row grants no agent actions. A one-message model change needs its own grant. |
+| Sign-in before switching | CLI status, then the selected account's own control request if unclear | Claude Code can report usage windows. Codex can report the ChatGPT account type. Neither check sends chat text, uses a model turn or establishes that a particular model has quota. A locked keychain or missing result can leave sign-in unknown. |
+| Google account | Antigravity CLI, one sign-in per computer | No verified second profile. Use the CLI for sign-in and ACP for chats. Version checks use 1.5.28 as the compatibility floor. The exact introduction of usage and updates during open chats still need confirmation. |
+| Answers | Exact request ID and agent choices, or a Switchboard question with its own ID | Native Codex terminal prompts have no supported external answer handle here. Open the actual terminal. An external terminal stays on its computer. Never turn an approval into a new message. |
+| Android | Machine.agentFeatures, SessionAction.menu, ChatFeed, NotYet | The menu and question checks use the selected computer's row. The native Android terminal cannot write to ACP chats. A transcript, provider icon or model name does not establish write access. |
+| Live reply | Background Claude Code JSONL, Codex rollout records, ACP transcript | Text becomes available at each complete record. If the program writes only a final message, only that message appears. Token deltas inside unfinished records are unavailable. No terminal text is guessed. |
+
+### Reconnect and latency
+
+An app that can follow replies requests `after=<end>&follow=1` for that computer and chat. Commit the returned end only after applying the page. Keep reading while newer is true. If a read is lost, repeat it from the last committed end. The replay may include more records. A longer prefix-compatible text with the same ID extends its row. Older clients retain tail paging. A server or helper without follow support can still reset after a long interruption.
+
+Use `scripts/checks/live.py --issue 232` with an explicit test computer, home origin and agent. Start with `--dry-run`. A live run needs approval and uses plan allowance. Repeat for Claude and Codex on Wi-Fi and through a confirmed relay. Record route, client, OS, CLI version, sample count, median, maximum and working_at_first_text. The timer includes dispatch, board reads and polling. It measures time to first readable text. It cannot establish when a word appeared on screen. For that, separately compare a recorded synthetic reply against the visible app. Drop the connection in the middle, then compare the whole reply with the final transcript.
+
+Run the adapter inventory check after changing a control. Repeat the same synthetic start, message, question, denial, stop, resume and history checks with one capability removed at a time. Recheck the client against the actual server response. Keep a disabled choice unavailable and explain the missing support without choosing a replacement account.

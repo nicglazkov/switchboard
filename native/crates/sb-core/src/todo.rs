@@ -42,6 +42,23 @@ fn number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     Ok(v.as_f64().unwrap_or(0.).clamp(0., 999.) as u32)
 }
 
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ReplySource {
+    pub machine: String,
+    pub sid: String,
+    pub at: u64,
+    pub digest: String,
+}
+
+impl ReplySource {
+    pub fn read(&self, id: &str, page: &crate::talk::ApiTranscript) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let row = page.items.iter().find(|r| r.k == "text" && r.o == Some(self.at) && r.id.as_deref() == Some(id))?;
+        let text = row.text.as_deref()?;
+        (format!("{:x}", Sha256::digest(text.as_bytes())) == self.digest).then(|| text.to_owned())
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ApiItem {
     pub id: String,
@@ -61,6 +78,8 @@ pub struct ApiItem {
     pub at: Option<f64>,
     #[serde(default, deserialize_with = "lenient_opt")]
     pub reply: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub source: Option<ReplySource>,
     #[serde(default, deserialize_with = "lenient_opt")]
     pub state: Option<String>,
     #[serde(default, deserialize_with = "lenient_opt")]
@@ -163,6 +182,7 @@ pub struct Item {
     pub at: f64,
     /// The message it came up in.
     pub reply: Option<String>,
+    pub source: Option<ReplySource>,
     pub state: State,
     pub said: Option<String>,
     pub sent: bool,
@@ -210,6 +230,7 @@ impl Item {
             blocks: i.blocks == Some(true),
             at: i.at.unwrap_or(0.),
             reply: i.reply.clone().filter(|r| !r.is_empty()),
+            source: i.source.clone(),
             state,
             said: i.said.as_deref().map(one_line).filter(|s| !s.is_empty()),
             sent: i.sent == Some(true),
@@ -386,6 +407,23 @@ mod tests {
 
     fn item(j: serde_json::Value) -> Option<Item> {
         Item::from_api("studio:a1", &serde_json::from_value(j).unwrap())
+    }
+
+    #[test]
+    fn a_trimmed_transcript_cannot_show_a_different_reply() {
+        let i = item(serde_json::json!({"id":"t", "text":"Check", "reply":"3.0",
+            "source":{"machine":"desk", "sid":"old", "at":3,
+                "digest":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}}))
+        .unwrap();
+        let source = i.source.unwrap();
+        let mut page: crate::talk::ApiTranscript = serde_json::from_value(serde_json::json!({
+            "items":[{"k":"text", "o":3, "id":"3.0", "text":"abc"}]
+        }))
+        .unwrap();
+        assert_eq!(source.read("3.0", &page).as_deref(), Some("abc"));
+        assert!(source.read("3.1", &page).is_none());
+        page.items[0].text = Some("other".into());
+        assert!(source.read("3.0", &page).is_none());
     }
 
     #[test]

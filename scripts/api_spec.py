@@ -14,15 +14,14 @@ SCHEMA_PATH = ROOT / 'docs' / 'api' / 'schema.json'
 FIXTURES_PATH = ROOT / 'docs' / 'api' / 'fixtures.json'
 
 # Route extraction patterns over server/*.py.
-_LIT_ROUTE_RE = re.compile(r"""(?:path\s*==|path\s+in\s*\([^)]*?)['"](/api/[a-zA-Z0-9_./-]+)['"]""")
 _TUPLE_LIT_RE = re.compile(r"""path\s+in\s*\(([^)]+)\)""")
-_FULLMATCH_RE = re.compile(r"""re\.fullmatch\(\s*r['"](/api/[^'"]+)['"]""")
+_FULLMATCH_RE = re.compile(r"""re\.fullmatch\(\s*rf?['"](/api/[^'"]+)['"]""")
 _START_ROUTE_RE = re.compile(r"""path\.startswith\(\s*['"](/api/[a-zA-Z0-9_/-]+)['"]""")
 
 
 def _normalize_regex_route(pat):
     """Turn a server regex route pattern into a readable parameterized path pattern."""
-    p = pat
+    p = pat.replace('({SID})', '<sid>').replace('(r-[0-9a-f]{12})', '<run>')
     p = p.replace('([a-z0-9]+)', '<id>')
     p = p.replace('([0-9a-f-]{36})', '<sid>')
     p = p.replace('([a-z0-9-]+)', '<job>')
@@ -35,6 +34,8 @@ def _normalize_regex_route(pat):
 
 def _expand_alternatives(path):
     """Expand a single parenthesized alternation like /api/machines/<id>/(folders|mcp|caps)."""
+    if path.endswith('(/file)?'):
+        return [path[:-8], path[:-8] + '/file']
     m = re.search(r'\(([a-z0-9_|]+)\)', path)
     if not m:
         return [path]
@@ -49,6 +50,8 @@ def extract_routes():
     found = {}
     for py in sorted(SERVER_DIR.glob('*.py')):
         text = py.read_text(encoding='utf-8')
+        for route in re.findall(r"['\"](/api/[a-zA-Z0-9_./-]+)['\"]\s*:\s*self\.\w+", text):
+            found.setdefault(route, set()).add(py.name)
         # Match literal route comparisons: path == '/api/...'
         for m in re.finditer(r"""path\s*==\s*['"](/api/[a-zA-Z0-9_./-]+)['"]""", text):
             found.setdefault(m.group(1), set()).add(py.name)
@@ -115,7 +118,17 @@ def _probe(tmp):
                 'status': 'idle', 'state': 'idle', 'alive': True, 'agent': 'claude', 'account': 'default',
                 'mtime': 1700000000.0, 'active': 1700000000.0, 'ctx': 12000, 'model': 'claude-opus-4-6',
             }] if name == 'studio' else []
-            return {'ok': True, 'sessions': sessions, 'os': 'mac', 'features': ['flags', 'places', 'shared_files', 'project_notes']}
+            return {'ok': True, 'sessions': sessions, 'os': 'mac', 'features': ['flags', 'places', 'shared_files', 'project_notes', 'transcript', 'answer', 'files']}
+        if v == 'transcript':
+            return build_fixtures()['transcript']
+        if v == 'asks':
+            return dict(ok=True, asks=[], past=[], sid=sid)
+        if v == 'places':
+            return dict(ok=True, places=[], roam=True, os='mac')
+        if v == 'folders':
+            return dict(ok=True, folders=[], root='Work')
+        if v == 'files':
+            return dict(ok=True, folder='', root='Work', shown='Work', trust='yes', files=[], dirs=[], more=False)
         if v == 'caps':
             return {'ok': True, 'caps': {'os': 'mac', 'ram_gb': 64, 'ram_free_gb': 28.0, 'tools': {}, 'repos': ['switchboard']}}
         if v == 'sync_files_list':
@@ -150,12 +163,128 @@ def _probe(tmp):
         ('GET /api/project_notes', lambda: app.get('/api/project_notes', {'machine': ['studio'], 'sid': [sid]})),
         ('POST /api/route', lambda: app.post('/api/route', {'prompt': 'Check tests', 'rules': True})),
     ]
+    for name in ('accounts', 'accounts/destinations', 'usage', 'budget', 'master', 'schedules', 'activity',
+                 'cleanup', 'reaper', 'provider-icons', 'setup/options', 'push/devices', 'projects', 'library', 'chats'):
+        probes.append(('GET /api/' + name, lambda name=name: app.get('/api/' + name)))
+    for name in ('transcript/<id>/<sid>', 'asks/<id>/<sid>', 'places/<id>', 'folders/<id>', 'files/<id>'):
+        path = '/api/' + name.replace('<id>', 'studio').replace('<sid>', sid)
+        probes.append(('GET /api/' + name, lambda path=path: app.get(path)))
+    for name in ('groups', 'chrome', 'tabs', 'prefs', 'schedules', 'master/estimate', 'alerts'):
+        probes.append(('POST /api/' + name, lambda name=name: app.post('/api/' + name, EXAMPLES[name].copy())))
     out = {}
     for label, fn in probes:
         rep = fn()
         assert isinstance(rep, dict), f'{label} did not return a JSON object'
         out[label] = {k: _type_tag(v) for k, v in sorted(rep.items())}
     return out
+
+
+SID = '11111111-2222-3333-4444-555555555555'
+CHAT = dict(machine='studio', sid=SID)
+GOAL = dict(goal='Check the preview', folder='example', machine='studio')
+EXAMPLES = {
+    'route': dict(prompt='Check tests', rules=True),
+    'tabs': dict(device='work', tabs=['studio/' + SID], drafts=[]),
+    'prefs': dict(show_all_chats=True),
+    'alerts': CHAT,
+    'schedules': dict(op='create', machine='studio', folder='example', prompt='Check the preview',
+                      rule=dict(kind='daily', time='09:00', tz='local'), missed='skip'),
+    'master/estimate': GOAL, 'master': dict(GOAL, request_id='example-start', base_branch='stage'),
+    'master/<mid>/limits': dict(limits=dict(max_workers=3)),
+    'master/<mid>/replace_master': dict(expected_job='0123456789ab', machine='studio'),
+    'library/import': dict(machine='studio', kind='skill', source='example'),
+    'groups': dict(op='create', name='Work'),
+    'library/publish': dict(upload='example', offset=0, data=''),
+    'library/new': dict(machine='studio', tool='example', brief='Check the preview'),
+    'library/connect': dict(machine='studio', tool='example', on=True),
+    'library/defaults': dict(tool='example', on=True),
+    'library/rollback': dict(tool='example', version=1),
+    'library/update': dict(tool='example', description='Check the preview'),
+    'library/delete': dict(tool='example'),
+    'library/attach': dict(CHAT, tools=['example']),
+    'continue/preview': dict(CHAT, to='laptop', folder='example'),
+    'relaunch': dict(CHAT, flags={}, when='idle'),
+    'master/<mid>/pause': {}, 'master/<mid>/resume': {}, 'master/<mid>/stop': {},
+    'master/<mid>/checks': dict(action='cleanup', worker='w-0123456789ab'),
+    'master/tool': {'do': 'start', 'from': CHAT, 'task': 'Review the page', 'machine': 'studio'},
+    'new': dict(machine='studio', folder='example', prompt='Check tests'),
+    'message': dict(CHAT, text='Check tests', id='message-01', when='idle'),
+    'answer': dict(CHAT, id='question-1', choice='deny'),
+    'dispatch': {'from': CHAT, 'task': 'Check tests', 'machine': 'laptop', 'id': 'd-0123456789ab'},
+    'action': dict(CHAT, verb='stop'), 'interrupt': CHAT, 'compact': CHAT, 'wake': CHAT,
+    'handover': dict(CHAT, agent='codex', preview=True),
+    'flags': dict(CHAT, want={}), 'usage/refresh': dict(account='default'),
+    'chrome': dict(CHAT, chrome_machine='laptop'), 'privacy_settings': dict(machine='studio'),
+    'push/devices': dict(remove='example'), 'push/test': {},
+    'dispatch/<did>/stop': {'from': CHAT}, 'dispatch/<did>/pass_on': {'from': CHAT},
+    'projects': dict(op='join', projects=['personal', 'work']),
+    'later': dict(op='continue', **CHAT), 'keys/devices': dict(stay=True),
+}
+
+
+def shape(value):
+    if isinstance(value, dict):
+        return {k: shape(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [shape(value[0])] if value else []
+    return _type_tag(value)
+
+
+def operations(routes, responses):
+    # Minimum success fields for variants not exercised by an in-process call.
+    detail = dict(ok='bool', job=dict(id='str', state='str', workers=[dict(id='str', state='str')]))
+    replies = {'GET /api/master/<mid>': detail,
+               'GET /api/schedules/<sch>': dict(ok='bool', schedule='object'),
+               'GET /api/transcript/<id>/<sid>': dict(ok='bool', items='list', start='int', end='int', more='bool'),
+               'GET /api/stream': dict(v='int'),
+               'POST /api/dispatch': dict(ok='bool', id='str', machine='str', label='str'),
+               'POST /api/tabs': dict(ok='bool', tabs='list')}
+    for path in ('master', 'master/<mid>/pause', 'master/<mid>/resume', 'master/<mid>/stop', 'master/<mid>/checks'):
+        replies['POST /api/' + path] = detail
+    replies.update({
+        'GET /api/job/<id>/<job>': dict(ok='bool', state='str'),
+        'GET /api/changes/<id>/<sid>': dict(ok='bool', sid='str', repo='bool'),
+        'GET /api/changes/<id>/<sid>/file': dict(ok='bool', sid='str', path='str', patch='list',
+                                                add='int', left='int', **{'del': 'int'}),
+        'GET /api/library/sources': dict(ok='bool', skills='list', mcp='list'),
+        'POST /api/library/defaults': dict(ok='bool', defaults='list'),
+        'POST /api/library/update': dict(ok='bool', tool='str', auto='bool', when='str', description='str'),
+        'GET /api/projects/status': dict(ok='bool', project='str', copies='list'),
+        'GET /api/dispatch/<did>': dict(ok='bool', id='str', state='str'),
+        'POST /api/continue/preview': dict(ok='bool', supported='bool', can_carry='bool'),
+        'POST /api/master/tool': dict(ok='bool', worker=dict(id='str', state='str')),
+        'POST /api/master/<mid>/replace_master': detail,
+        'POST /api/master/<mid>/limits': detail,
+        'POST /api/library/connect': dict(ok='bool', tool='str', machine='str', connected='bool'),
+        'POST /api/library/attach': dict(ok='bool', machine='str', sid='str', tools='list'),
+        'POST /api/library/delete': dict(ok='bool', tool='str'),
+        'POST /api/library/rollback': dict(ok='bool', tool='str', latest='int'),
+        'POST /api/library/publish': dict(ok='bool', have='int'),
+        'POST /api/wake': dict(ok='bool', asleep='bool'),
+    })
+    for name in ('new', 'message', 'relaunch', 'library/new'):
+        replies['POST /api/' + name] = dict(ok='bool', job='str', machine='str')
+    replies.update(responses)
+    replies['POST /api/usage/refresh'] = dict(responses['GET /api/usage'], asked='bool')
+    keys = sorted(set(replies) | {'POST /api/' + name for name in EXAMPLES})
+    ops = {}
+    queries = {'changes/<id>/<sid>': dict(scope='str'),
+               'changes/<id>/<sid>/file': dict(path='str', old='str', scope='str'),
+               'library/sources': dict(machine='str'),
+               'transcript/<id>/<sid>': dict(before='int', after='int', find='str', at='int'),
+               'project_notes': dict(machine='str', sid='str'), 'projects/status': dict(project='str'),
+               'files/<id>': dict(folder='str', name='str'), 'folders/<id>': dict(parent='str'),
+               'sessions': dict(all='int', changes='int'), 'chats': dict(q='str', exclude='str'),
+               'usage': dict(account='str'), 'budget': dict(account='str')}
+    for key in keys:
+        method, path = key.split()
+        if path not in routes:
+            raise ValueError('Contract without a route: ' + path)
+        ops[key] = dict(version=1, body=shape(EXAMPLES[path[5:]]) if method == 'POST' else None,
+                        response=replies.get(key), observed=key in responses)
+        if method == 'GET' and path[5:] in queries:
+            ops[key]['query'] = queries[path[5:]]
+    return ops
 
 
 # Shared wire fields verified across Rust (sb-core), Swift (ios/Shared/Core), and Kotlin (android-native/core).
@@ -266,20 +395,48 @@ def check_client_types(contracts=None, root=None, skipped=None):
                 errors.append(f'{lang}: contract field {field!r} has no declared type in CLIENT_FIELD_TYPES')
             elif not _typed_field_re(lang, field, kind).search(combined):
                 errors.append(f'{lang}: expected typed field {field!r} ({kind}) in {spec["files"]}')
+        if contracts is None:
+            for owner, fields in NESTED[lang].items():
+                block = re.search(r'\b(?:struct|class)\s+' + owner + r'\b[^\n]*\n(.*?)(?=^[})])', combined, re.S | re.M)
+                for field, kind in fields.items():
+                    if kind.startswith('list:'):
+                        name = kind.split(':')[1]
+                        t = {'rust': 'Vec<' + name + '>', 'swift': '[' + name + ']', 'kotlin': 'List<' + name + '>'}[lang]
+                        pattern = re.compile(r'\b' + field + r'\s*:\s*' + re.escape(t))
+                    else:
+                        pattern = _typed_field_re(lang, field, kind)
+                    if not block or not pattern.search(block.group(1)):
+                        errors.append(f'{lang}: expected {owner}.{field} ({kind})')
     return errors
 
 
+NESTED = {
+    lang: {root: {'machines': 'list:' + machine},
+           machine: dict(sessions='list:' + session, online='bool', label='str'),
+           session: dict(sid='str', status='str', folder='str')}
+    for lang, root, machine, session in [('rust', 'ApiSessions', 'ApiMachine', 'ApiSession'),
+                                         ('swift', 'Fleet', 'Machine', 'Session'), ('kotlin', 'Fleet', 'Machine', 'Session')]
+}
+
+
 def build_schema():
+    routes, replies = extract_routes(), probe_live_replies()
+    ops = operations(routes, replies)
+    covered = {k.split()[1] for k, v in ops.items() if v['response'] is not None}
     return {
-        'schema_version': 1,
+        'schema_version': 2,
+        'operations': ops,
+        'nested_clients': NESTED,
+        'uncovered_paths': sorted(set(routes) - covered),
+        'unverified_operations': [k for k, v in ops.items() if not v['observed']],
         'compatibility_rule': (
             'Additive only on existing routes: new fields must be optional with safe defaults; '
             'never rename, retype, or remove a field read by an older app without gating behind '
             'a capability flag in GET /api/sessions features[]. Run python3 scripts/api_spec.py --write '
             'when changing any route or top-level response field.'
         ),
-        'routes': extract_routes(),
-        'responses': probe_live_replies(),
+        'routes': routes,
+        'responses': replies,
         'client_contracts': CLIENT_CONTRACTS,
     }
 
@@ -342,6 +499,11 @@ def build_fixtures():
             'offline': [],
             'unsupported': [],
         },
+        'requests': EXAMPLES,
+        'jobs': [{'state': state, 'id': 'm-0123456789ab', 'workers': [{'id': 'w-0123456789ab', 'state': worker}]}
+                 for state, worker in [('running', 'working'), ('paused', 'asked'), ('running', 'conflict'), ('stopped', 'merged')]],
+        'delivery': [{'state': state} for state in ('waiting', 'starting', 'started', 'unclear', 'failed', 'cancelled')],
+        'transcript': dict(ok=True, sid=SID, start=5, end=12, size=12, more=True, items=[dict(k='text', text='Ready', o=5)]),
         'errors': {
             'forbidden_non_person': {'ok': False, 'error': 'Only a person can change this, in the Switchboard app.'},
             'trust_needed': {'ok': False, 'need': 'trust', 'folder_shown': '~/Projects/checkout', 'error': 'Allow Claude to work in ~/Projects/checkout first.'},
@@ -356,6 +518,8 @@ def main():
     ap.add_argument('--check', action='store_true', help='Check code and clients against docs/api/schema.json')
     args = ap.parse_args()
     schema = build_schema()
+    print('Paths without a reply:', ', '.join(schema['uncovered_paths']))
+    print('Operations without a live probe:', ', '.join(schema['unverified_operations']))
     fixtures = build_fixtures()
     if args.write:
         SCHEMA_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -370,7 +534,7 @@ def main():
         removed = sorted(set(saved.get('routes', {})) - set(schema['routes']))
         print(f'API route drift! added={added} removed={removed}', file=sys.stderr)
         return 1
-    if saved.get('responses') != schema['responses']:
+    if saved != schema:
         print('API response field drift! Run python3 scripts/api_spec.py --write', file=sys.stderr)
         return 1
     if json.loads(FIXTURES_PATH.read_text(encoding='utf-8')) != fixtures:

@@ -125,8 +125,12 @@ class Later:
             try:
                 got = fn()
                 self._save()
-            except OSError:
+            except OSError as exc:
                 self.items, self.seen = json.loads(before), seen
+                if isinstance(exc, durable.Unsure):
+                    error = self.HttpError(503, "Couldn't confirm the saved waiting list. Check storage and the list before trying again.")
+                    error.maybe_delivered = True
+                    raise error from exc
                 log('could not save later.json: ' + traceback.format_exc(limit=1))
                 raise self.HttpError(500, "Couldn't save the scheduled task. Nothing changed. Check the home computer's storage and try again.")
             except Exception:
@@ -196,12 +200,32 @@ class Later:
     def _once(self):
         """places(), counted when the first one asks and then the same for all of a list."""
         got = []
-        return lambda: (got or got.append(self.places()) or got)[0]
+
+        def places():
+            if not got:
+                got.append(self.places())
+            return got[0]
+
+        # A long queue only needs one budget read per account in this pass.
+        places.blocks = {}
+        return places
+
+    def dispatch_block(self, rec):
+        """A free place never overrides a Claude account's hard stop. A soft budget remains a notice."""
+        if rec.get('agent') not in (None, 'claude'):
+            return None
+        try:
+            st = self.app.feat.budget_for(rec.get('account') or 'default').status(self.app.clock())
+        except Exception:
+            return "Waiting until Switchboard can check the account's hard limit."
+        if st.get('blocking'):
+            return st.get('block') or 'Waiting for your usage hard limit to clear.'
+        return None
 
     def must_wait(self, rec):
         """Has a task that a chat sends now to wait in line? Also when there is a place and others are due before it."""
         now, places = self.app.clock(), self.places()
-        if places is None or places.full(rec['from'], rec['machine']):
+        if self.dispatch_block(rec) or places is None or places.full(rec['from'], rec['machine']):
             return True
         with self.lock:
             return any(it['state'] == 'waiting' and it.get('dispatch') and self._due(it, now) is None for it in self.items)
@@ -230,6 +254,14 @@ class Later:
         why = self._due(it, now)
         if not why and it.get('chat'):
             return self.carry.waits(it, now, self.items)
+        if not why and it.get('dispatch'):
+            req = (it.get('plan') or {}).get('req') or {}
+            if req.get('agent') in (None, 'claude'):
+                account = req.get('account') or 'default'
+                blocks = getattr(places, 'blocks', {})
+                if account not in blocks:
+                    blocks[account] = self.dispatch_block(req)
+                why = blocks[account]
         if not why and it.get('schedule'):
             req = (it.get('plan') or {}).get('req') or {}
             if not req.get('agent') or req.get('agent') == 'claude':
@@ -416,7 +448,9 @@ class Later:
             except Exception as e:
                 log('a queued chat could not be started: ' + traceback.format_exc(limit=2))
                 unsent = isinstance(e, self.HttpError) and e.code == 502 and not e.maybe_delivered  # its computer never heard of it
-                self.finished(it['job'], {'state': 'error', 'error': str(e), 'unsent': unsent})
+                message = str(e) if isinstance(e, self.HttpError) else 'The start was not confirmed. Check the chat list before trying again.'
+                self.finished(it['job'], {'state': 'error', 'error': message, 'unsent': unsent,
+                                          'unclear': not isinstance(e, self.HttpError) or e.maybe_delivered})
         if go or lost:
             self.app.bump()
 
@@ -425,42 +459,46 @@ class Later:
         chat = it['chat']
         r = self.app.message({'machine': it['machine'], 'sid': chat['sid'], 'text': it['plan']['req']['prompt'], 'when': 'idle'}, 'queue', None,
                              queue={'jid': it['job'], 'start_id': it['want'], 'still': chat['hit'] if it['when']['window'] != 'day' else None})
-        if not r.get('ok'):
+        if not r.get('ok') or not r.get('job'):
             raise self.HttpError(409, r.get('error') or "This chat can't accept a message right now. Open it to check whether it needs an answer.")
 
     def _pick(self, now, places, go, lost):
         """Write down what starts now (go) and what never will (lost)."""
         with self.lock:
             before, seen = json.dumps(self.items), dict(self.seen)
-            self.carry.plans = {}
-            changed = self._settle_chats(now, lost)
-            taken = {it['machine'] for it in self.items if it['state'] == 'starting'}
-            for it in self.items:
-                if it['state'] != 'waiting':
-                    continue
-                if it['machine'] != 'auto' and it['machine'] not in self.app.fleet.machines:
-                    it.update(state='failed', over=now, error='Its computer was removed from Switchboard.')
-                    lost.append(dict(it))
-                elif it.get('dispatch') and self.dispatch.sent.asked(it['dispatch']):  # it came back here while its stop was on the way
-                    it.update(state='cancelled', over=now)
-                    lost.append(dict(it))
-                elif it['machine'] not in taken and self._waits(it, now, places) is None:
-                    taken.add(it['machine'])
-                    if it.get('dispatch'):
-                        places().take(it['dispatch'])
-                    it.update(state='starting', job='s-' + uuid.uuid4().hex[:12], begun=now)
-                    it.setdefault('want', os.urandom(6).hex())
-                    for k in ('error', 'need', 'after', 'over'):
-                        it.pop(k, None)
-                    go.append(json.loads(json.dumps(it)))
-            if not go and not lost and not changed:
-                return
             try:
+                self.carry.plans = {}
+                changed = self._settle_chats(now, lost)
+                taken = {it['machine'] for it in self.items if it['state'] == 'starting'}
+                for it in self.items:
+                    if it['state'] != 'waiting':
+                        continue
+                    if it['machine'] != 'auto' and it['machine'] not in self.app.fleet.machines:
+                        it.update(state='failed', over=now, error='Its computer was removed from Switchboard.')
+                        lost.append(dict(it))
+                    elif it.get('dispatch') and self.dispatch.sent.asked(it['dispatch']):  # it came back here while its stop was on the way
+                        it.update(state='cancelled', over=now)
+                        lost.append(dict(it))
+                    elif it['machine'] not in taken and self._waits(it, now, places) is None:
+                        taken.add(it['machine'])
+                        if it.get('dispatch'):
+                            places().take(it['dispatch'])
+                        it.update(state='starting', job='s-' + uuid.uuid4().hex[:12], begun=now)
+                        it.setdefault('want', os.urandom(6).hex())
+                        for k in ('error', 'need', 'after', 'over'):
+                            it.pop(k, None)
+                        go.append(json.loads(json.dumps(it)))
+                if not go and not lost and not changed:
+                    return
                 self._save()
-            except OSError:  # not on disk, so nothing is sent: a restart would send it a second time
+            except Exception as exc:
+                # Even a failure evaluating a later item must undo earlier
+                # reservations. No driver has been started for them yet.
                 self.items, self.seen = json.loads(before), seen
                 go.clear()
                 lost.clear()
+                if not isinstance(exc, OSError):
+                    raise
                 log('could not save later.json, so nothing was started: ' + traceback.format_exc(limit=1))
 
     def finished(self, jid, job):
@@ -493,7 +531,7 @@ class Later:
                 log('could not save later.json: ' + traceback.format_exc(limit=1))
             it = dict(it)
         self._tell(it)
-        if it.get('schedule'):
+        if it.get('schedule') and it['state'] not in LIVE:
             self.schedules.on_later_done(it)
         self.app.bump()
         # nothing has failed, unless a message of the person's own went along: the queue sends only its own again
@@ -512,6 +550,29 @@ class Later:
                 continue  # its launch is still followed (App._rewatch)
             self.finished(jid, j or {'state': 'error', 'unclear': True,
                                      'error': 'Switchboard restarted before it could confirm the chat started. Check the board before trying again.'})
+
+    def late_id(self, jid, machine, bg_id, sid):
+        """A Codex chat was named after its start job ended: backfill sid on its waiting item and schedule."""
+        if not (isinstance(machine, str) and isinstance(sid, str) and sid):
+            return
+        updated = []
+        with self.lock:
+            if not self.mem.open():
+                return
+            for it in self.items:
+                if it.get('state') != 'started' or it.get('sid'):
+                    continue
+                if (jid and it.get('job') == jid) or (bg_id and it.get('machine') == machine and it.get('bg_id') == bg_id):
+                    it['sid'] = sid
+                    updated.append(dict(it))
+            if updated:
+                try:
+                    self._save()
+                except OSError:
+                    log('could not save later.json after late_id: ' + traceback.format_exc(limit=1))
+        for it in updated:
+            if it.get('schedule'):
+                self.schedules.on_later_done(it)
 
     def _tell(self, it):
         if it.get('dispatch') and self.dispatch:
@@ -604,6 +665,50 @@ class Later:
         with self.lock:
             return {'ok': True, 'item': self.view(self._get(lid), whole=True)}
 
+    def _check_unclear(self, lid):
+        """Before retrying an unclear item whose computer tracks start_id, check whether that start already landed
+        so Retry never duplicates work that already started or is still starting (#491)."""
+        self.need()
+        with self.lock:
+            it = self._get(lid)
+            if it['state'] != 'unclear':
+                return None
+            want, machine = it.get('want'), it.get('machine')
+            if not isinstance(want, str) or not want or not machine or machine == 'auto' or machine not in self.app.fleet.machines:
+                return None
+            st = self.app.fleet.state.get(machine) or {}
+            if st.get('online') is False or 'start_id' not in (st.get('features') or ()):
+                return None
+        try:
+            r = self.app._call(machine, {'verb': 'job', 'id': want, 'drop': True}, timeout=15)
+        except (self.HttpError, OSError):
+            return None
+        if not isinstance(r, dict):
+            return None
+        state = r.get('state')
+        if state in ('queued', 'running'):
+            raise self.HttpError(409, f'This chat is already starting on {self.app._label(machine)}. Check the board before trying again.')
+        if state == 'done':
+            now = self.app.clock()
+
+            def settle():
+                cur = self._get(lid)
+                if cur['state'] != 'unclear' or cur.get('want') != want:
+                    return None
+                cur.update(state='started', over=now, machine=r.get('machine') or cur['machine'],
+                           **{k: r[k] for k in ('sid', 'url', 'name', 'bg_id') if r.get(k)})
+                for k in ('error', 'need'):
+                    cur.pop(k, None)
+                return dict(cur)
+
+            settled = self._change(settle)
+            if settled is not None:
+                self._tell(settled)
+                if settled.get('schedule'):
+                    self.schedules.on_later_done(settled)
+            return {'ok': True, 'items': self.all()}
+        return None
+
     # ---- what people do with it
     def post(self, body):
         op, lid = body.get('op'), body.get('id')
@@ -613,6 +718,10 @@ class Later:
             if isinstance(op, str) else None
         if fn is None:
             raise self.HttpError(400, 'op is cancel, change, move, retry, clear or continue')
+        if op == 'retry':
+            checked = self._check_unclear(lid)
+            if checked is not None:
+                return checked
         it = self._change(lambda: dict(fn(self._get(lid), body)))
         if op in ('cancel', 'retry'):
             self._tell(it)
@@ -642,6 +751,12 @@ class Later:
         if it.get('chat'):
             raise self.HttpError(400, "This chat carries on at its reset. You can cancel that, or send it a message yourself.")
         req = it['plan']['req']
+        prev = body.get('previous_prompt')
+        if prev is not None and not isinstance(prev, str):
+            raise self.HttpError(400, 'previous_prompt must be text')
+        if ('prompt' in body and prev is not None
+                and req.get('prompt', '') not in (prev, body['prompt'])):
+            raise self.HttpError(409, 'The first message changed elsewhere. Copy your draft and reopen the item.')
         for k in ('prompt', 'name'):
             if k not in body:
                 continue

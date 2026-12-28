@@ -1,7 +1,13 @@
 """Tests for #223: Read-only project notes from other computers (helper + server)."""
 import sys, threading, unittest
+from unittest import mock
 from pathlib import Path
 from tempfile import mkdtemp
+
+
+_PRIVATE = ('agent/sb.py', 'server/server.py', 'server/fleet.py', 'server/syncfiles.py')
+if not all((Path(__file__).resolve().parents[1] / path).is_file() for path in _PRIVATE):
+    raise unittest.SkipTest('Private files are missing from this export.')
 
 from tests.helpers import fresh_sb
 
@@ -109,6 +115,71 @@ class ProjectNotesTest(unittest.TestCase):
         self.assertIsNone(creds['text'])
         self.assertIsNotNone(creds['refused'])
 
+    def test_mapped_project_uses_its_remote_name_and_skips_unrelated_copies(self):
+        for machine, name in [('laptop', 'renamed'), ('laptop', 'other-renamed'), ('tower', 'switchboard')]:
+            folder = self.homes[machine] / '.codex/memories' / name
+            folder.mkdir(parents=True)
+            (folder / 'note.md').write_text(name)
+        projects = self.app.feat.projects
+        copies = [dict(machine='studio', folder='switchboard'), dict(machine='laptop', folder='work/renamed')]
+        with mock.patch.object(projects, 'project_of', return_value='shared'), mock.patch.object(projects, 'copies', return_value=copies):
+            out = self.app.get('/api/project_notes', dict(machine=['studio'], sid=[self.studio_sid]))
+        self.assertEqual([n['text'] for n in out['notes']], ['renamed'])
+
+    def test_mapped_names_are_literal_and_require_a_helper_that_understands_exact(self):
+        base = self.homes['laptop'] / '.codex/memories'
+        (base / 'a-b').mkdir(parents=True)
+        (base / 'a-b' / 'note.md').write_text('other')
+        (base / 'a-b.md').write_text('other')
+        (base / 'a.b.md').write_text('right')
+        projects = self.app.feat.projects
+        copies = [dict(machine='laptop', folder='work/a.b')]
+        query = dict(machine=['studio'], sid=[self.studio_sid], folder=['wrong'], project=['wrong'])
+        with mock.patch.object(projects, 'project_of', return_value='shared') as group, \
+                mock.patch.object(projects, 'copies', return_value=copies):
+            out = self.app.get('/api/project_notes', query)
+            group.assert_any_call('studio', 'switchboard')
+            self.assertEqual([n['text'] for n in out['notes']], ['right'])
+            with mock.patch.object(self.app, '_call', return_value={'notes': [{'text': 'other'}]}):
+                out = self.app.get('/api/project_notes', query)
+            self.assertFalse(out['notes'])
+            self.assertEqual(out['unsupported'][0]['machine'], 'laptop')
+
+    def test_saved_project_note_does_not_follow_a_basename(self):
+        folder = self.homes['laptop'] / '.codex/memories/switchboard'
+        folder.mkdir(parents=True)
+        (folder / 'note.md').write_text('First only')
+        query = dict(machine=['studio'], folder=['first/switchboard'])
+        first = self.app.get('/api/project_notes', query)
+        body = dict(machine='studio', folder='first/switchboard', revision=first['revision'],
+                    action='project', note_id=first['notes'][0]['note_id'])
+        with self.assertRaises(server.HttpError):
+            self.app.post('/api/shared_files/note', dict(body, action='computer'), ua='SwitchboardDesktop/1')
+        self.app.post('/api/shared_files/note', body, ua='SwitchboardDesktop/1')
+        self.down.add('laptop')
+        self.app.fleet.poll()
+        self.assertEqual(self.app.get('/api/project_notes', query)['notes'][0]['text'], 'First only')
+        query['folder'] = ['second/switchboard']
+        self.assertFalse(self.app.get('/api/project_notes', query)['notes'])
+
+    def test_unreadable_saved_notes_cannot_show_a_forgotten_copy(self):
+        import durable
+        with mock.patch.object(self.app.feat.syncfiles.mem, 'open', return_value=False), self.assertRaises(durable.Broken):
+            self.app.feat.syncfiles.project_notes(dict(machine=['studio'], project=['switchboard']))
+
+    def test_computer_note_belongs_to_one_project_on_that_computer(self):
+        folder = self.homes['laptop'] / '.codex/memories/switchboard'
+        folder.mkdir(parents=True)
+        (folder / 'note.md').write_text('Local setup')
+        read = lambda machine, project: self.app.get('/api/project_notes', dict(machine=[machine], project=[project]))
+        first = read('studio', 'switchboard')
+        body = dict(machine='studio', project='switchboard', revision=first['revision'],
+                    action='computer', note_id=first['notes'][0]['note_id'])
+        self.app.post('/api/shared_files/note', body, ua='SwitchboardDesktop/1')
+        self.assertFalse(read('studio', 'switchboard')['notes'])
+        self.assertFalse(read('laptop', 'other')['notes'])
+        self.assertEqual(read('laptop', 'switchboard')['notes'][0]['text'], 'Local setup')
+
     def test_only_reviewed_versions_are_saved_and_forgotten(self):
         folder = self.homes['laptop'] / '.codex/memories/switchboard'
         folder.mkdir(parents=True)
@@ -128,6 +199,9 @@ class ProjectNotesTest(unittest.TestCase):
         path.write_text('Original')
         self.app.post(route, body, ua='SwitchboardDesktop/1')
         path.write_text('Changed')
+        versions = read()['notes']
+        self.assertEqual({n['title'].split(':')[0] for n in versions},
+                         {'Saved version', 'Different version on computer'})
         self.assertEqual({n['text'] for n in read()['notes']}, {'Original', 'Changed'})
         self.down.add('laptop')
         self.app.fleet.poll()
@@ -136,6 +210,9 @@ class ProjectNotesTest(unittest.TestCase):
         self.app.post(route, dict(body, action='remove_source', revision=saved['revision']), ua='SwitchboardApp/2')
         self.down.clear()
         self.app.fleet.poll()
+        different = read()['notes']
+        self.assertEqual([n['text'] for n in different], ['Changed'])
+        self.assertFalse(different[0].get('scope'))
         path.write_text('Original')
         self.assertFalse(read()['notes'])
         with self.assertRaises(server.HttpError):
@@ -174,8 +251,12 @@ class ProjectNotesTest(unittest.TestCase):
 
     def test_corrupt_saved_note_entry_is_ignored_on_reload(self):
         path = Path(self.app.state_dir) / 'shared_files.json'
-        path.write_text('{"notes": {"bad": {"scope": "project"}, "notdict": 5}, "revision": "r1", "removed": [123, "ok"]}')
+        path.write_text('{"notes": {"bad": {"scope":"project","name":"x","machine":"tower","label":"T"},'
+                        '"unknown":{"scope":"other","machine":"tower","label":"T","name":"x","group":"g"},'
+                        '"notdict":5},"revision":"r1","removed":[123,"ok"]}')
+        self.app.feat.syncfiles.mem.loaded = False
         self.app.feat.syncfiles.mem.open()
+        self.assertEqual(self.app.feat.syncfiles.state['revision'], 'r1')
         res = self.app.get('/api/project_notes', {'machine': ['studio'], 'sid': [self.studio_sid]})
         self.assertTrue(res['ok'])
         self.assertEqual(res['notes'], [])

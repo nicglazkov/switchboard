@@ -99,13 +99,13 @@ class ActivityTest(unittest.TestCase):
         self.act.record_budget_stop('default', 'Stopped 2 chats.', [{'machine': 'studio', 'sid': sid, 'title': 'Fix build'}], [], at=self.app.now + 40)
 
         v = self.act.view()
-        self.assertEqual(v['unread'], 5)
+        self.assertEqual(v['unread'], 4)  # (what a sub-chat finished goes to the chat that asked, so it isn't news)
         self.assertEqual(len(v['items']), 5)
         self.assertEqual([it['kind'] for it in v['items']], ['limit', 'sent', 'failed', 'finished', 'ask'])
         for it in v['items']:
             self.assertEqual(it['sid'], sid)
             self.assertEqual(it['url'], f"/s/{it['machine']}/{sid}")
-            self.assertFalse(it['read'])
+            self.assertEqual(it['read'], it['kind'] == 'sent')
         # Quiet: recording activity never sends a push notification
         self.assertEqual(self.app.pushes, [])
 
@@ -133,6 +133,19 @@ class ActivityTest(unittest.TestCase):
         self.assertEqual(len(v2['items']), 2)
         self.assertEqual(v2['unread'], 0)
         self.assertEqual({it['id'] for it in v2['items']}, {e1['id'], e2['id']})
+
+    def test_a_busy_sub_chat_has_one_row_and_does_not_push_out_the_rest(self):
+        ask, worker, other = ('%s-1111-1111-1111-111111111111' % (c * 8) for c in 'abc')
+        self.act.record('ask', 'Fix build', 'Run tests?', machine='studio', sid=ask, at=self.app.now)
+        for n in range(activity_mod.KEEP_MAX + 20):
+            self.act.record_sent(f'd-{n:012x}', {'state': 'done', 'machine': 'studio', 'sid': worker, 'name': 'Audit',
+                                                 'done_at': self.app.now + n})
+        self.act.record_sent('d-ffffffffffff', {'state': 'failed', 'machine': 'studio', 'sid': other, 'name': 'Docs',
+                                                'error': 'Computer offline.', 'done_at': self.app.now + 500})
+        v = self.act.view()
+        self.assertEqual([(it['kind'], it['title'], it['read']) for it in v['items']],
+                         [('sent', 'Docs', False), ('sent', 'Audit', True), ('ask', 'Fix build', False)])
+        self.assertEqual(v['items'][1]['at'], self.app.now + activity_mod.KEEP_MAX + 19)
 
     def test_old_entries_expire_after_keep_days(self):
         sid = 'cccccccc-cccc-cccc-cccc-cccccccccccc'

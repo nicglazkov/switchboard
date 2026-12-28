@@ -53,6 +53,43 @@ class Set(LineBase):
             self.refused(403, '/api/machines', {'op': 'sub_max', 'machine': 'desk', 'sub_max': 9}, ua)
         self.assertEqual(self.app.get('/api/prefs')['sub_limits'], DEFAULTS)
 
+    def test_an_app_header_does_not_turn_a_chat_into_a_person(self):
+        for tag in ({'by': 'chat'}, {'from': {'machine': 'desk', 'sid': FROM}}):
+            self.refused(403, '/api/prefs', dict(tag, sub_limits={'chat': 0}))
+            self.refused(403, '/api/machines', dict(tag, op='sub_max', machine='desk', sub_max=0))
+        self.assertEqual(self.app.sub_limits(), DEFAULTS)
+
+    def test_unlimited_places_never_lift_a_hard_stop(self):
+        self.limit(chat=0, computer=0, all=0)
+        budget = self.app.feat.budget_for('default')
+        with mock.patch.object(budget, 'status', return_value={'blocking': True, 'block': 'Hard stop.'}):
+            task = self.send('Check it')
+            self.app.feat.later.tick()
+            self.assertEqual(self.check(task)['state'], 'queued')
+            sub = {'from': {'machine': 'desk', 'sid': FROM}, 'task': 'Review.', 'name': 's'}
+            self.assertIn('Hard stop.', self.refused(409, '/api/subchats', sub, ''))
+            self.assertFalse(self.f.ran())
+        self.turn()
+        self.until(task, 'working')
+
+    def test_claude_hard_stop_cache_never_bleeds_across_agents(self):
+        self.limit(chat=0, computer=0, all=0)
+        budget = self.app.feat.budget_for('default')
+        now = self.app.clock()
+        claude_item = {'id': 'q-111111111111', 'state': 'waiting', 'machine': 'desk', 'dispatch': 'd-111111111111',
+                       'when': {'kind': 'on'}, 'plan': {'req': {'agent': 'claude', 'account': 'default'}}}
+        codex_item = {'id': 'q-222222222222', 'state': 'waiting', 'machine': 'desk', 'dispatch': 'd-222222222222',
+                      'when': {'kind': 'on'}, 'plan': {'req': {'agent': 'codex', 'account': None}}}
+        with mock.patch.object(budget, 'status', return_value={'blocking': True, 'block': 'Hard stop.'}):
+            # Claude first, then Codex: Codex must NOT inherit Claude's hard stop from places.blocks.
+            places = self.app.feat.later._once()
+            self.assertEqual(self.app.feat.later._waits(claude_item, now, places), 'Hard stop.')
+            self.assertIsNone(self.app.feat.later._waits(codex_item, now, places))
+            # Codex first, then Claude: Claude must NOT inherit Codex's None from places.blocks.
+            places2 = self.app.feat.later._once()
+            self.assertIsNone(self.app.feat.later._waits(codex_item, now, places2))
+            self.assertEqual(self.app.feat.later._waits(claude_item, now, places2), 'Hard stop.')
+
     def test_a_higher_one_starts_what_waits_at_once(self):
         self.work(5, 'a')
         r = [self.send(f'l{i}', machine='tower') for i in range(3)]
@@ -218,6 +255,8 @@ class Free(Base):
         self.f.lifts = (['Allowed: mcp(*)'], 'k2')
         self.assertEqual(self.tell(did)['state'], 'working')
         until(lambda: self.f.verbs('say'))
+        # The fake sees say before the job publishes its chat ID.
+        until(lambda: self.app.feat.dispatch.d[did].get('sid') == sid)
         self.reports(did, sid, 'Done again.', at=200.0)
         self.until(did, 'done')
         # turning sub_ask on makes both messages and starts ask again

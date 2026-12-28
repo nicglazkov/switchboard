@@ -21,6 +21,20 @@ KINDS = ('ask', 'finished', 'done', 'failed', 'limit', 'sent')
 TONES = ('ok', 'info', 'bad')
 
 
+def _newest_sent(items):
+    """One row per chat that was sent a task, the newest. A chat that gets forty follow-ups would otherwise push
+    everything else out of the list. Newest first, and rows without a chat all stay."""
+    out, had = [], set()
+    for it in items:
+        if it.get('kind') == 'sent' and it.get('sid'):
+            key = (it.get('machine'), it['sid'])
+            if key in had:
+                continue
+            had.add(key)
+        out.append(it)
+    return out
+
+
 def _clip(text, limit):
     s = ' '.join(str(text or '').split())
     return s[:limit]
@@ -35,6 +49,7 @@ class Activity:
         self.lock = threading.Lock()
         self.items = []
         self.keep_days = KEEP_DAYS
+        self.current_sent = set()
         self.seen = {}  # dedup_key -> timestamp
         self.mem = durable.Memory(self.path, self._take, bak=False)
 
@@ -50,10 +65,10 @@ class Activity:
             for r in rows:
                 if isinstance(r, dict) and isinstance(r.get('id'), str) and ID_RE.fullmatch(r['id']):
                     clean.append(dict(r))
-            self.items = clean[-KEEP_MAX:]
+            self.items = _newest_sent(clean)[:KEEP_MAX]
         seen = raw.get('seen')
         if isinstance(seen, dict):
-            self.seen = {str(k): float(v) for k, v in list(seen.items())[-DEDUP_MAX:]
+            self.seen = {str(k): float(v) for k, v in list(seen.items())[-2 * DEDUP_MAX:]
                          if isinstance(v, (int, float)) and not isinstance(v, bool)}
 
     def _held(self):
@@ -64,13 +79,16 @@ class Activity:
         before = len(self.items)
         self.items = [it for it in self.items if (it.get('at') or 0) >= cutoff]
         self.items.sort(key=lambda it: -(it.get('at') or 0))
+        self.items = _newest_sent(self.items)
         if len(self.items) > KEEP_MAX:
             self.items = self.items[:KEEP_MAX]
         seen_before = len(self.seen)
         self.seen = {k: ts for k, ts in self.seen.items() if ts >= cutoff}
         if len(self.seen) > DEDUP_MAX:
-            top = sorted(self.seen.items(), key=lambda kv: -kv[1])[:DEDUP_MAX]
-            self.seen = dict(top)
+            live = {k: ts for k, ts in self.seen.items() if k in self.current_sent}
+            other = [(k, ts) for k, ts in self.seen.items() if k not in live]
+            self.seen = dict(sorted(other, key=lambda kv: -kv[1])[:DEDUP_MAX])
+            self.seen.update(live)
         return len(self.items) != before or len(self.seen) != seen_before
 
     def _save(self):
@@ -95,11 +113,11 @@ class Activity:
         return out
 
     # ---- recording (always quiet: never pushes or notifies)
-    def record(self, kind, title, text='', *, machine=None, label=None, sid=None, tone=None, at=None, dedup=None):
-        entry = self._entry(kind, title, text, machine=machine, label=label, sid=sid, tone=tone, at=at)
+    def record(self, kind, title, text='', *, machine=None, label=None, sid=None, tone=None, at=None, dedup=None, job=None):
+        entry = self._entry(kind, title, text, machine=machine, label=label, sid=sid, tone=tone, at=at, job=job)
         return self._record_many([entry], dedup)
 
-    def _entry(self, kind, title, text, *, machine=None, label=None, sid=None, tone=None, at=None):
+    def _entry(self, kind, title, text, *, machine=None, label=None, sid=None, tone=None, at=None, job=None):
         if kind not in KINDS:
             kind = 'done'
         if tone not in TONES:
@@ -125,15 +143,40 @@ class Activity:
             entry['sid'] = sid
         if url:
             entry['url'] = url
+        if job:
+            entry['job'] = job
         return entry
+
+    def attach_sid(self, jid, machine, sid, title=None):
+        """Backfill the chat id and link when a Codex chat is named after its start job finished."""
+        if not (isinstance(jid, str) and jid and isinstance(machine, str) and machine and isinstance(sid, str) and sid):
+            return False
+        changed = False
+        with self.lock:
+            if not self.mem.open():
+                return False
+            for it in self.items:
+                if it.get('job') == jid and not it.get('sid'):
+                    it['machine'] = machine
+                    if not it.get('label'):
+                        it['label'] = _clip(self.app._label(machine) if hasattr(self.app, '_label') else machine, 80)
+                    it['sid'] = sid
+                    it['url'] = f'/s/{machine}/{sid}'
+                    if title and it.get('title') == 'A chat':
+                        it['title'] = _clip(title, 120)
+                    changed = True
+            if changed:
+                self._save()
+        if changed and hasattr(self.app, 'bump'):
+            self.app.bump()
+        return changed
 
     def _record_many(self, entries, dedup=None):
         now = self.app.clock()
         with self.lock:
             if not self.mem.open():
                 return None
-            self._prune(now)
-            if dedup and dedup in self.seen:
+            if dedup and self.seen.get(dedup, float("-inf")) >= now - self.keep_days * 86400:
                 return None
             self.items[0:0] = entries
             if dedup:
@@ -186,6 +229,7 @@ class Activity:
                 tone='bad',
                 at=job.get('finished'),
                 dedup=dedup,
+                job=jid,
             )
         if state == 'done' and kind in ('start', 'continue', 'handover', 'fresh', 'compact', 'relaunch', 'stop'):
             verbs = {'start': 'Started a chat.', 'continue': 'Continued chat on another computer.',
@@ -200,8 +244,13 @@ class Activity:
                 tone='ok',
                 at=job.get('finished'),
                 dedup=dedup,
+                job=jid,
             )
         return None
+
+    @staticmethod
+    def _sent_key(did, rec):
+        return f'sent:{did}:{rec["state"]}:{int(rec.get("done_at") or 0)}'
 
     def record_sent(self, did, rec):
         if not isinstance(rec, dict):
@@ -220,16 +269,10 @@ class Activity:
         else:
             text = 'Sent task finished.'
             tone = 'ok'
-        return self.record(
-            'sent',
-            title,
-            text,
-            machine=machine,
-            sid=sid,
-            tone=tone,
-            at=rec.get('done_at'),
-            dedup=f'sent:{did}:{state}:{int(rec.get("done_at") or 0)}',
-        )
+        entry = self._entry('sent', title, text, machine=machine, sid=sid, tone=tone, at=rec.get('done_at'))
+        # The chat that sent it gets the answer. It is here to look up, and only a failure counts as news.
+        entry['read'] = state != 'failed'
+        return self._record_many([entry], self._sent_key(did, rec))
 
     def record_budget_stop(self, account, text, stopped, failed, at=None):
         title = 'Hard limit hit' if not account or account == 'default' else f'Hard limit hit ({account})'
@@ -248,7 +291,14 @@ class Activity:
 
     def observe_sent(self, recs):
         now = self.app.clock()
-        for did, rec in list((recs or {}).items()):
+        rows = list((recs or {}).items())
+        # Dispatch retains at most 300 finished tasks. Other activity must not
+        # evict their keys while the same tasks are still observed every poll.
+        current = [self._sent_key(did, r) for did, r in rows if isinstance(r, dict)
+                   and r.get('state') in ('done', 'failed', 'stopped')]
+        with self.lock:
+            self.current_sent = set(current[-DEDUP_MAX:])
+        for did, rec in rows:
             if not isinstance(rec, dict) or rec.get('state') not in ('done', 'failed', 'stopped'):
                 continue
             done_at = rec.get('done_at') or 0

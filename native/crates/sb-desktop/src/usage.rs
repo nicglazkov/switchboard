@@ -193,7 +193,12 @@ impl BoardView {
         let is_acp = a.agent.is_acp();
         let mut lines = div().flex_1().min_w_0().flex().flex_col().gap(px(4.)).text_size(px(12.)).text_color(t.ink2);
         let ref_now = c.app.snap.server_now.unwrap_or(now);
-        if let Some(f) = c.app.snap.forecasts.iter().find(|f| f.account == source.id && ref_now - f.last <= 600.) {
+        for f in c.app.snap.forecasts.iter().filter(|f| {
+            f.account == source.id
+                && (f.provider.is_empty() || f.provider == source.agent.key())
+                && (0.0..=600.).contains(&(ref_now - f.last))
+                && f.reset > ref_now
+        }) {
             lines = lines.child(ui::wrap(forecast_line(f)));
         }
         let mut heading = div()
@@ -404,5 +409,6 @@ pub(crate) fn forecast_line(f: &sb_core::api::Forecast) -> String {
     } else {
         format!("At this pace, about {} (last {:.0} min)", date(f.at), (f.last - f.first) / 60.)
     };
-    format!("{window} · {pace} · Resets {}", date(f.reset))
+    let prefix = if f.group.is_empty() { String::new() } else { format!("{}, ", f.group) };
+    format!("{prefix}{window}, {pace}, resets {}", date(f.reset))
 }

@@ -232,8 +232,15 @@ pub fn inside(path: &Path, dir: &Path) -> bool {
 
 /// The command a finished uninstaller leaves behind to delete its own exe (and the folder it sits in) once it has
 /// exited: cmd waits two seconds with ping, then deletes. It runs with CREATE_NO_WINDOW, so no console shows.
-pub fn self_delete_command(folder: &Path) -> String {
-    format!("/d /c ping -n 3 127.0.0.1 >nul & rmdir /s /q {}", quoted(folder))
+#[cfg(any(windows, test))]
+const DELETE_ARGS: &str = r#"/d /v:off /c ping -n 3 127.0.0.1 >nul & rmdir /s /q "%SB_UNINSTALL_DIR%""#;
+
+#[cfg(any(windows, test))]
+fn self_delete_command(folder: &Path) -> std::process::Command {
+    // cmd expands %names% even in quotes. Expand a single variable once, keeping the path literal.
+    let mut cmd = sb_core::quiet::command("cmd.exe");
+    cmd.env("SB_UNINSTALL_DIR", folder);
+    cmd
 }
 
 /// The messages for what the GPU check found (see sys::graphics).
@@ -828,8 +835,8 @@ mod sys {
 
     /// Deletes `folder` (the uninstaller's own exe and its folder) once this process has exited.
     pub fn delete_after_exit(folder: &Path) {
-        let _ = std::process::Command::new("cmd.exe")
-            .raw_arg(super::self_delete_command(folder))
+        let _ = super::self_delete_command(folder)
+            .raw_arg(super::DELETE_ARGS)
             .current_dir(std::env::temp_dir())
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(std::process::Stdio::null())
@@ -980,9 +987,11 @@ mod tests {
 
     #[test]
     fn self_delete_waits_then_removes_only_its_folder() {
-        let c = self_delete_command(Path::new(r"C:\Temp\sb-uninstall-42"));
-        assert!(c.starts_with("/d /c ping -n 3 127.0.0.1 >nul & rmdir /s /q "), "{c}");
-        assert!(c.ends_with(r#""C:\Temp\sb-uninstall-42""#), "{c}");
+        let folder = Path::new(r"C:\Temp %USER% !work!\sb-uninstall-42");
+        let c = self_delete_command(folder);
+        assert!(DELETE_ARGS.starts_with("/d /v:off /c ping -n 3 127.0.0.1 >nul & rmdir /s /q "));
+        assert!(DELETE_ARGS.ends_with(r#""%SB_UNINSTALL_DIR%""#));
+        assert!(c.get_envs().any(|(k, v)| k == "SB_UNINSTALL_DIR" && v == Some(folder.as_os_str())));
     }
 
     #[test]

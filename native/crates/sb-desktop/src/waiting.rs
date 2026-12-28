@@ -97,6 +97,10 @@ impl ScheduleForm {
     }
 }
 
+fn complete_prompt(it: &Item, id: &str) -> Option<String> {
+    it.prompt.clone().filter(|_| !it.prompt_cut && it.id == id)
+}
+
 fn agent_label(agent: &str) -> &'static str {
     match agent {
         "codex" => "Codex",
@@ -108,6 +112,7 @@ fn agent_label(agent: &str) -> &'static str {
 }
 
 struct Edit {
+    original: String,
     timing: Option<&'static str>,
     id: String,
     text: Entity<TextareaState>,
@@ -1103,8 +1108,8 @@ impl Waiting {
     fn write(&mut self, it: &Item, window: &mut Window, cx: &mut Context<Self>) {
         self.asks = None;
         let id = it.id.clone();
-        if !it.prompt_cut {
-            return self.write_in(id, it.prompt.clone().unwrap_or_default(), window, cx);
+        if let Some(text) = complete_prompt(it, &id) {
+            return self.write_in(id, text, window, cx);
         }
         let core = self.app.read(cx).core.clone();
         let got = cx.background_executor().spawn({
@@ -1113,9 +1118,11 @@ impl Waiting {
         });
         cx.spawn_in(window, async move |this, cx| {
             let got = got.await;
-            let _ = this.update_in(cx, |this, window, cx| match got.map(|i| i.prompt) {
+            let _ = this.update_in(cx, |this, window, cx| match got.map(|i| complete_prompt(&i, &id)) {
                 Ok(Some(text)) => this.write_in(id, text, window, cx),
-                Ok(None) => {}
+                Ok(None) => {
+                    this.app.update(cx, |s, cx| s.toast("Couldn't read the whole message. Try again.", None, true, cx))
+                }
                 Err(e) => {
                     let why = Some(format!("{e} Check History and try again."));
                     this.app.update(cx, |s, cx| s.toast("Couldn't open the scheduled chat.", why, true, cx))
@@ -1131,10 +1138,10 @@ impl Waiting {
         }
         let input = cx.new(|cx| TextareaState::new(window, cx).placeholder("What should the chat do?").auto_grow(2, 8));
         input.update(cx, |i, cx| {
-            i.set_value(text, window, cx);
+            i.set_value(text.clone(), window, cx);
             i.focus(window, cx);
         });
-        self.edits.push(Edit { id, text: input, timing: None, sent: None });
+        self.edits.push(Edit { id, original: text, text: input, timing: None, sent: None });
         cx.notify();
     }
 
@@ -1142,13 +1149,18 @@ impl Waiting {
         let Some(e) = self.edits.iter_mut().find(|e| e.id == id) else { return };
         let text = e.text.read(cx).value().trim().to_string();
         let body = if let Some(kind) = e.timing {
-            let Some(when) = crate::sheet::queue_rule(kind, &text) else { return };
+            let when = if kind == "now" {
+                serde_json::json!({"kind": "now"})
+            } else {
+                let Some(w) = crate::sheet::queue_rule(kind, &text) else { return };
+                w
+            };
             serde_json::json!({"op":"change", "id":e.id, "when":when})
         } else {
             if text.is_empty() {
                 return;
             }
-            serde_json::json!({"op":"change", "id":e.id, "prompt":text})
+            serde_json::json!({"op":"change", "id":e.id, "prompt":text, "previous_prompt":e.original})
         };
         if e.sent.is_some() {
             return;
@@ -1165,7 +1177,12 @@ impl Waiting {
                 return true;
             }
             let current = e.text.read(cx).value().to_string();
-            e.sent.take().as_ref() != Some(&current) || !app.later_took.contains(&e.id)
+            let sent = e.sent.take().unwrap();
+            if !app.later_took.contains(&e.id) {
+                return true;
+            }
+            e.original = sent.trim().to_owned();
+            sent != current
         });
         if let Some(f) = &mut self.creating
             && f.sent.is_some()
@@ -1252,6 +1269,11 @@ impl Waiting {
             .find(|e| e.id == it.id && if e.timing.is_some() { it.can_reschedule() } else { it.can_edit() });
         if it.can_reschedule() && edit.is_none() {
             let key = it.id.clone();
+            let initial_kind = if it.machine == "auto" && it.when_kind() == "on" { "at" } else { it.when_kind() };
+            let initial_at = it.when_at().map(|ts| app.snap.local(ts)).and_then(|ts| {
+                chrono::DateTime::from_timestamp(ts.round() as i64, 0)
+                    .map(|dt| dt.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+            });
             acts.push(
                 quiet("timing", "Change start")
                     .on_click(press(cx, move |v, _, window, cx| {
@@ -1261,8 +1283,20 @@ impl Waiting {
                         let text =
                             cx.new(|cx| TextareaState::new(window, cx).placeholder("YYYY-MM-DD HH:MM").auto_grow(1, 1));
                         cx.observe(&text, |_, _, cx| cx.notify()).detach();
-                        text.update(cx, |i, cx| i.focus(window, cx));
-                        v.edits.push(Edit { id: key.clone(), text, timing: Some("at"), sent: None });
+                        let prefill = initial_at.clone();
+                        text.update(cx, |i, cx| {
+                            if let Some(val) = prefill {
+                                i.set_value(val, window, cx);
+                            }
+                            i.focus(window, cx);
+                        });
+                        v.edits.push(Edit {
+                            id: key.clone(),
+                            original: String::new(),
+                            text,
+                            timing: Some(initial_kind),
+                            sent: None,
+                        });
                         cx.notify();
                     }))
                     .into_any_element(),
@@ -1334,6 +1368,7 @@ impl Waiting {
         let value = e.text.read(cx).value().to_string();
         let off = busy
             || match e.timing {
+                Some("now") => false,
                 Some(kind) => crate::sheet::queue_rule(kind, value.trim()).is_none(),
                 None => value.trim().is_empty(),
             };
@@ -1350,25 +1385,31 @@ impl Waiting {
             .gap(px(8.))
             .when_some(e.timing, |d, timing| {
                 let mut choices = div().flex().flex_wrap().gap(px(4.));
-                for (kind, label) in
-                    [("at", "At a time"), ("on", "When online"), ("five", "5-hour reset"), ("week", "Weekly reset")]
-                {
+                for (kind, label) in [
+                    ("now", "Start now"),
+                    ("at", "At a time"),
+                    ("on", "When online"),
+                    ("five", "5-hour reset"),
+                    ("week", "Weekly reset"),
+                ] {
                     if auto && kind == "on" {
                         continue;
                     }
                     let key = e.id.clone();
+                    let sel_id = format!("wt-when-{kind}");
                     choices = choices.child(
-                        ui::seg_btn(t, id(kind), timing == kind, busy).aria_label(label).child(label).on_click(press(
-                            cx,
-                            move |v, _, _, cx| {
+                        ui::seg_btn(t, id(kind), timing == kind, busy)
+                            .debug_selector(move || sel_id.clone())
+                            .aria_label(label)
+                            .child(label)
+                            .on_click(press(cx, move |v, _, _, cx| {
                                 if let Some(edit) =
                                     v.edits.iter_mut().find(|item| item.id == key && item.sent.is_none())
                                 {
                                     edit.timing = Some(kind);
                                     cx.notify();
                                 }
-                            },
-                        )),
+                            })),
                     );
                 }
                 d.child(choices)
@@ -1497,7 +1538,7 @@ impl Waiting {
                 rows.push(self.schedule_row(&t, sc, n == 0, cx));
             }
         }
-        for (head, part) in [("Needs your attention", look), ("Waiting", live), ("Done", over)] {
+        for (head, part) in [("Needs your attention", look), ("Waiting", live), ("Past tasks", over)] {
             for (n, it) in part.into_iter().enumerate() {
                 if n == 0 {
                     let line = !rows.is_empty();
@@ -1920,11 +1961,21 @@ mod tests {
     fn a_new_text_stays_in_its_box_until_the_server_took_it(cx: &mut TestAppContext) {
         let mut l = wait("waiting", &["cancel", "change"]);
         (l[0]["prompt"], l[0]["prompt_cut"]) = ("Build it".into(), true.into());
+        let mut item: Item = serde_json::from_value(l[0].clone()).unwrap();
+        assert_eq!(complete_prompt(&item, "q-1"), None);
+        item.prompt_cut = false;
+        assert_eq!(complete_prompt(&item, "another"), None);
+        assert_eq!(complete_prompt(&item, "q-1").as_deref(), Some("Build it"));
         let (w, cx) = list(l, cx);
         w.update_in(cx, |w, window, cx| w.write_in("q-1".into(), "Build it, all of it".into(), window, cx));
         typed(&w, "q-1", "Build it and test it", cx);
         press("wt-save", cx);
-        assert_eq!(sent(&w, cx), [serde_json::json!({"op": "change", "id": "q-1", "prompt": "Build it and test it"})]);
+        assert_eq!(
+            sent(&w, cx),
+            [
+                serde_json::json!({"op": "change", "id": "q-1", "previous_prompt": "Build it, all of it", "prompt": "Build it and test it"})
+            ]
+        );
         // there is no server in a test, so it was not saved. The list's own cut text begins the same as what was typed.
         let left = |w: &Entity<Waiting>, cx: &mut gpui::VisualTestContext| {
             w.read_with(cx, |w, cx| w.edits.iter().map(|e| e.text.read(cx).value().to_string()).collect::<Vec<_>>())
@@ -1999,6 +2050,41 @@ mod tests {
         }
         press("wt-cancel", cx);
         assert_eq!(sent(&w, cx), [serde_json::json!({"op": "cancel", "id": "q-1"})]);
+    }
+
+    #[gpui::test]
+    fn waiting_items_can_reorder_and_change_start_to_now(cx: &mut TestAppContext) {
+        let later = serde_json::json!([
+            {"id": "q-1", "state": "waiting", "machine": "studio", "label": "Studio", "name": "First",
+             "when": {"kind": "on"}, "waiting": "Waiting for Studio to come online.", "can": ["cancel", "move", "change"]},
+            {"id": "q-2", "state": "waiting", "machine": "studio", "label": "Studio", "name": "Second",
+             "when": {"kind": "reset", "window": "week"}, "waiting": "Waiting for the weekly limit to reset.", "can": ["cancel", "move", "change"]}
+        ]);
+        let (w, cx) = list(later, cx);
+        // Move the first waiting item down past the second (before: null).
+        press("wt-down", cx);
+        assert_eq!(sent(&w, cx)[0], serde_json::json!({"op": "move", "id": "q-1", "before": null}));
+        // Move the second waiting item up before the first.
+        press("wt-up", cx);
+        assert_eq!(sent(&w, cx)[1], serde_json::json!({"op": "move", "id": "q-2", "before": "q-1"}));
+        // Clear busy flags in test state before editing start timing on q-1.
+        w.update(cx, |w, cx| {
+            w.app.update(cx, |a, cx| {
+                a.busy.clear();
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        // Change start initializes from the item's current rule ("week" on q-2) and lets the user pick "Start now".
+        press("wt-timing", cx);
+        let (edit_id, edit_timing) = w.read_with(cx, |w, _| {
+            let e = w.edits.first().unwrap();
+            (e.id.clone(), e.timing)
+        });
+        assert_eq!((edit_id.as_str(), edit_timing), ("q-2", Some("week")));
+        press("wt-when-now", cx);
+        press("wt-save", cx);
+        assert_eq!(sent(&w, cx)[2], serde_json::json!({"op": "change", "id": "q-2", "when": {"kind": "now"}}));
     }
 
     #[gpui::test]

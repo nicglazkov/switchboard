@@ -318,8 +318,10 @@ def _family(m):
 def launch_model(s):
     """The model a relaunch asks for: what the chat was launched with (a pinned version such as claude-opus-4-8, or
     opus[1m]) while it still runs on that family, else the family it runs on now."""
-    now = (s.get('now') or {}).get('model')
-    for f in reversed((s.get('launch') or {}).get('flags') or []):
+    now = s['now'].get('model') if isinstance(s.get('now'), dict) else None
+    now = now if isinstance(now, str) else None
+    flags = s['launch'].get('flags') if isinstance(s.get('launch'), dict) else None
+    for f in reversed(flags if isinstance(flags, list) else []):
         if isinstance(f, list) and len(f) == 2 and f[0] == '--model' and model_ok(f[1]) and _family(f[1]) == now:
             return f[1]
     return now
@@ -327,16 +329,16 @@ def launch_model(s):
 
 def view(s):
     """What one session runs with, for the drawer's "Active now" and the header's one-line summary."""
-    now = s.get('now') or {}
-    launch = s.get('launch') or {}
+    now = s['now'] if isinstance(s.get('now'), dict) else {}
+    launch = s['launch'] if isinstance(s.get('launch'), dict) else {}
     out, other = [], []
     model = launch_model(s)
     if model:
         out.append(_item('--model', model, (model_word(model) or model) + (' (1M)' if model.endswith('[1m]') else ''), 'live'))
-    if now.get('effort'):
+    if isinstance(now.get('effort'), str) and now['effort']:
         out.append(_item('--effort', now['effort'], EFFORT_WORD.get(now['effort'], now['effort']), 'live'))
     perm = now.get('perm') or (None if s.get('agent') == 'codex' else 'default')  # Codex: said only when it is known
-    if perm:
+    if isinstance(perm, str) and perm:
         out.append(_item('--permission-mode', perm, PERM_WORD.get(perm, perm), 'live' if perm == 'plan' else 'relaunch'))
     if now.get('chrome'):
         out.append(_item('--chrome', None, 'On', 'relaunch', brief='Chrome'))
@@ -345,7 +347,7 @@ def view(s):
     if now.get('fast'):  # its replies came back fast: on, whether it started so or /fast turned it on since
         out.append(_item('--fast-mode', None, 'On', 'live'))
     own = False
-    for f in launch.get('flags') or []:
+    for f in launch['flags'] if isinstance(launch.get('flags'), list) else []:
         if not isinstance(f, list) or not f or not all(isinstance(x, str) for x in f):
             continue
         name = ALIASES.get(f[0], f[0])
@@ -372,7 +374,7 @@ def view(s):
     if extra:
         summary += f' · {extra} more'
     short = ' · '.join(x['text'] for x in out if x['name'] in ('--model', '--effort'))
-    return {'active': out, 'other': other + [x for x in launch.get('other') or [] if isinstance(x, str) and x not in other],
+    return {'active': out, 'other': other + [x for x in (launch['other'] if isinstance(launch.get('other'), list) else []) if isinstance(x, str) and x not in other],
             'summary': summary, 'short': short or summary, 'source': launch.get('from'), 'complete': bool(launch)}
 
 

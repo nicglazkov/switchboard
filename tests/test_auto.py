@@ -30,6 +30,21 @@ class Rules(unittest.TestCase):
     def pick(self, prompt, folder='', cands=None):
         return features.rules_pick(cands or self.C, prompt, folder)
 
+    def test_local_edits_require_comparable_revisions(self):
+        one = dict(machine='a', git=True, known=True, dirty=True, commit='123', branch='topic')
+        two = dict(one, machine='b', dirty=False)
+        self.assertEqual(features.changed_copy([one, two]), 'a')
+        for other in ({}, dict(two, dirty=True), dict(two, known=False), dict(two, commit='456')):
+            self.assertIsNone(features.changed_copy([one, other]))
+
+    def test_recent_project_chat_then_processor_break_ties(self):
+        same = [('a', 'A', caps()), ('b', 'B', caps())]
+        same[0][2]['cores'] = 2
+        self.assertEqual(features.rules_pick(same, 'notes')[0], 'b')
+        pick = features.rules_pick(same, 'notes', 'notes', recent={'a': 9, 'b': 3})
+        self.assertEqual(pick[0], 'a')
+        self.assertIn('recent chat', pick[2])
+
     def test_keywords_send_work_where_the_tools_are(self):
         self.assertEqual(self.pick('Fix the SwiftUI layout in the iOS app')[0], 'desk')
         self.assertEqual(self.pick('Build the APK with gradle')[0], 'tower')
@@ -58,7 +73,7 @@ class Rules(unittest.TestCase):
     def test_a_need_nobody_has_says_so(self):
         name, _, why = self.pick('Fix the iOS app', cands=[('tower', 'Tower', PC)])
         self.assertEqual(name, 'tower')
-        self.assertEqual(why, 'No online computer has Xcode. This one has the most free memory.')
+        self.assertEqual(why, 'No online computer has Xcode, so this is a fallback.')
 
     def test_words_inside_other_words_do_not_count(self):
         self.assertEqual(self.pick('Restrain the logging, it is too verbose')[0], 'tower')  # "train" inside "Restrain"
@@ -95,7 +110,7 @@ class Fake:
         if name in self.down:
             raise OSError('ssh: connect to host x port 22: No route to host')
         if v == 'list':
-            return {'ok': True, 'sessions': [], 'limits': None, 'launcher': {'alive': self.launcher} if name == 'desk' else {'alive': None}}
+            return {'ok': True, 'sessions': [], 'accounts': [{'id': 'default', 'signed_in': True}], 'limits': None, 'launcher': {'alive': self.launcher} if name == 'desk' else {'alive': None}}
         if v == 'caps':
             return {'ok': True, 'caps': self.caps[name]} if self.caps.get(name) else {'ok': False, 'error': "unknown verb 'caps'"}
         if v == 'ask':
@@ -136,6 +151,46 @@ class AutoServer(unittest.TestCase):
                 return self.app.jobs[jid]
             time.sleep(0.01)
         self.fail(f'job stuck: {self.app.jobs[jid]}')
+
+    def test_unknown_sign_in_stays_a_choice_and_a_known_missing_one_does_not(self):
+        auto = self.make().feat.auto
+        self.assertTrue(auto._agent_ok({'accounts': [{'id': 'default'}]}))
+        self.assertTrue(auto._agent_ok({}))
+        self.assertFalse(auto._agent_ok({'agent_setup': {'claude': {'here': False}}}))
+        self.assertFalse(auto._agent_ok({'agent_setup': {'claude': {'here': True, 'signed_in': False}}}))
+        m = {'accounts': [{'id': 'work', 'signed_in': True}, {'id': 'default', 'signed_in': False}]}
+        self.assertFalse(auto._agent_ok(m, 'claude', 'default'))
+        self.assertFalse(auto._agent_ok(m, 'claude'))
+        self.assertTrue(auto._agent_ok(m, 'claude', 'work'))
+
+    def test_chrome_does_not_bypass_auto_exclusions(self):
+        app = self.make(on=('tower',))
+        pick = app.feat.auto.route('notes', rules_only=True, chrome=True, chrome_machine='desk')
+        self.assertEqual(pick['machine'], 'tower')
+        self.assertTrue(any(r['machine'] == 'desk' and 'off' in r['why'] for r in pick['alternatives']))
+
+    def test_project_rule_constrains_auto_without_changing_the_account(self):
+        app = self.make()
+        p = app.feat.projects
+        p.seen = {m: {'folders': [{'folder': folder, 'key': 'r:example', 'git': True}]}
+                  for m, folder in [('desk', 'switchboard'), ('tower', 'garden-app')]}
+        p._map = None
+        project = p.project_of('desk', 'switchboard')
+        rule = {'op': 'auto', 'project': project}
+        change = dict(rule, machine='desk', folder='switchboard')
+        with self.assertRaises(server.HttpError) as refused:
+            app.post('/api/projects', change)
+        self.assertEqual(refused.exception.code, 403)
+        app.post('/api/projects', change, 'SwitchboardDesktop/1')
+        pick = app.feat.auto.route('notes', 'garden-app')
+        self.assertEqual((pick['machine'], pick['folder'], pick['create']), ('desk', 'switchboard', False))
+        for args in ({'only': ['tower']}, {'account': 'missing'}):
+            with self.assertRaises(server.HttpError):
+                app.feat.auto.route('notes', 'garden-app', **args)
+        with self.assertRaises(server.HttpError):
+            app.feat.auto.route('requires CUDA', 'garden-app')
+        app.post('/api/projects', rule, 'SwitchboardDesktop/1')
+        self.assertIsNone(p.auto_copy('garden-app'))
 
     def test_caps_are_opt_in_per_machine(self):
         app = self.make(on=('tower',))
@@ -265,7 +320,7 @@ class AutoServer(unittest.TestCase):
         app.fleet.poll()
         r = app.post('/api/route', {'prompt': 'pytorch training', 'rules': True})
         self.assertEqual(r['machine'], 'desk')
-        self.assertEqual(r['why'], 'No online computer has CUDA. This one has the most free memory.')
+        self.assertEqual(r['why'], 'No online computer has CUDA, so this is a fallback.')
 
     def test_new_session_on_auto(self):
         app = self.make()
@@ -473,19 +528,37 @@ class TwoChangesAtOnce(unittest.TestCase):
 
     def test_two_computers_switched_off_at_the_same_moment_are_both_off(self):
         app = self.make()
+        # Hold the first read until the second writer reaches the lock.
+        lock = app.feat.auto.cfg_lock
+        attempted = threading.Event()
+        first_read = threading.Event()
         real = features.jload
+
+        class Observed:
+            def __enter__(self):
+                if first_read.is_set():
+                    attempted.set()
+                lock.acquire()
+
+            def __exit__(self, *args):
+                lock.release()
 
         def slow(p, *a, **kw):
             d = real(p, *a, **kw)
-            if Path(p).parent == self.cfg:
-                time.sleep(0.1)  # both have read the file before either saves
+            if Path(p) == app.feat.auto.cfg_file and not first_read.is_set():
+                first_read.set()
+                attempted.wait(10)
             return d
-        with mock.patch.object(features, 'jload', slow):
+
+        with mock.patch.object(features, 'jload', slow), mock.patch.object(app.feat.auto, 'cfg_lock', Observed()):
             ts = [threading.Thread(target=app.feat.auto.set_setting, args=(n, {'on': False})) for n in ('desk', 'tower')]
+            ts[0].start()
+            self.assertTrue(first_read.wait(10))
+            ts[1].start()
             for t in ts:
-                t.start()
-            for t in ts:
-                t.join(5)
+                t.join(15)
+                self.assertFalse(t.is_alive())
+            self.assertTrue(attempted.is_set())
         self.assertEqual({n: v['on'] for n, v in app.feat.auto.settings().items()}, {'desk': False, 'tower': False})
 
 

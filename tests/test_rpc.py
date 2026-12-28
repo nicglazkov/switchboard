@@ -77,6 +77,12 @@ class StartIdTest(RpcBase):
         self.assertEqual(self.ask('start')['job'], '0123456789ab')  # sent twice: the same job
         self.assertFalse(jp.exists())
 
+    def test_a_reserved_start_without_a_receipt_remains_uncertain(self):
+        jid = '0123456789ab'
+        self.sb._seat(jid, 'start')
+        with self.assertRaisesRegex(self.sb.RpcError, 'not confirmed'):
+            self.sb.rpc_jobs('job', dict(id=jid), NOW, None)
+
     def test_an_id_that_could_not_be_called_off_is_not_unknown(self):
         q = self.sb.paths_q()['queue']
         q.mkdir(parents=True, exist_ok=True)

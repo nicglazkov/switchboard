@@ -61,6 +61,14 @@ class HandoverServerTest(unittest.TestCase):
         self.assertEqual(e.exception.code, code, str(e.exception))
         return e.exception
 
+    def test_switch_checks_new_agent_and_same_chat_controls_before_any_work(self):
+        app = self.app()
+        app.fleet.state['desk']['agent_features'] = {'claude': ['start'], 'codex': []}
+        self.fails(app, 409, preview=True)
+        self.fails(app, 409, agent='claude', model='opus')
+        for verb in ('handover', 'resume', 'start', 'stop'):
+            self.assertFalse(self.m.got(verb))
+
     def test_a_preview_starts_nothing(self):
         app = self.app()
         r = self.ask(app, preview=True)
@@ -131,6 +139,14 @@ class HandoverServerTest(unittest.TestCase):
         self.assertEqual((q['relaunch'], q['model'], q['prompt']), (True, 'opus', 'Go on'))
         self.assertEqual((self.m.got('start'), self.m.got('handover')), ([], []))
         self.fails(app, 400, agent='claude')
+
+    def test_server_can_restore_a_native_model_with_a_relaunch_only_helper(self):
+        app = self.app(agent='codex', account='cx')
+        app.fleet.state['desk']['agent_features'] = {'codex': ['relaunch']}
+        job = self.ask(app, model='gpt-6-codex', when='once')['job']
+        self.assertEqual(self.wait(app, job)['state'], 'done')
+        switch, = app.feat.switches.items.values()
+        self.assertTrue(switch['once'])
 
     def test_once_is_never_silently_permanent(self):
         app = self.app(agent='codex', account='cx')
@@ -704,6 +720,14 @@ class ContinueMoveServerTest(unittest.TestCase):
         self.assertEqual([c['kind'] for c in imports], ['native', 'whole_text'])
         self.assertIn('full conversation text', j['note'])
 
+    def test_a_same_chat_choice_never_becomes_a_handover(self):
+        app, _ = self.setup_pair()
+        with self.assertRaises(server.HttpError) as cm:
+            app.post('/api/handover', {'machine': 'desk', 'sid': SID, 'agent': 'codex',
+                                       'model': 'gpt-6-codex', 'when': 'now', 'same_only': True})
+        self.assertEqual(cm.exception.code, 409)
+        self.assertIn('chat changed', str(cm.exception))
+
     def test_same_provider_switch_refuses_while_asking_for_claude_and_codex_unless_now(self):
         # Claude chat stopped at a question
         app, _ = self.setup_pair()
@@ -717,6 +741,10 @@ class ContinueMoveServerTest(unittest.TestCase):
                 app.post('/api/handover', body)
             self.assertEqual(cm.exception.code, 409)
             self.assertEqual(str(cm.exception), 'This chat is asking something. Answer it first.')
+        with self.assertRaises(server.HttpError) as cm:
+            app.post('/api/handover', dict(body, when='now', by='chat'), 'SwitchboardDesktop/1')
+        self.assertEqual(cm.exception.code, 409)
+        self.assertIn('Answer it first', str(cm.exception))
         # Explicit when='now' still works
         ok = app.post('/api/handover', {'machine': 'desk', 'sid': SID, 'agent': 'claude', 'model': 'opus', 'when': 'now'})
         self.assertTrue(ok.get('ok') or ok.get('job'))

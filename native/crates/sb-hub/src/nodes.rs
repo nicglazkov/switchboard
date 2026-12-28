@@ -80,9 +80,9 @@ impl PairError {
             PairError::TooMany => "Too many wrong codes. Wait 10 minutes, then try again.".into(),
             PairError::BadName => "A computer name is 1 to 32 lowercase letters and digits.".into(),
             PairError::Taken(l) => format!("{l} already uses that name. Pick another with --name."),
-            PairError::Store(e) => format!("The hub couldn't save the computer ({e})."),
+            PairError::Store(e) => format!("Your home computer couldn't save the computer ({e})."),
             PairError::Unread(e) => format!(
-                "The hub couldn't read its list of linked computers ({e}), so it isn't changing it. Check that \
+                "Your home computer couldn't read its list of linked computers ({e}), so it isn't changing it. Check that \
                  file on the server, then try again."
             ),
         }

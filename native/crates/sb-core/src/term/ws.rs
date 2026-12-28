@@ -100,6 +100,8 @@ pub enum FromHub {
     Pasted,
     /// Ctrl+C threw away input that was still waiting to go in (a terminal on this computer only).
     CutOff,
+    /// A local terminal write failed. A prefix may already have reached the shell.
+    InputFailed,
     /// The terminal's size from here on: output after this is drawn at it.
     Size {
         cols: u16,

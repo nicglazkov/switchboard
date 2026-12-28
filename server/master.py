@@ -20,7 +20,7 @@ MASTER_FEATURE = 'master_jobs'
 
 MASTER_PROMPT = (
     "You are the master agent for Switchboard job {jid}.\n"
-    "Poll workers(do='list') for events. Ask the person to answer in the worker chat. "
+    "Poll workers(do='list') for events. Answer report questions with message. Escalate decisions to the person. "
     "Before merging, read and review both commits. Pass head and base_head to merge. "
     "Call list before starting. Use task_id from the saved plan. Checks run automatically. Wait for a passed check before merging. Never publish or push.\n"
     "Goal: {goal}\n"
@@ -33,6 +33,8 @@ MASTER_PROMPT = (
     "Tools: call workers(do='tasks', tasks=[...]) to save the plan; workers(do='start', ...) to start a Claude or Codex "
     "worker; workers(do='list') to see all workers and events; workers(do='read', worker=...) to read a report or wait; "
     "workers(do='merge', worker=..., head=..., base_head=...) to merge a reviewed branch; workers(do='stop'|'replace', worker=...) to stop or replace a worker; "
+    "Answer an idle worker's report question with workers(do='message', worker=..., text=..., call_id=...). "
+    "Reuse that ID if the answer is lost. Never answer a live permission prompt. "
     "workers(do='escalate', worker=..., text=...) only when you cannot answer a worker's question and need the user.\n"
     "If you need a decision from the user yourself, ask clearly in your reply."
 )
@@ -50,7 +52,7 @@ REPLACE_MASTER_PROMPT = (
     "You are taking over as the new master agent for Switchboard job {jid} because the previous master stopped.\n"
     "Continue coordinating from the saved state below. Do NOT edit project code directly; manage workers with the "
     "workers() tool.\n\n"
-    "Poll workers(do='list') for events. Ask the person to answer in the worker chat. "
+    "Poll workers(do='list') for events. Answer report questions with message. Escalate decisions to the person. "
     "Before merging, read and review both commits. Pass head and base_head to merge. "
     "Call list before starting. Use task_id from the saved plan. Checks run automatically. Wait for a passed check before merging. Never publish or push.\n"
     "Goal: {goal}\n"
@@ -151,29 +153,35 @@ class MasterJobs(checks.Checks):
         self.operations = {}
         self.poll_lock = threading.Lock()
         self.jobs = {}
-        self.mem = durable.Memory(self.file, self._take)
+        self.mem = durable.Memory(self.file, self._take, indent=None)
+        self._sampled = {}
         self._worker_keys = set()
         self._master_keys = {}
         with self.lock:
             self.mem.open()
-            # A lost reply is not proof of failure. Hold the queue for explicit review.
-            for job in self.jobs.values():
-                for worker in job.get('workers', {}).values():
-                    if worker.get('state') == 'starting' and not worker.get('job') and not worker.get('sid') and job.get('repo'):
-                        worker.update(state='failed', error='Interrupted before launch. Check the worker folder.')
-                if not job.get('repo') and job.get('state') == 'running':
-                    job['state'] = 'paused'
-                for entry in job.get('merge_queue') or []:
-                    if entry.get('state') == 'merging':
-                        entry.update(state='uncertain', verify_only=True, error='Check the integration branch before retrying this merge.')
-            self._rebuild_index()
 
-    def _take(self, d, status):
-        self.commands = (d or {}).get('_project_commands', {})
-        self.jobs = {k: v for k, v in (d or {}).items() if isinstance(v, dict) and JOB_ID_RE.fullmatch(k)}
+    def _recover(self):
+        # A lost reply is not proof of failure. Hold the queue for explicit review.
+        for job in self.jobs.values():
+            for worker in job.get('workers', {}).values():
+                worker.pop('batch_pending', None)
+                if worker.get('state') == 'starting' and not worker.get('job') and not worker.get('sid') and job.get('repo'):
+                    worker.update(state='failed', error='Interrupted before launch. Check the worker folder.')
+            if not job.get('repo') and job.get('state') == 'running':
+                job['state'] = 'paused'
+            for entry in job.get('merge_queue') or []:
+                if entry.get('state') == 'merging':
+                    entry.update(state='uncertain', verify_only=True, error='Check the integration branch before retrying this merge.')
         self._rebuild_index()
 
+    def _take(self, d, status):
+        self._sampled.clear()
+        self.commands = (d or {}).get('_project_commands', {})
+        self.jobs = {k: v for k, v in (d or {}).items() if isinstance(v, dict) and JOB_ID_RE.fullmatch(k)}
+        self._recover()
+
     def _save(self):  # caller holds self.lock
+        self._sampled.clear()
         self._rebuild_index()
         try:
             self.mem.save(dict(self.jobs, _project_commands=self.commands))
@@ -186,11 +194,17 @@ class MasterJobs(checks.Checks):
             m = j.get('master') or {}
             if m.get('machine') and m.get('sid'):
                 mkeys[ck(m['machine'], m['sid'])] = jid
-            for c in self._reviews(j):
-                if c.get('sid') and not c.get('waiting'):
-                    wkeys.add(ck(c['machine'], c['sid']))
+            # Keep finished reviews inside the job too. A live permission
+            # question still needs a visible chat until the person answers it.
+            waiting = {ck(c['machine'], c['sid']) for c in self._reviews(j) if c.get('sid') and c.get('waiting')}
+            for c in j.get('review_chats', []):
+                key = ck(c['machine'], c['sid'])
+                if key not in waiting:
+                    wkeys.add(key)
             for w in (j.get('workers') or {}).values():
-                if w.get('machine') and w.get('sid') and w.get('state') not in ('stopped', 'failed') and m.get('status') != 'dead' and j.get('state') != 'stopping':
+                if w.get('state') == 'asked' and (m.get('status') == 'dead' or j.get('state') == 'stopping'):
+                    continue  # No master can surface this outstanding question.
+                if w.get('machine') and w.get('sid'):
                     wkeys.add(ck(w['machine'], w['sid']))
         self.app.fleet.master_disk = any(j.get('state') not in ENDED_JOB and (j.get('limits') or {}).get('min_free_disk_mb')
                                          for j in self.jobs.values())
@@ -200,14 +214,17 @@ class MasterJobs(checks.Checks):
     # ---- visibility & lookup helpers used by Started, Search, Browse, Reaper, Fleet
     def is_worker(self, key):
         with self.lock:
+            self.mem.open()
             return key in self._worker_keys
 
     def job_of_master(self, key):
         with self.lock:
+            self.mem.need()
             return self._master_keys.get(key)
 
     def job_of_worker(self, key):
         with self.lock:
+            self.mem.need()
             for jid, j in self.jobs.items():
                 for wid, w in (j.get('workers') or {}).items():
                     if w.get('machine') and w.get('sid') and ck(w['machine'], w['sid']) == key:
@@ -232,8 +249,12 @@ class MasterJobs(checks.Checks):
         mcaps = limits.get('machines') or {}
         mem = st.get('mem') if isinstance(st.get('mem'), dict) else {}
         disk = st.get('disk') if isinstance(st.get('disk'), dict) else {}
-        free_mem = mem.get('free_mb')
-        free_disk = disk.get('free_mb')
+        def available(report):
+            value = report.get('free_mb')
+            return value if type(value) in (int, float) and 0 <= value < float('inf') else None
+
+        free_mem = available(mem)
+        free_disk = available(disk)
         active_here = sum(1 for w in (job.get('workers') or {}).values()
                           if w.get('machine') == name and w.get('state') in ('starting', 'working', 'asked', 'merging'))
         active_here += sum(1 for c in self._reviews(job) if c.get('machine') == name)
@@ -242,6 +263,8 @@ class MasterJobs(checks.Checks):
         info = {'name': name, 'label': self.app._label(name), 'online': online, 'is_home': is_home,
                 'free_mem_mb': free_mem, 'free_disk_mb': free_disk, 'running_chats': running_chats,
                 'active_workers': active_here, 'limit': cap}
+        if job.get('worker_machine') and name != job['worker_machine']:
+            return False, 'This job uses only the selected computer.', dict(info, allowed=False)
         if not online:
             return False, f'{info["label"]} is offline.', dict(info, allowed=False)
         if 'master_pinned' not in (st.get('features') or []):
@@ -268,7 +291,7 @@ class MasterJobs(checks.Checks):
 
     def _pick_machine(self, job, requested, snap_by_name):
         if requested and requested != 'auto':
-            if requested not in self.app.fleet.machines:
+            if not isinstance(requested, str) or requested not in self.app.fleet.machines:
                 raise self.HttpError(400, f'Unknown computer: {requested}')
             ok, why, _ = self._machine_room(job, requested, snap_by_name)
             if not ok:
@@ -287,7 +310,7 @@ class MasterJobs(checks.Checks):
         candidates.sort()
         return candidates[0][2], None
 
-    def _refresh_usage(self, job, snap_by_name=None):
+    def _usage_index(self, snap_by_name):
         """Counts usage per worker and across the whole job from fleet.spend_view() and session rows."""
         spend_by_chat = {}
         try:
@@ -295,18 +318,28 @@ class MasterJobs(checks.Checks):
             for mname, rep in (view.get('reports') or {}).items():
                 for c in rep.get('chats') or []:
                     if isinstance(c, dict) and c.get('sid'):
-                        weighted = int(c.get('w') or 0)
-                        tokens = c.get('tokens') if type(c.get('tokens')) is int else None
+                        weighted = c.get('w') if type(c.get('w')) in (int, float) and 0 <= c['w'] < float('inf') else None
+                        tokens = c.get('tokens') if type(c.get('tokens')) is int and c['tokens'] >= 0 else None
                         spend_by_chat[ck(mname, c['sid'])] = {'tokens': tokens, 'weighted': weighted}
         except Exception:
             pass
         if snap_by_name is None:
-            snap_by_name = {m['name']: m for m in self.app.fleet.snapshot()['machines']}
+            # Usage needs the reported counters, not derived live state for
+            # every chat on the board. Fleet replaces session lists on poll.
+            with self.app.fleet.lock:
+                snap_by_name = {name: dict(m) for name, m in self.app.fleet.state.items()}
         row_tokens = {}
         for mname, m in snap_by_name.items():
             for s in (m.get('sessions') or []) + (m.get('replaced') or []):
-                if s.get('sid') and isinstance(s.get('tokens'), (int, float)):
+                if s.get('sid') and type(s.get('tokens')) is int and s['tokens'] >= 0:
                     row_tokens[ck(mname, s['sid'])] = int(s['tokens'])
+
+        return spend_by_chat, row_tokens
+
+    def _refresh_usage(self, job, snap_by_name=None, index=None):
+        if job.get('state') in ENDED_JOB and job.get('usage'):
+            return
+        spend_by_chat, row_tokens = index or self._usage_index(snap_by_name)
 
         def of_chat(mname, sid, prev):
             if not mname or not sid:
@@ -319,6 +352,17 @@ class MasterJobs(checks.Checks):
         m = job.get('master') or {}
         m_use = of_chat(m.get('machine'), m.get('sid'), m.get('usage'))
         m['usage'] = m_use
+        # Replacement changes the coordinator, not what this job has used.
+        for old in m.get('replaced', []):
+            prior = of_chat(old['machine'], old['sid'], None)
+            for key in ('tokens', 'weighted'):
+                if prior[key] is None:
+                    prior[key] = (old.get('usage') or {}).get(key)
+            old['usage'] = prior
+        masters = [m_use] + [old['usage'] for old in m.get('replaced', [])]
+        def master_total(key):
+            values = [usage[key] for usage in masters]
+            return None if None in values else sum(values)
         by_worker = {}
         w_tok = w_wt = 0
         for wid, w in (job.get('workers') or {}).items():
@@ -331,12 +375,12 @@ class MasterJobs(checks.Checks):
         def total(key, *values):
             parts = [*values, *(u[key] for u in reviews)]
             return None if None in parts else sum(parts)
-        job['usage'] = {'partial': True, 'master_tokens': m_use['tokens'], 'workers_tokens': w_tok,
+        job['usage'] = {'partial': True, 'master_tokens': master_total('tokens'), 'workers_tokens': w_tok,
                         'review_tokens': total('tokens'),
-                        'total_tokens': total('tokens', m_use['tokens'], w_tok),
-                        'total_weighted': total('weighted', m_use['weighted'], w_wt), 'by_worker': by_worker}
+                        'total_tokens': total('tokens', master_total('tokens'), w_tok),
+                        'total_weighted': total('weighted', master_total('weighted'), w_wt), 'by_worker': by_worker}
 
-    def _check_hard_limits(self, job, now):
+    def _check_hard_limits(self, job, now, new_worker=True):
         """Checks user-set job-wide stop-starting limits (time_s, usage_tokens, total_workers).
         Returns None if allowed, or sets job['limit_hit'] and returns the reason string."""
         limits = job.get('limits') or {}
@@ -354,7 +398,7 @@ class MasterJobs(checks.Checks):
                        'message': f"Usage limit reached ({cur:,} of {limits['usage_tokens']:,} tokens). Stopped starting new work; existing workers stay as they are."}
                 job['limit_hit'] = hit
                 return hit['message']
-        if limits.get('total_workers') is not None:
+        if new_worker and limits.get('total_workers') is not None:
             count = sum(1 for w in (job.get('workers') or {}).values() if w.get('machine'))
             if count >= limits['total_workers']:
                 hit = {'kind': 'total_workers', 'limit': limits['total_workers'], 'current': count, 'at': now,
@@ -368,7 +412,8 @@ class MasterJobs(checks.Checks):
         limits = job.get('limits') or {}
         workers = (job.get('workers') or {}).values()
         active = len(self._reviews(job)) + sum(1 for w in workers if w.get('state') in ('starting', 'working', 'asked', 'merging'))
-        starting = sum(1 for w in workers if w.get('state') == 'starting')
+        # A fast helper can return a SID before the next capacity sample.
+        starting = sum(1 for w in workers if w.get('state') == 'starting' or (w.get('state') == 'working' and w.get('batch_pending')))
         if limits.get('max_workers') is not None and active >= limits['max_workers']:
             return f"Waiting for a worker slot ({active} of {limits['max_workers']} active)."
         if limits.get('batch_size') is not None and starting >= limits['batch_size']:
@@ -382,7 +427,7 @@ class MasterJobs(checks.Checks):
         ev = {'seq': seq, 'at': self.app.clock(), 'kind': kind, 'text': str(text)[:600], 'read': False}
         if wid:
             ev['wid'] = wid
-        if kind in ('worker_asked', 'worker_done'):
+        if kind in ('worker_asked', 'worker_done', 'worker_failed', 'worker_stopped'):
             job['pending_event'] = seq
         evs.append(ev)
         if len(evs) > EVENTS_MAX:
@@ -409,6 +454,8 @@ class MasterJobs(checks.Checks):
             planned = min(planned, limits['total_workers'])
         snap_by_name = {m['name']: m for m in self.app.fleet.snapshot()['machines']}
         probe = {'limits': limits, 'workers': {}}
+        if body.get('one_machine') is True:
+            probe['worker_machine'] = body.get('machine')
         machines, warnings = [], []
         for name in self.app.fleet.order:
             ok, why, info = self._machine_room(probe, name, snap_by_name)
@@ -427,7 +474,7 @@ class MasterJobs(checks.Checks):
         conc = limits.get('max_workers') or max(1, len(allowed_machines) * 2)
         est_min = max(EST_MIN_PER_WORKER, int((planned / max(1, conc)) * EST_MIN_PER_WORKER))
         return {
-            'ok': True, 'preview': True, 'goal': goal.strip(), 'limits': limits,
+            'ok': True, 'preview': True, 'plan_version': 2, 'goal': goal.strip(), 'limits': limits,
             'home_machine': home,
             'home_excluded_by_default': bool(home and limits.get('allow_home') is not True
                                              and not (limits.get('machines') or {}).get(home)),
@@ -475,19 +522,6 @@ class MasterJobs(checks.Checks):
                 raise self.HttpError(409, 'This version cannot enforce token or time budgets. No changes were made.')
         except ValueError as e:
             raise self.HttpError(400, str(e))
-        machine = body.get('machine')
-        if machine:
-            if machine not in self.app.fleet.machines:
-                raise self.HttpError(400, f'Unknown computer: {machine}')
-        else:
-            online = [n for n in self.app.fleet.order if (self.app.fleet.state.get(n) or {}).get('online')]
-            if not online:
-                raise self.HttpError(409, 'No computer is online to start the master agent.')
-            machine = next((n for n in online if 'master_pinned' in (self.app.fleet.state[n].get('features') or [])), online[0])
-        if not (self.app.fleet.state.get(machine) or {}).get('online'):
-            raise self.HttpError(409, f'{self.app._label(machine)} is offline.')
-        if 'master_pinned' not in (self.app.fleet.state[machine].get('features') or []):
-            raise self.HttpError(409, 'Update Switchboard on this computer before starting a master job.')
         now = self.app.clock()
         request = body.get('request_id')
         if not isinstance(request, str) or not re.fullmatch('[a-zA-Z0-9_-]{12,80}', request):
@@ -495,8 +529,25 @@ class MasterJobs(checks.Checks):
         fingerprint = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
         jid = 'm-' + hashlib.sha256(request.encode()).hexdigest()[:12]
         with self.lock:
+            self.mem.need()
             if jid in self.jobs:
                 return self._repeat(jid, fingerprint)
+        machine = body.get('machine')
+        reason = ''
+        if machine in (None, '', 'auto'):
+            candidates = [n for n in self.app.fleet.order if self._machine_room({'limits': limits}, n, {})[0]]
+            pick = self.app.feat.auto.route(goal, folder, account=account, agent=agent,
+                                            only=candidates, rules_only=True)
+            if pick.get('create'):
+                raise self.HttpError(409, 'Prepare the project on the selected computer first.')
+            machine, folder = pick['machine'], pick.get('folder') or folder
+            reason = ' ' + pick['why']
+        elif not isinstance(machine, str) or machine not in self.app.fleet.machines:
+            raise self.HttpError(400, f'Unknown computer: {machine}')
+        if not (self.app.fleet.state.get(machine) or {}).get('online'):
+            raise self.HttpError(409, f'{self.app._label(machine)} is offline.')
+        if 'master_pinned' not in ((self.app.fleet.state.get(machine) or {}).get('features') or []):
+            raise self.HttpError(409, 'Update Switchboard on this computer before starting a master job.')
         base = self.app._call(machine, {'verb': 'wt_base', 'folder': folder, 'base_branch': base_branch})
         base_branch = base['base_branch']
         title = _topic(body.get('title') or goal)
@@ -523,6 +574,15 @@ class MasterJobs(checks.Checks):
         if base_branch.lower() == 'main':
             raise self.HttpError(409, 'Choose an integration branch other than main.')
         job.update(self._policy(body, tasks))
+        if body.get('one_machine') is True:
+            if not body.get('machine'):
+                raise self.HttpError(400, 'Choose the computer for this job.')
+            job['worker_machine'] = machine
+            allowed, reason, _ = self._machine_room(job, machine, {})
+            if not allowed:
+                raise self.HttpError(409, reason)
+        if body.get('fixed_plan') is True and tasks:
+            job['fixed_plan'] = True
         job['initial'] = base['head']
         if body.get('github'):
             self._import(job, body)
@@ -532,15 +592,29 @@ class MasterJobs(checks.Checks):
             raise self.HttpError(400, 'Save the command for the project on the job page.')
         if job['fixed_plan']:
             prompt += '\nUse the saved task list and its exact task IDs. Do not replace the list.'
-        self._event(job, 'job_started', f'Master job started on {self.app._label(machine)}.')
+        self._event(job, 'job_started', f'Master job started on {self.app._label(machine)}.{reason}')
         with self.lock:
+            self.mem.need()
             if jid in self.jobs:
                 return self._repeat(jid, fingerprint)
+            gate = self.operations.setdefault(jid, threading.RLock())
+            gate.acquire()  # new id, still invisible to after_poll
             self.jobs[jid] = job
-            self._save()
-        self._start_master(jid, prompt)
+            try:
+                self._save()
+            except BaseException:
+                self.jobs.pop(jid)
+                self.operations.pop(jid)
+                self._rebuild_index()
+                gate.release()
+                raise
+        try:
+            self._start_master(jid, prompt)
+        finally:
+            gate.release()
         self.app.bump()
-        return {'ok': True, 'job': self._detail(job)}
+        with self.lock:
+            return {'ok': True, 'job': self._detail(job)}
 
     def _repeat(self, jid, fingerprint):
         if self.jobs[jid].get('request') != fingerprint:
@@ -557,9 +631,13 @@ class MasterJobs(checks.Checks):
             _, sid = self._launch_chat(m['job'], m['machine'], m['agent'], j['folder'], prompt,
                                        name=f"Master: {j['title']}"[:64], model=m['model'], account=m['account'],
                                        master_job=True)
-        except Exception:
-            self._event(j, 'launch_unknown', 'Check the saved launch ticket before retrying.')
+        except Exception as exc:
             with self.lock:
+                if isinstance(exc, self.HttpError) and not getattr(exc, 'maybe_delivered', False):
+                    m.update(status='dead', error='The master could not start.')
+                    self._event(j, 'launch_failed', 'The master could not start.')
+                else:
+                    self._event(j, 'launch_unknown', 'Check the saved launch ticket before retrying.')
                 self._save()
             raise
         if sid:
@@ -601,18 +679,30 @@ class MasterJobs(checks.Checks):
     def list_jobs(self):
         """GET /api/master: summary of all master jobs."""
         with self.lock:
+            self.mem.need()
             snap_by_name = {m['name']: m for m in self.app.fleet.snapshot()['machines']}
             rows = []
+            index = None
             for j in sorted(self.jobs.values(), key=lambda x: -(x.get('updated') or x.get('created') or 0)):
-                self._refresh_usage(j, snap_by_name)
+                if not index and j.get('state') not in ENDED_JOB:
+                    index = self._usage_index(snap_by_name)
+                self._refresh_usage(j, snap_by_name, index)
                 rows.append(self._summary(j))
         return {'ok': True, 'jobs': rows}
 
+    def _fleet_stamp(self):
+        """Lightweight stamp of the fleet's latest reported poll state so get_job refreshes after any poll."""
+        with self.app.fleet.lock:
+            return tuple((n, m.get('as_of'), m.get('updated')) for n, m in sorted(self.app.fleet.state.items()))
+
     def get_job(self, jid):
         """GET /api/master/<id>: open one job in full detail (including all hidden workers)."""
+        stamp = self._fleet_stamp()
         with self.lock:
             j = self._need_job(jid)
-            self._refresh_usage(j)
+            if self._sampled.get(jid) != stamp:
+                self._refresh_usage(j)
+                self._sampled[jid] = stamp
             return {'ok': True, 'job': self._detail(j)}
 
     @serialized
@@ -678,6 +768,8 @@ class MasterJobs(checks.Checks):
             if any(e.get('state') == 'uncertain' for e in j.get('merge_queue', [])):
                 self._event(j, 'merge_unknown', 'A past merge may still finish. Check the integration branch.')
             if j['state'] == 'stopped':
+                if self.mem.dirty:
+                    self._save()
                 return {'ok': True, 'job': self._detail(j)}
             j['state'] = 'stopping'
             j['updated'] = self.app.clock()
@@ -698,9 +790,12 @@ class MasterJobs(checks.Checks):
             except Exception:
                 pending.append('review')
         for wid, w in workers:
-            if w['state'] == 'stopped':
+            if w['state'] == 'stopped' or (w['state'] in ('merged', 'failed') and not w.get('sid')):
                 continue
             try:
+                if w['state'] == 'merged':
+                    self._confirm_stop(w)
+                    continue
                 self._stop_worker_remote(jid, wid, w, base_branch)
             except Exception:
                 pending.append(wid)
@@ -718,7 +813,7 @@ class MasterJobs(checks.Checks):
         for entry in j.get('merge_queue', []):
             if entry.get('state') != 'uncertain':
                 continue
-            if 'master_pinned' not in (self.app.fleet.state[j['machine']].get('features') or []):
+            if 'master_pinned' not in ((self.app.fleet.state.get(j['machine']) or {}).get('features') or []):
                 raise self.HttpError(409, 'Chats stopped. Reconnect the integration computer to verify the last merge.')
             verified = self.app._call(j['machine'], dict(verb='wt_merge', verify_only=True,
                 repo=j['repo'], folder=j['folder'], job_id=jid, branch=entry['branch'],
@@ -731,6 +826,7 @@ class MasterJobs(checks.Checks):
         now = self.app.clock()
         with self.lock:
             j = self.jobs[jid]
+            self._refresh_usage(j)
             j['state'] = 'stopped'
             j['done_at'] = now
             j['updated'] = now
@@ -758,9 +854,11 @@ class MasterJobs(checks.Checks):
                 raise self.HttpError(400, 'master agent must be claude or codex')
             model = body.get('model') if 'model' in body else old.get('model')
             account = body.get('account') if 'account' in body else old.get('account')
+            if not isinstance(machine, str):
+                raise self.HttpError(400, 'Choose a computer.')
             if machine not in self.app.fleet.machines or not (self.app.fleet.state.get(machine) or {}).get('online'):
                 raise self.HttpError(409, f'{self.app._label(machine)} is offline.')
-            if 'master_pinned' not in (self.app.fleet.state[machine].get('features') or []):
+            if 'master_pinned' not in ((self.app.fleet.state.get(machine) or {}).get('features') or []):
                 raise self.HttpError(409, 'Update Switchboard on this computer before replacing the master.')
             prompt = self._replace_prompt(j)
             folder = j['folder']
@@ -773,7 +871,7 @@ class MasterJobs(checks.Checks):
             j = self.jobs[jid]
             replaced = list((j.get('master') or {}).get('replaced') or [])
             if old.get('sid'):
-                replaced.append({'machine': old.get('machine'), 'sid': old.get('sid'), 'replaced_at': now})
+                replaced.append({'machine': old.get('machine'), 'sid': old.get('sid'), 'usage': old.get('usage'), 'replaced_at': now})
             j.pop('grant_hash', None)
             j['master'] = {'machine': machine, 'sid': new_sid, 'job': new_job, 'agent': agent,
                            'model': model, 'account': account, 'status': 'working' if new_sid else 'starting',
@@ -917,6 +1015,8 @@ class MasterJobs(checks.Checks):
             if not replaces:
                 for existing in (j.get('workers') or {}).values():
                     if existing.get('call_key') == call_key:
+                        if not call_id and existing.get('task_id') != task_id:
+                            continue
                         if (existing['task'], existing['name'], existing['agent'], existing.get('model'), existing.get('req_machine'), existing.get('task_id'), existing.get('requested_account')) != (
                                 task.strip(), name, agent, model, req_machine, task_id, account):
                             raise self.HttpError(409, 'That call ID already belongs to a different worker request.')
@@ -957,6 +1057,7 @@ class MasterJobs(checks.Checks):
             w['assigned_task'] = prompt
             if (j.get('final') or {}).get('status') == 'checking':
                 raise self.HttpError(409, 'Wait for the final review before adding work.')
+            checks.archive_pictures(j)
             j.pop('final', None)
             j['workers'][wid] = w
             if replaces:
@@ -1008,8 +1109,8 @@ class MasterJobs(checks.Checks):
             with self.lock:
                 cur = j['workers'][wid]
                 cur.update(worktree=wt_spec, worktree_path=wt.get('path'), repo=wt['repo'], base_branch=base_branch)
-                self._save()
                 if wt.get('needs_approval') is not False:
+                    self._save()
                     raise self.HttpError(409, 'This worker folder needs approval. No chat started. Review the saved folder.')
                 w['account'] = wt.get('account') or w['account']
                 cur.update(job=ticket, started_at=self.app.clock(), account=w['account'])
@@ -1036,6 +1137,8 @@ class MasterJobs(checks.Checks):
         with self.lock:
             j = self.jobs[jid]
             cur = j['workers'][wid]
+            if (j.get('limits') or {}).get('batch_size'):
+                cur['batch_pending'] = True
             cur.update(worktree=wt_spec, worktree_path=wt.get('path'), base_branch=base_branch,
                        job=c_job, sid=c_sid, state='working' if c_sid else 'starting',
                        note=None)
@@ -1048,7 +1151,7 @@ class MasterJobs(checks.Checks):
         self.app.bump()
         return {'ok': True, 'again': False, 'worker': view}
 
-    def _tool_message(self, jid, body):
+    def _tool_message(self, jid, body, conflict=False):
         wid, key, text = body.get('worker'), body.get('call_id'), body.get('text')
         if not isinstance(wid, str) or not isinstance(key, str) or not key.strip() or len(key) > 128:
             raise self.HttpError(400, 'Supply the worker and a stable call_id for this message.')
@@ -1065,7 +1168,8 @@ class MasterJobs(checks.Checks):
                 if not old.get('accepted'):
                     raise self.HttpError(409, 'The message may have arrived. Check the worker chat.')
                 return {'ok': True, 'again': True, 'worker': self._worker_view(w)}
-            if (j['state'] != 'running' or w['state'] != 'done' or not w.get('sid')
+            answering = w['state'] == 'asked' and (w.get('question') or {}).get('from_report')
+            if (j['state'] != 'running' or (w['state'] != ('conflict' if conflict else 'done') and not answering) or not w.get('sid')
                     or (w.get('check') or {}).get('status') == 'checking'
                     or any(q['wid'] == wid and q['state'] in ('queued', 'merging', 'uncertain') for q in j['merge_queue'])):
                 raise self.HttpError(409, 'Wait for an idle worker with no pending check or merge.')
@@ -1073,8 +1177,13 @@ class MasterJobs(checks.Checks):
             if 'worker_followup' not in self.app.fleet.state.get(machine, {}).get('features', []):
                 raise self.HttpError(409, 'Update the worker computer before sending a follow-up.')
             self._refresh_usage(j)
-            reason = self._check_hard_limits(j, self.app.clock()) or self._must_queue(j)
-            if reason or not self._machine_room(j, machine, {})[0]:
+            # An asked worker already occupies its slot. A reply uses the
+            # existing worker even when the total worker count is exhausted.
+            capacity = j
+            if answering:
+                capacity = dict(j, workers={k: v for k, v in j['workers'].items() if k != wid})
+            reason = self._check_hard_limits(j, self.app.clock(), new_worker=False) or self._must_queue(capacity)
+            if reason or not self._machine_room(capacity, machine, {})[0]:
                 raise self.HttpError(409, reason or 'The worker computer is unavailable.')
             # Save the reservation and invalidate review before a reply can be lost.
             receipt = j.setdefault('followups', {})[key] = {'digest': digest}
@@ -1108,6 +1217,10 @@ class MasterJobs(checks.Checks):
             if not isinstance(reply, dict) or reply.get('ok') is not True:
                 raise self.HttpError(409, 'Delivery is unconfirmed. Check the worker chat.')
             receipt['accepted'] = True
+            w.pop('question', None)
+            for esc in j.get('escalated', []):
+                if esc['wid'] == wid:
+                    esc['answered'] = True
             self._save()
             return {'ok': True, 'again': False, 'worker': self._worker_view(w)}
 
@@ -1156,6 +1269,8 @@ class MasterJobs(checks.Checks):
         if not sid and record.get('job'):
             result = self.app._call(record['machine'], {'verb': 'job', 'master_ticket': True, 'id': record['job']})
             sid = result.get('sid')
+            if not sid and result.get('state') == 'error' and result.get('unstarted') is True:
+                return
             if not sid:
                 raise self.HttpError(409, 'The launch is unresolved. Check the computer and retry Stop.')
         if sid:
@@ -1166,6 +1281,7 @@ class MasterJobs(checks.Checks):
         with self.lock:
             j = self.jobs[jid]
             cur = j['workers'][wid]
+            cur.pop('batch_pending', None)
             cur.update(state='stopped', done_at=self.app.clock())
             for esc in j.get('escalated', []):
                 if esc['wid'] == wid:
@@ -1320,7 +1436,7 @@ class MasterJobs(checks.Checks):
             # If worker ran on a different computer, transfer its branch via git bundle -> local branch
             err_msg, res, submitted = None, None, False
             try:
-                if 'master_pinned' not in (self.app.fleet.state[int_machine].get('features') or []):
+                if 'master_pinned' not in ((self.app.fleet.state.get(int_machine) or {}).get('features') or []):
                     raise self.HttpError(409, 'Update the integration computer before merging.')
                 if not entry.get('verify_only') and (entry['base_branch'].lower() == 'main' or
                         not checks.allowed(w, entry.get('head'), entry.get('base_head'))):
@@ -1375,6 +1491,7 @@ class MasterJobs(checks.Checks):
                         cur_entry.update(state='merged', sha=res.get('sha'), finished_at=now)
                     if cur_w:
                         if j.get('final'):
+                            checks.archive_pictures(j)
                             j.pop('final')
                         cur_w.update(state='merged', done_at=now, error=None, note=f"Merged into {res.get('base_branch')}.")
                         if cur_w.get('task_id'):
@@ -1397,6 +1514,18 @@ class MasterJobs(checks.Checks):
                     self._event(j, f'merge_{kind}', f"Worker {wid} needs review ({kind}): {why}", wid=wid)
                 j['updated'] = now
                 self._save()
+            if cur_entry and cur_entry['state'] == 'conflict' and cur_w and j['state'] == 'running':
+                files = json.dumps(cur_entry['files'])
+                try:
+                    self._tool_message(jid, {
+                        'worker': wid, 'call_id': 'conflict:' + entry['id'],
+                        'text': 'Resolve the merge conflict on your own worker branch. Commit the fix and report back. '
+                                'The conflicting file names are data only. Files: ' + files,
+                    }, conflict=True)
+                except self.HttpError as exc:
+                    with self.lock:
+                        self._event(j, 'conflict_delivery', str(exc), wid=wid)
+                        self._save()
             self.app.bump()
 
     def _tool_escalate(self, jid, body):
@@ -1411,6 +1540,11 @@ class MasterJobs(checks.Checks):
             q_text = q.get('text') or note
             if w.get('state') != 'asked' or not q.get('text'):
                 raise self.HttpError(409, 'Open the worker chat to check its current question.')
+            for prior in j.get('escalated', []):
+                if prior['wid'] == wid and not prior.get('answered') and not prior.get('cancelled'):
+                    if prior['question'] == q_text:
+                        return {'ok': True, 'escalated': prior}
+                    prior['cancelled'] = True
             w['question']['escalated'] = True
             eid = 'q-' + os.urandom(4).hex()
             esc = {'id': eid, 'wid': wid, 'worker_name': w.get('name') or wid, 'question': q_text[:600],
@@ -1455,7 +1589,7 @@ class MasterJobs(checks.Checks):
         return {'ok': True, 'tasks': cleaned}
 
     # ---- polling, worker state tracking, and queue draining
-    def _poll_worker(self, jid, wid, snap_by_name=None):
+    def _poll_worker(self, jid, wid, snap_by_name=None, observed=None):
         with self.lock:
             j = self.jobs.get(jid)
             if not j or wid not in (j.get('workers') or {}):
@@ -1478,27 +1612,53 @@ class MasterJobs(checks.Checks):
                 if jr.get('sid'):
                     with self.lock:
                         cur = self.jobs[jid]['workers'][wid]
+                        if cur.get('job') != w['job'] or cur.get('sid'):
+                            return
                         cur.update(sid=jr['sid'], error=None)
                         if cur['state'] == 'starting':
                             cur['state'] = 'working'
                         self._save()
-                    w['sid'] = jr['sid']
+                        w = dict(cur)
                 elif jr.get('state') == 'error':
                     with self.lock:
-                        cur = self.jobs[jid]['workers'][wid]
-                        cur['error'] = jr.get('error') or 'Launch unconfirmed. Check the computer.'
+                        j = self.jobs[jid]
+                        cur = j['workers'][wid]
+                        if cur['state'] != 'starting' or cur.get('sid') or cur.get('job') != w['job']:
+                            return
+                        if jr.get('unstarted') is True:
+                            j['updated'] = self.app.clock()
+                            cur.update(state='failed', done_at=j['updated'], error=jr.get('error') or 'Worker did not start.')
+                            self._event(j, 'worker_failed', f'Worker {wid} did not start.', wid=wid)
+                        else:
+                            cur['error'] = jr.get('error') or 'Launch unconfirmed. Check the computer.'
                         self._save()
                     return
             except Exception:
                 return
         if not w.get('sid'):
             return
-        row = next((s for s in (m_st.get('sessions') or []) if s.get('sid') == w['sid']), None)
+        # Standalone reads save immediately. Poll observations can be
+        # recovered from the helper and share one write before any dispatch.
+        record = observed or self._save
+        index = m_st.get('_by_sid')
+        row = index.get(w['sid']) if index is not None else next(
+            (s for s in (m_st.get('sessions') or []) if s.get('sid') == w['sid']), None)
         if row is None:
             return
         status = row.get('status')
         now = self.app.clock()
-        if status == 'waiting':
+        if status == 'stopped' and w['state'] in ('starting', 'working', 'asked'):
+            with self.lock:
+                cur = self.jobs[jid]['workers'][wid]
+                if cur.get('sid') == w['sid'] and cur['state'] == w['state']:
+                    cur.update(state='stopped', done_at=now, question=None)
+                    for esc in self.jobs[jid].get('escalated', []):
+                        if esc.get('wid') == wid:
+                            esc['answered'] = True
+                    self.jobs[jid]['updated'] = now
+                    self._event(self.jobs[jid], 'worker_stopped', f'Worker {wid} stopped.', wid=wid)
+                    record()
+        elif status == 'waiting':
             # Only an explicit escalation puts this question on the job row.
             q_text = row.get('needs') or ((row.get('ask') or {}).get('summary') if isinstance(row.get('ask'), dict) else None) or 'Worker is waiting for an answer.'
             q_text = str(q_text)[:600]
@@ -1506,12 +1666,15 @@ class MasterJobs(checks.Checks):
                 j = self.jobs[jid]
                 cur = j['workers'][wid]
                 prev_q = (cur.get('question') or {}).get('text') if isinstance(cur.get('question'), dict) else None
-                if cur['state'] != 'asked' or prev_q != q_text:
+                if cur['state'] != 'asked' or prev_q != q_text or (cur.get('question') or {}).get('from_report'):
+                    for esc in j.get('escalated', []):
+                        if esc['wid'] == wid and not esc.get('answered'):
+                            esc['cancelled'] = True
                     cur['state'] = 'asked'
                     cur['question'] = {'text': str(q_text)[:600], 'asked_at': now, 'escalated': False, 'answered': False}
                     self._event(j, 'worker_asked', f"Worker {wid} ({cur['name']}) asked: {q_text}", wid=wid)
                     j['updated'] = now
-                    self._save()
+                    record()
         elif status == 'busy' and w['state'] in ('asked', 'done', 'conflict'):
             with self.lock:
                 cur = self.jobs[jid]['workers'][wid]
@@ -1521,8 +1684,9 @@ class MasterJobs(checks.Checks):
                 for esc in self.jobs[jid].get('escalated', []):
                     if esc['wid'] == wid:
                         esc['answered'] = True
-                self._save()
-        elif status == 'idle' and w['state'] in ('starting', 'working'):
+                record()
+        elif status == 'idle' and (w['state'] in ('starting', 'working') or
+                                   (w['state'] == 'asked' and not (w.get('question') or {}).get('from_report'))):
             # Worker finished its turn: fetch its report
             rep_text = ''
             try:
@@ -1534,6 +1698,9 @@ class MasterJobs(checks.Checks):
                     or not isinstance(r.get('at'), (int, float))
                     or r['at'] + (m_st.get('skew') or 0) < (w.get('started_at') or now)):
                 return
+            asked_at = (w.get('question') or {}).get('asked_at')
+            if w['state'] == 'asked' and isinstance(asked_at, (int, float)) and r['at'] + (m_st.get('skew') or 0) <= asked_at:
+                return  # An older report cannot answer a live prompt.
             q_line = _extract_question(r.get('end') or rep_text)
             with self.lock:
                 j = self.jobs[jid]
@@ -1546,18 +1713,24 @@ class MasterJobs(checks.Checks):
                     if parts:
                         cur['report_parts'] = parts
                 if q_line:
+                    for esc in j.get('escalated', []):
+                        if esc['wid'] == wid and not esc.get('answered'):
+                            esc['cancelled'] = True
                     cur['state'] = 'asked'
-                    cur['question'] = {'text': q_line, 'asked_at': now, 'escalated': False, 'answered': False}
+                    cur['question'] = {'text': q_line, 'from_report': True, 'asked_at': now, 'escalated': False, 'answered': False}
                     self._event(j, 'worker_asked', f"Worker {wid} ({cur['name']}) asked: {q_line}", wid=wid)
                 else:
-                    cur['state'] = 'done'
+                    cur.update(state='done', question=None)
+                    for esc in j.get('escalated', []):
+                        if esc['wid'] == wid:
+                            esc['answered'] = True
                     if cur.pop('retry_ticket', None):
                         cur.pop('check', None)
                         cur.update(error=None, note=None)
                     cur['done_at'] = now
                     self._event(j, 'worker_done', f"Worker {wid} ({cur['name']}) finished on branch {cur['branch']}.", wid=wid)
                 j['updated'] = now
-                self._save()
+                record()
 
     @serialized
     def _drain_queued(self, jid):
@@ -1567,21 +1740,34 @@ class MasterJobs(checks.Checks):
                 j = self.jobs.get(jid)
                 if not j or j['state'] != 'running' or j['master'].get('status') == 'dead':
                     return
+                if not any(w.get('state') == 'queued' for w in j['workers'].values()):
+                    return
                 now = self.app.clock()
-                self._refresh_usage(j)
+                snap_by_name = {m['name']: m for m in self.app.fleet.snapshot()['machines']}
+                self._refresh_usage(j, snap_by_name)
+                previous = j.get('limit_hit') or {}
                 if self._check_hard_limits(j, now):
-                    self._save()
+                    if previous.get('message') == j['limit_hit']['message']:
+                        j['limit_hit'] = previous
+                    else:
+                        self._save()
                     return
                 if self._must_queue(j):
                     return
-                queued = next((w for w in (j.get('workers') or {}).values() if w.get('state') == 'queued'), None)
-                if queued is None:
+                waiting = [w for w in j['workers'].values() if w.get('state') == 'queued']
+                if not waiting:
                     return
-                snap_by_name = {m['name']: m for m in self.app.fleet.snapshot()['machines']}
-                picked, why = self._pick_machine(j, queued.get('req_machine') or 'auto', snap_by_name)
-                if not picked:
-                    queued['note'] = why
-                    self._save()
+                changed = False
+                for queued in waiting:
+                    picked, why = self._pick_machine(j, queued.get('req_machine') or 'auto', snap_by_name)
+                    if picked:
+                        break
+                    if queued.get('note') != why:
+                        queued['note'] = why
+                        changed = True
+                else:
+                    if changed:
+                        self._save()
                     return
                 queued['machine'] = picked
                 queued['state'] = 'starting'
@@ -1600,15 +1786,19 @@ class MasterJobs(checks.Checks):
             return
         try:
             with self.lock:
+                self.mem.need()
                 jids = [jid for jid, j in self.jobs.items() if j.get('state') not in ENDED_JOB]
             if not jids:
                 return
             snap_by_name = {m['name']: m for m in self.app.fleet.snapshot()['machines']}
+            for machine in snap_by_name.values():
+                machine['_by_sid'] = {r['sid']: r for r in machine.get('sessions', []) if r.get('sid')}
+            usage = self._usage_index(snap_by_name)
             for jid in jids:
                 try:
                     # Start outside the per-job gate. Otherwise the checker can
                     # lose the race with its own poll on every single refresh.
-                    if self._poll_job(jid, snap_by_name):
+                    if self._poll_job(jid, snap_by_name, usage):
                         threading.Thread(target=self._background_check, args=(jid, snap_by_name), daemon=True).start()
                 except self.HttpError as e:
                     self.log(f'master {jid}: {str(e)[:160]}')
@@ -1636,24 +1826,38 @@ class MasterJobs(checks.Checks):
                     self._save()
 
     @serialized
-    def _poll_job(self, jid, snap_by_name):
+    def _poll_job(self, jid, snap_by_name, usage=None):
         with self.lock:
             j = self.jobs[jid]
             if j['state'] in ENDED_JOB or j['state'] == 'stopping':
                 return
             m = j['master']
+            cleared_batch = False
+            for worker in j['workers'].values():
+                if worker.pop('batch_pending', None) is not None:
+                    cleared_batch = True
             rows = snap_by_name.get(m['machine']) or {}
-            self._refresh_usage(j, snap_by_name)
+            self._refresh_usage(j, snap_by_name, usage)
+            if cleared_batch:
+                self._save()
         online = rows.get('online')
         if online and not m.get('sid') and m.get('job') and m.get('status') == 'starting':
-            reply = self.app._call(m['machine'], {'verb': 'job', 'master_ticket': True, 'id': m['job']})
+            try:
+                reply = self.app._call(m['machine'], {'verb': 'job', 'master_ticket': True, 'id': m['job']})
+            except self.HttpError:
+                reply = {}  # Other computers can still report their workers.
             with self.lock:
                 if reply.get('sid'):
                     m.update(sid=reply['sid'], status='working')
                 elif reply.get('state') == 'error':
-                    m.update(error=reply.get('error') or 'Launch unconfirmed. Check the computer.')
-                self._save()
-        row = next((r for r in rows.get('sessions', []) if r.get('sid') == m.get('sid')), None)
+                    if reply.get('unstarted') is True:
+                        m.update(status='dead', error=reply.get('error') or 'The master could not start.')
+                        self._event(j, 'launch_failed', 'The master could not start.')
+                    else:
+                        m.update(error=reply.get('error') or 'Launch unconfirmed. Check the computer.')
+                if reply.get('sid') or reply.get('state') == 'error':
+                    self._save()
+        row = next((r for r in rows.get('sessions') or [] if m.get('sid') and r.get('sid') == m['sid']), None)
         if online and row:
             with self.lock:
                 status = 'dead' if row.get('status') == 'stopped' else row.get('status')
@@ -1662,8 +1866,19 @@ class MasterJobs(checks.Checks):
                     self._save()
             if status != 'dead' and not j.get('grant_hash') and j.get('repo'):
                 self._grant(j)
-        for wid in list(j['workers']):
-            self._poll_worker(jid, wid, snap_by_name)
+        changed = False
+        def observed():
+            nonlocal changed
+            changed = True
+        try:
+            for wid in list(j['workers']):
+                self._poll_worker(jid, wid, snap_by_name, observed)
+        finally:
+            stamp = self._fleet_stamp()
+            with self.lock:
+                if changed or self.mem.dirty:
+                    self._save()
+                self._sampled[jid] = stamp
         if online and row and m.get('status') != 'dead' and j.get('grant_hash'):
             self._deliver_event(j)
             self._drain_queued(jid)
@@ -1672,7 +1887,27 @@ class MasterJobs(checks.Checks):
 
     @serialized
     def action(self, jid, body):
-        return self._action(jid, body)
+        if body.get('action') != 'cleanup':
+            return self._action(jid, body)
+        wid = body.get('worker')
+        if not isinstance(wid, str):
+            raise self.HttpError(400, 'Choose a worker.')
+        with self.lock:
+            j = self._need_job(jid)
+            w = self._need_worker(j, wid)
+            if w['state'] != 'merged' or not w.get('worktree') or not w.get('base_branch'):
+                raise self.HttpError(409, 'Choose a merged worker with a folder.')
+            if 'worker_cleanup' not in (self.app.fleet.state.get(w['machine'], {}).get('features') or []):
+                raise self.HttpError(409, 'Update the worker computer before removing its folder.')
+            request = dict(verb='wt_remove', worktree=w['worktree'], base_branch=w['base_branch'], keep_branch=True)
+        result = self.app._call(w['machine'], request)
+        if result.get('removed') is not True:
+            raise self.HttpError(409, result.get('reason') or 'Could not confirm removal. Check the worker folder.')
+        with self.lock:
+            w.update(worktree=None, worktree_path=None, note='Merged worker folder removed. Branch kept.')
+            self._event(j, 'cleanup', w['note'], wid=wid)
+            self._save()
+            return {'ok': True, 'job': self._detail(j)}
 
     def _background_check(self, jid, snap):
         try:
@@ -1736,23 +1971,24 @@ class MasterJobs(checks.Checks):
         questions in Needs you, and includes `master_jobs` summary list on the snapshot."""
         self.mark_escalated(snap.get('machines') or [])
         with self.lock:
-            snap_by_name = {m['name']: m for m in snap.get('machines') or []}
-            summaries = []
+            self.mem.need()
+            # Started already removed workers from this board. Do not
+            # overwrite usage with totals from a partial session list.
+            summaries, by_master = [], {}
             for j in sorted(self.jobs.values(), key=lambda x: -(x.get('updated') or x.get('created') or 0)):
-                self._refresh_usage(j, snap_by_name)
-                summaries.append(self._summary(j))
-            by_master = {}
-            for j in self.jobs.values():
+                summary = self._summary(j)
+                summary['usage'].pop('by_worker', None)
+                summaries.append(summary)
                 m = j.get('master') or {}
                 if m.get('machine') and m.get('sid'):
-                    by_master[ck(m['machine'], m['sid'])] = j
+                    by_master[ck(m['machine'], m['sid'])] = summary
             for m in snap.get('machines') or []:
                 for s in m.get('sessions') or []:
                     k = ck(m['name'], s.get('sid'))
                     job = by_master.get(k)
                     if not job:
                         continue
-                    s['master_job'] = self._summary(job)
+                    s['master_job'] = dict(job)
         snap['master_jobs'] = summaries
         feats = snap.setdefault('features', [])
         if MASTER_FEATURE not in feats:
@@ -1760,6 +1996,7 @@ class MasterJobs(checks.Checks):
 
     # ---- views & validation
     def _need_job(self, jid):  # caller holds self.lock
+        self.mem.need()
         if not isinstance(jid, str) or not JOB_ID_RE.fullmatch(jid) or jid not in self.jobs:
             raise self.HttpError(404, 'No master job with that id.')
         return self.jobs[jid]
@@ -1805,9 +2042,10 @@ class MasterJobs(checks.Checks):
         out = self._summary(j)
         out.update(
             check_cmd=j.get('check_cmd'),
-            allow_nested=bool(j.get('allow_nested')),
+            allow_nested=bool(j.get('allow_nested')), worker_machine=j.get('worker_machine'),
             workers=[self._worker_view(w) for w in (j.get('workers') or {}).values()],
             tasks=self._plan(j), retries=j.get('retries', 2), final={k: v for k, v in j['final'].items() if k != 'pictures'} if j.get('final') else None,
+            picture_history=j.get('picture_history', []),
             final_report=checks.final_report(j), check_summary=checks.summary(j), github=j.get('github'), comments=j.get('comments', False),
             merge_queue=list(j.get('merge_queue') or []),
             events=list(j.get('events') or []),

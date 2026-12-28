@@ -82,7 +82,23 @@ sha() {  # $1 = file
 DL=""
 [ -n "$SERVER" ] && DL="http://$SERVER:$DL_PORT/node"
 TMP=$(mktemp -d)
-trap 'rm -rf "$TMP"' EXIT
+stage=""
+swap_lock=""
+cleanup_install() {
+  if [ -n "$stage" ]; then
+    if [ -e "$stage/previous" ] || [ -L "$stage/previous" ]; then
+      if [ ! -e "$PY_OWN" ] && [ ! -L "$PY_OWN" ]; then
+        mv "$stage/previous" "$PY_OWN" || echo "Restore the previous Python from $stage/previous" >&2
+      fi
+    fi
+    rm -rf "$stage/new"
+    rmdir "$stage" 2>/dev/null || echo "Kept install files in $stage" >&2
+  fi
+  if [ -n "$swap_lock" ]; then rmdir "$swap_lock" || true; fi
+  rm -rf "$TMP"
+}
+trap cleanup_install EXIT
+trap 'exit 1' HUP INT TERM
 
 # ---------------------------------------------------------------- Python: Switchboard's own, else this computer's
 case "$(uname -m)" in arm64|aarch64) ARCH=arm64 ;; x86_64|amd64) ARCH=x86_64 ;; *) ARCH="" ;; esac
@@ -98,16 +114,25 @@ own_python() {  # downloads and unpacks the server's Python for this kind of com
   [ -n "$want" ] || return 1  # the server has none for this kind of computer
   fetch "$base/$name" "$TMP/$name" 2>/dev/null || return 1
   [ "$(sha "$TMP/$name")" = "$want" ] || die "Python from $base did not match its checksum; nothing was changed."
-  rm -rf "$PY_OWN.new"
-  mkdir -p "$PY_OWN.new"
-  if tar -xzf "$TMP/$name" -C "$PY_OWN.new" --strip-components 1 2>/dev/null && py_runs "$PY_OWN.new/bin/python3"; then
-    printf '%s\n' "$want" > "$PY_OWN.new/.pin"
-    rm -rf "$PY_OWN"
-    mv "$PY_OWN.new" "$PY_OWN"
+  mkdir -p "$(dirname "$PY_OWN")" || return 1
+  stage=$(mktemp -d "$PY_OWN.stage.XXXXXX") || return 1
+  if mkdir "$stage/new" && tar -xzf "$TMP/$name" -C "$stage/new" --strip-components 1 2>/dev/null &&
+     py_runs "$stage/new/bin/python3" && printf '%s\n' "$want" > "$stage/new/.pin"; then
+    mkdir "$PY_OWN.installing" || die "Another Python install may still be running. Check $PY_OWN.installing"
+    swap_lock="$PY_OWN.installing"
+    if [ -e "$PY_OWN" ] || [ -L "$PY_OWN" ]; then
+      mv "$PY_OWN" "$stage/previous" || die "Could not move $PY_OWN"
+    fi
+    mv "$stage/new" "$PY_OWN" || die "Could not install $PY_OWN"
+    rm -rf "$stage"
+    stage=""
+    rmdir "$swap_lock"
+    swap_lock=""
     say "Python: Switchboard's own, in $PY_OWN"
     return 0
   fi
-  rm -rf "$PY_OWN.new"
+  rm -rf "$stage"
+  stage=""
   say "(Switchboard's own Python does not run on this computer, so this computer's own is used.)"
   return 1
 }

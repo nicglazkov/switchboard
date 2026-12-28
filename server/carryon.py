@@ -110,7 +110,9 @@ class CarryOn:
         """'gone' when its chat went on some other way; a dict of what changes in the item (it runs under a new id now);
         text when it can't start for good; else None."""
         name, chat = it['machine'], it['chat']
-        for k, j in list(self.app.jobs.items()):
+        with self.app.jobs_lock:
+            jobs = list(self.app.jobs.items())
+        for k, j in jobs:
             if k == it.get('job') or j.get('state') != 'done' or not num(j.get('finished')) or j['finished'] < it['created'] \
                     or self.app._chat_of(j.get('kind'), j.get('machine'), j.get('plan')) != (name, chat['sid']):
                 continue
@@ -154,7 +156,9 @@ class CarryOn:
         if why:
             return why
         st = self.app.fleet.state.get(name) or {}
-        for k, j in list(self.app.jobs.items()):
+        with self.app.jobs_lock:
+            jobs = list(self.app.jobs.items())
+        for k, j in jobs:
             if k != it.get('job') and self.app._chat_of(j.get('kind'), j.get('machine'), j.get('plan')) == (name, chat['sid']) and \
                     (j.get('state') not in ('done', 'error') or j.get('state') == 'done' and (j.get('finished') or 0) >= (st.get('updated') or 0)):
                 return 'Waiting for what this chat is doing now.'

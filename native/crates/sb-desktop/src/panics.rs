@@ -60,7 +60,15 @@ pub fn image_base() -> Option<usize> {
     let exe = std::fs::read_link("/proc/self/exe").ok()?;
     let exe = exe.to_str()?;
     let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
-    let line = maps.lines().find(|l| l.split_whitespace().nth(5) == Some(exe))?;
+    mapped_base(&maps, exe)
+}
+
+#[cfg(any(test, not(any(target_os = "macos", windows))))]
+fn mapped_base(maps: &str, exe: &str) -> Option<usize> {
+    let line = maps.lines().find(|line| {
+        let mut fields = line.split_whitespace();
+        fields.nth(4).is_some() && fields.eq(exe.split_whitespace())
+    })?;
     usize::from_str_radix(line.split('-').next()?, 16).ok()
 }
 
@@ -110,7 +118,25 @@ fn install_in(dir: Option<PathBuf>) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_build_folder_with_spaces_still_has_a_load_address() {
+        let maps = "abc-def r-xp 00000000 08:01 123   /build folder/app";
+        assert_eq!(super::mapped_base(maps, "/build folder/app"), Some(0xabc));
+        assert_eq!(super::mapped_base(maps, "/build"), None);
+    }
+
+    #[test]
     fn a_panic_leaves_a_note() {
+        // The hook is process-wide, including panics caught by unrelated tests.
+        const CHILD: &str = "SB_PANIC_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = sb_core::quiet::command(std::env::current_exe().unwrap())
+                .arg("panics::tests::a_panic_leaves_a_note")
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
         let dir = crate::testdir::path("sb-panic");
         super::install_in(Some(dir.clone()));
         let r = std::thread::Builder::new().name("t".into()).spawn(|| panic!("boom at the start")).unwrap().join();

@@ -119,10 +119,14 @@ pub fn session_link(url: &str) -> Option<String> {
 pub struct LinkGuard {
     path: PathBuf,
     content: String,
+    addr: SocketAddr,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Drop for LinkGuard {
     fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(100));
         if std::fs::read_to_string(&self.path).ok().as_deref() == Some(self.content.as_str()) {
             let _ = std::fs::remove_file(&self.path);
         }
@@ -164,7 +168,8 @@ pub fn try_forward_link(port_file: &Path, url: &str) -> bool {
 #[cfg_attr(target_os = "macos", allow(dead_code))] // (macOS hands links to the app that runs already)
 pub fn start_link_listener(port_file: PathBuf, tx: Sender<String>) -> Option<LinkGuard> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).ok()?;
-    let port = listener.local_addr().ok()?.port();
+    let addr = listener.local_addr().ok()?;
+    let port = addr.port();
     let token = sb_core::talk::new_id();
     let content = format!("{port} {token}\n");
     if let Some(parent) = port_file.parent() {
@@ -194,11 +199,20 @@ pub fn start_link_listener(port_file: PathBuf, tx: Sender<String>) -> Option<Lin
         let _ = std::fs::remove_file(&tmp);
         return None;
     }
+    let guard = LinkGuard { path: port_file, content, addr, stop: Default::default() };
+    let stop = guard.stop.clone();
     let want = token.clone();
     std::thread::Builder::new()
         .name("sb-link-ipc".into())
         .spawn(move || {
-            for stream in listener.incoming().flatten() {
+            for incoming in listener.incoming() {
+                if stop.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                let Ok(stream) = incoming else {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                };
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                 let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
                 let Ok(mut reply) = stream.try_clone() else {
@@ -224,7 +238,7 @@ pub fn start_link_listener(port_file: PathBuf, tx: Sender<String>) -> Option<Lin
             }
         })
         .ok()?;
-    Some(LinkGuard { path: port_file, content })
+    Some(guard)
 }
 
 #[cfg(test)]
@@ -267,6 +281,7 @@ fn link_listener_forwards_valid_session_links_and_rejects_bad_ones() {
     assert!(rx.try_recv().is_err());
 
     drop(guard);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
     #[cfg(unix)]
     {
         let target = dir.join("other");

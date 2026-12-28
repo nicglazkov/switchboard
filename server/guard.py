@@ -25,14 +25,22 @@ class GuardTimer:
             if key in self.held_set or now - self.pushed.get(key, -1e9) < REPEAT_QUIET:
                 self.held_set.setdefault(key, now)  # held, as the apps show it, but nothing new to push
                 return
-            t = self.timer(self.delay, lambda: self._fire(key, evt))
+            t = None
+            t = self.timer(self.delay, lambda: self._fire(key, evt, t))
             self.pending[key] = t
-        t.start()
+        try:
+            t.start()
+        except BaseException:
+            with self.lock:
+                if self.pending.get(key) is t:
+                    del self.pending[key]
+            raise
 
-    def _fire(self, key, evt):
+    def _fire(self, key, evt, t):
         with self.lock:
-            if self.pending.pop(key, None) is None:
+            if self.pending.get(key) is not t:
                 return
+            del self.pending[key]
             now = self.clock()
             self.pushed[key] = now
             self.held_set[key] = now

@@ -75,7 +75,7 @@ class ModelSwitches:
         self.HttpError = http_error
         self.items = {}  # key ("machine:sid") -> dict
         self.mem = durable.Memory(cfg_dir / 'model_switches.json', self._take)
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.submitting = set()
 
     def _take(self, raw, _status):
@@ -102,6 +102,11 @@ class ModelSwitches:
     def _online(self, machine):
         st = (getattr(self.app.fleet, 'state', None) or {}).get(machine) or {}
         return bool(st.get('online'))
+
+    def _catch_up(self, jid):
+        # The job callback may already have run while this key was reserved.
+        if jid and not self._job_live(jid):
+            self.job_done((getattr(self.app, 'jobs', {}) or {}).get(jid), jid)
 
     def _job_live(self, jid):
         if not jid:
@@ -147,6 +152,7 @@ class ModelSwitches:
             if self.mem.open():
                 self.items[key] = entry
                 self._save()
+                self._catch_up(job)
         return entry
 
     def job_done(self, job, jid=None):
@@ -230,7 +236,7 @@ class ModelSwitches:
         if not from_model and not from_effort:
             return None
         try:
-            r = self.app._other_model(m, sid, entry.get('agent') or 'claude', from_model, from_effort, '', 'idle', None)
+            r = self.app._other_model(m, sid, entry.get('agent') or 'claude', from_model, from_effort, '', 'idle', None, track=False)
             return r.get('job') if isinstance(r, dict) else None
         except Exception:
             return None
@@ -253,6 +259,8 @@ class ModelSwitches:
                 st = entry.get('state')
 
                 if st == 'switching' and not self._job_live(entry.get('job')):
+                    if not row or not self._online(m):
+                        continue
                     # Server restarted or job vanished mid-switch: check if the chat already switched!
                     target_hit = _matches_target(cur_model, cur_effort, entry.get('to_model'), entry.get('to_effort'))
                     if target_hit:
@@ -302,6 +310,8 @@ class ModelSwitches:
                                 else:
                                     to_restore.append((key, entry))
                 elif st == 'restoring' and not self._job_live(entry.get('job')):
+                    if not row or not self._online(m):
+                        continue
                     restored = _matches_target(cur_model, cur_effort, entry.get('from_model'), entry.get('from_effort'))
                     if restored and entry.get('to_effort') and not entry.get('from_effort') and _same_model(entry.get('from_model'), entry.get('to_model')):
                         restored = (cur_effort or '').strip().lower() != (entry.get('to_effort') or '').strip().lower()
@@ -327,9 +337,9 @@ class ModelSwitches:
             jid = self._trigger_restore(entry)
             with self.lock:
                 self.submitting.discard(key)
-                if key not in self.items:
+                if self.items.get(key) != entry:
                     continue
-                cur = dict(entry)  # (the restart itself was written down too, as a switch the other way round)
+                cur = dict(entry)
                 cur['returning'] = True
                 if jid:
                     cur['state'] = 'restoring'
@@ -341,6 +351,7 @@ class ModelSwitches:
                     cur['note'] = f'Could not return to {_model_label(cur.get("from_model"), cur.get("from_effort"))}. Choose Finish switch to try again.'
                 self.items[key] = cur
                 self._save()
+                self._catch_up(jid)
 
     # ---------------------------------------------------------------- Decorate & API
     def decorate(self, snap):
@@ -404,7 +415,7 @@ class ModelSwitches:
             target_model = (entry.get('from_model') if restoring else entry.get('to_model')) or None
             target_effort = (entry.get('from_effort') if restoring else entry.get('to_effort')) or None
             try:
-                r = self.app._other_model(machine, sid, entry.get('agent') or 'claude', target_model, target_effort, '', 'idle', None)
+                r = self.app._other_model(machine, sid, entry.get('agent') or 'claude', target_model, target_effort, '', 'idle', None, track=False)
             except Exception:
                 with self.lock:
                     self.submitting.discard(key)
@@ -412,15 +423,18 @@ class ModelSwitches:
             jid = r.get('job') if isinstance(r, dict) else ''
             with self.lock:
                 self.submitting.discard(key)
-                if jid and self.mem.open() and key in self.items:
+                if jid and self.mem.open() and self.items.get(key) == entry:
                     cur = dict(entry)
                     cur['returning'] = restoring
                     cur['state'] = 'restoring' if restoring else 'switching'
                     cur['job'] = jid or ''
                     self.items[key] = cur
                     self._save()
+                    self._catch_up(jid)
             if hasattr(self.app, 'bump'):
                 self.app.bump()
-            return dict(r, ok=True) if isinstance(r, dict) else {'ok': True}
+            if isinstance(r, dict):
+                return r if 'ok' in r else dict(r, ok=True)
+            return {'ok': True}
 
         raise self.HttpError(400, 'op must be finish or dismiss')

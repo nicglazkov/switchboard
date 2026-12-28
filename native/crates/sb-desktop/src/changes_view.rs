@@ -84,7 +84,7 @@ pub enum ChangesEvent {
 }
 
 pub struct View {
-    app: Entity<AppState>,
+    core: std::sync::Arc<sb_core::Core>,
     line: Entity<Line>,
     pub key: String,
     pub from_job: bool,
@@ -112,8 +112,9 @@ impl View {
     pub fn new(app: Entity<AppState>, line: Entity<Line>, key: String, cx: &mut Context<Self>) -> View {
         let _line = cx.observe(&line, |_, _, cx| cx.notify());
         let list = line.read(cx).list().cloned();
+        let core = app.read(cx).page_core.clone();
         let mut v = View {
-            app,
+            core,
             line,
             key,
             from_job: false,
@@ -158,7 +159,7 @@ impl View {
         }
         self.watch_busy = true;
         cx.notify();
-        let core = self.app.read(cx).core.clone();
+        let core = self.core.clone();
         let key = self.key.clone();
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(async move { core.watch_pull(&body) }).await;
@@ -188,7 +189,7 @@ impl View {
         let Some((m, sid)) = self.ids() else { return };
         self.epoch += 1;
         self.loading = true;
-        let (epoch, scope, core) = (self.epoch, self.scope(), self.app.read(cx).core.clone());
+        let (epoch, scope, core) = (self.epoch, self.scope(), self.core.clone());
         cx.spawn(async move |this, cx| {
             let res = cx.background_executor().spawn(async move { core.changes(&m, &sid, scope) }).await;
             let _ = this.update(cx, |v, cx| v.loaded(epoch, res, cx));
@@ -262,7 +263,7 @@ impl View {
             self.read.retain(|_, r| matches!(r, Read::Going));
         }
         self.read.insert(path.clone(), Read::Going);
-        let (epoch, scope, core) = (self.epoch, self.scope(), self.app.read(cx).core.clone());
+        let (epoch, scope, core) = (self.epoch, self.scope(), self.core.clone());
         cx.spawn(async move |this, cx| {
             let res = cx.background_executor().spawn(async move { core.change_file(&m, &sid, &f, scope) }).await;
             let _ = this.update(cx, |v, cx| v.took(epoch, path, res, cx));
@@ -272,6 +273,10 @@ impl View {
 
     fn took(&mut self, epoch: u64, path: String, res: Result<Diff, CoreError>, cx: &mut Context<Self>) {
         if self.epoch == epoch {
+            if self.read.len() >= KEEP && self.cur.as_ref() != Some(&path) {
+                self.read.remove(&path);
+                return;
+            }
             let r = match res {
                 Ok(d) => Read::Done(Rc::new(Lines::new(d))),
                 Err(e) => Read::Failed(e.to_string()),
@@ -469,6 +474,13 @@ impl View {
                 div().id("watch-events").flex().flex_col().gap(px(6.)).w_full().max_h(px(140.)).overflow_y_scroll();
             for event in &p.watch_events {
                 events = events.child(ui::wrap(format!("{} · {} {}", event.label, event.result, event.preview)));
+                if let Some(url) = event.source.as_deref().and_then(changes::github).map(str::to_string) {
+                    events = events.child(
+                        ui::line_btn(t, SharedString::from(format!("source-{}", event.id)), 32.)
+                            .child("View on GitHub")
+                            .on_click(move |_: &ClickEvent, _, cx| open_link(cx, &url)),
+                    );
+                }
                 if !event.preview.is_empty() {
                     let mut req = body.clone();
                     req["watch_action"] = "fix".into();
@@ -623,7 +635,7 @@ impl View {
                     .gap(px(10.))
                     .text_size(px(13.))
                     .child(ui::wrap(e.clone()).text_color(t.dim))
-                    .child(ui::line_btn(t, "changes-retry", 26.).child("Try again").on_click(cx.listener(
+                    .child(ui::line_btn(t, "changes-retry", 26.).child("Reload changes").on_click(cx.listener(
                         move |v, _: &ClickEvent, _, cx| {
                             v.read.remove(&path);
                             v.pick(path.clone(), cx)
@@ -950,6 +962,22 @@ mod tests {
         assert!(cx.debug_bounds("pull-form").is_none() && cx.debug_bounds("changes-view").is_some());
         cx.simulate_keystrokes("down");
         assert_eq!(cur(&v, cx).as_deref(), Some("b.py"), "the files have the keys again");
+    }
+
+    #[gpui::test]
+    fn late_files_cannot_fill_the_diff_cache(cx: &mut TestAppContext) {
+        let (v, cx) = view(cx);
+        v.update(cx, |v, cx| {
+            v.cur = Some("0".into());
+            for n in 0..KEEP * 2 {
+                v.read.insert(n.to_string(), Read::Going);
+            }
+            for n in 0..KEEP * 2 {
+                v.took(v.epoch, n.to_string(), diff(&n.to_string(), 1), cx);
+            }
+            assert!(v.read.len() <= KEEP);
+            assert!(matches!(v.read.get("0"), Some(Read::Done(_))));
+        });
     }
 
     #[gpui::test]

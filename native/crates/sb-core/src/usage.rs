@@ -270,9 +270,14 @@ pub fn plan_name(account: Option<&ApiAccount>) -> Option<String> {
 pub fn money(m: &ApiMoney) -> Option<String> {
     let minor = m.minor.filter(|x| x.is_finite())?;
     let exp = m.exp.filter(|e| e.is_finite() && (0.0..=4.0).contains(e)).unwrap_or(2.0) as u32;
-    let unit = 10_i64.pow(exp);
-    let total = minor.round() as i64;
-    let (whole, frac) = (total.abs() / unit, total.abs() % unit);
+    let unit = 10_u64.pow(exp);
+    let rounded = minor.round();
+    if !(i64::MIN as f64..-(i64::MIN as f64)).contains(&rounded) {
+        return None;
+    }
+    let total = rounded as i64;
+    let amount = total.unsigned_abs();
+    let (whole, frac) = (amount / unit, amount % unit);
     let digits = whole.to_string();
     let mut grouped = String::new();
     for (i, ch) in digits.chars().enumerate() {
@@ -862,6 +867,9 @@ mod tests {
 
     #[test]
     fn money_is_written_from_minor_units_and_the_currencys_decimals() {
+        assert_eq!(money(&usd(i64::MIN as f64)).as_deref(), Some("-$92,233,720,368,547,758.08"));
+        assert_eq!(money(&usd(-1e100)), None);
+        assert_eq!(money(&usd(1e100)), None);
         assert_eq!(money(&usd(7725.0)).as_deref(), Some("$77.25"));
         assert_eq!(money(&usd(0.0)).as_deref(), Some("$0.00"));
         assert_eq!(money(&usd(123_456_789.0)).as_deref(), Some("$1,234,567.89"));

@@ -6,6 +6,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if not (ROOT / 'server/server.py').is_file():
+    raise unittest.SkipTest('Server source missing')
 sys.path.insert(0, str(ROOT / 'server'))
 import fleet as fleet_mod  # noqa: E402
 import server as server_mod  # noqa: E402
@@ -70,6 +72,44 @@ class DurableOnceTests(unittest.TestCase):
         self._app().once('2' * 32, lambda: {'ok': True}, '/api/message', {'sid': 'first'})
         with self.assertRaises(server_mod.HttpError):
             self._app().once('2' * 32, lambda: self.fail(), '/api/message', {'sid': 'second'})
+
+    def test_start_recovers_the_saved_ticket_from_an_unfinished_reservation(self):
+        from unittest import mock
+        app, body = self._app(), {'machine': 'desk'}
+        receipt = self.state_dir / 'onces.json'
+
+        def start():
+            self.reservation = receipt.read_bytes()
+            with mock.patch.object(app.feat.library, 'plan_tools'), mock.patch.object(server_mod.threading.Thread, 'start'):
+                return app._submit('start', 'desk', {'req': {'verb': 'start'}}, 'New session')
+        ticket = app.once('d' * 32, start, '/api/new', body)
+        receipt.write_bytes(self.reservation)
+        recovered = self._app()
+        self.assertEqual(recovered.once('d' * 32, lambda: self.fail(), '/api/new', body), ticket)
+        self.assertIn((recovered._drive, ticket['job']), recovered._resume)
+        recovered._set(ticket['job'], out=self.now, want='0123456789ab')
+        sent = self._app()
+        sent.need_jobs()
+        self.assertIn((sent._rewatch, ticket['job']), sent._resume)
+        self.assertNotIn((sent._drive, ticket['job']), sent._resume)
+
+        # Even in memory when clock advances before an uncertain failure, reserved matches request_receipt.
+        t = [self.now]
+        app2 = self._app()
+        app2.clock = lambda: t[0]
+
+        def fail_after_submit():
+            with mock.patch.object(app2.feat.library, 'plan_tools'), mock.patch.object(server_mod.threading.Thread, 'start'):
+                app2._submit('start', 'desk', {'req': {'verb': 'start'}}, 'New session')
+            t[0] += 5
+            err = server_mod.HttpError(504, 'uncertain')
+            err.maybe_delivered = True
+            raise err
+
+        with self.assertRaises(server_mod.HttpError):
+            app2.once('e' * 32, fail_after_submit, '/api/new', body)
+        replay = app2.once('e' * 32, lambda: self.fail(), '/api/new', body)
+        self.assertTrue(replay['ok'] and replay['job'])
 
     def test_large_start_reply_keeps_only_the_ticket(self):
         ticket = {'ok': True, 'job': 's-0123456789ab', 'machine': 'server'}

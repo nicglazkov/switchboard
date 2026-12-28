@@ -215,6 +215,9 @@ pub struct ApiItem {
     pub ts: Option<f64>,
     #[serde(default, deserialize_with = "lenient_opt")]
     pub id: Option<String>,
+    /// The originating send, distinct from the transcript item's own id.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub request_id: Option<String>,
     #[serde(default, deserialize_with = "lenient_opt")]
     pub text: Option<String>,
     #[serde(default, deserialize_with = "lenient_opt")]
@@ -488,6 +491,7 @@ pub struct Sending {
     pub state: SendState,
     /// The chat shows the same text since it went out, so it isn't drawn twice. Only its own job settles it.
     pub seen: bool,
+    confirmed: bool,
 }
 
 /// How long a message in doubt may go again under its id. A chat's computer knows an id for a day.
@@ -563,6 +567,7 @@ pub struct Page {
     items: Vec<ApiItem>,
     rows: Vec<(usize, bool)>,
     results: HashMap<String, usize>,
+    item_ids: HashMap<(String, String), usize>,
     last_answers: Option<usize>,
     start: u64,
     end: u64,
@@ -639,10 +644,11 @@ impl Page {
 
     /// What came for `after` (None: the newest). An answer for another place than the page is at now is old: dropped.
     pub fn take(&mut self, asked: Option<u64>, t: ApiTranscript) {
-        if asked != self.after() {
+        if asked != self.after() || (!t.reset && asked.is_some_and(|o| t.end < o)) {
             return;
         }
         let fresh = asked.is_none() || t.reset;
+        let mut rebuild = false;
         let new = if fresh {
             self.start = t.start;
             self.more = t.more;
@@ -651,26 +657,39 @@ impl Page {
             0
         } else {
             let at = self.items.len();
-            self.join(t.items);
+            rebuild = self.join(t.items);
             at
         };
-        self.index(new);
+        self.index(if rebuild { 0 } else { new });
         self.end = t.end;
         if let Some(w) = t.working {
             self.working = w;
         }
         // Its own copy is here, or the chat says it was not sent: the one on its way has done its job. Read from the
         // start, the same words may be an old message's, so that settles nothing.
-        let came = if fresh { &[] } else { &self.items[new..] };
-        for i in came {
+        for i in &self.items[new..] {
+            if !matches!(i.k.as_str(), "user" | "note") {
+                continue;
+            }
             let text = i.text.as_deref().unwrap_or("").trim();
-            let at = match i.k.as_str() {
-                "user" => self.out.iter().position(|s| !s.seen && s.text == text),
-                "note" => self.out.iter().position(|s| !s.seen && text.ends_with(&format!("Not sent: {}", s.text))),
-                _ => None,
-            };
+            let request = i.request_id.as_deref().filter(|id| !id.is_empty());
+            let at = self.out.iter().position(|s| {
+                if let Some(id) = request {
+                    return s.id == id && (i.k == "user" || text.ends_with(&format!("Not sent: {}", s.text)));
+                }
+                !fresh
+                    && !s.seen
+                    && s.state != SendState::Unsure
+                    && match i.k.as_str() {
+                        "user" => s.text == text,
+                        _ => text.ends_with(&format!("Not sent: {}", s.text)),
+                    }
+            });
             match at {
-                Some(at) if self.out[at].state == SendState::Going => self.out[at].seen = true,
+                Some(at) if self.out[at].state == SendState::Going => {
+                    self.out[at].seen = true;
+                    self.out[at].confirmed |= request.is_some();
+                }
                 Some(at) => {
                     self.out.remove(at);
                 }
@@ -692,12 +711,28 @@ impl Page {
         self.more = t.more;
     }
 
-    fn join(&mut self, new: Vec<ApiItem>) {
-        let seen: HashSet<(String, String)> =
-            self.items.iter().rev().take(400).filter_map(|i| Some((i.k.clone(), i.id.clone()?))).collect();
-        self.items.extend(
-            new.into_iter().filter(|i| i.id.as_ref().is_none_or(|id| !seen.contains(&(i.k.clone(), id.clone())))),
-        );
+    fn join(&mut self, new: Vec<ApiItem>) -> bool {
+        let mut rebuild = false;
+        for item in new {
+            if let Some(id) = &item.id {
+                let key = (item.k.clone(), id.clone());
+                if let Some(&at) = self.item_ids.get(&key) {
+                    // A later snapshot can extend the same reply. A delayed
+                    // shorter snapshot must never take those words back.
+                    if item.k == "text" {
+                        let old = self.items[at].text.as_deref().unwrap_or_default();
+                        if item.text.as_deref().is_some_and(|t| t.len() > old.len() && t.starts_with(old)) {
+                            rebuild |= old.trim().is_empty();
+                            self.items[at].text = item.text;
+                        }
+                    }
+                    continue;
+                }
+                self.item_ids.insert(key, self.items.len());
+            }
+            self.items.push(item);
+        }
+        rebuild
     }
 
     /// What is on its way, oldest first.
@@ -716,7 +751,8 @@ impl Page {
         if !self.can_send() || text.is_empty() {
             return None;
         }
-        let s = Sending { id: new_id(), text: text.to_string(), state: SendState::Going, seen: false };
+        let s =
+            Sending { id: new_id(), text: text.to_string(), state: SendState::Going, seen: false, confirmed: false };
         self.out.push(s.clone());
         Some(s)
     }
@@ -724,7 +760,13 @@ impl Page {
     /// One that was in doubt when its page closed is back, still in doubt.
     pub fn hold(&mut self, id: &str, text: &str) {
         if self.out.iter().all(|s| s.id != id) {
-            self.out.push(Sending { id: id.into(), text: text.into(), state: SendState::Unsure, seen: false });
+            self.out.push(Sending {
+                id: id.into(),
+                text: text.into(),
+                state: SendState::Unsure,
+                seen: false,
+                confirmed: false,
+            });
         }
     }
 
@@ -748,11 +790,14 @@ impl Page {
         let at = self.out.iter().position(|s| s.id == id)?;
         match how {
             Outcome::Refused(why) => return Some((self.out.remove(at).text, why)),
-            _ if self.out[at].seen => {
+            _ if self.out[at].confirmed || (self.out[at].seen && matches!(how, Outcome::Done)) => {
                 self.out.remove(at);
             }
             Outcome::Done => self.out[at].state = SendState::Taken,
-            Outcome::Unsure => self.out[at].state = SendState::Unsure,
+            Outcome::Unsure => {
+                self.out[at].seen = false;
+                self.out[at].state = SendState::Unsure;
+            }
         }
         None
     }
@@ -782,10 +827,16 @@ impl Page {
         if start == 0 {
             self.rows.clear();
             self.results.clear();
+            self.item_ids.clear();
             self.last_answers = None;
         }
         for n in start..self.items.len() {
             let i = &mut self.items[n];
+            if start == 0
+                && let Some(id) = &i.id
+            {
+                self.item_ids.insert((i.k.clone(), id.clone()), n);
+            }
             if !i.described {
                 i.describe();
                 i.described = true;
@@ -815,6 +866,12 @@ impl Page {
 
     pub fn row_count(&self) -> usize {
         self.rows.len()
+    }
+
+    /// Transcript item id for row `n`, when present (keeps in-chat find anchored to the right message, #950).
+    pub fn row_item_id(&self, n: usize) -> Option<&str> {
+        let &(item, _) = self.rows.get(n)?;
+        self.items[item].id.as_deref().filter(|id| !id.is_empty())
     }
 
     pub fn rows(&self) -> Vec<Row<'_>> {
@@ -977,6 +1034,32 @@ mod tests {
     }
 
     #[test]
+    fn a_delta_cannot_rewind_or_repeat_an_item() {
+        let mut p = page();
+        let item = said("text", "40.0", "answer");
+        p.take(Some(40), slice(serde_json::json!({"end": 10, "items": [item]})));
+        assert_eq!(p.span(), (0, 40, 1));
+        p.take(Some(40), slice(serde_json::json!({"end": 50, "items": [item, item]})));
+        assert_eq!(p.span(), (0, 50, 2));
+        p.take(Some(50), slice(serde_json::json!({"reset": true, "end": 10, "items": []})));
+        assert_eq!(p.after(), Some(10));
+    }
+
+    #[test]
+    fn uncertainty_needs_the_request_id_even_when_text_arrives_first() {
+        let mut p = page();
+        let s = p.send("yes").unwrap();
+        p.take(Some(40), slice(serde_json::json!({"end":50,"items":[said("user","a","yes")]})));
+        p.sent(&s.id, Outcome::Unsure);
+        assert!(!p.out()[0].seen);
+        for (end, id) in [(60, "other"), (70, s.id.as_str())] {
+            let row = serde_json::json!({"k":"user","text":"yes","request_id":id});
+            p.take(p.after(), slice(serde_json::json!({"end":end,"items":[row]})));
+            assert_eq!(p.can_send(), end == 70);
+        }
+    }
+
+    #[test]
     fn a_terminal_message_cannot_be_replayed_even_after_reopening() {
         let mut p = page();
         let s = p.terminal_send("hello").unwrap();
@@ -987,6 +1070,8 @@ mod tests {
         assert!(reopened.send_again().is_none());
         assert_eq!(reopened.forget().as_deref(), Some("hello"));
         p.take(Some(40), slice(serde_json::json!({"start":40,"end":50,"items":[said("user","1","hello")]})));
+        assert!(!p.can_send(), "another device can send the same words");
+        p.settled_elsewhere(&s.id);
         assert!(p.can_send());
     }
 
@@ -1166,6 +1251,15 @@ mod tests {
         let off = serde_json::json!({"k": "note", "id": "80.0", "what": "error", "code": "agy_answers", "text": "It is off."});
         p.take(Some(80), slice(serde_json::json!({"items": [off], "end": 90})));
         assert!(matches!(p.rows()[2], Row::Note { sign_in: false, answers: true, .. }));
+    }
+
+    #[test]
+    fn growing_reply_keeps_its_row_and_ignores_a_shorter_replay() {
+        let mut p = page();
+        for (end, text) in [(50, "Hi"), (60, "Hi there"), (70, "Hi")] {
+            p.take(p.after(), slice(serde_json::json!({"items": [said("text", "reply", text)], "end": end})));
+        }
+        assert_eq!(p.rows(), [Row::You("hello"), Row::Said("Hi there")]);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Linux verification frames: builds the `shots` variant on the Linux host (SB_LINUX_HOST) and runs it on a private Xvfb display with
 # lavapipe (software Vulkan), so nothing shows on any screen. Frames come back to <out-dir> on this machine.
-#   native/scripts/linux-shots.sh <out-dir> <name>:<SB_SHOT state>:<theme> ...      one frame per argument
+#   native/scripts/linux-shots.sh <out-dir> <name>:<SB_SHOT state>:<theme>[:<width>x<height>] ...      one frame per argument
 #   native/scripts/linux-shots.sh <out-dir> --all [theme]                           full standard desktop state set
 #   SB_DRIVE_FILE=script.txt native/scripts/linux-shots.sh <out-dir> <name>::<theme>  drives the app ($O = frames dir)
 # SB_AS_WINDOWS=1 draws the Windows header; SB_AS_MAC=1 puts the Mac's words on the find, join and setup screens; SB_SHOT_SCROLL=<px> scrolls a Settings page down; SB_SHOT_HIST=<row> picks a History row. SB_SIZE=1280x800 takes the frames at another window size. The app reads SWITCHBOARD_URL, else SB_SHOTS_URL from hosts.sh; point it at a
@@ -33,6 +33,9 @@ if [ "$#" -eq 0 ] || [ "${1:-}" = "--all" ]; then
     "subs-list:subs-list:${THEME}" \
     "switcher:switcher:${THEME}" \
     "quick:quick:${THEME}" \
+    "options:more:${THEME}" \
+    "new-terminal:addterm:${THEME}" \
+    "long-message:msg=@long:${THEME}" \
     "chatpage:chatpage:${THEME}" \
     "job:job:${THEME}" \
     "prep:prep:${THEME}" \
@@ -58,9 +61,11 @@ if [ -n "${SB_DRIVE_FILE:-}" ]; then
   scp -q "$SB_DRIVE_FILE" $H:$REMOTE/drive.txt
   DRIVE=drive.txt
 fi
-ssh -q $H "export PATH=\$HOME/.cargo/bin:\$PATH; cd $REMOTE && cargo build --locked -q --profile shots -p sb-desktop --features shots 2>&1 | grep -E '^error' -A6 | head -40; test -x target/shots/Switchboard"
+ssh -q $H "export PATH=\$HOME/.cargo/bin:\$PATH; cd $REMOTE && cargo build --locked -q --profile shots -p sb-desktop --features shots && test -x target/shots/Switchboard"
 for spec in "$@"; do
-  IFS=: read -r name state theme <<<"$spec"
-  ssh -q $H "cd $REMOTE && ${SB_AS_WINDOWS:+SB_AS_WINDOWS=1} ${SB_AS_MAC:+SB_AS_MAC=1} ${SB_PERF:+SB_PERF=1} ${SB_SHOT_SCROLL:+SB_SHOT_SCROLL=$SB_SHOT_SCROLL} ${SB_SHOT_HIST:+SB_SHOT_HIST=$SB_SHOT_HIST} ${SB_SIZE:+SB_SIZE=$SB_SIZE} bash scripts/remote/linux-shot.sh '$name' '$state' '${theme:-light}' '$URL' '$DRIVE'" || true
+  IFS=: read -r name state theme dimensions <<<"$spec"
+  frame_size=${dimensions:-${SB_SIZE:-1440x900}}
+  [[ "$frame_size" =~ ^[0-9]+x[0-9]+$ ]] || exit 2
+  ssh -q $H "cd $REMOTE && ${SB_AS_WINDOWS:+SB_AS_WINDOWS=1} ${SB_AS_MAC:+SB_AS_MAC=1} ${SB_PERF:+SB_PERF=1} ${SB_SHOT_SCROLL:+SB_SHOT_SCROLL=$SB_SHOT_SCROLL} ${SB_SHOT_HIST:+SB_SHOT_HIST=$SB_SHOT_HIST} SB_SIZE=$frame_size bash scripts/remote/linux-shot.sh '$name' '$state' '${theme:-light}' '$URL' '$DRIVE'" || true
   rsync -a --include='*.png' --include='*.log' --exclude='*' "$H:$REMOTE/frames/$name/" "$OUT/"
 done

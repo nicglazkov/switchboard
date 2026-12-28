@@ -271,7 +271,11 @@ def load(path, default, shape=dict, check=None, keep=False):
             return default, BROKEN
         _mark(path, RECOVERED, kept)
         try:
-            put(path, copy)
+            bak_mode = os.stat(_bak(path)).st_mode & 0o777
+        except OSError:
+            bak_mode = None
+        try:
+            put(path, copy, mode=bak_mode)
         except OSError:
             pass  # still answered from the copy, and the next load tries again
         return d, RECOVERED
@@ -302,23 +306,20 @@ def backup(path, link=False):
         _parse(raw, None, None)
     except (OSError, ValueError):
         return False  # nothing good to keep: the copy from before stays
+    tmp = bak.with_name(f'{bak.name}.{os.getpid()}.{threading.get_ident()}.tmp')
     try:
-        try:
-            os.unlink(bak)
-        except FileNotFoundError:
-            pass
+        _unlink(tmp)
         try:
             if not link:
                 raise OSError('a copy was asked for')
-            os.link(path, bak)
+            os.link(path, tmp)
         except OSError:
-            fd = os.open(bak, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_BINARY', 0), os.stat(path).st_mode & 0o777)
-            with os.fdopen(fd, 'wb') as f:
-                f.write(raw)
-                f.flush()
-                os.fsync(f.fileno())
+            _write(tmp, raw, os.stat(path).st_mode & 0o777)
+        _swap(tmp, bak)
     except OSError:
         return False
+    finally:
+        _unlink(tmp)  # rename between two links to the same inode is a no-op
     return True
 
 
@@ -386,21 +387,26 @@ def put(path, data, tmp=None, mode=None, keep_bak=False, force=False, fresh=Fals
     if not held and (shut(path) or str(path) in getattr(_here, 'shut', ())):
         _note(str(path), False)  # said once: whoever tries again reads again first
         raise _shut_error(path)
+    mark_replaced = False
     if str(path) in _marks and not (held and shut(path)):
         with _lock:
             m = _marks.get(str(path))
             if m and m['status'] == BROKEN and not m['replaced']:
                 if not force:
                     raise Broken(f'{path.name} could not be read and has no good copy, so it is not written over')
-                m['replaced'] = True
-    tmp = Path(tmp) if tmp is not None else path.with_name(f'{path.name}.{os.getpid()}.tmp')
+                mark_replaced = True
+    tmp = Path(tmp) if tmp is not None else path.with_name(f'{path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
     raw = data.encode('utf-8') if isinstance(data, str) else data
     bak, copied = _bak(path), False
     try:
         _write(tmp, raw, mode)
-        old = _owed[str(path)] if str(path) in _owed else _was(bak) if fresh else False
+        with _lock:
+            old = _owed.get(str(path), ...)
+        if old is ...:
+            old = _was(bak) if fresh else False
         if keep_bak and not fresh and backup(path, link=True):
-            _owed.pop(str(path), None)
+            with _lock:
+                _owed.pop(str(path), None)
         if fresh:
             # The copy gets the new contents first. So at every moment one whole file is there, also when the store
             # itself is missing or was put aside, and at the end what was taken out is in neither.
@@ -417,18 +423,28 @@ def put(path, data, tmp=None, mode=None, keep_bak=False, force=False, fresh=Fals
         try:
             _swap(tmp, path)
         except OSError as e:
-            if copied or str(path) in _owed:
+            with _lock:
+                restore = copied or str(path) in _owed
+            if restore:
                 if not _undo(path, old):
-                    _owed[str(path)] = old
+                    with _lock:
+                        _owed[str(path)] = old
                     raise Unsure(f"{path.name} couldn't be saved, and its copy couldn't be put back. After a restart the change may be there or not. Try again in a moment.") from e
-                _owed.pop(str(path), None)
+                with _lock:
+                    _owed.pop(str(path), None)
             raise
-        owed = _owed.pop(str(path), False) is not False
+        with _lock:
+            owed = _owed.pop(str(path), False) is not False
         if (fresh or owed) and not copied:
             _unlink(bak)  # no copy at all, rather than one from before the change
     except BaseException:
         _unlink(tmp)
         raise
+    if mark_replaced:
+        with _lock:
+            m = _marks.get(str(path))
+            if m and m['status'] == BROKEN:
+                m['replaced'] = True
     if held and shut(path):
         with _lock:
             _marks.pop(str(path), None)  # it holds what the memory holds

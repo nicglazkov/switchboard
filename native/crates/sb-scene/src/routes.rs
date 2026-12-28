@@ -45,7 +45,7 @@ impl Route {
                 (dx.hypot(dz), dz.atan2(dx))
             })
             .collect();
-        if sides.is_empty() || sides.iter().any(|s| s.0 < 1e-6) {
+        if sides.is_empty() || sides.iter().any(|s| !s.0.is_finite() || s.0 < 1e-6) {
             return None;
         }
         // How much each corner turns, and how much of its sides it would like to have.
@@ -79,7 +79,7 @@ impl Route {
                 r.put(on(p[i + 1], -k), a.signum() / round, round * a.abs());
             }
         }
-        Some(r)
+        (!r.pieces.is_empty() && r.len.is_finite()).then_some(r)
     }
 
     fn put(&mut self, from: Place, bend: f64, len: f64) {
@@ -170,6 +170,14 @@ pub mod berths {
 mod tests {
     use super::berths::*;
     use super::*;
+
+    #[test]
+    fn invalid_distances_never_make_a_route() {
+        for x in [f64::NAN, f64::INFINITY] {
+            assert!(Route::new(&[[0., 0.], [x, 0.]]).is_none());
+        }
+        assert!(Route::new(&[[-1e308, 0.], [0., 0.], [1e308, 0.]]).is_none());
+    }
 
     #[test]
     fn a_route_has_no_jumps_and_ends_where_it_should() {

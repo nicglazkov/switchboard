@@ -1001,12 +1001,14 @@ pub struct ComputerUpdate {
     pub notes: Option<String>,
     pub restarts: Vec<String>,
     pub chats: usize,
+    pub chats_keep: Option<bool>,
     pub later: bool,
     pub state: String,
 }
 
 #[derive(Deserialize)]
 pub struct PendingList {
+    pub error: Option<String>,
     pub updates: Vec<ComputerUpdate>,
 }
 
@@ -1022,7 +1024,7 @@ impl ComputerUpdate {
         } else if self.state == "running" {
             text.push_str(". Updating");
         } else if self.state == "failed" {
-            text.push_str(". Update failed");
+            text.push_str(". Update failed. Check Server settings before trying again");
         } else if self.kind == "server" {
             text.push_str(". See server settings");
         } else {
@@ -1030,9 +1032,12 @@ impl ComputerUpdate {
         }
         if !self.restarts.is_empty() {
             text.push_str(&format!(". Restarts {}", self.restarts.join(", ")));
+        } else {
+            text.push_str(". Nothing restarts");
         }
         if self.chats > 0 {
-            text.push_str(&format!(". Running chats stay open ({})", self.chats));
+            let status = if self.chats_keep == Some(true) { "Running chats stay open" } else { "Running chats" };
+            text.push_str(&format!(". {status} ({})", self.chats));
         }
         text
     }
@@ -1040,12 +1045,16 @@ impl ComputerUpdate {
 
 #[test]
 fn helper_notice_keeps_the_target_and_names_the_restart() {
-    let item: ComputerUpdate = serde_json::from_str(
+    let mut item: ComputerUpdate = serde_json::from_str(
         r#"{"id":"helper:work","target":"2+3","kind":"helper",
         "label":"Work","want":"2","state":"off","restarts":["link"],"chats":2,"later":false}"#,
     )
     .unwrap();
     let text = item.description();
+    assert!(!text.contains("stay open"));
+    item.chats_keep = Some(true);
+    item.restarts.clear();
+    assert!(item.description().contains("Nothing restarts. Running chats stay open"));
     assert!(text.contains("Work") && text.contains("Offline") && text.contains("link") && text.contains("(2)"));
 }
 

@@ -42,7 +42,15 @@ fetch() {  # $1 = URL, $2 = file
 }
 
 mkdir -p "$OUT" "$CACHE"
-: >"$OUT/SHA256SUMS.new"
+stage=$(mktemp -d "$OUT/.python.XXXXXX")
+part=""
+cleanup() {
+  if [ -n "$part" ]; then rm -f "$part"; fi
+  rm -rf "${stage:?}"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+: >"$stage/SHA256SUMS"
 for kind in $KINDS; do
   want=$(awk -v k="$kind" 'NF == 3 && $1 == k { print $2; exit }' "$PINS")
   asset=$(awk -v k="$kind" 'NF == 3 && $1 == k { print $3; exit }' "$PINS")
@@ -51,19 +59,25 @@ for kind in $KINDS; do
   [ "${#want}" = 64 ] || die "the SHA-256 pinned for $kind is not a SHA-256"
   file="$CACHE/$asset"
   if [ ! -f "$file" ] || [ "$(sha "$file")" != "$want" ]; then
-    rm -f "$file" "$file.part"
+    part=$(mktemp "$CACHE/.python.XXXXXX")
     # (a + in a GitHub release address is written %2B)
-    fetch "$BASE/$RELEASE/$(printf '%s' "$asset" | sed 's/+/%2B/g')" "$file.part" || { rm -f "$file.part"; die "could not download $asset"; }
-    got=$(sha "$file.part")
+    fetch "$BASE/$RELEASE/$(printf '%s' "$asset" | sed 's/+/%2B/g')" "$part" || { rm -f "$part"; die "could not download $asset"; }
+    got=$(sha "$part")
     if [ "$got" != "$want" ]; then
-      rm -f "$file.part"
+      rm -f "$part"
       die "$asset does not match its pinned SHA-256 ($want expected, $got downloaded). It was deleted."
     fi
-    mv "$file.part" "$file"
+    mv -f "$part" "$file"
+    part=""
   fi
-  cp "$file" "$OUT/python-$kind.tar.gz"
-  printf '%s  python-%s.tar.gz\n' "$want" "$kind" >>"$OUT/SHA256SUMS.new"
+  cp "$file" "$stage/python-$kind.tar.gz"
+  chmod 644 "$stage/python-$kind.tar.gz"
+  [ "$(sha "$stage/python-$kind.tar.gz")" = "$want" ] || die "The copy of Python for $kind did not match its checksum."
+  printf '%s  python-%s.tar.gz\n' "$want" "$kind" >>"$stage/SHA256SUMS"
   echo "python-$kind.tar.gz  $(($(wc -c <"$file") / 1024)) KB  CPython $VERSION"
 done
-mv "$OUT/SHA256SUMS.new" "$OUT/SHA256SUMS"
+for kind in $KINDS; do
+  [ ! -f "$stage/python-$kind.tar.gz" ] || mv -f "$stage/python-$kind.tar.gz" "$OUT/python-$kind.tar.gz"
+done
+mv -f "$stage/SHA256SUMS" "$OUT/SHA256SUMS"
 printf '%s %s\n' "$VERSION" "$RELEASE" >"$OUT/VERSION"

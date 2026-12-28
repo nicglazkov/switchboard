@@ -68,11 +68,11 @@ class Refused(Exception):
 
 def own(parts):
     """Whether a path inside one of the two folders (as its parts) is this computer's own, so it is not home state."""
-    top = parts[0]
+    top = parts[0].lower()
     base = top[:-4] if top.endswith('.bak') else top
     if base in OWN_NAMES or base.startswith(OWN_STARTS) or base.endswith(OWN_ENDS):
         return True
-    return any(p.startswith('.') or '.bad-' in p or p.endswith('.tmp') for p in parts)
+    return any(p.startswith('.') or '.bad-' in p.lower() or p.lower().endswith('.tmp') for p in parts)
 
 
 def sha256_of(path):
@@ -157,8 +157,10 @@ def _walk(folder):
     def go(d, parts):
         try:
             names = sorted(os.listdir(d))
-        except OSError:
+        except FileNotFoundError:
             return
+        except OSError as e:
+            raise Refused('unreadable', f'{d} could not be listed ({e}).') from e
         for n in names:
             p, here = d / n, parts + (n,)
             if own(here) or p.is_symlink():
@@ -181,6 +183,19 @@ def _version():
 
 def pack(config, state, out, now=None):
     """Writes the home state in `config` and `state` to the file `out`. {sha256, bytes, files}."""
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=out.parent)
+    os.close(fd)
+    try:
+        info = _pack(config, state, tmp, now, out)
+        os.replace(tmp, out)
+        return info
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def _pack(config, state, out, now, target):
     config, state, out = Path(config), Path(state), Path(out)
     same = config.resolve() == state.resolve()
     files, n = [], 0
@@ -210,6 +225,8 @@ def pack(config, state, out, now=None):
         add(FIRST, json.dumps({'v': FORMAT, 'made': int(now or time.time()), 'version': _version()}).encode())
         for kind, folder in (('config', config),) + ((() if same else (('state', state),))):
             for parts, p in _walk(folder):
+                if p.absolute() in (out.absolute(), target.absolute()):
+                    continue
                 name = kind + '/' + '/'.join(parts)
                 try:
                     with open(p, 'rb') as src:
@@ -400,7 +417,7 @@ def _own(here):
             if isinstance(d, dict):
                 return d
         except FileNotFoundError:
-            return None
+            continue
         except ValueError:
             pass
     return None
@@ -475,7 +492,23 @@ def swap(config, state):
     n = _note(config, state)
     if not n:
         raise Refused('nothing', 'Nothing is staged on this computer.')
-    _not_held(state)
+    lock = hold(state)
+    if not lock:
+        raise Refused('held', 'Stop the Switchboard server before moving home state.')
+    with lock:
+        return _swap_locked(config, state, n)
+
+
+def _move_staged(src, dst):
+    if src.is_dir() and dst.is_dir() and not dst.is_symlink():
+        for child in sorted(src.iterdir()):
+            _move_staged(child, dst / child.name)
+        src.rmdir()
+    else:
+        os.replace(src, dst)
+
+
+def _swap_locked(config, state, n):
     c_dir, s_dir, note = _staging(config, state)
     if not n.get('swapping'):
         for folder in (config, state):
@@ -497,7 +530,7 @@ def swap(config, state):
         for name in sorted(os.listdir(staged)) if staged.is_dir() else []:
             if own((name,)):
                 continue  # (stage refuses these; nothing of this computer's own is ever replaced)
-            os.replace(staged / name, folder / name)
+            _move_staged(staged / name, folder / name)
             moved += 1
         # Whoever asked says next that this computer is home: only with every file there, and on the disk.
         lost = [name for name in sorted(tops.get(key) or []) if not (folder / name).exists()]

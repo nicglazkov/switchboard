@@ -20,6 +20,7 @@ jobs:
     # The private working copy this repository is exported from has its own history; skip it there.
     if: ${{ github.event.repository.name == 'switchboard' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
@@ -31,10 +32,12 @@ jobs:
         run: uv python install 3.9 3.13
       - name: Leak scan (files and history)
         run: uv run --no-project --python 3.13 python scripts/public/leakscan.py --history .
+      # Each test file runs in a process of its own. One that hangs is stopped and named.
       - name: Python tests on 3.9 (oldest supported)
-        run: uv run --no-project --python 3.9 python -m unittest discover -s tests -t .
+        run: uv run --no-project --python 3.9 python scripts/test-python.py
       - name: Python tests on 3.13
-        run: uv run --no-project --python 3.13 python -m unittest discover -s tests -t .
+        if: ${{ !cancelled() }}
+        run: uv run --no-project --python 3.13 python scripts/test-python.py
 
   rust:
     name: Rust on ${{ matrix.os }}
@@ -46,6 +49,7 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
     defaults:
       run:
         working-directory: native

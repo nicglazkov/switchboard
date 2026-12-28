@@ -307,6 +307,27 @@ class SetupTest(RpcBase):
             self.sb._win_codex_accept(listener, None)
         self.assertEqual(sleep.call_args_list, [mock.call(0.25), mock.call(0.25)])
 
+    def test_linux_kind_uses_battery_then_graphical_session(self):
+        sb = self.sb
+        supplies, sessions = self.tmp / 'power', self.tmp / 'sessions'
+        supplies.mkdir()
+        sessions.mkdir()
+        roots = {'/sys/class/power_supply': supplies, '/run/systemd/sessions': sessions}
+        with mock.patch.object(sb, 'IS_WIN', False), mock.patch.object(sb.sys, 'platform', 'linux'), \
+                mock.patch.object(sb, 'paths', return_value={'state': self.tmp}), \
+                mock.patch.object(sb, 'Path', side_effect=roots.__getitem__), \
+                mock.patch.object(sb, '_jdict', return_value={}), mock.patch.object(sb, '_jput'), \
+                mock.patch.dict(os.environ, DISPLAY='', WAYLAND_DISPLAY=''):
+            session = sessions / '1'
+            session.write_text('TYPE=tty')
+            self.assertEqual(sb.device_form(), 'server')
+            session.write_text('TYPE=wayland')
+            self.assertEqual(sb.device_form(), 'desktop')
+            battery = supplies / 'BAT0'
+            battery.mkdir()
+            (battery / 'type').write_text('Battery')
+            self.assertEqual(sb.device_form(), 'laptop')
+
     def test_an_unavailable_device_probe_waits_a_minute(self):
         sb = self.sb
         with mock.patch.object(sb, 'IS_WIN', True), mock.patch.object(sb, '_jdict', return_value={}), \
@@ -812,6 +833,11 @@ class SignInTest(ChatBase):
         for run in (mock.Mock(side_effect=subprocess.TimeoutExpired('agy', 30)), mock.Mock(return_value=mock.Mock(returncode=2))):
             self.sb.agy_check('agy', run=run)
             self.assertEqual(self.state(), ('ok', True))
+
+    def test_cannot_silently_use_the_only_login_for_a_different_account(self):
+        r = self.rpc('start', agent=ME, account='work', folder='proj', prompt='hi')
+        self.assertFalse(r['ok'])
+        self.assertIn('sign-in', r['error'])
 
     def test_no_start_where_it_can_not_work(self):
         go = lambda: self.rpc('start', agent=ME, folder='proj', prompt='hi')

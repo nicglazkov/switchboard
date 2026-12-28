@@ -47,6 +47,9 @@ class TimeMathTest(unittest.TestCase):
         self.assertEqual((loc.year, loc.month, loc.day, loc.hour, loc.minute), (2026, 3, 8, 9, 0))
         self.assertEqual(sun - sat, 23 * 3600)
 
+        client = sch_mod.parse_rule(rule, 'UTC', sat, ValueError)
+        self.assertEqual(sch_mod.next_run(client, sat), sun)
+
     def test_spring_forward_nonexistent_wall_time_runs_at_first_valid_minute(self):
         rule = {'kind': 'daily', 'time': '02:30', 'tz': 'America/Los_Angeles'}
         sat = ts(2026, 3, 7, 2, 30)
@@ -146,12 +149,40 @@ class SchedulesServerTest(unittest.TestCase):
         self.assertEqual(sk['history'][0]['state'], 'skipped')
         self.assertEqual(datetime.fromtimestamp(sk['next_at'], LA).day, 4)
 
+    def test_unconfirmed_launch_keeps_its_place(self):
+        sc = self.create(rule={'kind': 'daily', 'time': '09:00', 'tz': 'America/Los_Angeles'})
+        schedules = self.app.feat.later.schedules
+        saved = next(s for s in schedules.items if s['id'] == sc['id'])
+        for state in ('unclear', 'started'):
+            saved['active_later'] = 'missing'
+            schedules.on_later_done({'id': 'missing', 'state': state, 'schedule': {'id': sc['id']}})
+            self.assertTrue(schedules._is_running(saved))
+
+    def test_saved_start_without_callback_releases_only_when_idle(self):
+        sc = self.create()
+        later = self.app.feat.later
+        saved = next(s for s in later.schedules.items if s['id'] == sc['id'])
+        saved['active_later'] = 'interrupted'
+        later.items.append(dict(id='interrupted', state='started', machine='desk', sid='chat'))
+        machine = self.app.fleet.state['desk']
+        machine.update(online=True, sessions=[dict(sid='chat', status='busy')])
+        self.assertTrue(later.schedules._is_running(saved))
+        machine['sessions'][0]['status'] = 'idle'
+        self.assertFalse(later.schedules._is_running(saved))
+        machine['online'] = False
+        self.assertTrue(later.schedules._is_running(saved))
+
     def test_never_runs_two_at_once(self):
         sc = self.create(rule={'kind': 'daily', 'time': '09:00', 'tz': 'America/Los_Angeles'})
         self.now[0] = ts(2026, 6, 1, 9, 0)
         self.app.feat.later.tick()
         sc = self.wait_started(sc['id'], count=1)
         sid = sc['history'][0]['sid']
+        self.f.row = None
+        self.app.fleet.poll()
+        with self.assertRaises(server.HttpError) as missing:
+            self.app.post('/api/schedules', {'op': 'run', 'id': sc['id']})
+        self.assertEqual(missing.exception.code, 409)
         # Mark that chat as still busy on desk.
         self.f.row = {'_m': 'desk', 'sid': sid, 'title': 'Check build health.', 'kind': 'background', 'status': 'busy',
                       'active': self.now[0], 'mtime': self.now[0], 'ctx': 5000}
@@ -161,7 +192,7 @@ class SchedulesServerTest(unittest.TestCase):
         self.app.feat.later.tick()
         sc = next(s for s in self.app.get('/api/schedules')['schedules'] if s['id'] == sc['id'])
         self.assertEqual(sc['history'][0]['state'], 'skipped')
-        self.assertIn('still going', sc['history'][0]['reason'])
+        self.assertIn('still be going', sc['history'][0]['reason'])
         # Manual run now must also refuse with 409 while still going.
         with self.assertRaises(server.HttpError) as cm:
             self.app.post('/api/schedules', {'op': 'run', 'id': sc['id']})

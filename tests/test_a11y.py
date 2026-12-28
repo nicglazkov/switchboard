@@ -4,14 +4,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DESKTOP = ROOT / 'native' / 'crates' / 'sb-desktop' / 'src'
-AUDITED = (
-    'lanes.rs',
-    'chatpage.rs',
-    'sheet.rs',
-    'settings.rs',
-    'askcard.rs',
-    'settings_shared.rs',
-)
+AUDITED = tuple(sorted(path.relative_to(DESKTOP) for path in DESKTOP.rglob('*.rs')))
 
 
 def _unlabeled_calls(path, pattern):
@@ -32,6 +25,9 @@ class DesktopA11yTest(unittest.TestCase):
     def test_shared_ui_primitives_set_roles_states_and_reduced_motion(self):
         src = (DESKTOP / 'ui.rs').read_text(encoding='utf-8')
         for fn_name, required in (
+            ('pub fn dropdown(', ('aria_expanded(open)', 'aria_label')),
+            ('pub fn focusable(', ('tab_index(0)', 'focus_visible')),
+            ('pub fn focusable_flat(', ('tab_index(0)', 'focus_visible')),
             ('pub fn ghost(', ('Role::Button', 'aria_label')),
             ('pub fn line_btn(', ('Role::Button',)),
             ('pub fn primary_btn(', ('Role::Button',)),
@@ -50,6 +46,18 @@ class DesktopA11yTest(unittest.TestCase):
             for token in required:
                 self.assertIn(token, block, f'{fn_name} in ui.rs must include {token}')
 
+    def test_new_chat_terminal_and_quick_controls(self):
+        for file, start, markers in [
+                ("sheetmore.rs", "let head = ui::focusable", ('.id("nw-more")', '.aria_expanded(open)', '.aria_label(')),
+                ("chrome.rs", "pub fn add_menu(", ('ui::focusable(', '.aria_label(')),
+                ("palette.rs", ' .id(("pal-row", i))', ('Role::ListBoxOption', '.aria_selected(on)', '.aria_label(')),
+                ("sheetquick.rs", '"quick-files"', ('.aria_label("Attach files")',)),
+                ("sheetquick.rs", '"quick-paste"', ('.aria_label("Paste file")',))]:
+            source = (DESKTOP / file).read_text(encoding='utf-8')
+            section = source[source.index(start):][:1200]
+            for marker in markers:
+                self.assertIn(marker, section, file)
+
     def test_every_icon_button_in_core_views_has_aria_label(self):
         bad = []
         for name in AUDITED:
@@ -57,8 +65,37 @@ class DesktopA11yTest(unittest.TestCase):
                 bad.append(f'{name}:{ln}: {snip}')
         self.assertEqual(bad, [], 'Unlabeled ui::icon_btn calls found:\n' + '\n'.join(bad))
 
+    def test_workflow_choices_are_named_focusable_and_expose_state(self):
+        for name, cases in {
+            "sheet": {"nw-rec-": "selected", "fx-": "expanded", "fr-{}": "selected",
+                      "nw-cr-": "", "nw-br-{}": "", "fr-home": "selected"},
+            "lanes": {"sent-{m}": "expanded", "sent-n-": "selected", "sent-f-": "",
+                      "q-hist-": "", "from-{}": "", "flags-{}": "", "q-{}": "selected"},
+            "settings": {"st-season-prev": "selected", "st-m-{}": "", "st-crumb-": "", "st-dir-{i}": ""},
+            "settings_shared": {"sf-copy-": "selected"},
+            "switcher": {"div().id(ID)": "expanded", "sw-add-": "", "ui::focusable(row, t)": "selected"},
+        }.items():
+            src = (DESKTOP / (name + ".rs")).read_text(encoding="utf-8")
+            for key, state in cases.items():
+                with self.subTest(view=name, control=key):
+                    pos = src.index(key if "(" in key else '"' + key)
+                    block = src[pos - 85:pos + 310]
+                    self.assertIn("ui::focusable", block)
+                    self.assertIn(".role(", block)
+                    self.assertIn(".aria_label(", block)
+                    if state:
+                        self.assertIn(".aria_" + state + "(", block)
+
+    def test_each_question_choice_can_be_read_and_reached(self):
+        source = (DESKTOP / "askcard.rs").read_text(encoding="utf-8")
+        choice = source.split('format!("ask-q{qi}', 1)
+        self.assertIn("ui::focusable_flat", choice[0][-60:])
+        for value in ("aria_label", "Role::CheckBox", "aria_toggled", "Role::RadioButton", "aria_selected"):
+            self.assertIn(value, choice[1].split(".on_click", 1)[0])
+        self.assertEqual(_unlabeled_calls(DESKTOP / "askcard.rs", r"\bbtn\(&t,"), [])
+
     def test_update_chip_has_a_button_role_and_live_label(self):
-        chip = (DESKTOP / 'update.rs').read_text().split('.id("update-chip")')[1].split('.on_click')[0]
+        chip = (DESKTOP / 'update.rs').read_text(encoding='utf-8').split('.id("update-chip")')[1].split('.on_click')[0]
         self.assertIn('Role::Button', chip)
         self.assertIn('.aria_label(label.clone())', chip)
 

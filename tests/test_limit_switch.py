@@ -121,7 +121,7 @@ class LimitSwitchTest(unittest.TestCase):
         self.assertEqual(work['five_pct'], 18.0)
         self.assertEqual(work['week_pct'], 32.0)
         self.assertIsNotNone(work['five_reset'])
-        self.assertIn('full transcript', work['cost_note'])
+        self.assertNotIn('full transcript', work['cost_note'])
 
         by_id = {c['id']: c for c in res['candidates']}
         # Metered account exposes credit balance
@@ -167,6 +167,13 @@ class LimitSwitchTest(unittest.TestCase):
             self.ls.post({'op': 'confirm', 'confirmed': True, 'auto': True, 'machine': 'studio', 'sid': self.app.sid, 'agent': 'claude', 'account': 'work'})
         self.assertEqual(ctx.exception.code, 400)
         self.assertEqual(self.app.handover_calls, [])
+
+    def test_no_login_method_on_this_computer(self):
+        self.app.machines[0]['accounts'][1].update(method='none')
+        with self.assertRaises(HttpError):
+            self.ls.post(dict(op='confirm', confirmed=True, machine='studio', sid=self.app.sid,
+                              agent='claude', account='work'), origin='desktop')
+        self.assertFalse(self.app.handover_calls)
 
     def test_confirm_rechecks_permission_and_availability(self):
         body = {'op': 'confirm', 'confirmed': True, 'machine': 'studio', 'sid': self.app.sid,

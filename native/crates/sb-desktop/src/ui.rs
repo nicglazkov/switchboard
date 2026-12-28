@@ -193,7 +193,7 @@ pub fn loading(t: &Theme, id: impl Into<gpui::ElementId>, text: impl Into<Shared
     div()
         .flex()
         .items_center()
-        .gap(px(8.))
+        .gap(px(sb_core::chat_states::GAP))
         .text_size(px(13.))
         .text_color(t.faint)
         .child(spinner(id, 14., t.dim))
@@ -457,7 +457,7 @@ pub fn ghost(t: &Theme, id: impl Into<gpui::ElementId>, label: Option<&str>, ic:
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
         .active(move |s| s.bg(press))
-        .when_some(ic, |d, i| d.child(icon(i, 13., t.dim)))
+        .when_some(ic, |d, i| d.aria_label(i.replace('-', " ")).child(icon(i, 13., t.dim)))
         .when_some(label, |d, l| d.aria_label(l.to_string()).child(SharedString::from(l.to_string())))
 }
 
@@ -491,7 +491,7 @@ pub fn primary_btn(t: &Theme, id: impl Into<gpui::ElementId>, h: f32) -> gpui::S
         .flex_none()
         .h(px(h))
         .px(px(12.))
-        .gap(px(8.))
+        .gap(px(sb_core::chat_states::GAP))
         .flex()
         .items_center()
         .rounded(px(R_CTRL))
@@ -947,15 +947,22 @@ pub fn setup_card(
                 .flex()
                 .flex_col()
                 .gap(px(3.))
-                .child(wrap(title.into()).text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink))
+                .child(
+                    wrap(title.into())
+                        .text_size(px(sb_core::chat_states::BODY))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.ink),
+                )
                 .child(wrap(body.into()).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.dim))
-                .children(action.map(|a| div().mt(px(10.)).flex().flex_wrap().items_center().gap(px(8.)).child(a))),
+                .children(action.map(|a| {
+                    div().mt(px(10.)).flex().flex_wrap().items_center().gap(px(sb_core::chat_states::GAP)).child(a)
+                })),
         )
 }
 
 /// The setup card's button, which goes to where the feature is set up ("Open Settings", "Open Library").
 pub fn setup_btn(t: &Theme, id: impl Into<gpui::ElementId>, label: &str) -> gpui::Stateful<Div> {
-    line_btn(t, id, 30.).px(px(12.)).text_size(px(12.5)).child(label.to_string())
+    line_btn(t, id, 30.).aria_label(label.to_string()).px(px(12.)).text_size(px(12.5)).child(label.to_string())
 }
 
 /// The compact form of the setup card, for a line inside a sheet: a note and the button that sets it up.
@@ -969,7 +976,7 @@ pub fn setup_note(t: &Theme, ic: &str, text: impl Into<SharedString>, btn: gpui:
         .flex()
         .flex_wrap()
         .items_center()
-        .gap(px(8.))
+        .gap(px(sb_core::chat_states::GAP))
         .child(icon(ic, 13., t.accent))
         .child(
             wrap(text.into()).flex_1().min_w(px(180.)).text_size(px(12.)).line_height(relative(1.4)).text_color(t.ink2),
@@ -1029,6 +1036,7 @@ pub fn dropdown(
     let label: SharedString = label.into();
     line_btn(t, id, 28.)
         .aria_label(label.to_string())
+        .aria_expanded(open)
         .px(px(10.))
         .max_w(px(280.))
         .when(open, |d| d.bg(t.press))
@@ -1289,14 +1297,16 @@ pub fn drop_menu(
         let row = div()
             .id(SharedString::from(format!("{id}-{i}")))
             .role(gpui::Role::Button)
-            .aria_label(name.to_string())
+            .aria_label(if it.off { format!("{name}, unavailable") } else { name.to_string() })
+            .when_some(it.fold, |d, open| d.aria_expanded(open))
+            .when(it.fold.is_none(), |d| d.aria_selected(it.on))
             .flex_none() // a long menu scrolls; its rows keep their height
             .min_h(px(30.))
             .px(px(8.))
             .py(px(5.))
             .flex()
             .items_center()
-            .gap(px(8.))
+            .gap(px(sb_core::chat_states::GAP))
             .rounded(px(R_ITEM))
             .text_size(px(13.))
             .text_color(if it.off {

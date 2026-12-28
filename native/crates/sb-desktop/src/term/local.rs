@@ -21,11 +21,16 @@ use sb_core::term::ws::{Closed, Conn, FromHub, ToHub};
 
 /// What the tab keeps to ask whether a program other than the shell is running.
 pub struct Pty {
+    keys: Arc<Keys>,
     master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
     pid: Option<u32>,
 }
 
 impl Pty {
+    pub(super) fn paste(&self, tx: &smol::channel::Sender<ToHub>, bytes: Vec<u8>) -> bool {
+        self.keys.paste(tx, bytes)
+    }
+
     /// The program a close would cut off, or None while the shell itself is in front.
     pub fn busy(&self) -> Option<String> {
         #[cfg(unix)]
@@ -85,7 +90,8 @@ struct Keys {
 
 #[derive(Default)]
 struct KeysState {
-    waiting: VecDeque<Vec<u8>>,
+    waiting: VecDeque<(Vec<u8>, bool)>,
+    pastes: usize,
     /// A write is under way, and may be stuck.
     writing: bool,
     /// Counts the times everything was called off: a write that began before the last one stops at its next piece.
@@ -99,13 +105,29 @@ impl Keys {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    // Reserve before enqueueing. A blocked write still owns its slot.
+    fn paste(&self, tx: &smol::channel::Sender<ToHub>, bytes: Vec<u8>) -> bool {
+        let mut g = self.lock();
+        if g.over || g.pastes >= super::PASTE_SLOTS || tx.try_send(ToHub::Paste(bytes)).is_err() {
+            return false;
+        }
+        g.pastes += 1;
+        true
+    }
+
     fn push(&self, b: Vec<u8>) {
-        self.lock().waiting.push_back(b);
+        self.enqueue(b, false);
+    }
+
+    fn enqueue(&self, b: Vec<u8>, paste: bool) {
+        self.lock().waiting.push_back((b, paste));
         self.changed.notify_all();
     }
 
     fn call_off(&self) {
         let mut g = self.lock();
+        let cancelled = g.waiting.iter().filter(|(_, paste)| *paste).count();
+        g.pastes = g.pastes.saturating_sub(cancelled);
         g.waiting.clear();
         g.called_off += 1;
     }
@@ -132,13 +154,13 @@ impl Keys {
 
     /// The writer's thread, until `over`. It keeps hold of `to` until then: letting go of a terminal types an end of
     /// input into it, which must not reach a shell that is still there.
-    fn write_to(&self, to: &mut impl Write) {
+    fn write_to(&self, to: &mut impl Write, failed: impl Fn()) {
         let mut g = self.lock();
         loop {
             if g.over {
                 return;
             }
-            let Some(next) = g.waiting.pop_front() else {
+            let Some((next, paste)) = g.waiting.pop_front() else {
                 g = self.changed.wait(g).unwrap_or_else(|e| e.into_inner());
                 continue;
             };
@@ -153,8 +175,17 @@ impl Keys {
                 let ok = to.write_all(piece).and_then(|_| to.flush()).is_ok();
                 g = self.lock();
                 if !ok {
+                    // Never block Close on the tab reading its notifications.
+                    if !g.over && began == g.called_off {
+                        drop(g);
+                        failed();
+                        g = self.lock();
+                    }
                     break;
                 }
+            }
+            if paste {
+                g.pastes = g.pastes.saturating_sub(1);
             }
             g.writing = false;
             self.changed.notify_all();
@@ -315,8 +346,14 @@ pub fn spawn(p: &Profile, cols: u16, rows: u16) -> std::io::Result<(Conn, Pty)> 
     })?;
 
     let keys = Arc::new(Keys::default());
+    let for_tab = keys.clone();
     let k = keys.clone();
-    std::thread::Builder::new().name("local-write".into()).spawn(move || k.write_to(&mut writer))?;
+    let report = out_tx.clone();
+    std::thread::Builder::new().name("local-write".into()).spawn(move || {
+        k.write_to(&mut writer, || {
+            let _ = report.send_blocking(FromHub::InputFailed);
+        });
+    })?;
 
     // What the tab asks for. A close, or the tab dropping its end, ends the shell.
     let (m, k, tell) = (master.clone(), killer.clone(), out_tx.clone());
@@ -329,7 +366,8 @@ pub fn spawn(p: &Profile, cols: u16, rows: u16) -> std::io::Result<(Conn, Pty)> 
                         let _ = tell.send_blocking(FromHub::CutOff);
                     }
                 }
-                ToHub::Input(b) | ToHub::Paste(b) => keys.push(b),
+                ToHub::Input(b) => keys.push(b),
+                ToHub::Paste(b) => keys.enqueue(b, true),
                 ToHub::Resize { cols, rows } => {
                     if let Ok(m) = m.lock() {
                         let _ = m.resize(size(cols, rows));
@@ -354,7 +392,7 @@ pub fn spawn(p: &Profile, cols: u16, rows: u16) -> std::io::Result<(Conn, Pty)> 
         let _ = out_tx.send_blocking(FromHub::Closed(Closed::Normal));
     })?;
 
-    Ok((Conn { tx: in_tx, rx: out_rx }, Pty { master, pid }))
+    Ok((Conn { tx: in_tx, rx: out_rx }, Pty { master, pid, keys: for_tab }))
 }
 
 /// portable-pty returns anyhow errors; this keeps anyhow out of our own dependency list.
@@ -460,6 +498,35 @@ mod tests {
     }
 
     #[test]
+    fn local_pastes_are_bounded_before_the_writer_and_released_on_cancel() {
+        let keys = Keys::default();
+        let (tx, rx) = smol::channel::unbounded();
+        for _ in 0..super::super::PASTE_SLOTS {
+            assert!(keys.paste(&tx, vec![1]));
+        }
+        assert!(!keys.paste(&tx, vec![2]));
+        while let Ok(ToHub::Paste(bytes)) = rx.try_recv() {
+            keys.enqueue(bytes, true);
+        }
+        keys.call_off();
+        assert!(keys.paste(&tx, vec![3]));
+    }
+
+    #[test]
+    fn a_short_write_reports_the_unsent_tail_without_retrying() {
+        let keys = Keys::default();
+        keys.push(b"abc".to_vec());
+        let mut buf = [0; 2];
+        let warned = std::cell::Cell::new(false);
+        keys.write_to(&mut &mut buf[..], || {
+            warned.set(true);
+            keys.over();
+        });
+        assert!(warned.get());
+        assert_eq!(&buf, b"ab");
+    }
+
+    #[test]
     fn what_is_called_off_stops_at_the_next_piece() {
         struct Slow<'a>(&'a Keys, Vec<u8>);
         impl Write for Slow<'_> {
@@ -481,7 +548,7 @@ mod tests {
         keys.push(vec![b'a'; 10 * PIECE]);
         keys.push(b"after".to_vec());
         let mut to = Slow(&keys, Vec::new());
-        keys.write_to(&mut to);
+        keys.write_to(&mut to, || panic!("unexpected write failure"));
         assert_eq!(to.1.len(), 2 * PIECE + 4);
         assert!(to.1.ends_with(b"next"));
     }

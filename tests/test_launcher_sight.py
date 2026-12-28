@@ -220,6 +220,31 @@ class DaemonTest(SightBase):
             self.assertEqual(self.sb.launcher_daemon(me=me, sleep=sleep), 0)
         return slept
 
+    def test_pending_question_keeps_the_same_launcher_until_clear(self):
+        asks = self.q().parent / 'test-asks'
+        asks.mkdir()
+        question = asks / '012345abcdef.json'
+        question.write_text('{}')
+        clock = [0.]
+        beats = []
+
+        def drain():
+            beats.append(self.sb._jget(self.q() / '.launcher')['pid'])
+            clock[0] += self.sb.LAUNCHER_IDLE_S + 1
+            if len(beats) == 3:
+                question.unlink()
+
+        with mock.patch.object(self.sb, '_asks_dir', return_value=asks), \
+                mock.patch.object(self.sb.time, 'monotonic', lambda: clock[0]):
+            self.daemon(drain, ticks=5)
+        self.assertEqual(beats, [os.getpid()] * 3)
+
+    def test_without_an_idle_restart_do_not_retire_the_launcher(self):
+        original = self.sb.launcher_daemon
+        with mock.patch.object(self.sb, 'launcher_daemon',
+                               side_effect=lambda **kw: original(idle_s=0, **kw)):
+            self.assertEqual(len(self.daemon(lambda: None, ticks=4)), 4)
+
     def test_it_leaves_at_once_after_handing_a_job_back(self):
         jid = self.job({'verb': 'start', 'folder': 'proj', 'prompt': 'hello'})
         self.dark.add(self.proj)

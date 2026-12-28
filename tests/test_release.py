@@ -182,6 +182,8 @@ class ReleaseTest(unittest.TestCase):
         self.put('native/scripts/public_review.py', "import sys\nassert len(sys.argv) == 4\n")
         for name, text in STUBS.items():
             self.put(name, 'set -eu\n' + text + '\n')
+        self.put('native/scripts/limits.json', (ROOT / 'native/scripts/limits.json').read_text(encoding='utf-8'))
+        self.put('scripts/check-budgets.py', "import sys\nassert sys.argv[1] == '--release' and sys.argv[2].isdigit()\n")
         self.put('scripts/changelog.py', CHANGELOG_PY)
         self.put('scripts/public/leakscan.py', '')
         self.put('scripts/public/export.py', EXPORT_PY)
@@ -886,6 +888,16 @@ class PackageGrowthTest(unittest.TestCase):
         members = [tarfile.TarInfo('kit/' + name) for name in ('native/dist/node', 'native/src', 'python/a.tgz')]
         for member in members:
             member.size = 42
+        import io
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode='w') as archive:
+            for member in members:
+                archive.addfile(member, io.BytesIO(b'a' * 42))
+        data.seek(0)
+        with tarfile.open(fileobj=data) as archive:
+            compressed = mod.compressed_groups(archive)
+        self.assertEqual(set(compressed), {'native/dist', 'native', 'python'})
+        self.assertTrue(all(0 < size < 42 for size in compressed.values()))
         self.assertEqual(mod.kit_sizes(members), {'native/dist': 42, 'native': 42, 'python': 42})
         with tempfile.TemporaryDirectory() as work:
             expected = []

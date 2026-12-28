@@ -163,7 +163,10 @@ class PackTest(Base):
         e.mkdir()
         homestate.stage(e, e, out)
         homestate.swap(e, e)
-        self.assertEqual(sorted(p.name for p in e.iterdir()), ['paired.json', 'server.json'])
+        # Swap takes a local lock. Unlinking its inode could allow two holders.
+        self.assertEqual(sorted(p.name for p in e.iterdir()), ['paired.json', 'server.json', 'server.lock'])
+        self.assertFalse(homestate.held(e))
+        self.assertEqual(homestate.pack(e, e, out)['files'], 2)
 
     def test_links_are_not_followed(self):
         c, s = self.home()
@@ -267,6 +270,8 @@ class RefuseTest(Base):
             [('config/node.json', b'{}', R, '')],
             [('config/device.key', b'K' * 32, R, '')],
             [('config/device.key.bak', b'K' * 32, R, '')],
+            [('state/server.lock', b'source', R, '')],
+            [('config/SERVER.LOCK.bak', b'source', R, '')],
             [('state/app/server/server.py', b'x', R, '')],
             [('state/.home-staging/x', b'x', R, '')],
             [('state/link', b'', S, '/etc/passwd')],
@@ -328,6 +333,9 @@ class RefuseTest(Base):
         homestate.swap(c2, s2)
         want = {k.split('/', 1)[1]: v for k, v in self.archive_files(out).items() if k.startswith('state/')}
         got = {k: v for k, v in tree(s2).items() if not k.startswith('.home-before')}
+        self.assertNotIn('server.lock', want)
+        self.assertEqual(got.pop('server.lock'), b'')  # local swap lock only
+        self.assertFalse(homestate.held(s2))
         self.assertEqual(got, want)
         self.assertEqual((s2 / '.home-before' / 'threads.json').read_text(), '{"old": true}')
 

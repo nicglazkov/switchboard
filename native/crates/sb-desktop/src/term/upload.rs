@@ -73,11 +73,23 @@ pub(crate) fn read_file(p: &Path) -> Result<Vec<u8>, String> {
     }
     match std::fs::metadata(p) {
         Ok(m) if m.len() > MAX => Err(format!("This file is {}. Choose a file no larger than 20 MB.", mb(m.len()))),
-        Ok(_) => std::fs::read(p).map_err(|e| {
-            format!("Couldn't read the file. {e} Check that it exists and you have permission to open it.")
-        }),
+        Ok(m) if !m.is_file() => Err("Choose a regular file to attach.".into()),
+        Ok(_) => {
+            let file = std::fs::File::open(p).map_err(|e| format!("Couldn't read the file. {e}"))?;
+            read_limited(file, MAX)
+        }
         Err(e) => Err(format!("Couldn't read the file. {e} Check that it exists and you have permission to open it.")),
     }
+}
+
+fn read_limited(reader: impl std::io::Read, limit: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    reader.take(limit + 1).read_to_end(&mut bytes).map_err(|e| format!("Couldn't read the file. {e}"))?;
+    if bytes.len() as u64 > limit {
+        return Err("The file grew while it was being read. Choose a file no larger than 20 MB.".into());
+    }
+    Ok(bytes)
 }
 
 /// The line under a sent file's name.
@@ -232,7 +244,7 @@ impl TermTab {
     }
 
     /// A card over the terminal, in place of an earlier one with this title.
-    fn note(&mut self, title: &str, why: &str, cx: &mut Context<Self>) {
+    pub(super) fn note(&mut self, title: &str, why: &str, cx: &mut Context<Self>) {
         self.uploads.retain(|u| !matches!(&u.state, UpState::Note(t, _) if t == title));
         self.up_fail(String::new(), String::new(), cx);
         if let Some(u) = self.uploads.last_mut() {
@@ -269,7 +281,8 @@ impl TermTab {
     }
 
     fn upload_target(&self, machine: &str, target: Option<&str>, cx: &gpui::App) -> bool {
-        self.machine == machine
+        self.same_home(cx)
+            && self.machine == machine
             && self.key.as_deref() == target
             && self.chat(cx).is_none_or(|s| Some(s.key.as_str()) == target)
     }
@@ -294,6 +307,9 @@ impl TermTab {
 
     /// Sends one file to the chat's machine, then pastes its path there into the chat.
     pub fn send_bytes(&mut self, name: String, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        if !self.same_home(cx) {
+            return self.up_fail(name, "The home changed. Reopen the chat and attach the file again.".into(), cx);
+        }
         if bytes.is_empty() {
             return self.up_fail(name, "This file is empty. Choose a file with content.".into(), cx);
         }
@@ -307,7 +323,8 @@ impl TermTab {
             sent: sent.clone(),
             state: UpState::Sending,
         });
-        let core = self.app.read(cx).core.clone();
+        let app = self.app.read(cx);
+        let core = app.page_core.clone();
         let machine = self.machine.clone();
         let target = (machine.clone(), self.key.clone());
         // Redraw while it goes, so the bar moves.
@@ -381,16 +398,14 @@ impl TermTab {
     ) {
         // a tab that let go of its connection while off screen gets it back first (a chat stopped meanwhile is
         // then resumed by the loop below, as for any tab the list still had as running)
+        if !self.same_home(cx) || self.waits_behind() || self.replies != 0 {
+            cx.defer(move |cx| done(false, cx));
+            return;
+        }
+        let key = self.key.clone();
         self.unpark(cx);
         let was_live = self.ready();
         self.replies += 1;
-        if self.ahead.has_paste() {
-            self.not_pasted_note(
-                "Your reply took the place of the paste. Check the terminal before pasting again.",
-                cx,
-            );
-        }
-        self.ahead.clear();
         self.settling = None;
         cx.spawn(async move |this, cx| {
             let went_in = async {
@@ -398,6 +413,9 @@ impl TermTab {
                     let (mut ticks, mut resumed) = (0, false);
                     loop {
                         let step = this.update(cx, |t, cx| {
+                            if t.key != key || !t.same_home(cx) {
+                                return ReplyStep::GiveUp;
+                            }
                             let step = reply_step(&t.phase, t.reconnect.is_some(), resumed, ticks);
                             if step == ReplyStep::Resume {
                                 t.start_way(sb_core::asleep::Way::Whole, cx);
@@ -415,19 +433,32 @@ impl TermTab {
                     }
                     cx.background_executor().timer(Duration::from_millis(1200)).await;
                 }
-                let ok = this.update(cx, |t, cx| {
-                    if t.phase != Phase::Open {
-                        return false;
+                let valid = |t: &TermTab, cx: &gpui::App| {
+                    t.phase == Phase::Open
+                        && t.key == key
+                        && t.same_home(cx)
+                        && t.chat(cx).is_none_or(|s| s.requests.is_empty() && s.status.as_deref() != Some("waiting"))
+                };
+                let Ok(Some(epoch)) = this.update(cx, |t, cx| {
+                    if !valid(t, cx) {
+                        return None;
                     }
                     let bracketed = t.term.mode().contains(TermMode::BRACKETED_PASTE);
-                    t.typed(keys::paste(&text, bracketed), cx);
-                    true
-                });
-                if !matches!(ok, Ok(true)) {
+                    t.typing(cx);
+                    t.conn.as_ref()?.try_send(sb_core::term::ws::ToHub::Input(keys::paste(&text, bracketed))).ok()?;
+                    Some(t.epoch)
+                }) else {
                     return false;
-                }
+                };
                 cx.background_executor().timer(Duration::from_millis(160)).await;
-                this.update(cx, |t, cx| t.typed(b"\r".to_vec(), cx)).is_ok()
+                this.update(cx, |t, cx| {
+                    if t.epoch != epoch || !valid(t, cx) {
+                        return false;
+                    }
+                    t.typing(cx);
+                    t.conn.as_ref().is_some_and(|tx| tx.try_send(sb_core::term::ws::ToHub::Input(vec![b'\r'])).is_ok())
+                })
+                .unwrap_or(false)
             }
             .await;
             let _ = this.update(cx, |t, _| t.replies = t.replies.saturating_sub(1));
@@ -559,6 +590,7 @@ impl TermTab {
                     }))
                     .child(
                         ui::icon_btn(t, SharedString::from(format!("up-x-{id}")), "x", 24.)
+                            .aria_label("Close file transfer")
                             .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| this.close_card(id, cx))),
                     )
                     .children(frac.map(|f| div().absolute().left_0().bottom_0().h(px(2.)).w(relative(f)).bg(t.run))),
@@ -619,6 +651,13 @@ mod quote_tests {
             done_line("/tmp/a.png", false),
             "The file arrived, but the terminal wasn't ready. Paste this path when it reconnects. /tmp/a.png"
         );
+    }
+
+    #[test]
+    fn a_growing_file_stops_at_the_limit() {
+        let mut source = &b"123456789"[..];
+        assert!(super::read_limited(&mut source, 3).is_err());
+        assert_eq!(source, b"56789");
     }
 
     #[test]

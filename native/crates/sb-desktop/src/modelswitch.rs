@@ -1451,13 +1451,7 @@ impl ModelSwitch {
             }
         }
         if !now.is_acp() {
-            let cost = if let Some(line) = s.cost_line(AppState::now()) {
-                line
-            } else if s.ctx > 0 {
-                format!("Restarting may reread about {} tokens.", s.ctx)
-            } else {
-                "Restarting may reread the chat. Token count unknown.".to_string()
-            };
+            let cost = reread_cost(s.cost_line(AppState::now()), s.ctx);
             rows.push(ui::wrap(cost).px(px(8.)).text_size(px(12.)).text_color(t.dim).into_any_element());
         }
         for g in groups {
@@ -3175,4 +3169,21 @@ mod tests {
         })
         .unwrap();
     }
+}
+
+fn reread_cost(estimate: Option<String>, tokens: u64) -> String {
+    estimate.unwrap_or_else(|| {
+        if tokens > 0 {
+            format!("Restarting may reread about {tokens} tokens.")
+        } else {
+            "Restarting may reread the chat. Token count unknown.".to_string()
+        }
+    })
+}
+
+#[test]
+fn reread_estimate_comes_before_the_token_fallback() {
+    assert_eq!(reread_cost(Some("About $1".into()), 42), "About $1");
+    assert!(reread_cost(None, 42).contains("42 tokens"));
+    assert!(reread_cost(None, 0).contains("unknown"));
 }

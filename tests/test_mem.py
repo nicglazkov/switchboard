@@ -13,7 +13,9 @@ class EndTreeOnWindowsTest(unittest.TestCase):
     """What kill_tree ends there, on a made-up list of processes. Windows leaves a dead parent's number on its children and
     gives that number to someone else."""
     def setUp(self):
-        self.sb = fresh_sb(tempfile.mkdtemp())
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.sb = fresh_sb(home.name)
         self.table = {400: (1, 'git.exe'), 404: (400, 'git.exe'), 408: (404, 'git-remote.exe'),
                       500: (400, 'editor.exe'), 504: (500, 'shell.exe')}  # the editor's parent was an earlier 400
         self.made = {400: 100.0, 404: 100.5, 408: 101.0, 500: 7.0, 504: 200.0}
@@ -65,7 +67,9 @@ class EndTreeOnWindowsTest(unittest.TestCase):
 
 class OrphanRulesTest(unittest.TestCase):
     def setUp(self):
-        self.sb = fresh_sb(tempfile.mkdtemp())
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.sb = fresh_sb(home.name)
         self.sb.IS_WIN = False
 
     def test_etime(self):
@@ -278,7 +282,9 @@ class OrphanRulesTest(unittest.TestCase):
 @unittest.skipIf(sys.platform == 'win32', 'process groups')
 class RealProcessTest(unittest.TestCase):
     def setUp(self):
-        self.sb = fresh_sb(tempfile.mkdtemp())
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.sb = fresh_sb(home.name)
 
     def _alive(self, pid):
         try:
@@ -290,17 +296,19 @@ class RealProcessTest(unittest.TestCase):
 
     def test_timeout_ends_grandchildren(self):
         tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
         pidf = tmp / 'grandchild'
         with self.assertRaises(subprocess.TimeoutExpired):
-            self.sb.run_tree(['sh', '-c', f'sleep 60 & echo $! > {pidf}; wait'], '', 1)
+            self.sb.run_tree(['sh', '-c', 'sleep 60 & echo $! > "$1"; wait', 'test', str(pidf)], '', 1)
         gpid = int(pidf.read_text())
         until(lambda: not self._alive(gpid), 'a claude -p timeout ends its children too')
 
     def test_run_to_file_timeout_ends_grandchildren(self):
         tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
         pidf = tmp / 'grandchild'
         with self.assertRaises(RuntimeError):
-            self.sb._run_to_file(['sh', '-c', f'sleep 60 & echo $! > {pidf}; wait'], 1)
+            self.sb._run_to_file(['sh', '-c', 'sleep 60 & echo $! > "$1"; wait', 'test', str(pidf)], 1)
         until(lambda: not self._alive(int(pidf.read_text())), 'its children end too')
 
     @unittest.skipUnless(sys.platform.startswith('linux'), 'the user service of Linux')
@@ -405,19 +413,22 @@ class RealProcessTest(unittest.TestCase):
             d.mkdir()
         me = tmp / 'sb.py'
         me.write_text('# stub\n')
-        calls = []
+        calls, clock = [], [10.0]
+        def advance(delay):
+            clock[0] += delay
         def drain():
             calls.append(True)
             if len(calls) == 1:
-                time.sleep(0.06)
-                self.sb._last_launch = time.monotonic()
+                advance(0.06)
+                self.sb._last_launch = clock[0]
             return 0
         with mock.patch.object(self.sb, 'paths_q', lambda: {'queue': q}), \
                 mock.patch.object(self.sb, '_asks_dir', lambda: asks), \
                 mock.patch.object(self.sb, 'paths', lambda: {'state': state, 'log': tmp / 'sb.log'}), \
                 mock.patch.object(self.sb, 'sweep_tmp', lambda: None), \
                 mock.patch.object(self.sb, 'launch_queue', drain):
-            rc = self.sb.launcher_daemon(me=me, sleep=lambda _: time.sleep(0.01), idle_s=0.05)
+            with mock.patch.object(self.sb.time, 'monotonic', lambda: clock[0]):
+                rc = self.sb.launcher_daemon(me=me, sleep=advance, idle_s=0.05)
         self.assertEqual(rc, 0)
         self.assertGreater(len(calls), 1)
         self.assertFalse((q / '.launcher').exists())

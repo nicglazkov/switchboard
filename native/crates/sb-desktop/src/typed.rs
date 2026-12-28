@@ -65,6 +65,30 @@ impl Typed {
         t
     }
 
+    pub fn adopt_legacy(&mut self) {
+        let old: Vec<_> = self.by.keys().filter(|k| !k.contains('\0')).cloned().collect();
+        for key in old {
+            if let Some(text) = self.by.remove(&key) {
+                self.by.entry(format!("\0{key}")).or_insert(text);
+                self.behind = true;
+            }
+        }
+    }
+
+    /// A crash can leave the previous draft beside its already durable outgoing message.
+    pub fn reconcile(&mut self, pending: &[sb_core::talk::Unsent], now: f64) {
+        let mut changed = false;
+        for u in pending {
+            if self.by.get(&u.chat).is_some_and(|t| t.at <= u.at && t.text.trim() == u.text) {
+                self.by.remove(&u.chat);
+                changed = true;
+            }
+        }
+        if changed {
+            self.save(now);
+        }
+    }
+
     pub fn get(&self, chat: &str) -> Option<&str> {
         self.by.get(chat).map(|t| t.text.as_str())
     }
@@ -86,7 +110,11 @@ impl Typed {
     /// `text` is in the terminal. What was written after it since is still to go.
     pub fn taken(&mut self, chat: &str, text: &str, now: f64) {
         if let Some(rest) = self.get(chat).and_then(|t| t.strip_prefix(text)).map(str::to_string) {
+            let in_chat = self.in_chat(chat);
             self.put(chat, &rest, now);
+            if in_chat {
+                self.keep_in_chat(chat);
+            }
         }
     }
 
@@ -159,6 +187,27 @@ mod tests {
 
     fn on_disk() {
         crate::save::wait(Duration::from_secs(20));
+    }
+
+    #[test]
+    fn a_pending_send_supersedes_only_its_original_draft() {
+        let mut t = Typed::default();
+        let u = sb_core::talk::Unsent { chat: "a".into(), text: "yes".into(), at: 2., ..Default::default() };
+        for (text, at, keep) in [(" yes ", 1., false), ("yes", 3., true), ("more", 1., true)] {
+            t.put("a", text, at);
+            t.reconcile(std::slice::from_ref(&u), 4.);
+            assert_eq!(t.get("a"), keep.then_some(text));
+        }
+    }
+
+    #[test]
+    fn late_paste_ack_leaves_new_chat_text_in_chat() {
+        let mut drafts = Typed::default();
+        drafts.put("a", "oldnew", 1.);
+        drafts.keep_in_chat("a");
+        drafts.taken("a", "old", 2.);
+        assert_eq!(drafts.get("a"), Some("new"));
+        assert!(drafts.in_chat("a"));
     }
 
     #[test]

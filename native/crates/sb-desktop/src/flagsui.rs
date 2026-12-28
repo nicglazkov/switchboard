@@ -174,7 +174,38 @@ pub enum Stage {
     Error(String),
 }
 
+fn next_request() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Debug, PartialEq)]
+enum LiveStep {
+    Wait,
+    Attach,
+    Type,
+    Stop,
+}
+
+fn live_step(view: Option<&ApiFlagsView>, ready: bool, opening: Option<i32>, attempt: i32) -> LiveStep {
+    let Some(view) = view.filter(|v| v.running) else { return LiveStep::Stop };
+    match view.status.as_deref() {
+        Some("idle") if ready => LiveStep::Type,
+        _ if attempt >= 299 => LiveStep::Stop,
+        Some("busy" | "waiting") => LiveStep::Wait,
+        Some("idle") => match opening {
+            None => LiveStep::Attach,
+            Some(start) if attempt - start < 50 => LiveStep::Wait,
+            _ => LiveStep::Stop,
+        },
+        _ => LiveStep::Stop,
+    }
+}
+
 pub struct Drawer {
+    _inputs: Vec<gpui::Subscription>,
+    home: String,
     pub key: String,
     pub machine: String,
     pub sid: String,
@@ -194,10 +225,29 @@ pub struct Drawer {
     pub named: Option<sb_core::api::ApiMcp>,
 }
 
+impl Drawer {
+    fn check_home(&mut self, home: String) -> bool {
+        if self.home == home {
+            return true;
+        }
+        self.invalidate();
+        self.stage = Stage::Error("The home computer changed. Reopen chat options.".into());
+        false
+    }
+
+    fn invalidate(&mut self) {
+        self.seq = next_request();
+        self.plan = None;
+        self.plan_err = None;
+        self.stage = Stage::Edit;
+    }
+}
+
 /// The drawer holds changes that were not applied (`was`: what the chat runs with, as the drawer opened with it):
 /// closing it would lose them.
 fn unsaved(stage: &Stage, want: &Want, was: Option<&Want>) -> bool {
-    *stage == Stage::Edit && was.is_some_and(|w| Want { other: want.other.trim().into(), ..want.clone() } != *w)
+    matches!(stage, Stage::Edit | Stage::Confirm | Stage::WaitLive | Stage::Error(_))
+        && was.is_some_and(|w| Want { other: want.other.trim().into(), ..want.clone() } != *w)
 }
 
 /// Esc on the drawer: with changes not applied it only says "Press Esc again", unless it said so within the last
@@ -239,6 +289,8 @@ impl BoardView {
         self.menu = None;
         self.flags_hint = None;
         self.flags = Some(Drawer {
+            _inputs: Vec::new(),
+            home: self.app.read(cx).chat_home(),
             key: key.clone(),
             machine: s.machine.clone(),
             sid: s.sid.clone(),
@@ -249,7 +301,7 @@ impl BoardView {
             plan: None,
             plan_err: None,
             stage: Stage::Load,
-            seq: 0,
+            seq: next_request(),
             adding: false,
             other: None,
             dir: None,
@@ -286,6 +338,9 @@ impl BoardView {
             self.flags_hint = None;
             return cx.notify();
         }
+        if let Some(d) = self.flags.as_mut().filter(|d| d.stage == Stage::WaitLive) {
+            d.stage = Stage::Edit;
+        }
         self.flags_hint = Some(now);
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs_f64(crate::view::CLOSE_AGAIN_SECS)).await;
@@ -302,12 +357,12 @@ impl BoardView {
 
     fn flags_load(&mut self, quiet: bool, cx: &mut Context<Self>) {
         let Some(d) = &self.flags else { return };
-        let (m, sid, key) = (d.machine.clone(), d.sid.clone(), d.key.clone());
+        let (m, sid, seq) = (d.machine.clone(), d.sid.clone(), d.seq);
         let core = self.app.read(cx).core.clone();
         cx.spawn(async move |this, cx| {
             let res = cx.background_executor().spawn(async move { core.flags_view(&m, &sid) }).await;
             let _ = this.update(cx, |v, cx| {
-                let Some(d) = v.flags.as_mut().filter(|d| d.key == key) else { return };
+                let Some(d) = v.flags.as_mut().filter(|d| d.seq == seq) else { return };
                 match res {
                     Ok(view) => {
                         let keep =
@@ -330,8 +385,13 @@ impl BoardView {
 
     /// Asks the server what the wanted set changes (300 ms after typing in Other flags).
     fn flags_replan(&mut self, soon: bool, cx: &mut Context<Self>) {
+        self.flags_hint = None;
         let Some(d) = self.flags.as_mut() else { return };
-        d.seq += 1;
+        if !d.check_home(self.app.read(cx).chat_home()) {
+            cx.notify();
+            return;
+        }
+        d.invalidate();
         let seq = d.seq;
         let (m, sid, want) = (d.machine.clone(), d.sid.clone(), d.want.body());
         let core = self.app.read(cx).core.clone();
@@ -384,68 +444,103 @@ impl BoardView {
         }
     }
 
-    /// Live changes: typed into the chat's open terminal tab (opened first if needed). Mid-reply, they wait.
-    fn flags_apply(&mut self, cx: &mut Context<Self>) {
-        let Some(d) = self.flags.as_ref() else { return };
-        let Some(cmds) = d.plan.as_ref().map(|p| p.cmds.clone()).filter(|c| !c.is_empty()) else { return };
-        let key = d.key.clone();
-        let busy = d.view.as_ref().and_then(|v| v.status.as_deref()) == Some("busy");
-        let (m, sid) = (d.machine.clone(), d.sid.clone());
-        if busy {
-            if let Some(d) = self.flags.as_mut() {
-                d.stage = Stage::WaitLive;
-            }
-            let core = self.app.read(cx).core.clone();
-            cx.spawn(async move |this, cx| {
-                for _ in 0..300 {
-                    cx.background_executor().timer(Duration::from_secs(3)).await;
-                    // Closed, or showing another chat now: these commands are not for it.
-                    if !this.update(cx, |v, _| still_waits(v.flags.as_ref(), &key)).unwrap_or(false) {
-                        return;
-                    }
-                    let (c, m, s) = (core.clone(), m.clone(), sid.clone());
-                    let st = cx.background_executor().spawn(async move { c.flags_view(&m, &s) }).await;
-                    if st.is_ok_and(|v| v.status.as_deref() != Some("busy")) {
-                        break;
-                    }
-                }
-                let _ = this.update(cx, |v, cx| v.flags_type(key, cmds, cx));
-            })
-            .detach();
+    fn flags_restart(&mut self, seq: u64, stage: Stage, cx: &mut Context<Self>) {
+        let Some(d) = self.flags.as_mut().filter(|d| d.seq == seq && d.stage == stage) else { return };
+        if !d.check_home(self.app.read(cx).chat_home()) {
             cx.notify();
             return;
         }
-        self.flags_type(key, cmds, cx);
+        let Some(plan) = &d.plan else { return };
+        let (key, body) = (d.key.clone(), plan.body.clone());
+        d.seq = next_request();
+        self.app.update(cx, |s, cx| s.relaunch(&key, body, None, cx));
     }
 
-    /// Types them into chat `key`'s tab, the chat they were planned for, whichever drawer shows by then.
-    fn flags_type(&mut self, key: String, cmds: Vec<String>, cx: &mut Context<Self>) {
-        let tab = self.tab_for(&key, cx).and_then(|i| self.tabs.get(i)).cloned();
-        match tab {
-            Some(tab) if tab.read(cx).live() => {
-                tab.update(cx, |t, cx| t.type_cmds(cmds.clone(), cx));
-                if let Some(d) = self.flags.as_mut().filter(|d| d.key == key) {
-                    d.stage = Stage::Applied(cmds);
+    /// Live changes: typed into the chat's open terminal tab (opened first if needed). Mid-reply, they wait.
+    fn flags_apply(&mut self, seq: u64, cx: &mut Context<Self>) {
+        let Some(d) = self.flags.as_mut().filter(|d| d.seq == seq && d.stage == Stage::Edit) else { return };
+        if !d.check_home(self.app.read(cx).chat_home()) {
+            cx.notify();
+            return;
+        }
+        let Some(cmds) = d.plan.as_ref().map(|p| p.cmds.clone()).filter(|c| !c.is_empty()) else { return };
+        let (key, m, sid) = (d.key.clone(), d.machine.clone(), d.sid.clone());
+        let core = self.app.read(cx).core.clone();
+        let home = d.home.clone();
+        d.seq = next_request();
+        let seq = d.seq;
+        d.stage = Stage::WaitLive;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let mut opening = None;
+            for attempt in 0..300 {
+                if attempt > 0 {
+                    cx.background_executor().timer(Duration::from_secs(3)).await;
                 }
-                // The agent reads the new state on its next look.
-                cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(Duration::from_secs(6)).await;
-                    let _ = this.update(cx, |v, cx| v.flags_load(false, cx));
-                })
-                .detach();
+                let active = |v: &BoardView| {
+                    still_waits(v.flags.as_ref(), &key) && v.flags.as_ref().is_some_and(|d| d.seq == seq)
+                };
+                if !this.update(cx, |v, _| active(v)).unwrap_or(false) {
+                    return;
+                }
+                let (c, machine, chat) = (core.clone(), m.clone(), sid.clone());
+                let result = cx.background_executor().spawn(async move { c.flags_view(&machine, &chat) }).await;
+                let stop = this.update(cx, |v, cx| {
+                    if !active(v) {
+                        return true;
+                    }
+                    let app = v.app.read(cx);
+                    let same = std::sync::Arc::ptr_eq(&app.core, &core) && app.chat_home() == home;
+                    let view = result.as_ref().ok().filter(|_| same);
+                    let tab = v.tab_for(&key, cx).and_then(|i| v.tabs.get(i)).cloned();
+                    let ready = tab.as_ref().is_some_and(|t| t.read(cx).ready());
+                    // After attaching, check the chat again. Back still cancels until we actually type.
+                    match live_step(view, ready, opening, attempt) {
+                        LiveStep::Type => {
+                            if let Some(tab) = tab {
+                                tab.update(cx, |t, cx| t.type_cmds(cmds.clone(), cx));
+                                v.flags_sent(seq, cmds.clone(), cx);
+                                return true;
+                            }
+                        }
+                        LiveStep::Attach => {
+                            v.open_terminal(key.clone(), false, cx);
+                            opening = Some(attempt);
+                            if v.tab_for(&key, cx).is_some() {
+                                return false;
+                            }
+                        }
+                        LiveStep::Wait if opening.is_none() || tab.is_some() => return false,
+                        _ => {}
+                    }
+                    if let Some(d) = v.flags.as_mut() {
+                        d.stage = Stage::Error("Couldn't confirm the chat was ready. No commands were sent.".into());
+                    }
+                    cx.notify();
+                    true
+                });
+                if stop.unwrap_or(true) {
+                    return;
+                }
             }
-            _ => {
-                // Open the terminal; the commands go in once it is attached.
-                self.open_terminal(key.clone(), false, cx);
-                if let Some(tab) = self.tab_for(&key, cx).and_then(|i| self.tabs.get(i)).cloned() {
-                    tab.update(cx, |t, cx| t.type_when_open(cmds.clone(), cx));
-                }
-                if let Some(d) = self.flags.as_mut().filter(|d| d.key == key) {
-                    d.stage = Stage::Applied(cmds);
-                }
-            }
+        })
+        .detach();
+    }
+
+    fn flags_sent(&mut self, seq: u64, cmds: Vec<String>, cx: &mut Context<Self>) {
+        if let Some(d) = self.flags.as_mut() {
+            d.stage = Stage::Applied(cmds);
         }
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(6)).await;
+            let _ = this.update(cx, |v, cx| {
+                if v.flags.as_ref().is_some_and(|d| d.seq == seq && matches!(d.stage, Stage::Applied(_))) {
+                    v.flags_load(false, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// The drawer, when open: over the board or the terminal, on the right, below the header.
@@ -510,8 +605,7 @@ impl BoardView {
                 this.flags_add_dir(v, cx);
             }
         });
-        self._subs.push(s1);
-        self._subs.push(s2);
+        d._inputs = vec![s1, s2];
         d.other = Some(other);
         d.dir = Some(dir);
     }
@@ -564,8 +658,7 @@ impl BoardView {
             )
             .child(ui::icon_btn(&t, "flags-x", "x", 28.).aria_label("Close flags").on_click(cx.listener(
                 |this, _: &ClickEvent, _, cx| {
-                    this.flags = None;
-                    cx.notify();
+                    this.flags_dismiss(cx);
                 },
             )));
         let Some(v) = d.view.as_ref() else {
@@ -576,7 +669,7 @@ impl BoardView {
                     .flex_col()
                     .gap(px(12.))
                     .child(ui::wrap(e.clone()).text_size(px(13.)).text_color(t.bad))
-                    .child(ui::line_btn(&t, "fl-retry", 30.).child("Try again").on_click(cx.listener(
+                    .child(ui::line_btn(&t, "fl-retry", 30.).child("Reload flags").on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| {
                             if let Some(d) = this.flags.as_mut() {
                                 d.stage = Stage::Load;
@@ -653,6 +746,7 @@ impl BoardView {
                         div().w(px(26.)).into_any_element()
                     } else {
                         ui::icon_btn(&t, SharedString::from(format!("fl-rm-{i}")), if kept { "x" } else { "undo" }, 26.)
+                            .aria_label(format!("{} {}", if kept { "Remove" } else { "Restore" }, x.label))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 let (name, val) = (name.clone(), val.clone());
                                 this.flags_pick(
@@ -1042,6 +1136,7 @@ impl BoardView {
     fn flags_foot(&self, c: &Ctx, d: &Drawer, v: &ApiFlagsView) -> AnyElement {
         let t = c.t;
         let cx = c.cx;
+        let seq = d.seq;
         let plan = d.plan.as_ref();
         let n = plan.map(|p| p.changes.len()).unwrap_or(0);
         // Its own shade, with the drawer's bottom radius (less the 1 px border) so the corners stay round.
@@ -1070,9 +1165,7 @@ impl BoardView {
                     if let Some(v) = &d.view {
                         d.want = Want::of(v);
                     }
-                    d.plan = None;
-                    d.plan_err = None;
-                    d.stage = Stage::Edit;
+                    d.invalidate();
                 }
                 cx.notify();
             }));
@@ -1089,15 +1182,12 @@ impl BoardView {
         let el = match &d.stage {
             Stage::Confirm => {
                 let busy = plan.is_some_and(|p| p.busy);
-                let body = plan.map(|p| p.body.clone()).unwrap_or_default();
-                let key = d.key.clone();
                 foot.child(note("Claude restarts in the same folder with the new flags and picks up where it left off. An open terminal reconnects on its own.".into(), t.ink2))
                     .when(busy, |f| f.child(note("Claude is replying right now. You can wait for it to finish, or relaunch now.".into(), t.cold)))
                     .child(
                         div().flex().justify_end().gap(px(8.)).child(back).child(primary("fl-go", "Relaunch".into()).child(ui::icon("resume", 14., t.on_accent)).on_click(cx.listener(
                             move |this, _: &ClickEvent, _, cx| {
-                                let (k, b) = (key.clone(), body.clone());
-                                this.app.update(cx, |s, cx| s.relaunch(&k, b, None, cx));
+                                this.flags_restart(seq, Stage::Confirm, cx);
                             },
                         ))),
                     )
@@ -1109,7 +1199,7 @@ impl BoardView {
                     t.ink2,
                 ))
                 .child(div().flex().justify_end().child(
-                    ui::line_btn(&t, "fl-done", 34.).px(px(14.)).child("Done").on_click(cx.listener(
+                    ui::line_btn(&t, "fl-done", 34.).px(px(14.)).child("Close").on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| {
                             this.flags = None;
                             cx.notify();
@@ -1146,11 +1236,11 @@ impl BoardView {
                     ))
             }
             Stage::Applied(cmds) => foot.child(note(
-                format!("Typed into the chat: {}. It shows here within a few seconds.", cmds.join(", ")),
+                format!("Sending to the chat: {}. Checking the settings again shortly.", cmds.join(", ")),
                 t.warm,
             )),
             Stage::WaitLive => foot
-                .child(note("Claude is replying. The changes go in once it finishes.".into(), t.ink2))
+                .child(note("Waiting for the chat to be ready.".into(), t.ink2))
                 .child(div().flex().justify_end().child(back)),
             Stage::Error(e) => foot.child(note(e.clone(), t.bad)).child(div().flex().justify_end().child(back)),
             Stage::Load | Stage::Edit if n == 0 => foot.child(
@@ -1197,19 +1287,13 @@ impl BoardView {
                     .when(lives > 0, |d| d.child(count(lives, t.warm, "bolt")))
                     .when(rels > 0, |d| d.child(count(rels, t.cold, "relaunch")));
                 let act = if mine {
-                    primary("fl-relaunch", "Get the command to relaunch it".into()).on_click(cx.listener(
-                        |this, _: &ClickEvent, _, cx| {
-                            if let Some(d) = this.flags.as_ref() {
-                                let (k, b) =
-                                    (d.key.clone(), d.plan.as_ref().map(|p| p.body.clone()).unwrap_or_default());
-                                this.app.update(cx, |s, cx| s.relaunch(&k, b, None, cx));
-                            }
-                        },
-                    ))
+                    primary("fl-relaunch", "Get the command to relaunch it".into()).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| this.flags_restart(seq, Stage::Edit, cx)),
+                    )
                 } else if !p.relaunch && p.running {
                     primary("fl-apply", "Apply live".into())
                         .child(ui::icon("bolt", 14., t.on_accent))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.flags_apply(cx)))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.flags_apply(seq, cx)))
                 } else {
                     primary(
                         "fl-relaunch",
@@ -1330,6 +1414,9 @@ mod tests {
         assert!(!unsaved(&Stage::Edit, &want, Some(&was)), "a space typed in Other flags is no change");
         want.model = Some("opus".into());
         assert!(unsaved(&Stage::Edit, &want, Some(&was)));
+        assert!(unsaved(&Stage::Confirm, &want, Some(&was)));
+        assert!(unsaved(&Stage::WaitLive, &want, Some(&was)));
+        assert!(unsaved(&Stage::Error("Offline".into()), &want, Some(&was)));
         assert!(!unsaved(&Stage::Sent, &want, Some(&was)), "sent: there is nothing left to lose");
         assert!(!unsaved(&Stage::Load, &want, None), "still loading");
         // the first press says so, a second one within two seconds discards
@@ -1351,6 +1438,8 @@ mod tests {
 
     fn drawer(key: &str, stage: Stage) -> Drawer {
         Drawer {
+            _inputs: Vec::new(),
+            home: String::new(),
             key: key.into(),
             machine: "studio".into(),
             sid: "s1".into(),
@@ -1361,12 +1450,45 @@ mod tests {
             plan: None,
             plan_err: None,
             stage,
-            seq: 0,
+            seq: next_request(),
             adding: false,
             other: None,
             dir: None,
             named: None,
         }
+    }
+
+    #[test]
+    fn edits_and_reopens_retire_old_commands() {
+        let mut d = drawer("m:a", Stage::Confirm);
+        let old = d.seq;
+        d.plan = Some(ApiFlagsPlan { cmds: vec!["/model".into()], ..Default::default() });
+        d.invalidate();
+        assert_ne!(d.seq, old);
+        assert_ne!(d.seq, drawer("m:a", Stage::Edit).seq);
+        assert!(d.plan.is_none() && d.stage == Stage::Edit);
+        assert!(d.check_home(String::new()));
+        assert!(!d.check_home("another".into()));
+        assert!(matches!(d.stage, Stage::Error(_)));
+    }
+
+    #[test]
+    fn only_an_idle_chat_with_a_ready_terminal_gets_commands() {
+        let mut view = ApiFlagsView { running: true, ..Default::default() };
+        assert_eq!(live_step(None, true, None, 0), LiveStep::Stop);
+        assert_eq!(live_step(Some(&view), true, None, 0), LiveStep::Stop);
+        for status in ["busy", "waiting"] {
+            view.status = Some(status.into());
+            assert_eq!(live_step(Some(&view), true, None, 0), LiveStep::Wait);
+            assert_eq!(live_step(Some(&view), true, None, 299), LiveStep::Stop);
+        }
+        view.status = Some("idle".into());
+        assert_eq!(live_step(Some(&view), false, None, 0), LiveStep::Attach);
+        assert_eq!(live_step(Some(&view), false, Some(0), 1), LiveStep::Wait);
+        assert_eq!(live_step(Some(&view), false, Some(0), 50), LiveStep::Stop);
+        assert_eq!(live_step(Some(&view), true, Some(0), 1), LiveStep::Type);
+        view.running = false;
+        assert_eq!(live_step(Some(&view), true, None, 0), LiveStep::Stop);
     }
 
     #[test]

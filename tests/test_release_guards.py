@@ -11,6 +11,36 @@ def source(path):
 
 
 class ReleaseInputs(unittest.TestCase):
+    def test_python_staging_is_cleaned_even_when_download_or_copy_fails(self):
+        for system in ('linux', 'mac'):
+            script = (ROOT / f'native/scripts/build-{system}.sh').read_text(encoding='utf-8')
+            trap = script.index("""trap 'rm -rf "${PYTMP:?}"' EXIT""")
+            self.assertLess(script.index('PYTMP=$(mktemp -d)'), trap)
+            self.assertLess(trap, script.index('bash ../scripts/install/fetch-python.sh'))
+            self.assertLess(script.index('rsync -a --delete "$PYTMP/'), script.index('trap - EXIT'))
+
+
+    def test_windows_python_swap_cannot_nest_or_discard_the_old_directory(self):
+        script = source('scripts/install/install-agent.ps1').split('function OwnPython(')[1].split('function PinOf')[0]
+        self.assertIn('[guid]::NewGuid()', script)
+        self.assertNotIn('$OwnPy.old', script)
+        swap = script.index('[IO.Directory]::Move($new, $OwnPy)')
+        self.assertLess(script.index('PyRuns (Join-Path $new'), swap)
+        self.assertLess(swap, script.index('Remove-Item -LiteralPath $previous'))
+        self.assertIn('[IO.Directory]::Move($previous, $OwnPy)', script.split('finally {')[1])
+
+    @unittest.skipUnless((ROOT / 'scripts/agents/release/update-windows.ps1').is_file(),
+                         'private release script is absent from this export')
+    def test_windows_update_uses_the_checked_python_and_verified_copy(self):
+        script = source('scripts/agents/release/update-windows.ps1')
+        check = script.index('runpy.run_path')
+        self.assertLess(script.index(r'LOCALAPPDATA\Switchboard\python\python.exe'), check)
+        self.assertLess(check, script.index('Start-Process'))
+        replace = script.index('[IO.File]::Replace')
+        self.assertLess(script.index('Get-FileHash -LiteralPath $stage'), replace)
+        self.assertLess(replace, script.index('& $py $dest install'))
+        self.assertIn('finally { Remove-Item -LiteralPath $stage', script)
+
     def test_linux_copies_and_checks_the_deb(self):
         release = source('native/scripts/release.py')
         for method in ('do_linux', 'whole'):
@@ -24,10 +54,22 @@ class ReleaseInputs(unittest.TestCase):
         install = script.index('mv -f "$helper"')
         for check in ('runpy.run_path', '"$T/switchboard-node-mac" --version', 'codesign --verify'):
             self.assertLess(script.index(check), install)
-        trap = next(line for line in script.splitlines() if line.startswith('trap '))
-        self.assertIn('rm -rf "$APP.new"', trap)
-        self.assertIn('EXIT', trap)
-        self.assertLess(script.index(trap), script.index('ditto '))
+        self.assertLess(script.index('trap cleanup EXIT'), script.index('ditto '))
+
+    @unittest.skipUnless((ROOT / 'scripts/agents/release/update-mac.sh').is_file(),
+                         'private release script is absent from this export')
+    def test_mac_update_owns_its_stage_and_restores_before_cleanup(self):
+        script = source('scripts/agents/release/update-mac.sh')
+        self.assertLess(script.index('mkdir "$DIR/.switchboard-updating"'), script.index('mv -f "$helper"'))
+        self.assertIn('rmdir "$updating"', script)
+        self.assertIn("trap 'exit 1' HUP INT TERM", script)
+        self.assertLess(script.index('open "$APP"'), script.index('rm -rf "$stage/previous"'))
+        self.assertNotIn('$APP.old', script)
+        self.assertNotIn('$APP.new', script)
+        self.assertIn('mktemp -d "$DIR/', script)
+        self.assertIn('mv "$stage/previous" "$APP"', script)
+        self.assertNotIn('rm -rf "$stage"', script)
+        self.assertLess(script.index('mv "$stage/new" "$APP"'), script.index('rm -rf "$stage/previous"'))
 
     def test_script_text_does_not_depend_on_windows_default_encoding(self):
         for folder in ('native/scripts', 'scripts'):

@@ -28,6 +28,92 @@ class BudgetLogicTest(unittest.TestCase):
     def setUpClass(cls):
         cls.mod = load_budgets_module()
 
+    def test_private_commands_are_never_serialized(self):
+        f = self.mod.sampler
+        self.assertEqual(f.role('python3 "/private folder/sb.py" launcher secret'), 'launcher')
+        self.assertEqual(f.role('"/private folder/Switchboard.exe" secret'), 'desktop')
+        self.assertEqual(f.role('python3 -c "import sb; sys.exit(sb.main(sys.argv))" /tmp/sb.py mcp'), 'tools')
+        self.assertIsNone(f.role('editor "python sb.py launcher"'))
+        rows = [(12, 1, 'desktop', 'private', 2**20, 4, 8, 3), (13, 12, None, 'secret', 1, 1, 1, 1)]
+        first, old = f.sample(rows, {}, {}, 0)
+        now, _ = f.sample(rows, {}, {(12, 'private', 'desktop'): 3}, 10)
+        self.assertEqual(now['desktop']['cpu_pct'], 10)
+        self.assertEqual(now['desktop']['children'], 1)
+        self.assertEqual(now['desktop']['rss_mib'], 1)
+        self.assertIsNone(first['desktop']['cpu_pct'])
+        self.assertNotIn('private', json.dumps(now))
+        self.assertNotIn('secret', json.dumps(now))
+        again, _ = f.sample(rows, {}, {(12, 'different', 'desktop'): 0}, 10)
+        self.assertIsNone(again['desktop']['cpu_pct'])
+
+    def test_cpu_requires_the_same_processes_and_monotonic_counters(self):
+        sample = self.mod.sampler.sample
+        old = {(1, 'born', 'desktop'): 3}
+        for rows in ([], [(1, 0, 'desktop', 'born', 1, 2, 1, 1)]):
+            self.assertIsNone(sample(rows, {}, old, 10)[0]['desktop']['cpu_pct'])
+
+    def test_unknown_limit_cannot_silently_skip_a_check(self):
+        with tempfile.TemporaryDirectory() as d:
+            limits = Path(d) / 'limits.json'
+            limits.write_text('{"helper_rest_cpu_percent": 1}', encoding='utf-8')
+            with self.assertRaises(SystemExit):
+                self.mod.main(['--limits', str(limits)])
+
+    def test_release_requires_complete_current_samples_and_checks_peaks(self):
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            report = dict(system='linux', build=42, measured={k: 0 for k in mod.DEFAULT_LIMITS})
+            budget = folder / 'linux.json'
+            budget.write_text(json.dumps(report))
+            values = dict.fromkeys(mod.sampler.FIELDS, 1)
+            for system in mod.POLICY['systems']:
+                rows = [dict(system=system, build=42, seconds=t, parts={part: values.copy() for part in mod.sampler.PARTS})
+                        for t in (0, 30, 60)]
+                path = folder / (system + '.jsonl')
+                path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+            self.assertEqual(mod.evidence(folder, '42'), [])
+            with self.assertRaises(ValueError):
+                mod.evidence(folder, '43')
+            rows[1]['parts']['desktop']['processes'] = 0.25
+            path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+            with self.assertRaises(ValueError):
+                mod.evidence(folder, '42')
+            rows[1]['parts']['desktop']['processes'] = 1
+            rows[1]['parts']['desktop']['rss_mib'] = 100000
+            path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+            report['measured'].pop('server_start_ms')
+            report['measured']['helper_rest_cpu_pct'] = float('nan')
+            budget.write_text(json.dumps(report))
+            self.assertEqual(len(mod.evidence(folder, '42')), 3)
+            path.unlink()
+            with self.assertRaises(OSError):
+                mod.evidence(folder, '42')
+
+    def test_release_compares_live_peaks(self):
+        from unittest.mock import patch
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / 'previous').mkdir()
+            (root / 'previous/linux.json').write_text('{"build":41}')
+            def sample(folder, build, peaks):
+                peaks['linux desktop rss_mib'] = int(build)
+                return []
+            with patch.object(mod, 'evidence', sample), patch('builtins.print') as out:
+                self.assertEqual(mod.release_check(root, '42'), [])
+                out.assert_called_once_with('linux desktop rss_mib peak grew by 1 since build 41.')
+
+    def test_disk_ignores_links(self):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            (folder / 'file').write_bytes(b'123')
+            try:
+                (folder / 'again').symlink_to(folder, target_is_directory=True)
+            except OSError:
+                pass
+            self.assertEqual(self.mod.sampler.disk(folder), 3)
+
     def test_growth_and_new_resource_limits(self):
         self.assertEqual(self.mod.growth({'a': 12, 'b': 1, 'c': 3}, {'a': 9, 'b': 4}), {'a': 3})
         self.assertEqual(len(self.mod.check_limits({'server_start_ms': 5001, 'server_300_disk_mb': 129})), 2)
@@ -67,6 +153,19 @@ class BudgetLogicTest(unittest.TestCase):
 
 
 class OptimizationEquivalenceTest(unittest.TestCase):
+    def test_age_marking_preserves_shared_input_and_reuses_owned_rows(self):
+        sys.path.insert(0, str(ROOT / 'server'))
+        try:
+            import fleet
+            shared = {'status': 'idle', 'mtime': 1}
+            owned = dict(shared)
+            expected = fleet.mark_age(shared, 2)
+            self.assertNotIn('stale', shared)
+            self.assertIs(fleet.mark_age(owned, 2, owned=True), owned)
+            self.assertEqual(owned, expected)
+        finally:
+            sys.path.pop(0)
+
     def test_threads_decorate_matches_follow_how_with_cached_graph(self):
         sys.path.insert(0, str(ROOT / 'server'))
         import features

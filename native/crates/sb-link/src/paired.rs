@@ -92,6 +92,7 @@ struct PairedFile {
 
 #[derive(Default)]
 struct State {
+    pending_rollback: bool,
     list: Vec<Device>,
     removing: Vec<Removing>,
     gone: Vec<DeviceId>,
@@ -250,6 +251,41 @@ impl Paired {
         self.save(&mut s, next, removing, gone).map(|()| true)
     }
 
+    /// A pairing reply never arrived. Refuse a new identity immediately, even
+    /// if storage is down. A replacement keeps the previous device record.
+    pub fn undo_join(&self, id: &DeviceId, before: Option<Device>) -> io::Result<()> {
+        let mut s = self.state();
+        let Some(i) = s.list.iter().position(|d| d.id == *id) else { return Ok(()) };
+        let added = s.list.remove(i);
+        if let Some(machine) = added.machine
+            && !s.removing.iter().any(|r| r.machine == machine)
+        {
+            s.removing.push(Removing { machine, name: added.name });
+        }
+        if let Some(old) = before.filter(|d| d.id == *id) {
+            s.list.push(old);
+        } else {
+            s.gone.push(*id);
+            if s.gone.len() > GONE_MAX {
+                s.gone.remove(0);
+            }
+        }
+        s.pending_rollback = true;
+        self.flush_rollback(&mut s)
+    }
+
+    pub fn retry_rollback(&self) -> io::Result<()> {
+        self.flush_rollback(&mut self.state())
+    }
+
+    fn flush_rollback(&self, s: &mut State) -> io::Result<()> {
+        if s.pending_rollback {
+            let (list, removing, gone) = (s.list.clone(), s.removing.clone(), s.gone.clone());
+            self.save(s, list, removing, gone)?;
+        }
+        Ok(())
+    }
+
     /// Whether this device was removed, and not paired again since.
     pub fn gone(&self, id: &DeviceId) -> bool {
         self.state().gone.contains(id)
@@ -280,6 +316,7 @@ impl Paired {
         }
         let file = PairedFile { v: VERSION, devices: next, removing, gone };
         self.store.put_json(&file, s.lost)?;
+        s.pending_rollback = false;
         s.lost = false;
         (s.list, s.removing, s.gone) = (file.devices, file.removing, file.gone);
         Ok(())
@@ -390,6 +427,31 @@ mod tests {
         assert!(!again.allows(&DeviceKey::generate().id().0));
         assert_eq!(again.get(&mac.id).unwrap().machine.as_deref(), Some("netbook"));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn failed_pairing_rollback_retries_and_preserves_the_previous_device() {
+        let d = scratch("undo-join");
+        let path = d.join("paired.json");
+        let p = Paired::load(&path);
+        let old = device("old", Kind::Phone);
+        p.add(old.clone()).unwrap();
+        p.add(Device { name: "new".into(), ..old.clone() }).unwrap();
+        p.undo_join(&old.id, Some(old.clone())).unwrap();
+        assert_eq!(p.get(&old.id), Some(old.clone()));
+        let other = device("other", Kind::Computer);
+        p.add(Device { machine: Some("node".into()), ..other.clone() }).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(p.undo_join(&other.id, None).is_err());
+        assert!(!p.allows(&other.id.0));
+        fs::remove_dir(&path).unwrap();
+        p.retry_rollback().unwrap();
+        let saved = Paired::load(&path);
+        assert_eq!(ids(&saved), vec![old.id]);
+        assert!(saved.gone(&other.id));
+        assert_eq!(saved.removing()[0].machine, "node");
+        let _ = fs::remove_dir_all(d);
     }
 
     #[test]

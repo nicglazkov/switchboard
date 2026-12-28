@@ -150,6 +150,7 @@ struct Reading {
 
 pub struct FindBar {
     app: Entity<AppState>,
+    chat_home: String,
     open: bool,
     /// Its tab isn't on screen: nothing is read.
     pub hidden: bool,
@@ -180,7 +181,9 @@ pub struct FindBar {
 
 impl FindBar {
     pub fn new(app: Entity<AppState>, cx: &mut Context<Self>) -> FindBar {
+        let home = app.read(cx).chat_home();
         FindBar {
+            chat_home: home,
             app,
             open: false,
             hidden: false,
@@ -222,6 +225,17 @@ impl FindBar {
             i.focus(window, cx);
         });
         if !was {
+            self.set_hidden(false, cx);
+            self.asked(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn set_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
+        self.hidden = hidden;
+        if hidden {
+            self.tick = None;
+        } else if self.open && self.tick.is_none() {
             self.tick = Some(cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(Duration::from_secs(1)).await;
@@ -230,9 +244,7 @@ impl FindBar {
                     }
                 }
             }));
-            self.asked(cx);
         }
-        cx.notify();
     }
 
     pub fn close(&mut self, esc: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -440,7 +452,11 @@ impl FindBar {
         if newer.is_some() {
             (r.owed, r.polled) = (r.owed - 1, Some(Instant::now()));
         }
-        let core = self.app.read(cx).core.clone();
+        let app = self.app.read(cx);
+        if app.chat_home() != self.chat_home {
+            return;
+        }
+        let core = app.page_core.clone();
         let of = s.clone();
         let wait = (s.whole && self.reading.end.is_none()).then_some(TYPING);
         self.reading.task = Some(cx.spawn(async move |this, cx| {
@@ -480,6 +496,9 @@ impl FindBar {
         cx: &mut Context<Self>,
     ) {
         self.reading.task = None;
+        if self.app.read(cx).chat_home() != self.chat_home {
+            return;
+        }
         let same = |a: &Source| (&a.machine, &a.sid) == (&of.machine, &of.sid);
         if !self.source.as_ref().is_some_and(same) {
             return self.read(cx);
@@ -487,6 +506,9 @@ impl FindBar {
         match res {
             Err(e) => self.reading.error = Some(e.to_string()),
             Ok(a) if a.reset && newer => self.forget(),
+            Ok(a) if newer && self.reading.end.is_some_and(|end| a.end <= end) => {
+                self.reading.owed = 0;
+            }
             Ok(a) => {
                 let r = &mut self.reading;
                 r.left_out |= a.left_out;
@@ -870,6 +892,24 @@ mod tests {
             b.asked(cx);
         });
         (b, s)
+    }
+
+    #[gpui::test]
+    fn hidden_search_sleeps_and_a_stationary_cursor_cannot_spin(cx: &mut TestAppContext) {
+        let (bar, source) = bar(false, "word", cx);
+        bar.update(cx, |b, cx| {
+            b.set_hidden(false, cx);
+            assert!(b.tick.is_some());
+            b.set_hidden(true, cx);
+            assert!(b.tick.is_none());
+            b.reading.end = Some(900);
+            b.reading.owed = 1;
+            let mut a = said(800, false, &["word"]).unwrap();
+            a.again = true;
+            b.took(&source, true, None, Ok(a), cx);
+            assert_eq!(b.reading.owed, 0);
+            assert!(b.pieces.is_empty());
+        });
     }
 
     #[gpui::test]

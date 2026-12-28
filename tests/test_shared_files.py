@@ -52,6 +52,24 @@ class HelperSyncFilesTest(unittest.TestCase):
         self.sb._codex_user_home = lambda: self.home / '.codex'
         self.sb.paths = lambda: {'state': self.state}
 
+    def test_only_reviewed_skill_markdown_can_travel(self):
+        for agent in ('claude', 'codex'):
+            folder = self.home / ('.' + agent) / 'skills' / 'review'
+            folder.mkdir(parents=True)
+            (folder / 'run.sh').write_text('exit 0')
+            skill = folder / 'SKILL.md'
+            skill.write_text('---\nname: review\ndescription: Check the result\n---\nRead it.')
+            fid = agent + ':skills/review/SKILL.md'
+            self.assertEqual(syncfiles.check_file_id(fid)[2], 'Skills')
+            listed = {r['id']: r for r in self.sb.rpc_sync_files_list({}, 10)['files']}
+            self.assertEqual(listed[fid]['text'], skill.read_text())
+            with self.assertRaises(ValueError):
+                syncfiles.check_file_id(agent + ':skills/review/run.sh')
+            skill.write_text('---\nhooks: {}\n---\nRead it.')
+            self.assertIsNone(self.sb.rpc_sync_files_list({'id': fid}, 10)['files'][0]['text'])
+            with self.assertRaises(self.sb.RpcError):
+                self.sb.rpc_sync_file_write({'id': fid, 'text': skill.read_text()}, 11)
+
     def test_lists_only_allowlisted_files_and_refuses_secrets(self):
         (self.home / '.claude' / 'rules' / 'sub').mkdir(parents=True)
         (self.home / '.claude' / 'agents').mkdir(parents=True)
@@ -244,6 +262,18 @@ class ServerSharedFilesTest(unittest.TestCase):
                     expected={r['machine']: r['target_sha256'] for r in diff['diffs']})
         return self.app.post('/api/shared_files/apply', body, ua='SwitchboardDesktop/1.0')
 
+    def test_missing_keys_in_preview_are_only_account_ids(self):
+        (self.homes['studio'] / '.claude').mkdir(parents=True, exist_ok=True)
+        (self.homes['studio'] / '.claude/CLAUDE.md').write_text('Rules')
+        machine = self.app.fleet.state['laptop']
+        machine['accounts'] = [dict(id='work', auth='api_key', has_key=False, name='Private label'),
+                               dict(id='unknown', auth='api_key', has_key=None)]
+        diff = self.app.post('/api/shared_files/diff', {'id': 'claude:CLAUDE.md', 'source': 'studio'},
+                             ua='SwitchboardDesktop/1.0')['diffs'][0]['diff']
+        self.assertIn('work', diff)
+        self.assertNotIn('Private label', diff)
+        self.assertNotIn('unknown', diff)
+
     def test_end_to_end_diff_apply_and_undo_and_person_only_guard(self):
         (self.homes['studio'] / '.claude').mkdir(parents=True)
         (self.homes['laptop'] / '.claude').mkdir(parents=True)
@@ -330,6 +360,18 @@ class ServerSharedFilesTest(unittest.TestCase):
         self.assertFalse(lap['online'])
         self.assertIsNone(lap['exists'])
         self.assertEqual(lap['error'], 'Offline')
+
+    def test_ninety_days_of_shared_instruction_backups(self):
+        files = self.app.feat.syncfiles
+        path = self.homes['studio'] / '.claude/CLAUDE.md'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        start = self.app.clock()
+        for day in range(90):
+            self.app.clock = lambda day=day: start + day * 86400
+            path.write_text(f'Day {day}')
+            self.assertEqual(self._apply_preview()['written'], ['laptop'])
+            self.assertLessEqual(len(list(files.backup_dir.glob('*.json'))), syncfiles.BACKUP_KEEP)
+        self.assertEqual(len(list(files.backup_dir.glob('*.bak'))), syncfiles.BACKUP_KEEP)
 
     def test_only_retired_unchanged_backup_pairs_are_removed(self):
         files = self.app.feat.syncfiles

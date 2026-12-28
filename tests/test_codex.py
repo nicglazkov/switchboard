@@ -171,6 +171,18 @@ class CodexBase(unittest.TestCase):
 
 
 class RegistryTest(CodexBase):
+    def test_failed_config_change_needs_repair(self):
+        self.add()
+        with mock.patch.object(self.sb, 'codex_write_config', side_effect=OSError()):
+            with self.assertRaises(self.sb.RpcError):
+                self.sb.account_set(dict(account='personal', auth='api_key'), NOW)
+        with self.assertRaises(self.sb.RpcError):
+            self.sb.codex_env('personal', with_key=False)
+        with self.assertRaises(self.sb.RpcError):
+            self.sb.resolve_account(None, agent='codex')
+        self.sb.account_set(dict(account='personal'), NOW)
+        self.assertNotIn('repair', self.sb.any_account('personal'))
+
     def test_a_codex_account_is_its_own_codex_home(self):
         a = self.add()
         self.assertEqual((a['id'], a['agent'], a['auth']), ('personal', 'codex', 'plan'))
@@ -970,6 +982,20 @@ class ChatsTest(CodexBase):
         (self.chome('personal') / 'signed-in-marker').write_text('')  # signed in since: the kept "no" is asked again
         self.assertTrue(self.start(signed_in=False)['ok'])
 
+    def test_master_without_worker_tools_never_starts_a_regular_chat(self):
+        self.add()
+        self.start()
+        run = self.sb.codex_runs()[0]['run']
+        self.sb.codex_run_update(run, {'master_job': True})
+        proc = mock.Mock()
+        with mock.patch.object(self.sb, 'codex_accepts_tools', return_value=False):
+            self.assertEqual(self.sb.codex_run_main(run, io.StringIO(), proc), 1)
+            # Detached console (e.g. pythonw.exe on Windows where sys.stdout is None) must not crash.
+            with mock.patch.object(self.sb.sys, 'stdout', None):
+                self.assertEqual(self.sb.codex_run_main(run, None, proc), 1)
+        proc.assert_not_called()
+        self.assertEqual(self.sb.codex_run_get(run)['status'], 'stopped')
+
     def test_an_old_codex_gets_one_launch_without_the_settings(self):
         self.add()
         self.start()
@@ -1049,6 +1075,39 @@ class ChatsTest(CodexBase):
         self.assertIn('set -g status off', conf)
         self.assertIn('set -g mouse on', conf.splitlines())
 
+    def test_final_write_failure_does_not_repeat_the_launch(self):
+        self.add()
+        sb, jid = self.sb, '0123456789ab'
+        save = sb._jput
+        def full(path, record, **kw):
+            if path.name.endswith('.result.json') and record.get('state') == 'done':
+                raise OSError('full')
+            return save(path, record, **kw)
+        with mock.patch.object(sb, '_jput', full):
+            self.assertEqual(self.start(job=jid)['job'], jid)
+            self.assertEqual(self.start(job=jid)['job'], jid)
+        self.assertEqual(len([r for r in sb.codex_runs() if r.get('start_job') == jid]), 1)
+
+    def test_interrupted_start_uses_exact_run_only(self):
+        self.add()
+        jid = '0123456789ab'
+        self.start(job=jid)
+        sb = self.sb
+        run = next(r['run'] for r in sb.codex_runs() if r.get('start_job') == jid)
+        result = sb.paths_q()['queue'] / (jid + '.result.json')
+        sb._jput(result, dict(state='running', started=NOW, codex_run=run))
+        ask = lambda: sb.rpc_jobs('job', dict(id=jid), NOW + sb.JOB_RUNNING_TTL + 1, None)
+        sid = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
+        sb.codex_run_update(run, dict(sid=sid, start_job='bbbbbbbbbbbb'))
+        self.assertTrue(ask()['unclear'])
+        sb.codex_run_update(run, dict(start_job=jid))
+        self.assertEqual(ask()['sid'], sid)
+        sb.codex_run_hook(run, 'SessionStart', 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',
+                          dict(sid='bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'), NOW + 1)
+        self.assertEqual(ask()['sid'], sid)
+        result.unlink()
+        self.assertEqual(ask()['sid'], sid)
+
     def test_a_start_with_the_servers_job_id_can_be_asked_about_while_it_starts(self):
         self.add()
         job, run, seen = {'verb': 'job', 'id': '0123456789ab'}, self.run, []
@@ -1110,7 +1169,7 @@ class ChatsTest(CodexBase):
             self.sb.codex_run_main(run['run'], out=io.StringIO(), run_proc=ended(1))
         self.assertNotIn('refused', said[-1])
 
-    def launched(self, steps, wait_sid=0.5):
+    def launched(self, steps, wait_sid=0.5, mode='resume'):
         """Go on with a chat while its terminal writes `steps` ((seconds, fields)) down: (the answer or the refusal, seconds)."""
         if not self.sb.codex_accounts():
             self.add()
@@ -1124,7 +1183,7 @@ class ChatsTest(CodexBase):
                     t.start()
                     self.addCleanup(t.join)
             return r
-        rec, t = {'account': 'personal', 'cwd': str(self.tmp), 'name': 'n', 'opts': {}, 'resume': SID_X}, time.time()
+        rec, t = {'account': 'personal', 'cwd': str(self.tmp), 'name': 'n', 'opts': {}, mode: SID_X}, time.time()
         try:
             got = self.sb.codex_launch(rec, NOW, runner=tmux, wait_sid=wait_sid)
         except self.sb.RpcError as e:
@@ -1133,6 +1192,21 @@ class ChatsTest(CodexBase):
 
     @unittest.skipIf(os.name == 'nt', 'uses tmux; Windows has a terminal of its own (test_codex_windows)')
     def test_a_late_refusal_is_told_and_a_good_start_waits_no_longer(self):  # (#733)
+        put = self.sb._jput
+        def fail_rewrite(path, row, *args, **kwargs):
+            if row.get('pending_codex') and path.exists():
+                raise OSError('no room after launch')
+            return put(path, row, *args, **kwargs)
+
+        for mode in ('resume', 'fork'):
+            with mock.patch.object(self.sb, 'CODEX_SLOW_S', -0.9), mock.patch.object(self.sb, '_jput', fail_rewrite):
+                ticket, _ = self.launched([], wait_sid=0.1, mode=mode)
+            req = {'id': ticket['job']}
+            pending = self.sb.rpc_jobs('job', req, NOW, lambda: [])
+            self.assertEqual(pending['state'], 'running')
+            self.sb.codex_run_update(pending['pending_codex'], {'refused': 'Late refusal', 'ended': NOW + 8})
+            reply = self.sb.rpc_jobs('job', req, NOW + 9, lambda: [])
+            self.assertEqual((reply['state'], reply['error']), ('error', 'Late refusal'))
         got, slow = self.launched([(1.2, {'status': 'stopped', 'ended': 1, 'rc': 1, 'refused': "Codex didn't start: no"})])
         self.assertEqual(got, "Codex didn't start: no")
         got, took = self.launched([(0.1, {'up': True})])
@@ -2428,13 +2502,23 @@ class ChatsTest(CodexBase):
         """tmux's session is gone and Codex is not: the next try must not take tmux's word for it."""
         run = self.running()
         self.sb.codex_run_update(run, {'pid': 500})
-        self.sb.CODEX_STOP_STEPS = (0.1, 0.1, 0.1)
+        # The fake process survives every stop phase. Its PID and age
+        # must not depend on real kernel records or the runner's speed.
+        self.sb.CODEX_STOP_STEPS = (0, 0, 0)
+        self.sb._boot_id = lambda: 'fake-boot'
+        self.sb._proc_start = lambda pid: {500: 1, 4000: 2}.get(pid)
         there, told = {4000}, []
         real = self.sb._pid_alive
         self.sb._pid_alive = lambda p: p in there if p in (500, 4000) else real(p)
         up = self.procs(p500=30, p4000=30)
         up[500]['name'], up[4000]['ppid'] = 'python3', 500
-        self.sb.claude_procs = lambda: up
+        born = time.monotonic() - 30
+
+        def current_procs():
+            up[4000]['age'] = int(time.monotonic() - born)
+            return up
+
+        self.sb.claude_procs = current_procs
         kill = os.kill
         self.sb.os.kill = lambda p, sig: told.append(p) if p in (500, 4000) else kill(p, sig)
         self.addCleanup(setattr, self.sb.os, 'kill', kill)
@@ -2447,7 +2531,7 @@ class ChatsTest(CodexBase):
             up[4000]['ppid'] = 1
             self.assertFalse(self.run.alive)
             self.assertNotIn(SID_X, self.sb._jdict(hidden))
-            row, = self.sb.codex_rows(NOW + 90, alive=set(), procs=up, up=9e6)
+            row, = self.sb.codex_rows(NOW + 90, alive=set(), procs=current_procs(), up=9e6)
             self.assertEqual(row['status'], 'busy')
         self.assertEqual(set(told), {4000})
         self.assertEqual(self.sb.codex_attach(self.sb.codex_run_get(run), execve=self.fail, runner=self.run), self.sb.TERM_LEFT)

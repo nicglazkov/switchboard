@@ -231,7 +231,10 @@ impl SettingsView {
             let on = machine.to_string();
             let open =
                 move |_: &ClickEvent, _: &mut Window, cx: &mut App| crate::agents_win::open(None, Some(on.clone()), cx);
-            let btn = ui::line_btn(t, "st-agents-many", 28.).child(crate::agents_win::TITLE).on_click(open);
+            let btn = ui::line_btn(t, "st-agents-many", 28.)
+                .child(crate::agents_win::TITLE)
+                .tooltip(ui::tip(crate::agents_win::ABOUT))
+                .on_click(open);
             let note = crate::agents_win::ABOUT;
             rows.push(Self::crow(t, "All agents and computers", Some(note.into()), Some(btn.into_any_element())));
         }
@@ -243,13 +246,15 @@ impl SettingsView {
         let app = self.app.read(cx);
         let on = app.acp_chats(agent)?;
         let id = |what: &str| gpui::SharedString::from(format!("st-{what}-{}", agent.key()));
-        let sw = ui::switch(t, id("chats"), on, false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            this.agy_off_ask = (on && this.app.read(cx).acp_chat_count(agent).0 > 0).then_some(agent);
-            if this.agy_off_ask.is_none() {
-                this.app.update(cx, |s, cx| s.set_acp_chats(agent, !on, cx));
-            }
-            cx.notify();
-        }));
+        let sw = ui::switch(t, id("chats"), on, false).aria_label(format!("{} chats", agent.name())).on_click(
+            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.agy_off_ask = (on && this.app.read(cx).acp_chat_count(agent).0 > 0).then_some(agent);
+                if this.agy_off_ask.is_none() {
+                    this.app.update(cx, |s, cx| s.set_acp_chats(agent, !on, cx));
+                }
+                cx.notify();
+            }),
+        );
         let row = Self::crow(
             t,
             format!("{} chats", agent.name()),
@@ -313,6 +318,7 @@ impl SettingsView {
             div().text_size(px(13.)).text_color(t.dim).child("On").into_any_element()
         } else {
             ui::switch(t, gpui::SharedString::from(format!("st-answers-{}", agent.key())), on, false)
+                .aria_label(format!("Answer questions from {}", agent.name()))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.send(serde_json::json!({"op": key, "machine": name, key: !on}), cx)
                 }))

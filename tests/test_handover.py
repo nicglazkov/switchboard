@@ -1616,6 +1616,11 @@ class SignInTest(WholeTest):
     def setUp(self):
         super().setUp()
         self.asked, self.real = 0, self.sb.signed_in_now
+        usage = mock.patch.object(self.sb, 'ask_account_usage', return_value={})
+        codex = mock.patch.object(self.sb, 'CodexAppServer')
+        self.usage, self.server = usage.start(), codex.start()
+        self.addCleanup(usage.stop)
+        self.addCleanup(codex.stop)
         self.sb.run_claude_cmd = lambda args, rc=None, **kw: self.claude() if args[0] == 'auth' else '[]'
         self.sb.codex_status_ask = lambda aid, timeout=20: self.says()
         self.sb._mac_keychain_open = lambda: True
@@ -1649,18 +1654,52 @@ class SignInTest(WholeTest):
         res = r if not r['ok'] else self.result(jid)
         return sid, res, self.began(new, jid) if new != 'codex' else 'codex' in self.did
 
+    def test_switch_probe_uses_no_turn_and_only_a_real_account_reply_counts(self):
+        sb = self.sb
+        client = self.server.return_value.__enter__.return_value
+        with mock.patch.object(sb, 'account_agent', return_value='codex'), \
+                mock.patch.object(sb, 'any_account', return_value={'home': 'Work'}), \
+                mock.patch.object(sb, 'is_endpoint', return_value=False):
+            client.call.return_value = {'account': {'type': 'chatgpt'}}
+            self.assertIs(sb._switch_login_probe('work', 1), True)
+            self.server.assert_called_once_with('Work', timeout=sb.SIGN_IN_ASK_S)
+            client.call.assert_called_once_with('account/read', {'refreshToken': False})
+            client.call.return_value = {'account': None, 'requiresOpenaiAuth': True}
+            self.assertIs(sb._switch_login_probe('work', 1), False)
+            client.call.return_value = {'account': {}}
+            self.assertIsNone(sb._switch_login_probe('work', 1))
+            client.call.side_effect = TimeoutError()
+            self.assertIsNone(sb._switch_login_probe('work', 1))
+        self.assertIsNone(sb._switch_login_probe('default', 1))
+        self.usage.return_value = {'rate_limits': {'five_hour': {'utilization': 0}}}
+        self.assertIs(sb._switch_login_probe('default', 1), True)
+        self.usage.assert_called_with(account='default', timeout=sb.SIGN_IN_ASK_S)
+        self.usage.reset_mock()
+        with mock.patch.object(sb.sys, 'platform', 'darwin'), mock.patch.object(sb, '_mac_keychain_open', return_value=False):
+            self.assertIsNone(sb._switch_login_probe('default', 1))
+        self.usage.assert_not_called()
+
+    def test_signed_out_probe_stops_the_switch_before_either_chat_changes(self):
+        if self.sb.IS_WIN:
+            self.skipTest('This switch fixture uses tmux')
+        self.server.return_value.__enter__.return_value.call.return_value = {'account': None, 'requiresOpenaiAuth': True}
+        sid, result, began = self.switch('codex', [None])
+        self.assertFalse(began)
+        self.assertEqual(result.get('need'), 'sign_in')
+        self.assertTrue(self.sb.acp_running(sid))
+
     def test_unknown_sign_in_can_start_beside_an_idle_original(self):
         for agent in ('claude',) if self.sb.IS_WIN else ('claude', 'codex'):
             sid, result, began = self.switch(agent, [None], working=False)
             self.assertTrue(began, result)
             self.assertNotIn('stopped', result)
 
-    def test_unknown_login_keeps_busy_source_until_confirmed_reply(self):
+    def test_unknown_login_leaves_only_the_original_working(self):
         with mock.patch.object(self.sb, '_switch_after_reply') as wait:
             sid, result, began = self.switch('claude', [None])
-            self.assertTrue(began, result)
+            self.assertFalse(began, result)
             self.assertTrue(self.sb.acp_running(sid))
-            wait.assert_called_once()
+            wait.assert_not_called()
 
     def test_switch_checks_the_target_agents_own_reply(self):
         sb = self.sb

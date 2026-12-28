@@ -28,10 +28,18 @@ If a speech engine is missing, type in the chat. On iPhone use the voice button 
 
 ## Menu bar and alerts
 
-Turn on **Keep alerts on when I close the window** in **Settings > Notifications**. Closing the window now minimizes the app. Quit ends background alerts. The Mac menu bar or system tray can show how many chats need you. Open the board from there. Only the count goes to the status item. Linux needs an AppIndicator library and desktop support.
+Turn on **Keep alerts on when I close the window** in **Settings > Notifications**. Closing the window now minimizes the app. Quit ends background alerts. The Mac menu bar or system tray can show how many chats need you. Click the count to open the only chat that needs you. If several need you, choose one in For you. Only the count goes to the status item. Linux needs an AppIndicator library and desktop support.
 
 ## Seasons and reading
 
 In **Settings > Appearance**, choose a fixed season or **Automatic**. Automatic uses the date and your choice of hemisphere. It never needs your location. The colors change in light and dark mode. The 3D harbor can show snow, blossoms or autumn light. Turn seasons off to restore the usual colors.
 
 Use **Text size** for the interface and **Terminal > Text size** for terminal letters. Turn on reduced motion in the operating system to limit animation. Screen readers can use the names and roles on controls such as the scheduled work button, account switch and text size choices. A label on a button does not describe every part of the harbor. Use the board for chat details.
+
+## Local terminal input
+
+On Windows, Ctrl+C goes through the same ConPTY input pipe as a paste. When a program stops reading, the interrupt waits behind the blocked write. ConPTY does not expose a separate foreground process group interrupt or an input flush like a Unix terminal. Close the local terminal tab to end the shell and cancel pending input. Closing a tab can lose unsaved work.
+
+## File names in Changes
+
+Switchboard lists files whose names cannot be read as UTF-8, but leaves their lines unavailable. Different names can look identical after decoding. Rename the file locally to a valid UTF-8 name to inspect its changes in the app.

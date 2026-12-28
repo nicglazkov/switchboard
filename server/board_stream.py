@@ -9,6 +9,7 @@ import json
 import re
 import threading
 from collections import OrderedDict
+from concurrent.futures import Future
 
 # json.dumps emits ASCII. Split at object rows and a few busy sections of the
 # envelope. Even a split inside quoted text is harmless: copies are byte exact.
@@ -34,6 +35,7 @@ class History:
     def __init__(self, limit=64):
         self.lock = threading.Lock()
         self.limit = limit
+        self.builds = {}
         self.recent = OrderedDict()
         self.entries = 0
 
@@ -67,12 +69,34 @@ class History:
                 self.entries -= len(self.recent.popitem(last=False)[1])
         return key, parts
 
+    def change(self, version, build, since):
+        # Only overlapping readers share a board. History must never keep its text.
+        with self.lock:
+            first = version not in self.builds
+            if first:
+                self.builds[version] = Future()
+            pending = self.builds[version]
+        if first:
+            try:
+                board = build()
+                pending.set_result((board['v'], encode(board)))
+            except BaseException as exc:
+                pending.set_exception(exc)
+                raise
+            finally:
+                with self.lock:
+                    del self.builds[version]
+        current, raw = pending.result()
+        return self._frame(current, raw, since)
+
     def frame(self, board, since):
+        return self._frame(board['v'], encode(board), since)
+
+    def _frame(self, version, raw, since):
         with self.lock:
             previous = self.recent.get(since)
-        raw = encode(board)
         key, parts = self.remember(raw, previous)
         if not previous:
             parts = [raw.decode('ascii')]
-        return dict(changes=1, v=board['v'], base=since if previous else '',
+        return dict(changes=1, v=version, base=since if previous else '',
                     id=key, size=len(raw), parts=parts)

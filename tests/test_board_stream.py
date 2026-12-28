@@ -90,6 +90,15 @@ class Replay(unittest.TestCase):
                 activities.update(s['activity'] for s in m['sessions'])
         self.assertEqual(activities, set(DEFS['Chat']['properties']['activity']['enum']))
 
+    def test_latency_exercise_delivers_the_same_edits(self):
+        if not (Path(__file__).resolve().parents[1] / 'scripts/checks/board_latency.py').is_file():
+            self.skipTest('The latency exercise is not included in this export')
+        from scripts.checks.board_latency import measure
+        for changes in (False, True):
+            results = measure(changes, edits=2, count=16)
+            self.assertEqual(len(results), 2)
+            self.assertTrue(all(ms >= 0 and size > 0 for ms, size in results))
+
     def test_one_edit_does_not_send_the_other_chats(self):
         history = board_stream.History()
         rows = [dict(sid=str(i), title=f'Unchanged {i}') for i in range(100)]

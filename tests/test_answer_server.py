@@ -91,6 +91,16 @@ class AnswerServerTest(unittest.TestCase):
         app.fleet.state['desk']['features'] = []
         self.assertIn('Update Switchboard', self.fails(409, app, '/api/answer', {'machine': 'desk', 'sid': SID}))
 
+    def test_disabled_answer_and_replayed_native_approval_never_reach_a_chat(self):
+        for agent, controls in [('claude', []), ('codex', ['answer', 'interrupt'])]:
+            app = self.chat(agent=agent, status='waiting', asks=[{'id': QID}])
+            app.fleet.state['desk']['agent_features'] = {agent: controls}
+            for key in (QID, QID, 'old-request'):
+                self.fails(409, app, '/api/answer', {'machine': 'desk', 'sid': SID, 'id': key, 'choice': 'allow'}, APP)
+            self.fails(409, app, '/api/message', {'machine': 'desk', 'sid': SID, 'text': 'yes', 'id': 'message-1'}, APP)
+            for verb in ('answer', 'resume', 'asks'):
+                self.assertFalse(self.m.got(verb))
+
     def test_a_waiting_codex_prompt_never_becomes_a_new_turn(self):
         app = self.chat(agent='codex', status='waiting')
         for _ in range(2):
@@ -164,6 +174,23 @@ class AnswerServerTest(unittest.TestCase):
         self.assertTrue(wapp.post('/api/action', cancel_body, APP)['ok'])
         self.assertEqual(len(self.m.got('cancel_card')), 1)
         self.assertEqual(self.chat(kind='interactive').post('/api/message', body)['need'], 'terminal')
+
+    def test_waiting_reply_reaches_the_helper_in_full(self):
+        app = self.chat(status='waiting')
+        text = 'a' * 2300 + ' final instruction'
+        for kind in ('permission', 'question'):
+            self.m.said['asks'] = {'asks': [dict(id=QID, kind=kind, questions=[{}])]}
+            app.post('/api/message', dict(machine='desk', sid=SID, text=text), APP)
+            req = self.m.got('answer')[-1]
+            self.assertEqual(req['message'] if kind == 'permission' else req['answers'][0]['text'], text)
+
+    def test_an_earlier_acp_denial_does_not_confirm_message_delivery(self):
+        app = self.chat(status='waiting', agent='antigravity')
+        self.m.said['asks'] = {'asks': [dict(id=QID, kind='permission')]}
+        self.m.said['answer'] = {'already': True}
+        self.fails(409, app, '/api/message', dict(machine='desk', sid=SID, text='try elsewhere'), APP)
+        self.assertEqual(len(self.m.got('answer')), 1)
+        self.assertFalse(self.m.got('say'))
 
     def test_voice_stop_requires_a_guarded_helper_and_checks_running_work(self):
         app = self.chat(status='busy')
@@ -242,6 +269,17 @@ class AnswerServerTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 409)
         self.assertTrue(ctx.exception.extra.get('before_send'))
         self.assertEqual(self.m.got('resume'), [])
+
+        idle_app.fleet.state['desk']['features'] = ['answer', 'changes', 'chat_evidence']
+        ev_body = {'machine': 'desk', 'sid': SID, 'op': 'preview', 'summary': 'Check button'}
+        self.fails(403, idle_app, '/api/chat-evidence', dict(ev_body, by='chat'), APP)
+        self.fails(403, idle_app, '/api/chat-evidence', ev_body, 'curl/8.0 SwitchboardDesktop/1')
+        self.assertIn('Claude Code', self.fails(409, idle_app, '/api/chat-evidence', ev_body, APP))
+        codex_app = self.chat(agent='codex', status='idle')
+        codex_app.fleet.state['desk']['features'] = ['answer', 'changes', 'chat_evidence']
+        codex_app.ping({'machine': 'desk', 'session_id': SID, 'why': 'prompt'})
+        self.assertIn('finish', self.fails(409, codex_app, '/api/chat-evidence', ev_body, APP))
+        self.assertEqual(self.m.got('chat_evidence'), [])
 
 
 del ServerJobTest  # its own tests run in test_server_jobs, not here too

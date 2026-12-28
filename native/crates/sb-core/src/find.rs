@@ -275,6 +275,8 @@ pub struct Block {
     pub at: u64,
     n: u32,
     pub text: String,
+    /// The transcript item id this block belongs to, when the server sent one (#950).
+    pub item: String,
 }
 
 /// A piece of the transcript as it was read.
@@ -346,8 +348,9 @@ pub fn slab(items: &[ApiItem], agent: &str) -> Slab {
         }
         let at = i.o.unwrap_or(0);
         let n = s.blocks.last().filter(|b| b.at == at).map_or(0, |b| b.n + 1);
+        let item = i.id.as_deref().unwrap_or_default().to_string();
         s.hay.text(s.blocks.len() as i64, &text);
-        s.blocks.push(Block { who: who.to_string(), ts: i.ts, at, n, text });
+        s.blocks.push(Block { who: who.to_string(), ts: i.ts, at, n, text, item });
     }
     s
 }
@@ -404,6 +407,16 @@ enum Place {
     Here(i64, u32),
 }
 
+/// Which match of one thing in the chat it is: the `n`th of `of`, and the `like`th of those with the same around
+/// them. The transcript and the page write the same thing a little differently (e.g. Markdown links), so this holds in both (#950).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Which {
+    item: String,
+    n: usize,
+    of: usize,
+    like: usize,
+}
+
 /// The matches in the order they were written, the older ones first, and the one the person is at. That one stays the
 /// same words when text comes in, scrolls or is read.
 #[derive(Debug, Default)]
@@ -414,19 +427,27 @@ pub struct Found {
     pub shown_from: Option<u64>,
     /// The rows in view, when the terminal says.
     pub view: Option<Range<i64>>,
+    /// Sorted mapping from page row ranges to transcript item ids, when drawn on a chat page (#950).
+    rows_of: Vec<(Range<i64>, String)>,
     pub hits: Vec<Hit>,
     pub more: bool,
     /// Only part of the chat was searched (older messages failed/capped, or long messages were cut).
     pub partial: bool,
     pub cur: Option<usize>,
-    at: Option<(Place, Around)>,
+    at: Option<(Place, Around, Option<Which>)>,
 }
 
 impl Found {
+    /// Sets which rows of `here` show each transcript item, by its id.
+    pub fn set_rows_of(&mut self, mut rows: Vec<(Range<i64>, String)>) {
+        rows.sort_by_key(|(r, _)| r.start);
+        self.rows_of = rows;
+    }
+
     /// Older rows were prepended above what is currently shown, so shift the saved Here place by `by` rows.
     pub fn shift_here(&mut self, by: i64) {
         if by != 0
-            && let Some((Place::Here(row, _), _)) = &mut self.at
+            && let Some((Place::Here(row, _), _, _)) = &mut self.at
         {
             *row = row.saturating_add(by);
         }
@@ -434,7 +455,7 @@ impl Found {
     /// The matches changed. `fresh`: they are another query's, so a place to start is picked.
     pub fn line_up(&mut self, fresh: bool) {
         self.collect();
-        self.cur = self.at.as_ref().and_then(|(place, around)| self.again(place, around, fresh));
+        self.cur = self.at.as_ref().and_then(|(place, around, which)| self.again(place, around, which.as_ref(), fresh));
         if self.cur.is_none() && (fresh || self.at.is_none()) {
             self.cur = self.pick();
             self.at = None;
@@ -447,6 +468,7 @@ impl Found {
     /// Nothing to look for: no matches, and no place to come back to.
     pub fn clear(&mut self) {
         (self.here, self.at, self.cur, self.more, self.partial) = (None, None, None, false, false);
+        self.rows_of.clear();
         self.past.clear();
         self.hits.clear();
     }
@@ -565,17 +587,83 @@ impl Found {
     }
 
     fn keep(&mut self) {
-        self.at = self.current().and_then(|h| self.spot(h)).map(|(hay, m, place)| (place, hay.around(m)));
+        self.at = self.cur.and_then(|i| {
+            let (hay, m, place) = self.spot(self.hits[i])?;
+            let around = hay.around(m);
+            let which = self.which(i, &around);
+            Some((place, around, which))
+        });
+    }
+
+    /// The transcript item id a match belongs to, when known.
+    fn item_of(&self, hit: Hit) -> Option<&str> {
+        match hit {
+            Hit::Past { slab, n } => {
+                let p = self.past.get(slab)?;
+                let m = p.hits.at.get(n)?;
+                let (id, _) = p.slab.hay.place(m.start);
+                let b = p.slab.blocks.get(id as usize)?;
+                (!b.item.is_empty()).then_some(b.item.as_str())
+            }
+            Hit::Here(_) => {
+                if self.rows_of.is_empty() {
+                    return None;
+                }
+                let (_, _, Place::Here(row, _)) = self.spot(hit)? else { return None };
+                let idx = self.rows_of.partition_point(|(r, _)| r.end <= row);
+                self.rows_of.get(idx).filter(|(r, _)| r.contains(&row)).map(|(_, id)| id.as_str())
+            }
+        }
+    }
+
+    fn alike(&self, i: usize, around: &Around) -> bool {
+        self.spot(self.hits[i]).is_some_and(|(hay, m, _)| hay.around(m).same(around))
+    }
+
+    fn which(&self, i: usize, around: &Around) -> Option<Which> {
+        let item = self.item_of(self.hits[i])?.to_string();
+        let older = self.past_count();
+        let side = if i < older { 0..older } else { older..self.hits.len() };
+        let all: Vec<usize> = side.filter(|&j| self.item_of(self.hits[j]) == Some(item.as_str())).collect();
+        let n = all.iter().take_while(|&&j| j < i).count();
+        let like = all.iter().take_while(|&&j| j < i).filter(|&&j| self.alike(j, around)).count();
+        Some(Which { item, n, of: all.len(), like })
+    }
+
+    /// The same match among those of the same item, on one side: the page or the transcript.
+    fn same(&self, was: &Which, around: &Around, side: Range<usize>) -> Option<usize> {
+        let all: Vec<usize> = side.filter(|&j| self.item_of(self.hits[j]) == Some(was.item.as_str())).collect();
+        if all.is_empty() {
+            return None;
+        }
+        let like: Vec<usize> = all.iter().copied().filter(|&j| self.alike(j, around)).collect();
+        if all.len() == was.of && (like.is_empty() || like.contains(&all[was.n])) {
+            return Some(all[was.n]);
+        }
+        if like.is_empty() { Some(all[was.n.min(all.len() - 1)]) } else { Some(like[was.like.min(like.len() - 1)]) }
     }
 
     /// The match that was the current one, among the ones there are now.
-    fn again(&self, place: &Place, around: &Around, fresh: bool) -> Option<usize> {
+    fn again(&self, place: &Place, around: &Around, which: Option<&Which>, fresh: bool) -> Option<usize> {
         let is_there = |h: &Hit| self.spot(*h).is_some_and(|(_, _, p)| p == *place);
         if fresh {
             // (another query: the one that starts at the same place, as when a word is typed on)
             return self.hits.iter().position(is_there);
         }
         let past = self.past_count();
+        if !self.rows_of.is_empty()
+            && let Some(w) = which
+        {
+            let older = 0..past;
+            let page = past..self.hits.len();
+            if matches!(place, Place::Past(_)) {
+                return self.hits[..past].iter().rposition(is_there).or_else(|| self.same(w, around, page));
+            }
+            if let Some(i) = page.clone().find(|&i| is_there(&self.hits[i]) && self.alike(i, around)) {
+                return Some(i);
+            }
+            return self.same(w, around, page).or_else(|| self.same(w, around, older));
+        }
         let alike = |h: Hit| self.spot(h).is_some_and(|(hay, m, _)| hay.around(m).same(around));
         let near = |row: i64, col: u32| {
             let mut best: Option<(i64, u32, usize)> = None;
@@ -605,7 +693,7 @@ impl Found {
             return past.checked_sub(1);
         }
         let from = match (&self.at, &self.view) {
-            (Some((Place::Here(row, col), _)), Some(v)) if v.contains(row) => (*row, *col),
+            (Some((Place::Here(row, col), _, _)), Some(v)) if v.contains(row) => (*row, *col),
             (_, Some(v)) => (v.start, 0),
             _ => return Some(self.hits.len() - 1),
         };
@@ -870,6 +958,46 @@ mod tests {
         put(&mut f, screen(0, &["cat a", "cat b"]), "cat");
         f.line_up(false);
         assert_eq!((f.hits.len(), f.past_count(), f.cur), (2, 0, Some(0)));
+    }
+
+    #[test]
+    fn going_to_an_older_match_stays_on_its_own_message_and_beside_markdown_links() {
+        // Two identical short messages: choosing the older one must land on the older message, not the newer one (#950 #7).
+        let old = said(serde_json::json!([
+            {"k": "user", "id": "m1", "o": 1, "text": "ok"},
+            {"k": "user", "id": "m2", "o": 50, "text": "ok"}
+        ]));
+        let mut f = Found { view: None, shown_from: Some(50), ..Default::default() };
+        f.set_rows_of(vec![(0..1, "m2".into())]);
+        put(&mut f, screen(0, &["ok"]), "ok");
+        f.past = vec![Past { hits: Arc::new(all(&old.hay, "ok", true)), slab: Arc::new(old) }];
+        f.line_up(true);
+        f.go(0); // pick the older "ok" in m1
+        assert!(matches!(f.current(), Some(Hit::Past { .. })));
+        // Page loads m1 above m2: current match must move to m1 (hit 0), NOT m2 (hit 1).
+        f.shown_from = Some(1);
+        f.set_rows_of(vec![(0..1, "m1".into()), (1..2, "m2".into())]);
+        put(&mut f, screen(0, &["ok", "ok"]), "ok");
+        f.line_up(false);
+        assert_eq!((f.hits.len(), f.past_count(), f.cur), (2, 0, Some(0)));
+
+        // Beside a Markdown link, raw transcript keeps the URL while page text strips it (#950 #8).
+        let link = said(serde_json::json!([
+            {"k": "text", "id": "m3", "o": 1, "text": "See [guide](https://example.com/guide) for cat"},
+            {"k": "text", "id": "m4", "o": 50, "text": "Later message"}
+        ]));
+        let mut f = Found { view: None, shown_from: Some(50), ..Default::default() };
+        f.set_rows_of(vec![(0..1, "m4".into())]);
+        put(&mut f, screen(0, &["Later message"]), "cat");
+        f.past = vec![Past { hits: Arc::new(all(&link.hay, "cat", true)), slab: Arc::new(link) }];
+        f.line_up(true);
+        assert_eq!(f.cur, Some(0));
+        // Page loads m3 with rendered text (no URL): still resolves to m3's match.
+        f.shown_from = Some(1);
+        f.set_rows_of(vec![(0..1, "m3".into()), (1..2, "m4".into())]);
+        put(&mut f, screen(0, &["See guide for cat", "Later message"]), "cat");
+        f.line_up(false);
+        assert_eq!((f.hits.len(), f.past_count(), f.cur), (1, 0, Some(0)));
     }
 
     #[test]

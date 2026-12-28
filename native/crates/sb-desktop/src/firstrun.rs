@@ -149,7 +149,7 @@ impl BoardView {
             .when_some(home, |d, l| d.child(trouble(&t, &l.text, l.fix.as_deref())))
             .when_some(using, |d, u| {
                 d.child(
-                    ui::wrap(format!("Trying {u}. Enter a different address here if needed."))
+                    ui::wrap(format!("Connecting to {u}. You can enter another address."))
                         .text_size(px(12.5))
                         .text_color(t.faint),
                 )
@@ -531,6 +531,7 @@ impl BoardView {
             Ok((joined, here)) => (Ok(joined), here),
             Err(e) => (Err(e), String::new()),
         };
+        let home_id = res.as_ref().ok().and_then(|joined| joined.home_id.clone());
         if !self.join.finish(run, res) {
             return;
         }
@@ -540,6 +541,7 @@ impl BoardView {
         }
         // Paired: the node carries the home computer's server to a port on this computer from now on.
         let used = self.app.update(cx, |s, cx| {
+            s.paired_home(home_id.as_deref());
             s.load_keys(cx);
             s.use_server(&here, cx)
         });
@@ -831,9 +833,7 @@ impl BoardView {
             Err(e) => {
                 self.find.finish(
                     run,
-                    Some(format!(
-                        "Switchboard couldn't start the search. {e} Try again or enter the address yourself."
-                    )),
+                    Some(format!("Couldn't search the network. {e} Try again or enter the server address.")),
                 );
                 return;
             }
@@ -967,7 +967,7 @@ impl BoardView {
                 "unreachable" => Some(Err(said("unreachable"))),
                 "localnet" => Some(Err(said("local_network"))),
                 "needaddr" | "badaddr" => Some(Err(said("link_no_relay"))),
-                "done" => Some(Ok(keys::Joined { home: Some("studio1".into()), machine: None })),
+                "done" => Some(Ok(keys::Joined { home_id: None, home: Some("studio1".into()), machine: None })),
                 _ => None,
             };
             if matches!(state, "busy" | "badcode") || res.is_some() {

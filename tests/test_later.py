@@ -204,6 +204,47 @@ class Later(unittest.TestCase):
         self.until(lid, 'started')
         self.assertEqual(len(self.starts()), 1)
 
+    def test_retry_checks_unclear_start_id_before_sending_a_second_start(self):
+        # 1. Computer already finished the unclear start: retry settles it as started without a second start.
+        lid = self.cut_off()
+        self.f.extra = {'features': ['start_id']}
+        self.back()
+        self.assertEqual(self.item(lid)['state'], 'unclear')
+        self.op('retry', lid)
+        it = self.item(lid)
+        self.assertEqual((it['state'], it.get('sid'), len(self.starts())), ('started', CHILD, 0))
+
+        # 2. Computer is still running the unclear start: retry refuses with 409 and sends no second start.
+        self.op('clear', lid)
+        self.f.down.add('desk')
+        self.app.fleet.poll()
+        lid2 = self.cut_off()
+        self.f.extra = {'features': ['start_id']}
+        real_call = self.f.__call__
+
+        def still_running(target, req, timeout):
+            if req['verb'] == 'job':
+                return {'ok': True, 'state': 'running'}
+            return real_call(target, req, timeout)
+
+        self.app.fleet.transport = still_running
+        self.back()
+        msg = self.refused(409, self.op, 'retry', lid2)
+        self.assertIn('already starting', msg)
+        self.assertEqual(self.item(lid2)['state'], 'unclear')
+        self.assertEqual(len(self.starts()), 0)
+
+        # 3. Computer confirms unknown job: retry proceeds normally and starts once.
+        def unknown_job(target, req, timeout):
+            if req['verb'] == 'job' and req.get('drop'):
+                return {'ok': False, 'error': 'unknown job'}
+            return real_call(target, req, timeout)
+
+        self.app.fleet.transport = unknown_job
+        self.op('retry', lid2)
+        self.until(lid2, 'started')
+        self.assertEqual(len(self.starts()), 1)
+
     def test_a_restart_that_finds_the_launch_done_says_started(self):
         r = self.new()
         self.app._submit = lambda *a, **k: None
@@ -404,6 +445,34 @@ class Later(unittest.TestCase):
         self.until(lid, 'started')
         self.assertEqual(self.f.verbs('start')[0][1].get('account'), 'default')  # not a tied folder's
 
+    def test_lost_submit_reply_is_unclear_and_not_repeated(self):
+        lid = self.new()['later']
+        with mock.patch.object(self.app, '_submit', side_effect=TimeoutError('lost')) as submit:
+            self.back()
+            self.app.feat.later.tick()
+            self.assertEqual(self.item(lid)['state'], 'unclear')
+            self.assertIn('Check the chat list', self.item(lid)['error'])
+            submit.assert_called_once()
+
+    def test_uncertain_queue_save_does_not_promise_nothing_changed(self):
+        with mock.patch.object(self.app.feat.later, '_save', side_effect=durable.Unsure('disk')), self.assertRaises(server.HttpError) as ex:
+            self.new()
+        self.assertTrue(ex.exception.maybe_delivered)
+        self.assertEqual(self.starts(), [])
+
+    def test_error_at_second_computer_undoes_first_reservation(self):
+        q = self.app.feat.later
+        self.new()
+        self.f.down.add('tower')
+        self.app.fleet.poll()
+        self.new(machine='tower')
+        go = []
+        with mock.patch.object(q, '_waits', side_effect=[None, ValueError('bad row')]), self.assertRaises(ValueError):
+            q._pick(self.now[0], None, go, [])
+        self.assertFalse(go)
+        self.assertEqual([it['state'] for it in q.items], ['waiting', 'waiting'])
+        self.assertEqual(self.starts(), [])
+
     def test_nothing_starts_when_it_could_not_be_written_down(self):
         r = self.new()
         real, durable.put = durable.put, lambda path, *a, **k: (_ for _ in ()).throw(OSError('disk full')) \
@@ -500,6 +569,18 @@ class Later(unittest.TestCase):
         for op in ('cancel', 'change', 'move', 'clear', 'retry'):
             self.refused(409, self.op, op, r['later'])
         self.assertEqual(self.item(r['later'])['state'], 'starting')
+
+    def test_concurrent_edit_and_lost_receipt(self):
+        lid = self.new()['later']
+        old = self.item(lid)['prompt']
+        for _ in range(2):
+            self.op('change', lid, previous_prompt=old, prompt='Newest')
+        self.refused(409, self.op, 'change', lid, previous_prompt=old, prompt='Stale')
+        self.assertEqual(self.item(lid)['prompt'], 'Newest')
+        # Null or omitted previous_prompt (older clients) still succeeds; non-string is 400.
+        self.op('change', lid, previous_prompt=None, prompt='From null')
+        self.assertEqual(self.item(lid)['prompt'], 'From null')
+        self.refused(400, self.op, 'change', lid, previous_prompt=123, prompt='Bad')
 
     def test_change(self):
         r = self.new()
@@ -686,8 +767,9 @@ class Later(unittest.TestCase):
         self.assertEqual((a1['state'], a1['machine']), ('queued', 'auto'))
         self.assertEqual((a2['state'], a2['machine']), ('queued', 'auto'))
         # Free ONLY tower (desk is still busy/full): a1 must pick tower and start; a2 must stay queued (limit=1 holds).
-        self.app.feat.dispatch.d[t1['id']].update(state='done', done_at=self.now[0])
-        self.app.feat.dispatch._save()
+        with self.app.feat.dispatch.lock:
+            self.app.feat.dispatch.d[t1['id']].update(state='done', done_at=self.now[0])
+            self.app.feat.dispatch._save()
         self.app.feat.later.tick()
         self.until(a1['later'], 'started')
         self.assertEqual(self.task(a1)['machine'], 'tower')
@@ -701,7 +783,14 @@ class Later(unittest.TestCase):
         self.assertEqual(self.item(a2['later'])['state'], 'unclear')
 
     def until_job(self, jid):
+        # Job completion is published before Dispatch.launched attaches the sid.
+        # Marking a sid-less launch done manufactures a slot that cannot be freed.
+        dispatch = self.app.feat.dispatch
+        def attached():
+            with dispatch.lock:
+                return any(r.get('job') == jid and r.get('sid') for r in dispatch.d.values())
         until(lambda: self.app.jobs.get(jid, {}).get('state') in ('done', 'error'), f'job {jid}')
+        until(attached, f'chat for {jid}')
 
     def restarted(self, knows):
         """The server ends while the start is on its way to Desk, and a new one asks Desk about it."""

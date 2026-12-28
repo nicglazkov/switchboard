@@ -491,7 +491,7 @@ async fn session(hub: Arc<Hub>, mut ws: WebSocket, origin: Option<String>, q: Te
             return refuse(
                 &mut ws,
                 proto::CLOSE_INTERNAL,
-                "The hub has no computer list yet. Restart the Switchboard server.",
+                "Your home computer has no list of computers yet. Restart the Switchboard server.",
             )
             .await;
         }
@@ -501,7 +501,7 @@ async fn session(hub: Arc<Hub>, mut ws: WebSocket, origin: Option<String>, q: Te
                 return refuse(
                     &mut ws,
                     proto::CLOSE_INTERNAL,
-                    &format!("The hub does not know the computer {}.", claims.m),
+                    &format!("Your home computer doesn't recognize {}.", claims.m),
                 )
                 .await;
             }
@@ -568,7 +568,7 @@ async fn session(hub: Arc<Hub>, mut ws: WebSocket, origin: Option<String>, q: Te
                     Ok(x) => started = Some(x),
                     Err(e) => {
                         log(format!("term failed: spawn: {e}"));
-                        return refuse(&mut ws, proto::CLOSE_INTERNAL, "The hub could not start ssh.").await;
+                        return refuse(&mut ws, proto::CLOSE_INTERNAL, "Your home computer couldn't start SSH.").await;
                     }
                 }
                 continue;

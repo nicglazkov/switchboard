@@ -645,7 +645,8 @@ class LimitTest(Limits):
         self.wakes(sid, listed=False)
         self.f.rows['desk'].append(chat(OTHER, title='Fix the login page (part 2)', started=time.time() + 1))
         self.look()
-        self.assertEqual(self.app.feat.threads.graph()[1][f'desk/{OTHER}'], (f'desk/{old}', 'fresh'))
+        # A matching title suggests a topic. Only an explicit link proves lineage.
+        self.assertEqual(self.app.feat.threads.graph()[1][f'desk/{OTHER}'], (f'desk/{old}', 'same-topic'))
         self.refused(words=self.ASK)
 
     def test_a_computer_that_was_away(self):
@@ -1294,6 +1295,44 @@ class TellTest(Base):
         self.reports(did, sid, 'Done.', at=200.0)
         self.assertEqual(self.until(did, 'done')['report'], 'Done.')
 
+    def test_followup_timeout_keeps_message_id(self):
+        self.make()
+        did, _ = self.done(agent='claude')
+        mid = 'm-0123456789'
+        with mock.patch.object(self.app.feat.subs, '_say', side_effect=TimeoutError()) as send:
+            with self.assertRaises(TimeoutError):
+                self.tell(did, id=mid)
+            self.assertEqual(self.app.feat.dispatch.d[did]['tell']['id'], mid)
+            self.no(409, self.tell, did, id=mid)
+            with mock.patch.object(subchats, 'SAY_SAME', 0):
+                self.no(409, self.tell, did, id=mid)
+            self.assertEqual(send.call_count, 1)
+
+    def test_uncertain_id_cannot_be_replayed_after_another_turn(self):
+        self.make()
+        did, _ = self.done(agent='claude')
+        with mock.patch.object(self.app.feat.subs, '_say', side_effect=TimeoutError()) as send:
+            for mid, text in [('m-0123456789', 'First'), ('m-9876543210', 'Second')]:
+                with self.assertRaises(TimeoutError):
+                    self.tell(did, text, id=mid)
+            self.no(409, self.tell, did, 'First', id='m-0123456789')
+            self.assertEqual(send.call_count, 2)
+
+    def test_followup_preflight_does_not_hold_the_start_lock(self):
+        self.make()
+        did, sid = self.done(agent='claude')
+        real = self.app._call
+        locked = []
+
+        def call(machine, req, *args, **kwargs):
+            if req.get('verb') == 'report' and req.get('sid') == sid:
+                locked.append(self.app.feat.subs.going.locked())
+            return real(machine, req, *args, **kwargs)
+        with mock.patch.object(self.app, '_call', call):
+            self.tell(did)
+        self.assertTrue(locked)
+        self.assertFalse(any(locked))
+
     def test_a_follow_up_goes_out_once_and_its_answer_is_the_next_report(self):
         for agent, verb in (('claude', 'resume'), ('codex', 'resume'), ('antigravity', 'say')):
             self.make()
@@ -1422,12 +1461,9 @@ class TellTest(Base):
         self.make()
         did, sid = self.done()
         self.app._submit = lambda *a, **k: (_ for _ in ()).throw(SystemExit())  # the server ends right there
-        d = self.app.feat.dispatch
-        real, saved = d._save, []
-        d._save = lambda: (real(), saved.append((self.state / 'dispatch.json').read_text()))
         with self.assertRaises(SystemExit):
             self.tell(did)
-        (self.state / 'dispatch.json').write_text(next(s for s in saved if json.loads(s)[did]['state'] == 'starting'))
+        self.assertEqual(json.loads((self.state / 'dispatch.json').read_text())[did]['state'], 'starting')
         self.make(self.f, self.state)
         r = self.until(did, 'failed')
         self.assertIn('may not have reached', r['error'])

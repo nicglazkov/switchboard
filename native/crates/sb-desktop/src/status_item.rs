@@ -6,31 +6,44 @@ static CLICK: AtomicBool = AtomicBool::new(false);
 
 pub fn install(app: gpui::Entity<crate::AppState>, links: std::sync::mpsc::Receiver<String>, cx: &mut App) {
     cx.spawn(async move |cx| {
-        let mut pending = None;
         loop {
             cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
-            if let Some(key) = links.try_iter().last() {
-                pending = Some(key);
-            }
-            if pending.is_some() {
-                cx.update(|cx| {
-                    if app.read(cx).live
-                        && let Some(key) = pending.take()
-                    {
-                        cx.activate(true);
-                        crate::open_alert(&app, key, cx);
-                    }
-                });
-            }
+            cx.update(|cx| {
+                if let Some(key) = next_link(&links, app.read(cx).live) {
+                    cx.activate(true);
+                    crate::open_alert(&app, key, cx);
+                }
+            });
             if CLICK.swap(false, Ordering::Relaxed) {
                 cx.update(|cx| {
                     cx.activate(true);
+                    let a = app.read(cx);
+                    let now = crate::AppState::now();
+                    let keys = a
+                        .snap
+                        .sessions()
+                        .into_iter()
+                        .filter(|s| {
+                            a.live
+                                && !s.stale
+                                && !a.is_hidden(&s.key)
+                                && s.needs_you(now)
+                                && (a.sub_notify_on() || s.parent.is_none())
+                        })
+                        .map(|s| s.key.clone());
+                    let (first, several) = tray_target(keys);
+                    if let Some(key) = first.filter(|_| !several) {
+                        return crate::open_alert(&app, key, cx);
+                    }
                     for w in cx.windows() {
                         let Some(board) = w.downcast::<crate::view::BoardView>() else { continue };
                         let _ = board.update(cx, |v, window, cx| {
                             if v.solo.is_none() {
                                 window.activate_window();
                                 v.set_tab(0, cx);
+                                if several {
+                                    v.foryou.update(cx, |panel, cx| panel.open_soon(cx));
+                                }
                             }
                         });
                     }
@@ -345,4 +358,30 @@ mod platform {
             }
         }
     }
+}
+
+fn tray_target(mut keys: impl Iterator<Item = String>) -> (Option<String>, bool) {
+    (keys.next(), keys.next().is_some())
+}
+
+#[test]
+fn tray_chooses_only_a_single_chat() {
+    assert_eq!(tray_target(std::iter::empty()), (None, false));
+    assert_eq!(tray_target(["one".into()].into_iter()), (Some("one".into()), false));
+    assert!(tray_target(["one".into(), "two".into()].into_iter()).1);
+}
+
+fn next_link(links: &std::sync::mpsc::Receiver<String>, live: bool) -> Option<String> {
+    if live { links.try_recv().ok() } else { None }
+}
+
+#[test]
+fn links_wait_for_the_board_and_open_in_order() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send("a:1".into()).unwrap();
+    tx.send("b:2".into()).unwrap();
+    assert_eq!(next_link(&rx, false), None);
+    assert_eq!(next_link(&rx, true).as_deref(), Some("a:1"));
+    assert_eq!(next_link(&rx, true).as_deref(), Some("b:2"));
+    assert_eq!(next_link(&rx, true), None);
 }

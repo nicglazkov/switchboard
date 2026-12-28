@@ -38,7 +38,7 @@ JOINS = 50  # how many joins can be undone, and folders that left are kept
 GONE_MAX = 200  # max missing folders remembered per computer for _moved comparison (#517)
 GONE_DAYS = 90 * 86400  # how long a missing folder's last row is kept
 GONE_KEEP = ('folder', 'key', 'label', 'unread', 'worktree_of', 'gone_at')
-CFG = dict(alias=dict, pins=list, added=list, removed=list, apart=list, joins=list, moves=list, left=list)
+CFG = dict(auto=dict, alias=dict, pins=list, added=list, removed=list, apart=list, joins=list, moves=list, left=list)
 
 
 def natural(key):
@@ -63,6 +63,7 @@ class Projects:
         self.app, self.HttpError = app, http_error
         self.cfg_file, self.file = Path(cfg_dir) / 'projects.json', app.state_dir / 'projects_seen.json'
         self.lock = threading.RLock()
+        self.fetch_locks = {}
         self.busy, self.tried, self._map, self._for = set(), {}, None, ()
         self.seen, self.mem = {}, durable.Memory(self.file, self._take)  # machine -> {'at', 'folders', 'error'}
         self.mem.open()
@@ -176,7 +177,7 @@ class Projects:
             m, r = min(rows, key=lambda x: (natural(self._key(*x)) != p, not x[1].get('label'), bool(x[1].get('worktree_of')), x[0], x[1]['folder']))
             name = (r.get('label') or r['folder']).rsplit('/', 1)[-1] or self.app._label(m)
             copies = self.copies(p)
-            out.append({'id': p, 'name': name, 'where': r.get('label') or f'{r["folder"]} on {self.app._label(m)}', 'git': any(x['git'] for x in copies),
+            out.append({'id': p, 'auto': c['auto'].get(p), 'name': name, 'where': r.get('label') or f'{r["folder"]} on {self.app._label(m)}', 'git': any(x['git'] for x in copies),
                         'copies': copies, 'maybe_same': [], 'can_undo': bool(self._last(c, p, rows)), 'left': self._left(c, p)})
             for _, x in rows:
                 if not x.get('label') and not x.get('worktree_of'):
@@ -248,14 +249,34 @@ class Projects:
                     continue
                 self.busy.add(n)
             self.tried[n] = here
-            t = threading.Thread(target=self.fetch, args=(n,), daemon=True)
-            t.start()
+            t = threading.Thread(target=self._refresh_one, args=(n,), daemon=True)
+            try:
+                t.start()
+            except RuntimeError:
+                with self.lock:
+                    self.busy.discard(n)
+                raise
             ts.append(t)
         end = time.time() + (wait or 0)
         for t in ts if wait else ():
             t.join(max(0, end - time.time()))
 
+    def _refresh_one(self, name):
+        try:
+            self.fetch(name)
+        finally:
+            with self.lock:
+                self.busy.discard(name)
+
+    def _fetch_gate(self, name):
+        with self.lock:
+            return self.fetch_locks.setdefault(name, threading.RLock())
+
     def fetch(self, name, also=()):
+        with self._fetch_gate(name):
+            return self._fetch(name, also)
+
+    def _fetch(self, name, also):
         now = self.app.clock()
         c = self.cfg()
         mine = {f for m, f in c['added'] if m == name} | set(also)
@@ -271,7 +292,6 @@ class Projects:
         except Exception as e:
             r, rows, err = {}, None, str(e)[:200]
         with self.lock:
-            self.busy.discard(name)
             if not self.mem.open():
                 return err  # dropped: the computer is asked again after the next poll
             old = self.seen.get(name) or {}
@@ -381,7 +401,7 @@ class Projects:
         op = body.get('op')
         if op == 'status':
             return self.status(body.get('project'))
-        if op in ('join', 'undo', 'apart', 'split'):
+        if op in ('join', 'undo', 'apart', 'split', 'auto'):
             with self.lock:
                 self._writable()
                 out = getattr(self, '_' + op)(body)
@@ -451,6 +471,40 @@ class Projects:
         if set(ids) - {p for p, _ in self.table().values()}:
             self._bad("That project isn't there anymore.", 404)
         return ids
+
+    def _auto(self, body):
+        project = body.get('project')
+        if not isinstance(project, str) or not self.copies(project):
+            self._bad('Reload the project list before picking a computer.')
+        cfg = self.cfg()
+        if 'machine' not in body:
+            cfg['auto'].pop(project, None)
+        else:
+            target = [body.get('machine'), body.get('folder')]
+            if not any([c['machine'], c['folder']] == target and not c.get('unread') for c in self.copies(project)):
+                self._bad('Pick a readable folder on this project.')
+            cfg['auto'][project] = target
+        self._keep(cfg)
+
+    def auto_copy(self, folder):
+        """Only an explicit folder can identify a project. Never infer a rule from the prompt."""
+        if not folder:
+            return None
+        with self.lock:
+            rules = self.cfg()['auto']
+            if not rules:
+                return None
+            projects = {p for (m, f), (p, _) in self.table().items() if f == self._fold(m, folder)}
+            if not projects.intersection(rules):
+                return None
+            if len(projects) != 1:
+                self._bad('This folder names several projects. Pick a computer instead of Auto.')
+            project = next(iter(projects))
+            target = rules[project]
+            for copy in self.copies(project):
+                if target == [copy['machine'], copy['folder']] and not copy.get('unread'):
+                    return tuple(target)
+            self._bad('The folder picked for Auto is missing or unreadable. Check Settings > Projects.')
 
     def _join(self, body):
         keep, *rest = self._ids(body)
@@ -574,6 +628,10 @@ class Projects:
         f = clean_folder(body.get('folder'))
         if not f:
             self._bad("Name a folder the way Switchboard shows it, like work/notes.")
+        with self._fetch_gate(name):
+            return self._edit_folder(name, f, op)
+
+    def _edit_folder(self, name, f, op):
         self._writable()
         same = lambda x: x[0] == name and self._fold(name, x[1]) == self._fold(name, f)
         if op == 'add':

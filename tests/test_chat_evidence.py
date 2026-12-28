@@ -1,0 +1,240 @@
+"""No real provider, sign-in, window or server."""
+import base64
+from pathlib import Path
+import struct
+import sys
+import unittest
+from unittest import mock
+import zlib
+
+ROOT = Path(__file__).resolve().parents[1]
+if not all((ROOT / f).is_file() for f in ('agent/sb.py', 'tests/test_changes.py', 'tests/helpers.py',
+                                         'tests/test_rpc.py', 'server/features.py', 'server/changes.py')):
+    raise unittest.SkipTest('Requires the helper and server sources')
+
+from tests.test_changes import ChangesBase, SID, SID2
+
+
+def control(width, active):
+    def chunk(kind, data):
+        return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+
+    pixels = b'\0' + bytes([220 if active else 50, 70, 120]) * width
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', width, 1, 8, 2, 0, 0, 0)) +
+            chunk(b'IDAT', zlib.compress(pixels)) + chunk(b'IEND', b''))
+
+
+class Evidence(ChangesBase):
+    def setUp(self):
+        super().setUp()
+        self.launch = self.sb._spawn_detached = mock.Mock()
+        self.run_review = self.sb._idea_run = mock.Mock(return_value='CLEAN\nChecked the summary.')
+        self.check_account = self.sb._idea_account
+        self.ready = self.sb._idea_account = mock.Mock(return_value=dict(id='default', name='Personal'))
+
+    def op(self, op, **fields):
+        return self.ask('chat_evidence', op=op, **fields)
+
+    def test_checks_are_local_to_the_exact_project(self):
+        path = self.sb.SB_HOME / 'folder-checks.json'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.sb.cfg_write(path, {str(self.top.parent): ['tracked-clean']})
+        self.op('checks', ok=False)
+        self.sb.cfg_write(path, {str(self.top): ['unknown']})
+        self.op('checks', ok=False)
+        self.sb.cfg_write(path, {str(self.top): ['tracked-clean', 'whitespace']})
+        self.assertIn('tracked-clean · passed', self.op('checks')['checks'])
+        self.put('a.txt', 'bad space  \n')
+        rows = self.op('checks')['checks']
+        self.assertEqual(rows, ['whitespace · failed', 'tracked-clean · failed', 'staged-clean · not checked'])
+
+    def test_empty_review_and_ambiguous_answer(self):
+        with mock.patch.object(self.sb, 'codex_find', return_value={'cwd': str(self.top)}):
+            self.op('preview', summary='password=private', ok=False)
+            self.run_review.return_value = 'CLEAN? I could not check.'
+            rid = self.op('preview', summary='New input')['ticket']
+            self.op('start', summary='New input', ticket=rid)
+            self.sb._idea_worker(SID, rid)
+            self.assertEqual(self.op('status')['reviews'][0]['state'], 'answered')
+
+    def test_preview_cancel_changed_revision_and_replay(self):
+        self.put('a.txt', 'password=hidden')
+        summary = 'Review button\npassword=hidden\n.env'
+        # Non-Codex chats cannot use Codex as a reviewer (it cannot turn off its read tools).
+        self.assertIn('Claude Code', self.op('status')['unavailable'])
+        self.op('preview', summary=summary, ok=False)
+        with mock.patch.object(self.sb, 'codex_find', return_value={'cwd': str(self.top)}):
+            self.assertNotIn('unavailable', self.op('status'))
+            seen = self.op('preview', summary=summary)
+            self.assertEqual(seen['preview']['reviewer'], 'Claude Code')
+            self.assertNotIn('hidden', seen['preview']['prompt'])
+            self.assertNotIn('.env', seen['preview']['prompt'])
+            self.assertEqual(self.op('status')['reviews'], [])
+            self.launch.assert_not_called()
+            self.put('a.txt', 'changed again')
+            self.op('start', ticket=seen['ticket'], summary=summary, ok=False)
+            self.launch.assert_not_called()
+            ticket = self.op('preview', summary=summary)['ticket']
+            self.op('start', ticket=ticket, summary='different', ok=False)
+            for _ in range(2):
+                self.op('start', ticket=ticket, summary=summary)
+            self.launch.assert_called_once()
+            self.assertEqual(self.op('status')['reviews'][0]['state'], 'running')
+            for _ in range(2):
+                self.sb._idea_worker(SID, ticket)
+            self.run_review.assert_called_once()
+            self.assertEqual(self.op('status')['reviews'][0]['state'], 'clean')
+            self.assertEqual(self.op('status', sid=SID2)['reviews'], [])
+
+    def test_other_direction_failure_and_unavailable(self):
+        with mock.patch.object(self.sb, 'codex_find', return_value={'cwd': str(self.top)}):
+            result = self.op('preview', summary='Review')
+            self.assertEqual(result['preview']['reviewer'], 'Claude Code')
+            self.op('start', ticket=result['ticket'], summary='Review')
+            self.run_review.side_effect = TimeoutError
+            self.sb._idea_worker(SID, result['ticket'])
+            self.assertEqual(self.op('status')['reviews'][0]['state'], 'failed')
+            for problem in (self.sb.RpcError('Sign in first.'), ValueError()):
+                self.ready.side_effect = problem
+                self.op('preview', summary='Review', ok=False)
+            self.launch.assert_called_once()
+
+    def test_account_checks_run_before_any_provider_message(self):
+        with mock.patch.object(self.sb, 'accounts', return_value=[dict(id='default')]), \
+                mock.patch.object(self.sb, 'account_status_ask', return_value={'signed_in': False}) as status, \
+                mock.patch.object(self.sb, '_claude_exe', return_value='claude'), \
+                mock.patch.object(self.sb, 'claude_env', return_value={}), \
+                mock.patch.object(self.sb, 'run_tree', return_value=mock.Mock(returncode=0, stdout='--tools')) as cli:
+            with self.assertRaises(self.sb.RpcError):
+                self.check_account('Claude Code', None)
+            cli.assert_not_called()
+            status.return_value = dict(signed_in=True, method='claude.ai')
+            with self.assertRaises(self.sb.RpcError):
+                self.check_account('Claude Code', None)
+            self.assertIn('--help', cli.call_args.args[0])
+        with self.assertRaises(self.sb.RpcError):
+            self.check_account('Codex', None)
+        self.run_review.assert_not_called()
+
+    def test_references_are_relative_and_pinned(self):
+        self.put('view.py', 'one\ntwo\n')
+        self.commit('Add view')
+        self.run_review.return_value = 'view.py:2 change this. ../other.py:3'
+        with mock.patch.object(self.sb, 'codex_find', return_value={'cwd': str(self.top)}):
+            rid = self.op('preview', summary='view.py:2')['ticket']
+            self.op('start', summary='view.py:2', ticket=rid)
+            self.sb._idea_worker(SID, rid)
+            self.assertEqual(self.op('status')['reviews'][0]['links'], ['view.py:2'])
+            self.assertIn('two', self.op('line', ref='view.py:2', ticket=rid)['excerpt'])
+            self.op('line', ref='view.py:2', ticket=rid, sid=SID2, ok=False)
+            self.put('view.py', 'three')
+            self.op('line', ref='view.py:2', ticket=rid, ok=False)
+
+    def test_picker_lists_only_single_root_previews_and_saves_nothing(self):
+        for name in ['view.png', '.hidden.png', 'other.txt']:
+            (self.top / name).write_bytes(control(2, True))
+        (self.top / 'folder.png').mkdir()
+        self.assertEqual(self.op('previews')['previews'], ['view.png'])
+        self.assertNotIn('before', self.op('status'))
+
+    def test_revision_change_during_import_does_not_replace_before(self):
+        source = self.top / 'preview.png'
+        source.write_bytes(control(3, False))
+        with mock.patch.object(self.sb, '_idea_revision', side_effect=[(str(self.top), 'a'), (str(self.top), 'b')]):
+            self.op('before', source=source.name, description='Test view', ok=False)
+        self.assertNotIn('before', self.op('status'))
+
+    def test_lost_review_reply_recovers_by_ticket_without_sending_diff(self):
+        self.put('a.txt', 'password=private-change')
+        with mock.patch.object(self.sb, 'codex_find', return_value={'cwd': str(self.top)}):
+            rid = self.op('preview', summary='Check layout')['ticket']
+            self.op('start', summary='Check layout', ticket=rid)
+            self.assertEqual(self.op('status')['reviews'][0]['ticket'], rid)
+            self.sb._idea_worker(SID, rid)
+            self.assertNotIn('private-change', self.run_review.call_args.args[-1])
+            self.assertEqual(self.op('status')['reviews'][0]['state'], 'clean')
+            self.launch.assert_called_once()
+
+    def test_pair_discard_wrong_chat_reconnect_and_delete(self):
+        source = self.top / 'preview.png'
+        args = dict(source=source.name, description='Button in dark mode')
+        self.op('after', ok=False, **args)
+        self.op('before', ok=False, **args)
+        self.op('before', source='../preview.png', ok=False)
+        source.write_bytes(control(3, False))
+        ticket = self.op('before', **args)['ticket']
+        self.op('discard', ticket=ticket)
+        self.op('save', ticket=ticket, ok=False)
+        ticket = self.op('before', **args)['ticket']
+        self.op('save', ticket=ticket, sid=SID2, ok=False)
+        pair = self.op('save', ticket=ticket)
+        source.write_bytes(control(4, True))
+        after = self.op('after', **args)
+        self.op('save', ticket=after['ticket'], version=pair['version'])
+        saved = self.op('status')
+        self.assertNotEqual(saved['before']['size'], saved['after']['size'])
+        self.assertEqual(base64.b64decode(saved['before']['png']), control(3, False))
+        self.assertEqual(base64.b64decode(saved['after']['png']), control(4, True))
+        self.assertNotIn('before', self.op('status', sid=SID2))
+        self.op('delete', version=pair['version'], ok=False)
+        self.op('delete', version=saved['version'])
+        self.assertNotIn('after', self.op('status'))
+        self.assertEqual(source.read_bytes(), control(4, True))
+        self.launch.assert_not_called()
+
+    def test_no_space_or_permission(self):
+        (self.top / 'preview.png').write_bytes(control(2, True))
+        for exc in (PermissionError(), OSError(28, 'Full')):
+            with mock.patch.object(self.sb, 'cfg_write', side_effect=exc):
+                self.op('before', source='preview.png', description='Light', ok=False)
+        self.assertNotIn('before', self.op('status'))
+
+    def test_server_blocks_non_app_and_strips_untrusted_fields(self):
+        with mock.patch.object(sys, 'path', [str(ROOT / 'server')] + sys.path):
+            try:
+                import features
+                import changes
+            except ModuleNotFoundError as exc:
+                self.skipTest('Server dependency missing: ' + exc.name)
+        feat = mock.Mock()
+        feat.app._by_person.side_effect = PermissionError
+        with self.assertRaises(PermissionError):
+            features.Features.post(feat, '/api/chat-evidence', {}, 'chat')
+        feat.changes.evidence.assert_not_called()
+        route = mock.Mock()
+        route.app._machine.return_value = '1'
+        route.app.fleet.state = {'1': {'features': ['chat_evidence']}}
+        changes.Changes.evidence(route, dict(op='before', sid=SID, command='ignored', cwd='ignored'))
+        route._ask.assert_called_once_with('1', dict(op='before', sid=SID, verb='chat_evidence'))
+
+    def test_long_file_paths_survive_redaction_and_corrupt_json_is_skipped(self):
+        text = '\n'.join([
+            'Changed native/crates/sb-desktop/src/changes_view.rs:152',
+            'Changed ios/App/V4/ChatEvidenceView.swift:85',
+            'tok ' + 'A' * 36,
+            'b64 AbCdEfGhIjKlMnOpQrStUvWxYz012345/6789==',
+            'sk-1234567890abcdef',
+            '.env',
+        ])
+        clean = self.sb._idea_summary(text).splitlines()
+        self.assertIn('native/crates/sb-desktop/src/changes_view.rs:152', clean[0])
+        self.assertIn('ios/App/V4/ChatEvidenceView.swift:85', clean[1])
+        self.assertEqual(clean[2:], ['[removed]'] * 4)
+        bad = self.sb.SB_HOME / 'chat-evidence' / SID / ('a' * 32 + '.json')
+        bad.parent.mkdir(parents=True, exist_ok=True)
+        bad.write_text('{broken', encoding='utf-8')
+        self.assertEqual(self.op('status')['reviews'], [])
+
+    def test_windows_case_mismatch_png_still_loads(self):
+        source = self.top / 'preview.png'
+        source.write_bytes(control(3, False))
+        real_resolve = Path.resolve
+
+        def win_resolve(path_obj, *a, **kw):
+            r = real_resolve(path_obj, *a, **kw)
+            return r.with_name(r.name.upper()) if r.name == 'preview.png' else r
+
+        with mock.patch.object(Path, 'resolve', win_resolve), \
+                mock.patch.object(self.sb.os.path, 'normcase', lambda s: s.lower()):
+            got = self.sb._idea_png(str(self.top), 'preview.png')
+        self.assertEqual(got['source'], 'preview.png')

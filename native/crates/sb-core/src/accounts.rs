@@ -1400,6 +1400,15 @@ fn build_rows(src: &Sources, now: f64, reading: bool) -> Vec<(Account, Option<St
     out
 }
 
+fn plan_left(used: f64) -> String {
+    let left = (100.0 - used).max(0.0);
+    if left > 0.0 && left < 0.5 {
+        "<1% of the plan left".into()
+    } else {
+        format!("{}% of the plan left", left.round() as i64)
+    }
+}
+
 fn windows_of(
     r: &ApiAccountRow,
     usage: Option<&ApiAccount>,
@@ -1428,7 +1437,7 @@ fn windows_of(
                 } else {
                     u.plan_remaining
                         .map(|v| format!("{} of the plan left", crate::api::money(v, u.currency.as_deref())))
-                        .or_else(|| pct.map(|p| format!("{}% of the plan left", (100.0 - p).round().max(0.0) as i64)))
+                        .or_else(|| pct.map(plan_left))
                 };
                 return vec![Win {
                     kind: WinKind::Plan,
@@ -1448,7 +1457,7 @@ fn windows_of(
                 absent: false,
                 reset: b.plan_reset,
                 pace: None,
-                sub: pct.map(|p| format!("{}% of the plan left", (100.0 - p).round().max(0.0) as i64)),
+                sub: pct.map(plan_left),
                 group: None,
             }]
         }
@@ -1690,14 +1699,17 @@ pub fn usage_list(groups: &[UsageGroup], focus: Option<&str>) -> Vec<Account> {
         .iter()
         .map(|g| {
             let mut row = g.row.clone();
-            row.id = focus.filter(|f| g.matches(f)).map(str::to_owned).unwrap_or_else(|| usage_key(&g.members[0]));
+            row.id = focus
+                .filter(|f| g.matches(f))
+                .map(str::to_owned)
+                .unwrap_or_else(|| usage_key(g.members.first().unwrap_or(&g.row)));
             row
         })
         .collect()
 }
 
 pub fn thousands(n: i64) -> String {
-    let d = n.abs().to_string();
+    let d = n.unsigned_abs().to_string();
     let mut out = String::new();
     for (i, c) in d.chars().enumerate() {
         if i > 0 && (d.len() - i).is_multiple_of(3) {
@@ -2646,6 +2658,18 @@ mod tests {
         assert!(!model_fits(&a, get("own"), "opus"));
         assert!(!model_fits(&a, get("default"), "kimi-k3"));
         assert!(model_fits(&a, get("default"), "opus"));
+    }
+
+    #[test]
+    fn usage_handles_an_empty_group_and_numeric_boundaries() {
+        let m = machine("desk", json!([{"id":"default","name":"Home Office"}]));
+        let row = build_from(&[m], None).remove(0);
+        let key = usage_key(&row);
+        let groups = [UsageGroup { row, members: vec![] }];
+        assert_eq!(usage_list(&groups, Some("missing"))[0].id, key);
+        assert_eq!(thousands(i64::MIN), "-9,223,372,036,854,775,808");
+        assert_eq!(plan_left(99.96), "<1% of the plan left");
+        assert_eq!(plan_left(100.0), "0% of the plan left");
     }
 
     #[test]

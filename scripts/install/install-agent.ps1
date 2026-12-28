@@ -74,34 +74,35 @@ function PyRuns([string]$exe) {
 }
 function OwnPython([string]$archive, [string]$pin) {
     $exe = Join-Path $OwnPy 'python.exe'
-    # (one an earlier run could not delete, because a program still ran from it)
-    if (Test-Path $OwnPy) { Remove-Item -Recurse -Force "$OwnPy.old" -ErrorAction SilentlyContinue }
     $has = (Test-Path $exe) -and (PyRuns $exe)
     $same = $has -and ((Get-Content (Join-Path $OwnPy '.pin') -ErrorAction SilentlyContinue | Select-Object -First 1) -eq $pin)
     if ($same) { return $exe }
     if ((Get-FileHash -Algorithm SHA256 $archive).Hash.ToLower() -ne $pin.ToLower()) { Die 'Python for this PC did not match its checksum; nothing was changed.' }
-    $new = "$OwnPy.new"
-    Remove-Item -Recurse -Force $new -ErrorAction SilentlyContinue
-    New-Item -ItemType Directory -Force $new | Out-Null
-    Quietly { & tar.exe -xzf $archive -C $new --strip-components 1 2>$null | Out-Null }
-    if ($LASTEXITCODE -ne 0 -or -not (PyRuns (Join-Path $new 'python.exe'))) {
-        Remove-Item -Recurse -Force $new -ErrorAction SilentlyContinue
-        if ($has) { return $exe }
-        Say "(Switchboard's own Python does not run on this PC, so this PC's own is used.)"
-        return $null
-    }
-    Set-Content -Path (Join-Path $new '.pin') -Value $pin -Encoding ascii
+    $stage = "$OwnPy.stage." + [guid]::NewGuid().ToString('N')
+    $new = Join-Path $stage 'new'
+    $previous = Join-Path $stage 'previous'
     try {
-        if (Test-Path $OwnPy) { Remove-Item -Recurse -Force "$OwnPy.old" -ErrorAction SilentlyContinue; Move-Item $OwnPy "$OwnPy.old" }
-        Move-Item $new $OwnPy
-        Remove-Item -Recurse -Force "$OwnPy.old" -ErrorAction SilentlyContinue
-    } catch {
-        Remove-Item -Recurse -Force $new -ErrorAction SilentlyContinue
-        if (-not (Test-Path $OwnPy) -and (Test-Path "$OwnPy.old")) { Move-Item "$OwnPy.old" $OwnPy }
-        if ($has) { Say "(Switchboard's own Python is in use, so the one that is here stays until the next update.)"; return $exe }
-        return $null
+        New-Item -ItemType Directory -Force $new | Out-Null
+        Quietly { & tar.exe -xzf $archive -C $new --strip-components 1 2>$null | Out-Null }
+        if ($LASTEXITCODE -ne 0 -or -not (PyRuns (Join-Path $new 'python.exe'))) {
+            if ($has) { return $exe }
+            Say "(Switchboard's own Python does not run on this PC, so this PC's own is used.)"
+            return $null
+        }
+        Set-Content -LiteralPath (Join-Path $new '.pin') -Value $pin -Encoding ascii
+        if (Test-Path -LiteralPath $OwnPy) { [IO.Directory]::Move($OwnPy, $previous) }
+        [IO.Directory]::Move($new, $OwnPy)
+        Remove-Item -LiteralPath $previous -Recurse -Force -ErrorAction SilentlyContinue
+        return $exe
+    } finally {
+        if ((Test-Path -LiteralPath $previous) -and -not (Test-Path -LiteralPath $OwnPy)) {
+            try { [IO.Directory]::Move($previous, $OwnPy) }
+            catch { Write-Warning "Restore the previous Python from $previous" }
+        }
+        Remove-Item -LiteralPath $new -Recurse -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $previous) { Write-Warning "Kept the previous Python in $previous" }
+        else { Remove-Item -LiteralPath $stage -Force -ErrorAction SilentlyContinue }
     }
-    return $exe
 }
 function PinOf([string]$sums, [string]$name) {
     foreach ($l in ($sums -split "`n")) {

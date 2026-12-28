@@ -25,6 +25,26 @@ class Folder(unittest.TestCase):
 
 
 class SwitchTest(Folder):
+    def test_boundary_and_failed_publish_with_full_history(self):
+        self.log.write_bytes(b'old\nabc\ndef\n')
+        logfile.switch(self.log, 4)
+        self.assertEqual(logfile.old(self.log, 1).read_bytes(), b'abc\ndef\n')
+        for n in (2, 3):
+            logfile.old(self.log, n).write_text(str(n))
+        self.log.write_text('live')
+        before = {f.name: f.read_bytes() for f in self.d.iterdir()}
+        real = os.replace
+
+        def fail(a, b):
+            if a == logfile.old(self.log, 'new'):
+                raise OSError('busy')
+            real(a, b)
+
+        with mock.patch.object(logfile.os, 'replace', fail), self.assertRaises(OSError):
+            logfile.switch(self.log, 4)
+        self.assertEqual({f.name: f.read_bytes() for f in self.d.iterdir()}, before)
+
+
     def test_a_log_past_the_limit_is_emptied_and_three_old_ones_stay(self):
         for i in range(6):
             self.log.write_text(f'run {i}\n' * 10)
@@ -46,8 +66,17 @@ class SwitchTest(Folder):
 
     def test_a_disk_with_no_room_leaves_the_log_as_it_was(self):
         self.log.write_text('x\n' * 100)
-        with mock.patch.object(logfile.shutil, 'copyfileobj', side_effect=OSError(28, 'No space left on device')):
+        # Rotation now writes bounded chunks directly. Fail the actual output.
+        def full(path, mode):
+            f = open(path, mode)
+            if mode == 'wb':
+                f.write = mock.Mock(side_effect=OSError(28, 'No space left on device'))
+                writes.append(f.write)
+            return f
+        writes = []
+        with mock.patch.object(logfile, 'open', full, create=True):
             logfile.trim(self.d, 50)
+        writes[0].assert_called_once()
         self.assertEqual((self.log.read_text(), self.names()), ('x\n' * 100, ['server.log']))
 
     @unittest.skipIf(os.name == 'nt', 'a file held open by another program is emptied in place on a Mac and Linux')
@@ -70,6 +99,41 @@ class SwitchTest(Folder):
         for part in parts:  # what's missing was written as a log was emptied: between two of them, never inside one
             self.assertEqual(part, list(range(part[0], part[-1] + 1)) if part else [])
         self.assertGreater(sum(map(bool, parts)), 1, 'it went on writing after the log was emptied')
+
+    def test_busy_rotation_preserves_even_the_oldest_archive(self):
+        for n in (1, 2, 3):
+            logfile.old(self.log, n).write_bytes(str(n).encode())
+        self.log.write_bytes(b'live')
+        real = os.replace
+
+        def grow(a, b):
+            real(a, b)
+            if a == logfile.old(self.log, 'new'):
+                with self.log.open('ab') as f:
+                    f.write(b'x' * 30)
+
+        with mock.patch.object(logfile.os, 'replace', grow):
+            logfile.switch(self.log, 4)
+        self.assertEqual(self.everything(), '321live' + 'x' * 30)
+        self.assertEqual(len(self.names()), 4)
+
+    def test_busy_rotation_leaves_no_duplicate_archive(self):
+        self.log.write_text('first\n' * 10)
+        logfile.old(self.log, 1).write_text('older\n')
+        real = os.replace
+
+        def grow(a, b):
+            real(a, b)
+            if Path(a) == logfile.old(self.log, 'new') and Path(b) == logfile.old(self.log, 1):
+                with self.log.open('a') as f:
+                    f.write('late\n' * 50)  # more than four catch-up reads
+
+        with mock.patch.object(logfile.os, 'replace', grow):
+            logfile.trim(self.d, 50)
+        self.assertEqual(self.log.read_text(), 'first\n' * 10 + 'late\n' * 50)
+        self.assertEqual(self.everything(), 'older\n' + self.log.read_text())
+        logfile.trim(self.d, 200)
+        self.assertEqual(self.everything(), 'older\n' + 'first\n' * 10 + 'late\n' * 50)
 
     def test_what_is_written_until_the_log_is_emptied_is_kept(self):
         self.log.write_text('x\n' * 100)

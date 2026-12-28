@@ -3,6 +3,11 @@ import json, os, shutil, subprocess, sys, tempfile, threading, time, unittest
 from pathlib import Path
 from unittest import mock
 
+
+_PRIVATE = ('agent/sb.py', 'server/server.py', 'server/fleet.py', 'server/master.py', 'server/master_checks.py')
+if not all((Path(__file__).resolve().parents[1] / path).is_file() for path in _PRIVATE):
+    raise unittest.SkipTest('Private files are missing from this export.')
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'server'))
 sys.path.insert(0, str(ROOT / 'agent'))
@@ -88,6 +93,23 @@ class WorktreeGitTest(unittest.TestCase):
             sb_mod.wt_pr(dict(req, comment=True))
             self.assertEqual(gh.call_count, 3)
             self.assertIn('repos/work/project/issues/7/comments', gh.call_args.args[0])
+
+    def test_worker_status_reads_one_git_snapshot(self):
+        repo = _init_repo(self.root / 'app')
+        file = repo / 'part'
+        file.write_text('first', encoding='utf-8')
+        _git(repo, 'add', '.')
+        _git(repo, 'commit', '-m', 'first')
+        file.write_text('second', encoding='utf-8')
+        _git(repo, 'add', '.')
+        file.write_text('third', encoding='utf-8')
+        (repo / 'new').write_text('new', encoding='utf-8')
+        with mock.patch.object(sb_mod, '_Git', wraps=sb_mod._Git) as snapshots:
+            status = sb_mod._wt_status_info(repo)
+        self.assertEqual(snapshots.call_count, 1)
+        self.assertEqual(status['branch'], 'stage')
+        self.assertEqual(status['head'], _git(repo, 'rev-parse', 'HEAD'))
+        self.assertEqual((status['staged'], status['modified'], status['untracked']), (1, 1, 1))
 
     def test_master_git_never_runs_project_programs(self):
         repo = _init_repo(self.root / 'app')
@@ -180,6 +202,7 @@ class WorktreeGitTest(unittest.TestCase):
             # After merge, clean worktree can be safely removed
             rm = sb_mod.rpc_master('wt_remove', {'worktree': w['worktree'], 'base_branch': 'stage'})
             self.assertTrue(rm['removed'], rm)
+            self.assertTrue(rm['branch_deleted'], rm)
             self.assertFalse(Path(w['path']).exists())
 
         final_txt = _git(repo, 'show', 'stage:module.py')
@@ -210,6 +233,29 @@ class WorktreeGitTest(unittest.TestCase):
             self.merge({'folder': 'app', 'job_id': 'm-000000000001', 'branch': w_bad['branch'],
                         'base_branch': 'stage', 'check_cmd': 'never run'})
         self.assertEqual(_git(repo, 'rev-parse', 'stage'), head_before)
+
+    def test_status_info_accepts_windows_crlf(self):
+        fake = (
+            f"# branch.oid {'a' * 40}\r\n"
+            "# branch.head sb/m-000000000001/w-1\r\n"
+            "? untracked.txt\r\n"
+        )
+        with mock.patch.object(sb_mod, '_git_run', return_value=(0, fake, '')):
+            st = sb_mod._wt_status_info(Path('/tmp/wt'))
+        self.assertEqual(st['head'], 'a' * 40)
+        self.assertEqual(st['branch'], 'sb/m-000000000001/w-1')
+        self.assertTrue(st['dirty'])
+        self.assertEqual(st['untracked'], 1)
+
+    def test_cleanup_does_not_report_a_replaced_folder_as_removed(self):
+        path = sb_mod._wt_dir('m-000000000002', 'w-000000000001')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        req = {'worktree': 'wt:m-000000000002/w-000000000001', 'base_branch': 'stage'}
+        self.assertTrue(sb_mod.wt_remove(req)['already_gone'])
+        path.write_text('keep')
+        with self.assertRaises(sb_mod.RpcError):
+            sb_mod.wt_remove(req)
+        self.assertEqual(path.read_text(), 'keep')
 
     def test_unsaved_worktree_is_never_removed(self):
         repo = _init_repo(self.root / 'proj')
@@ -274,6 +320,11 @@ class WorktreeGitTest(unittest.TestCase):
         self.assertTrue(sb_mod.wt_merge(args)['already_merged'])
         self.assertEqual((repo / 'private.txt').read_text(), 'untouched')
         self.assertFalse((self.root / '.switchboard-worktrees' / args['job_id'] / 'merge-int').exists())
+        (repo / '.git' / 'info' / 'exclude').write_text('ignored.txt\n')
+        (wt_path / 'ignored.txt').write_text('keep')
+        self.assertFalse(sb_mod.wt_remove({'worktree': w['worktree'], 'base_branch': 'stage'})['removed'])
+        self.assertTrue(wt_path.exists())
+        (wt_path / 'ignored.txt').unlink()
         rm3 = sb_mod.rpc_master('wt_remove', {'worktree': w['worktree'], 'base_branch': 'stage'})
         self.assertTrue(rm3['removed'])
         self.assertFalse(wt_path.exists())
@@ -358,7 +409,7 @@ class FleetStub:
                     'ok': True, 'machine': mname, 'os': 'mac', 'agents_ok': True,
                     'sessions': [dict(s) for s in self.sessions[mname]],
                     'replaced': [], 'limits': None, 'mem': self.mem[mname], 'disk': self.disk[mname],
-                    'features': ['master_pinned', 'spend', 'search', 'codex', 'start_id'],
+                    'features': ['master_pinned', 'worker_cleanup', 'spend', 'search', 'codex', 'start_id'],
                     'spend': rep,
                 }
             if v == 'wt_issues':
@@ -448,6 +499,215 @@ class MasterAgentServerTest(unittest.TestCase):
         app.post = post
         return app
 
+    def test_auto_master_keeps_its_first_destination_on_retry(self):
+        app = self.make()
+        request = dict(goal='Review', folder='repo', request_id='auto-master-request')
+        with mock.patch.object(app.feat.auto, 'route', return_value=dict(
+                machine='studio', folder='repo', why='Has the project.')) as route:
+            first = app.post('/api/master', request)
+            self.assertTrue(app.post('/api/master', request)['again'])
+            self.assertEqual(first['job']['machine'], 'studio')
+            self.assertEqual(route.call_count, 1)
+            self.assertTrue(route.call_args.kwargs['rules_only'])
+
+    def test_creation_retries_only_an_unsaved_job_and_holds_gate_at_launch(self):
+        app = self.make()
+        jobs = app.feat.master
+        body = dict(goal='Review', machine='studio', folder='repo', request_id='stable-master-request')
+        with mock.patch.object(jobs.mem, 'save', side_effect=OSError('disk full')):
+            with self.assertRaises(server.HttpError):
+                app.post('/api/master', body)
+        self.assertFalse(jobs.jobs)
+        start = jobs._start_master
+
+        def launch(jid, prompt):
+            self.assertTrue(jobs.operations[jid]._is_owned())
+            return start(jid, prompt)
+        with mock.patch.object(jobs, '_start_master', launch):
+            app.post('/api/master', body)
+            self.assertTrue(app.post('/api/master', body)['again'])
+        self.assertEqual(len(self.stub.calls_of('start')), 1)
+
+    def test_late_open_keeps_existing_jobs_and_indexes(self):
+        app = self.make()
+        jobs = app.feat.master
+        first = app.post('/api/master', dict(goal='First', machine='studio', folder='repo'))['job']
+        jobs.mem.loaded = False
+        jobs.jobs.clear()
+        app.post('/api/master', dict(goal='Second', machine='studio', folder='repo'))
+        self.assertIn(first['id'], json.loads(jobs.file.read_text()))
+
+    def test_stop_keeps_merged_and_skips_failed_before_launch(self):
+        app = self.make()
+        jobs = app.feat.master
+        j = app.post('/api/master', dict(goal='First', machine='studio', folder='repo'))['job']
+        workers = jobs.jobs[j['id']]['workers']
+        workers.update(a=dict(state='merged', sid='live', machine='studio'),
+                       b=dict(state='failed', job='lost', machine='studio'))
+        with mock.patch.object(jobs, '_detail', return_value={}), mock.patch.object(app, '_call', return_value={}) as call:
+            jobs.stop(j['id'])
+            self.assertFalse(any(c.args[1]['verb'] == 'job' for c in call.call_args_list))
+            self.assertEqual(workers['a']['state'], 'merged')
+
+    def test_unresolved_master_does_not_match_missing_sid_or_block_worker(self):
+        app = self.make()
+        jobs = app.feat.master
+        jid = app.post('/api/master', dict(goal='First', machine='studio', folder='repo'))['job']['id']
+        j = jobs.jobs[jid]
+        j['master'].update(status='starting', job='ticket', sid=None)
+        snap = {'studio': dict(online=True, sessions=[dict(status='stopped'), dict(sid='s', status='stopped')])}
+        with mock.patch.object(app, '_call', return_value={}):
+            jobs._poll_job(jid, snap)
+        self.assertEqual(j['master']['status'], 'starting')
+        w = j['workers']['w'] = dict(machine='studio', state='starting', job='other')
+        with mock.patch.object(app, '_call', side_effect=[jobs.HttpError(503, 'offline'), dict(sid='s')]):
+            jobs._poll_job(jid, snap)
+        self.assertEqual(w['state'], 'stopped')
+
+    def test_many_worker_poll_is_linear_and_saves_once(self):
+        app = self.make()
+        jobs = app.feat.master
+        jid = app.post('/api/master', dict(goal='Check', machine='studio', folder='repo'))['job']['id']
+        job = jobs.jobs[jid]
+        job['master']['status'] = 'busy'
+        class Rows(list):
+            scans = 0
+            def __iter__(self):
+                self.scans += 1
+                return super().__iter__()
+        snap = app.fleet.snapshot()
+        machine = next(m for m in snap['machines'] if m['name'] == 'studio')
+        rows = machine['sessions'] = Rows([dict(sid=job['master']['sid'], status='busy')])
+        for i in range(100):
+            wid = f'w-{i:012x}'
+            rows.append(dict(sid=wid, status='idle'))
+            job['workers'][wid] = dict(id=wid, name=wid, sid=wid, machine='studio', state='working',
+                                       started_at=1, branch='sb/' + wid)
+        with mock.patch.object(app.fleet, 'snapshot', return_value=snap), mock.patch.object(
+                jobs.mem, 'save', wraps=jobs.mem.save) as saves:
+            jobs.after_poll()
+            self.assertEqual(saves.call_count, 1)
+            self.assertLessEqual(rows.scans, 3)
+            self.assertEqual(jobs.get_job(jid)['job']['workers_done'], 100)
+            jobs.after_poll()
+            self.assertEqual(saves.call_count, 1)
+        with mock.patch.object(jobs, '_usage_index', wraps=jobs._usage_index) as usage:
+            for _ in range(10):
+                jobs.get_job(jid)
+            self.assertEqual(usage.call_count, 0)
+        board = {'machines': [dict(name='studio', sessions=[rows[0]])]}
+        with mock.patch.object(jobs, '_summary', wraps=jobs._summary) as summary:
+            jobs.decorate(board)
+            self.assertEqual(summary.call_count, 1)
+        self.assertNotIn('by_worker', board['master_jobs'][0]['usage'])
+        self.assertEqual(len(jobs.get_job(jid)['job']['usage']['by_worker']), 100)
+        reopened = self.make(stub=self.stub, state=self.state)
+        self.assertEqual(reopened.feat.master.get_job(jid)['job']['workers_done'], 100)
+
+    def test_limit_does_not_resave_the_same_blocked_queue(self):
+        app = self.make()
+        jobs = app.feat.master
+        jid = app.post('/api/master', dict(goal='Check', machine='studio', folder='repo',
+            limits=dict(total_workers=1)))['job']['id']
+        jobs.jobs[jid]['workers'] = {'one': dict(machine='studio', state='done'),
+                                       'two': dict(machine=None, state='queued')}
+        with mock.patch.object(jobs.mem, 'save', wraps=jobs.mem.save) as writes:
+            for _ in range(5):
+                jobs._drain_queued(jid)
+            self.assertEqual(writes.call_count, 1)
+
+    def test_single_computer_choice_survives_restart_and_auto_placement(self):
+        app = self.make()
+        plan = dict(goal='Check', machine='studio', folder='repo', one_machine=True)
+        preview = app.post('/api/master/estimate', plan)
+        self.assertEqual([m['name'] for m in preview['estimate']['machines'] if m['allowed']], ['studio'])
+        j = app.post('/api/master', plan)['job']
+        app = self.make(stub=self.stub, state=self.state)
+        start = {'from': dict(machine='studio', sid=j['master']['sid']), 'do': 'start', 'task': 'Work'}
+        with self.assertRaises(server.HttpError):
+            app.post('/api/master/tool', dict(start, machine='laptop'))
+        self.assertEqual(app.post('/api/master/tool', start)['worker']['machine'], 'studio')
+
+    def test_fixed_list_rejects_an_unplanned_launch(self):
+        app = self.make()
+        j = app.post('/api/master', dict(goal='Check', machine='studio', folder='repo',
+            fixed_plan=True, tasks=['One', 'Two']))['job']
+        with self.assertRaises(server.HttpError):
+            app.post('/api/master/tool', {'from': dict(machine='studio', sid=j['master']['sid']),
+                'do': 'start', 'task': 'Extra', 'task_id': 't3'})
+        self.assertEqual(len(self.stub.calls_of('start')), 1)
+
+    def test_one_fleet_copy_per_queue_decision(self):
+        app = self.make()
+        jobs = app.feat.master
+        jid = app.post('/api/master', dict(goal='First', machine='studio', folder='repo'))['job']['id']
+        jobs.jobs[jid]['workers']['w'] = dict(id='w', state='queued', req_machine='studio')
+        with mock.patch.object(app.fleet, 'snapshot', wraps=app.fleet.snapshot) as snap, \
+                mock.patch.object(jobs, '_pick_machine', return_value=(None, 'offline')):
+            jobs._drain_queued(jid)
+        snap.assert_called_once_with()
+
+    def test_offline_queued_worker_does_not_block_ready_computer(self):
+        app = self.make()
+        jobs = app.feat.master
+        jid = app.post('/api/master', dict(goal='First', machine='studio', folder='repo'))['job']['id']
+        workers = jobs.jobs[jid]['workers']
+        for wid in ('a', 'b'):
+            workers[wid] = dict(state='queued', id=wid, req_machine=wid)
+        with mock.patch.object(jobs, '_pick_machine', side_effect=lambda j, name, snap:
+                               (None, 'offline') if name == 'a' else ('studio', None)), \
+                mock.patch.object(jobs, '_start_worker_now') as start:
+            jobs._drain_queued(jid)
+        start.assert_called_once_with(jid, 'b')
+        self.assertEqual(workers['a']['state'], 'queued')
+
+    def test_master_replacement_waits_for_confirmed_failure(self):
+        app = self.make()
+        jobs = app.feat.master
+        jid = app.post('/api/master', dict(goal='First', machine='studio', folder='repo'))['job']['id']
+        master = jobs.jobs[jid]['master']
+        master.update(status='starting', job='ticket', sid=None)
+        reply = dict(state='error')
+        with mock.patch.object(app, '_call', return_value=reply):
+            jobs._poll_job(jid, {'studio': dict(online=True, sessions=[])})
+            self.assertEqual(master['status'], 'starting')
+            reply['unstarted'] = True
+            jobs._poll_job(jid, {'studio': dict(online=True, sessions=[])})
+            self.assertEqual(master['status'], 'dead')
+
+    def test_only_confirmed_launch_failure_releases_worker_and_notifies_master(self):
+        app = self.make()
+        jobs = app.feat.master
+        jid = app.post('/api/master', dict(goal='First', machine='studio', folder='repo'))['job']['id']
+        j = jobs.jobs[jid]
+        w = dict(machine='studio', state='starting', job='ticket')
+        j['workers']['w'] = w
+        reply = dict(state='error')
+        with mock.patch.object(app, '_call', return_value=reply):
+            jobs._poll_worker(jid, 'w', {'studio': dict(online=True)})
+            self.assertEqual(w['state'], 'starting')
+            reply['unstarted'] = True
+            jobs._poll_worker(jid, 'w', {'studio': dict(online=True)})
+            self.assertEqual(w['state'], 'failed')
+            self.assertEqual(j['events'][-1]['kind'], 'worker_failed')
+            self.assertEqual(j['pending_event'], j['events'][-1]['seq'])
+
+    def test_usage_computed_once_and_stopped_worker_releases_slot(self):
+        app = self.make()
+        jobs = app.feat.master
+        for goal in ('First', 'Second'):
+            j = app.post('/api/master', dict(goal=goal, machine='studio', folder='repo'))['job']
+        with mock.patch.object(app.fleet, 'spend_view', return_value={}) as spend:
+            jobs.list_jobs()
+            spend.assert_called_once()
+        w = dict(machine='studio', state='working', sid='worker')
+        jobs.jobs[j['id']]['workers']['w'] = w
+        jobs._poll_worker(j['id'], 'w', {'studio': dict(online=True, sessions=[dict(sid='worker', status='stopped')])})
+        self.assertEqual(w['state'], 'stopped')
+        job = jobs.jobs[j['id']]
+        self.assertEqual(job['events'][-1]['kind'], 'worker_stopped')
+        self.assertEqual(job['pending_event'], job['events'][-1]['seq'])
+
     def test_followup_requires_idle_worker_and_never_repeats_on_lost_reply(self):
         app = self.make()
         job = app.post('/api/master', {'goal': 'Review', 'folder': 'repo', 'machine': 'studio'})['job']
@@ -468,6 +728,139 @@ class MasterAgentServerTest(unittest.TestCase):
             self.assertEqual(send.call_args.args[1]['sid'], worker['sid'])
         self.assertNotIn('check', w)
         self.assertEqual(w['state'], 'working')
+
+    def test_answer_report_once_at_capacity_and_never_type_into_a_prompt(self):
+        app = self.make()
+        job = app.post('/api/master', dict(goal='Check', folder='repo', machine='studio',
+            limits=dict(max_workers=1, total_workers=1, machines={'studio': 1})))['job']
+        auth = {'from': dict(machine='studio', sid=job['master']['sid'])}
+        w = app.post('/api/master/tool', dict(auth, do='start', task='Work', machine='studio'))['worker']
+        self.stub.sessions['studio'][-1]['status'] = 'idle'
+        self.stub.reports[w['sid']] = 'Which part?'
+        app.fleet.poll()
+        m = app.feat.master
+        m.after_poll()
+        app.fleet.state['studio']['features'].append('worker_followup')
+        for _ in range(2):
+            app.post('/api/master/tool', dict(auth, do='escalate', worker=w['id']))
+        self.assertEqual(len(m.get_job(job['id'])['job']['escalated_questions']), 1)
+        body = dict(auth, do='message', worker=w['id'], text='Part one', call_id='once')
+        for _ in range(2):
+            app.post('/api/master/tool', body)
+        self.assertFalse(m.get_job(job['id'])['job']['escalated_questions'])
+        snap = {'studio': dict(online=True, sessions=[dict(sid=w['sid'], status='waiting')])}
+        m._poll_worker(job['id'], w['id'], snap)
+        with self.assertRaises(server.HttpError):
+            app.post('/api/master/tool', dict(body, call_id='twice'))
+        self.assertEqual(len(self.stub.calls_of('resume')), 1)
+        self.stub.reports[w['sid']] = 'Finished.'
+        m._poll_worker(job['id'], w['id'])
+        self.assertEqual(m.get_job(job['id'])['job']['workers'][0]['state'], 'done')
+
+    def test_fast_launch_respects_batch_until_the_next_poll(self):
+        app = self.make()
+        job = app.post('/api/master', dict(goal='Check', folder='repo', machine='studio',
+            limits=dict(batch_size=1)))['job']
+        for i, state in enumerate(('working', 'queued', 'queued')):
+            worker = app.post('/api/master/tool', {'do':'start', 'task':str(i), 'machine':'studio',
+                'from':dict(machine='studio', sid=job['master']['sid'])})['worker']
+            self.assertEqual(worker['state'], state)
+        for count in (2, 3):
+            app.fleet.poll()
+            app.feat.master.after_poll()
+            rows = app.feat.master.get_job(job['id'])['job']['workers']
+            self.assertEqual(sum(w['state'] == 'working' for w in rows), count)
+
+    def test_stopped_worker_and_restart_never_keep_stale_batch_pending(self):
+        app = self.make()
+        job = app.post('/api/master', dict(goal='Check', folder='repo', machine='studio',
+            limits=dict(batch_size=1)))['job']
+        auth = {'from': dict(machine='studio', sid=job['master']['sid'])}
+        w1 = app.post('/api/master/tool', dict(auth, do='start', task='First', machine='studio'))['worker']
+        self.assertEqual(w1['state'], 'working')
+        # Stopping w1 before the next poll frees the batch slot at once.
+        app.post('/api/master/tool', dict(auth, do='stop', worker=w1['id']))
+        w2 = app.post('/api/master/tool', dict(auth, do='start', task='Second', machine='studio'))['worker']
+        self.assertEqual(w2['state'], 'working')
+        # After a poll clears batch_pending, reloading from disk must not resurrect it.
+        app.fleet.poll()
+        app.feat.master.after_poll()
+        reloaded = self.make(stub=self.stub, state=self.state)
+        w3 = reloaded.post('/api/master/tool', dict(auth, do='start', task='Third', machine='studio'))['worker']
+        self.assertEqual(w3['state'], 'working')
+
+    def test_asked_worker_without_question_timestamp_recovers_on_poll(self):
+        app = self.make()
+        job = app.post('/api/master', dict(goal='Check', folder='repo', machine='studio'))['job']
+        auth = {'from': dict(machine='studio', sid=job['master']['sid'])}
+        w = app.post('/api/master/tool', dict(auth, do='start', task='Work', machine='studio'))['worker']
+        m = app.feat.master
+        with m.lock:
+            m.jobs[job['id']]['workers'][w['id']].update(state='asked', question=None)
+        self.stub.sessions['studio'][-1]['status'] = 'idle'
+        self.stub.reports[w['sid']] = 'All done.'
+        app.fleet.poll()
+        m.after_poll()
+        self.assertEqual(m.get_job(job['id'])['job']['workers'][0]['state'], 'done')
+
+    def test_bad_resource_reading_cannot_satisfy_a_limit(self):
+        master = self.make().feat.master
+        job = {'limits': {'allow_home': True, 'min_free_mem_mb': 100}}
+        for value in ('large', True, float('nan')):
+            status = dict(online=True, features=['master_pinned'], mem=dict(free_mb=value))
+            ok, why, _ = master._machine_room(job, 'studio', {'studio': status})
+            self.assertFalse(ok)
+            self.assertIn('unknown', why)
+
+    def test_review_usage_is_counted_or_unknown(self):
+        app, j, w, _ = self.finished()
+        j['review_chats'] = [dict(machine='studio', sid='review')]
+        rows = {'studio/' + j['master']['sid']: 11, 'studio/' + w['sid']: 13}
+        app.feat.master._refresh_usage(j, index=({}, rows))
+        self.assertIsNone(j['usage']['total_tokens'])
+        rows['studio/review'] = 7
+        app.feat.master._refresh_usage(j, index=({}, rows))
+        self.assertEqual(j['usage']['total_tokens'], 31)
+        self.assertTrue(j['usage']['partial'])
+
+    def test_usage_includes_replaced_masters(self):
+        app, j, w, _ = self.finished()
+        j['master']['replaced'] = [dict(machine='studio', sid='previous')]
+        index = {}, {'studio/previous': 17, 'studio/' + j['master']['sid']: 11, 'studio/' + w['sid']: 13}
+        app.feat.master._refresh_usage(j, index=index)
+        self.assertEqual(j['usage']['master_tokens'], 28)
+        self.assertEqual(j['usage']['total_tokens'], 41)
+        del index[1]['studio/previous']
+        app.feat.master._refresh_usage(j, index=index)
+        self.assertEqual(j['usage']['total_tokens'], 41)
+
+    def test_get_job_refreshes_usage_after_new_fleet_poll(self):
+        app, j, w, _ = self.finished()
+        # First read samples usage and caches the current fleet poll stamp.
+        first = app.feat.master.get_job(j['id'])['job']
+        before_tokens = first['usage']['workers_tokens']
+        # A later fleet poll updates token counters without triggering a master save.
+        for s in self.stub.sessions['studio']:
+            if s['sid'] == w['sid']:
+                s['tokens'] = 777
+        app.fleet.poll()
+        second = app.feat.master.get_job(j['id'])['job']
+        self.assertEqual(second['usage']['workers_tokens'], 777)
+        self.assertNotEqual(before_tokens, 777)
+
+    def test_distinct_plan_ids_with_identical_titles_and_no_call_id(self):
+        app = self.make()
+        job = app.post('/api/master', dict(goal='Check', folder='repo', machine='studio',
+            tasks=['Work', 'Work']))['job']
+        def start(task):
+            return app.post('/api/master/tool', {'do':'start', 'task':'Work', 'task_id':task,
+                'from':dict(machine='studio', sid=job['master']['sid'])})['worker']['id']
+        one, two = start('t1'), start('t2')
+        self.assertNotEqual(one, two)
+        self.assertEqual(start('t2'), two)
+        app.post('/api/master/' + job['id'] + '/stop', {})
+        for w in app.feat.master.get_job(job['id'])['job']['workers']:
+            self.assertTrue(app.feat.master.is_worker(w['machine'] + '/' + w['sid']))
 
     def test_late_run_id_and_ordinary_tools(self):
         sid = '12345678-1111-4222-8333-444444444444'
@@ -884,6 +1277,7 @@ class MasterAgentServerTest(unittest.TestCase):
         detail = app.get('/api/master/' + j['id'])['job']
         self.assertIsNone(detail['final_report'])
         self.assertEqual(detail['check_summary']['checked'], [w['id']])
+        self.assertTrue(master.is_worker('studio/' + c['sid']))
         with self.assertRaises(server.HttpError):
             app.post('/api/master/tool', {'do':'merge', 'from':src, 'worker':w['id'], 'head':'c'*40})
         app.post('/api/master/tool', {'do':'merge', 'from':src, 'worker':w['id']})
@@ -901,6 +1295,22 @@ class MasterAgentServerTest(unittest.TestCase):
         report = app.get('/api/master/' + j['id'])['job']['final_report']
         self.assertEqual(report['pictures'], [picture])
         self.assertIn('final', report['needs_person'])
+        broken = picture[:48] + 'AAAA' + picture[52:]
+        with self.assertRaises(server.HttpError):
+            app.post(path, dict(action='pictures', head=final['head'], pictures=[broken]))
+        with mock.patch.object(master, '_pins', return_value=('c'*40, 'c'*40)), self.assertRaises(server.HttpError):
+            app.post(path, dict(action='pictures', head=final['head'], pictures=[picture]))
+        app.post(path, dict(action='pictures', head=final['head'], pictures=[picture, picture]))
+        again = self.make(stub=self.stub, state=self.state)
+        history = again.get('/api/master/' + j['id'])['job']['picture_history']
+        self.assertEqual(history, [dict(head=final['head'], picture=picture)])
+        # A failed save while attaching pictures must roll back both pictures and history in memory.
+        with mock.patch.object(master, '_save', side_effect=server.HttpError(503, 'disk full')):
+            with self.assertRaises(server.HttpError):
+                app.post(path, dict(action='pictures', head=final['head'], pictures=[picture]))
+        cur = app.get('/api/master/' + j['id'])['job']
+        self.assertEqual(cur['final_report']['pictures'], [picture, picture])
+        self.assertEqual(cur['picture_history'], [dict(head=final['head'], picture=picture)])
 
     def test_approved_command_only_and_retry_limit(self):
         app, j, w, src = self.finished('both')
@@ -1047,12 +1457,52 @@ class MasterAgentServerTest(unittest.TestCase):
         app.fleet.poll()
         app.feat.master.after_poll()
         self.passed(app, jid, w_conf['id'])
+        app.fleet.state['studio']['features'].append('worker_followup')
         c_res = app.post('/api/master/tool', {
             'do': 'merge', 'from': {'machine': 'studio', 'sid': msid}, 'worker': w_conf['id'],
         })
-        self.assertEqual(c_res['worker']['state'], 'conflict')
-        self.assertFalse(self.stub.calls_of('resume'))
+        self.assertEqual(c_res['worker']['state'], 'working')
+        app.feat.master._drain_merges(jid)
+        message, = self.stub.calls_of('resume')
+        self.assertEqual(message['sid'], w_conf['sid'])
+        self.assertIn('api.py', message['prompt'])
+        self.assertFalse(self.stub.calls_of('wt_remove'))
+        cleanup = {'action': 'cleanup', 'worker': m_res['worker']['id']}
+        folder = m_res['worker']['worktree']
+        with self.assertRaises(server.HttpError):
+            app.post('/api/master/tool', {'do': 'cleanup', 'from': src, 'worker': cleanup['worker']})
+        self.assertFalse(self.stub.calls_of('wt_remove'))
+        self.stub.unsaved_wts.add(folder)
+        with self.assertRaises(server.HttpError):
+            app.post(f'/api/master/{jid}/checks', cleanup)
+        self.stub.unsaved_wts.clear()
+        app.post(f'/api/master/{jid}/checks', cleanup)
+        self.assertTrue(self.stub.calls_of('wt_remove')[-1]['keep_branch'])
         self.assertEqual(c_res['merge']['files'], ['api.py'])
+
+    def test_conflict_returning_after_pause_or_stop_does_not_resume_worker(self):
+        for state in ('paused', 'stopped'):
+            app = self.make()
+            job = app.post('/api/master', {'goal': 'Test', 'folder': 'repo', 'machine': 'studio'})['job']
+            src = {'machine': 'studio', 'sid': job['master']['sid']}
+            w = app.post('/api/master/tool', {'do': 'start', 'from': src, 'task': 'Check', 'machine': 'studio'})['worker']
+            self.stub.sessions['studio'][-1]['status'] = 'idle'
+            app.fleet.poll()
+            app.feat.master.after_poll()
+            self.passed(app, job['id'], w['id'])
+            app.fleet.state['studio']['features'].append('worker_followup')
+            call = app._call
+
+            def finish(machine, req, *args, **kwargs):
+                if req['verb'] == 'wt_merge':
+                    app.feat.master.jobs[job['id']]['state'] = state
+                    return dict(ok=True, merged=False, conflict=True, files=['page.py'])
+                return call(machine, req, *args, **kwargs)
+
+            with mock.patch.object(app, '_call', finish):
+                result = app.post('/api/master/tool', {'do': 'merge', 'from': src, 'worker': w['id']})
+            self.assertEqual(result['merge']['state'], 'conflict')
+            self.assertFalse(self.stub.calls_of('resume'))
 
     def test_interrupted_merge_holds_following_branch_across_restart(self):
         app = self.make()

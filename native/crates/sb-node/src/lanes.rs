@@ -10,7 +10,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Stopping a chat (`busy` is asked before a stop) and letting a held message through: a line of their own, so
 /// nothing slow is ahead of them. Terminals, and the answers typed there, are no requests and never wait.
-const QUICK: [&str; 5] = ["stop", "dismiss", "budget_stop", "busy", "pass"];
+const QUICK: [&str; 7] = ["asks", "answer", "stop", "dismiss", "budget_stop", "busy", "pass"];
 /// The longest a request waits its turn, whatever its own time allows.
 const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -59,8 +59,12 @@ impl Lanes {
     }
 
     /// Waits for this request's turn. Ok: keep the permit while it runs. Err: the answer that says it did not start.
+    pub(crate) fn quick(req: &Value) -> bool {
+        req["verb"].as_str().is_some_and(|v| QUICK.contains(&v))
+    }
+
     pub(crate) async fn enter(&self, req: &Value, timeout: u64) -> Result<OwnedSemaphorePermit, Value> {
-        let quick = req["verb"].as_str().is_some_and(|v| QUICK.contains(&v));
+        let quick = Self::quick(req);
         let lane = if quick { &self.quick } else { &self.rest };
         lane.enter(PATIENCE.min(Duration::from_secs(timeout) / 2)).await.ok_or_else(|| {
             json!({"ok": false, "node_busy": true, "error": "This computer is busy with other requests. Try again in a moment."})

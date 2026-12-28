@@ -292,6 +292,37 @@ class WorkspaceSnapshotTests(unittest.TestCase):
         refs = _git(dst, 'for-each-ref', 'refs/switchboard/snap/')
         self.assertEqual(refs.strip(), '')
 
+    def test_partial_transfer_and_lost_apply_reply(self):
+        src, dst, _ = self._make_pair('retry')
+        (src / 'keep.txt').write_text('in progress')
+        original = _tree_digest(src)
+        sys.path.insert(0, str(ROOT / 'server'))
+        import workspace
+        body = {}
+
+        def disconnect(machine, req, timeout):
+            if req['verb'] != 'ws_apply':
+                return sb.rpc(req, 0)
+            body.update(req)
+            encoded = req['bundle_b64']
+            partial = sb.rpc(dict(req, bundle_b64=encoded[:len(encoded) // 8 * 4]), 0)
+            self.assertFalse(partial['ok'])
+            raise ConnectionError('connection lost during transfer')
+
+        ws = workspace.Workspace(SimpleNamespace(_call=disconnect), None, ValueError)
+        with self.assertRaises(ConnectionError):
+            ws.transfer(None, 'source', 'destination', {'folder': 'retry-src'}, 'retry-dst')
+        self.assertEqual(_tree_digest(src), original)
+        self.assertEqual(_git(dst, 'worktree', 'list', '--porcelain').count('worktree '), 1)
+        first = sb.rpc(body, 0)
+        self.assertTrue(first['ok'], first)
+        replay = sb.rpc(body, 0)
+        self.assertFalse(replay['ok'])
+        self.assertIn('already exists', replay['error'])
+        self.assertEqual(_git(dst, 'worktree', 'list', '--porcelain').count('worktree '), 2)
+        self.assertEqual((Path(first['path']) / 'keep.txt').read_text(), 'in progress')
+        self.assertEqual(_tree_digest(src), original)
+
     def test_ignored_paths_are_literal(self):
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
         import workspace

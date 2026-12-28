@@ -1,10 +1,28 @@
 import io, json, os, re, sys, tempfile, unittest
 from unittest import mock
+from pathlib import Path
+if not (Path(__file__).resolve().parents[1] / 'agent' / 'sb.py').is_file():
+    raise unittest.SkipTest('Helper source missing')
 from tests.helpers import fresh_sb, user, assistant, write_transcript
 
 BIG = {'input_tokens': 1, 'cache_creation_input_tokens': 0, 'cache_read_input_tokens': 640_000, 'output_tokens': 1}
 
 class HookTest(unittest.TestCase):
+    def test_unknown_codex_hook_formats_are_never_overwritten(self):
+        p = Path(self.tmp) / 'hooks.json'
+        for raw in ('[]', 'null', '{"hooks":{"Stop":{"command":"keep"}}}'):
+            p.write_text(raw)
+            with self.assertRaises(ValueError):
+                self.sb.codex_write_hooks(self.tmp, 'new')
+            self.assertEqual(p.read_text(), raw)
+
+    def test_a_failed_claude_adapter_leaves_other_providers_visible(self):
+        with mock.patch.object(self.sb.ClaudeAdapter, 'rows', side_effect=OSError()), \
+                mock.patch.object(self.sb.CodexAdapter, 'rows', return_value=[{'sid': 'other'}]):
+            failures = []
+            self.assertEqual(self.sb.agent_rows(0, [], [], [], 0, include_acp=False, failures=failures), [{'sid': 'other'}])
+            self.assertEqual(failures, ['claude'])
+
     def setUp(self):
         self.tmp = tempfile.mkdtemp(); self.sb = fresh_sb(self.tmp)
         self.t = write_transcript(self.tmp, [user('2026-10-10T01:00:00Z', 'Remember X.'), assistant('2026-10-10T01:00:05Z', 'ok', usage=BIG)])

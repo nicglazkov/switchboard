@@ -442,6 +442,13 @@ class ChangeDiffTest(ChangesBase):
         # A non-UTF-8 filename gives a clear reason instead of "no changes"
         err = self.ask('change_diff', path='bad\ufffdname.txt', ok=False)['error']
         self.assertIn('UTF-8', err)
+        # Surrogate-escaped untracked filenames from POSIX scandir serialize as valid UTF-8 and give the same error
+        with mock.patch.object(self.sb, '_git_new', return_value=['bad\udcffname.txt']):
+            r = self.ask()
+            encoded = json.dumps(r, ensure_ascii=False).encode('utf-8')
+            self.assertIn('bad\ufffdname.txt'.encode('utf-8'), encoded)
+        err2 = self.ask('change_diff', path='bad\udcffname.txt', ok=False)['error']
+        self.assertIn('UTF-8', err2)
 
 
 class RowTest(ChangesBase):
@@ -899,6 +906,10 @@ sys.exit(9)
             r = self.ask('pr')
             self.assertEqual(r['gh'], 'unsure')
             self.assertIn('includeIf', r['error'])
+            rules = gcfg.with_name('personal-rules')
+            rules.write_text(gcfg.read_text())
+            gcfg.write_text('[include]\n\tpath = personal-rules\n')
+            self.assertEqual(self.ask('pr')['gh'], 'unsure')
             self.assertEqual(self.open()['need'], 'look')
             self.assertEqual(self.posted(), [])
         finally:

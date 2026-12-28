@@ -3,6 +3,8 @@
 //! only while nothing waits for the person. Otherwise, and once closed, it waits in the Notices tray. Closing the
 //! question isn't an answer, and an answer on any device takes it away here too.
 
+use std::sync::Arc;
+
 use gpui::{
     AnyElement, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
     StatefulInteractiveElement, Styled, div, prelude::*, px, relative,
@@ -17,6 +19,7 @@ use crate::view::{BoardView, CORNER_W, Ctx};
 pub struct Optional {
     /// What the board said the words below were read for.
     of: Option<ApiOptional>,
+    card: Arc<()>,
     got: Option<ApiSetupOptions>,
     /// The rows of the question: a setting turned off here keeps its row, so it can be turned on again.
     rows: Vec<ApiSetupOption>,
@@ -50,6 +53,10 @@ impl AppState {
         if self.optional.of == self.snap.optional {
             return;
         }
+        // Do not leave a previous notice clickable while reading a new one.
+        self.optional.busy = false;
+        self.optional.card = Arc::new(());
+        self.optional.got = None;
         self.optional.of = self.snap.optional.clone();
         if self.optional.of.is_none() {
             self.optional = Optional::default();
@@ -59,17 +66,19 @@ impl AppState {
             cx.notify();
             return;
         }
-        let asked = self.optional.of.clone();
+        let asked = self.optional.card.clone();
+        let core = self.page_core.clone();
         self.call(
             cx,
-            |core| core.options(),
+            move |_| core.options(),
             move |st, res, cx| {
-                if st.optional.of != asked {
+                if !Arc::ptr_eq(&st.optional.card, &asked) {
                     return;
                 }
                 match res {
                     Ok(got) => {
                         st.optional.rows = rows(&got, &st.optional.rows);
+                        st.optional.card = Arc::new(());
                         st.optional.got = Some(got);
                     }
                     Err(e) => {
@@ -109,15 +118,21 @@ impl AppState {
         if self.optional.busy {
             return;
         }
+        let core = self.page_core.clone();
+        let shown = self.optional.card.clone();
         self.optional.busy = true;
         self.call(
             cx,
-            move |core| save(core).and_then(|_| core.options()),
+            move |_| save(&core).and_then(|_| core.options()),
             move |st, res, cx| {
+                if !Arc::ptr_eq(&st.optional.card, &shown) {
+                    return;
+                }
                 st.optional.busy = false;
                 match res {
                     Ok(got) => {
                         st.optional.rows = rows(&got, &st.optional.rows);
+                        st.optional.card = Arc::new(());
                         st.optional.got = Some(got);
                         if settles {
                             st.optional.opened = false;
@@ -158,6 +173,7 @@ impl BoardView {
             (_, Some(n)) => (n.title.clone(), n.text.clone()),
             _ => return None,
         };
+        let dismiss = o.card.clone();
         let head = div()
             .flex()
             .items_start()
@@ -166,7 +182,10 @@ impl BoardView {
                 ui::wrap(title).flex_1().min_w_0().text_size(px(13.)).font_weight(FontWeight::BOLD).text_color(t.ink),
             )
             .child(ui::icon_btn(&t, "optional-x", "x", 24.).aria_label("Dismiss").on_click(cx.listener(
-                |this, _: &ClickEvent, _, cx| {
+                move |this, _: &ClickEvent, _, cx| {
+                    if !Arc::ptr_eq(&this.app.read(cx).optional.card, &dismiss) {
+                        return;
+                    }
                     this.app.update(cx, |s, cx| match s.optional.got.as_ref().is_some_and(|g| g.ask.is_some()) {
                         true => s.close_optional(cx),
                         false => s.save_optional(|core| core.seen_options(), true, cx),
@@ -195,12 +214,16 @@ impl BoardView {
         if let Some(a) = &got.ask {
             let list = o.rows.iter().enumerate().map(|(i, r)| {
                 let (key, on) = (r.key.clone(), r.on);
-                let sw = ui::switch(&t, gpui::SharedString::from(format!("optional-{}", r.key)), on, o.busy).on_click(
-                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                let card = o.card.clone();
+                let sw = ui::switch(&t, gpui::SharedString::from(format!("optional-{}", r.key)), on, o.busy)
+                    .aria_label(r.label.clone())
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if !Arc::ptr_eq(&this.app.read(cx).optional.card, &card) {
+                            return;
+                        }
                         let key = key.clone();
                         this.app.update(cx, |s, cx| s.switch_optional(key, !on, cx));
-                    }),
-                );
+                    }));
                 div().px(px(10.)).py(px(9.)).when(i > 0, |d| d.border_t_1().border_color(t.line)).child(ui::option_row(
                     &t,
                     r.label.clone(),
@@ -210,7 +233,11 @@ impl BoardView {
                 ))
             });
             let answer = |keep: bool| {
+                let card = o.card.clone();
                 cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if !Arc::ptr_eq(&this.app.read(cx).optional.card, &card) {
+                        return;
+                    }
                     this.app.update(cx, |s, cx| s.save_optional(move |core| core.answer_options(keep), true, cx));
                 })
             };
@@ -241,9 +268,13 @@ impl BoardView {
                         .child(ui::line_btn(&t, "optional-off", 28.).child(a.off.clone()).on_click(answer(false))),
                 );
         } else if let Some(n) = &got.news {
+            let seen = o.card.clone();
             card =
                 card.child(div().flex().child(ui::line_btn(&t, "optional-done", 28.).child(n.done.clone()).on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if !Arc::ptr_eq(&this.app.read(cx).optional.card, &seen) {
+                            return;
+                        }
                         this.app.update(cx, |s, cx| s.save_optional(|core| core.seen_options(), true, cx));
                     }),
                 )));
@@ -273,7 +304,7 @@ impl BoardView {
                         .font_weight(FontWeight::BOLD)
                         .text_color(t.ink),
                 )
-                .child(ui::line_btn(&t, "tray-optional", 26.).text_size(px(12.5)).child("Show").on_click(
+                .child(ui::line_btn(&t, "tray-optional", 26.).text_size(px(12.5)).child("Review settings").on_click(
                     c.cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.notices_open = false;
                         this.app.update(cx, |s, cx| s.open_optional(cx));
@@ -287,6 +318,22 @@ impl BoardView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn another_home_cannot_answer_or_dismiss_the_previous_notice(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        app.update(cx, |a, _| {
+            a.paired_home(Some("first"));
+            a.optional.got = Some(ApiSetupOptions { news: Some(Default::default()), ..Default::default() });
+            let card = a.optional.card.clone();
+            a.settings.optional_closed = true;
+            assert!(a.optional_waits());
+            a.paired_home(Some("second"));
+            assert!(!Arc::ptr_eq(&a.optional.card, &card));
+            assert!(!a.optional_waits());
+            assert!(!a.settings.optional_closed);
+        });
+    }
 
     #[test]
     fn it_never_covers_something_that_waits() {

@@ -709,7 +709,13 @@ impl NewSheet {
             cm.as_deref().unwrap_or(""),
             acct.as_deref().unwrap_or("")
         );
-        if self.prev_q.as_deref() == Some(q.as_str()) || self.prev_want.as_deref() == Some(q.as_str()) {
+        if self.prev_q.as_deref() == Some(q.as_str()) {
+            if self.prev_want.take().is_some() {
+                self.prev_seq += 1;
+            }
+            return;
+        }
+        if self.prev_want.as_deref() == Some(q.as_str()) {
             return;
         }
         self.prev_want = Some(q.clone());
@@ -880,8 +886,10 @@ impl NewSheet {
             let pick = f.folder.clone();
             let parent = places::parent(&f.folder).map(|p| places::shown(&p, &claude)).unwrap_or_default();
             rows = rows.child(
-                div()
-                    .id(SharedString::from(format!("nw-rec-{i}")))
+                ui::focusable_flat(div().id(SharedString::from(format!("nw-rec-{i}"))), t)
+                    .role(gpui::Role::RadioButton)
+                    .aria_label(format!("Recent folder {}", f.folder))
+                    .aria_selected(on)
                     .h(px(30.))
                     .px(px(10.))
                     .flex()
@@ -1256,7 +1264,7 @@ impl NewSheet {
             String::new()
         };
         if self.is_auto() {
-            let who = if self.rules_pick() { "Rules pick" } else { "Claude picks" };
+            let who = "Auto picks";
             return format!("{who} the computer{auto_place}{mode}{model}");
         }
         format!("On {} in {place}{mode}{model}", self.label(cx))
@@ -1728,8 +1736,8 @@ impl NewSheet {
             );
         }
         if locked_any {
-            row =
-                row.child(div().text_size(px(12.)).text_color(t.faint).child("Locked ones are on for every new chat."));
+            row = row
+                .child(div().text_size(px(12.)).text_color(t.faint).child("Locked tools stay on for every new chat."));
         }
         Some(row.into_any_element())
     }
@@ -1751,8 +1759,10 @@ impl NewSheet {
         let blank = flags::setup(&Opts::default(), "", "normal", None);
         let chip = |id: SharedString, label: String, on: bool| {
             let (hover, accent) = (t.hover, t.accent);
-            div()
-                .id(id)
+            ui::focusable_flat(div().id(id), t)
+                .role(gpui::Role::RadioButton)
+                .aria_label(label.clone())
+                .aria_selected(on)
                 .flex_none()
                 .h(px(26.))
                 .px(px(10.))
@@ -1976,7 +1986,8 @@ impl NewSheet {
             .unwrap_or(if chrome { "No preference" } else { "Auto" });
         let start = page * FLEET_PAGE;
         let end = start + indices.len();
-        let count = if total == 0 { "No matches".into() } else { format!("{} to {end} of {total}", start + 1) };
+        let count =
+            if total == 0 { "No matching computers".into() } else { format!("{} to {end} of {total}", start + 1) };
         let button = |name: &'static str, dest: usize| {
             ui::line_btn(t, SharedString::from(format!("fleet-{slot}-{name}")), 28.).px(px(7.)).child(name).on_click(
                 cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2328,7 +2339,8 @@ impl NewSheet {
                     })),
             );
         } else if self.opt.dirs.is_empty() {
-            dirs = dirs.child(div().text_size(px(12.)).text_color(t.faint).child("Pick a computer to add folders."));
+            dirs = dirs
+                .child(div().text_size(px(12.)).text_color(t.faint).child("Choose a computer before adding folders."));
         }
         dirs
     }
@@ -2348,8 +2360,10 @@ impl NewSheet {
         let mut row = div().pl(px(depth as f32 * 16.)).flex().items_center().gap(px(2.));
         row = if expander && f.kids == Some(true) {
             row.child(
-                div()
-                    .id(SharedString::from(format!("fx-{}", f.folder)))
+                ui::focusable_flat(div().id(SharedString::from(format!("fx-{}", f.folder))), t)
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("Subfolders of {name}"))
+                    .aria_expanded(open)
                     .flex_none()
                     .w(px(24.))
                     .h(px(30.))
@@ -2365,8 +2379,10 @@ impl NewSheet {
             row.child(div().flex_none().w(px(24.)))
         };
         row.child(
-            div()
-                .id(SharedString::from(format!("fr-{}-{}", depth, f.folder)))
+            ui::focusable_flat(div().id(SharedString::from(format!("fr-{}-{}", depth, f.folder))), t)
+                .role(gpui::Role::RadioButton)
+                .aria_label(format!("Folder {}", f.folder))
+                .aria_selected(on)
                 .flex_1()
                 .min_w_0()
                 .h(px(30.))
@@ -2406,9 +2422,24 @@ impl NewSheet {
     fn preview_line(&self, t: &Theme, cx: &Context<Self>) -> impl IntoElement {
         use sb_core::TextRun;
         let run = |text: &str, bold: bool| TextRun { text: text.to_string(), bold };
-        let body = match &self.prev {
+        let body = match self.prev.as_ref().filter(|_| self.prev_want.is_none()) {
             None => div().text_color(t.faint).child("Finding the best fit..."),
-            Some(Preview::Off(e)) => div().text_color(t.bad).child(e.clone()),
+            Some(Preview::Off(e)) => {
+                div().flex().flex_col().items_start().gap(px(4.)).child(ui::wrap(e.clone()).text_color(t.bad)).when(
+                    e.contains("Offline:"),
+                    |d| {
+                        d.child(ui::line_btn(t, "wait-auto", 28.).child("Choose a computer to wait for").on_click(
+                            cx.listener(|s, _: &ClickEvent, _, cx| {
+                                if !s.sending {
+                                    s.timing = "on";
+                                    s.error = None;
+                                    cx.notify();
+                                }
+                            }),
+                        ))
+                    },
+                )
+            }
             Some(Preview::Pick { label, why, others, typed }) => {
                 let why = lc_first(why);
                 let mut runs = vec![run("Auto: ", false), run(label, true)];
@@ -2423,7 +2454,9 @@ impl NewSheet {
                     .gap(px(2.))
                     .child(div().text_color(t.ink2).child(ui::runs_text(&runs, t.ink)))
                     .children(others.iter().map(|line| ui::wrap(line.clone()).text_color(t.dim).text_size(px(12.))))
-                    .child(if self.rules_pick() {
+                    .child(if self.selected_agent(cx) != sb_core::accounts::Agent::Claude {
+                        div().text_size(px(12.)).text_color(t.dim).child("Auto uses rules for this agent.")
+                    } else if self.rules_pick() {
                         div()
                             .flex()
                             .flex_col()
@@ -2439,7 +2472,7 @@ impl NewSheet {
                             )))
                     } else {
                         div().text_size(px(11.5)).text_color(t.faint).child(if *typed {
-                            "A preview. Claude makes the final pick when you start."
+                            "Auto checks again when you start. Project rules take priority."
                         } else {
                             "Type the first message and the pick follows it."
                         })
@@ -2592,6 +2625,9 @@ impl NewSheet {
             bar = bar.child(
                 div()
                     .id(SharedString::from(format!("nw-cr-{i}")))
+                    .when(i != last, |d| {
+                        ui::focusable_flat(d, t).role(gpui::Role::Button).aria_label(format!("Go to {}", c.label))
+                    })
                     .px(px(5.))
                     .h(px(22.))
                     .flex()
@@ -2698,8 +2734,9 @@ impl NewSheet {
         for d in &l.dirs {
             let to = d.folder.clone();
             col = col.child(
-                div()
-                    .id(SharedString::from(format!("nw-br-{}", d.folder)))
+                ui::focusable_flat(div().id(SharedString::from(format!("nw-br-{}", d.folder))), t)
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("Open {}", d.name))
                     .h(px(30.))
                     .px(px(10.))
                     .flex()
@@ -2816,8 +2853,10 @@ impl NewSheet {
                         .child(ui::icon("home", 15., t.faint)),
                 )
                 .child(
-                    div()
-                        .id("fr-home")
+                    ui::focusable_flat(div().id("fr-home"), t)
+                        .role(gpui::Role::RadioButton)
+                        .aria_label("Home folder")
+                        .aria_selected(on)
                         .flex_1()
                         .min_w_0()
                         .min_h(px(30.))
@@ -3115,7 +3154,14 @@ impl Render for NewSheet {
                     "Computer",
                     div().w_full().flex().flex_col().gap(px(6.)).children(search).child(machines),
                 )
-                .when(auto && !codex, |d| d.child(self.preview_line(&t, cx))),
+                .when(auto, |d| d.child(self.preview_line(&t, cx)))
+                .when(!auto && self.prev.is_some(), |d| {
+                    d.child(
+                        ui::link(&t, "auto-project-rule", "Choose a computer for this project in Settings").on_click(
+                            |_: &ClickEvent, _, cx| crate::settings::open_at(crate::settings::Section::Projects, cx),
+                        ),
+                    )
+                }),
             )
             .children(help)
             .children(self.agy_box(&t, cx).filter(|_| agy))
@@ -3362,9 +3408,12 @@ impl Render for NewSheet {
                         let forecast = {
                             let snap = &self.app.read(cx).snap;
                             let ref_now = snap.server_now.unwrap_or_else(|| chrono::Local::now().timestamp() as f64);
+                            let provider = if self.on_codex(cx) { "codex" } else { "claude" };
                             snap.forecasts
                                 .iter()
-                                .find(|f| Some(f.account.as_str()) == id.as_deref() && ref_now - f.last <= 600.)
+                                .find(|f| Some(f.account.as_str()) == id.as_deref()
+                                    && (f.provider.is_empty() || f.provider == provider) && f.group.is_empty()
+                                    && (0.0..=600.).contains(&(ref_now - f.last)) && f.reset > ref_now)
                                 .cloned()
                         };
                         forecast.map(|f| {
@@ -3496,15 +3545,29 @@ fn fleet_page<'a>(
     page: usize,
 ) -> (usize, usize, Vec<usize>) {
     let q = query.trim().to_lowercase();
-    let matches: Vec<_> = rows
-        .enumerate()
-        .filter_map(|(i, (id, label))| {
-            (q.is_empty() || label.to_lowercase().contains(&q) || id.to_lowercase().contains(&q)).then_some(i)
-        })
-        .collect();
-    let total = matches.len();
-    let page = page.min(total.saturating_sub(1) / FLEET_PAGE);
-    (page, total, matches.into_iter().skip(page * FLEET_PAGE).take(FLEET_PAGE).collect())
+    let contains = |text: &str| {
+        if q.is_ascii() && text.is_ascii() {
+            text.as_bytes().windows(q.len()).any(|part| part.eq_ignore_ascii_case(q.as_bytes()))
+        } else {
+            text.to_lowercase().contains(&q)
+        }
+    };
+    let mut matches = Vec::with_capacity(FLEET_PAGE);
+    let mut total = 0;
+    for (index, (id, label)) in rows.enumerate() {
+        if !q.is_empty() && !contains(label) && !contains(id) {
+            continue;
+        }
+        // Until the requested page exists, keep the last page for clamping.
+        if total / FLEET_PAGE <= page {
+            if total % FLEET_PAGE == 0 {
+                matches.clear();
+            }
+            matches.push(index);
+        }
+        total += 1;
+    }
+    (page.min(total.saturating_sub(1) / FLEET_PAGE), total, matches)
 }
 
 /// An offline computer is still a choice for a scheduled chat.
@@ -3538,6 +3601,30 @@ mod tests {
         assert_eq!(fleet_page(rows(), "ID-9999", 0).2, vec![9999]);
         assert_eq!(fleet_page(rows(), "missing", 2), (0, 0, vec![]));
         assert_eq!(fleet_page(rows(), "", usize::MAX).2, (9992..10000).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn fleet_search_clamps_to_partial_pages_and_folds_unicode() {
+        let rows = || (0..19).map(|_| ("id", "Étage"));
+        assert_eq!(fleet_page(rows(), "éT", 1), (1, 19, (8..16).collect()));
+        assert_eq!(fleet_page(rows(), "", usize::MAX), (2, 19, vec![16, 17, 18]));
+    }
+
+    #[test]
+    #[ignore = "offline input timing, run with --ignored --nocapture in release mode"]
+    fn fleet_input_timing() {
+        let ids: Vec<_> = (0..10_000).map(|i| format!("computer-{i}")).collect();
+        for query in ["", "c", "co", "computer-9", "computer-9999", "absent"] {
+            let mut times = Vec::new();
+            for _ in 0..21 {
+                let start = std::time::Instant::now();
+                let rows = ids.iter().map(|id| (id.as_str(), "Personal"));
+                std::hint::black_box(fleet_page(rows, query, 0));
+                times.push(start.elapsed());
+            }
+            times.sort();
+            println!("query={query:?} rows=10000 median={:?} p95={:?}", times[10], times[19]);
+        }
     }
 
     #[test]
@@ -3676,6 +3763,25 @@ mod preview_tests {
             s.codex_list = Some(("work".into(), Default::default()));
             s.set_machine("laptop".into(), cx);
             assert!(s.local_models.is_none() && s.codex_list.is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn undoing_an_edit_cancels_the_pending_auto_pick(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        let w = cx.add_window(|window, cx| NewSheet::new(app, None, window, cx));
+        w.update(cx, |s, _, cx| {
+            s.pick_auto(cx);
+            s.prev_q = None;
+            s.prev_want = None;
+            s.preview(cx);
+            s.prev_q = s.prev_want.take();
+            s.prev_want = Some("another message".into());
+            let old = s.prev_seq;
+            s.preview(cx);
+            assert!(s.prev_want.is_none());
+            assert_ne!(s.prev_seq, old);
         })
         .unwrap();
     }

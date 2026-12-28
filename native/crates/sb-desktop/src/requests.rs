@@ -32,6 +32,7 @@ const AGAIN: f64 = 8.;
 /// What this app knows about the open requests, by their ids.
 #[derive(Default)]
 pub struct Requests {
+    home: Option<String>,
     full: HashMap<String, ApiRequest>,
     /// Chats whose requests are being read, and when a look failed last and why.
     reading: HashSet<String>,
@@ -96,6 +97,11 @@ impl AppState {
     /// After a new list or an answer: forgets what is gone, says what became of an answer that was in doubt, and reads
     /// the whole text of what is new.
     pub fn settle_requests(&mut self, cx: &mut Context<Self>) {
+        let home = self.chat_home();
+        if self.requests.home.as_ref().is_some_and(|previous| previous != &home) {
+            self.requests = Requests::default();
+        }
+        self.requests.home = Some(home);
         let mut open: Vec<String> = Vec::new();
         let mut want = Vec::new();
         for s in self.snap.sessions() {
@@ -137,10 +143,15 @@ impl AppState {
             if soon || !self.requests.reading.insert(key.clone()) {
                 continue;
             }
+            let home = self.chat_home();
+            let core = self.page_core.clone();
             self.call(
                 cx,
-                move |core| core.requests(&m, &sid),
+                move |_| core.requests(&m, &sid),
                 move |st, res, cx| {
+                    if st.chat_home() != home {
+                        return;
+                    }
                     st.requests.reading.remove(&key);
                     match res {
                         Ok(r) => st.requests_read(key, r.asks),
@@ -174,7 +185,8 @@ impl AppState {
     /// text on screen offers. `seen`: the form of the request the button stood beside.
     pub fn answer_request(&mut self, key: &str, seen: &ApiRequest, reply: Reply, cx: &mut Context<Self>) {
         let id = seen.id.clone();
-        if self.requests.quiet.dead(None)
+        if self.requests.home.as_ref() != Some(&self.chat_home())
+            || self.requests.quiet.dead(None)
             || matches!(self.requests.sent.get(&id), Some(Sent::Going | Sent::Done))
             // An answer to a closed question can turn into a new message on the server.
             || (self.requests.sent.get(&id) == Some(&Sent::Unsure) && reply.has_text())
@@ -188,10 +200,15 @@ impl AppState {
         let (m, sid) = (s.machine.clone(), s.sid.clone());
         self.requests.sent.insert(id.clone(), Sent::Going);
         let id2 = id.clone();
+        let core = self.page_core.clone();
+        let home = self.chat_home();
         self.call(
             cx,
-            move |core| core.answer_request(&m, &sid, &id2, &reply),
+            move |_| core.answer_request(&m, &sid, &id2, &reply),
             move |st, res, cx| {
+                if st.chat_home() != home {
+                    return;
+                }
                 let how = match outcome(&res) {
                     Outcome::Done => Sent::Done,
                     Outcome::Unsure => Sent::Unsure,
@@ -694,6 +711,19 @@ mod tests {
     fn click(s: &mut AppState, id: &str, choice: Choice, cx: &mut Context<AppState>) {
         let seen = board(&[id]).sessions()[0].requests[0].clone();
         s.answer_request("studio:a", &seen, Reply::just(choice), cx);
+    }
+
+    #[gpui::test]
+    fn another_home_does_not_inherit_an_answer(cx: &mut TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        app.update(cx, |s, cx| {
+            show(s, &["q-1"], cx);
+            s.requests.sent.insert("q-1".into(), Sent::Done);
+            s.paired_home(Some("first"));
+            s.paired_home(Some("second"));
+            show(s, &["q-1"], cx);
+            assert!(!s.requests.sent.contains_key("q-1"));
+        });
     }
 
     #[gpui::test]

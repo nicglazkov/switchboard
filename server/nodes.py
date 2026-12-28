@@ -7,7 +7,7 @@ The hub owns pairing and the links (native/crates/sb-hub/src/nodeapi.rs). The se
 - sends their RPCs through the hub (transport: POST http://127.0.0.1:8132/internal/rpc/<name>), ssh for the rest;
 - answers POST /api/pair (Add a machine) with a code from the hub and the command to run on the new machine.
 """
-import http.client, ipaddress, json, os, re, shlex, socket, sys, time, urllib.error, urllib.request
+import http.client, ipaddress, json, os, re, shlex, socket, sys, threading, time, urllib.error, urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -92,6 +92,9 @@ def transport(target, req, timeout, hub=None, sleep=time.sleep, clock=time.monot
 NOT_LINKED = 'not linked to the hub any more. Link it again from Add a computer, or remove it in Settings.'
 
 
+_sync_lock = threading.Lock()
+
+
 def sync(fleet, hub=None):
     """Bring the fleet in line with the hub's paired machines: add new ones and mark the ones the hub no longer
     lists as not linked. An ssh machine always keeps its name (the hub refuses to pair it). True when something
@@ -107,6 +110,11 @@ def sync(fleet, hub=None):
     nodes = r.get('nodes') if isinstance(r, dict) else None
     if not isinstance(nodes, list):
         return None
+    with _sync_lock:
+        return _sync_locked(fleet, nodes)
+
+
+def _sync_locked(fleet, nodes):
     want = {n['name']: n for n in nodes if isinstance(n, dict) and isinstance(n.get('name'), str)}
     changed = False
     seen = fleet.node_links
@@ -132,7 +140,7 @@ def sync(fleet, hub=None):
                 seen[name] = n.get('since')
                 fleet.poll_one(name)  # just linked (or linked again): it shows now, not at the next poll
             elif n.get('online') is False and (fleet.state.get(name) or {}).get('online') and name in seen:
-                seen.pop(name)
+                seen.pop(name, None)
                 fleet.store(name, {'online': False, 'slow': False, 'error': 'its link to the hub dropped'})  # offline now, not at the next poll
         except Exception:
             continue

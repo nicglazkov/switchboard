@@ -167,11 +167,10 @@ fn mode_of(_path: &Path) -> Option<u32> {
     None
 }
 
-/// Writes a file in place and forces it to disk. `mode`: its permissions on Unix, set before anything is written
-/// into it, also when an older run left the file behind.
+/// Creates a new file and forces it to disk. On Unix, sets permissions before writing.
 fn write_new(path: &Path, raw: &[u8], mode: Option<u32>) -> io::Result<()> {
     let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -179,7 +178,15 @@ fn write_new(path: &Path, raw: &[u8], mode: Option<u32>) -> io::Result<()> {
             opts.mode(mode);
         }
     }
-    let mut f = opts.open(path)?;
+    let f = opts.open(path)?;
+    let result = fill_new(f, raw, mode);
+    if result.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    result
+}
+
+fn fill_new(mut f: fs::File, raw: &[u8], mode: Option<u32>) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -407,15 +414,19 @@ impl Store {
             fs::create_dir_all(dir)?;
         }
         // unique to the writer: the process, and each write in it
-        let n = N.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_file_name(format!("{}.{}.{n}.tmp", name_of(path), std::process::id()));
-        let done = write_new(&tmp, bytes, self.private.then_some(0o600)).and_then(|()| {
-            if bak == Bak::Keep {
-                backup(path, true);
+        let tmp = loop {
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            let tmp = path.with_file_name(format!("{}.{}.{n}.tmp", name_of(path), std::process::id()));
+            match write_new(&tmp, bytes, self.private.then_some(0o600)) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+                Ok(()) => break tmp,
             }
-            fs::rename(&tmp, path)
-        });
-        if let Err(e) = done {
+        };
+        if bak == Bak::Keep {
+            backup(path, true);
+        }
+        if let Err(e) = fs::rename(&tmp, path) {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
@@ -458,6 +469,14 @@ mod tests {
     /// The store here holds an object.
     fn object(raw: &[u8]) -> Option<Value> {
         serde_json::from_slice::<Value>(raw).ok().filter(Value::is_object)
+    }
+
+    #[test]
+    fn a_temporary_name_already_in_use_is_not_truncated() {
+        let path = scratch("taken").join("other.tmp");
+        fs::write(&path, b"pending").unwrap();
+        assert_eq!(write_new(&path, b"replacement", None).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), b"pending");
     }
 
     #[test]

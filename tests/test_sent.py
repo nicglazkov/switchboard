@@ -573,6 +573,36 @@ class Restart(SentBase):
         self.assertIn('restarted before this reached Desk', self.ends(r, 'failed')['error'])
         self.assertEqual([q.get('drop') for _, q in self.f.verbs('job')], [True], 'called off there, so once is enough')
 
+    def test_dispatch_save_before_start_even_after_restart(self):
+        for uncertain in (False, True):
+            app = self.make()
+            real = server.durable.put
+            def fail(path, text, **kw):
+                if Path(path).name == 'dispatch.json':
+                    if uncertain:
+                        real(path, text, **kw)
+                        raise server.durable.Unsure('lost confirmation')
+                    raise OSError('disk full')
+                return real(path, text, **kw)
+            body = {'id': 'd-0123456789ab', 'from': {'machine': 'tower', 'sid': FROM},
+                    'machine': 'desk', 'task': 'Build it.', 'request_id': 'first-attempt'}
+            with mock.patch.object(server.durable, 'put', fail), mock.patch.object(app, '_submit') as send, \
+                    mock.patch.object(app.feat.later, 'add') as queue:
+                with self.assertRaises(server.HttpError):
+                    app.feat.dispatch.start(dict(body, when='on', id='d-111111111111'))
+                with self.assertRaises(server.HttpError):
+                    app.once('a' * 32, lambda: app.post('/api/dispatch', body))
+                send.assert_not_called()
+                queue.assert_not_called()
+            old = app.feat.dispatch
+            again = type(old)(app, old.auto, server.HttpError)
+            again.later = old.later
+            app.feat.dispatch = again
+            with mock.patch.object(app, '_submit') as send:
+                for key in ('b', 'c'):
+                    app.once(key * 32, lambda: app.post('/api/dispatch', dict(body, request_id=key * 32)))
+                self.assertEqual(send.call_count, 0 if uncertain else 1)
+
     def test_a_start_is_not_sent_when_that_cannot_be_saved(self):
         app = self.make()
         self.f.extra = {'features': ['start_id']}

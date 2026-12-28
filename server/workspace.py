@@ -3,6 +3,7 @@
 Coordinates #224 safe snapshots between two computers over the existing helper RPC channel.
 Never runs git on the server: all git operations stay inside agent/sb.py's on-demand _Git.
 """
+import math
 import os
 import re
 import threading
@@ -414,18 +415,20 @@ class Workspace:
 
         self._require_ready(dst, 'remote_run', 'running remote commands')
         self._require_remote_run_allowed(dst)
+        carry_work = body.get('carry_work') is True or (body.get('carry_work') is not False and bool(body.get('sid') or body.get('src_folder')))
+        src = None
+        if carry_work or body.get('machine') is not None:
+            src = self.app._machine(body.get('machine'))
         fo = getattr(getattr(self.app, 'feat', None), 'failover', None)
         if fo is not None and fo.is_push_or_deploy_command(command):
             blocked = fo.push_blocked_reason(dst, sid=body.get('sid'), folder=folder)
-            if not blocked and body.get('machine'):
-                blocked = fo.push_blocked_reason(body.get('machine'), sid=body.get('sid'), folder=body.get('src_folder'))
+            if not blocked and src:
+                blocked = fo.push_blocked_reason(src, sid=body.get('sid'), folder=body.get('src_folder'))
             if blocked:
                 raise self.HttpError(409, blocked, {'need': 'resolve_failover'})
-        carry_work = body.get('carry_work') is True or (body.get('carry_work') is not False and bool(body.get('sid') or body.get('src_folder')))
         work = None
         run_folder = folder
         if carry_work:
-            src = self.app._machine(body.get('machine'))
             src_req = {}
             if isinstance(body.get('sid'), str) and SID_RE.fullmatch(body['sid']):
                 src_req['sid'] = body['sid']
@@ -441,6 +444,9 @@ class Workspace:
             'command': command, 'snap_id': work['snap_id'] if work else None,
         }
         if isinstance(body.get('timeout_s'), (int, float)) and not isinstance(body.get('timeout_s'), bool):
+            t_val = float(body['timeout_s'])
+            if not math.isfinite(t_val) or t_val <= 0:
+                raise self.HttpError(400, 'timeout_s must be a positive number')
             cmd_req['timeout_s'] = body['timeout_s']
         rec = {
             'run_id': run_id, 'dst': dst, 'folder': run_folder,
@@ -504,9 +510,12 @@ class Workspace:
         query = query or {}
         try:
             offset = int((query.get('offset') or ['0'])[0])
-            wait_s = min(max(float((query.get('wait_s') or ['0'])[0]), 0.0), 300.0)
+            raw_wait = float((query.get('wait_s') or ['0'])[0])
         except ValueError:
             raise self.HttpError(400, 'bad offset or wait_s')
+        if offset < 0 or not math.isfinite(raw_wait):
+            raise self.HttpError(400, 'bad offset or wait_s')
+        wait_s = min(max(raw_wait, 0.0), 300.0)
         deadline = time.monotonic() + wait_s
         while True:
             r = self.app._call(rec['dst'], {'verb': 'cmd_poll', 'run_id': run_id, 'offset': offset}, timeout=20)

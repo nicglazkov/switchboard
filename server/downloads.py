@@ -48,6 +48,8 @@ _say = logfile.Repeats(lambda line: print(time.strftime('%Y-%m-%d %H:%M:%S'), li
 
 
 class Handler(SimpleHTTPRequestHandler):
+    timeout = 30
+
     def log_message(self, fmt, *args):
         _say(self.address_string() + ' ' + (fmt % args).translate(CONTROL))
 

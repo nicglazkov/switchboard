@@ -136,7 +136,7 @@ pub fn candidates_from_snapshot(snap: &Snapshot, s: &Session, now: f64) -> Vec<C
             !metered && (limit_hit_now(five_pct, five_reset, now) || limit_hit_now(week_pct, week_reset, now));
         let why = if a.installed == Some(false) {
             Some("Not installed on this computer.".into())
-        } else if a.signed_in == Some(false) {
+        } else if a.signed_in == Some(false) || a.method.as_deref() == Some("none") {
             Some("Signed out on this computer.".into())
         } else if a.key_ok == Some(false) {
             Some("API key was rejected.".into())
@@ -149,11 +149,11 @@ pub fn candidates_from_snapshot(snap: &Snapshot, s: &Session, now: f64) -> Vec<C
         };
         let same_provider = agent == was;
         let cost_note = if metered {
-            "Starts a new chat with the full transcript to read. Uses API credits."
+            "Starts a new chat. Uses API credits."
         } else if same_provider {
-            "Starts a new chat on this account with the full transcript to read. Uses this plan's tokens."
+            "Starts a new chat on this account. Uses this plan's tokens."
         } else {
-            "Hands the chat over to another agent with the full transcript to read. Uses this plan's tokens."
+            "Hands the chat over to another agent. Uses this plan's tokens."
         };
         out.push(Candidate {
             id: aid.to_string(),
@@ -198,6 +198,10 @@ pub fn candidates_from_snapshot(snap: &Snapshot, s: &Session, now: f64) -> Vec<C
     out
 }
 
+fn used(p: f64) -> i64 {
+    if p < 100. { (p.round() as i64).min(99) } else { 100 }
+}
+
 /// Readable limits + reset times for one candidate account.
 pub fn limits_line(c: &Candidate, now: f64) -> String {
     if c.metered {
@@ -208,14 +212,14 @@ pub fn limits_line(c: &Candidate, now: f64) -> String {
     }
     let mut parts = Vec::new();
     if let Some(p) = c.five_pct {
-        let mut s = format!("5h {}%", p.round() as i64);
+        let mut s = format!("5h {}%", used(p));
         if let Some(r) = c.five_reset.filter(|r| *r > now) {
             s.push_str(&format!(" (resets in {})", fmt::until(r - now)));
         }
         parts.push(s);
     }
     if let Some(p) = c.week_pct {
-        let mut s = format!("Week {}%", p.round() as i64);
+        let mut s = format!("Week {}%", used(p));
         if let Some(r) = c.week_reset.filter(|r| *r > now) {
             s.push_str(&format!(" (resets {})", fmt::when_exact(r, now)));
         }
@@ -249,6 +253,7 @@ mod tests {
                 "features": ["handover", "accounts"],
                 "accounts": [
                     {"id": "default", "name": "Personal", "agent": "claude", "signed_in": true},
+                    {"id": "out", "method": "none", "name": "Other"},
                     {"id": "work", "name": "Work", "agent": "claude", "signed_in": true,
                      "limits": {"five_hour": 18.0, "five_hour_reset": now + 7200.0, "seven_day": 30.0, "seven_day_reset": now + 172800.0}},
                     {"id": "backup", "name": "Backup", "agent": "claude", "signed_in": true,
@@ -282,6 +287,7 @@ mod tests {
 
         let cands = candidates_from_snapshot(&snap, s, now);
         assert!(!cands.iter().any(|c| c.id == "default"));
+        assert!(!cands.iter().find(|c| c.id == "out").unwrap().available);
         assert_eq!(cands[0].id, "work");
         assert!(cands[0].available);
         assert!(limits_line(&cands[0], now).contains("5h 18%"));
@@ -294,6 +300,11 @@ mod tests {
         let backup = cands.iter().find(|c| c.id == "backup").unwrap();
         assert!(!backup.available);
         assert!(backup.at_limit);
+    }
+
+    #[test]
+    fn only_a_full_window_shows_full() {
+        assert_eq!([99.6, 99.96, 100.].map(used), [99, 99, 100]);
     }
 
     #[test]

@@ -108,6 +108,22 @@ impl std::fmt::Display for Error {
 /// Runs the plan. `progress` hears each step before it starts. On success, a failed cleanup is not an error: it
 /// returns the leftover path so the caller can mention it.
 pub fn run(p: &Plan, fs: &dyn Fs, progress: &mut dyn FnMut(Step)) -> Result<Option<PathBuf>, Error> {
+    if [Some(&p.staged), p.backup.as_ref()].into_iter().flatten().any(|left| p.src.starts_with(left)) {
+        return Err(Error::Untouched(
+            Step::Copy,
+            io::Error::other("Move the new app out of the temporary installation folder and try again."),
+        ));
+    }
+    // Another install may have stopped between renames since this plan was made.
+    if let Some(backup) = &p.backup
+        && !fs.exists(&p.dest)
+        && fs.exists(backup)
+    {
+        return Err(Error::Stranded {
+            err: io::Error::other("The installed app moved. Start the installer again."),
+            backup: backup.clone(),
+        });
+    }
     // Leftovers from an earlier run that stopped half way. The old app itself is never among them.
     for left in [Some(&p.staged), p.backup.as_ref()].into_iter().flatten() {
         if fs.exists(left) {
@@ -422,6 +438,24 @@ mod tests {
         run(&update_plan(), &fs, &mut |_| {}).unwrap();
         assert_eq!(fs.at(DEST).as_deref(), Some("new"));
         assert_eq!(fs.paths(), [DEST, SRC]);
+    }
+
+    #[test]
+    fn cleanup_cannot_remove_the_source_bundle() {
+        for src in ["/Applications/.Switchboard.app.old", "/Applications/.Switchboard.app.new"] {
+            let fs = Mem::with(&[(src, "new"), (DEST, "old")]);
+            assert!(run(&plan(Path::new(src), Path::new(DEST), true), &fs, &mut |_| {}).is_err());
+            assert_eq!(fs.at(src).as_deref(), Some("new"));
+            assert_eq!(fs.at(DEST).as_deref(), Some("old"));
+        }
+    }
+
+    #[test]
+    fn a_stale_plan_preserves_the_only_installed_copy() {
+        let old = "/Applications/.Switchboard.app.old";
+        let fs = Mem::with(&[(SRC, "new"), (old, "old")]);
+        assert!(matches!(run(&update_plan(), &fs, &mut |_| {}), Err(Error::Stranded { .. })));
+        assert_eq!(fs.at(old).as_deref(), Some("old"));
     }
 
     #[test]

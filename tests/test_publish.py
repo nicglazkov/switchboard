@@ -34,6 +34,12 @@ def dist_with_builds(d):
 
 
 class ManifestTest(unittest.TestCase):
+    def test_only_an_explicitly_staged_android_release_can_be_published(self):
+        source = (SCRIPTS / 'publish.sh').read_text(encoding='utf-8')
+        self.assertIn('APK="$DIST/Switchboard-android.apk"', source)
+        self.assertNotIn('android/dist/', source)
+        self.assertNotIn('~/switchboard-android/', source)
+
     def test_the_list_has_each_builds_size_hash_and_id(self):
         d = Path(mkdtemp())
         self.addCleanup(shutil.rmtree, d)

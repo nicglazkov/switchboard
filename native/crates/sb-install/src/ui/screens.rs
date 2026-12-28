@@ -21,15 +21,15 @@ const FOOTER: f32 = 68.;
 
 /// The tour: screenshot (packaging/tour), title, one line.
 const TOUR: [(&str, &str, &str); 4] = [
-    ("1-board", "Every chat on one board", "See which chats need you, which are working and which have finished."),
+    ("1-board", "Every chat on one board", "See which chats need an answer and which are still working."),
     (
         "2-inspector",
-        "See what it costs to resume a chat",
-        "See how much of the chat your agent would read again. When it costs less, you can start a new chat from a summary.",
+        "See how much a chat will reread",
+        "Compare resuming the chat with starting a new one from a summary.",
     ),
     (
         "3-new",
-        "Start a chat on any computer",
+        "Choose where to start a chat",
         "Choose a computer, a folder, an agent and a model. The chat runs on that computer.",
     ),
     ("4-history", "Find a chat", "Search by chat name, folder or prompt. Reopen a chat on the computer where it ran."),
@@ -50,7 +50,7 @@ impl Render for Installer {
                     .flex_col()
                     .gap(px(8.))
                     .child(title(&t, "How should your devices connect?"))
-                    .child(sub(&t, "Confirm your choice in home setup. You can change it later in Settings."));
+                    .child(sub(&t, "Confirm this choice when you set up your home computer."));
                 for (id, label, detail) in sb_core::keys::CONNECTIONS {
                     if id == "switchboard" && sb_core::keys::offered_relay().is_none() {
                         column = column.child(sub(&t, sb_core::keys::NO_RELAY));
@@ -449,7 +449,7 @@ impl Installer {
                 let reinstall = self.setup.as_ref().is_ok_and(|s| matches!(s.kind, Kind::Reinstall));
                 let is_update = self.setup.as_ref().is_ok_and(|s| s.is_update());
                 let skip_label = if !chosen {
-                    "Skip to options"
+                    "Skip the tour"
                 } else if reinstall {
                     "Skip and reinstall"
                 } else if is_update {
@@ -540,9 +540,9 @@ impl Installer {
                         .text_size(px(12.5))
                         .text_color(t.faint)
                         .child(if self.closing {
-                            "The installer will close when it's safe to stop."
+                            "The installer will close as soon as it can stop safely."
                         } else {
-                            "Keep this window open until it finishes."
+                            "Keep this window open until setup finishes."
                         })
                         .into_any_element(),
                 );
@@ -787,7 +787,7 @@ impl Installer {
             .flex_col()
             .gap(px(8.))
             .child(title(t, "Installation options"))
-            .child(sub(t, "These options start off. Updates keep your choices. You can change them later."))
+            .child(sub(t, "These options are off on first install. Updates keep your choices."))
             .child(div().mt(px(12.)).child(rows))
             .child(
                 div()
@@ -927,9 +927,9 @@ impl Installer {
             (
                 format!("{NAME} is uninstalled"),
                 if kept {
-                    "Your settings are saved for the next install.".to_string()
+                    "Your settings are saved if you reinstall.".to_string()
                 } else {
-                    "Your settings were removed too.".to_string()
+                    "Your settings were also removed.".to_string()
                 },
             )
         } else {
@@ -970,7 +970,7 @@ impl Installer {
                     "open-now",
                     "chev",
                     &format!("Open {NAME} when I finish"),
-                    "Opens the app once. This choice sends nothing to anyone and uses none of your plan.",
+                    "This opens the app once without starting a chat.",
                     check(t, self.open_after),
                 )
                 .on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
@@ -1063,7 +1063,7 @@ impl Installer {
             ))
             .child(sub(
                 t,
-                format!("Remove {NAME} from {place}. Your agent chats and {NAME} servers stay where they are."),
+                format!("Remove {NAME} from {place}. Your chats and servers stay in place."),
             ))
             .child(
                 div()

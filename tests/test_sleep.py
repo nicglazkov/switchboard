@@ -483,6 +483,29 @@ class WakeTest(unittest.TestCase):
                 app.post('/api/wake', body)
             self.assertEqual(cm.exception.code, code, body)
 
+    def test_idle_message_without_wake_waits_for_the_person(self):
+        app = self.asleep(agent='codex')
+        msg = dict(machine='desk', sid=sid(1), text='Later', id='message-q', when='idle', wake=False)
+        with self.assertRaises(server.HttpError):
+            app.message(msg, None, '127.0.0.1')
+        machine = app.fleet.state['desk']
+        machine['features'] = [*machine['features'], 'wait_awake']
+        jid = app.message(msg, None, '127.0.0.1')['job']
+        self.assertTrue(app.jobs[jid]['plan']['wait_awake'])
+        self.assertEqual(app.message(msg, None, '127.0.0.1')['job'], jid)
+        self.assertTrue(self.ask(app)['asleep'])
+        machine = app.fleet.state['desk']
+        row = machine['sessions'][0]
+        for status in ('waiting', 'busy', 'stopped', None):
+            row['status'] = status
+            self.assertTrue(app._message_hold('desk', sid(1)))
+        row.update(status='idle', asks=[{}])
+        self.assertTrue(app._message_hold('desk', sid(1)))
+        row.update(asks=[])
+        self.assertIsNone(app._message_hold('desk', sid(1)))
+        machine['online'] = False
+        self.assertTrue(app._message_hold('desk', sid(1)))
+
     def test_a_message_wakes_it_without_a_question(self):
         for agent, verb in ((None, 'resume'), ('codex', 'resume'), (fleet.AGY, 'say')):
             with self.subTest(agent=agent):

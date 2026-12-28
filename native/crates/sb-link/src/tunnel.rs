@@ -247,8 +247,7 @@ where
     }
     mine.flag.store(true, Ordering::Release);
     mine.wake.notify_one();
-    // tell the far side there is no more; if it is not listening, the other direction will find out
-    let _ = tokio::time::timeout(opts.write_stall, w.shutdown()).await;
+    tokio::time::timeout(opts.write_stall, w.shutdown()).await.map_err(|_| stalled("closing the stream"))??;
     Ok(total)
 }
 

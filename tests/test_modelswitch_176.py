@@ -44,7 +44,7 @@ class FakeApp:
         if origin not in ('web', 'app', 'desktop', 'phone', 'person'):
             raise FakeHttpError(403, 'Only a person in Switchboard can do that.')
 
-    def _other_model(self, name, sid, agent, model, effort, say, when, by):
+    def _other_model(self, name, sid, agent, model, effort, say, when, by, track=True):
         self.other_calls.append((name, sid, agent, model, effort, when))
         jid = f'j-{len(self.other_calls):04d}'
         self.jobs[jid] = {'state': 'running'}
@@ -59,6 +59,14 @@ class ModelSwitch176Tests(unittest.TestCase):
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_initial_switch_that_finished_before_registration_follows_new_chat(self):
+        app = FakeApp({'m': {}})
+        ms = ms_mod.ModelSwitches(app, self.cfg_dir, FakeHttpError)
+        app.jobs['fast'] = dict(state='done', machine='m', sid=SID2, plan=dict(req=dict(sid=SID1)))
+        ms.begin('m', SID1, 'claude', 'one', '', 'two', '', once=True, job='fast')
+        self.assertEqual(ms.items[ms._key('m', SID2)]['state'], 'waiting_reply')
+        self.assertNotIn(ms._key('m', SID1), ms.items)
 
     def test_one_message_switch_follows_new_sid_and_restores_after_reply(self):
         state = {
@@ -175,9 +183,11 @@ class ModelSwitch176Tests(unittest.TestCase):
         sw = ms_mod.ModelSwitches(app, self.cfg_dir, FakeHttpError)
         plain = app._other_model
 
-        def like_the_server(name, sid, agent, model, effort, say, when, by):
+        def like_the_server(name, sid, agent, model, effort, say, when, by, track=True):
             r = plain(name, sid, agent, model, effort, say, when, by)
-            sw.begin(name, sid, agent, row['model'], '', model, effort, job=r['job'])
+            self.assertFalse(track)
+            if track:
+                sw.begin(name, sid, agent, row['model'], '', model, effort, job=r['job'])
             return r
         app._other_model = like_the_server
         sw.begin('desk', SID1, 'claude', 'opus', '', 'haiku', '', once=True, job='j-first')

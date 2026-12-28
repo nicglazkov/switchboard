@@ -661,6 +661,18 @@ pub fn http_probe(user_agent: String) -> Probe {
 /// The summary of the server at `base`, when a real Switchboard server answers there.
 pub fn summary_at(base: &str, user_agent: &str) -> Option<ApiSummary> {
     let a = agent(probe_timeout(base), user_agent);
+    read_summary(a, base)
+}
+
+/// A replacement port must answer itself. A proxy or redirect could lead to another home.
+pub fn installed_summary(port: u16) -> Option<ApiSummary> {
+    let base = format!("http://localhost:{port}");
+    let cfg =
+        ureq::Agent::config_builder().proxy(None).max_redirects(0).timeout_global(Some(probe_timeout(&base))).build();
+    read_summary(ureq::Agent::new_with_config(cfg), &base)
+}
+
+fn read_summary(a: ureq::Agent, base: &str) -> Option<ApiSummary> {
     let mut r = a.get(&format!("{base}/api/summary")).header("X-Switchboard", "1").call().ok()?;
     if r.status().as_u16() != 200 {
         return None;
@@ -684,6 +696,22 @@ impl Client {
         let resolver = Resolver::new(candidates, Duration::from_secs(60), http_probe(user_agent.to_string()))
             .with_discovery(discover);
         Client::with_resolver(resolver, user_agent)
+    }
+
+    /// Reuse the HTTP pools without sharing the board's mutable address list.
+    pub(crate) fn for_page(&self) -> Self {
+        let resolver = Resolver::new(self.resolver.candidates(), self.resolver.ttl, self.resolver.probe.clone());
+        if let Some(base) = self.base().filter(|b| resolver.candidates().contains(b)) {
+            *resolver.cached.lock().unwrap_or_else(|e| e.into_inner()) = Some((base, Instant::now()));
+        }
+        Self {
+            resolver,
+            agent: self.agent.clone(),
+            stream_agent: self.stream_agent.clone(),
+            quick: self.quick,
+            patient: self.patient,
+            user_agent: self.user_agent.clone(),
+        }
     }
 
     pub fn with_resolver(resolver: Resolver, user_agent: &str) -> Client {
@@ -1358,9 +1386,27 @@ impl Client {
         op: &str,
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, CoreError> {
+        if self.base().as_deref() == Some(home) && id.is_empty() && matches!(op, "estimate" | "create") {
+            let path = if op == "estimate" { "/api/master/estimate" } else { "/api/master" };
+            let bytes = self.post_json(home, path, body)?;
+            let mut reply: serde_json::Value =
+                serde_json::from_slice(&bytes).map_err(|_| CoreError::Bad("Could not read the job.".into()))?;
+            if reply["ok"] == true {
+                if op == "estimate" && reply["preview"] == true {
+                    if reply["plan_version"].as_u64().unwrap_or(0) < 2 {
+                        return Err(CoreError::Bad("Update the home computer before starting a job.".into()));
+                    }
+                    return Ok(reply);
+                }
+                if op == "create" && reply["job"]["id"].as_str().is_some_and(crate::master::valid) {
+                    return Ok(reply["job"].take());
+                }
+            }
+            return Err(CoreError::Bad("Could not confirm the job.".into()));
+        }
         if self.base().as_deref() != Some(home)
             || !crate::master::valid(id)
-            || !matches!(op, "" | "pause" | "resume" | "stop" | "limits" | "checks")
+            || !matches!(op, "" | "pause" | "resume" | "stop" | "limits" | "checks" | "replace_master")
         {
             return Err(CoreError::Bad("Reopen the job from the board.".into()));
         }
@@ -1408,9 +1454,8 @@ impl Client {
     /// POST /api/later with {op, ...}: the list after the change.
     pub fn later_op(&self, body: &serde_json::Value) -> Result<Vec<crate::later::Item>, CoreError> {
         self.with_base(|base| {
-            serde_json::from_slice::<crate::later::ApiDone>(&self.post_json(base, "/api/later", body)?)
-                .map(|d| d.items)
-                .map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))
+            let out = self.post_json(base, "/api/later", body)?;
+            list_receipt::<crate::later::ApiDone>(&out, "items").map(|d| d.items)
         })
     }
 
@@ -1426,8 +1471,7 @@ impl Client {
         self.with_base(|base| {
             let (status, out) = self.post_raw_as(base, "/api/schedules", body, Some(id))?;
             check(status, &out)?;
-            serde_json::from_slice::<crate::later::ApiSchedules>(&out)
-                .map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))
+            list_receipt(&out, "schedules")
         })
     }
 
@@ -1961,7 +2005,7 @@ impl Client {
         self.with_base(|base| {
             let (status, out) = self.post_raw_as(base, "/api/handover", req, Some(id))?;
             check(status, &out)?;
-            parse_reply(&out)
+            chat_receipt(&out)
         })
     }
 
@@ -1988,7 +2032,7 @@ impl Client {
         self.with_base(|base| {
             let (status, out) = self.post_raw_as(base, "/api/limit-switch", req, Some(id))?;
             check(status, &out)?;
-            parse_reply(&out)
+            switch_receipt(&out)
         })
     }
 
@@ -2025,7 +2069,7 @@ impl Client {
         before: Option<u64>,
     ) -> Result<crate::talk::ApiTranscript, CoreError> {
         let at = match (after, before) {
-            (Some(n), _) => format!("?after={n}"),
+            (Some(n), _) => format!("?after={n}&follow=1"),
             (None, Some(n)) => format!("?before={n}"),
             (None, None) => String::new(),
         };
@@ -2090,6 +2134,11 @@ impl Client {
             let out = self.post_json(base, "/api/todo/send", &body)?;
             serde_json::from_slice(&out).map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))
         })
+    }
+
+    pub fn evidence(&self, base: &str, body: &serde_json::Value) -> Result<serde_json::Value, CoreError> {
+        let raw = self.post_json(base, "/api/chat-evidence", body)?;
+        serde_json::from_slice(&raw).map_err(|_| CoreError::Bad("Cannot read the chat evidence.".into()))
     }
 
     /// GET /api/changes/<machine>/<sid>. `scope`: all (since the branch began) or uncommitted.
@@ -2446,6 +2495,23 @@ fn chat_receipt(raw: &[u8]) -> Result<ApiPostReply, CoreError> {
     Ok(reply)
 }
 
+fn list_receipt<T: serde::de::DeserializeOwned>(raw: &[u8], field: &str) -> Result<T, CoreError> {
+    let unsure = || CoreError::Bad("Save unconfirmed. Check the waiting list before trying again.".into());
+    let data: serde_json::Value = serde_json::from_slice(raw).map_err(|_| unsure())?;
+    if data["ok"] != true || !data[field].is_array() {
+        return Err(unsure());
+    }
+    serde_json::from_value(data).map_err(|_| unsure())
+}
+
+fn switch_receipt(raw: &[u8]) -> Result<ApiPostReply, CoreError> {
+    let reply = parse_reply(raw)?;
+    if reply.ok != Some(true) || reply.job.as_deref().is_none_or(|id| id.trim().is_empty()) {
+        return Err(CoreError::Bad("Switch unconfirmed. Check the chat before trying again.".into()));
+    }
+    Ok(reply)
+}
+
 fn action_note(raw: &[u8]) -> Option<String> {
     let v: serde_json::Value = serde_json::from_slice(raw).ok()?;
     v["note"].as_str().map(str::trim).filter(|n| !n.is_empty()).map(str::to_string)
@@ -2612,6 +2678,19 @@ mod tests {
     }
 
     #[test]
+    fn changing_waiting_work_and_switching_need_receipts() {
+        use crate::later::{ApiDone, ApiSchedules};
+        for body in [b"{}".as_slice(), br#"{"ok":true}"#, br#"{"items":[]}"#, br#"{"ok":true,"job":" "}"#] {
+            assert!(list_receipt::<ApiDone>(body, "items").is_err());
+            assert!(list_receipt::<ApiSchedules>(body, "schedules").is_err());
+            assert!(switch_receipt(body).is_err());
+        }
+        assert!(list_receipt::<ApiDone>(br#"{"ok":true,"items":[]}"#, "items").is_ok());
+        assert!(list_receipt::<ApiSchedules>(br#"{"ok":true,"schedules":[]}"#, "schedules").is_ok());
+        assert!(switch_receipt(br#"{"ok":true,"job":"j"}"#).is_ok());
+    }
+
+    #[test]
     fn an_empty_response_never_confirms_a_chat_message() {
         for body in ["", "{}", "not json"] {
             assert!(matches!(chat_receipt(body.as_bytes()), Err(CoreError::Bad(_))));
@@ -2669,6 +2748,24 @@ mod tests {
     fn nothing_answers() {
         let p = probe(vec![("lan", 10, false), ("ts", 30, false)]);
         assert_eq!(first_preferred(&c(&["lan", "ts"]), Duration::from_millis(100), p), None);
+    }
+
+    #[test]
+    fn a_page_resolves_all_routes_but_never_another_homes_routes() {
+        let live = Arc::new(AtomicUsize::new(0));
+        let route = live.clone();
+        let probe: Probe = Arc::new(move |b| b == ["lan", "ts", "link"][route.load(Ordering::SeqCst)]);
+        let resolver = Resolver::new(c(&["lan", "ts", "link"]), Duration::from_secs(60), probe);
+        let client = Client::with_resolver(resolver, "test");
+        let page = client.for_page();
+        client.resolver().set_candidates(c(&["other"]));
+        for i in [0, 1, 2, 0] {
+            live.store(i, Ordering::SeqCst);
+            page.resolver().invalidate();
+            assert_eq!(page.resolver().resolve().as_deref(), Some(["lan", "ts", "link"][i]));
+        }
+        page.resolver().set_candidates(Vec::new());
+        assert!(page.resolver().resolve().is_none());
     }
 
     #[test]
@@ -2829,8 +2926,17 @@ mod tests {
                     "x-request-id: fedcba9876543210fedcba9876543210"
                 };
                 assert!(headers.iter().any(|l| l == expected));
-                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{{\"ok\":true}}")
-                    .unwrap();
+                let reply = if headers[0].starts_with("post /api/prep ") {
+                    r#"{"ok":true}"#
+                } else {
+                    r#"{"ok":true,"schedules":[]}"#
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .unwrap();
             }
         });
         let req = crate::prep::PrepRunRequest {

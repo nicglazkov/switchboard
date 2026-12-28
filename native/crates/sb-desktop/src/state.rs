@@ -442,11 +442,23 @@ pub struct Settings {
     /// Messages to chats without a terminal, and the start of one, that nobody can call sent or refused yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unsent: Vec<talk::Unsent>,
+    // Saved is one configured home with many routes. The first home owns the
+    // empty scope. Learning its paired id must not rename any open page.
+    #[serde(default)]
+    pub chat_scope: String,
+    #[serde(default)]
+    pub paired_scopes: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub removed_scopes: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub other_routes: std::collections::BTreeMap<String, sb_core::servers::Saved>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsure_start: Option<talk::UnsureStart>,
     /// "dark" | "light" | absent (follow the system).
     #[serde(default)]
     pub theme: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub local_copies: std::collections::BTreeSet<(String, String, String)>,
     /// Seasonal themes (#506): absent/"off" (default), "auto", "spring", "summer", "autumn", or "winter".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub season_theme: Option<String>,
@@ -525,6 +537,15 @@ pub struct Settings {
     /// types one; until then the app looks on the local network.
     #[serde(flatten)]
     pub saved: sb_core::servers::Saved,
+}
+
+fn notes_key(chat: &str, folder: &str, project: &str) -> String {
+    format!("{chat}\0{folder}\0{project}")
+}
+
+fn verified_replacement(old: Option<u16>, candidate: Option<u16>, answers: impl FnOnce(u16) -> bool) -> Option<u16> {
+    let port = candidate?;
+    (port != 0 && old? != port && answers(port)).then_some(port)
 }
 
 impl Settings {
@@ -941,9 +962,12 @@ impl BusyAsk {
 
 pub struct AppState {
     pub core: Arc<Core>,
+    pub(crate) page_core: Arc<Core>,
+    inactive_pages: HashMap<String, std::sync::Weak<Core>>,
     pub snap: Snapshot,
     /// True once live data arrived in this run (before that, the board shows the saved snapshot).
     pub live: bool,
+    pub review_wait: std::collections::HashMap<String, (usize, f64)>,
     /// The chats of the snapshot before the one on screen: a chat missing from one snapshot only (a row can drop
     /// out for a poll) is not treated as gone.
     pub before: HashSet<String>,
@@ -1075,7 +1099,7 @@ pub struct AppState {
     /// "needs you" and back, or is held again with nothing new, is not notified twice.
     notified: HashMap<String, i64>,
     inflight: bool,
-    listening: bool,
+    listening: Option<gpui::Task<()>>,
     last_delta: Option<std::time::Instant>,
     pending_delta: Option<(String, Snapshot)>,
     /// The address typed on the empty board whose first try has not come back yet (`use_server`).
@@ -1092,11 +1116,13 @@ pub struct AppState {
     pub(crate) activity_sent: Vec<serde_json::Value>,
     seq: u64,
     settings_path: Option<PathBuf>,
-    typed: crate::typed::Typed,
+    pub(crate) typed: crate::typed::Typed,
     /// The pause in typing after which it is written down.
     typed_wait: gpui::Task<()>,
     /// The chats whose text is on its way into a terminal (`typed_hold`).
     typed_held: HashMap<String, std::rc::Weak<()>>,
+    /// A live worker owns this saved message. Reopening a tab must not offer to resend it yet.
+    pub delivering: HashSet<String>,
     pub chat_uploads: HashMap<String, talk::Attachments>,
     /// The minute last drawn, so ages like "14m" move on without a redraw every second.
     minute: i64,
@@ -1123,6 +1149,9 @@ pub struct AppState {
     pub update_fails: u32,
     pub update_started: f64,
     pub update_busy: bool,
+    pub pending_at: Option<f64>,
+    pub pending_seq: u64,
+    pub pending_warning: Option<String>,
     pub pending_updates: Vec<sb_core::update::ComputerUpdate>,
     /// Jobs whose new chat has a page (Antigravity, OpenCode), and what is under way for an agent by computer.
     talk_jobs: HashMap<String, Agent>,
@@ -1280,14 +1309,6 @@ impl AppState {
             {
                 write_settings(p, &settings, false);
             }
-            if settings.installed_port.is_some()
-                && sb_core::hostsetup::server_installed(sb_core::hostsetup::Os::this())
-                && let Some(port) = sb_core::ports::installed_server_port()
-                && settings.move_installed_server(port)
-                && let Some(path) = &settings_path
-            {
-                write_settings(path, &settings, false);
-            }
             servers = settings.saved.connect_order();
         }
         let core = Arc::new(Core::new(CoreConfig { servers, cache_dir, user_agent: None }));
@@ -1303,9 +1324,12 @@ impl AppState {
         remember_os(&snap);
         let entity = cx.new(|cx| {
             let mut s = AppState {
+                page_core: Arc::new(core.for_page()),
+                inactive_pages: HashMap::new(),
                 core,
                 snap,
                 live: false,
+                review_wait: Default::default(),
                 before: HashSet::new(),
                 synced,
                 error: None,
@@ -1378,7 +1402,7 @@ impl AppState {
                 alerts: Default::default(),
                 asks_from: false,
                 inflight: false,
-                listening: false,
+                listening: None,
                 last_delta: None,
                 pending_delta: None,
                 trying: None,
@@ -1392,6 +1416,7 @@ impl AppState {
                 typed: crate::typed::Typed::load(settings_path.as_deref().map(crate::typed::path), AppState::now()),
                 typed_wait: gpui::Task::ready(()),
                 typed_held: HashMap::new(),
+                delivering: HashSet::new(),
                 chat_uploads: HashMap::new(),
                 settings_path,
                 minute: 0,
@@ -1408,6 +1433,9 @@ impl AppState {
                 update_fails: 0,
                 update_started: AppState::now(),
                 update_busy: false,
+                pending_at: None,
+                pending_seq: 0,
+                pending_warning: None,
                 pending_updates: Vec::new(),
                 talk_jobs: HashMap::new(),
                 agy_busy: HashSet::new(),
@@ -1431,6 +1459,7 @@ impl AppState {
                 keys_server_at: 0.0,
                 keys_loading: false,
             };
+            s.restore_messages();
             if let Some(trouble) = settings_trouble {
                 let (title, sub) = trouble.words();
                 s.toast(title, Some(sub), true, cx);
@@ -1520,14 +1549,44 @@ impl AppState {
         }
         self.inflight = true;
         let core = self.core.clone();
+        let home = self.chat_home();
         let edits = self.edits;
         let trying = self.trying.clone();
+        let installed = self.settings.installed_port.filter(|port| {
+            std::env::var_os("SWITCHBOARD_URL").is_none()
+                && self.settings.saved.servers.contains(&format!("http://localhost:{port}"))
+        });
         cx.spawn(async move |this, cx| {
-            let res = cx.background_executor().spawn(async move { core.refresh_live() }).await;
+            let (res, moved) = cx
+                .background_executor()
+                .spawn(async move {
+                    // Check on first refresh too. A stale port can still answer HTTP.
+                    let candidate = if installed.is_some()
+                        && sb_core::hostsetup::server_installed(sb_core::hostsetup::Os::this())
+                    {
+                        sb_core::ports::installed_server_port()
+                    } else {
+                        None
+                    };
+                    let moved = verified_replacement(installed, candidate, |port| {
+                        sb_core::net::installed_summary(port).is_some()
+                    });
+                    let res = if moved.is_some() { Err(CoreError::Unreachable) } else { core.refresh_live() };
+                    (res, moved)
+                })
+                .await;
             let _ = this.update(cx, |s, cx| {
                 s.inflight = false;
-                if !s.listening {
-                    s.listening = true;
+                if s.chat_home() != home {
+                    return s.refresh(cx);
+                }
+                if let Some(port) = moved
+                    && s.follow_installed_port(installed, port)
+                {
+                    s.pending_delta = None;
+                    return s.refresh(cx);
+                }
+                if s.listening.is_none() {
                     s.listen(cx);
                 }
                 // a refresh that left after the address was typed has tried it
@@ -1578,7 +1637,7 @@ impl AppState {
             return;
         }
         let timing = std::env::var_os("SB_TIMING").is_some();
-        cx.spawn(async move |this, cx| {
+        self.listening = Some(cx.spawn(async move |this, cx| {
             while let Ok((v, board)) = rx.recv().await {
                 if timing {
                     eprintln!("sb-timing live v={v} epoch={:.3}", fmt::now_epoch());
@@ -1607,8 +1666,7 @@ impl AppState {
                     break;
                 }
             }
-        })
-        .detach();
+        }));
     }
 
     /// Refreshes after `delay` (after an action, so the board catches up without waiting for the next poll).
@@ -1713,6 +1771,15 @@ impl AppState {
         }
     }
 
+    fn follow_installed_port(&mut self, expected: Option<u16>, port: u16) -> bool {
+        if self.settings.installed_port != expected || !self.settings.move_installed_server(port) {
+            return false;
+        }
+        self.chat_routes(self.settings.saved.connect_order());
+        self.save_settings_quietly();
+        true
+    }
+
     /// Hands the saved list to Core in the order to try it (the last one that worked first). The server in use stays
     /// in use while it is still on the list.
     fn use_saved_order(&self) {
@@ -1720,6 +1787,13 @@ impl AppState {
             return;
         }
         let order = self.settings.saved.connect_order();
+        self.chat_routes(order);
+    }
+
+    pub(crate) fn chat_routes(&self, order: Vec<String>) {
+        if order != self.page_core.servers() {
+            self.page_core.set_servers(order.clone());
+        }
         if order != self.core.servers() {
             self.core.set_servers(order);
         }
@@ -1728,6 +1802,8 @@ impl AppState {
     /// Settings > Machines: the user's Remove on a saved address.
     pub fn remove_server(&mut self, url: &str, cx: &mut Context<Self>) {
         if self.settings.saved.remove(url) {
+            let scope = self.chat_home();
+            self.settings.removed_scopes.insert(sb_core::servers::key(url), scope);
             if self
                 .settings
                 .installed_port
@@ -1741,13 +1817,27 @@ impl AppState {
         }
     }
 
+    fn add_route(&mut self, base: &str) {
+        // Adding a route is not a home switch. Replacing an emptied,
+        // unpaired entry is the desktop's explicit change of configuration.
+        if self.settings.saved.servers.is_empty()
+            && !self.settings.paired_scopes.values().any(|v| v == &self.settings.chat_scope)
+            && self.settings.removed_scopes.values().any(|v| v == &self.settings.chat_scope)
+        {
+            let scope =
+                self.settings.removed_scopes.get(&sb_core::servers::key(base)).cloned().unwrap_or_else(talk::new_id);
+            self.switch_scope(scope);
+        }
+        self.settings.saved.add_typed(base);
+    }
+
     /// The address the user typed on the board's first-run screen: saved and tried at once. Err says why it is not
     /// an address.
     pub fn use_server(&mut self, typed: &str, cx: &mut Context<Self>) -> Result<(), String> {
         let base = sb_core::net::parse_base(typed).map_err(|e| e.says().to_string())?;
-        self.settings.saved.add_typed(&base);
+        self.add_route(&base);
         self.save_settings();
-        self.core.set_servers(self.settings.saved.connect_order());
+        self.chat_routes(self.settings.saved.connect_order());
         self.error = None;
         self.trying = Some(base);
         self.refresh(cx);
@@ -1762,6 +1852,8 @@ impl AppState {
             return;
         }
         self.keys_loading = true;
+        let home = self.chat_home();
+        let paired = self.settings.paired_scopes.len();
         let now = Self::now();
         self.keys_at = now;
         let ask_server = self.link_up() || self.live;
@@ -1776,6 +1868,24 @@ impl AppState {
                 .await;
             let _ = this.update(cx, |s, cx| {
                 s.keys_loading = false;
+                if home != s.chat_home() || paired != s.settings.paired_scopes.len() {
+                    return s.load_keys(cx);
+                }
+                if let Some(n) = node.as_ref().filter(|n| n.keys) {
+                    let id = match n.role {
+                        sb_core::keys::Role::Home => n.id.as_deref(),
+                        _ => n.home.as_ref().map(|h| h.id.as_str()),
+                    };
+                    s.paired_home(id);
+                    if s.chat_home() != home {
+                        if n.role == sb_core::keys::Role::Member {
+                            let here = sb_core::keys::home_here(n).unwrap_or_else(|| sb_core::keys::HOME_HERE.into());
+                            let _ = s.use_server(&here, cx);
+                        } else {
+                            s.refresh(cx);
+                        }
+                    }
+                }
                 let keys = keys_after(&s.keys, server, node);
                 if keys != s.keys {
                     s.keys = keys;
@@ -2834,27 +2944,107 @@ impl AppState {
         self.talk_jobs.get(id).copied()
     }
 
+    pub(crate) fn restore_messages(&mut self) {
+        // Always migrate to the original settings entry. If only one file
+        // reached disk before a crash, repeating this cannot reassign it.
+        let mut changed = false;
+        for u in &mut self.settings.unsent {
+            if !u.chat.contains('\0') {
+                u.chat.insert(0, '\0');
+                changed = true;
+            }
+        }
+        let now = Self::now();
+        self.typed.adopt_legacy();
+        self.typed.reconcile(&self.settings.unsent, now);
+        self.typed.flush(now);
+        if changed {
+            self.save_settings_quietly();
+        }
+    }
+
+    pub fn chat_home(&self) -> String {
+        self.settings.chat_scope.clone()
+    }
+
+    fn switch_scope(&mut self, scope: String) {
+        if self.settings.chat_scope == scope {
+            return;
+        }
+        self.inactive_pages.retain(|_, v| v.strong_count() > 0);
+        self.inactive_pages.insert(self.chat_home(), Arc::downgrade(&self.page_core));
+        let previous = std::mem::replace(&mut self.settings.chat_scope, scope);
+        let routes = self.settings.other_routes.remove(&self.settings.chat_scope).unwrap_or_default();
+        self.settings.other_routes.insert(previous, std::mem::replace(&mut self.settings.saved, routes));
+        // Retire the old pages' resolver before any new routes are added.
+        self.page_core.set_servers(Vec::new());
+        self.listening = None;
+        self.core.set_servers(Vec::new());
+        self.page_core = self
+            .inactive_pages
+            .remove(&self.settings.chat_scope)
+            .and_then(|old| old.upgrade())
+            .unwrap_or_else(|| Arc::new(self.core.for_page()));
+        self.chat_routes(self.settings.saved.connect_order());
+        self.pending_delta = None;
+        self.snap = Snapshot::empty();
+        self.live = false;
+        self.requests = Default::default();
+        self.pending_seq += 1;
+        self.pending_at = None;
+        self.pending_warning = None;
+        self.pending_updates.clear();
+        self.optional = Default::default();
+        self.settings.optional_closed = false;
+    }
+
+    pub(crate) fn paired_home(&mut self, id: Option<&str>) {
+        let Some(id) = id.filter(|s| !s.is_empty()) else { return };
+        let scope = self.chat_home();
+        if let Some(known) = self.settings.paired_scopes.get(id) {
+            if known == &scope {
+                return;
+            }
+            self.switch_scope(known.clone());
+        } else {
+            if self.settings.paired_scopes.values().any(|v| v == &scope) {
+                self.switch_scope(talk::new_id());
+            }
+            self.settings.paired_scopes.insert(id.to_owned(), self.chat_home());
+        }
+        self.save_settings_quietly();
+    }
+
+    pub(crate) fn notes_key(&self, chat: &str) -> Option<String> {
+        let s = self.snap.session(chat)?;
+        Some(notes_key(&self.storage_key(chat), &s.folder, &s.project))
+    }
+
+    pub fn storage_key(&self, chat: &str) -> String {
+        format!("{}\0{chat}", self.chat_home())
+    }
+
     /// What was typed in the box of `chat` and not sent (typed.rs).
     pub fn typed(&self, chat: &str) -> Option<&str> {
-        self.typed.get(chat)
+        self.typed.get(&self.storage_key(chat))
     }
 
     pub fn typed_put(&mut self, chat: &str, text: &str, cx: &mut Context<Self>) {
-        self.typed.put(chat, text, Self::now());
+        self.typed.put(&self.storage_key(chat), text, Self::now());
         self.typed_changed(chat, cx);
     }
 
     pub fn keep_in_chat(&mut self, chat: &str) {
-        self.typed.keep_in_chat(chat);
+        self.typed.keep_in_chat(&self.storage_key(chat));
     }
 
     pub fn in_chat(&self, chat: &str) -> bool {
-        self.typed.in_chat(chat)
+        self.typed.in_chat(&self.storage_key(chat))
     }
 
     /// The hub has all of the text from the message box.
     pub fn typed_taken(&mut self, chat: &str, text: &str, cx: &mut Context<Self>) {
-        self.typed.taken(chat, text, Self::now());
+        self.typed.taken(&self.storage_key(chat), text, Self::now());
         self.typed_changed(chat, cx);
     }
 
@@ -2877,7 +3067,7 @@ impl AppState {
     }
 
     pub fn typed_carry(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
-        self.typed.carry(from, to, Self::now());
+        self.typed.carry(&self.storage_key(from), &self.storage_key(to), Self::now());
         cx.emit(AppEvent::Typed(from.to_string()));
         cx.emit(AppEvent::Typed(to.to_string()));
     }
@@ -2885,30 +3075,51 @@ impl AppState {
     /// The right to put the text of `chat` into its terminal, for as long as the answer is kept: with the chat in two
     /// tabs it goes in once. None while another tab has it.
     pub fn typed_hold(&mut self, chat: &str) -> Option<Rc<()>> {
-        if self.typed_held.get(chat).is_some_and(|h| h.strong_count() > 0) {
+        let chat = self.storage_key(chat);
+        if self.typed_held.get(&chat).is_some_and(|h| h.strong_count() > 0) {
             return None;
         }
+        self.typed_held.retain(|_, h| h.strong_count() > 0);
         let hold = Rc::new(());
-        self.typed_held.insert(chat.to_string(), Rc::downgrade(&hold));
+        self.typed_held.insert(chat, Rc::downgrade(&hold));
         Some(hold)
     }
 
     /// The messages to `chat` that are not settled, oldest first.
     pub fn unsent(&self, chat: &str) -> Vec<talk::Unsent> {
-        self.settings.unsent.iter().filter(|u| u.chat == chat).cloned().collect()
+        let key = self.storage_key(chat);
+        self.settings
+            .unsent
+            .iter()
+            .filter(|u| u.chat == key)
+            .map(|u| {
+                let mut u = u.clone();
+                u.chat = chat.to_owned();
+                u
+            })
+            .collect()
     }
 
     /// A message goes out: kept with its id until its end is known.
-    pub fn unsent_put(&mut self, chat: String, s: &talk::Sending) {
+    pub fn unsent_put(&mut self, chat: String, s: &talk::Sending) -> Option<crate::save::Receipt> {
         if self.settings.unsent.iter().all(|u| u.id != s.id) {
             let (id, text) = (s.id.clone(), s.text.clone());
+            let chat = self.storage_key(&chat);
             self.settings.unsent.push(talk::Unsent { chat, id, text, at: Self::now(), why: None });
-            self.save_settings();
+            let saved = self.track_settings();
+            if saved.is_none() && !cfg!(test) {
+                return Some(crate::save::Receipt::failed());
+            }
+            return saved;
         }
+        None // A retry already has a saved request.
     }
 
     /// How message `id` ended. A no waits here until the chat's page has said it.
     pub fn unsent_is(&mut self, id: &str, how: &talk::Outcome, cx: &mut Context<Self>) {
+        if self.delivering.remove(id) {
+            cx.notify();
+        }
         match how {
             talk::Outcome::Done => return self.unsent_drop(&[id.to_string()], cx),
             talk::Outcome::Unsure => return,
@@ -5476,6 +5687,22 @@ fn show_all_step(prefs: &mut Option<ApiPrefs>, on: bool) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn notes_follow_the_home_and_folder_even_when_chat_keys_match() {
+        let key = super::notes_key("first\0m:s", "a/project", "project");
+        assert_ne!(key, super::notes_key("second\0m:s", "a/project", "project"));
+        assert_ne!(key, super::notes_key("first\0m:s", "b/project", "project"));
+    }
+
+    #[test]
+    fn only_a_new_port_answering_as_switchboard_is_followed() {
+        use super::verified_replacement;
+        assert_eq!(verified_replacement(Some(8130), Some(8130), |_| panic!()), None);
+        assert_eq!(verified_replacement(None, Some(8140), |_| panic!()), None);
+        assert_eq!(verified_replacement(Some(8130), Some(8140), |_| false), None);
+        assert_eq!(verified_replacement(Some(8130), Some(8140), |port| port == 8140), Some(8140));
+    }
+
+    #[test]
     fn a_hidden_replacement_does_not_leave_the_abandoned_port_active() {
         let mut s = super::Settings::default();
         s.saved.add_typed("http://localhost:8130");
@@ -5500,6 +5727,85 @@ mod tests {
         assert!(!s.move_installed_server(8140));
         s.saved.remove("http://localhost:8140");
         assert!(!s.move_installed_server(8141));
+    }
+
+    #[gpui::test]
+    fn a_running_app_follows_only_its_own_install_and_keeps_the_draft(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(super::init_for_test);
+        app.update(cx, |a, cx| {
+            a.settings.installed_port = Some(8130);
+            a.settings.saved.add_typed("http://localhost:8130");
+            a.typed_put("chat", "draft", cx);
+            let page = a.page_core.clone();
+            assert!(a.follow_installed_port(Some(8130), 8140));
+            assert_eq!(page.servers(), ["http://localhost:8140"]);
+            assert_eq!(a.typed("chat"), Some("draft"));
+            assert!(!a.follow_installed_port(Some(8130), 8150));
+            assert!(!a.follow_installed_port(Some(8140), 8140));
+        });
+    }
+
+    #[gpui::test]
+    fn replacing_the_unpaired_entry_is_different_from_adding_a_route(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(super::init_for_test);
+        app.update(cx, |a, cx| {
+            let (lan, tail, other) = ("http://192.0.2.1:8130", "http://100.64.0.1:8130", "http://192.0.2.2:8130");
+            a.add_route(lan);
+            a.typed_put("chat", "draft", cx);
+            a.add_route(tail);
+            a.remove_server(lan, cx);
+            assert_eq!(a.typed("chat"), Some("draft"));
+            a.remove_server(tail, cx);
+            a.add_route(other);
+            assert!(a.typed("chat").is_none());
+            a.remove_server(other, cx);
+            a.add_route(lan);
+            assert_eq!(a.typed("chat"), Some("draft"));
+        });
+    }
+
+    #[gpui::test]
+    fn terminal_holds_keep_only_live_chats(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(super::init_for_test);
+        app.update(cx, |a, _| {
+            let first = a.typed_hold("a").unwrap();
+            drop(a.typed_hold("b").unwrap());
+            let _third = a.typed_hold("c").unwrap();
+            assert_eq!(a.typed_held.len(), 2);
+            assert!(a.typed_hold("a").is_none());
+            a.paired_home(Some("first"));
+            assert!(a.typed_hold("a").is_none());
+            a.paired_home(Some("second"));
+            assert!(a.typed_hold("a").is_some());
+            a.paired_home(Some("first"));
+            assert!(a.typed_hold("a").is_none());
+            drop(first);
+            assert!(a.typed_hold("a").is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn a_chat_message_waits_for_its_saved_id(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(super::init_for_test);
+        let dir = crate::testdir::path("chat-save");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let message = sb_core::talk::Page::default().send("hello").unwrap();
+        let receipt = app.update(cx, |a, _| {
+            a.settings_path = Some(path.clone());
+            a.unsent_put("a".into(), &message).unwrap()
+        });
+        crate::save::before_send([receipt]).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains(&message.id));
+        // A regular file as the parent makes this write fail even for a privileged test runner.
+        let next = sb_core::talk::Page::default().send("another").unwrap();
+        let failed = app.update(cx, |a, _| {
+            a.settings_path = Some(path.join("settings.json"));
+            a.unsent_put("b".into(), &next).unwrap()
+        });
+        let result = crate::save::before_send([failed]);
+        assert!(matches!(sb_core::talk::outcome(&result), sb_core::talk::Outcome::Refused(_)));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[gpui::test]

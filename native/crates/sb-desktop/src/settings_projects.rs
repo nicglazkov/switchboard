@@ -186,6 +186,9 @@ impl SettingsView {
                     ))
                 }
             }
+            if item["auto"].is_array() {
+                actions = actions.child(button("Clear Auto rule".into(), json!({"op":"auto","project":id})));
+            }
             if item["can_undo"] == true {
                 actions = actions.child(button("Undo last join".into(), json!({"op":"undo","project":id})));
             }
@@ -196,13 +199,7 @@ impl SettingsView {
                     let folder = text(&copy["folder"]);
                     let machine = text(&copy["machine"]);
                     let is_picked = picked.iter().any(|(m, f)| m == machine && f == folder);
-                    let status = if copy["unread"] == true {
-                        "Could not read this folder"
-                    } else if copy["online"] != true {
-                        "Offline"
-                    } else {
-                        "Online"
-                    };
+                    let status = copy_status(copy);
                     card = card.child(ui::wrap(format!(
                         "{} · {} · {}{} · Last chat {}",
                         text(&copy["label"]),
@@ -212,6 +209,14 @@ impl SettingsView {
                         date(&copy["chat_at"])
                     )));
                     let mut buttons = row();
+                    if item["auto"] == json!([machine, folder]) {
+                        card = card.child(ui::wrap("Auto uses this copy when you enter a folder for this project."));
+                    } else if copy["unread"] != true && item.get("auto").is_some() {
+                        buttons = buttons.child(button(
+                            format!("Use {} for Auto", text(&copy["label"])),
+                            json!({"op":"auto","project":id,"machine":machine,"folder":folder}),
+                        ));
+                    }
                     if copies.len() > 1 {
                         buttons = buttons.child(button(
                             "Split off this folder".into(),
@@ -289,4 +294,20 @@ fn split_payload_allows_multiple_folders_but_not_all_of_them() {
     assert_eq!(out["op"], "split");
     assert_eq!(out["project"], "p-1");
     assert_eq!(out["copies"].as_array().map(Vec::len), Some(2));
+}
+
+fn copy_status(copy: &Value) -> &'static str {
+    match (copy["unread"] == true, copy["online"] == true) {
+        (true, false) => "Offline. Could not read this folder",
+        (true, true) => "Could not read this folder",
+        (false, false) => "Offline",
+        (false, true) => "Online",
+    }
+}
+
+#[test]
+fn unread_and_offline_can_both_be_true() {
+    assert_eq!(copy_status(&json!({"unread":true,"online":false})), "Offline. Could not read this folder");
+    assert_eq!(copy_status(&json!({"online":false})), "Offline");
+    assert_eq!(copy_status(&json!({"online":true})), "Online");
 }

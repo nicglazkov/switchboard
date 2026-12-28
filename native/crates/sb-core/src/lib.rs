@@ -141,6 +141,19 @@ impl Core {
         }
     }
 
+    /// Independent routing for one home, including all its known addresses.
+    pub fn for_page(&self) -> Core {
+        let client = self.client.for_page();
+        Core {
+            client,
+            resume: Mutex::new(None),
+            ua: self.ua.clone(),
+            dir: None,
+            folders: Mutex::default(),
+            saved: Mutex::new(None),
+        }
+    }
+
     pub fn cache_dir(&self) -> Option<String> {
         self.dir.as_ref().map(|d| d.display().to_string())
     }
@@ -889,6 +902,10 @@ impl Core {
         self.client.todo(machine, sid)
     }
 
+    pub fn evidence(&self, base: &str, body: &serde_json::Value) -> Result<serde_json::Value, CoreError> {
+        self.client.evidence(base, body)
+    }
+
     /// A chat's changed files, and the branch it's on.
     pub fn changes(&self, machine: &str, sid: &str, scope: &str) -> Result<changes::Changes, CoreError> {
         self.client.changes(machine, sid, scope)
@@ -1233,3 +1250,14 @@ impl Core {
 #[cfg(test)]
 #[path = "../../../testdir.rs"]
 mod testdir;
+
+pub fn evidence_png(encoded: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    if encoded.len() > 960_000 {
+        return None;
+    }
+    let data = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
+    let w = u32::from_be_bytes(data.get(16..20)?.try_into().ok()?);
+    let h = u32::from_be_bytes(data.get(20..24)?.try_into().ok()?);
+    (data.starts_with(b"\x89PNG\r\n\x1a\n") && w <= 4096 && h <= 4096 && w * h <= 9_000_000).then_some(data)
+}

@@ -49,7 +49,7 @@ class LimitSwitch:
         why = None
         if a.get('installed') is False:
             why = 'Not installed on this computer.'
-        elif a.get('signed_in') is False:
+        elif a.get('signed_in') is False or a.get('method') == 'none':
             why = 'Signed out on this computer.'
         elif a.get('key_ok') is False:
             why = 'API key was rejected.'
@@ -60,11 +60,11 @@ class LimitSwitch:
 
         same_provider = agent == was
         if metered:
-            cost_note = 'Starts a new chat with the full transcript to read. Uses API credits.'
+            cost_note = 'Starts a new chat. Uses API credits.'
         elif same_provider:
-            cost_note = "Starts a new chat on this account with the full transcript to read. Uses this plan's tokens."
+            cost_note = "Starts a new chat on this account. Uses this plan's tokens."
         else:
-            cost_note = "Hands the chat over to another agent with the full transcript to read. Uses this plan's tokens."
+            cost_note = "Hands the chat over to another agent. Uses this plan's tokens."
 
         return {
             'id': aid,
@@ -142,7 +142,7 @@ class LimitSwitch:
                 'at_limit': False,
                 'available': why is None,
                 'why': why,
-                'cost_note': 'Hands the chat over to another agent with the full transcript to read.',
+                'cost_note': 'Hands the chat over to another agent.',
             })
 
         candidates.sort(key=lambda c: (
@@ -205,8 +205,9 @@ class LimitSwitch:
 
         self.app._by_person(origin)
         options = self.options(name, sid)
+        want_id = agent if agent in fleet_mod.ACP else (account or ACCOUNT_DEFAULT)
         choice = next((c for c in options['candidates'] if c['agent'] == agent
-                       and c['id'] == (account or ACCOUNT_DEFAULT)), None)
+                       and c['id'] == want_id), None)
         if not options['can_switch'] or not choice or not choice['available']:
             raise self.HttpError(409, 'This account is no longer available. Check the list again.')
         # Confirmed manual switch: uses handover (model-free local transcript + note), never calls the exhausted account.

@@ -240,6 +240,7 @@ pub fn held_line(list: &HeldList, now: f64) -> String {
 /// What `POST /pair/join` answers when it worked.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Joined {
+    pub home_id: Option<String>,
     pub home: Option<String>,
     pub machine: Option<String>,
 }
@@ -529,7 +530,7 @@ pub fn read_status(v: &Value) -> NodeStatus {
 /// The node's answer to `/pair/join`.
 pub fn read_joined(v: &Value) -> Joined {
     let home = v.get("home").and_then(|h| text(h, "name")).or_else(|| text(v, "home_name"));
-    Joined { home, machine: text(v, "machine") }
+    Joined { home_id: v.get("home").and_then(|h| text(h, "id")), home, machine: text(v, "machine") }
 }
 
 /// The server's `/api/keys/readiness`.
@@ -971,7 +972,11 @@ impl NodeControl for FakeNode {
         let mut s = self.asked(format!("join {input}"))?;
         s.join_bodies.push(join_body(input, name, addrs, replace));
         let res = if s.joins.is_empty() {
-            Ok(Joined { home: s.status.as_ref().and_then(|x| x.home.as_ref()).map(|h| h.name.clone()), machine: None })
+            Ok(Joined {
+                home_id: None,
+                home: s.status.as_ref().and_then(|x| x.home.as_ref()).map(|h| h.name.clone()),
+                machine: None,
+            })
         } else {
             s.joins.remove(0)
         };
@@ -2740,6 +2745,16 @@ mod tests {
     }
 
     #[test]
+    fn joining_uses_the_home_id_even_when_names_match() {
+        let a = read_joined(&json!({"home":{"name":"Personal","id":"one"}}));
+        let b = read_joined(&json!({"home":{"name":"Personal","id":"two"}}));
+        assert_eq!(a.home, b.home);
+        assert_eq!(a.home_id.as_deref(), Some("one"));
+        assert_ne!(a.home_id, b.home_id);
+        assert!(read_joined(&json!({"home_name":"Personal"})).home_id.is_none());
+    }
+
+    #[test]
     fn the_join_screen_runs_one_join_at_a_time() {
         let mut j = Join::default();
         assert_eq!(j.step(), &JoinStep::Idle);
@@ -2764,7 +2779,7 @@ mod tests {
         assert!(!j.finish(run, Ok(Joined::default())), "an answer comes once");
 
         let (run2, _) = j.start("abcd efgh").unwrap();
-        assert!(j.finish(run2, Ok(Joined { home: Some("Studio".into()), machine: None })));
+        assert!(j.finish(run2, Ok(Joined { home_id: None, home: Some("Studio".into()), machine: None })));
         assert_eq!(j.step(), &JoinStep::Joined(Some("Studio".into())));
         assert_eq!(j.line(), Some(("Paired with Studio. Opening the board.".into(), false)));
         assert_eq!(j.start("abcd efgh"), None, "paired: nothing more to join");
@@ -2919,7 +2934,7 @@ mod tests {
         let other = || NodeError::Said { status: 409, kind: Some("other_home".into()), message: "node words".into() };
         let node = FakeNode::with(NodeStatus::default());
         node.state.lock().unwrap().joins =
-            vec![Err(other()), Ok(Joined { home: Some("Studio".into()), machine: None })];
+            vec![Err(other()), Ok(Joined { home_id: None, home: Some("Studio".into()), machine: None })];
         let mut j = Join::default();
         let (run, input) = j.start("ABCD-EFGH").unwrap();
         assert!(!j.replaces());

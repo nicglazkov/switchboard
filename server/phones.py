@@ -31,7 +31,8 @@ def _hash(tok):
 class Phones:
     def __init__(self, app, http_error):
         self.app, self.HttpError = app, http_error
-        self.lock = threading.Lock()  # removed_phones.json: read, change and save as one step
+        self.removals = 0
+        self.lock = threading.RLock()  # removed_phones.json: read, change and save as one step
         self._silent = float('-inf')  # when the node last did not answer
 
     def named(self, result):
@@ -109,6 +110,7 @@ class Phones:
 
     def _remember(self, devs, toks):
         with self.lock:
+            self.removals += 1
             d, now = self._removed(), self.app.clock()
             d['devices'].update({x: now for x in devs})
             d['tokens'].update({_hash(t): now for t in toks})
@@ -131,8 +133,14 @@ class Phones:
         names no device. HttpError 403 for a phone that was removed, until it is paired again."""
         if dev is not None and not (isinstance(dev, str) and nodes_mod.DEVICE_ID_RE.fullmatch(dev)):
             raise self.HttpError(400, 'bad device id')
-        gone = self._removed()
+        with self.lock:
+            before = self.removals
         listed = self.listed() if dev else None
+        with self.lock:
+            return self._claim(dev, tok, listed if before == self.removals else None)
+
+    def _claim(self, dev, tok, listed):
+        gone = self._removed()
         if listed is not None and dev in listed:
             self._back(dev, tok)
             return {'device': dev, 'paired': True}

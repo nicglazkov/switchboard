@@ -448,6 +448,28 @@ class InstallTest(JobBase):
                 break
         return r, data
 
+    def test_tidy_settles_an_interrupted_swap_before_deleting_old_copies(self):
+        self.put(make_plugin(self.tmp / 'p1', 'demo'), 'demo', 1)
+        dest = self.sb.tool_dir('demo')
+        old = dest.parent / '.1.1234abcd.old'
+        os.replace(dest, old)
+        os.utime(old, (1, 1))
+        dest.mkdir()
+        marker = self.sb.lib_root() / '.swap.json'
+        self.sb._jput(marker, dict(tool='demo', version=1, tag='1234abcd', sha='f' * 64, had=True))
+        self.sb.library_tidy(lambda: [])
+        self.assertTrue((dest / 'skills' / 'hello' / 'SKILL.md').is_file())
+        self.assertFalse(marker.exists())
+        self.assertFalse((dest.parent / '.1.1234abcd.tmp').exists())
+        os.replace(dest, old)
+        dest.mkdir()
+        sha = self.sb.lib_index()['tools']['demo']['versions']['1']
+        self.sb._jput(marker, dict(tool='demo', version=1, tag='1234abcd', sha=sha, had=True))
+        self.sb.library_tidy(lambda: [])
+        self.assertFalse((dest / 'skills').exists())
+        self.assertFalse(old.exists())
+        self.assertFalse(marker.exists())
+
     def test_failed_replacement_keeps_the_installed_tool_and_index_together(self):
         p = make_plugin(self.tmp / 'p1', 'demo')
         self.put(p, 'demo', 1)
@@ -465,8 +487,15 @@ class InstallTest(JobBase):
                 raise PermissionError('busy')
             return replace(src, dst)
 
+        write = self.sb._jput
+
+        def fail_index(path, *args, **kw):
+            if Path(path).name == 'index.json':
+                raise OSError('full')
+            return write(path, *args, **kw)
+
         for failure in (mock.patch.object(os, 'replace', side_effect=fail_publish),
-                        mock.patch.object(self.sb, '_jput', side_effect=OSError('full'))):
+                        mock.patch.object(self.sb, '_jput', side_effect=fail_index)):
             with failure, self.assertRaises(OSError):
                 self.sb.library_put(req)
             self.assertTrue((dest / 'original').is_file())

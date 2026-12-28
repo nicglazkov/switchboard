@@ -13,6 +13,7 @@ change sharing mode, apply writes, or undo. Every write saves a backup beside
 the state folder (and on the target computer) so one click undoes it.
 """
 import concurrent.futures, difflib, hashlib, json, os, re, tempfile, threading, time, uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 import durable
@@ -76,6 +77,9 @@ def check_file_id(file_id):
         raise ValueError('Invalid file id.')
     if file_id in FIXED_IDS:
         return FIXED_IDS[file_id]
+    skill = re.fullmatch(r'(claude|codex):skills/([a-z0-9][a-z0-9-]{0,63})/SKILL[.]md', file_id)
+    if skill and not _FORBIDDEN_PART_RE.search(skill[2]):
+        return f'~/.{skill[1]}/skills/{skill[2]}/SKILL.md', skill[1], 'Skills'
     for prefix, shown_root, group, exts, max_depth in (
         ('claude:rules/', '~/.claude/rules/', 'Rules', ('.md', '.txt'), 4),
         ('claude:agents/', '~/.claude/agents/', 'Saved agents', ('.md',), 3),
@@ -94,7 +98,7 @@ def check_file_id(file_id):
             if any(low.endswith(ext) for ext in _FORBIDDEN_EXTS) or not any(low.endswith(ext) for ext in exts):
                 raise ValueError('Only plain Markdown/text instruction files can be shared.')
             return f'{shown_root}{rel}', 'claude', group
-    raise ValueError('Only ~/.claude/CLAUDE.md, ~/.claude/rules/, ~/.claude/agents/, ~/.codex/AGENTS.md, and ~/.gemini/GEMINI.md can be shared.')
+    raise ValueError('Choose instructions, rules, saved agents or a skill instruction file.')
 
 
 LOCAL_MARK = '<!-- switchboard:local -->'
@@ -171,7 +175,8 @@ class SharedFiles:
             'notes': {
                 k: v for k, v in (d.get('notes') or {}).items()
                 if isinstance(k, str) and isinstance(v, dict)
-                and isinstance(v.get('scope'), str) and isinstance(v.get('machine'), str)
+                and v.get('scope') in ('user', 'project', 'computer') and isinstance(v.get('machine'), str)
+                and isinstance(v.get('group'), str)
                 and isinstance(v.get('name'), str) and isinstance(v.get('label'), str)
             },
             'revision': str(d.get('revision') or '0'),
@@ -185,10 +190,6 @@ class SharedFiles:
             'history': {k: list(v)[-BACKUP_KEEP:] for k, v in (d.get('history') or {}).items() if isinstance(k, str) and isinstance(v, list)},
         }
 
-    def _save(self):
-        self.mem.open()
-        self.mem.save(self.state)
-
     def _save_server_backup(self, batch_id, machine, file_id, existed, text):
         """Keep a backup copy beside the state folder via atomic temp-file writes."""
         try:
@@ -200,7 +201,8 @@ class SharedFiles:
             if existed and isinstance(text, str):
                 _atomic_write_text(self.backup_dir / f'{safe}.bak', text)
         except OSError:
-            pass
+            return False
+        return True
 
     def _retire_backup(self, batch, machine, fid):
         """Only expire a tracked pair whose metadata and contents still match."""
@@ -300,12 +302,35 @@ class SharedFiles:
                                 info['error'] = err
         return machines_info, per_machine
 
+    def _need_history(self):
+        self.mem.need()
+        if self.mem.dirty:
+            self._save_history()
+
+    def _save_history(self):
+        try:
+            self.mem.save(self.state)
+        except OSError as e:
+            raise self.HttpError(503, "Files changed, but the server couldn't save the undo history. Check storage and reopen shared files before restarting.") from e
+
+    @contextmanager
+    def _record_changes(self, changed):
+        # A confirmed remote write cannot be rolled back by restoring a JSON snapshot.
+        with self.lock:
+            if changed:
+                yield
+                self._save_history()
+            else:
+                with self.mem.change(lambda: self.state):
+                    yield
+
     def list_all(self):
         machines_info, per_machine = self._fetch_all(meta_only=True)
         found_ids = set()
         for by_id in per_machine.values():
             found_ids.update(by_id.keys())
         with self.lock:
+            self._need_history()
             modes = dict(self.state['modes'])
             sources = dict(self.state['sources'])
             history = {k: list(v) for k, v in self.state['history'].items()}
@@ -393,11 +418,10 @@ class SharedFiles:
         src = body.get('source')
         if src is not None and (not isinstance(src, str) or src not in self.app.fleet.machines):
             raise self.HttpError(400, 'unknown source computer')
-        with self.lock:
+        with self.lock, self.mem.change(lambda: self.state):
             self.state['modes'][fid] = mode
             if src:
                 self.state['sources'][fid] = src
-            self._save()
         return {'ok': True, 'id': fid, 'mode': mode, 'source': self.state['sources'].get(fid)}
 
     def _resolve_plan(self, body):
@@ -440,11 +464,20 @@ class SharedFiles:
             raise self.HttpError(400, f'Refused to share {path_shown}: {secret_why}')
         return fid, path_shown, source, targets, by_info, per_machine, src_row, src_text
 
+    def missing_keys(self, machine, agent):
+        state = self.app.fleet.state.get(machine) or {}
+        if not state.get('online') or state.get('agents_ok') is False:
+            return []
+        return sorted({a['id'] for a in state.get('accounts') or [] if isinstance(a, dict)
+                       and (a.get('agent') or 'claude') == agent and a.get('auth') == 'api_key'
+                       and a.get('has_key') is False and isinstance(a.get('id'), str)})
+
     def diff(self, body):
         fid, path_shown, source, targets, by_info, per_machine, src_row, src_text = self._resolve_plan(body)
         src_sha = src_row.get('sha256') or _sha256(src_text)
         src_label = self.app._label(source)
         with self.lock:
+            self._need_history()
             synced_map = dict(self.state['synced'].get(fid) or {})
         diffs, skipped_offline = [], []
         for t in targets:
@@ -474,6 +507,10 @@ class SharedFiles:
                          + '\nShared copy from ' + src_label + '\n' + src_text)
             else:
                 udiff = _unified_diff(t_text if t_exists else '', proposed, path_shown, src_label, t_info['label']) if changed else ''
+            if changed:
+                missing = self.missing_keys(t, fid.split(':', 1)[0])
+                if missing:
+                    udiff = 'Missing API keys on ' + t_info['label'] + ': ' + ', '.join(missing) + '\n' + udiff
             diffs.append({'machine': t, 'label': t_info['label'], 'changed': changed, 'target_exists': t_exists,
                           'target_sha256': t_sha, 'changed_since_share': changed_since_share, 'refused': None, 'diff': udiff})
         return {
@@ -489,12 +526,15 @@ class SharedFiles:
 
     def apply(self, body, origin):
         self.app._by_person(origin)
+        with self.lock:
+            self._need_history()
         fid, path_shown, source, targets, by_info, per_machine, src_row, src_text = self._resolve_plan(body)
         src_sha = src_row.get('sha256') or _sha256(src_text)
         if body.get('source_sha256') != src_sha or _sha256(src_text) != src_sha:
             raise self.HttpError(409, 'The source no longer matches the preview. Preview the changes again.')
         expected = body.get('expected') if isinstance(body.get('expected'), dict) else {}
         with self.lock:
+            self._need_history()
             synced_map = dict(self.state['synced'].get(fid) or {})
         batch_id = f'sb-{uuid.uuid4().hex[:12]}'
         written, unchanged, refused, offline, backups = [], [], [], [], {}
@@ -537,15 +577,19 @@ class SharedFiles:
             # Older helpers treat null as permission to overwrite anything.
             exp_sha = t_sha or ''
             req = {'verb': 'sync_file_write', 'id': fid, 'text': proposed, 'expected_sha256': exp_sha}
-            self._save_server_backup(batch_id, t, fid, t_exists, row.get('text') if t_exists else None)
+            if not self._save_server_backup(batch_id, t, fid, t_exists, row.get('text') if t_exists else None):
+                refused.append({'machine': t, 'label': t_info['label'], 'reason': "Couldn't save a backup. Check server storage."})
+                continue
             try:
                 r = self.app._call(t, req, timeout=20)
                 backups[t] = r.get('backup_id')
                 written_hashes[t] = _sha256(proposed)
                 written.append(t)
             except Exception as e:
+                if isinstance(e, self.HttpError) and e.code < 500 and not getattr(e, 'maybe_delivered', False):
+                    self._retire_backup(batch_id, t, fid)
                 refused.append({'machine': t, 'label': t_info['label'], 'reason': str(e)[:200]})
-        with self.lock:
+        with self._record_changes(written):
             self.state['modes'][fid] = 'shared'
             self.state['sources'][fid] = source
             if written or unchanged:
@@ -560,7 +604,6 @@ class SharedFiles:
                              'written_sha256': src_sha, 'written_hashes': written_hashes})
                 retired = hist[:-BACKUP_KEEP]
                 del hist[:-BACKUP_KEEP]
-            self._save()
         for batch in retired:
             if isinstance(batch, dict) and isinstance(batch.get('backups'), dict):
                 for computer in batch['backups']:
@@ -585,6 +628,7 @@ class SharedFiles:
             raise self.HttpError(400, str(e))
         want_batch = body.get('batch_id')
         with self.lock:
+            self._need_history()
             hist = list(self.state['history'].get(fid) or [])
         if not hist:
             raise self.HttpError(404, f'There is no backup to undo for {path_shown}.')
@@ -614,7 +658,7 @@ class SharedFiles:
             except Exception as e:
                 errors.append({'machine': m, 'label': self.app._label(m), 'reason': str(e)[:200]})
                 remaining[m] = bid
-        with self.lock:
+        with self._record_changes(restored):
             cur = self.state['history'].get(fid) or []
             for i in range(len(cur) - 1, -1, -1):
                 if cur[i].get('batch_id') == entry.get('batch_id'):
@@ -627,12 +671,11 @@ class SharedFiles:
             if isinstance(smap, dict):
                 for m in restored:
                     smap.pop(m, None)
-            self._save()
         for machine in restored:
             self._retire_backup(entry.get('batch_id'), machine, fid)
         return {'ok': True, 'id': fid, 'path_shown': path_shown, 'restored': restored, 'offline': offline, 'errors': errors}
 
-    def project_notes(self, query):
+    def project_notes(self, query, *, annotate=True):
         """GET /api/project_notes (#223): read-only notes kept by other computers' agents for the same project."""
         one = lambda k: (query.get(k) or [None])[0]
         machine = (one('machine') or '').strip()
@@ -640,13 +683,13 @@ class SharedFiles:
         project = (one('project') or '').strip()
         folder = (one('folder') or '').strip()
         exclude = (one('exclude') or machine or '').strip()
-        if machine and sid and not project:
+        if machine and sid:
             try:
                 _, s = self.app._session(machine, sid, look=False)
             except Exception:
                 s = None
             if isinstance(s, dict):
-                folder = folder or str(s.get('folder') or '').strip()
+                folder = str(s.get('folder') or '').strip() or folder
                 project = str(s.get('project') or '').strip()
                 if not project and folder:
                     project = folder.rstrip('/\\').replace('\\', '/').rsplit('/', 1)[-1]
@@ -656,9 +699,17 @@ class SharedFiles:
             return {'ok': True, 'project': '', 'notes': [], 'offline': [], 'unsupported': []}
 
         snap = self.app.fleet.snapshot()['machines']
+        group = self.app.feat.projects.project_of(machine, folder) if machine and folder else None
+        copies = {}
+        if group:
+            # Worktrees share memory. Prefer the main checkout, then the newest copy.
+            for copy in sorted(self.app.feat.projects.copies(group), key=lambda c: bool(c.get('worktree_of'))):
+                copies.setdefault(copy['machine'], copy['folder'])
         targets, offline, unsupported = [], [], []
         for m in snap:
             n = m['name']
+            if group and n not in copies:
+                continue
             if n == exclude and not (n == machine and one('compare') == '1'):
                 continue
             label = m.get('label') or n
@@ -677,7 +728,11 @@ class SharedFiles:
         def ask(item):
             n, label = item
             try:
-                r = self.app._call(n, {'verb': 'project_notes', 'project': project, 'folder': folder}, timeout=12)
+                local = copies.get(n, folder if n == machine else '')
+                title = local.replace('\\', '/').rstrip('/').rsplit('/', 1)[-1] if group else project
+                r = self.app._call(n, {'verb': 'project_notes', 'project': title, 'folder': local, 'exact': bool(group)}, timeout=12)
+                if group and r.get('exact') is not True:
+                    return n, label, [], 'unknown verb: exact project notes'
                 rows = r.get('notes') if isinstance(r.get('notes'), list) else []
                 out = []
                 for row in rows:
@@ -727,23 +782,42 @@ class SharedFiles:
                         note['local_text'] = own['text']
                         note['local_truncated'] = own['truncated']
         # Save only explicit, reviewed versions. Keep conflicts as separate facts.
-        group = self.app.feat.projects.project_of(machine, folder) if machine and folder else None
-        scope_key = 'group:' + str(group) if group else 'name:' + project.casefold()
+        legacy = 'name:' + project.casefold()
+        scope_key = legacy
+        if group:
+            scope_key = 'group:' + str(group)
+        elif machine and folder:
+            scope_key = 'folder:' + _sha256(json.dumps([machine, folder]))
         with self.lock:
-            self.mem.open()
+            self.mem.need()
             revision = self.state.get('revision', '0')
             saved = dict(self.state.get('notes', {}))
             removed = set(self.state.get('removed', []))
         for note in notes:
             if note['text'] and not note['truncated']:
-                note['note_id'] = _sha256(json.dumps([scope_key, note['machine'], note['agent'], note['name'], note['text']]))
+                parts = [note['machine'], note['agent'], note['name'], note['text']]
+                note['note_id'] = _sha256(json.dumps([scope_key, *parts]))
+                if scope_key.startswith('folder:'):
+                    # Keep old removals and avoid repeating a user-wide saved copy.
+                    old_id = _sha256(json.dumps([legacy, *parts]))
+                    if old_id in removed or saved.get(old_id, {}).get('scope') == 'user':
+                        removed.add(note['note_id'])
         notes = [n for n in notes if n.get('note_id') not in saved and n.get('note_id') not in removed]
         for identity, entry in saved.items():
             if entry['scope'] == 'computer' and entry['machine'] != machine:
                 continue
-            if entry['scope'] == 'project' and entry['group'] != scope_key:
+            if entry['scope'] != 'user' and entry['group'] != scope_key:
                 continue
             notes.append(dict(entry, note_id=identity))
+        # A changed source and its reviewed copy remain independently selectable.
+        versions = {}
+        for n in notes:
+            if n.get('note_id') and not n.get('truncated'):
+                versions.setdefault((n['machine'], str(n.get('agent')), n['name']), set()).add(n['note_id'])
+        for n in notes:
+            if annotate and len(versions.get((n['machine'], str(n.get('agent')), n['name']), ())) > 1:
+                prefix = 'Saved version' if n.get('scope') else 'Different version on computer'
+                n['title'] = prefix + ': ' + str(n.get('title') or n['name'])
         notes.sort(key=lambda x: (0 if x['name'].upper() == 'MEMORY.MD' else 1, -(x.get('mtime') or 0), x['label'].lower()))
         return {'ok': True, 'project': project, 'notes': notes, 'offline': offline, 'unsupported': unsupported,
                 'revision': revision, 'group': scope_key}
@@ -756,17 +830,19 @@ class SharedFiles:
         if action in ('project', 'user', 'computer'):
             if not isinstance(body.get('machine'), str) or body['machine'] not in self.app.fleet.machines:
                 raise self.HttpError(400, 'Choose a listed computer.')
-            query = {k: [body[k]] for k in ('machine', 'sid', 'folder') if isinstance(body.get(k), str)}
-            current = self.project_notes(query)
+            query = {k: [body[k]] for k in ('machine', 'sid', 'folder', 'project') if isinstance(body.get(k), str)}
+            current = self.project_notes(query, annotate=False)
             match = next((n for n in current['notes'] if n.get('note_id') == identity and not n.get('scope')), None)
             if not match:
                 raise self.HttpError(409, 'The note changed or is offline. Review it again.')
+            if action == 'computer' and current['group'].startswith('folder:') and match['machine'] != body['machine']:
+                raise self.HttpError(409, 'Link the project folders first so Switchboard knows which folder to use on the source computer.')
             entry = {k: match[k] for k in ('machine', 'label', 'agent', 'agent_label', 'name', 'title', 'text', 'mtime')}
             entry.update(scope=action, group=current['group'], truncated=False)
         elif action not in ('remove', 'remove_source'):
             raise self.HttpError(400, 'Choose where the note belongs.')
         with self.lock:
-            self.mem.open()
+            self.mem.need()
             if body.get('revision') != self.state.get('revision', '0'):
                 raise self.HttpError(409, 'Someone changed the saved notes. Refresh and check again.')
             saved = dict(self.state.get('notes', {}))

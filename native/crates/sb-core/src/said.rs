@@ -210,6 +210,7 @@ impl Found {
     /// said before stays: the pages from then still lack something.
     pub fn add(&mut self, page: Found) {
         self.chats.retain(|chat| !page.disabled(&chat.machine));
+        self.reading.retain(|r| !page.disabled(&r.machine));
         let have: HashSet<String> = self.chats.iter().map(Chat::key).collect();
         self.chats.extend(page.chats.into_iter().filter(|c| !have.contains(&c.key())));
         self.next = page.next;
@@ -269,13 +270,13 @@ impl Found {
             })
             .collect();
         for r in &self.reading {
-            let who = &r.label;
+            let who = if r.label.trim().is_empty() { &r.machine } else { &r.label };
             if r.partial {
                 let left = r.left.filter(|n| *n > 0).map(|n| format!(" ({n} left)")).unwrap_or_default();
                 out.push(format!("{who} is still reading its older chats{left}."));
             }
             if let Some(cut) = r.cut {
-                out.push(format!("On {who}, chats last used before {} aren't searched.", crate::fmt::md(cut)));
+                out.push(format!("On {who}, chats last used before {} aren't searched.", crate::fmt::date_year(cut)));
             }
             if r.full {
                 out.push(format!(
@@ -488,10 +489,11 @@ mod tests {
     #[test]
     fn a_cutoff_names_the_computer_and_date() {
         let f: Found = serde_json::from_value(serde_json::json!({
-            "chats": [], "reading": [{"label":"Laptop", "cut":1700000000}]
+            "chats": [], "reading": [{"machine":"Laptop", "cut":1700000000}]
         }))
         .unwrap();
-        let date = crate::fmt::md(1_700_000_000.);
+        let date = crate::fmt::date_year(1_700_000_000.);
+        assert!(date.contains("2023"));
         assert_eq!(f.gaps(), [format!("On Laptop, chats last used before {date} aren't searched.")]);
     }
 
@@ -637,6 +639,7 @@ mod tests {
         for more in [false, true] {
             let mut f = page(&[("s", "a", 9.), ("t", "b", 8.)], None);
             let mut new = page(&[("s", "a", 9.)], None);
+            f.reading.push(Reading { machine: "t".into(), partial: true, ..Default::default() });
             new.missing = vec![Missing { machine: "t".into(), why: Some("off".into()), ..Default::default() }];
             if more {
                 f.add(new);
@@ -644,6 +647,7 @@ mod tests {
                 f.renew(new);
             }
             assert_eq!(sids(&f), ["a"]);
+            assert!(!f.partial());
         }
     }
 

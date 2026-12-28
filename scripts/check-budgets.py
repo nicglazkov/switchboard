@@ -13,6 +13,8 @@ Usage:
   python3 scripts/check-budgets.py --node-bin native/target/release/switchboard-node
 """
 import argparse
+import importlib.util
+import math
 import http.client
 import json
 import os
@@ -24,8 +26,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
-import urllib.request
 import uuid
 from pathlib import Path
 
@@ -34,27 +34,68 @@ ROOT = Path(__file__).resolve().parent.parent
 # Default release limits (updated in docs/measurements.md).
 # Each limit has headroom above the measured numbers so normal jitter passes
 # while real regressions in memory, idle CPU, or list latency fail the build.
-DEFAULT_LIMITS = {
-    'server_start_ms': 5000.0,
-    'soak_rss_growth_mb': 64,
-    'soak_files_growth': 200,
-    'soak_child_growth': 0,
-    'server_300_disk_mb': 128.0,
-    'server_rest_rss_mb': 95.0,
-    'server_rest_cpu_pct': 3.0,
-    'server_rest_sessions_ms': 40.0,
-    'server_300_rss_mb': 115.0,
-    'server_300_cpu_pct': 5.0,
-    'server_300_sessions_ms': 85.0,
-    'helper_rest_rss_mb': 70.0,
-    'helper_rest_cpu_pct': 3.0,
-    'helper_rest_list_ms': 60.0,
-    'helper_300_rss_mb': 85.0,
-    'helper_300_list_ms': 140.0,
-    'node_rest_rss_mb': 60.0,
-    'node_rest_cpu_pct': 2.0,
-    'node_rest_status_ms': 25.0,
-}
+CHECKS = ROOT / 'scripts' / 'checks'
+spec = importlib.util.spec_from_file_location('sb_footprint', CHECKS / 'footprint.py')
+sampler = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(sampler)
+POLICY = json.loads((ROOT / 'native/scripts/limits.json').read_text(encoding='utf-8'))
+DEFAULT_LIMITS = {**POLICY['synthetic'], **POLICY['systems'][sampler.SYSTEM]['synthetic']}
+
+
+def evidence(folder, build, peaks=None):
+    """Validate each build's raw idle samples and Linux isolated benchmark before publication."""
+    failures = []
+    for system, policy in POLICY['systems'].items():
+        previous = None
+        with (folder / (system + '.jsonl')).open(encoding='utf-8-sig') as stream:
+            for line in stream:
+                row = json.loads(line)
+                elapsed = row['seconds']
+                if (row['system'] != system or str(row['build']) != build or not sampler.numeric(elapsed)
+                        or (elapsed != 0 if previous is None else not previous < elapsed <= previous + 35)):
+                    raise ValueError('Wrong build or missing intervals')
+                sampler.summary([line])
+                if (set(row['parts']) != set(sampler.PARTS)
+                        or any(type(values['processes']) is not int for values in row['parts'].values())
+                        or row['parts']['desktop']['processes'] < 1):
+                    raise ValueError('Incomplete sample or desktop missing')
+                for part, values in row['parts'].items():
+                    for key, limit in policy['live'].items():
+                        if key == 'cpu_pct' and previous is None:
+                            continue
+                        value = values[key]
+                        if peaks is not None and sampler.numeric(value):
+                            metric = f'{system} {part} {key}'
+                            peaks[metric] = max(value, peaks.get(metric, value))
+                        if not sampler.numeric(value) or value > limit:
+                            failures.append(f'{system} {part} {key} unavailable or above {limit}')
+                previous = elapsed
+        if previous is None or previous < 60:
+            raise ValueError('Sample at least one minute')
+    report = json.loads((folder / 'linux.json').read_text(encoding='utf-8'))
+    if report.get('system') != 'linux' or str(report.get('build')) != build:
+        raise ValueError('Wrong benchmark build')
+    limits = {**POLICY['synthetic'], **POLICY['systems']['linux']['synthetic']}
+    failures.extend(check_limits(report['measured'], limits, required=True))
+    return sorted(set(failures))
+
+
+def release_check(folder, build):
+    current = {}
+    failures = evidence(folder, build, current)
+    prior = folder / 'previous'
+    if not prior.is_dir():
+        print('No previous release samples for comparison.')
+        return failures
+    old = str(json.loads((prior / 'linux.json').read_text(encoding='utf-8'))['build'])
+    if not old.isdigit() or int(old) >= int(build):
+        raise ValueError('Expected an earlier build')
+    peaks = {}
+    evidence(prior, old, peaks)  # Current ceilings apply to the candidate only.
+    for metric, delta in sorted(growth(current, peaks).items()):
+        print(f'{metric} peak grew by {delta} since build {old}.')
+    return failures
+
 
 METRIC_LABELS = {
     'server_start_ms': 'Time to first successful server response (ms)',
@@ -111,6 +152,11 @@ def parse_ps_time(raw):
 
 def proc_stats(pid):
     """Return (rss_mb, cpu_seconds) for a running process using ps."""
+    if sys.platform == 'linux':
+        # ps truncates CPU time to whole seconds on Linux, hiding idle use.
+        stat = Path(f'/proc/{pid}/stat').read_bytes().rsplit(b') ', 1)[1].split()
+        return (int(stat[21]) * os.sysconf('SC_PAGE_SIZE') / 2**20,
+                (int(stat[11]) + int(stat[12])) / os.sysconf('SC_CLK_TCK'))
     out = subprocess.check_output(
         ['ps', '-p', str(pid), '-o', 'rss=,time='],
         text=True,
@@ -356,6 +402,8 @@ def measure_helper_rest(idle_s=3.0):
                 if proc.poll() is not None:
                     raise RuntimeError('helper launcher exited before becoming ready')
                 time.sleep(0.05)
+            if not beat.exists():
+                raise RuntimeError('No launcher heartbeat before measurement')
             time.sleep(0.5)
             rss_mb, cpu_pct = sample_idle(proc.pid, duration_s=idle_s)
         finally:
@@ -473,12 +521,19 @@ def measure_node(node_bin, idle_s=3.0):
             stop_proc(proc)
 
 
-def check_limits(measured, limits=None):
+def check_limits(measured, limits=None, required=False):
     """Compare measured metrics against limits. Returns list of failure strings."""
     limits = DEFAULT_LIMITS if limits is None else limits
     failures = []
     for key, limit in limits.items():
+        if limit is None:
+            continue
         if key not in measured:
+            if required and not key.startswith('soak_'):
+                failures.append(f'Missing {key}')
+            continue
+        if type(measured[key]) not in (int, float) or not math.isfinite(measured[key]) or (measured[key] < 0 and not key.startswith('soak_')):
+            failures.append(f'Invalid {key}')
             continue
         val = measured[key]
         if val > limit:
@@ -542,15 +597,36 @@ def main(argv=None):
     ap.add_argument('--node-bin', help='Path to switchboard-node binary.')
     ap.add_argument('--skip-node', action='store_true', help='Skip switchboard-node checks.')
     ap.add_argument('--idle-seconds', type=float, default=3.0, help='Idle sampling window in seconds (default 3.0).')
+    ap.add_argument('--build', default=os.environ.get('SB_BUILD', ''))
+    ap.add_argument('--release', help='Check saved build evidence in SB_BUDGET_DIR.')
     args = ap.parse_args(argv)
+    if args.release is not None:
+        if not args.release.isdigit():
+            ap.error('Supply the candidate build number.')
+        if not os.environ.get('SB_BUDGET_DIR'):
+            # The ceilings are still first guesses, so a build nobody measured is said out loud and not held back.
+            print('Resource use was not measured for this build (SB_BUDGET_DIR is not set). See docs/measurements.md.')
+            return 0
+        try:
+            failed = release_check(Path(os.environ['SB_BUDGET_DIR']), args.release)
+        except (OSError, KeyError, TypeError, ValueError, OverflowError):
+            ap.error('Missing or invalid build measurements. See docs/measurements.md.')
+        for line in failed:
+            print(line, file=sys.stderr)
+        return int(bool(failed))
 
+    if not sampler.numeric(args.idle_seconds) or not args.idle_seconds:
+        ap.error('Use a positive idle sampling interval.')
     limits = dict(DEFAULT_LIMITS)
     if args.limits:
-        limits.update(json.loads(Path(args.limits).read_text(encoding='utf-8')))
+        overrides = json.loads(Path(args.limits).read_text(encoding='utf-8'))
+        if not isinstance(overrides, dict) or overrides.keys() - limits.keys():
+            ap.error('Use only known measurement names in --limits.')
+        limits.update(overrides)
 
     for k, v in DEFAULT_LIMITS.items():
         got = limits.get(k)
-        if got is not None and not isinstance(got, (int, float)):
+        if got is not None and not sampler.numeric(got):
             ap.error(f'Limit for {k} must be a number or null.')
         if (got is None or got > v) and not (args.reason or '').strip():
             ap.error('Explain relaxed limits with --reason.')
@@ -558,10 +634,14 @@ def main(argv=None):
     measured = run_all(node_bin=args.node_bin, skip_node=args.skip_node, idle_s=args.idle_seconds,
                        soak_seconds=8 * 3600 if args.overnight else 0)
     increases = growth(measured, previous)
-    failures = [] if args.measure_only else check_limits(measured, limits)
+    failures = [] if args.measure_only else check_limits(measured, {
+        k: v for k, v in limits.items() if not (args.skip_node and k.startswith('node_'))
+    }, required=True)
 
+    if args.overnight and not args.measure_only:
+        failures.extend(f'Missing {k}' for k in limits if k.startswith('soak_') and k not in measured)
     if args.json:
-        print(json.dumps({'ok': not failures, 'measured': measured, 'limits': limits, 'failures': failures, 'growth': increases, 'reason': args.reason}, indent=2))
+        print(json.dumps({'system': sampler.SYSTEM, 'build': args.build, 'ok': not failures, 'measured': measured, 'limits': limits, 'failures': failures, 'growth': increases, 'reason': args.reason}, indent=2))
     else:
         for key, change in increases.items():
             print(f'[GREW] {key}: +{change}')

@@ -56,6 +56,9 @@ pub struct Item {
     /// `prompt` is only the start of it.
     #[serde(default)]
     pub prompt_cut: bool,
+    /// Current start rule (`{kind: "on" | "at" | "reset", ...}`), when sent by the server.
+    #[serde(default)]
+    pub when: Option<serde_json::Value>,
 }
 
 impl Item {
@@ -92,6 +95,28 @@ impl Item {
 
     pub fn can_reschedule(&self) -> bool {
         self.can("change") && self.chat.is_none() && !self.fixed.iter().any(|f| f == "when")
+    }
+
+    /// Initial timing kind for the "Change start" editor from the item's current `when` rule.
+    pub fn when_kind(&self) -> &'static str {
+        let Some(w) = self.when.as_ref() else { return "at" };
+        match w.get("kind").and_then(|v| v.as_str()) {
+            Some("on") => "on",
+            Some("reset") => match w.get("window").and_then(|v| v.as_str()) {
+                Some("week") => "week",
+                _ => "five",
+            },
+            Some("now") => "now",
+            _ => "at",
+        }
+    }
+
+    /// Scheduled unix timestamp when `when` is `{"kind": "at", "at": ...}`.
+    pub fn when_at(&self) -> Option<f64> {
+        let w = self.when.as_ref()?;
+        (w.get("kind").and_then(|v| v.as_str()) == Some("at"))
+            .then(|| w.get("at").and_then(|v| v.as_f64()).filter(|t| t.is_finite()))
+            .flatten()
     }
 
     /// Its text can be written anew.
@@ -537,6 +562,23 @@ mod tests {
         assert!(move_down(&l, "b").is_none());
         assert!(move_down(&l, "c").is_none());
         assert_eq!((above(&l, "a"), above(&l, "b"), above(&l, "c")), (None, None, Some("a")));
+    }
+
+    #[test]
+    fn item_when_kind_and_timestamp_round_trip() {
+        let l = items(serde_json::json!([
+            {"id": "a", "state": "waiting", "when": {"kind": "on"}},
+            {"id": "b", "state": "waiting", "when": {"kind": "reset", "window": "week", "at": 1791790000}},
+            {"id": "c", "state": "waiting", "when": {"kind": "at", "at": 1791793600}},
+            {"id": "d", "state": "waiting"}
+        ]));
+        assert_eq!(l[0].when_kind(), "on");
+        assert_eq!(l[0].when_at(), None);
+        assert_eq!(l[1].when_kind(), "week");
+        assert_eq!(l[1].when_at(), None);
+        assert_eq!(l[2].when_kind(), "at");
+        assert_eq!(l[2].when_at(), Some(1791793600.0));
+        assert_eq!(l[3].when_kind(), "at");
     }
 
     #[test]

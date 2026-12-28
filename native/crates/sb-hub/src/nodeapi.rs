@@ -132,7 +132,7 @@ async fn internal_unpair(
             ok(json!({"ok": true}))
         }
         Ok(false) => err(404, format!("No linked computer is named {machine}.")),
-        Err(e) => err(500, format!("The hub couldn't save the change ({e}).")),
+        Err(e) => err(500, format!("Your home computer couldn't save the change ({e}).")),
     }
 }
 
@@ -209,7 +209,7 @@ async fn node(ws: WebSocketUpgrade, State(hub): State<Arc<Hub>>, headers: Header
     let Some(n) = hub.nodes.find(bearer(&headers)) else {
         if hub.nodes.unread() {
             // not a 401: a node told its token is unknown stops trying until it is paired again
-            return err(503, "The hub can't read its list of linked computers right now.");
+            return err(503, "Your home computer can't read its list of linked computers right now.");
         }
         return err(401, "This computer isn't linked to the hub. Pair it again with a new code.");
     };

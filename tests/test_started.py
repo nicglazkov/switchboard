@@ -147,6 +147,114 @@ class StartPaths(Base):
             app.jobs['s-000000000001']['state'] = 'error'
         self.assertEqual(self.by(A), 'you')
 
+    def test_a_codex_chat_named_after_its_start_was_over_is_still_claudes(self):
+        app, run = self.make(), 'ab' * 10
+        with app.jobs_lock:
+            app.jobs['s-000000000005'] = {'kind': 'start', 'machine': 'desk', 'state': 'done', 'bg_id': run, 'created': self.now[0],
+                                          'finished': self.now[0], 'plan': {'req': {'origin': 'web'}, 'by': 'claude', 'tools': ['maps']}}
+        row = self.chat('abababab-abab-abab-abab-000000000000', agent='codex', kind='background', bg_id=run)
+        other = self.chat(B, agent='codex', kind='background', bg_id='cd' * 10)
+        app.fleet.poll()
+        app.feat.after_poll()
+        self.assertEqual((self.by(row['sid']), self.by(B)), ('claude', 'you'))
+        self.assertNotIn('sid', app.jobs['s-000000000005'], 'the stand-in is not its id')
+        row['sid'] = A  # Codex has named it
+        app.fleet.poll()
+        self.assertEqual(self.by(A), 'claude', 'also before the next look at the jobs')
+        app.feat.after_poll()
+        self.assertEqual(app.jobs['s-000000000005']['sid'], A)
+        self.assertEqual(self.stored()[f'desk/{A}']['by'], 'claude')
+        self.assertEqual(app.feat.library.d['chats'][f'desk/{A}'], ['maps'])
+        self.assertNotIn(A, self.rows())
+        self.assertIn(other['sid'], self.rows())
+
+    def test_late_codex_id_guards_and_backfills_dispatch_subs_activity_later_and_schedules(self):
+        app, run = self.make(), 'ef' * 10
+        stand_in = 'efefefef-efef-efef-efef-000000000000'
+        jid_a, jid_b, jid_nom = 's-000000000006', 's-000000000007', 's-000000000008'
+        with app.jobs_lock:
+            # Two jobs sharing the same run on desk, plus a job without a machine.
+            app.jobs[jid_a] = {'kind': 'start', 'machine': 'desk', 'state': 'done', 'bg_id': run, 'title': 'Nightly',
+                               'created': self.now[0], 'finished': self.now[0],
+                               'plan': {'req': {'origin': 'web'}, 'by': 'claude', 'parent': {'machine': 'desk', 'sid': B}}}
+            app.jobs[jid_b] = {'kind': 'relaunch', 'machine': 'desk', 'state': 'done', 'bg_id': run,
+                               'created': self.now[0] + 1, 'finished': self.now[0] + 1,
+                               'plan': {'req': {'sid': B}}}
+            app.jobs[jid_nom] = {'kind': 'start', 'machine': None, 'state': 'done', 'bg_id': run,
+                                 'created': self.now[0], 'finished': self.now[0], 'plan': {'req': {'origin': 'web'}}}
+        # Record an activity entry before sid is known.
+        app.feat.activity.record_job(app.jobs[jid_a], jid=jid_a)
+        self.assertIsNone(app.feat.activity.view()['items'][0].get('sid'))
+        # Seed a waiting dispatch record with bg_id, a Later item, and a Schedule run without sid.
+        with app.feat.dispatch.lock:
+            app.feat.dispatch.d['d-111111111111'] = {
+                'id': 'd-111111111111', 'job': jid_a, 'machine': 'desk', 'state': 'starting',
+                'bg_id': run, 'launched': self.now[0], 'from': {'machine': 'desk', 'sid': B}, 'sub': True, 'created': self.now[0],
+            }
+        with app.feat.later.schedules.lock:
+            app.feat.later.schedules.items.append({
+                'id': 'sch-111111111111', 'name': 'Nightly', 'machine': 'desk', 'enabled': True,
+                'plan': {'req': {'prompt': 'Check', 'agent': 'codex'}}, 'rule': {'kind': 'daily', 'hour': 9, 'minute': 0},
+                'history': [{'id': 'r-1111111111', 'later': 'q-111111111111', 'state': 'started', 'at': self.now[0]}],
+            })
+        with app.feat.later.lock:
+            app.feat.later.items.append({
+                'id': 'q-111111111111', 'kind': 'start', 'machine': 'desk', 'state': 'started', 'job': jid_a, 'bg_id': run,
+                'plan': {'req': {'prompt': 'Check', 'agent': 'codex'}}, 'when': {'kind': 'on'}, 'created': self.now[0],
+                'schedule': {'id': 'sch-111111111111', 'run': 'r-1111111111'},
+            })
+        # Stand-in ID must NOT be grabbed by Dispatch._find or _late_ids.
+        row = self.chat(stand_in, agent='codex', kind='background', bg_id=run)
+        app.fleet.poll()
+        task = app.feat.dispatch.d['d-111111111111']
+        task['without'] = 10
+        app.feat.dispatch._find(task, self.now[0])
+        self.assertNotIn('without', task)
+        self.assertIsNone(app.feat.dispatch.d['d-111111111111'].get('sid'))
+        app.feat.after_poll()
+        self.assertNotIn('sid', app.jobs[jid_a])
+        # Ambiguous run (two different real SIDs for the same bg_id) must not assign either.
+        clash_row = self.chat(C, agent='codex', kind='background', bg_id=run)
+        row['sid'] = A
+        app.fleet.poll()
+        app.feat.after_poll()
+        self.assertNotIn('sid', app.jobs[jid_a])
+        task = app.feat.dispatch.d['d-111111111111']
+        app.feat.dispatch._find(task, self.now[0])
+        self.assertIsNone(task.get('sid'))
+        conflict = task['note']
+        self.assertFalse(features._codex_id_moves(app.fleet.snapshot()['machines']))
+        # Once unambiguous, both desk jobs get the real sid; machine=None does not; all consumers backfill.
+        self.f.more.remove(('desk', clash_row))
+        app.fleet.poll()
+        app.feat.after_poll()
+        self.assertEqual(app.jobs[jid_a]['sid'], A)
+        self.assertEqual(app.jobs[jid_b]['sid'], A)
+        self.assertNotIn('sid', app.jobs[jid_nom])
+        self.assertEqual(app.feat.dispatch.d['d-111111111111'].get('sid'), A)
+        self.assertNotEqual(task.get('note'), conflict)
+        self.assertIn(f'desk/{A}', app.feat.subs.links)
+        act = app.feat.activity.view()['items'][0]
+        self.assertEqual((act.get('sid'), act.get('url')), (A, f'/s/desk/{A}'))
+        later_it = next(x for x in app.feat.later.items if x['id'] == 'q-111111111111')
+        self.assertEqual(later_it.get('sid'), A)
+        sch = app.feat.later.schedules.items[-1]
+        self.assertEqual(sch.get('active_chat'), {'machine': 'desk', 'sid': A})
+        self.assertEqual(sch['history'][-1].get('sid'), A)
+
+        # Restart after jobs.json, then after later.json. Neither needs a new start.
+        later_it.pop('sid')
+        for _ in range(2):
+            sch.pop('active_chat')
+            sch['active_later'] = later_it['id']
+            sch['history'][-1].pop('sid')
+            app.feat.later.schedules.tick()
+            self.assertEqual(later_it.get('sid'), A)
+            self.assertNotIn('active_later', sch)
+            self.assertEqual(sch.get('active_chat'), {'machine': 'desk', 'sid': A})
+            self.assertEqual(sch['history'][-1].get('sid'), A)
+            self.assertEqual(len(sch['history']), 1)
+
     def test_start_jobs_on_record_from_before_say_it_too(self):
         app = self.make()
         with app.jobs_lock:

@@ -89,6 +89,33 @@ pub fn limit_body(old: &Value, input: Option<&str>) -> Result<Value, &'static st
     Ok(json!({"limits": next, "expected_limits": old}))
 }
 
+pub fn job_plan(
+    goal: &str,
+    folder: &str,
+    branch: &str,
+    tasks: &str,
+    concurrent: &str,
+    total: &str,
+) -> Result<Value, &'static str> {
+    let (goal, folder, branch) = (goal.trim(), folder.trim(), branch.trim());
+    if goal.is_empty() || folder.is_empty() || branch.is_empty() || branch.eq_ignore_ascii_case("main") {
+        return Err("Enter a goal, a project folder and an integration branch other than main.");
+    }
+    let mut limits = json!({});
+    for (key, value) in [("max_workers", concurrent), ("total_workers", total)] {
+        if !value.trim().is_empty() {
+            let n = value.trim().parse::<u64>().ok().filter(|n| *n > 0).ok_or("Enter a positive worker count.")?;
+            limits[key] = n.into();
+        }
+    }
+    let tasks: Vec<_> = tasks.split(',').map(str::trim).filter(|t| !t.is_empty()).collect();
+    if tasks.iter().any(|t| t.chars().count() > 200) {
+        return Err("Keep each task under 201 characters.");
+    }
+    Ok(json!({"goal":goal,"folder":folder,"base_branch":branch,"limits":limits,
+              "tasks":tasks,"fixed_plan":!tasks.is_empty(),"request_id":crate::talk::new_id()}))
+}
+
 pub fn issue_pick(repo: &str, selection: &str, label: bool, comments: bool) -> Result<Value, &'static str> {
     let mut body = json!({"action":"issues", "github":repo.trim(), "comments":comments});
     if selection.trim().is_empty() {
@@ -133,6 +160,18 @@ pub fn picture_bytes(encoded: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_has_no_implicit_limits_and_freezes_named_tasks() {
+        let plain = job_plan("Goal", "repo", "stage", "", "", "").unwrap();
+        assert_eq!(plain["limits"], json!({}));
+        let plan = job_plan("Goal", "repo", "stage", "One, Two", "2", "10").unwrap();
+        assert_eq!(plan["tasks"], json!(["One", "Two"]));
+        assert_eq!(plan["fixed_plan"], true);
+        assert_eq!(plan["limits"], json!({"total_workers":10,"max_workers":2}));
+        assert_ne!(plain["request_id"], plan["request_id"]);
+        assert!(job_plan("Goal", "repo", "Main", "", "", "").is_err());
+    }
 
     #[test]
     fn report_pictures_are_inline_and_bounded() {

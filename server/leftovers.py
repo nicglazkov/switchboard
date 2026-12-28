@@ -31,7 +31,7 @@ _COPY = r'(\.bak|\.bad-[\d-]+)?'
 NODE_LINK = re.compile(r'node\.json' + _COPY + r'|node\.lock')
 NODE_KEYS = re.compile(r'(device\.key|node-port\.json|roster\.json|blocked\.json|paired\.json|roster-state\.json)' + _COPY + r'|keys\.lock')
 # In ~/.config/switchboard people keep files of their own, so only these names are Switchboard's.
-SETTINGS = re.compile(r'\.?((server|setup|fleet|apns|downloads|reaper|caps|stars|groups|projects|chat-icons|chat-icons_art|failover|model_switches|prep_ready|pull_requests|pr_watches|budget[\w.-]*?|ports|node|node-port|nodes|roster|blocked|'
+SETTINGS = re.compile(r'\.?((server|setup|fleet|apns|downloads|reaper|caps|stars|groups|projects|chat-icons|chat-icons_art|failover|model_switches|prep_ready|pull_requests|pr_watches|budget[\w.-]*?|ports|node|node-port|nodes|roster|blocked|paired|roster-state|remote_runs|'
                       r'home-[a-z]+)\.json|(term|device|backup)\.key(\.next|\.home|\.kept)?|(node|keys|keys-next|home-change|home-files)\.lock|home-step\.\d+)'
                       r'(\.bak|\.bad|\.lock|\.tmp|\.bad-[\d-]+|(\.\d+)+\.tmp)?')
 # The app's, in ~/.config/Switchboard on Linux. On a disk where that is the same folder, they are among the ones above.
@@ -513,10 +513,11 @@ class Sweep:
         why = ('.' if not a.purge else '. The helper still uses them.' if a.helper_stays else
                '. You were not asked about them, or said no.' if not a.keys else '')
         for path, what in saved_keys(p, self.store):
+            auth = authorized(p) if path and path.name == 'authorized_keys' else None
             if what == UNSURE_KEY:
                 self.say('left', path, f'{what}, so it is kept.')
-            elif path and path.name == 'authorized_keys' and authorized(p) and authorized(p)[2]:
-                self.say('left', path, f'{what}. It was not changed: {authorized(p)[2]}. The line ends in switchboard@ and a name.')
+            elif auth and auth[2]:
+                self.say('left', path, f'{what}. It was not changed: {auth[2]}. The line ends in switchboard@ and a name.')
             elif not may:
                 self.say('left', path, what + why)
             elif path is None:
@@ -528,7 +529,7 @@ class Sweep:
                 if there(p.home / '.ssh' / 'known_hosts'):
                     self.say('left', p.home / '.ssh' / 'known_hosts', 'the host keys of computers you added over ssh. Nothing marks which ones those are.')
             elif path.name == 'authorized_keys':
-                ok = drop_authorized(p, authorized(p))
+                ok = drop_authorized(p, auth) if auth is not None else False
                 self.say('removed' if ok else 'left', path, what + ('' if ok else ', which could not be removed'))
             elif chats == 0:  # secrets.json goes with the helper's folder, but it is named by itself
                 self.drop(path, what)

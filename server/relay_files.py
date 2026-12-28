@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from nodes import RELAY_SLOW_BYTES as SOFT, RELAY_STOP_BYTES as HARD, relay_file
+import releases
 
 RATE = 256_000
 FULL = ("This file won't fit in this month's 1 GB relay allowance. Connect directly on the same "
@@ -25,12 +26,20 @@ class Refused(Exception):
 
 def guard(url):
     # No cookies, credentials, identifying headers, redirects or file metadata.
-    conn = http.client.HTTPSConnection(urlsplit(url).hostname, 8443, timeout=3)
+    if not isinstance(url, str) or not url:
+        return False
+    try:
+        host = urlsplit(url).hostname
+    except ValueError:
+        return False
+    if not host:
+        return False
+    conn = http.client.HTTPSConnection(host, 8443, timeout=3, context=releases.context())
     try:
         conn.request('GET', '/files')
         response = conn.getresponse()
         return response.status == 200 and response.read(8).strip() == b'open'
-    except (OSError, http.client.HTTPException):
+    except (OSError, ValueError, http.client.HTTPException):
         return False
     finally:
         conn.close()
@@ -112,6 +121,6 @@ def admit(root, nodes, port, machine, size, commit=True, available=guard):
         return None, 0
     # The hard limit takes precedence even if the shared gate is unavailable.
     preview = meter.take(size, True, False)
-    if not available(state['url']):
+    if not available(state.get('url')):
         raise Refused(BUSY)
     return meter, (meter.take(size, True) if commit else preview)['slow']

@@ -265,6 +265,34 @@ class ProjectPrepTests(unittest.TestCase):
         (d / 'package.json').write_bytes(b'{}')
         self.assertNotEqual(second['plan_hash'], sb.project_prep_plan({'folder': 'large'})['plan_hash'])
 
+    def test_server_carries_sign_in_requirement_to_approved_commands(self):
+        self._proj('auth')
+        app = FakeApp({'desk': {}}, {'desk': dict(online=True, features=['project_prep', 'prep_accounts'])},
+                      lambda machine, req: sb.rpc(req, 1700000000.0))
+        service = prep_mod.Prep(app, self.cfg_dir, FakeHttpError)
+        app.fleet.state['desk']['accounts'] = [dict(id='work', folders=['auth'])]
+        req = dict(machine='desk', folder='auth')
+        with mock.patch.object(sb, 'all_accounts', return_value=[dict(id='work')]), \
+                mock.patch.object(sb, 'signed_in_now', return_value=False):
+            plan = service.plan(req)
+            self.assertEqual(plan['missing_accounts'], ['work'])
+            out = service.post(dict(req, op='run', approved=True, approved_commands=[],
+                                    plan_hash=plan['plan_hash']), origin='desktop')
+            self.assertEqual(out['missing_accounts'], ['work'])
+            self.assertFalse(out['ready'])
+
+    def test_required_account_is_checked_again_on_run(self):
+        self._proj('auth')
+        req = dict(folder='auth', need_accounts=['codex'])
+        with mock.patch.object(sb, 'codex_accounts', return_value=[dict(id='work')]), \
+                mock.patch.object(sb, 'signed_in_now', side_effect=[True, False, None]):
+            plan = sb.project_prep_plan(req)
+            result = sb.project_prep_run(dict(req, approved_commands=[], plan_hash=plan['plan_hash']))
+            self.assertFalse(result['ready'])
+            self.assertEqual(result['missing_accounts'], ['codex'])
+            with self.assertRaisesRegex(sb.RpcError, 'confirm sign-in'):
+                sb.project_prep_plan(req)
+
     def test_run_requires_matching_hash_and_exact_commands_and_remembers_ready(self):
         d = self._proj('run-ok')
         (d / '.devcontainer').mkdir()
@@ -501,6 +529,8 @@ class ProjectPrepTests(unittest.TestCase):
                 self.maybe_delivered = maybe_delivered
 
         def fleet_call(machine, req, timeout=360):
+            if mode['kind'] == 'not_sent':
+                raise FakeFleetError('Connection refused', maybe_delivered=False)
             if mode['kind'] == 'timeout':
                 raise FakeFleetError('Laptop timed out after 360s.', maybe_delivered=True)
             if mode['kind'] == 'partial_reply':
@@ -541,6 +571,12 @@ class ProjectPrepTests(unittest.TestCase):
             'plan_hash': 'a' * 64, 'approved_commands': [['npm', 'ci']],
             'copy_from': {'machine': 'studio', 'folder': 'web'},
         }
+
+        mode['kind'] = 'not_sent'
+        with self.assertRaises(FakeHttpError):
+            srv.post(req_body, origin='desktop')
+        self.assertEqual(rolled_back, [('laptop', 's-0123456789ab')])
+        rolled_back.clear()
 
         # 1. Timeout / lost link while running: NEVER roll back, say plainly that the folder was kept
         mode['kind'] = 'timeout'

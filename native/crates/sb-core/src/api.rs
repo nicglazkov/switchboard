@@ -3640,6 +3640,10 @@ mod awake_state_tests {
 
 #[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct Forecast {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub group: String,
     pub account: String,
     pub window: String,
     pub first: f64,

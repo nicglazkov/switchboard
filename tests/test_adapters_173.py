@@ -4,6 +4,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+
+_PRIVATE = ('agent/sb.py', 'server/fleet.py')
+if not all((Path(__file__).resolve().parents[1] / path).is_file() for path in _PRIVATE):
+    raise unittest.SkipTest('Private files are missing from this export.')
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'agent'))
 sys.path.insert(0, str(ROOT / 'server'))
@@ -55,6 +60,27 @@ class AgentAdapters173Tests(unittest.TestCase):
             self.assertIn('browse', fmap[acp])
             self.assertNotIn('summary', fmap[acp])
             self.assertNotIn('terminal', fmap[acp])
+
+    def test_machine_must_support_one_time_models_and_forks(self):
+        raw = dict.fromkeys(('claude', 'codex'), ['start', 'fork', 'model_once'])
+        self.assertEqual(fleet_mod.agent_controls(raw, set(), {}, 'linux'), {'claude': ['start'], 'codex': ['start']})
+
+    def test_direct_requests_and_visible_controls_share_the_same_legacy_guards(self):
+        raw = {'codex': ['start', 'answer', 'interrupt', 'fork', 'compact', 'fresh', 'handoff', 'model_once']}
+        for features in ([], ['fork'], ['fork', 'codex_fork', 'codex_fresh', 'model_once']):
+            machine = {'agent_features': raw, 'features': features}
+            shown = fleet_mod.agent_controls(raw, features, {}, 'linux')['codex']
+            for action in raw['codex'] + ['remote_link']:
+                self.assertEqual(fleet_mod.allows_control(machine, 'codex', action), action in shown)
+
+    def test_missing_agent_rows_keep_legacy_actions(self):
+        for table in ({}, {'antigravity': []}):
+            machine = {'agent_features': table, 'features': ['fork', 'codex_fork', 'codex_fresh']}
+            for agent in ('claude', 'codex'):
+                self.assertTrue(fleet_mod.allows_start(machine, agent))
+                for action in ('resume', 'relaunch', 'model_once', 'fresh', 'handoff', 'fork', 'compact'):
+                    self.assertTrue(fleet_mod.allows_control(machine, agent, action), (agent, action))
+        self.assertFalse(fleet_mod.allows_start({'agent_features': {'claude': []}}, 'claude'))
 
     def test_server_only_forwards_real_controls(self):
         agents = set(fleet_mod.ACP)
@@ -158,7 +184,7 @@ class AgentAdapters173Tests(unittest.TestCase):
             self.assertEqual(sb.rpc_report({'sid': sid})['text'], 'hi')
             m_rep.assert_called_once()
 
-    def test_agent_dispatch_routes_codex_and_acp_and_leaves_claude_default(self):
+    def test_agent_dispatch_routes_all_starts_through_adapters(self):
         with mock.patch.object(sb, 'codex_start', return_value={'ok': True, 'via': 'codex'}) as m_codex, \
              mock.patch.object(sb, 'acp_start', return_value={'ok': True, 'via': 'acp'}) as m_acp:
             r1 = sb.agent_dispatch('start', {'verb': 'start', 'agent': 'codex'}, 100.0)
@@ -169,8 +195,31 @@ class AgentAdapters173Tests(unittest.TestCase):
             self.assertEqual(r2, {'ok': True, 'via': 'acp'})
             m_acp.assert_called_once()
 
-            r3 = sb.agent_dispatch('start', {'verb': 'start', 'agent': 'claude'}, 100.0)
-            self.assertIsNone(r3)
+            with mock.patch.object(sb, 'account_agent', return_value=None), \
+                 mock.patch.object(sb.ClaudeAdapter, 'start', return_value={'ok': True}) as start:
+                for req in ({'agent': 'claude'}, {}):
+                    self.assertEqual(sb.agent_dispatch('start', req, 100.0), {'ok': True})
+                    start.assert_called_with(req, 100.0)
+
+    def test_unknown_provider_never_starts_a_default_chat(self):
+        with mock.patch.object(sb.ClaudeAdapter, 'start') as start:
+            with self.assertRaises(ValueError):
+                sb.start_with_agent('missing-provider', {}, 1)
+            start.assert_not_called()
+
+    def test_native_adapter_registration_covers_start_list_dispatch_and_controls(self):
+        adapter = mock.Mock(spec=sb.AgentAdapter)
+        adapter.verbs = ('test_action',)
+        adapter.features.return_value = ('start', 'test_action')
+        adapter.rows.return_value = [{'sid': 'target'}]
+        adapter.owns.return_value = {'sid': 'target'}
+        with mock.patch.dict(sb.AGENT_ADAPTERS, {'sample': adapter}, clear=True):
+            self.assertEqual(sb.agent_features_map()['sample'], ['start', 'test_action'])
+            self.assertEqual(sb.agent_rows(1, [], [], {}, {}, include_acp=False), [{'sid': 'target'}])
+            sb.agent_dispatch('start', {'agent': 'sample'}, 1)
+            adapter.start.assert_called_once()
+            sb.agent_dispatch('test_action', {'sid': 'target'}, 1)
+            adapter.handle.assert_called_once()
 
     def test_claude_jobs_keep_lazy_lookup(self):
         adapter = sb.agent_adapter('claude')

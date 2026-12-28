@@ -72,6 +72,7 @@ def lasted(secs):
 class Alerts:
     def __init__(self, app, http_error, log):
         self.app, self.HttpError, self.log = app, http_error, log
+        self.check_lock = threading.Lock()
         self.lock = threading.RLock()
         self.asked, self.open, self.mem = {}, {}, durable.Memory(app.state_dir / FILE, self._take)
         self.mem.open()
@@ -123,6 +124,10 @@ class Alerts:
 
     # ---- one look
     def check(self):
+        with self.check_lock:
+            return self._check()
+
+    def _check(self):
         """Every chat once. Seconds until it is worth looking again without anything changing, or None."""
         snap = self.app.sessions()
         now, prefs, again = self.app.clock(), self.app.prefs(), []
@@ -245,13 +250,13 @@ class Alerts:
         if w['told']:
             if q['id'] and q['id'] == w.get('id'):
                 w['active'] = active  # Claude replied there while this prompt waits: still the same one without its id
-            w.update(words=words, last=last, id=q['id'], line=q['line'] or w.get('line'))  # an entry seen before the words change is no answer
+            w.update(words=words, last=last, id=q['id'] or w.get('id'), line=q['line'] or w.get('line'))  # an entry seen before the words change is no answer
             if (self.open.get(k) or {}).get('kind') == ASK:
                 self.open[k]['text'] = words
             if w.get('at') and k not in self.open and prefs['notify'][ASK]:
                 self.open[k] = self._alert(m, s, ASK, words, w['at'])  # its row flickered; no phone hears of it twice
             return None
-        w.update(active=active, words=words, last=last, id=q['id'], line=q['line'] or w.get('line'))
+        w.update(active=active, words=words, last=last, id=q['id'] or w.get('id'), line=q['line'] or w.get('line'))
         if now - w['since'] < ASK_WAIT:
             return ASK_WAIT - (now - w['since'])
         if (m.get('asked') or 0) < w['since'] + ASK_WAIT:  # an older answer may be from before the person's

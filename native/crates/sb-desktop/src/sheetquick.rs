@@ -107,6 +107,7 @@ impl NewSheet {
             cx.notify();
             return;
         }
+        let home = self.app.read(cx).chat_home();
         self.uploading = true;
         self.error = None;
         cx.notify();
@@ -121,17 +122,17 @@ impl NewSheet {
                     let mut failed = false;
                     let files = files.into_iter().map(|file| {
                         let name = file.file_name()?.to_str()?.to_owned();
-                        let meta = file.metadata().ok()?;
-                        if !meta.is_file() || meta.len() > 20 * 1024 * 1024 {
-                            return None;
-                        }
-                        Some((name, std::fs::read(file).ok()?))
+                        Some((name, crate::term::upload::read_file(&file).ok()?))
                     });
                     for item in files.chain(image.map(Some)) {
                         let Some((name, bytes)) = item else {
                             failed = true;
                             continue;
                         };
+                        if bytes.is_empty() || bytes.len() as u64 > crate::term::upload::MAX {
+                            failed = true;
+                            continue;
+                        }
                         let sent = std::sync::atomic::AtomicU64::new(0);
                         match core.upload(&target, &name, &bytes, &sent) {
                             Ok(file) => paths.push(file.path),
@@ -143,7 +144,7 @@ impl NewSheet {
                 .await;
             let _ = this.update_in(cx, |s, window, cx| {
                 s.uploading = false;
-                if s.machine != machine {
+                if !same_destination((&machine, &home), (&s.machine, &s.app.read(cx).chat_home())) {
                     s.error = Some("Computer changed. Attach the files again.".into());
                 } else {
                     let text = append_paths(&s.msg.read(cx).value(), &paths);
@@ -268,6 +269,7 @@ impl NewSheet {
                     .gap(px(8.))
                     .child(
                         ui::line_btn(&t, "quick-files", 30.)
+                            .aria_label("Attach files")
                             .child(if self.uploading { "Uploading…" } else { "Attach files" })
                             .on_click(cx.listener(|_, _: &ClickEvent, window, cx| {
                                 let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
@@ -285,8 +287,8 @@ impl NewSheet {
                                 .detach();
                             })),
                     )
-                    .child(ui::line_btn(&t, "quick-paste", 30.).child("Paste file").on_click(cx.listener(
-                        |s, _: &ClickEvent, window, cx| {
+                    .child(ui::line_btn(&t, "quick-paste", 30.).aria_label("Paste file").child("Paste file").on_click(
+                        cx.listener(|s, _: &ClickEvent, window, cx| {
                             if let Some(item) = cx.read_from_clipboard() {
                                 for entry in item.entries() {
                                     match entry {
@@ -303,8 +305,8 @@ impl NewSheet {
                             }
                             s.error = Some("Copy a file or image first.".into());
                             cx.notify();
-                        },
-                    ))),
+                        }),
+                    )),
             )
             .children(said.map(|e| ui::wrap(e).px(px(6.)).text_size(px(12.5)).text_color(t.bad)))
             .child(
@@ -320,6 +322,17 @@ impl NewSheet {
             )
             .into_any_element()
     }
+}
+
+fn same_destination(sent: (&str, &str), current: (&str, &str)) -> bool {
+    sent == current
+}
+
+#[test]
+fn a_pasted_file_stays_on_its_computer_and_home() {
+    assert!(same_destination(("a", "one"), ("a", "one")));
+    assert!(!same_destination(("a", "one"), ("a", "two")));
+    assert!(!same_destination(("a", "one"), ("b", "one")));
 }
 
 fn append_paths(message: &str, paths: &[String]) -> String {

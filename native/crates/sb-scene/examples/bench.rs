@@ -84,6 +84,21 @@ fn each() {
     }
 }
 
+fn gap_stats(at: &[Instant]) -> Option<[f64; 3]> {
+    let mut gaps: Vec<f64> = at.windows(2).map(|w| (w[1] - w[0]).as_secs_f64() * 1000.).collect();
+    let last = gaps.len().checked_sub(1)?;
+    gaps.sort_by(f64::total_cmp);
+    Some([0.5, 0.99, 1.0].map(|k| gaps[(last as f64 * k) as usize]))
+}
+
+#[test]
+fn a_gap_needs_two_pictures() {
+    let now = Instant::now();
+    assert_eq!(gap_stats(&[]), None);
+    assert_eq!(gap_stats(&[now]), None);
+    assert_eq!(gap_stats(&[now, now + Duration::from_millis(10)]), Some([10.; 3]));
+}
+
 fn main() {
     for _ in 0..2 {
         let gpu = Gpu::new(&Islands::new(), false).expect("a graphics chip");
@@ -110,6 +125,10 @@ fn main() {
     stage.view(view);
     stage.set(Setup { here: Link::Off, ..setup(Step::Open, 0) });
     let first = frames(&rx, &stage);
+    if first.is_empty() {
+        eprintln!("No picture arrived before the timeout.");
+        return;
+    }
     println!("first picture after {:?}, settled after {:?}", first[0] - t, first[first.len() - 1] - t);
     let phone = |step| Setup {
         accounts: vec![Account::On; 6],
@@ -143,17 +162,18 @@ fn main() {
         let t = Instant::now();
         stage.set(s);
         let at = frames(&rx, &stage);
+        let Some([middle, high, longest]) = gap_stats(&at) else {
+            eprintln!("{name}: too few pictures to measure a gap ({})", at.len());
+            continue;
+        };
         let ((d1, m1), (c1, _)) = (stage.count(), used());
-        let mut gaps: Vec<f64> = at.windows(2).map(|w| (w[1] - w[0]).as_secs_f64() * 1000.).collect();
-        gaps.sort_by(f64::total_cmp);
-        let q = |k: f64| gaps[((gaps.len() - 1) as f64 * k) as usize];
         println!(
             "{name:24} {:4} pictures in {:4.1} s, gap middle {:.1} 99% {:.1} most {:.1} ms, missed {}, processor {} ms",
             d1 - d0,
             (at[at.len() - 1] - t).as_secs_f64(),
-            q(0.5),
-            q(0.99),
-            q(1.),
+            middle,
+            high,
+            longest,
             m1 - m0,
             c1 - c0
         );

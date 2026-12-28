@@ -331,6 +331,7 @@ class HttpTest(unittest.TestCase):
             echo = lambda q: json.loads(self.req(f'/api/transcript/desk/{sid}' + q)[1])['echo']
             self.assertEqual(echo(''), {'verb': 'transcript', 'sid': sid})
             self.assertEqual(echo('?before=4096'), {'verb': 'transcript', 'sid': sid, 'before': 4096})
+            self.assertEqual(echo('?after=7&follow=1'), {'verb': 'transcript', 'sid': sid, 'after': 7, 'follow': True})
             self.assertEqual(echo('?after=0'), {'verb': 'transcript', 'sid': sid, 'after': 0})
             for bad in ('?before=-1', '?after=abc', '?before=1e9', '?after=' + '9' * 16):
                 self.assertEqual(self.req(f'/api/transcript/desk/{sid}' + bad)[0], 400, bad)

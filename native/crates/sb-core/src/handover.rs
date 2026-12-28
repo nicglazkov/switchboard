@@ -385,6 +385,9 @@ fn list_groups(
     let mut out = Vec::new();
     for agent in [Agent::Antigravity, Agent::Claude, Agent::Codex, Agent::Copilot, Agent::OpenCode, Agent::Silk] {
         let own = known && agent == now;
+        if !own && m.agent_features.get(agent.key()).is_some_and(|row| !row.iter().any(|v| v == "start")) {
+            continue;
+        }
         let state = match agent {
             Agent::Antigravity | Agent::OpenCode | Agent::Copilot => acp(m, agent),
             Agent::Codex => codex(m, accts),
@@ -459,6 +462,9 @@ pub fn too_old(m: &Machine) -> Option<String> {
 
 /// Whether a chat of `agent` on `m` can be given a model. One over ACP only where the computer says so.
 pub fn takes_model(m: &Machine, agent: Agent) -> bool {
+    if let Some(row) = m.agent_features.get(agent.key()) {
+        return row.iter().any(|v| v == "relaunch");
+    }
     let need = match agent {
         Agent::Antigravity => AGY_MODEL,
         Agent::OpenCode => OPENCODE_MODEL,
@@ -619,6 +625,14 @@ mod tests {
         let chat = m.sessions.iter().find(|x| x.sid == sid).unwrap();
         let src = crate::accounts::Sources { machines: &s.machines, listed: None, plan: &s.plan, default_usage: None };
         groups(m, chat, &crate::accounts::build(&src, 1791782400.), &HashMap::new(), &HashMap::new(), 1791782400.)
+    }
+
+    #[test]
+    fn switch_respects_explicit_controls_over_machine_flags() {
+        let s = studio(serde_json::json!({"antigravity": {"state": "ok", "signed_in": true},
+            "agent_features": {"antigravity": [], "claude": ["start"]}}));
+        assert!(!on(&s, "a1").iter().any(|g| g.agent == Agent::Antigravity));
+        assert!(!takes_model(s.machine("studio").unwrap(), Agent::Claude));
     }
 
     #[test]

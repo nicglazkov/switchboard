@@ -1303,8 +1303,19 @@ impl BoardView {
                 Some(b.into_any_element()),
             ));
         }
+        if !s.again && !s.before {
+            for step in s.install.steps.iter().rev().filter(|step| step.state == StepState::Done) {
+                v.push((
+                    format!("Completed setup step: {}", step.title),
+                    "Undo keeps installed files and services. Setup cannot verify which files were already here."
+                        .into(),
+                    None,
+                ));
+            }
+        }
         if !s.again
             && !s.before
+            && !s.install.steps.is_empty()
             && !s.undo.iter().any(|step| matches!(step, undo::Change::Server { .. }))
             && s.install.steps.iter().all(|x| x.state == StepState::Done)
         {

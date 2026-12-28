@@ -403,21 +403,23 @@ impl NewSheet {
             + usize::from(self.chat_name(cx).is_some())
             + usize::from(self.computer_to_send(cx).is_some());
         let open = self.more.open;
-        let head = div()
-            .id("nw-more")
+        let head = ui::focusable(div().id("nw-more"), t)
+            .role(gpui::Role::Button)
+            .aria_label(if open { "Hide more options" } else { "Show more options" })
             .aria_expanded(open)
             .rounded(px(ui::R_CTRL))
             .bg(t.bg2)
             .px(px(8.))
             .flex()
             .items_center()
-            .gap(px(8.))
+            .gap(px(sb_core::chat_states::GAP))
             .h(px(32.))
             .cursor_pointer()
             .text_size(px(12.))
             .text_color(t.dim)
             .child(ui::icon(if open { "down" } else { "chev" }, 12., t.faint))
             .child(div().font_weight(FontWeight::SEMIBOLD).child("More options"))
+            .child(div().min_w_0().flex_1().truncate().child("Name, instructions and tools"))
             .when(set > 0, |d| {
                 d.child(
                     div().rounded(px(ui::R_CHIP)).bg(t.panel).px(px(6.)).text_color(t.ink2).child(format!("{set} set")),

@@ -79,7 +79,10 @@ class Apns:
             return 0, str(e)[:200]
         lines = (r.stdout or '').rstrip('\n').rsplit('\n', 1)
         try:
-            return int(lines[-1]), (lines[0] if len(lines) > 1 else '')
+            status = int(lines[-1])
+            if not status:
+                return 0, (getattr(r, 'stderr', '') or '').strip()[:200]
+            return status, (lines[0] if len(lines) > 1 else '')
         except ValueError:
             return 0, (r.stderr or r.stdout or '').strip()
 
@@ -340,6 +343,8 @@ class Gateway:
                 why = str(json.loads(e.read(4096).decode('utf-8', 'replace')).get('error') or '')
             except (ValueError, AttributeError, OSError):
                 why = ''
+            finally:
+                e.close()
             return e.code, f'gateway: {why or e.reason}'[:200]
         except (OSError, ValueError, KeyError, TypeError) as e:  # URLError and timeouts are OSErrors
             return 0, f'gateway not reached: {e}'[:200]
@@ -355,13 +360,28 @@ class Gateway:
                 key = None
         if not isinstance(key, bytes) or len(key) != 32:
             return None
-        title, body = str(title)[:200], str(body)
+        title, body, url_s, thread_s = str(title)[:200], str(body), str(url)[:300], str(thread)[:64]
+        now = int(self.clock())
+        limit = self.pc.PUSH_MAX - 112  # 32 enc + 16 tag + 64 Ed25519 signature
         while True:
-            fields = {'v': 1, 't': int(self.clock()), 'title': title, 'body': body, 'url': str(url)[:300], 'thread': str(thread)[:64]}
-            sealed = self.pc.seal_push(self.seed, key, fields, self.public)
-            if len(sealed) <= self.pc.PUSH_MAX:
-                return _b64(sealed)
-            body = body[:max(0, len(body) - max(16, (len(sealed) - self.pc.PUSH_MAX) // 4))]
+            fields = {'v': 1, 't': now, 'title': title, 'body': body, 'url': url_s, 'thread': thread_s}
+            size = len(json.dumps(fields, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
+            if size <= limit:
+                break
+            over = size - limit
+            cut = max(16, over // 4)
+            if body:
+                body = body[:max(0, len(body) - cut)]
+            elif url_s:
+                url_s = url_s[:max(0, len(url_s) - cut)]
+            elif title:
+                title = title[:max(0, len(title) - cut)]
+            elif thread_s:
+                thread_s = thread_s[:max(0, len(thread_s) - cut)]
+            else:
+                return None
+        sealed = self.pc.seal_push(self.seed, key, fields, self.public)
+        return _b64(sealed) if len(sealed) <= self.pc.PUSH_MAX else None
 
     def push(self, token, title, body, url, thread='switchboard', collapse=None, sandbox=None):
         self._token(token, 'device')

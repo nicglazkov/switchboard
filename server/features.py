@@ -252,6 +252,7 @@ class Reaper:
         self._open, self._open_at = (NEVER, set()), NEVER  # (asked when, what counts as open), and the last answer that counts for "not open"
         self._since, self._heard_at = None, NEVER  # since when the hub answers without a gap, and its last answer
         self._out = {}                             # {what counts as open: since when the answers leave it out, None while they name it}
+        self.probe_lock = threading.RLock()
         self._asking = False                       # the hub is being asked on a thread of its own
         self.mono = time.monotonic                 # when the hub was asked and answered goes by this: a clock set back can't stop it
         self._auto_at, self._auto_later = 0, {}    # the last look at what may stop by itself; {key: not before}
@@ -269,26 +270,33 @@ class Reaper:
         if t - was[0] > 10:
             if not listing or self._open_at >= was[0]:
                 self._hear(t, self.opened, tell=not listing)
-            elif not self._asking:
-                self._asking = True
+            else:
+                with self.probe_lock:
+                    if self._asking:
+                        return self._open[1]
+                    self._asking = True
                 try:
                     self.spawn(lambda: self._ask(t, was))
                 except RuntimeError:  # no thread to be had: the list goes out all the same, and the next one asks
-                    self._asking = False
+                    with self.probe_lock:
+                        self._asking = False
         return self._open[1]
 
     def _ask(self, t, was):
         try:
             self._hear(t, self.opened, was)
         finally:
-            self._asking = False
+            with self.probe_lock:
+                self._asking = False
 
     def _hear(self, t, ask, was=None, tell=True):
         before, got = (self._open[1], self._trusted()), ask()
-        if was is None or self._open is was:  # (else someone asked again meanwhile: a stop goes by what it asked itself)
+        with self.probe_lock:
+            if (was is not None and self._open is not was) or t < self._open[0]:
+                return
             self._heard(t, got)
-            if tell and (self._open[1], self._trusted()) != before:
-                self.app.bump()  # the lists that went out before said something else
+        if tell and (self._open[1], self._trusted()) != before:
+            self.app.bump()  # the lists that went out before said something else
 
     def _heard(self, t, got):
         """A chat counts as open until every answer of the last OPEN_SETTLE seconds left it out, without a gap: an app
@@ -461,6 +469,7 @@ class Reaper:
         'command': Claude Code calls a chat busy for as long as a background shell runs under it. One whose turn is
         over with nothing replying is such a chat, held by a command that stays up, and never a 'stalled' one. It
         waits cfg['command_h'] hours from its last message (the card: as long as a stalled one; 0: never)."""
+        drafts = self.drafts()
         out = []
         for m in machines:
             if not m.get('online'):
@@ -478,7 +487,7 @@ class Reaper:
                 used = last_use(s)
                 q, busy = now - used, s.get('status') == 'busy'
                 arch = s.get('archived')
-                v = self.seen(m, s, now)
+                v = self.seen(m, s, now, drafts)
                 command = busy and v.get('turn_open') is False and v.get('activity') in COMMAND_ACTS
                 cmd_h = cfg.get('command_h', cfg['stalled_h'])
                 if arch and now - max(arch, s.get('child_ts') or 0) >= cfg['archived_h'] * 3600 and q >= cfg['archived_h'] * 3600:
@@ -566,13 +575,13 @@ class Reaper:
             return 'it is working'
         return None
 
-    def seen(self, m, s, now):
+    def seen(self, m, s, now, drafts=None):
         """The chat's row with what the apps show of it. A replaced chat is listed raw, and the machines' own list
         knows of no held message: its live state and the guard's word are added here."""
         held = bool(s.get('held') or self.app.guard.held(m['name'], s.get('sid')))
         if 'activity' not in s:
             s = dict(s, **fleet_mod.derive(s, now, m.get('skew') or 0.0, held, updated=m.get('updated')))
-        draft = f'{m["name"]}/{s.get("sid")}' in self.drafts()
+        draft = f'{m["name"]}/{s.get("sid")}' in (self.drafts() if drafts is None else drafts)
         return dict(s, **({'held': True} if held else {}), **({'draft': True} if draft else {})) if held or draft else s
 
     def decisions(self, cfg=None, snap=None):
@@ -688,7 +697,9 @@ class Reaper:
         feat = getattr(self.app, 'feat', None)
         if not (self.app.jobs_open() and feat.dispatch.ready()):
             return True  # what is on its way isn't known now
-        for r in list(feat.dispatch.d.values()):
+        with feat.dispatch.lock:
+            records = [dict(r) for r in feat.dispatch.d.values()]
+        for r in records:
             src = r.get('from') if isinstance(r.get('from'), dict) else {}
             mine = (r.get('machine') == machine and r.get('sid') == sid) or (src.get('machine') == machine and src.get('sid') == sid)
             if mine and r.get('state') not in (*ENDED, 'queued'):  # the chat doing the task, and the one that sent it
@@ -881,7 +892,8 @@ class Reaper:
         """The chat with this key as auto_due names it now, right before its stop, or None: the stop of the one before it
         can take a minute. Its machine and the hub are asked again first, since they take the longest."""
         self.app.fleet.poll_one(machine)
-        self._open = (NEVER, self._open[1])  # asked again: a terminal opened a moment ago counts
+        with self.probe_lock:
+            self._open = (NEVER, self._open[1])  # a terminal opened a moment ago counts
         opened = self.open_now()
         due = self.auto_due(cfg, self.app.clock(), opened) if self.open_sure() else []
         return next((d for d in due if self.key(d) == key), None)
@@ -1061,6 +1073,10 @@ class Reaper:
     def stop(self, items):
         """Stop what a person picked in the card, if the rules still say it is not in use (the computers are asked
         again first). {'stopped', 'skipped', 'failed'}."""
+        want = self.validate(items)
+        return self._stop_validated(want)
+
+    def validate(self, items):
         want = []
         for it in items:
             if not isinstance(it, dict) or not isinstance(it.get('machine'), str):
@@ -1074,9 +1090,13 @@ class Reaper:
             want.append(self.key(it))
         if len(want) > 100:
             raise ValueError('too many items')
+        return want
+
+    def _stop_validated(self, want):
         for name in {k.split('/', 1)[0] for k in want}:
             self.app.fleet.poll_one(name)
-        self._open = (NEVER, self._open[1])  # asked again: a terminal opened a moment ago counts
+        with self.probe_lock:
+            self._open = (NEVER, self._open[1])  # a terminal opened a moment ago counts
         now = self.app.clock()
         now_items = {self.key(d): d for d in self.decisions()}
         out = {'stopped': [], 'skipped': [], 'failed': []}
@@ -1680,16 +1700,16 @@ class Threads:
         for keys in by_machine.values():
             keys.sort(key=lambda k: chats[k].get('started') or 0)
             for i, k in enumerate(keys):
-                if k in out or not FRESH_TAG_RE.search(' '.join(str(chats[k].get('title') or '').split())):
+                if k in out or k in apart or not FRESH_TAG_RE.search(' '.join(str(chats[k].get('title') or '').split())):
                     continue
                 st, words = chats[k].get('started') or 0, topic_words(chats[k].get('title'))
                 for j in range(i - 1, max(-1, i - 1 - LOOK_BACK), -1):
                     o = keys[j]
                     oc = chats[o]
-                    if (oc.get('ended') or 0) > st + OVERLAP or oc.get('warm') or not older(o, k):
+                    if o in apart or (oc.get('ended') or 0) > st + OVERLAP or oc.get('warm') or not older(o, k):
                         continue
                     if jaccard(words, topic_words(oc.get('title'))) >= SAME_TOPIC:
-                        out[k] = (o, 'fresh')
+                        out[k] = (o, 'same-topic')
                         break
         for k in d['unlinked']:
             out.pop(k, None)
@@ -2061,7 +2081,18 @@ def route_tools(cands, prompt):
     return [c for c in eligible if sum(has_need(c[2], k) for k in needs) == best], hard
 
 
-def rules_pick(cands, prompt, folder='', busy=None):
+def changed_copy(rows):
+    # Only compare copies of the same revision. Independent clocks cannot order divergent edits.
+    if len(rows) < 2 or any(not c.get('known') or not c.get('git') or not c.get('commit')
+                            or type(c.get('dirty')) is not bool for c in rows):
+        return None
+    dirty = [c['machine'] for c in rows if c['dirty']]
+    if len(dirty) == 1 and len({(c.get('branch'), c['commit']) for c in rows}) == 1:
+        return dirty[0]
+    return None
+
+
+def rules_pick(cands, prompt, folder='', busy=None, recent=None):
     """cands: [(name, label, caps)]. (name, folder, why) by keywords, then a named repo, then room (busy chats, free memory)."""
     needs = [k for k, rx in NEED_RE if rx.search(prompt or '')]
     free = lambda c: (c.get('ram_free_gb') if isinstance(c.get('ram_free_gb'), (int, float)) else c.get('ram_gb') or 0)
@@ -2073,14 +2104,19 @@ def rules_pick(cands, prompt, folder='', busy=None):
         t = caps.get('tools') or {}
         bonus = (('ios' in met and t.get('iphone') == 'connected') or ('android' in met and bool(t.get('adb_devices'))))
         repo = repo_match(caps.get('repos'), folder) if folder else (repos_named(caps.get('repos'), prompt) or [None])[0]
-        return (len(met) + len(extras_hit(caps.get('also'), prompt)), bonus, bool(repo), -runs(name), free(caps)), met, repo
+        cores = caps.get('cores')
+        power = cores if isinstance(cores, int) and cores > 0 else 0
+        return (len(met) + len(extras_hit(caps.get('also'), prompt)), bonus, bool(repo),
+                (recent or {}).get(name, 0), -runs(name), free(caps), power), met, repo
 
     best = max(cands, key=lambda it: score(it)[0])
-    (_, _, _, neg_busy, mem), met, repo = score(best)
+    (_, _, _, last, neg_busy, mem, _), met, repo = score(best)
     name, _, caps = best
     also = extras_hit(caps.get('also'), prompt)
     b = -neg_busy
     busy_decided = bool(busy) and any(runs(n) > b and free(c) >= mem for n, _, c in cands if n != name)
+    if last and any(score(c)[0][3] < last for c in cands):
+        return name, (repo or folder or ''), 'Has the most recent chat in this folder.'
     if also and not met:
         why = clean_why(f'You said it {also[0][0].lower() + also[0][1:]}') if re.match(r'(?i)(can|has|runs|is)\b', also[0]) else clean_why(f'You noted: {also[0]}')
         return name, (repo or folder or ''), why
@@ -2089,7 +2125,7 @@ def rules_pick(cands, prompt, folder='', busy=None):
     elif repo:
         why = f'Has {repo.rsplit("/", 1)[-1]} checked out.'
     elif needs:
-        why = f'No online computer has {and_join([NEED_NAME[k] for k in needs])}. This one has the most free memory.'
+        why = f'No online computer has {and_join([NEED_NAME[k] for k in needs])}, so this is a fallback.'
     elif busy_decided:
         chats = 'no busy chats' if b == 0 else f'{b} busy chat{"s" if b != 1 else ""}'
         why = f'Most room right now ({chats}, {mem:g} GB free).' if mem else f'Most room right now ({chats}).'
@@ -2325,12 +2361,13 @@ class Auto:
             if setup.get('here') is False:
                 return False
             rows = [a for a in (m.get('accounts') or []) if (a.get('agent') or 'claude') == 'claude']
-            if account not in (None, '', ACCOUNT_DEFAULT):
-                row = next((a for a in rows if a.get('id') == account), None)
+            # Not knowing yet whether somebody is signed in doesn't rule a computer out. Knowing they aren't does.
+            row = next((a for a in rows if a.get('id') == (account or ACCOUNT_DEFAULT)), None)
+            if row or account not in (None, '', ACCOUNT_DEFAULT):
                 return bool(row) and need_of(row) is None
             if rows:
                 return any(need_of(a) is None for a in rows)
-            return True
+            return setup.get('signed_in') is not False
         if agent == 'codex':
             feats = m.get('features') or []
             if 'codex' not in feats:
@@ -2367,7 +2404,7 @@ class Auto:
 
     def _cands(self, account, agent=None):
         ag = (agent or 'claude').strip().lower()
-        if account in (None, '', ACCOUNT_DEFAULT) and ag == 'claude':
+        if account in (None, '') and ag == 'claude':
             return self.candidates()
         return self.candidates(account, agent=ag)
 
@@ -2403,16 +2440,25 @@ class Auto:
         `only`: optional collection of machine names allowed (e.g. those with a free place for a waiting task, #872)."""
         prompt, folder = str(prompt or '')[:8000], str(folder or '').strip().strip('/\\')
         allowed = set(only) if only is not None else None
+        projects = getattr(getattr(self.app, 'feat', None), 'projects', None)
+        pinned = projects.auto_copy(folder) if projects and folder else None
+        if pinned:
+            machine, folder = pinned
+            if not self.enabled().get(machine) or (allowed is not None and machine not in allowed):
+                raise self.HttpError(400, 'The project computer is unavailable for Auto. Check Settings > Projects.')
+            if chrome and chrome_machine and chrome_machine != machine:
+                raise self.HttpError(400, 'The Chrome computer differs from the project computer. Pick one explicitly.')
+            allowed, rules_only = {machine}, True
         ag = 'codex' if codex else (agent or 'claude').strip().lower()
         if ag != 'claude':
             # Never send another provider’s prompt to Claude for a routing decision.
             rules_only = True
         if ag not in ('claude', 'codex', *fleet_mod.ACP):
             raise self.HttpError(400, fleet_mod.AGENTS_ARE)
-        if chrome and ag == 'claude':
-            names = None if account in (None, '', ACCOUNT_DEFAULT) else [n for n, _, _ in self._cands(account, ag)[0]]
-            if allowed is not None:
-                names = [n for n in (names if names is not None else list(allowed)) if n in allowed]
+        if chrome and ag == 'claude' and not pinned:
+            # Chrome can break a tie, never bypass an exclusion, account or required tool.
+            choices = [c for c in self._cands(account, ag)[0] if allowed is None or c[0] in allowed]
+            names = [n for n, _, _ in route_tools(choices, prompt)[0]]
             got = self.chrome_pick(names, want=chrome_machine)
             if got:
                 name, why = got
@@ -2454,7 +2500,36 @@ class Auto:
             if capable and any(self.enabled().get(n) and self._agent_ok(by[n], ag, account) for n in capable):
                 raise self.unavailable(snap, ag, account, capable)
             raise self.HttpError(400, 'No available computer has ' + and_join([NEED_NAME[k] for k in required]) + '.')
-        name, rfolder, why = rules_pick(cands, prompt, folder, busy=busy)
+        recent, copies = {}, {}
+        if projects and folder:
+            table = projects.table()
+            for machine, _, caps in cands:
+                path = repo_match(caps.get('repos'), folder) or folder
+                row = table.get((machine, projects._fold(machine, path)))
+                if row and not row[1].get('unread'):
+                    if row[1].get('git'):
+                        copies[machine] = (row[0], path)
+                    at = row[1].get('chat_at')
+                    if isinstance(at, (int, float)) and at > 0:
+                        recent[machine] = at
+        changed = None
+        if (len(copies) == len(cands) > 1 and len({p for p, _ in copies.values()}) == 1
+                and all('workspace_snap' in (by[n].get('features') or []) for n in copies)):
+            def inspect(n):
+                try:
+                    result = self.app._call(n, {'verb': 'project_status', 'folder': copies[n][1]}, timeout=3)
+                    if result.get('ok'):
+                        return dict(result, machine=n)
+                except Exception:
+                    pass
+                return {}
+            with ThreadPoolExecutor(max_workers=min(8, len(copies))) as pool:
+                changed = changed_copy(list(pool.map(inspect, copies)))
+        name, rfolder, why = rules_pick(cands, prompt, folder, busy=busy, recent=recent)
+        if changed:
+            name, rfolder = changed, copies[changed][1]
+            why = 'Only this copy has local edits on the same Git revision.'
+            rules_only = True
         pick = {'machine': name, 'folder': rfolder, 'why': why, 'by': 'rules'}
         ai = self.ai_on()
         if not rules_only and not ai:  # Claude picks are opt-in (Settings): the rules pick, and the app says why
@@ -2474,12 +2549,28 @@ class Auto:
         else:
             pick['folder'] = repo_match(caps.get('repos'), pick.get('folder')) or ''
             pick['create'] = False
+        if changed:
+            pick.update(folder=copies[changed][1], create=False)
+        if pinned:
+            pick.update(folder=folder, create=False, why='You picked this folder in Settings > Projects.')
         eligible = {n for n, _, _ in cands}
         alternatives = [{'machine': n, 'label': label, 'why': (
             'Missing ' + and_join([NEED_NAME[k] for k in sorted(set(required).union(
                 k for k, rx in NEED_RE if rx.search(prompt))) if not has_need(c, k)]) + '.'
             if n not in eligible else ('Also eligible. ' + (f"{busy[n]} active chat" + ('s.' if busy[n] != 1 else '.') if busy[n] else 'No active chats.')))}
             for n, label, c in askers if n != pick['machine']]
+        considered = {n for n, _, _ in askers}
+        enabled = self.enabled()
+        for n, machine in by.items():
+            if n in considered:
+                continue
+            why = ('Auto is off here.' if not enabled.get(n) else
+                   'Outside the project rule.' if pinned and n != pinned[0] else
+                   'Not available for this task.' if allowed is not None and n not in allowed else
+                   'Offline.' if not machine.get('online') else
+                   'Agent or account unavailable.' if not self._agent_ok(machine, ag, account) else
+                   'No current setup report for this task.')
+            alternatives.append({'machine': n, 'label': machine.get('label') or n, 'why': why})
         return dict(pick, ok=True, label=self.app._label(pick['machine']), alternatives=alternatives)
 
     def ai_on(self):
@@ -2880,8 +2971,11 @@ class Dispatch:
             if why:
                 raise self.HttpError(409, why)
             with self.lock:  # before its launch goes out: a server that ends in between still knows the task
-                self.d[did] = rec
-                self._save()
+                try:
+                    with self.mem.change(self._held):
+                        self.d[did] = rec
+                except durable.Broken as exc:
+                    raise self.HttpError(503, "Couldn't save the task. Nothing was sent. Check the task before trying again.") from exc
         try:
             if when:
                 self.later.add('start', target, plan, name, when, lid=rec['later'], dispatch=did)
@@ -2939,6 +3033,8 @@ class Dispatch:
             if unsure:
                 rec['unsure'] = True
         elif j.get('state') == 'done' and j.get('sid'):
+            for k in ('note', 'answered', 'without'):
+                rec.pop(k, None)
             rec.update(sid=j['sid'], url=j.get('url'), launched=rec.get('launched') or j.get('finished') or now)
         elif j.get('state') == 'done' and isinstance(j.get('bg_id'), str) and j['bg_id']:
             # started, and its computer could not say yet that it runs: "failed" would have it sent again and done twice
@@ -2958,8 +3054,17 @@ class Dispatch:
         only once that computer has answered for UNSEEN_S without one; time it was away, or could not say, doesn't count."""
         label = self.app._label(rec['machine'])
         m = next((m for m in self.app.fleet.snapshot()['machines'] if m['name'] == rec['machine']), None) or {}
-        row = next((s for s in (m.get('sessions') or []) + (m.get('replaced') or []) if s.get('bg_id') == rec['bg_id']
-                    and isinstance(s.get('sid'), str) and SID_RE.fullmatch(s['sid'])), None)
+        rows = [s for part in ('sessions', 'replaced') for s in m.get(part) or ()
+                if s.get('bg_id') == rec['bg_id']]
+        matches = {s['sid']: s for s in reversed(rows) if isinstance(s.get('sid'), str)
+                   and SID_RE.fullmatch(s['sid']) and not s['sid'].endswith('-' + CODEX_STAND_IN)}
+        if rows and len(matches) != 1:
+            rec.pop('answered', None)
+            rec.pop('without', None)
+            rec['note'] = ('More than one chat matches this task. Check the chats before sending it again.'
+                           if matches else 'Waiting for the chat ID.')
+            return
+        row = next(iter(matches.values()), None)
         if row:
             for k in ('note', 'answered', 'without'):
                 rec.pop(k, None)
@@ -3265,7 +3370,7 @@ class Dispatch:
     def decorate(self, snap):
         self.mark(snap['machines'])
         snap['origins'] = True  # rows say who sent them: an app need not guess from "(for <machine>)" names
-        snap['features'] = [subchats_mod.FEATURE, todo_mod.FEATURE, 'move_whole']  # what an older server would leave out without a word
+        snap['features'] = [subchats_mod.FEATURE, todo_mod.FEATURE, 'move_whole', 'wait_awake']  # what an older server would leave out without a word
 
     # ---- after each poll: follow the tasks nobody is checking, and stop the ones that are finished
     def after_poll(self):
@@ -3313,6 +3418,8 @@ class Dispatch:
                         continue
                     if self._read_elsewhere(rec, was, cur):
                         continue
+                    if cur.get('state') == 'stopped' and cur.get('read_at'):
+                        rec['read_at'] = cur['read_at']
                     if cur.get('state') == 'done' and did not in early:  # a check() got there first: what it read stands
                         rec.update({k: cur[k] for k in ('state', 'report', 'report_end', 'note', 'done_at', 'read_at') if k in cur})
                         rec.pop('error', None)
@@ -3875,7 +3982,8 @@ class Browse:
             return True
         except Exception as e:
             with self.lock:
-                self.idx[name] = dict(cur, at=self.app.clock(), error=str(e)[:200])
+                if name in self.app.fleet.machines:
+                    self.idx[name] = dict(self.idx.get(name, {}), at=self.app.clock(), error=str(e)[:200])
             return False
         finally:
             with self.lock:
@@ -4174,23 +4282,38 @@ CODEX_STAND_IN = '000000000000'
 CODEX_RUN_RE = re.compile(r'^[0-9a-f]{20}$')
 
 
-def _codex_id_moves(machines):
-    """[(old_stand_in_key, real_key)] for Codex chats whose real id has arrived alongside their run id (bg_id)."""
-    out = []
-    for m in machines or ():
-        name = m.get('name')
-        if not isinstance(name, str):
+def _unnamed(job):
+    """A finished job whose Codex chat had no id of its own yet, only its run's."""
+    return (isinstance(job, dict) and job.get('state') == 'done' and not job.get('sid')
+            and isinstance(job.get('machine'), str) and bool(job['machine']) and job['machine'] != 'auto'
+            and isinstance(job.get('bg_id'), str) and bool(CODEX_RUN_RE.fullmatch(job['bg_id'])))
+
+
+def _codex_ids(machines):
+    named, clash = {}, set()
+    for m in machines:
+        mname = m.get('name')
+        if not isinstance(mname, str) or not mname:
             continue
-        for part in ('sessions', 'replaced'):
-            for s in m.get(part) or ():
-                if s.get('agent') != 'codex':
-                    continue
-                sid, run = s.get('sid'), s.get('bg_id')
-                if (isinstance(sid, str) and isinstance(run, str) and CODEX_RUN_RE.fullmatch(run)
-                        and not sid.endswith('-' + CODEX_STAND_IN)):
-                    old_sid = f'{run[:8]}-{run[8:12]}-{run[12:16]}-{run[16:20]}-{CODEX_STAND_IN}'
-                    if old_sid != sid:
-                        out.append((ck(name, old_sid), ck(name, sid)))
+        for s in (*(m.get('sessions') or ()), *(m.get('replaced') or ())):
+            bg, sid = s.get('bg_id'), s.get('sid')
+            if (s.get('agent') == 'codex' and isinstance(bg, str) and CODEX_RUN_RE.fullmatch(bg)
+                    and isinstance(sid, str) and SID_RE.fullmatch(sid) and not sid.endswith('-' + CODEX_STAND_IN)):
+                key = (mname, bg)
+                if key in named and named[key] != sid:
+                    clash.add(key)
+                else:
+                    named[key] = sid
+    for key in clash:
+        named.pop(key, None)
+    return named
+
+
+def _codex_id_moves(machines):
+    out = []
+    for (name, run), sid in _codex_ids(machines or ()).items():
+        old_sid = f'{run[:8]}-{run[8:12]}-{run[12:16]}-{run[16:20]}-{CODEX_STAND_IN}'
+        out.append((ck(name, old_sid), ck(name, sid)))
     return out
 
 
@@ -4328,10 +4451,12 @@ class Started:
         chat. Held back as Claude's, and not written down, until the job says which chat it made."""
         try:
             with self.app.jobs_lock:
-                jobs = [dict(j) for j in self.app.jobs.values() if j.get('kind') == 'start' and j.get('state') not in ('done', 'error')
-                        and j.get('machine') in (name, 'auto')]
+                jobs = [dict(j) for j in self.app.jobs.values() if j.get('kind') == 'start' and j.get('machine') in (name, 'auto')]
         except Exception:
             return False
+        if s.get('bg_id') and any(_unnamed(j) and j['bg_id'] == s['bg_id'] and self.job_by(j) == 'claude' for j in jobs):
+            return True  # started, and not yet named by Codex
+        jobs = [j for j in jobs if j.get('state') not in ('done', 'error')]
         born = s.get('started') or s.get('mtime') or 0
         return any(self.job_by(j) == 'claude' and born >= (j.get('created') or 0) - STARTED_RACE for j in jobs)
 
@@ -4531,6 +4656,7 @@ class Features:
         self.switches = modelswitch_mod.ModelSwitches(app, self.cfg_dir, http_error)
         if not app.options().get(OWN_CODEX):  # turned off just before the server stopped
             self.forget_own_codex()
+        self.budget_lock = threading.Lock()
         self.budgets, self._http_error = {}, http_error  # each other Claude Code account's own budget (budget_for)
         if hasattr(app.fleet, 'budget_view'):
             app.fleet.budget_view = self.budget.agent_view  # every poll carries it to the agents' hooks
@@ -4560,6 +4686,7 @@ class Features:
             log('sub-chats failed: ' + traceback.format_exc())
         try:  # who started each chat is decided when it is first listed, whether or not an app is looking
             snap = self.app.fleet.snapshot()
+            self._late_ids(snap['machines'])
             self.reaper.migrate_codex(snap['machines'])
             self.started.apply(snap, show=True)
         except Exception:
@@ -4760,6 +4887,11 @@ class Features:
             return self.todo.send(body, origin, peer)
         if path == '/api/todo/agent':  # user_todo, from a chat
             return self.todo.agent(body)
+        if path == '/api/chat-evidence':
+            self.app._by_person(origin)
+            if self.app._non_person_sender(body, origin, ua) is True:
+                raise self.HttpError(403, 'Only a person can change this, in the Switchboard app.')
+            return self.changes.evidence(body)
         if path == '/api/subchats':  # start_chat, from a chat
             return self.subs.start(body)
         if path == '/api/subchats/tell_parent':  # tell_parent, from a sub-chat
@@ -4796,6 +4928,8 @@ class Features:
             except ValueError as e:
                 raise self.HttpError(400, str(e))
         if path == '/api/projects':
+            if body.get('op') == 'auto' and (origin not in APP_ORIGINS or self.app._non_person_sender(body, origin, ua)):
+                raise self.HttpError(403, 'Choose the project computer in Settings > Projects.')
             return self.projects.post(path, body)
         if path == '/api/prep':
             return self.prep.post(body, origin=origin)
@@ -4848,10 +4982,11 @@ class Features:
         """The budget of one Claude Code account (the default one's is self.budget)."""
         if aid in (None, ACCOUNT_DEFAULT):
             return self.budget
-        b = self.budgets.get(aid)
-        if b is None:
-            b = self.budgets[aid] = budget_mod.Budget(self.app, self.cfg_dir, self._http_error, account=aid)
-        return b
+        with self.budget_lock:
+            b = self.budgets.get(aid)
+            if b is None:
+                b = self.budgets[aid] = budget_mod.Budget(self.app, self.cfg_dir, self._http_error, account=aid)
+            return b
 
     def account_arg(self, aid):
         """An account a request names: one a machine reported, else 404. None: the default one."""
@@ -4891,6 +5026,7 @@ class Features:
         """Stop, but never cut off a chat's subagents, background commands or reply without asking: with no `when`,
         busy chats come back as need 'busy'; 'idle' stops the rest now and queues those until their work ends;
         'now' stops them all."""
+        self.reaper.validate(items)
         busy = []
         if when != 'now':
             for it in items:
@@ -4992,6 +5128,44 @@ class Features:
             self._told = self.app.clock() if late else 0
         return self._told
 
+    def _late_ids(self, machines):
+        """A start can be over before Codex has named its chat (a slow computer): the job then has only the run's id.
+        Once the chat is listed under that run, the job gets its id, and what goes by the id is saved after all."""
+        jobs_open = getattr(self.app, 'jobs_open', None)
+        if callable(jobs_open) and not jobs_open():
+            return
+        named = _codex_ids(machines)
+        if not named:
+            return
+        with self.app.jobs_lock:
+            if not any(_unnamed(j) for j in self.app.jobs.values()):
+                return
+            found = []
+            for jid, j in self.app.jobs.items():
+                sid = named.get((j.get('machine'), j.get('bg_id'))) if _unnamed(j) else None
+                if sid:
+                    j['sid'] = sid
+                    found.append((jid, dict(j)))
+            if found:
+                self.app._jobs_save()
+        for jid, j in found:
+            for step in (
+                lambda: self.library.job_done(j),
+                lambda: self.dispatch.launched(jid, j),
+                lambda: self.subs.job_done(j),
+                lambda: self.later.late_id(jid, j['machine'], j.get('bg_id'), j['sid']),
+                lambda: self.started.job_done(j),
+                lambda: self.switches.job_done(j, jid=jid),
+                lambda: self.activity.attach_sid(jid, j['machine'], j['sid'], title=j.get('title')),
+                lambda: self._link(j),
+            ):
+                try:
+                    step()
+                except Exception:
+                    log('late_id follow-up failed: ' + traceback.format_exc())
+        if found:
+            self.app.bump()
+
     def job_done(self, job, jid=None):
         """A server job finished: a fresh, resume or continue links the new chat to the one it came from, and the new
         chat keeps the tools it started with."""
@@ -5023,6 +5197,10 @@ class Features:
             self.activity.record_job(job, jid=jid)
         except Exception:
             log('activity job_done failed: ' + traceback.format_exc())
+        self._link(job)
+
+    def _link(self, job):
+        """The new chat of a finished job goes on from the chat it came from."""
         try:
             kind, plan = job.get('kind'), job.get('plan') or {}
             if job.get('state') != 'done' or not job.get('sid') or kind not in ('fresh', 'resume', 'continue', 'relaunch', 'message', 'compact', 'handover'):

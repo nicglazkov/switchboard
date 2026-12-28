@@ -2,6 +2,7 @@
 import sys
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -16,6 +17,22 @@ import server
 
 
 class ForecastTest(unittest.TestCase):
+    def test_provider_and_model_pool_never_share_samples(self):
+        app = fleet.Fleet()
+        start = 1800000000
+
+        def sample(provider, group, seconds, pct):
+            usage = dict(at=start + seconds, limits=[dict(kind='weekly_scoped', label=group,
+                                                          pct=pct, reset=start + 18000)])
+            snap = [dict(name='desk', accounts=[dict(agent=provider, id='a', usage=usage)])]
+            return app._forecasts(snap, start + seconds, {})
+
+        self.assertEqual(sample('claude', 'One', 0, 60), [])
+        self.assertEqual(sample('codex', 'One', 3600, 80), [])
+        self.assertEqual(sample('claude', 'Two', 3600, 80), [])
+        estimate, = sample('claude', 'One', 7200, 80)
+        self.assertEqual((estimate['provider'], estimate['group'], estimate['at']), ('claude', 'One', start + 14400))
+
     def test_window_uses_real_seconds_and_never_rounds_to_exhaustion(self):
         noon = 1800000000
         book = fleet.Forecast()
@@ -35,6 +52,36 @@ class ForecastTest(unittest.TestCase):
         self.assertIsNone(point(4, 10, end=8))
         self.assertIsNone(point(5, 10, end=8))
 
+    def test_reset_across_both_clock_changes_uses_elapsed_hours(self):
+        for day, start, second, limit, reset in [
+            ("2026-03-08", "00:00-08:00", "03:00-07:00", "05:00-07:00", "06:00-07:00"),
+            ("2026-11-01", "00:00-07:00", "01:00-08:00", "03:00-08:00", "04:00-08:00"),
+        ]:
+            with self.subTest(day=day):
+                first, later, expected, end = (
+                    int(datetime.fromisoformat(f"{day}T{clock}").timestamp())
+                    for clock in (start, second, limit, reset)
+                )
+                book = fleet.Forecast()
+                for at, used in [(first, 60), (later, 80)]:
+                    result = book.read("a", dict(updated=at, five_hour=used, five_hour_reset=end), at)
+                self.assertEqual(result["at"], expected)
+
+    def test_frequent_readings_do_not_keep_a_flat_forecast_alive(self):
+        book = fleet.Forecast()
+
+        def point(minutes, pct):
+            at = 100000 + minutes * 60
+            return book.read('a', dict(five_hour=pct, five_hour_reset=118000, updated=at), at)
+
+        self.assertIsNone(point(0, 60))
+        self.assertIsNotNone(point(60, 80))
+        for minute in (65, 70):
+            self.assertIsNotNone(point(minute, 80))
+        self.assertIsNone(point(75, 80))
+        self.assertIsNone(point(75, 80))
+        self.assertIsNotNone(point(90, 85))
+
     def test_earlier_week_wins(self):
         book = fleet.Forecast()
         for at, five, week in [(100000, 60, 80), (107200, 80, 95)]:
@@ -42,6 +89,11 @@ class ForecastTest(unittest.TestCase):
                                five_hour_reset=118000, seven_day_reset=200000), at)
         self.assertEqual(result['window'], 'week')
         self.assertEqual(result['at'], 109600)
+
+    def test_zero_is_a_real_baseline(self):
+        book = fleet.Forecast()
+        self.assertIsNone(book.read('a', dict(updated=100000, five_hour=0, five_hour_reset=118000), 100000))
+        self.assertEqual(book.read('a', dict(updated=103600, five_hour=50, five_hour_reset=118000), 103600)['at'], 107200)
 
     def test_boolean_pct_is_ignored(self):
         book = fleet.Forecast()
@@ -81,6 +133,7 @@ class PermissionTest(unittest.TestCase):
         rows = [dict(kind='background', sid=r['sid'], asks=[sb.gate_short(r)]) for r in records]
         rows.append(dict(kind='interactive', sid='8', asks=rows[0]['asks']))
         machine = dict(name='node', online=True, features=['answer'], sessions=rows)
+        self.assertEqual(fleet.matching_permissions([dict(machine, sessions=[rows[0], rows[0]])]), [])
         group, = fleet.matching_permissions([machine])
         self.assertEqual([r['sid'] for r in group], list('01234'))
         with self.assertRaises(sb.RpcError):
@@ -133,6 +186,33 @@ class WatchTest(unittest.TestCase):
 
     def act(self, action, **kw):
         return self.service.watch_action(dict(self.body, watch_action=action, **kw), 'desktop', None)
+
+    def test_one_action_per_event_and_no_assumed_delivery(self):
+        self.assertEqual(self.watch['active'], [self.token])
+        self.service._row.return_value = dict(status='idle', ask=True)
+        with self.assertRaises(Refused):
+            self.act('fix', event=self.token)
+        self.app.message.assert_not_called()
+        self.service._row.return_value = dict(status='idle')
+        self.app.message.return_value = dict(ok=True)
+        self.act('fix', event=self.token)
+        self.assertIn('unclear', self.watch['events'][self.token]['result'])
+        with self.assertRaises(Refused):
+            self.act('fix', event=self.token)
+
+    def test_sources_and_following_checks_survive_reordered_pages(self):
+        self.act('fix', event=self.token)
+        self.app.jobs['j'] = dict(state='done')
+        self.batch['events'] = ['review-3', 'review-3', 'check-2']
+        self.pr['checks'] = dict(state='running')
+        self.service._scan_watch(self.url, self.watch)
+        self.batch['events'].reverse()
+        self.service._scan_watch(self.url, self.watch)
+        events = self.service.watch_view(self.local, 'node', self.body['sid'])['watch_events']
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[0]['source'], self.url + '#discussion_r3')
+        self.assertEqual(events[1]['source'], 'https://github.com/example/shop/runs/2')
+        self.assertIn('running', events[1]['result'])
 
     def test_restart_and_late_event(self):
         self.batch['events'] = ['review-3', 'check-2', 'comment-1']
@@ -204,12 +284,25 @@ class WatchTest(unittest.TestCase):
         self.assertNotIn('result', self.watch['events'][self.token])
         self.assertTrue(self.act('fix', event=self.token)['ok'])
         self.assertEqual(self.app.message.call_count, 3)
+        pending = self.service.watch_view(self.local, 'node', self.body['sid'])
+        self.assertIn('unclear', pending['watch_events'][0]['result'])
         self.app.jobs['j'] = dict(state='done')
         view = self.service.watch_view(self.local, 'node', self.body['sid'])
         self.assertIn('Delivered', view['watch_events'][0]['result'])
         reopened = changes.Changes(self.app, self.service.path.parent, Refused)
         self.app.jobs.clear()
         view2 = reopened.watch_view(self.local, 'node', self.body['sid'])
+        self.assertIn('Delivered', view2['watch_events'][0]['result'])
+
+    def test_unopened_jobs_store_never_marks_sending_as_unclear(self):
+        self.app.message.return_value = dict(ok=True, job='j-wait')
+        self.act('fix', event=self.token)
+        self.app.jobs_open = lambda: False
+        view = self.service.watch_view(self.local, 'node', self.body['sid'])
+        self.assertEqual(view['watch_events'][0]['result'], 'Sending to chat')
+        self.app.jobs_open = lambda: True
+        self.app.jobs['j-wait'] = dict(state='done')
+        view2 = self.service.watch_view(self.local, 'node', self.body['sid'])
         self.assertIn('Delivered', view2['watch_events'][0]['result'])
 
     def test_no_remote_body_and_all_pages(self):

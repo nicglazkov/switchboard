@@ -3,6 +3,8 @@ Most of it runs the keeper as people do, as a process of its own; `here` runs it
 import errno, json, os, signal, subprocess, sys, tempfile, threading, time, unittest
 from pathlib import Path
 from unittest import mock
+if not (Path(__file__).resolve().parents[1] / 'agent' / 'sb.py').is_file():
+    raise unittest.SkipTest('Helper source is missing')
 from tests.helpers import fresh_sb, shut_dir, until
 import tests.test_server  # noqa: F401 (finds the server)
 from tests.test_rpc import RpcBase, NOW
@@ -90,6 +92,16 @@ class ChatBase(RpcBase):
 
 
 class RunTest(ChatBase):
+    def test_only_confirmed_missing_mail_is_forgotten(self):
+        k = object.__new__(self.sb.AcpKeeper)
+        k.sid, k.taken = 'a' * 32, {'held', 'gone'}
+        with mock.patch.object(os, 'listdir', side_effect=PermissionError()):
+            k.forget_gone()
+        self.assertEqual(k.taken, {'held', 'gone'})
+        with mock.patch.object(os, 'listdir', return_value=['held']):
+            k.forget_gone()
+        self.assertEqual(k.taken, {'held'})
+
     def test_a_chat_starts_answers_and_goes_on(self):
         sid = self.start('hello', name='Mine')
         self.quiet(sid)
@@ -856,6 +868,13 @@ class SayTest(ChatBase):
         self.assertEqual(self.ok('rename', sid=sid, name='Other')['name'], 'Other')
         self.assertEqual(self.row(sid)['title'], 'Other')
         self.assertFalse(self.rpc('stop', sid=sid, if_idle=True)['ok'])
+
+    def test_missing_start_result_uses_the_saved_job(self):
+        jid = self.start_id('0123456789ab')
+        sid = self.ok('job', id=jid)['sid']
+        self.sids.append(sid)
+        (self.sb.paths_q()['queue'] / (jid + '.result.json')).unlink()
+        self.assertEqual(self.ok('job', id=jid)['sid'], sid)
 
     def test_the_same_start_twice_is_one_chat(self):
         for _ in range(2):

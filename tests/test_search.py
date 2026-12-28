@@ -2,6 +2,8 @@
 import json, os, random, shutil, signal, stat, subprocess, sys, time, unittest
 from unittest import mock
 from pathlib import Path
+if not (Path(__file__).resolve().parents[1] / 'agent' / 'sb.py').is_file():
+    raise unittest.SkipTest('Helper source is missing')
 from tests.test_codex import SID_X, SID_Y
 from tests.test_codex_chats import Chats, ev, meta
 from tests.helpers import sb_options
@@ -67,6 +69,51 @@ class SearchBase(Chats):
 
 
 class HelperSearch(SearchBase):
+    def test_old_index_backfills_reply_without_duplicating_text(self):
+        import sqlite3
+        p = self.chat(SID_1, [said('user', 'setup ' * 4000), said('assistant', 'Please run /login', 1)])
+        self.find('setup')
+        db = sqlite3.connect(self.sb.search_dir() / 'said.db')
+        try:
+            count = db.execute('SELECT n FROM files').fetchone()
+            db.execute("DELETE FROM meta WHERE k LIKE 'reply:%'")
+            db.commit()
+            self.find('setup')
+            self.assertEqual(self.sb._indexed_reply(p, db), 1)
+            self.assertEqual(db.execute('SELECT n FROM files').fetchone(), count)
+        finally:
+            db.close()
+
+    def test_large_skipped_user_record_before_refusal(self):
+        p = self.chat(SID_1, [said('user', 'setup ' * 4000), said('assistant', 'Please run /login', 1)])
+        with mock.patch.object(self.sb, 'SEARCH_LINE', 1024):
+            self.find('login')
+        with self.sb._reply_index() as db:
+            self.assertEqual(self.sb._indexed_reply(p, db), 1)
+
+    def test_codex_refusal_in_two_records(self):
+        refusal = 'Please run /login'
+        event = dict(type='event_msg', payload=dict(type='agent_message', message=refusal))
+        response = dict(type='response_item', payload=dict(type='message', role='assistant', content=refusal))
+        state = 0
+        for row in (event, response):
+            state = self.sb._first_reply(state, json.dumps(row).encode(), True)
+        self.assertEqual(state, 1)
+        response['payload']['content'] = 'Ready'
+        self.assertEqual(self.sb._first_reply(state, json.dumps(response).encode(), True), 2)
+
+    def test_first_reply_after_large_context_and_later_recovery(self):
+        p = self.chat(SID_1, [said('user', 'setup ' * 4000), said('assistant', 'Please run /login', 1)])
+        self.find('setup')
+        def indexed():
+            with self.sb._reply_index() as db:
+                return self.sb._indexed_reply(p, db)
+        self.assertEqual(indexed(), 1)
+        self.chat(SID_1, [said('assistant', 'Ready now', 2)], mode='ab', at=NOW)
+        self.assertIsNone(indexed())
+        self.find('Ready')
+        self.assertEqual(indexed(), 2)
+
     def test_finds_what_was_said_and_opens_the_chat_there(self):
         tool = {'type': 'assistant', 'uuid': 't', 'timestamp': _iso(NOW), 'message': {'role': 'assistant', 'content': [
             {'type': 'tool_use', 'id': 'x', 'name': 'Bash', 'input': {'command': 'echo pelican'}}]}}

@@ -763,7 +763,7 @@ impl HarborView {
             )
             .child(btn("harbor-in", "zoomin", "Zoom in").on_click(cx.listener(|h, _: &ClickEvent, _, _| h.zoom(ZOOM))))
             .child(
-                btn("harbor-reset", "fit", "Show the whole harbor")
+                btn("harbor-reset", "fit", "Reset with 0. Arrows turn, Shift and arrows move, plus and minus zoom.")
                     .on_click(cx.listener(|h, _: &ClickEvent, _, _| h.hand(Hand::Reset))),
             )
             .into_any_element()
@@ -1008,6 +1008,7 @@ pub struct Pier {
 /// How a key moves the camera.
 pub enum Steer {
     Turn(f32, f32),
+    Pan(f32, f32),
     Zoom(f32),
     Reset,
 }
@@ -1129,6 +1130,7 @@ impl BoardView {
         let Some((v, _)) = &self.pier.view else { return };
         v.update(cx, |v, _| match s {
             Steer::Turn(x, y) => v.hand(Hand::Turn([x, y])),
+            Steer::Pan(x, y) => v.hand(Hand::Pan([x, y])),
             Steer::Zoom(by) => v.zoom(by),
             Steer::Reset => v.hand(Hand::Reset),
         });
@@ -1250,8 +1252,8 @@ impl BoardView {
             .gap(px(14.))
             .child(ui::wrap("Start a chat").text_size(px(26.)).font_weight(FontWeight::BOLD).text_color(t.ink));
         if let Some((sheet, _)) = &self.pier.quick {
-            panel =
-                panel.child(sheet.clone()).child(ui::line_btn(&t, "quick-back", 32.).child("Back to board").on_click(
+            panel = panel.child(sheet.clone()).child(
+                ui::line_btn(&t, "quick-back", 32.).aria_label("Back to board").child("Back to board").on_click(
                     c.cx.listener(|v, _: &ClickEvent, window, cx| {
                         if let Some((q, _)) = &v.pier.quick {
                             if q.read(cx).is_sending() {
@@ -1263,10 +1265,12 @@ impl BoardView {
                         window.focus(&v.focus, cx);
                         cx.notify();
                     }),
-                ));
+                ),
+            );
         } else {
             panel = panel.child(
                 ui::line_btn(&t, "quick-empty", 88.)
+                    .aria_label(QUICK_ASK)
                     .child(QUICK_ASK)
                     .on_drop(c.cx.listener(|v, paths: &gpui::ExternalPaths, window, cx| {
                         v.open_quick(window, cx);
@@ -1286,9 +1290,11 @@ impl BoardView {
             .take(5)
         {
             let key = s.key.clone();
+            let label = format!("{} · {} · {}", sb_core::chat_states::NEED, s.title, s.machine_label);
             panel = panel.child(
                 ui::line_btn(&t, SharedString::from(format!("quick-{key}")), 36.)
-                    .child(ui::line(format!("Needs you · {} · {}", s.title, s.machine_label)))
+                    .aria_label(label.clone())
+                    .child(ui::line(label))
                     .on_click(c.cx.listener(move |v, _: &ClickEvent, _, cx| v.open_terminal(key.clone(), false, cx))),
             );
         }
@@ -1566,6 +1572,8 @@ mod tests {
         cx.run_until_parked();
         cx.simulate_keystrokes(w.into(), "tab");
         assert!(on_ship(cx), "the first Tab is on a ship");
+        cx.simulate_keystrokes(w.into(), "shift-left shift-right shift-up shift-down 0");
+        assert!(on_ship(cx), "moving the camera leaves the ship focused");
         w.update(cx, |v, window, cx| v.open_quick(window, cx)).unwrap();
         cx.run_until_parked();
         cx.simulate_input(w.into(), "n and h");

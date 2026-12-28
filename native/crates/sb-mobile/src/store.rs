@@ -34,16 +34,24 @@ pub fn load(dir: &Path, home: &str) -> Vec<SocketAddr> {
 pub fn save(dir: &Path, home: &str, addrs: &[SocketAddr]) {
     let kept = Kept { v: 1, home: home.to_string(), addrs: addrs.iter().take(MOST).copied().collect() };
     let Ok(bytes) = serde_json::to_vec(&kept) else { return };
-    let _ = std::fs::create_dir_all(dir);
-    let tmp = dir.join(format!("{NAME}.tmp"));
-    if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, path(dir)).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
+    let _ = sb_core::cache::write_atomic(&path(dir), &bytes);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saving_does_not_replace_another_writers_pending_addresses() {
+        let dir = crate::tests::scratch("overlap");
+        std::fs::create_dir_all(&dir).unwrap();
+        let pending = dir.join(format!("{NAME}.tmp"));
+        std::fs::write(&pending, b"pending").unwrap();
+        let addr = "192.0.2.20:4433".parse().unwrap();
+        save(&dir, "aa", &[addr]);
+        assert_eq!(load(&dir, "aa"), vec![addr]);
+        assert_eq!(std::fs::read_to_string(&pending).unwrap(), "pending");
+    }
 
     #[test]
     fn addresses_are_kept_for_one_home_only() {

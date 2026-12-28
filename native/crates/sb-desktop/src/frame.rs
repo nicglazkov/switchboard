@@ -129,12 +129,17 @@ pub fn buttons(t: &Theme, maxed: bool) -> impl IntoElement {
         .flex()
         .items_center()
         .gap(px(2.))
-        .child(ui::icon_btn(t, "w-min", "min", 28.).on_click(|_, window, _| window.minimize_window()))
+        .child(
+            ui::icon_btn(t, "w-min", "min", 28.)
+                .aria_label("Minimize window")
+                .on_click(|_, window, _| window.minimize_window()),
+        )
         .child(
             ui::icon_btn(t, "w-max", if maxed { "restore" } else { "max" }, 28.)
+                .aria_label(if maxed { "Restore window" } else { "Maximize window" })
                 .on_click(|_, window, _| window.zoom_window()),
         )
-        .child(ui::icon_btn(t, "w-close", "close", 28.).on_click(|_, window, cx| {
+        .child(ui::icon_btn(t, "w-close", "close", 28.).aria_label("Close window").on_click(|_, window, cx| {
             // as the system's close button: the board window may have a question first (view::request_close)
             let w = window.window_handle();
             cx.defer(move |cx| crate::view::request_close(w, cx));

@@ -1932,8 +1932,11 @@ impl Shared {
         let (me, minting) = (self.clone(), rt.clone());
         let turn = Mutex::new(None);
         let held = &turn;
+        let previous = Mutex::new(None);
+        let prior = &previous;
         let mint = |req: Request| async move {
-            let now = minting.pairing.clone().read_owned().await;
+            let now = minting.pairing.clone().write_owned().await;
+            *inside(prior) = home.paired.get(&req.id);
             *inside(held) = Some(now);
             me.mint(&minting, req).await
         };
@@ -1946,9 +1949,13 @@ impl Shared {
             }
             Err(PairError::Undelivered { error, .. }) => {
                 // it was added and never heard so: take it out again, here and at the hub
-                let _ = home.paired.expel(&joiner);
+                let before = inside(&previous).take();
+                if let Err(e) = home.paired.undo_join(&joiner, before) {
+                    log(format!("keys: the pairing rollback could not be saved ({e}). Retrying."));
+                }
+                rt.ep.cut(&joiner);
                 self.finish_removals(&rt).await;
-                log(format!("keys: a device paired and the answer never reached it ({error}); it was not kept"));
+                log(format!("keys: the pairing answer never arrived ({error})"));
             }
             Err(e) => log(format!("keys: a pairing attempt failed: {e}")),
         }
@@ -2149,6 +2156,9 @@ impl Shared {
     /// still to do, each with why.
     async fn finish_removals(&self, rt: &Runtime) -> Vec<(String, String)> {
         let Some(home) = &rt.home else { return vec![] };
+        if let Err(e) = home.paired.retry_rollback() {
+            log(format!("keys: the pairing rollback still needs saving ({e}). Retrying."));
+        }
         if home.paired.removing().is_empty() {
             return vec![];
         }

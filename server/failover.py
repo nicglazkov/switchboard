@@ -125,12 +125,12 @@ class Failover:
             return False
         if s.get('status') in ('busy', 'waiting') or s.get('working') is True:
             return True
-        if s.get('ask') or s.get('needs'):
+        if s.get('ask') or s.get('asks') or s.get('needs') or s.get('waiting'):
             return True
         if hasattr(self.app, 'busy'):
             try:
                 b = self.app.busy(machine, sid)
-                if isinstance(b, dict) and b.get('live'):
+                if not isinstance(b, dict) or b.get('live') is not False or b.get('unknown') or b.get('status') == 'waiting':
                     return True
             except Exception:
                 # "Can't tell" is never "idle": treat unknown busy state as mid-step.
@@ -371,8 +371,9 @@ class Failover:
             old = self.data['checkpoints'].get(key)
             with self.mem.change(lambda: self.data):
                 self.data['checkpoints'][key] = meta
+            self.failed.pop(key, None)
             old_id = old.get('snap_id') if isinstance(old, dict) else None
-            if old_id and old_id != snap_id and not self._snap_used_by_fork(old_id):
+            if isinstance(old_id, str) and SNAP_ID_RE.fullmatch(old_id) and old_id != snap_id and not self._snap_used_by_fork(old_id):
                 try:
                     (self.ckpt_dir / f'{old_id}.json').unlink(missing_ok=True)
                 except OSError:
@@ -381,7 +382,7 @@ class Failover:
 
     def _snap_used_by_fork(self, snap_id):
         return any(
-            isinstance(f, dict) and f.get('snap_id') == snap_id
+            isinstance(f, dict) and f.get('state') != 'resolved' and f.get('snap_id') == snap_id
             for f in self.data['forks'].values()
         )
 
@@ -515,8 +516,8 @@ class Failover:
             if auto:
                 if self._online(orig) or not self.data['enabled_machines'].get(orig) or not self.data['safe_to_repeat'].get(key):
                     return {'ok': False, 'skipped': 'cancelled'}
-                self.data['auto_tried'][key] = ckpt['snap_id']
-                self._save()
+                with self.mem.change(lambda: self.data):
+                    self.data['auto_tried'][key] = ckpt['snap_id']
         apply_req = {
             'verb': 'ws_apply',
             'folder': dst_folder,
@@ -584,16 +585,25 @@ class Failover:
             'resolution': None,
             'auto': bool(auto),
         }
-        if self._online(orig) and (not self._session_row(orig, sid) or self._is_mid_step(orig, sid)):
-            raise self.HttpError(409, 'The original chat may be working. Check it before carrying on.')
-        with self.lock:
-            self.mem.need()
-            if auto and (self._online(orig) or not self.data['enabled_machines'].get(orig)
-                         or not self.data['safe_to_repeat'].get(key)):
-                return {'ok': False, 'skipped': 'cancelled'}
-            self.data['auto_tried'][key] = ckpt['snap_id']
-            self.data['forks'][fork_id] = fork
-            self._save()
+        saved = False
+        try:
+            if self._online(orig) and (not self._session_row(orig, sid) or self._is_mid_step(orig, sid)):
+                raise self.HttpError(409, 'The original chat may be working. Check it before carrying on.')
+            with self.lock:
+                self.mem.need()
+                if auto and (self._online(orig) or not self.data['enabled_machines'].get(orig)
+                             or not self.data['safe_to_repeat'].get(key)):
+                    return {'ok': False, 'skipped': 'cancelled'}
+                with self.mem.change(lambda: self.data):
+                    self.data['auto_tried'][key] = ckpt['snap_id']
+                    self.data['forks'][fork_id] = fork
+                saved = True
+        finally:
+            if not saved:
+                try:
+                    self.app._call(dst, {'verb': 'ws_drop', 'snap_id': snap['snap_id']}, timeout=20)
+                except Exception:
+                    pass
         # A lost answer leaves both copies protected across a restart.
         started = self.app._call(dst, start_req, timeout=45)
         if started.get('job') != fork['job']:
@@ -720,6 +730,13 @@ class Failover:
                 fork['push_blocked_orig'] = (primary != 'original')
             with self.mem.change(lambda: self.data):
                 self.data['forks'][fork_id] = fork
+            old = fork.get('snap_id')
+            if (isinstance(old, str) and SNAP_ID_RE.fullmatch(old) and not self._snap_used_by_fork(old)
+                    and not any(c.get('snap_id') == old for c in self.data['checkpoints'].values() if isinstance(c, dict))):
+                try:
+                    (self.ckpt_dir / f'{old}.json').unlink(missing_ok=True)
+                except OSError:
+                    pass
         if hasattr(self.app, 'bump'):
             self.app.bump()
         return {'ok': True, 'fork': dict(fork)}
@@ -749,18 +766,19 @@ class Failover:
                     self.away.setdefault(m, now)
             # 1. Wake detection
             for fid, f in list(self.data['forks'].items()):
-                if not isinstance(f, dict) or f.get('state') != 'active':
+                if not isinstance(f, dict) or f.get('state') not in ('active', 'starting') or f.get('orig_woke'):
                     continue
                 if self._online(f.get('orig_machine')):
                     f = dict(f)
                     f['orig_woke'] = True
                     f['woke_at'] = now
-                    f['state'] = 'diverged'
+                    if f['state'] == 'active':
+                        f['state'] = 'diverged'
                     f['push_blocked_orig'] = True
                     f['push_blocked_dst'] = True
                     self.data['forks'][fid] = f
                     changed = True
-            if changed:
+            if changed or self.mem.dirty:
                 self._save()
                 if hasattr(self.app, 'bump'):
                     self.app.bump()
@@ -796,9 +814,14 @@ class Failover:
                 key = self._key(m, sid)
                 act = max(s.get('active') or 0, s.get('mtime') or 0)
                 prev = known_ckpts.get(key)
-                if prev and act <= (prev.get('active_seen') or 0):
+                progress = s.get('last_say')
+                progress = progress.strip()[:300] if isinstance(progress, str) else ''
+                if prev and act <= (prev.get('active_seen') or 0) and (
+                        not progress or progress == prev.get('progress')):
                     continue
-                if now - self.failed.get(key, -TRY_AGAIN) < TRY_AGAIN:
+                attempt = (act, progress)
+                failed_at, failed_turn = self.failed.get(key, (-TRY_AGAIN, None))
+                if failed_turn == attempt and now - failed_at < TRY_AGAIN:
                     continue
                 taken += 1  # one that fails counts too: it took as long
                 try:
@@ -808,7 +831,7 @@ class Failover:
                 if ok:
                     self.failed.pop(key, None)
                 else:
-                    self.failed[key] = now
+                    self.failed[key] = (now, attempt)
 
         # 3. Auto carry-on when an enabled computer sleeps AND a specific chat is marked safe_to_repeat
         for key in safe_keys:
@@ -817,7 +840,7 @@ class Failover:
             m, sid = key.split(':', 1)
             if m not in enabled or self._online(m) or now - self.away.get(m, now) < ASLEEP_AFTER:
                 continue
-            if key not in known_ckpts or tried.get(key) == known_ckpts[key].get('snap_id'):
+            if key in self.failed or key not in known_ckpts or tried.get(key) == known_ckpts[key].get('snap_id'):
                 continue
             try:
                 self.carry_on({'machine': m, 'sid': sid}, origin='auto', auto=True)

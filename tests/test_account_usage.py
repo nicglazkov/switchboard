@@ -28,6 +28,24 @@ class AgentBase(unittest.TestCase):
 
 
 class ReportTest(AgentBase):
+    def test_claude_identity_requires_verified_organization(self):
+        data = dict(loggedIn=True, authMethod='claude.ai', email='test@example.org')
+        def status(args, timeout, rc, account):
+            rc.append(0)
+            return json.dumps(data)
+        self.sb.run_claude_cmd = status
+        self.assertNotIn('usage_id', self.sb.account_status_ask('default'))
+        data['orgId'] = 'first'
+        got = self.sb.account_status('default', NOW, fresh=True, ask=self.sb.account_status_ask)
+        self.assertNotIn(data['email'], str(got))
+        self.sb.refresh_account(NOW, asker=lambda: SAMPLE)
+        report = self.sb.account_view()
+        self.assertEqual(report['usage_id'], got['usage_id'])
+        rows = fleet.Fleet._usage_rows(dict(account=report))
+        self.assertEqual(rows[0]['usage']['usage_id'], got['usage_id'])
+        data['orgId'] = 'second'
+        self.assertNotEqual(got['usage_id'], self.sb.account_status_ask('default')['usage_id'])
+
     def test_the_answer_becomes_limits_extra_usage_and_products(self):
         r = self.sb.account_report(SAMPLE, NOW)
         self.assertEqual((r['plan'], r['available'], r['at']), ('max', True, NOW))

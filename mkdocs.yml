@@ -29,6 +29,7 @@ exclude_docs: |
   /release-readiness.md
   /release-rehearsal.md
   /workspace-parity.md
+  /desktop-wording.md
   /chat-states.md
   /first-launch.md
   /requirements.txt
@@ -167,6 +168,7 @@ nav:
       - Continue on another computer: features/continue-on-another-computer.md
       - Chats sent by Claude: features/chats-sent-by-claude.md
       - Tidy up: features/tidy-up.md
+      - Second opinion and pictures: features/review-and-pictures.md
       - The harbor: features/harbor.md
   - Tools:
       - Terminals: terminals.md

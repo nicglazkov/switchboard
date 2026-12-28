@@ -23,6 +23,8 @@ def installed(here, env):
 
 
 def shell():
+    if not os.environ.get('SystemRoot'):
+        raise OSError('SystemRoot is unavailable')
     return [str(Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'),
             '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass']
 

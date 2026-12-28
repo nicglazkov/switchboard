@@ -16,10 +16,13 @@ use crate::ui;
 
 const INTRO: &str = "Share your own instructions, rules and saved agents across computers. Hooks, sign-in files, \
     tokens, permission settings and files that look like they hold a key are never touched. Nothing is written \
-    until you preview the difference and click Apply.";
+    until you preview the difference and click Apply. Keep local excludes a computer from this desktop's sync list. \
+    For local additions, put <!-- switchboard:local --> on a new line after the last synced text, then add your notes.";
 
 #[derive(Default)]
 pub(super) struct Pane {
+    home: String,
+    ticket: u64,
     pub data: Option<Result<ApiSharedFiles, String>>,
     pub loading: bool,
     /// Chosen source computer per file id (overrides default while previewing).
@@ -33,10 +36,47 @@ pub(super) struct Pane {
     pub notice: Option<(String, bool)>,
 }
 
+type LocalCopies = std::collections::BTreeSet<(String, String, String)>;
+
+fn selected(diff: &ApiSharedDiff, home: &str, local: &LocalCopies) -> ApiSharedDiff {
+    let mut chosen = diff.clone();
+    chosen.diffs.retain(|d| {
+        d.changed
+            && !d.changed_since_share
+            && d.refused.is_none()
+            && d.machine != diff.source
+            && !local.contains(&(home.to_owned(), diff.id.clone(), d.machine.clone()))
+    });
+    chosen
+}
+
+impl Pane {
+    fn invalidate(&mut self) {
+        self.ticket += 1;
+        self.diff = None;
+        self.diff_loading = None;
+    }
+}
+
 impl SettingsView {
+    fn shared_ready(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.shared.home != self.app.read(cx).chat_home() {
+            self.shared_load(cx);
+            return false;
+        }
+        !self.shared.loading && self.shared.busy.is_none()
+    }
+
     pub(super) fn shared_load(&mut self, cx: &mut Context<Self>) {
         if self.shared.loading {
             return;
+        }
+        self.shared.invalidate();
+        let home = self.app.read(cx).chat_home();
+        if home != self.shared.home {
+            self.shared.source_pick.clear();
+            self.shared.data = None;
+            self.shared.home = home;
         }
         self.shared.reviewed.clear();
         self.shared.loading = true;
@@ -54,9 +94,11 @@ impl SettingsView {
     }
 
     fn shared_set_mode(&mut self, id: String, mode: &'static str, source: Option<String>, cx: &mut Context<Self>) {
-        if self.shared.busy.is_some() {
+        if !self.shared_ready(cx) {
             return;
         }
+        self.shared.invalidate();
+        self.shared.reviewed.remove(&id);
         self.shared.busy = Some(id.clone());
         self.shared.notice = None;
         let core = self.app.read(cx).core.clone();
@@ -88,6 +130,12 @@ impl SettingsView {
     }
 
     fn shared_preview(&mut self, id: String, source: String, cx: &mut Context<Self>) {
+        if !self.shared_ready(cx) {
+            return;
+        }
+        self.shared.invalidate();
+        self.shared.reviewed.remove(&id);
+        let ticket = self.shared.ticket;
         self.shared.diff_loading = Some(id.clone());
         self.shared.diff = None;
         self.shared.notice = None;
@@ -96,7 +144,13 @@ impl SettingsView {
             let (id2, src2) = (id.clone(), source.clone());
             let res = cx.background_executor().spawn(async move { core.shared_file_diff(&id2, &src2) }).await;
             let _ = this.update(cx, |v, cx| {
+                if v.shared.ticket != ticket {
+                    return;
+                }
                 v.shared.diff_loading = None;
+                if !v.shared_ready(cx) {
+                    return;
+                }
                 v.shared.diff = Some((id, res.map_err(|e| e.to_string())));
                 cx.notify();
             });
@@ -106,10 +160,17 @@ impl SettingsView {
     }
 
     fn apply_reviewed(&mut self, cx: &mut Context<Self>) {
-        if self.shared.busy.is_some() || self.shared.reviewed.is_empty() {
+        if !self.shared_ready(cx) || self.shared.reviewed.is_empty() {
             return;
         }
-        let edits = std::mem::take(&mut self.shared.reviewed);
+        let mut edits = std::mem::take(&mut self.shared.reviewed);
+        for diff in edits.values_mut() {
+            *diff = selected(diff, &self.shared.home, &self.app.read(cx).settings.local_copies);
+        }
+        edits.retain(|_, d| !d.diffs.is_empty());
+        if edits.is_empty() {
+            return cx.notify();
+        }
         let core = self.app.read(cx).core.clone();
         self.shared.busy = Some("batch".into());
         cx.spawn(async move |this, cx| {
@@ -153,7 +214,11 @@ impl SettingsView {
     }
 
     fn shared_apply(&mut self, diff: ApiSharedDiff, cx: &mut Context<Self>) {
-        if self.shared.busy.is_some() {
+        if !self.shared_ready(cx) {
+            return;
+        }
+        let diff = selected(&diff, &self.shared.home, &self.app.read(cx).settings.local_copies);
+        if diff.diffs.is_empty() {
             return;
         }
         let source_sha256 = diff.source_sha256.clone();
@@ -201,7 +266,7 @@ impl SettingsView {
     }
 
     fn shared_undo(&mut self, id: String, batch: String, cx: &mut Context<Self>) {
-        if self.shared.busy.is_some() {
+        if !self.shared_ready(cx) {
             return;
         }
         self.shared.busy = Some(id.clone());
@@ -281,6 +346,12 @@ impl SettingsView {
             let m = c.machine.clone();
             let chip = div()
                 .id(SharedString::from(format!("sf-copy-{}-{}", f.id, c.machine)))
+                .when(can_pick, |d| {
+                    ui::focusable_flat(d, t)
+                        .role(gpui::Role::RadioButton)
+                        .aria_label(format!("Use {} as source", c.label))
+                        .aria_selected(picked)
+                })
                 .px(px(8.))
                 .py(px(3.))
                 .rounded(px(ui::R_CTRL))
@@ -300,9 +371,8 @@ impl SettingsView {
                 chip.cursor_pointer()
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.shared.source_pick.insert(id.clone(), m.clone());
-                        if this.shared.diff.as_ref().is_some_and(|(did, _)| did == &id) {
-                            this.shared.diff = None;
-                        }
+                        this.shared.invalidate();
+                        this.shared.reviewed.remove(&id);
                         cx.notify();
                     }))
                     .into_any_element()
@@ -346,9 +416,40 @@ impl SettingsView {
                 .child(ui::wrap(e.clone()))
                 .into_any_element(),
             Ok(d) => {
-                let any_change = d.diffs.iter().any(|x| x.changed && !x.changed_since_share && x.refused.is_none());
+                let home = &self.shared.home;
+                let local = &self.app.read(cx).settings.local_copies;
+                let chosen = selected(d, home, local);
+                let any_change = !chosen.diffs.is_empty();
                 let mut rows = div().flex().flex_col().gap(px(8.));
                 for td in &d.diffs {
+                    let key = (home.clone(), d.id.clone(), td.machine.clone());
+                    let keep = local.contains(&key);
+                    if td.refused.is_none() {
+                        let action = if keep { "Include in sync" } else { "Keep local" };
+                        let label = format!("{action} on {}", td.label);
+                        rows = rows.child(
+                            div().flex().child(
+                                ui::line_btn(t, SharedString::from(format!("sf-local-{}", td.machine)), 28.)
+                                    .child(label)
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        if !this.shared_ready(cx) || this.shared.home != key.0 {
+                                            return;
+                                        }
+                                        this.shared.reviewed.remove(&key.1);
+                                        this.app.update(cx, |app, cx| {
+                                            if keep {
+                                                app.settings.local_copies.remove(&key);
+                                            } else {
+                                                app.settings.local_copies.insert(key.clone());
+                                            }
+                                            app.save_settings();
+                                            cx.notify();
+                                        });
+                                        cx.notify();
+                                    })),
+                            ),
+                        );
+                    }
                     if let Some(why) = &td.refused {
                         rows = rows.child(
                             div().text_size(px(12.)).text_color(t.bad).child(format!("{}: skipped ({why})", td.label)),
@@ -376,8 +477,10 @@ impl SettingsView {
                                         format!(
                                             "{} ({})",
                                             td.label,
-                                            if td.changed_since_share {
-                                                "local change, kept here"
+                                            if keep {
+                                                "kept local on this desktop's sync list"
+                                            } else if td.changed_since_share {
+                                                "conflict, skipped. Compare both versions and merge by hand"
                                             } else if td.target_exists {
                                                 "will update"
                                             } else {
@@ -408,13 +511,13 @@ impl SettingsView {
                             .child(format!("{}: {} (not changed)", sk.label, sk.reason)),
                     );
                 }
-                let d_apply = d.clone();
+                let d_apply = chosen.clone();
                 let mut bar = div().flex().flex_wrap().items_center().gap(px(8.)).mt(px(4.));
                 if any_change {
-                    let reviewed = d.clone();
+                    let reviewed = chosen;
                     bar = bar.child(ui::line_btn(t, "sf-add-reviewed", 28.).child("Add to reviewed changes").on_click(
                         cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            if this.shared.busy.is_none() {
+                            if this.shared_ready(cx) {
                                 this.shared.reviewed.insert(reviewed.id.clone(), reviewed.clone());
                                 this.shared.diff = None;
                                 cx.notify();
@@ -424,7 +527,7 @@ impl SettingsView {
                     bar = bar.child(
                         ui::primary_btn(t, SharedString::from(format!("sf-apply-{}", f.id)), 28.)
                             .when(busy, |b| b.opacity(ui::OFF))
-                            .child(if busy { "Applying..." } else { "Apply to other computers" })
+                            .child(if busy { "Applying..." } else { "Apply selected changes" })
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.shared_apply(d_apply.clone(), cx);
                             })),
@@ -588,4 +691,30 @@ impl SettingsView {
 
         div().flex().flex_col().gap(px(14.)).child(header).children(notice).child(body).into_any_element()
     }
+}
+
+#[test]
+fn sync_selection_is_scoped_and_never_includes_conflicts() {
+    use sb_core::shared_files::ApiSharedTargetDiff;
+    let row = |name: &str| ApiSharedTargetDiff { machine: name.into(), changed: true, ..Default::default() };
+    let diff = ApiSharedDiff {
+        id: "rules".into(),
+        source: "a".into(),
+        diffs: vec![
+            row("a"),
+            row("b"),
+            row("c"),
+            ApiSharedTargetDiff { changed_since_share: true, ..row("d") },
+            ApiSharedTargetDiff { refused: Some("private".into()), ..row("e") },
+        ],
+        ..Default::default()
+    };
+    let local = LocalCopies::from([("home".into(), "rules".into(), "b".into())]);
+    assert_eq!(selected(&diff, "home", &local).diffs, vec![row("c")]);
+    assert_eq!(selected(&diff, "other", &local).diffs, vec![row("b"), row("c")]);
+    let mut pane = Pane { diff: Some(("rules".into(), Ok(diff))), ..Default::default() };
+    let old = pane.ticket;
+    pane.invalidate();
+    assert_ne!(pane.ticket, old);
+    assert!(pane.diff.is_none());
 }

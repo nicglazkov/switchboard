@@ -1266,7 +1266,10 @@ impl own::Moves for Taker {
     fn receive(&self, sha256: String, move_id: String, body: axum::body::Body) -> own::MoveFut<'_> {
         Box::pin(async move {
             let s = self.shared.upgrade().ok_or_else(gone)?;
-            on_its_own(async move { s.take_state(&sha256, &move_id, body).await.map_err(conflict) }).await
+            on_its_own(
+                async move { s.take_state(&sha256, &move_id, body, Duration::from_secs(60)).await.map_err(conflict) },
+            )
+            .await
         })
     }
 
@@ -1407,7 +1410,13 @@ impl Shared {
     }
 
     /// The home computer's state arrives: written to a file of this computer's own, then staged and checked.
-    async fn take_state(&self, sha256: &str, move_id: &str, body: axum::body::Body) -> Result<Value, Refusal> {
+    pub(super) async fn take_state(
+        &self,
+        sha256: &str,
+        move_id: &str,
+        body: axum::body::Body,
+        idle: Duration,
+    ) -> Result<Value, Refusal> {
         use futures_util::StreamExt;
         if !self.kit.can_host() {
             return Err(Refusal::new(
@@ -1434,8 +1443,16 @@ impl Shared {
             let mut out = tokio::fs::File::from_std(private_file(&file)?);
             let mut stream = body.into_data_stream();
             let mut n = 0u64;
-            while let Some(chunk) = stream.next().await {
+            let mut until = tokio::time::Instant::now() + idle;
+            while let Some(chunk) = tokio::time::timeout_at(until, stream.next())
+                .await
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "The transfer stalled."))?
+            {
                 let chunk = chunk.map_err(std::io::Error::other)?;
+                if chunk.is_empty() {
+                    continue;
+                }
+                until = tokio::time::Instant::now() + idle;
                 n += chunk.len() as u64;
                 out.write_all(&chunk).await?;
             }
@@ -3251,7 +3268,12 @@ impl Shared {
                 unix_now()
             )),
         };
-        let tar = private_dir(&self.kit.folders.state, OUTGOING).map_err(failed)?.join("backup.tar");
+        let scratch = private_dir(&self.kit.folders.state, OUTGOING).map_err(failed)?;
+        let parent = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        if parent.canonicalize().map_err(failed)?.starts_with(scratch.canonicalize().map_err(failed)?) {
+            return Err(Refusal::new("destination", "Choose a folder outside the temporary backup folder."));
+        }
+        let tar = scratch.join("backup.tar");
         let (sealer, code) = self.sealer().await?;
         let packed = self.kit.mover.pack(&self.kit.folders, &tar).await;
         let about = backup::About {
@@ -3266,10 +3288,18 @@ impl Shared {
             Ok(_) => {
                 let (tar, out) = (tar.clone(), out.clone());
                 tokio::task::spawn_blocking(move || {
-                    let part = out.with_extension("sbk.part");
+                    let part = out.with_extension(format!("{}.sbk.part", roster::random_id()));
+                    let mut opts = std::fs::OpenOptions::new();
+                    opts.write(true).create_new(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.mode(0o600);
+                    }
+                    let file = opts.open(&part)?;
                     let done = (|| {
+                        let mut to = std::io::BufWriter::new(file);
                         let mut from = std::io::BufReader::new(std::fs::File::open(&tar)?);
-                        let mut to = std::io::BufWriter::new(private_file(&part)?);
                         backup::seal(&sealer, &about, &mut from, key.secret_bytes(), &mut to)
                             .map_err(std::io::Error::other)?;
                         let f = to.into_inner().map_err(|e| e.into_error())?;
@@ -3423,8 +3453,7 @@ impl Shared {
         let staged = self.kit.mover.stage(&self.kit.folders, &tar, None).await;
         let _ = std::fs::remove_file(&tar);
         staged?;
-        // From here on this computer is on its way to being home. What follows is the second half of a move.
-        self.stop().await;
+        // Keep the existing role alive until both recovery files are durable.
         if !self.take_lock() {
             let _ = self.kit.mover.discard(&self.kit.folders).await;
             return Err(Refusal::new(
@@ -3451,13 +3480,18 @@ impl Shared {
             moves: vec![],
         };
         let epoch = journal.epoch;
-        save(&self.kit.file(ARRIVE_JOURNAL), &journal)?;
-        if let Err(e) = put_key(&self.kit.file(ARRIVING_KEY), &key) {
+        let saved = self.kit.test_full("restore journal").and_then(|()| save(&self.kit.file(ARRIVE_JOURNAL), &journal));
+        if let Err(e) = saved {
+            let _ = self.kit.mover.discard(&self.kit.folders).await;
+            return Err(e);
+        }
+        if let Err(e) = self.kit.test_save("restore key").and_then(|()| put_key(&self.kit.file(ARRIVING_KEY), &key)) {
             let _ = std::fs::remove_file(self.kit.file(ARRIVE_JOURNAL));
             let _ = self.kit.mover.discard(&self.kit.folders).await;
             return Err(Refusal::new("save", format!("The key couldn't be saved here ({e}). Nothing was changed.")));
         }
         drop(key);
+        self.stop().await;
         if !self.settle_locked().await? {
             return Err(Refusal::new("failed", "This computer couldn't finish becoming the home computer."));
         }

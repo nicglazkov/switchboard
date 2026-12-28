@@ -207,8 +207,8 @@ It isn't hidden like a sent task, and the apps can show it under its parent. Old
   installs after an update. They report to their parent. A question only you can answer (such as a permission prompt)
   still shows quietly on the parent's row. Turn on **Notify me about sub-chats too** in **Settings > Notifications** to
   get alerts and badges for sub-chats as well.
-- **Questions**: a question at the end of a report goes to the parent. Only you can answer a permission prompt, or a
-  question that was put to you.
+- **Questions**: a question at the end of a report goes to the parent. The parent can answer even a question passed on to you.
+  Only you can approve a permission prompt. A parent reply declines it and gives new instructions.
 - **Upward messages and automatic reports**: any sub-chat can call `tell_parent(text)` at any time (available to Claude
   Code, Codex, Antigravity, OpenCode and GitHub Copilot via Switchboard's MCP server). When a sub-chat finishes, fails,
   stops unexpectedly or asks something, Switchboard also delivers that up to the parent chat automatically so the parent

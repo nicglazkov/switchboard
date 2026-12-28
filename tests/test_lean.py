@@ -9,6 +9,7 @@ from tests.helpers import ROOT, fresh_sb
 class LeanStartTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
         self.sb = fresh_sb(self.tmp)
         self.sb.IS_WIN = False  # Windows never starts over, which has its own check below
         self.copy = Path(self.tmp) / 'agent' / 'sb.py'  # a copy: the real folder gets no bytecode from a test
@@ -69,6 +70,7 @@ class LeanStartTest(unittest.TestCase):
         finally:
             if p.poll() is None:
                 p.kill()
+                p.wait(timeout=5)
             p.stdout.close()
             p.stderr.close()
 
@@ -76,6 +78,7 @@ class LeanStartTest(unittest.TestCase):
 class GoneWithItsOwnerTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
         self.sb = fresh_sb(self.tmp)
 
     @unittest.skipIf(os.name == 'nt', 'POSIX signals')
@@ -119,6 +122,56 @@ class GoneWithItsOwnerTest(unittest.TestCase):
         release.set()
         self.assertTrue(started.is_set())
         self.assertLess(time.time() - t, 5)
+
+    def test_ask_sweep_only_removes_owned_files_and_runs_once_per_minute(self):
+        folder = self.sb._asks_dir()
+        stale, other = folder / '123456789abc.result.json', folder / 'personal.json'
+        for path in (stale, other):
+            path.write_text('{}')
+            os.utime(path, (1, 1))
+        stop = threading.Event()
+        waits = []
+
+        def wait(delay):
+            waits.append(delay)
+            if len(waits) == 1:
+                self.assertFalse(stale.exists())
+                stale.write_text('{}')
+                os.utime(stale, (1, 1))
+            return len(waits) == 2
+
+        self.sb.ask_worker(stop, wait=wait)
+        self.assertTrue(other.exists())
+        self.assertTrue(stale.exists())
+        self.assertEqual(waits, [0.5, 0.5])
+
+    def test_file_timeout_reaps_and_keeps_the_last_diagnostic(self):
+        child = mock.Mock(pid=42)
+        child.wait.side_effect = [subprocess.TimeoutExpired('worker', 1), -9]
+
+        def started(*args, **kwargs):
+            kwargs['stdout'].write(b'x' * 50000 + b'last diagnostic')
+            return child
+
+        with mock.patch.object(self.sb.subprocess, 'Popen', side_effect=started), \
+                mock.patch.object(self.sb, 'time_limit', return_value=mock.MagicMock()), \
+                mock.patch.object(self.sb, 'kill_tree') as kill:
+            with self.assertRaisesRegex(self.sb.ClaudeSlow, 'last diagnostic'):
+                self.sb._run_to_file(['worker'], 1)
+        kill.assert_called_once_with(child)
+        self.assertEqual(child.wait.call_count, 2)
+
+    def test_failed_cancellation_check_reaps_the_child(self):
+        child = mock.Mock(pid=42)
+        child.poll.return_value = None
+        child.communicate.side_effect = [subprocess.TimeoutExpired('worker', 1), ('', '')]
+        with mock.patch.object(self.sb.subprocess, 'Popen', return_value=child), \
+                mock.patch.object(self.sb, 'time_limit', return_value=mock.MagicMock()), \
+                mock.patch.object(self.sb, 'kill_tree') as kill:
+            with self.assertRaises(ValueError):
+                self.sb.run_tree(['worker'], '', 5, cancelled=mock.Mock(side_effect=ValueError))
+        kill.assert_called_once_with(child)
+        self.assertEqual(child.communicate.call_count, 2)
 
     def test_an_answer_that_cannot_be_written_does_not_end_all_answering(self):
         d = self.sb._asks_dir()

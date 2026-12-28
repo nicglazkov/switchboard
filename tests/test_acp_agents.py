@@ -201,7 +201,8 @@ class AntigravityTest(chats.ChatBase):
     def test_what_is_written_down_for_a_new_chat(self):
         sid = self.start('')
         d = json.loads(self.sb._acp_file(sid, 'json').read_text())
-        self.assertEqual({k: v for k, v in d.items() if k not in ('created', 'cwd')},
+        self.assertRegex(d['start_job'], '^[0-9a-f]{8,}$')  # the start that made it, so a lost answer can be looked up
+        self.assertEqual({k: v for k, v in d.items() if k not in ('created', 'cwd', 'start_job')},
                          {'sid': sid, 'agent': 'antigravity', 'account': 'antigravity', 'name': None, 'status': 'idle', 'first': None})
 
     def test_its_words(self):

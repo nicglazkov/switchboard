@@ -423,6 +423,7 @@ impl Live {
         let mut old: HashMap<String, Ship> =
             std::mem::take(&mut self.ships).into_iter().map(|q| (q.chat.clone(), q)).collect();
         let mut all = vec![];
+        let worked = self.works;
         (self.first, self.works) = (None, false);
         for (c, on) in &chats {
             let mut q = old.remove(&c.id).unwrap_or_else(|| {
@@ -442,8 +443,7 @@ impl Live {
             g.to(&mut q.hot, yes(hot(c)), 0.);
             g.new |= q.agent != c.agent;
             (q.agent, q.named) = (c.agent, needs);
-            self.works |= online && matches!(c.doing, Doing::Working | Doing::Stopped);
-            self.works |= boats.iter().any(|b| b.doing == Doing::Working);
+            self.works |= online && c.doing == Doing::Working;
             for b in &boats {
                 if !q.boats.iter().any(|x| x.chat == b.id) {
                     g.new = true;
@@ -468,6 +468,7 @@ impl Live {
                 // Its lamp says that it needs you. Three names at one ship would hide what they name.
                 x.named = b.is_some_and(|b| b.named);
                 let there = b.is_some_and(|b| h.computers.iter().all(|m| m.id != b.computer || m.online));
+                self.works |= there && b.is_some_and(|b| b.doing == Doing::Working);
                 let lit = b.is_some_and(|b| there && !matches!(b.doing, Doing::Finished | Doing::Stopped));
                 g.to(&mut x.out, yes(b.is_some() && x.place.is_some()), 0.);
                 g.to(&mut x.sign, yes(needs), 0.);
@@ -495,6 +496,7 @@ impl Live {
             self.ships.push(q);
         }
         let off: Vec<bool> = self.isles.iter().map(|l| !l.online).collect();
+        g.new |= worked != self.works;
         g.new |= self.traffic.set(&all, &off);
         if now || built {
             self.traffic.settle();
@@ -891,6 +893,22 @@ mod tests {
             assert!(hit.is_some_and(|h| h.far <= k.far), "{k:?} {hit:?}");
         }
         assert!(!l.apply(&h, false), "the same again is no news");
+    }
+
+    #[test]
+    fn only_live_work_keeps_time_running() {
+        let mut h = harbor(&[("a", "studio", Doing::Stopped), ("b", "laptop", Doing::Working)]);
+        h.chats[1].under = Some("a".into());
+        h.computers[1].online = false;
+        let mut l = Live::default();
+        l.apply(&h, true);
+        assert!(!l.runs());
+        h.computers[1].online = true;
+        assert!(l.apply(&h, false));
+        assert!(l.runs());
+        h.chats[1].doing = Doing::Idle;
+        assert!(l.apply(&h, false));
+        assert!(!l.runs());
     }
 
     #[test]

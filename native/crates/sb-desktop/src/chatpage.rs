@@ -25,6 +25,59 @@ use crate::state::{AppEvent, AppState};
 use crate::theme::{NUM, Theme};
 use crate::ui;
 
+fn suggestions(text: &str, names: &[String], agent: Agent) -> Vec<String> {
+    if text.starts_with('/') && !text.contains(char::is_whitespace) {
+        let commands: &[&str] = match agent {
+            Agent::Claude | Agent::Silk => &["/model", "/permissions", "/compact", "/review", "/help"],
+            Agent::Codex => &["/model", "/approvals", "/compact", "/review", "/help"],
+            _ => &[],
+        };
+        return commands.iter().copied().filter(|s| s.starts_with(text) && *s != text).map(str::to_owned).collect();
+    }
+    let Some(prefix) = text
+        .split_whitespace()
+        .last()
+        .and_then(|s| s.strip_prefix('@'))
+        .filter(|_| !text.ends_with(char::is_whitespace))
+    else {
+        return Vec::new();
+    };
+    names
+        .iter()
+        .filter(|n| n.starts_with(prefix) && !n.contains(char::is_control))
+        .take(5)
+        .map(|n| format!("@{n}"))
+        .collect()
+}
+
+#[test]
+fn completions_belong_to_this_provider_and_last_word() {
+    let names = ["猫.rs".to_string(), "x.txt".to_string()];
+    assert_eq!(suggestions("Read @猫", &names, Agent::Codex), vec!["@猫.rs"]);
+    assert!(suggestions("Read @猫 ", &names, Agent::Codex).is_empty());
+    assert_eq!(suggestions("/per", &[], Agent::Claude), vec!["/permissions"]);
+    assert!(suggestions("/per", &[], Agent::Codex).is_empty());
+    assert!(suggestions("/model", &[], Agent::Claude).is_empty());
+}
+
+fn original_chat(current: &str, failed: Option<&str>) -> Option<String> {
+    failed.filter(|key| *key != current && !key.trim().is_empty()).map(str::to_owned)
+}
+
+fn image_fits(size: usize) -> bool {
+    size > 0 && size as u64 <= crate::term::upload::MAX
+}
+
+#[test]
+fn recovery_and_paste_use_only_valid_inputs() {
+    assert_eq!(original_chat("b:2", Some("a:1")).as_deref(), Some("a:1"));
+    assert_eq!(original_chat("b:2", Some("b:2")), None);
+    assert_eq!(original_chat("b:2", None), None);
+    assert!(!image_fits(0));
+    assert!(image_fits(1));
+    assert!(!image_fits(crate::term::upload::MAX as usize + 1));
+}
+
 /// Between looks while something moves; a quiet chat is read on every fifth.
 const FAST: Duration = Duration::from_millis(1000);
 const SLOW_LOOKS: u32 = 5;
@@ -120,6 +173,8 @@ pub struct ChatPage {
     /// What the empty box says.
     hint: Option<&'static str>,
     app: Entity<AppState>,
+    home: String,
+    core: Arc<sb_core::Core>,
     pub machine: String,
     pub sid: String,
     /// Whose chat it is, for its words, while the board doesn't have it.
@@ -148,8 +203,10 @@ pub struct ChatPage {
     read_error: Option<String>,
     agent_panel: Option<AgentPanel>,
     agent_request: u64,
+    names: Option<(String, Vec<String>)>,
     reading: bool,
     reading_older: bool,
+    transcript_generation: u64,
     stopping: bool,
     /// Tools whose output is open.
     open: HashSet<String>,
@@ -171,7 +228,7 @@ pub struct ChatPage {
     foryou_line: Entity<crate::foryou::Line>,
     /// Its tab's line with the branch, code changes and pull request.
     pub changes: Option<Entity<crate::changes::Line>>,
-    _tick: gpui::Task<()>,
+    _tick: Option<gpui::Task<()>>,
     _sub: Subscription,
     _same: Subscription,
 }
@@ -190,21 +247,17 @@ impl ChatPage {
     ) -> ChatPage {
         let sub = cx.observe(&app, |p, _, cx| {
             p.settle(cx);
-            cx.notify();
+            if !p.hidden {
+                cx.notify();
+            }
         });
         let same = cx.subscribe(&app, |p, _, ev: &AppEvent, cx| {
             if matches!(ev, AppEvent::Typed(chat) if *chat == p.chat()) {
                 p.same(cx);
             }
         });
-        let tick = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(FAST).await;
-                if this.update(cx, |p, cx| p.tick(cx)).is_err() {
-                    break;
-                }
-            }
-        });
+        let home = app.read(cx).chat_home();
+        let core = app.read(cx).page_core.clone();
         let switch = cx.new(|cx| crate::modelswitch::ModelSwitch::new(app.clone(), cx));
         switch.update(cx, |s, cx| s.set(Some(&format!("{machine}:{sid}")), None, false, cx));
         let foryou = cx.new(|cx| crate::foryou::ForYou::new(app.clone(), cx));
@@ -237,8 +290,10 @@ impl ChatPage {
             read_error: None,
             agent_panel: None,
             agent_request: 0,
+            names: None,
             reading: false,
             reading_older: false,
+            transcript_generation: 0,
             stopping: false,
             open: HashSet::new(),
             list: gpui::ListState::new(0, gpui::ListAlignment::Bottom, px(250.)),
@@ -252,7 +307,9 @@ impl ChatPage {
             foryou,
             foryou_line,
             changes: None,
-            _tick: tick,
+            home,
+            core,
+            _tick: Some(Self::timer(cx)),
             _sub: sub,
             _same: same,
         };
@@ -268,12 +325,30 @@ impl ChatPage {
         p
     }
 
+    fn timer(cx: &mut Context<Self>) -> gpui::Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(FAST).await;
+                if this.update(cx, |p, cx| p.tick(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    fn here(&self, cx: &App) -> bool {
+        self.home == self.app.read(cx).chat_home()
+    }
+
     pub fn chat(&self) -> String {
         format!("{}:{}", self.machine, self.sid)
     }
 
     /// What is in the box stays the chat's, whatever becomes of this page (typed.rs).
     fn keep(&self, cx: &mut Context<Self>) {
+        if !self.here(cx) {
+            return;
+        }
         self.app.update(cx, |a, cx| {
             let key = self.chat();
             a.typed_put(&key, &self.typed, cx);
@@ -285,6 +360,9 @@ impl ChatPage {
 
     /// The chat has one text, in whichever tab it's written.
     fn same(&mut self, cx: &mut Context<Self>) {
+        if !self.here(cx) {
+            return;
+        }
         let now = self.app.read(cx).typed(&self.chat()).unwrap_or_default();
         if self.typed != now && !(now.is_empty() && self.typed.trim().is_empty()) {
             self.wake_draft = None;
@@ -297,6 +375,12 @@ impl ChatPage {
     /// Messages whose end became known without this page: it was closed and opened again while they were on their way,
     /// or another window has the chat too. One that isn't kept any more may have arrived or be in the other's box.
     fn settle(&mut self, cx: &mut Context<Self>) {
+        if !self.here(cx) {
+            return;
+        }
+        if self.page.can_send() {
+            return;
+        }
         let kept = self.app.read(cx).unsent(&self.chat());
         let open: Vec<String> =
             self.page.out().iter().filter(|s| s.state != SendState::Taken).map(|s| s.id.clone()).collect();
@@ -304,6 +388,7 @@ impl ChatPage {
             match kept.iter().find(|u| u.id == id) {
                 None => {
                     self.page.settled_elsewhere(&id);
+                    self.mine.remove(&id);
                     self.read(cx);
                 }
                 Some(talk::Unsent { why: Some(why), .. }) => self.was_sent(&id, Outcome::Refused(why.clone()), cx),
@@ -314,11 +399,15 @@ impl ChatPage {
 
     /// What this page waited for and no longer does is not kept either.
     fn drop_settled(&mut self, cx: &mut Context<Self>) {
+        if !self.here(cx) {
+            return;
+        }
         let out = self.page.out();
         let gone = |u: &talk::Unsent| {
             self.mine.contains(&u.id) && !out.iter().any(|s| s.id == u.id && s.state != SendState::Taken)
         };
         let ids: Vec<String> = self.app.read(cx).unsent(&self.chat()).into_iter().filter(gone).map(|u| u.id).collect();
+        self.mine.retain(|id| out.iter().any(|s| &s.id == id && s.state != SendState::Taken));
         if !ids.is_empty() {
             self.app.update(cx, |a, cx| a.unsent_drop(&ids, cx));
         }
@@ -350,6 +439,9 @@ impl ChatPage {
 
     /// Why nothing can be written now, when nothing can.
     fn blocked(&self, cx: &App) -> Option<String> {
+        if !self.here(cx) {
+            return Some("Reopen the chat in its original home.".into());
+        }
         let app = self.app.read(cx);
         if app.away().is_some() {
             return Some(talk::AWAY.into());
@@ -357,7 +449,11 @@ impl ChatPage {
         if app.snap.machine(&self.machine).is_some_and(|m| m.is_offline()) {
             return Some(talk::computer_away(&self.label(cx)));
         }
-        if let Some(files) = app.chat_uploads.get(&self.chat()) {
+        let chat = app.storage_key(&self.chat());
+        if self.page.can_send() && app.settings.unsent.iter().any(|u| u.chat == chat) {
+            return Some("A message is pending in another window. Reopen this chat to check it.".into());
+        }
+        if let Some(files) = app.chat_uploads.get(&chat) {
             if files.pending > 0 {
                 return Some(format!("Attaching files ({})", files.pending));
             }
@@ -389,6 +485,7 @@ impl ChatPage {
     /// Off screen: it reads nothing until it is drawn again.
     pub fn hide(&mut self) {
         self.hidden = true;
+        self._tick = None;
     }
 
     /// What is in the box.
@@ -403,7 +500,12 @@ impl ChatPage {
 
     /// No message is on its way or in doubt, so another can go.
     pub fn can_send(&self, cx: &App) -> bool {
-        self.page.can_send() && !self.app.read(cx).chat_uploads.contains_key(&self.chat())
+        let app = self.app.read(cx);
+        let chat = app.storage_key(&self.chat());
+        self.here(cx)
+            && self.page.can_send()
+            && !app.chat_uploads.contains_key(&chat)
+            && !app.settings.unsent.iter().any(|u| u.chat == chat)
     }
 
     /// A message is on its way (`only`: its computer hasn't taken it yet).
@@ -434,6 +536,9 @@ impl ChatPage {
     // ---------- reading ----------
 
     fn tick(&mut self, cx: &mut Context<Self>) {
+        if !self.here(cx) {
+            return;
+        }
         // (a message on its way is followed even off screen, by its own job)
         if self.hidden {
             return;
@@ -443,25 +548,29 @@ impl ChatPage {
         if working || queued > 0 {
             self.calm = 0;
         } else if !self.page.out().is_empty() {
-            self.calm += 1;
-            if self.calm >= CALM_LOOKS {
+            self.calm = self.calm.saturating_add(1).min(CALM_LOOKS);
+            if self.calm == CALM_LOOKS && self.page.out().iter().any(|s| s.state == SendState::Taken) {
                 self.page.quiet();
                 cx.notify();
             }
         }
-        self.looks += 1;
-        let moving = working || self.asking(cx) || !self.page.out().is_empty() || !self.asks.is_empty();
+        self.looks = self.looks.saturating_add(1);
+        let pending = self.page.out().iter().any(|s| s.state != SendState::Unsure || self.calm < CALM_LOOKS);
+        let moving = working || self.asking(cx) || pending || !self.asks.is_empty();
         if moving || self.looks >= SLOW_LOOKS {
             self.read(cx);
         }
     }
 
     fn read_agents(&mut self, target: Option<(String, Option<u64>)>, cx: &mut Context<Self>) {
+        if !self.here(cx) {
+            return;
+        }
         self.agent_request += 1;
         let request = self.agent_request;
         self.agent_panel = Some(AgentPanel::Loading);
         cx.notify();
-        let core = self.app.read(cx).core.clone();
+        let core = self.core.clone();
         let (machine, sid) = (self.machine.clone(), self.sid.clone());
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -546,12 +655,15 @@ impl ChatPage {
     }
 
     fn read(&mut self, cx: &mut Context<Self>) {
-        if self.reading {
+        if !self.here(cx) {
+            return;
+        }
+        if self.hidden || self.reading {
             return;
         }
         self.reading = true;
         self.looks = 0;
-        let core = self.app.read(cx).core.clone();
+        let core = self.core.clone();
         let after = self.page.after();
         let ask = self.terminal.is_none() && (self.asking(cx) || !self.asks.is_empty());
         let (m, sid) = (self.machine.clone(), self.sid.clone());
@@ -565,9 +677,9 @@ impl ChatPage {
                 let mut again = false;
                 match res {
                     Ok(t) => {
-                        again = t.newer == Some(true) && after != Some(t.end);
+                        again = t.newer == Some(true) && after.is_none_or(|o| t.end > o);
                         p.read_error = None;
-                        p.page.take(after, t);
+                        p.take_transcript(after, t);
                         p.drop_settled(cx);
                     }
                     Err(e) => p.read_error = Some(e.to_string()),
@@ -592,14 +704,34 @@ impl ChatPage {
         self.asks = r.asks;
     }
 
+    fn take_transcript(&mut self, after: Option<u64>, t: talk::ApiTranscript) {
+        if t.reset && after == self.page.after() {
+            // A replacement can have exactly the same offsets and row count.
+            self.transcript_generation = self.transcript_generation.wrapping_add(1);
+            self.reading_older = false;
+            self.auto_before = None;
+            self.finding = Finding::default();
+            self.open.clear();
+            self.to_end = true;
+        }
+        self.page.take(after, t);
+    }
+
     fn read_older(&mut self, cx: &mut Context<Self>) {
+        if !self.here(cx) {
+            return;
+        }
         let Some(at) = self.page.before().filter(|_| !self.reading_older) else { return };
         self.reading_older = true;
-        let core = self.app.read(cx).core.clone();
+        let generation = self.transcript_generation;
+        let core = self.core.clone();
         let (m, sid) = (self.machine.clone(), self.sid.clone());
         cx.spawn(async move |this, cx| {
             let res = cx.background_executor().spawn(async move { core.transcript(&m, &sid, None, Some(at)) }).await;
             let _ = this.update(cx, |p, cx| {
+                if p.transcript_generation != generation {
+                    return;
+                }
                 p.reading_older = false;
                 match res {
                     Ok(t) => {
@@ -653,11 +785,16 @@ impl ChatPage {
             return;
         }
         let span = self.page.span();
+        let mut rows_of = None;
         if self.finding.span.replace(span) != Some(span) {
             let mut hay = Hay::default();
+            let mut map = Vec::new();
             self.finding.cut = false;
-            for (n, row) in self.page.rows().iter().enumerate() {
-                let n = n as i64 * PARTS;
+            for (idx, row) in self.page.rows().iter().enumerate() {
+                let n = idx as i64 * PARTS;
+                if let Some(id) = self.page.row_item_id(idx) {
+                    map.push((n..n + PARTS, id.to_string()));
+                }
                 match row {
                     Row::You(t)
                     | Row::Said(t)
@@ -680,14 +817,19 @@ impl ChatPage {
                 }
             }
             self.finding.hay = Some(Arc::new(hay));
+            rows_of = Some(map);
         }
         let source = self.find.as_ref().and_then(|f| f.1.clone());
         let source = source.map(|s| Source { page: Some(self.page.before()), ..s });
         let hay = self.finding.hay.clone();
         let shift = std::mem::take(&mut self.finding.shift);
         bar.update(cx, |b, cx| {
-            (b.hidden, b.theme, b.cut) = (false, None, self.finding.cut);
+            b.set_hidden(false, cx);
+            (b.theme, b.cut) = (None, self.finding.cut);
             b.source(source, cx);
+            if let Some(map) = rows_of {
+                b.found.set_rows_of(map);
+            }
             if shift != 0 {
                 b.found.shift_here(shift);
             }
@@ -839,6 +981,9 @@ impl ChatPage {
 
     /// Sends what is in the box; a sleeping chat wakes up with it.
     pub fn send_now(&mut self, cx: &mut Context<Self>) {
+        if !self.can_send(cx) {
+            return;
+        }
         if self.terminal.is_some() {
             if needs_terminal(&self.typed) {
                 self.error = Some("Use Terminal for this command. Your text is still here.".into());
@@ -865,7 +1010,7 @@ impl ChatPage {
     /// Wakes the chat so that it hears what was ticked and answered: the server puts that with any message (todo.py,
     /// `attach`). What is in the box stays there.
     pub fn send_answers(&mut self, cx: &mut Context<Self>) {
-        if self.terminal.is_some() {
+        if !self.can_send(cx) || self.terminal.is_some() {
             return;
         }
         let Some(s) = self.page.send("I went through your checklist.") else { return };
@@ -874,8 +1019,20 @@ impl ChatPage {
         self.keep(cx);
     }
 
+    fn can_recover(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.here(cx) {
+            return false;
+        }
+        self.settle(cx);
+        let app = self.app.read(cx);
+        !self.page.out().iter().any(|s| app.delivering.contains(&s.id))
+    }
+
     /// The one that may not have arrived, again: the same message with the same id.
     fn send_again(&mut self, cx: &mut Context<Self>) {
+        if !self.can_recover(cx) {
+            return;
+        }
         let Some(s) = self.page.send_again() else { return };
         // (its computer may have forgotten the id by now, and would take it as a new message)
         let old = |u: &talk::Unsent| u.id == s.id && AppState::now() - u.at > talk::SAME_MESSAGE;
@@ -890,6 +1047,9 @@ impl ChatPage {
 
     /// The person gives up on the one in doubt: its text is theirs again.
     fn back_to_box(&mut self, cx: &mut Context<Self>) {
+        if !self.can_recover(cx) {
+            return;
+        }
         if let Some(text) = self.page.forget() {
             self.give_back(&text, cx);
             self.drop_settled(cx);
@@ -901,12 +1061,19 @@ impl ChatPage {
         self.error = None;
         self.calm = 0;
         let (app, chat) = (self.app.clone(), self.chat());
-        app.update(cx, |a, _| a.unsent_put(chat.clone(), &s));
+        let saved = app.update(cx, |a, cx| {
+            a.delivering.insert(s.id.clone());
+            cx.notify();
+            a.unsent_put(chat.clone(), &s)
+        });
         self.mine.insert(s.id.clone());
         if let Some(tab) = self.terminal.clone() {
             cx.spawn(async move |this, cx| {
+                let ready = cx.background_executor().spawn(async move { crate::save::before_send(saved) }).await;
                 let mut written = false;
-                if let Ok((epoch, check)) = tab.update(cx, |t, cx| t.chat_check(&chat, cx)) {
+                if ready.is_ok()
+                    && let Ok((epoch, check)) = tab.update(cx, |t, cx| t.chat_check(&chat, cx))
+                {
                     let timeout = cx.background_executor().timer(Duration::from_secs(5));
                     let says = smol::future::or(check, async move {
                         timeout.await;
@@ -918,7 +1085,9 @@ impl ChatPage {
                     }
                 }
                 // A hub acknowledgment says only that bytes reached the hub. Wait for the transcript.
-                let how = if written {
+                let how = if let Err(e) = ready {
+                    Outcome::Refused(e.to_string())
+                } else if written {
                     cx.background_executor().timer(Duration::from_secs(4)).await;
                     Outcome::Unsure
                 } else {
@@ -931,13 +1100,20 @@ impl ChatPage {
             .detach();
             return cx.notify();
         }
-        let core = app.read(cx).core.clone();
+        let core = self.core.clone();
+        let home = self.home.clone();
         let (m, sid, id) = (self.machine.clone(), self.sid.clone(), s.id.clone());
         cx.spawn(async move |this, cx| {
             let c = core.clone();
-            let res = cx.background_executor().spawn(async move { c.message(&m, &sid, &s.text, &s.id) }).await;
+            let ready = cx.background_executor().spawn(async move { crate::save::before_send(saved) }).await;
+            let res = match ready {
+                Err(e) => Err(e),
+                // A changed home must not inherit a retry, even if it uses the same local tunnel address.
+                Ok(()) if !app.update(cx, |a, _| a.chat_home() == home) => Err(CoreError::Unreachable),
+                Ok(()) => cx.background_executor().spawn(async move { c.message(&m, &sid, &s.text, &s.id) }).await,
+            };
             let how = match res {
-                Ok(Some(job)) => Self::follow(core, job, cx).await,
+                Ok(Some(job)) => Self::follow(core, job, &app, &home, cx).await,
                 other => talk::outcome(&other),
             };
             // (the page may be closed by now: what became of it is kept for the next one)
@@ -950,11 +1126,23 @@ impl ChatPage {
     }
 
     /// What became of a message's job. A look that fails says nothing about the message.
-    async fn follow(core: std::sync::Arc<sb_core::Core>, job: String, cx: &mut gpui::AsyncApp) -> Outcome {
+    async fn follow(
+        core: Arc<sb_core::Core>,
+        job: String,
+        app: &Entity<AppState>,
+        home: &str,
+        cx: &mut gpui::AsyncApp,
+    ) -> Outcome {
         for _ in 0..JOB_LOOKS {
+            if !app.update(cx, |a, _| a.chat_home() == home) {
+                return Outcome::Unsure;
+            }
             let (c, id) = (core.clone(), job.clone());
             match cx.background_executor().spawn(async move { c.poll_job(&id) }).await {
                 Ok(j) => {
+                    if !app.update(cx, |a, _| a.chat_home() == home) {
+                        return Outcome::Unsure;
+                    }
                     if let Some(how) = talk::job_outcome(&j) {
                         return how;
                     }
@@ -969,6 +1157,15 @@ impl ChatPage {
     }
 
     fn was_sent(&mut self, id: &str, how: Outcome, cx: &mut Context<Self>) {
+        if !self.here(cx) {
+            self.app.update(cx, |a, cx| a.unsent_is(id, &how, cx));
+            return;
+        }
+        self.app.update(cx, |a, cx| {
+            if a.delivering.remove(id) {
+                cx.notify();
+            }
+        });
         if let Some((text, why)) = self.page.sent(id, how) {
             self.give_back(&text, cx);
             self.error = Some(format!("Your message wasn't sent. {why} Check the message and try again."));
@@ -988,12 +1185,15 @@ impl ChatPage {
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
+        if !self.here(cx) {
+            return;
+        }
         if self.stopping {
             return;
         }
         self.stopping = true;
         self.error = None;
-        let core = self.app.read(cx).core.clone();
+        let core = self.core.clone();
         let (m, sid) = (self.machine.clone(), self.sid.clone());
         cx.spawn(async move |this, cx| {
             let res = cx.background_executor().spawn(async move { core.interrupt(&m, &sid) }).await;
@@ -1017,6 +1217,9 @@ impl ChatPage {
     }
 
     fn answer(&mut self, id: String, choice: Choice, cx: &mut Context<Self>) {
+        if !self.here(cx) {
+            return;
+        }
         if matches!(self.answers.get(&id), Some(Answer::Going | Answer::Gone(_))) {
             return;
         }
@@ -1025,7 +1228,7 @@ impl ChatPage {
             return;
         }
         self.answers.insert(id.clone(), Answer::Going);
-        let core = self.app.read(cx).core.clone();
+        let core = self.core.clone();
         let (m, sid) = (self.machine.clone(), self.sid.clone());
         cx.spawn(async move |this, cx| {
             let id2 = id.clone();
@@ -1104,13 +1307,13 @@ impl ChatPage {
     fn head(&self, t: &Theme, tight: bool, cx: &Context<Self>) -> Div {
         let (work, ask) = (self.working(cx), self.asking(cx) || !self.asks.is_empty());
         let (word, ink) = if self.away(cx) {
-            ("Offline", t.dim)
+            (sb_core::chat_states::BAD, t.bad)
         } else if ask || self.lamp(cx) == Some(Lamp::Wait) {
-            ("Needs you", t.need)
+            (sb_core::chat_states::NEED, t.need)
         } else if self.terminal_wait.is_some() {
             ("Waiting", t.dim)
         } else if work {
-            ("Working", t.run)
+            (sb_core::chat_states::RUN, t.run)
         } else {
             ("Ready", t.dim)
         };
@@ -1130,19 +1333,31 @@ impl ChatPage {
                     .text_size(px(13.))
                     .text_color(t.dim),
             )
+            .child(
+                ui::line_btn(t, "chat-evidence", 28.)
+                    .tooltip(ui::tip("Run checks, get a second opinion or compare pictures"))
+                    .child(if tight { "Review" } else { "Review & pictures" })
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        let reply = this.page.rows().into_iter().rev().find_map(|row| match row {
+                            Row::Said(text) => Some(text),
+                            _ => None,
+                        });
+                        crate::evidence::open(this.machine.clone(), this.sid.clone(), this.label(cx), reply, cx);
+                    })),
+            )
             .when(!tight || ink == t.need || word == "Offline", |d| {
                 d.child(div().flex_none().text_size(px(12.5)).text_color(ink).child(word))
             })
             .when((work || ask) && !(self.terminal.is_some() && ask), |d| {
-                // The answer endpoint cannot interrupt Codex. Keep the same live session.
-                if interrupt_in_terminal(self.whose(cx)) {
+                let interrupt = self.session(cx).and_then(|s| self.app.read(cx).snap.agent_has(s, "interrupt"));
+                if interrupt_in_terminal(self.whose(cx), interrupt) {
                     let Some(tab) = self.terminal.clone() else { return d };
                     let key = self.chat();
                     return d.child(
                         ui::line_btn(t, "chat-interrupt-terminal", 28.)
                             .role(gpui::Role::Button)
-                            .aria_label("Open Terminal to interrupt Codex")
-                            .tooltip(ui::tip_text("Open Terminal to interrupt Codex"))
+                            .aria_label("Open Terminal to interrupt the reply")
+                            .tooltip(ui::tip_text("Open Terminal to interrupt the reply"))
                             .child(if tight { "Terminal" } else { "Stop in Terminal" })
                             .on_click(move |_: &ClickEvent, window, cx| {
                                 let _ = tab.update(cx, |tab, cx| tab.choose_view(&key, false, window, cx));
@@ -1275,6 +1490,7 @@ impl ChatPage {
                 ui::focusable_flat(d, t)
                     .role(gpui::Role::Button)
                     .aria_label(format!("{} {verb} {what}", if open { "Collapse" } else { "Expand" }))
+                    .aria_expanded(open)
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
                     .active(|d| d.opacity(0.8))
@@ -1431,10 +1647,11 @@ impl ChatPage {
             let seen = r.clone();
             row = row.child(if let Some(reply) = reply.filter(|a| r.fits(a) && !self.away(cx)) {
                 b.on_click(cx.listener(move |p, ev: &ClickEvent, _, cx| {
-                    if !p
-                        .request
-                        .as_ref()
-                        .is_some_and(|f| f.id == seen.id && reply.matches_note(&f.say.read(cx).value()))
+                    if !p.here(cx)
+                        || !p
+                            .request
+                            .as_ref()
+                            .is_some_and(|f| f.id == seen.id && reply.matches_note(&f.say.read(cx).value()))
                     {
                         cx.notify();
                         return;
@@ -1531,7 +1748,9 @@ impl ChatPage {
 
     /// What this window sent and the chat doesn't show yet.
     fn on_its_way(&self, t: &Theme, s: &talk::Sending, cx: &Context<Self>) -> Div {
+        let active = self.app.read(cx).delivering.contains(&s.id);
         let word = match s.state {
+            SendState::Unsure if active => "Sending",
             SendState::Going => "Sending",
             SendState::Taken if self.working(cx) => "Waits until this answer is done",
             SendState::Taken => "Sent",
@@ -1540,7 +1759,7 @@ impl ChatPage {
             }
             SendState::Unsure => "This message may not have arrived.",
         };
-        let unsure = s.state == SendState::Unsure;
+        let unsure = s.state == SendState::Unsure && !active;
         div()
             .w_full()
             .flex()
@@ -1561,13 +1780,16 @@ impl ChatPage {
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.send_again(cx))),
                         )
                     })
-                    .when(unsure && s.id.starts_with("tty-"), |d| {
+                    .when(unsure, |d| {
                         let id = s.id.clone();
                         d.child(
                             ui::ghost(t, "chat-confirm", Some("I found it"), None)
                                 .role(gpui::Role::Button)
                                 .aria_label("I found my message")
                                 .on_click(cx.listener(move |p, _: &ClickEvent, _, cx| {
+                                    if !p.can_recover(cx) {
+                                        return;
+                                    }
                                     p.page.settled_elsewhere(&id);
                                     p.drop_settled(cx);
                                     cx.notify();
@@ -1726,27 +1948,95 @@ impl ChatPage {
 
     // Keep one batch in order and only one file in memory. A view change never redirects a path to the terminal.
     fn attach(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+        self.attach_batch(paths, None, cx);
+    }
+
+    fn list_names(&mut self, cx: &mut Context<Self>) {
+        let Some(folder) = self.session(cx).filter(|_| self.here(cx)).map(|s| s.folder_addr.clone()) else { return };
+        let (core, machine) = (self.core.clone(), self.machine.clone());
+        let path = folder.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { core.files(&machine, &path, None) }).await;
+            let _ = this.update(cx, |p, cx| {
+                if !p.here(cx) || !p.session(cx).is_some_and(|s| s.folder_addr == folder) {
+                    return;
+                }
+                match result {
+                    Ok(files) if !files.privacy_blocked() => {
+                        let names = files.files.into_iter().filter(|f| f.open).map(|f| f.name).collect();
+                        p.names = Some((folder, names));
+                    }
+                    Ok(_) => p.error = Some("The helper can't read this folder.".into()),
+                    Err(e) => p.error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn paste_file(&mut self, cx: &mut Context<Self>) {
+        if let Some(item) = cx.read_from_clipboard() {
+            for entry in item.entries() {
+                match entry {
+                    gpui::ClipboardEntry::Image(img) => {
+                        if !image_fits(img.bytes.len()) {
+                            self.error = Some("Choose a nonempty image up to 20 MB.".into());
+                            return cx.notify();
+                        }
+                        let name = format!("image.{:?}", img.format).to_lowercase();
+                        return self.attach_batch(vec![name.into()], Some(img.bytes.clone()), cx);
+                    }
+                    gpui::ClipboardEntry::ExternalPaths(p) => return self.attach(p.paths().to_vec(), cx),
+                    _ => {}
+                }
+            }
+        }
+        self.error = Some("Copy a file or image first.".into());
+        cx.notify();
+    }
+
+    fn attach_batch(&mut self, paths: Vec<std::path::PathBuf>, mut image: Option<Vec<u8>>, cx: &mut Context<Self>) {
+        if !self.here(cx) {
+            return;
+        }
         if paths.is_empty() {
             return;
         }
         let (app, chat) = (self.app.clone(), self.chat());
         let terminal = self.terminal.is_some();
+        let storage = app.read(cx).storage_key(&chat);
+        let home = self.home.clone();
         app.update(cx, |a, cx| {
-            a.chat_uploads.entry(chat.clone()).or_default().pending += paths.len();
+            a.chat_uploads.entry(storage.clone()).or_default().pending += paths.len();
             cx.notify();
         });
         self.wrote = true;
         self.error = None;
         cx.notify();
-        let (core, machine) = (self.app.read(cx).core.clone(), self.machine.clone());
+        let (core, machine) = (self.core.clone(), self.machine.clone());
         cx.spawn(async move |_, cx| {
             for path in paths {
+                if !app.update(cx, |a, _| a.chat_home() == home) {
+                    app.update(cx, |a, cx| {
+                        if let Some(files) = a.chat_uploads.get_mut(&storage) {
+                            files.pending = files.pending.saturating_sub(1);
+                            files.failed.push("Home changed. Attach the file again.".into());
+                        }
+                        cx.notify();
+                    });
+                    continue;
+                }
                 let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
+                let pasted = image.take();
                 let (core, machine, file) = (core.clone(), machine.clone(), name.clone());
                 let result = cx
                     .background_executor()
                     .spawn(async move {
-                        let data = crate::term::upload::read_file(&path)?;
+                        let data = match pasted {
+                            Some(data) => data,
+                            None => crate::term::upload::read_file(&path)?,
+                        };
                         if data.is_empty() {
                             return Err("This file is empty.".to_string());
                         }
@@ -1756,16 +2046,19 @@ impl ChatPage {
                     })
                     .await;
                 app.update(cx, |a, cx| {
-                    let draft = a.typed(&chat).unwrap_or_default().to_string();
-                    let Some(files) = a.chat_uploads.get_mut(&chat) else { return };
+                    let draft = a.typed.get(&storage).unwrap_or_default().to_string();
+                    let Some(files) = a.chat_uploads.get_mut(&storage) else { return };
                     let text = files.finish(&draft, result.map_err(|why| format!("Couldn't attach {name}. {why}")));
                     if files.ready() {
-                        a.chat_uploads.remove(&chat);
+                        a.chat_uploads.remove(&storage);
                     }
                     if let Some(text) = text {
-                        a.typed_put(&chat, &text, cx);
+                        a.typed.put(&storage, &text, AppState::now());
+                        if a.storage_key(&chat) == storage {
+                            cx.emit(AppEvent::Typed(chat.clone()));
+                        }
                         if terminal {
-                            a.keep_in_chat(&chat);
+                            a.typed.keep_in_chat(&storage);
                         }
                         a.typed_flush();
                     }
@@ -1777,8 +2070,51 @@ impl ChatPage {
     }
 
     fn composer(&self, t: &Theme, input: &Entity<TextareaState>, focused: bool, cx: &Context<Self>) -> Div {
+        let names = self
+            .names
+            .as_ref()
+            .filter(|(folder, _)| self.here(cx) && self.session(cx).is_some_and(|s| &s.folder_addr == folder));
+        let mut options = div().flex().flex_wrap().gap(px(4.));
+        let at_file = self.typed.split_whitespace().last().is_some_and(|w| w.starts_with('@'))
+            && !self.typed.ends_with(char::is_whitespace);
+        let choices = suggestions(&self.typed, names.map_or(&[][..], |(_, n)| n.as_slice()), self.whose(cx));
+        if at_file {
+            let title = if names.is_none() {
+                "List files"
+            } else if choices.is_empty() {
+                "No match. Refresh files"
+            } else {
+                "Refresh files"
+            };
+            options = options.child(
+                ui::line_btn(t, "list-files", 28.)
+                    .child(title)
+                    .on_click(cx.listener(|p, _: &ClickEvent, _, cx| p.list_names(cx))),
+            );
+        }
+        let show_options = at_file || !choices.is_empty();
+        for (i, choice) in choices.into_iter().enumerate() {
+            let before = self.typed.clone();
+            options = options.child(
+                ui::line_btn(t, ("completion", i), 28.).max_w_full().child(ui::line(choice.clone())).on_click(
+                    cx.listener(move |p, _: &ClickEvent, window, cx| {
+                        if p.typed != before || !p.here(cx) || p.put.is_some() {
+                            return;
+                        }
+                        let start = before.split_whitespace().last().map_or(0, |word| before.len() - word.len());
+                        p.typed = format!("{}{} ", &before[..start], choice);
+                        p.put = Some(p.typed.clone());
+                        p.wake_draft = None;
+                        p.wrote = true;
+                        p.keep(cx);
+                        p.focus(window, cx);
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
         let blocked = self.blocked(cx);
-        let files = self.app.read(cx).chat_uploads.get(&self.chat());
+        let files = self.app.read(cx).chat_uploads.get(&self.app.read(cx).storage_key(&self.chat()));
         let can = blocked.is_none() && self.can_send(cx) && !self.typed.trim().is_empty();
         // What is wrong now comes before what went wrong; with neither, what a message would do.
         let line = match (&blocked, &self.error, &self.read_error) {
@@ -1841,8 +2177,11 @@ impl ChatPage {
                             .role(gpui::Role::Button)
                             .aria_label("Continue without failed files")
                             .on_click(cx.listener(|p, _: &ClickEvent, _, cx| {
+                                if !p.here(cx) {
+                                    return;
+                                }
                                 p.app.update(cx, |a, cx| {
-                                    let chat = p.chat();
+                                    let chat = a.storage_key(&p.chat());
                                     if a.chat_uploads.get(&chat).is_some_and(|f| f.pending == 0) {
                                         a.chat_uploads.remove(&chat);
                                         cx.notify();
@@ -1851,6 +2190,31 @@ impl ChatPage {
                             })),
                     )
                 })
+                .children(show_options.then_some(options))
+                .children(
+                    original_chat(&self.chat(), self.session(cx).and_then(|s| s.handover_login_failed.as_deref())).map(
+                        |key| {
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(small(t, "The new chat couldn't sign in.").text_color(t.bad))
+                                .child(ui::line_btn(t, "recover-original", 30.).child("Open original chat").on_click(
+                                    cx.listener(move |p, _: &ClickEvent, _, cx| {
+                                        if p.here(cx)
+                                            && p.session(cx).and_then(|s| s.handover_login_failed.as_ref())
+                                                == Some(&key)
+                                        {
+                                            p.app.update(cx, |_, cx| {
+                                                cx.emit(AppEvent::OpenTerm { key: key.clone(), resume: false })
+                                            });
+                                        }
+                                    }),
+                                ))
+                        },
+                    ),
+                )
                 .children(crate::foryou::along(&self.foryou, cx).map(|l| small(t, l)))
                 .children(self.session(cx).and_then(|s| {
                     crate::waiting::limit_card(t, &self.app, self.app.read(cx), s, crate::waiting::At::Page)
@@ -1861,11 +2225,23 @@ impl ChatPage {
                         .items_end()
                         .gap(px(8.))
                         .child(
-                            ui::line_btn(t, "pick-files", 32.)
-                                .role(gpui::Role::Button)
-                                .aria_label("Attach files")
-                                .child("Attach")
-                                .on_click(cx.listener(|p, _: &ClickEvent, _, cx| p.pick(cx))),
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(
+                                    ui::line_btn(t, "paste-file", 28.)
+                                        .child("Paste file")
+                                        .aria_label("Paste a file or image")
+                                        .on_click(cx.listener(|p, _: &ClickEvent, _, cx| p.paste_file(cx))),
+                                )
+                                .child(
+                                    ui::line_btn(t, "pick-files", 32.)
+                                        .role(gpui::Role::Button)
+                                        .aria_label("Attach files")
+                                        .child("Attach")
+                                        .on_click(cx.listener(|p, _: &ClickEvent, _, cx| p.pick(cx))),
+                                ),
                         )
                         .child(
                             div()
@@ -1925,8 +2301,8 @@ fn needs_terminal(text: &str) -> bool {
     ) || sb_core::term::keys::is_command(text)
 }
 
-fn interrupt_in_terminal(agent: Agent) -> bool {
-    agent == Agent::Codex
+fn interrupt_in_terminal(agent: Agent, advertised: Option<bool>) -> bool {
+    !advertised.unwrap_or(agent != Agent::Codex)
 }
 
 fn copy_part(t: &Theme, row: usize, part: &str, label: &str, text: &str) -> gpui::Stateful<Div> {
@@ -2002,7 +2378,12 @@ impl HasRequest for ChatPage {
 
 impl Render for ChatPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.here(cx) {
+            self.hide();
+            return div().p(px(16.)).child("The home changed. Close this tab and reopen the chat.").into_any_element();
+        }
         if std::mem::take(&mut self.hidden) {
+            self._tick = Some(Self::timer(cx));
             self.read(cx);
         }
         let t = Theme::get(cx);
@@ -2110,6 +2491,7 @@ impl Render for ChatPage {
                     .children(bar.map(|b| div().absolute().top(px(top + 8.)).right(px(14.)).child(b))),
             )
             .child(self.composer(&t, &input, focused, cx))
+            .into_any_element()
     }
 }
 
@@ -2129,10 +2511,11 @@ mod tests {
     }
 
     #[test]
-    fn only_codex_needs_the_terminal_to_interrupt() {
-        assert!(interrupt_in_terminal(Agent::Codex));
+    fn interrupt_uses_the_advertised_control_then_the_old_terminal_rule() {
+        assert!(interrupt_in_terminal(Agent::Claude, Some(false)));
+        assert!(interrupt_in_terminal(Agent::Codex, None));
         for agent in [Agent::Claude, Agent::Antigravity, Agent::OpenCode, Agent::Copilot] {
-            assert!(!interrupt_in_terminal(agent));
+            assert!(!interrupt_in_terminal(agent, None));
         }
     }
 
@@ -2153,6 +2536,139 @@ mod tests {
             a.snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), 1791782400.);
         });
         cx.new(|cx| ChatPage::new(app, "studio".into(), "a".into(), cx))
+    }
+
+    #[gpui::test]
+    fn a_hidden_page_has_no_timer(cx: &mut TestAppContext) {
+        page(true, "idle", cx).update(cx, |p, _| {
+            assert!(p._tick.is_some());
+            p.hide();
+            assert!(p._tick.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn a_route_change_and_late_pairing_keep_the_open_chat(cx: &mut TestAppContext) {
+        page(true, "idle", cx).update(cx, |p, cx| {
+            let chat = p.chat();
+            let lan = "http://192.0.2.10:8130".to_string();
+            let tail = "http://100.64.0.10:8130".to_string();
+            p.app.update(cx, |a, _| a.chat_routes(vec![lan.clone(), tail.clone()]));
+            p.typed = "hello".into();
+            p.send(cx);
+            let id = p.page.out()[0].id.clone();
+            p.was_sent(&id, Outcome::Unsure, cx);
+            p.app.update(cx, |a, cx| {
+                a.typed_put(&chat, "next", cx);
+                let key = a.storage_key(&chat);
+                a.chat_uploads.entry(key).or_default().pending = 1;
+            });
+            for route in [tail, lan] {
+                p.app.update(cx, |a, _| {
+                    a.chat_routes(vec![route.clone()]);
+                    a.paired_home(Some("first"));
+                    assert_eq!(a.typed(&chat), Some("next"));
+                    assert_eq!(a.unsent(&chat)[0].id, id);
+                    assert_eq!(a.chat_uploads[&a.storage_key(&chat)].pending, 1);
+                });
+                assert!(p.here(cx));
+                assert_eq!(p.core.servers(), vec![route]);
+            }
+            p.send_again(cx);
+            assert_eq!(p.page.out()[0].id, id);
+            assert_eq!(p.page.out()[0].state, talk::SendState::Going);
+        });
+    }
+
+    #[gpui::test]
+    fn old_settings_and_drafts_are_adopted_once(cx: &mut TestAppContext) {
+        let dir = crate::testdir::path("old-chat-settings");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("typed.json");
+        let draft = serde_json::json!({"studio:a":{"text":"next","at":AppState::now(),"in_chat":true}});
+        std::fs::write(&file, draft.to_string()).unwrap();
+        let app = cx.update(crate::state::init_for_test);
+        app.update(cx, |a, _| {
+            a.settings = serde_json::from_str(
+                r#"{"servers":["http://192.0.2.10:8130"],
+                "unsent":[{"chat":"studio:a","text":"hello","id":"old","at":1}]}"#,
+            )
+            .unwrap();
+            a.typed_at(file);
+            a.restore_messages();
+            a.paired_home(Some("first"));
+            a.restore_messages();
+            assert!(a.in_chat("studio:a"));
+            assert_eq!(a.unsent("studio:a").len(), 1);
+        });
+        let p = cx.new(|cx| ChatPage::new(app, "studio".into(), "a".into(), cx));
+        p.update(cx, |p, cx| {
+            assert_eq!(p.typed(), "next");
+            assert_eq!(p.page.out()[0].id, "old");
+            p.app.update(cx, |a, _| {
+                a.paired_home(Some("second"));
+                a.restore_messages();
+                assert!(a.typed("studio:a").is_none());
+                assert!(a.unsent("studio:a").is_empty());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn the_same_chat_key_in_two_homes_is_separate(cx: &mut TestAppContext) {
+        page(true, "idle", cx).update(cx, |p, cx| {
+            let chat = p.chat();
+            let original = p.app.read(cx).chat_home();
+            let message = Page::default().send("waiting").unwrap();
+            p.app.update(cx, |a, cx| {
+                a.typed_put(&chat, "draft", cx);
+                let _ = a.unsent_put(chat.clone(), &message);
+                a.paired_home(Some("first"));
+                let key = a.storage_key(&chat);
+                a.chat_uploads.entry(key).or_default().pending = 1;
+                a.paired_home(Some("second"));
+                assert!(!a.chat_uploads.contains_key(&a.storage_key(&chat)));
+                assert!(a.typed(&chat).is_none());
+                assert!(a.unsent(&chat).is_empty());
+            });
+            assert!(!p.here(cx));
+            assert!(!p.can_send(cx));
+            assert!(p.core.servers().is_empty());
+            p.app.update(cx, |a, _| {
+                a.paired_home(Some("first"));
+                assert_eq!(a.chat_home(), original);
+                assert!(Arc::ptr_eq(&a.page_core, &p.core));
+                assert_eq!(a.chat_uploads[&a.storage_key(&chat)].pending, 1);
+                assert_eq!(a.typed(&chat), Some("draft"));
+                assert_eq!(a.unsent(&chat)[0].id, message.id);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn reset_at_the_same_offsets_invalidates_search_and_older_reads(cx: &mut TestAppContext) {
+        let p = page(true, "idle", cx);
+        p.update(cx, |p, _| {
+            let part = |reset, text: &str| -> talk::ApiTranscript {
+                serde_json::from_value(serde_json::json!({
+                    "reset":reset, "start":10, "end":40, "more":true,
+                    "items":[{"k":"text","text":text}]
+                }))
+                .unwrap()
+            };
+            p.take_transcript(None, part(false, "before"));
+            let generation = p.transcript_generation;
+            let span = p.page.span();
+            p.finding.span = Some(span);
+            p.open.insert("tool".into());
+            p.reading_older = true;
+            p.take_transcript(Some(40), part(true, "after"));
+            assert_eq!(p.page.span(), span);
+            assert_ne!(p.transcript_generation, generation);
+            assert!(!p.reading_older);
+            assert!(p.open.is_empty());
+            assert!(p.finding.span.is_none());
+        });
     }
 
     #[gpui::test]
@@ -2258,6 +2774,39 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_second_window_cannot_send_while_the_first_waits(cx: &mut TestAppContext) {
+        let p = page(true, "idle", cx);
+        p.update(cx, |p, cx| {
+            let pending = Page::default().send("first").unwrap();
+            let chat = p.chat();
+            let _ = p.app.update(cx, |a, _| a.unsent_put(chat, &pending));
+            p.typed = "second".into();
+            p.send_now(cx);
+            p.send_answers(cx);
+            assert_eq!(p.typed, "second");
+            assert!(p.page.out().is_empty());
+            p.app.update(cx, |a, cx| a.unsent_drop(&[pending.id], cx));
+            assert!(p.can_send(cx));
+        });
+    }
+
+    #[gpui::test]
+    fn a_quiet_uncertain_message_stays_visible_but_polls_slowly(cx: &mut TestAppContext) {
+        let p = page(true, "idle", cx);
+        p.update(cx, |p, cx| {
+            p.page.hold("pending", "hello");
+            p.hidden = false;
+            p.reading = false;
+            p.calm = CALM_LOOKS;
+            p.looks = 0;
+            p.tick(cx);
+            assert_eq!(p.calm, CALM_LOOKS);
+            assert!(!p.reading);
+            assert!(!p.page.can_send());
+        });
+    }
+
+    #[gpui::test]
     fn a_message_goes_out_once(cx: &mut TestAppContext) {
         let p = page(true, "idle", cx);
         p.update(cx, |p, cx| {
@@ -2274,6 +2823,7 @@ mod tests {
             // a no: the text is back in the box, before what was typed since
             p.typed = "more".into();
             p.was_sent(&id, Outcome::Refused("No.".into()), cx);
+            assert!(!p.mine.contains(&id));
             assert!(p.page.out().is_empty());
             assert_eq!(
                 (p.typed.as_str(), p.error.as_deref()),
@@ -2361,7 +2911,8 @@ mod tests {
         // (the test's clock stands still, so no pause has passed)
         crate::save::wait(std::time::Duration::from_secs(20));
         let kept = crate::typed::Typed::load(Some(file), AppState::now());
-        assert!(kept.get("studio:a") == Some("hello"));
+        let key = p.update(cx, |p, cx| p.app.read(cx).storage_key("studio:a"));
+        assert_eq!(kept.get(&key), Some("hello"));
     }
 
     #[gpui::test]
@@ -2402,13 +2953,36 @@ mod tests {
         // so long ago that the computer may take the id again: it goes back to the box
         app.update(cx, |a, cx| {
             a.typed_put("studio:a", "", cx);
-            let (chat, id, text) = ("studio:a".into(), "b".into(), "hello".into());
+            let (chat, id, text) = (a.storage_key("studio:a"), "b".into(), "hello".into());
             a.settings.unsent.push(talk::Unsent { chat, id, text, at: 1000., why: None });
         });
         open(cx).update(cx, |p, cx| {
             p.send_again(cx);
             assert!(p.page.out().is_empty());
             assert_eq!((p.typed.as_str(), p.error.as_deref()), ("hello", Some(talk::TOO_OLD)));
+        });
+    }
+
+    #[gpui::test]
+    fn reopening_during_delivery_cannot_retry_or_restore(cx: &mut TestAppContext) {
+        let first = page(true, "idle", cx);
+        let (app, id) = first.update(cx, |p, cx| {
+            p.typed = "hello".into();
+            p.send(cx);
+            (p.app.clone(), p.page.out()[0].id.clone())
+        });
+        let other = cx.new(|cx| ChatPage::new(app, "studio".into(), "a".into(), cx));
+        other.update(cx, |p, cx| {
+            p.send_again(cx);
+            assert_eq!(p.page.out()[0].state, SendState::Unsure);
+            p.back_to_box(cx);
+            assert!(p.typed.is_empty());
+            assert_eq!(p.page.out().len(), 1);
+        });
+        first.update(cx, |p, cx| p.was_sent(&id, Outcome::Unsure, cx));
+        other.update(cx, |p, cx| {
+            p.back_to_box(cx);
+            assert_eq!(p.typed, "hello");
         });
     }
 
@@ -2439,6 +3013,9 @@ mod tests {
         // a third one takes it over and puts the text in its box: the first shows it no longer, and never as sent
         let c = open(cx);
         c.update(cx, |p, cx| p.back_to_box(cx));
+        // Even a click before the observer runs must not resurrect the removed request.
+        a.update(cx, |p, cx| p.send_again(cx));
+        assert_eq!(kept(cx), 0);
         cx.run_until_parked();
         assert_eq!((kept(cx), state(&a, cx)), (0, None));
         // (the chat has one text that isn't sent, and every window shows it)

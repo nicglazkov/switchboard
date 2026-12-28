@@ -149,6 +149,67 @@ def _run_server(app):
 
 
 class ScaleTest(unittest.TestCase):
+    def test_offline_picker_compares_full_and_both_pages(self):
+        import runpy
+        script = SERVER.parent / 'scripts' / 'lab' / 'account-scale.py'
+        if not script.is_file():
+            self.skipTest('The private lab is absent from this export')
+        previous = sys.path[:]
+        try:
+            lab = runpy.run_path(str(script))
+            result = lab['sample'](2, 4)
+            memory = lab['footprint'](40)
+            self.assertGreaterEqual(memory['peak_bytes'], memory['live_bytes'])
+            self.assertGreater(memory['live_bytes'], memory['retained_bytes'])
+        finally:
+            sys.path[:] = previous
+        for key in ('before', 'after', 'first_page', 'machine_page'):
+            self.assertGreater(result[key]['peak_bytes'], 0)
+
+    def test_offline_search_checks_common_rare_and_empty_pages(self):
+        import subprocess
+        script = SERVER.parent / 'scripts' / 'lab' / 'search-scale.py'
+        if not script.is_file() or not (SERVER.parent / 'agent' / 'sb.py').is_file():
+            self.skipTest('The search lab needs the helper source')
+        code = ("import runpy, sys, tempfile\n"
+                "with tempfile.TemporaryDirectory() as home:\n"
+                "    runpy.run_path(sys.argv[1])['measure'](home, 41)")
+        output = subprocess.check_output([sys.executable, '-B', '-c', code, str(script)], text=True, timeout=30)
+        rows = [json.loads(line) for line in output.splitlines()]
+        self.assertEqual([(r['query'], r['run']) for r in rows],
+                         [(q, n) for q in ('common', 'rare', 'absent') for n in (1, 2)])
+
+    def test_picker_pages_and_legacy_lists_at_fixed_fleet_and_chat_counts(self):
+        # Vary one dimension at a time. Time separately from allocation tracing.
+        for computers, chats in ((3, 30), (3, 10000), (1000, 10000)):
+            with tempfile.TemporaryDirectory(prefix='sb-picker-') as folder:
+                app = _setup_app(computers, chats, Path(folder))
+                srv, port = _run_server(app)
+                try:
+                    for endpoint in ('accounts', 'machines'):
+                        for paged in (False, True):
+                            path = '/api/' + endpoint + ('?limit=50' if paged else '')
+                            status, wall, cpu, wire, _, result = _http_get(port, path)
+                            self.assertEqual(status, 200)
+                            key = 'rows' if paged and endpoint == 'accounts' else 'machines'
+                            self.assertEqual(len(result[key]), min(50, computers) if paged else computers)
+                            tracemalloc.start()
+                            try:
+                                _http_get(port, path)
+                                _, peak = tracemalloc.get_traced_memory()
+                            finally:
+                                tracemalloc.stop()
+                            print(f'{computers=} {chats=} {path} {wall=} {cpu=} {wire=} {peak=}', flush=True)
+                            if paged:
+                                self.assertLess(wall, TARGET_S, path)
+                                self.assertLess(cpu, BUDGETS[30][0], path)
+                                self.assertLess(wire, BUDGETS[30][1] * 1024, path)
+                                self.assertLess(peak, BUDGETS[30][2] * 1024**2, path)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
+
     def test_scale_tiers_and_1000_computers_10000_chats_under_one_second(self):
         try:
             report = []
@@ -163,6 +224,13 @@ class ScaleTest(unittest.TestCase):
                     st_s, w_search, c_search, wire_s, raw_s, search_json = _http_get(port, '/api/browse?q=payment&limit=50')
                     st_c, w_chats, c_chats, wire_c, raw_c, chats_json = _http_get(port, '/api/chats?q=payment')
                     st_m, w_machines, c_machines, wire_m, _, machines_json = _http_get(port, '/api/machines')
+                    st_a, w_accounts, c_accounts, wire_a, _, accounts = _http_get(port, '/api/accounts')
+                    tracemalloc.start()
+                    try:
+                        _http_get(port, '/api/accounts')
+                        _, accounts_peak = tracemalloc.get_traced_memory()
+                    finally:
+                        tracemalloc.stop()
                     tracemalloc.start()  # after the clock: following every allocation makes the same request twice as slow
                     for path in ('/api/machines', '/api/sessions', '/api/browse?limit=50', '/api/browse?q=payment&limit=50', '/api/chats?q=payment'):
                         _http_get(port, path)
@@ -173,6 +241,10 @@ class ScaleTest(unittest.TestCase):
                     srv.server_close()
 
                 self.assertEqual((st_b, st_l, st_s, st_c), (200, 200, 200, 200))
+                self.assertEqual(st_a, 200)
+                self.assertEqual(len(accounts['machines']), n_mach)
+                self.assertEqual(len(accounts['accounts']), 1)
+                self.assertTrue(all('sessions' not in m for m in app.fleet.account_snapshot()))
                 self.assertEqual(st_m, 200)
                 self.assertEqual(len(machines_json['machines']), n_mach)
                 self.assertEqual(len(board_json['machines']), n_mach)
@@ -182,6 +254,7 @@ class ScaleTest(unittest.TestCase):
 
                 cpu, kib, mib = BUDGETS[n_chats]
                 for endpoint, wall, used, wire in (
+                        ('accounts', w_accounts, c_accounts, wire_a),
                         ('machines', w_machines, c_machines, wire_m),
                         ('board', w_board, c_board, wire_b), ('list', w_list, c_list, wire_l),
                         ('search', w_search, c_search, wire_s), ('chats_q', w_chats, c_chats, wire_c)):
@@ -210,6 +283,9 @@ class ScaleTest(unittest.TestCase):
                     'peak_mb': round(peak_mem / (1024.0 * 1024.0), 1),
                 }
                 row.update(machines_s=w_machines, machines_cpu_s=c_machines, machines_bytes=wire_m)
+                row.update(accounts_s=w_accounts, accounts_cpu_s=c_accounts, accounts_bytes=wire_a,
+                           accounts_peak_bytes=accounts_peak)
+                self.assertLess(accounts_peak, mib * 1024**2)
                 report.append(row)
                 print(
                     f"scale {n_mach:4d}m/{n_chats:5d}c: "
