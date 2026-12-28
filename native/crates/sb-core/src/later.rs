@@ -28,6 +28,8 @@ pub struct Item {
     pub folder: Option<String>,
     #[serde(default, deserialize_with = "lenient_opt")]
     pub agent: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub account: Option<String>,
     /// What it waits for, in the server's words.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub waiting: Option<String>,
@@ -161,7 +163,7 @@ impl Item {
             ),
             "failed" => of(&self.error, "Couldn't start the chat. Check the task details and retry."),
             "started" if self.chat.is_some() => "Chat resumed.".into(),
-            "started" => "Started.".into(),
+            "started" => of(&self.waiting, "Started."),
             "cancelled" => "Cancelled.".into(),
             _ => of(&self.waiting, ""),
         }
@@ -553,6 +555,8 @@ mod tests {
         assert_eq!(l.len(), 1);
         assert!(l[0].can("cancel") && !l[0].can("retry"));
         assert_eq!(l[0].says(), "Waiting to start.");
+        let started = items(serde_json::json!([{"id":"a","state":"started","waiting":"Reached the plan limit."}]));
+        assert_eq!(started[0].says(), "Reached the plan limit.");
     }
 
     #[test]

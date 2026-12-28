@@ -21,6 +21,7 @@ serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
 log.workspace = true
+regex = "1"
 alacritty_terminal.workspace = true
 smol.workspace = true
 # Local terminal tabs (a shell on this computer); the same version the hub uses.

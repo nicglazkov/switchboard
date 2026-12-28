@@ -362,23 +362,17 @@ fn board_request(proposal: Option<&str>, words: &str, choices: &[(String, String
     if choices.iter().any(|(_, say)| say == words) {
         return original.to_owned();
     }
+    if board_status(&board_request_phrase(words)) {
+        return original.to_owned();
+    }
     let phrase = normalized(words);
     match phrase.strip_prefix("please ").unwrap_or(&phrase) {
-        "what is running"
-        | "what's running"
-        | "who is running"
-        | "who's running"
-        | "which chats are running"
-        | "what is working"
-        | "what's working"
-        | "who is working"
-        | "who's working"
-        | "which chats are busy"
-        | "which chats are working"
-        | "what did it say"
+        "what did it say"
         | "what did they say"
         | "say that again"
         | "repeat that"
+        | "read that again"
+        | "repeat the last part"
         | "yes"
         | "sure"
         | "okay"
@@ -553,9 +547,27 @@ fn board_phrase(text: &str) -> String {
 }
 
 fn local_board_reply<'a>(text: &str, last: &'a str) -> Option<&'a str> {
-    match board_phrase(text).as_str() {
-        "never mind" | "nevermind" | "forget it" | "forget that" => Some("Nothing new sent."),
-        "what did it say" | "what did they say" | "say that again" | "repeat that" => {
+    match board_request_phrase(text).as_str() {
+        "allow" | "allow once" | "deny" | "allow it" | "allow it once" | "deny it" | "approve it" | "approve once" => {
+            Some("Tap to answer in the chat.")
+        }
+        "never mind"
+        | "nevermind"
+        | "skip it"
+        | "forget it"
+        | "forget that"
+        | "i changed my mind"
+        | "scratch that"
+        | "no, forget it"
+        | "actually, never mind"
+        | "no, thanks"
+        | "no thanks" => Some("Nothing new sent."),
+        "what did it say"
+        | "what did they say"
+        | "say that again"
+        | "repeat that"
+        | "read that again"
+        | "repeat the last part" => {
             Some(if last.is_empty() { "I haven’t read a reply in this chat yet." } else { last })
         }
         _ => None,
@@ -565,7 +577,11 @@ fn local_board_reply<'a>(text: &str, last: &'a str) -> Option<&'a str> {
 #[test]
 fn board_controls_do_not_become_messages_after_opening_a_chat() {
     assert_eq!(local_board_reply("What did it say?", "Done."), Some("Done."));
+    assert_eq!(local_board_reply("Read that again", "Done."), Some("Done."));
+    assert_eq!(local_board_reply("Allow it once", ""), Some("Tap to answer in the chat."));
+    assert_eq!(local_board_reply("Skip it", ""), Some("Nothing new sent."));
     assert_ne!(local_board_reply("Repeat that", ""), Some("Done."));
+    assert!(local_board_reply("No, thanks.", "").is_some());
     assert!(local_board_reply("Never mind.", "").is_some());
     assert!(local_board_reply("Never mind the color, fix the layout.", "").is_none());
     assert!(local_board_reply("Say that again in Spanish", "").is_none());
@@ -576,54 +592,125 @@ fn board_controls_do_not_become_messages_after_opening_a_chat() {
     assert!(!board_command("Explain what is running."));
 }
 
+// Keep these expressions in step with TalkBoard in TalkAudio.swift.
+fn board_request_phrase(text: &str) -> String {
+    static LEAD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"^(?:(?:uh+|um+|er+|ah+|hmm*|so|well|hey|please|(?:could|would|can|will) you(?: please)?)\b[ ,…]*)+",
+        )
+        .unwrap()
+    });
+    LEAD.replace(&board_phrase(text), "").into_owned()
+}
+
+fn board_status(request: &str) -> bool {
+    static STATUS: std::sync::LazyLock<regex::RegexSet> = std::sync::LazyLock::new(|| {
+        regex::RegexSet::new([
+            r"^(?:what|who)(?: is|'s) (?:(?:still )?(?:working|running)|busy|active|going on(?: with my chats)?|happening)$",
+            r"^(?:which chats are (?:working|busy|running)|what are my chats doing|anything running)$",
+            r"^(?:(?:which|what|any) chats? (?:need|needs|are waiting for|waiting for) me|what needs (?:me|(?:my )?attention)|who needs me|what(?: is|'s) waiting|(?:which|what) computers are online)$",
+            r"^(?:who(?: is|'s) waiting (?:on|for) me|(?:is )?anything waiting (?:on|for) me|does anyone need me|(?:are there )?any questions|what needs an answer)$",
+            r"^(?:(?:(?:what|who)(?:'s| is| has| got)?|which chats(?: have| are)?|anything) (?:just )?(?:finished|done|completed)|did anything finish)$",
+        ])
+        .unwrap()
+    });
+    let query = request.strip_prefix("tell me ").unwrap_or(request);
+    STATUS.is_match(query.strip_suffix(" right now").unwrap_or(query))
+}
+
 fn board_command(text: &str) -> bool {
-    let literal = board_phrase(text);
-    let request = literal.strip_prefix("please ").unwrap_or(&literal);
-    if matches!(
-        request,
-        "what is running"
-            | "what's running"
-            | "who is running"
-            | "who's running"
-            | "which chats are running"
-            | "what is working"
-            | "what's working"
-            | "who is working"
-            | "who's working"
-            | "which chats are busy"
-            | "which chats are working"
-    ) || ["start a chat about ", "start a new chat about ", "start another chat about ", "start chat about "]
-        .iter()
-        .any(|prefix| request.starts_with(*prefix))
+    static COMMAND: std::sync::LazyLock<regex::RegexSet> = std::sync::LazyLock::new(|| {
+        regex::RegexSet::new([
+            r"^(?:open|talk to|switch to|take me to|let me talk to|tell|ask|answer|message|send to|stop|cancel)[ ,]+",
+            r"^(?:(?:start|create) (?:a new |a |another )?|new )(?:(?:claude code|claude|codex|copilot|opencode|antigravity) )?chat(?:$| (?:about|to|with|using|on|in|for) )",
+            r"^start (?:work )?(?:in|for|on) .+? (?:to|and) ",
+            r"^(?:go )?(?:check|look)(?: on| at)? (?:the )?(?:ci|c i|build|tests) (?:for|in|on) ",
+            r"^(?:read(?: me| out)?|what(?: was|'s)) (?:the )?(?:(?:last|latest) )?(?:question|request|reply|answer|message|response) (?:in|from|of|for) ",
+            r"^(?:(?:read(?: me)?|what was) .+'s (?:(?:last|latest) )?(?:answer|reply|message)|what did .+? (?:just )?(?:say|answer)|what is .+ asking)$",
+        ])
+        .unwrap()
+    });
+    let s = board_request_phrase(text);
+    if board_status(&s)
+        || matches!(s.as_str(), "go back" | "back to the board" | "stop talking" | "end voice")
+        || (s.starts_with("tell me what ") && s.ends_with(" said"))
     {
         return true;
     }
-    let s = normalized(text);
-    if ["tell me ", "tell us ", "ask me ", "ask us ", "answer me "].iter().any(|p| s.starts_with(*p)) {
-        return false;
-    }
-    matches!(
-        s.as_str(),
-        "go back"
-            | "back to the board"
-            | "stop talking"
-            | "end voice"
-            | "what needs me"
-            | "who needs me"
-            | "which chats need me"
-    ) || [
-        "open ",
-        "talk to ",
-        "switch to ",
-        "tell ",
-        "ask ",
-        "answer ",
-        "read the question in ",
-        "start work in ",
-        "go check on the ci for ",
+    if [
+        "tell me ",
+        "tell us ",
+        "ask me ",
+        "ask us ",
+        "answer me ",
+        "stop changing ",
+        "stop using ",
+        "stop trying ",
+        "stop editing ",
+        "stop adding ",
+        "stop sending ",
+        "stop writing ",
+        "stop the spinner ",
+        "stop showing ",
+        "stop calling ",
+        "switch to dark mode ",
+        "switch to light mode ",
+        "open the file ",
+        "open the folder ",
+        "open the link ",
+        "open the browser ",
+        "open the app ",
     ]
     .iter()
-    .any(|prefix| s.starts_with(*prefix))
+    .any(|prefix| s.starts_with(*prefix) || s == prefix.trim_end())
+    {
+        return false;
+    }
+    COMMAND.is_match(&s)
+}
+
+#[test]
+fn board_routes_spoken_requests_and_keeps_status_out_of_saved_words() {
+    for words in [
+        "Um, what’s going on?",
+        "What is still working?",
+        "Which chats have finished?",
+        "Can you tell me who needs me?",
+        "What’s still running right now?",
+        "What’s waiting?",
+        "Which computers are online?",
+        "What needs attention?",
+    ] {
+        assert!(board_command(words), "{words}");
+        assert_eq!(board_request(Some("Draft"), words, &[]), "Draft");
+    }
+    for words in [
+        "Could you stop Cedar?",
+        "Read Cedar’s last reply.",
+        "What did Cedar say?",
+        "Tell me what Cedar said",
+        "Start a Codex chat on Laptop to run tests.",
+        "Um, ask Cedar if it passed",
+        "Check the build for Atlas.",
+        "Start a new chat",
+        "New Codex chat",
+    ] {
+        assert!(board_command(words), "{words}");
+    }
+    for words in [
+        "Please tell me how to stop it",
+        "Can you explain what finished?",
+        "Start a chat application",
+        "Stop changing the tests",
+        "Please stop using tabs",
+        "Open the file",
+        "Stop editing the tests",
+        "Stop the spinner when it fails",
+        "Switch to dark mode",
+        "Stop showing that alert",
+    ] {
+        assert!(!board_command(words), "{words}");
+    }
 }
 
 #[test]

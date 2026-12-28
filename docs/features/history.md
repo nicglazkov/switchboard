@@ -13,6 +13,10 @@ go back to it.
 ![History: every chat from every computer, with the selected chat's details on the right](../screenshots/history-light.png){ .shot }
 ![History: every chat from every computer, with the selected chat's details on the right](../screenshots/history-dark.png){ .shot }
 
+## Shortcuts in iPhone Search
+
+Search for **Usage**, **Projects** or **Computers** to open that page. When the current chat has a known folder, search for **current folder** to open it in Files.
+
 ## How it works
 
 Each computer keeps its own chats. The home computer, the one of your computers that runs Switchboard itself,

@@ -365,8 +365,7 @@ impl SaidView {
         let who = if h.yours() { "You" } else { chat.agent_name() };
         let hover = t.hover;
         let (c2, h2) = (chat.clone(), h.clone());
-        div()
-            .id(SharedString::from(format!("said-{key}-{}", h.o)))
+        ui::focusable(div().id(SharedString::from(format!("said-{key}-{}", h.o))), t)
             .debug_selector(move || format!("said-hit-{n}"))
             .role(Role::Button)
             .aria_label(format!("{who}: {text}"))

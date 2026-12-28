@@ -62,7 +62,7 @@ impl Render for DetachedView {
             .bg(t.panel)
             .text_color(t.ink)
             .font_family(UI)
-            .text_size(px(13.))
+            .text_size(ui::font(13.))
             .child(body);
         // Its own caption on Windows (no title bar from the system there), a frame where Linux draws none.
         crate::frame::framed(window, &t, "Details", body)
@@ -106,6 +106,7 @@ impl BoardView {
 
     /// What the popped-out window paints: the selected chat in full, or a short note when nothing is selected.
     pub fn detached_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        window.set_rem_size(px(16. * ui::text_scale(self.app.read(cx).settings.ui_text_scale)));
         self.request_inputs(self.sel.clone().as_deref(), window, cx);
         self.ask_inputs(self.sel.clone(), window, cx);
         let t = Theme::get(cx);
@@ -135,7 +136,7 @@ impl BoardView {
                 .child(ui::icon("inspector", 22., t.faint))
                 .child(
                     div()
-                        .text_size(px(13.))
+                        .text_size(ui::font(13.))
                         .text_color(t.dim)
                         .line_height(relative(1.5))
                         .child("Click a chat on the board to see it here."),

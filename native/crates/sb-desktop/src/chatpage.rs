@@ -1333,7 +1333,7 @@ impl ChatPage {
             .child(
                 ui::line(format!("{} on {}", self.whose(cx).name(), self.label(cx)))
                     .flex_1()
-                    .text_size(px(13.))
+                    .text_size(ui::font(13.))
                     .text_color(t.dim),
             )
             .child(
@@ -1349,7 +1349,7 @@ impl ChatPage {
                     })),
             )
             .when(!tight || ink == t.need || word == "Offline", |d| {
-                d.child(div().flex_none().text_size(px(12.5)).text_color(ink).child(word))
+                d.child(div().flex_none().text_size(ui::font(12.5)).text_color(ink).child(word))
             })
             .when((work || ask) && !(self.terminal.is_some() && ask), |d| {
                 let interrupt = self.session(cx).and_then(|s| self.app.read(cx).snap.agent_has(s, "interrupt"));
@@ -1424,7 +1424,7 @@ impl ChatPage {
                 .py(px(8.))
                 .rounded(px(ui::R_CARD))
                 .bg(t.sel)
-                .text_size(px(13.5))
+                .text_size(ui::font(13.5))
                 .line_height(relative(1.5))
                 .text_color(t.ink),
         )
@@ -1454,7 +1454,7 @@ impl ChatPage {
             .items_center()
             .gap(px(8.))
             .rounded(px(ui::R_ITEM))
-            .text_size(px(12.5))
+            .text_size(ui::font(12.5))
             .text_color(t.dim)
             .child(
                 div()
@@ -1473,7 +1473,7 @@ impl ChatPage {
                     div()
                         .flex_none()
                         .font_family(crate::theme::NUM)
-                        .text_size(px(11.5))
+                        .text_size(ui::font(11.5))
                         .text_color(t.warm)
                         .child(format!("+{a}")),
                 )
@@ -1483,7 +1483,7 @@ impl ChatPage {
                     div()
                         .flex_none()
                         .font_family(crate::theme::NUM)
-                        .text_size(px(11.5))
+                        .text_size(ui::font(11.5))
                         .text_color(t.bad)
                         .child(format!("-{c}")),
                 )
@@ -1557,7 +1557,13 @@ impl ChatPage {
             .items_start()
             .gap(px(10.))
             .child(
-                div().min_w_0().child(text).w_full().text_size(px(13.)).line_height(relative(1.5)).text_color(t.ink2),
+                div()
+                    .min_w_0()
+                    .child(text)
+                    .w_full()
+                    .text_size(ui::font(13.))
+                    .line_height(relative(1.5))
+                    .text_color(t.ink2),
             )
             .when(signed_out && held, |d| d.child(small(t, format!("Sign in to {} on that computer.", who.name()))))
             .when(signed_out && can && !held, |d| {
@@ -1696,11 +1702,13 @@ impl ChatPage {
                     let el = SharedString::from(format!("chat-{}-{}", c.key(), r.id));
                     let b = if c == Choice::Allow { ui::primary_btn(t, el, 32.) } else { ui::line_btn(t, el, 32.) };
                     row = row.child(
-                        b.role(gpui::Role::Button).aria_label(c.label()).text_size(px(13.)).child(c.label()).on_click(
-                            cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                        b.role(gpui::Role::Button)
+                            .aria_label(c.label())
+                            .text_size(ui::font(13.))
+                            .child(c.label())
+                            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                                 this.click_answer(id.clone(), c, Some(ev), cx)
-                            }),
-                        ),
+                            })),
                     );
                 }
                 if buttons.is_empty() {
@@ -1730,7 +1738,7 @@ impl ChatPage {
             .gap(px(10.))
             .child(
                 ui::wrap(title.clone())
-                    .text_size(px(13.5))
+                    .text_size(ui::font(13.5))
                     .line_height(relative(1.4))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.ink),
@@ -1843,7 +1851,7 @@ impl ChatPage {
                                     .min_w_0()
                                     .child(self.marked(t, part, text))
                                     .flex_1()
-                                    .text_size(px(13.5))
+                                    .text_size(ui::font(13.5))
                                     .line_height(relative(1.55))
                                     .text_color(t.ink),
                             )
@@ -1862,7 +1870,7 @@ impl ChatPage {
                 Row::Thought(text) => col.child(
                     div()
                         .min_w_0()
-                        .text_size(px(12.5))
+                        .text_size(ui::font(12.5))
                         .line_height(relative(1.45))
                         .text_color(t.dim)
                         .italic()
@@ -1885,7 +1893,7 @@ impl ChatPage {
                                         .py(px(2.))
                                         .rounded(px(999.))
                                         .bg(t.panel2)
-                                        .text_size(px(11.5))
+                                        .text_size(ui::font(11.5))
                                         .text_color(t.dim)
                                         .child(self.marked(t, part, text)),
                                 )
@@ -2265,7 +2273,7 @@ impl ChatPage {
                                 .border_1()
                                 .border_color(if focused { t.accent } else { t.line2 })
                                 .bg(if t.dark { t.bg2 } else { t.panel })
-                                .text_size(px(13.5))
+                                .text_size(ui::font(13.5))
                                 .line_height(relative(1.45))
                                 .text_color(t.ink)
                                 .child(gpui_base::Textarea::new(input)),
@@ -2287,7 +2295,7 @@ impl ChatPage {
 }
 
 fn small(t: &Theme, text: impl Into<SharedString>) -> Div {
-    ui::wrap(text).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.dim)
+    ui::wrap(text).text_size(ui::font(12.5)).line_height(relative(1.45)).text_color(t.dim)
 }
 
 fn needs_terminal(text: &str) -> bool {
@@ -2367,7 +2375,7 @@ fn code(t: &Theme) -> Div {
         .flex_col()
         .gap(px(6.))
         .font_family(NUM)
-        .text_size(px(12.))
+        .text_size(ui::font(12.))
         .line_height(relative(1.5))
         .text_color(t.ink2)
 }
@@ -2462,6 +2470,9 @@ impl Render for ChatPage {
         .size_full();
         div()
             .id("chat-page")
+            .key_context("ChatPage")
+            .on_action(|_: &crate::view::FocusNext, window, cx| window.focus_next(cx))
+            .on_action(|_: &crate::view::FocusPrev, window, cx| window.focus_prev(cx))
             .on_drop(cx.listener(|p, paths: &gpui::ExternalPaths, _, cx| {
                 cx.stop_propagation();
                 p.attach(paths.paths().to_vec(), cx);

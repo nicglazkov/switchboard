@@ -194,9 +194,23 @@ impl BoardView {
         let id = ac::usage_key(source);
         let is_acp = a.agent.is_acp();
         let mut lines = div().flex_1().min_w_0().flex().flex_col().gap(px(4.)).text_size(px(12.)).text_color(t.ink2);
-        let ref_now = c.app.snap.server_now.unwrap_or(now);
+        let ref_now = forecast_now(&c.app.snap, now);
         for f in c.app.snap.forecasts.iter().filter(|f| f.applies(&source.id, source.agent.key(), false, ref_now)) {
-            lines = lines.child(ui::wrap(format!("{}, {}", source.agent.name(), forecast_line(f))));
+            let period = forecast_period(f);
+            let key = SharedString::from(format!("pace-{i}-{}-{}", f.window, f.group));
+            lines = lines.child(
+                div()
+                    .id(key)
+                    .role(Role::Button)
+                    .cursor_pointer()
+                    .aria_label(format!("{} {}. {}", source.name, forecast_line(f), period))
+                    .child(ui::wrap(format!("{}, {}", source.agent.name(), forecast_line(f))))
+                    .child(ui::wrap("How is this estimated?").text_color(t.accent))
+                    .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.app.update(cx, |app, cx| app.toast(period.clone(), None, false, cx));
+                    })),
+            );
         }
         let mut heading = div()
             .flex()
@@ -394,12 +408,35 @@ pub(crate) fn kind_title(k: WinKind) -> &'static str {
     }
 }
 
-pub(crate) fn forecast_line(f: &sb_core::api::Forecast) -> String {
-    let date = |at: f64| {
-        chrono::DateTime::from_timestamp(at as i64, 0)
-            .map(|v| v.with_timezone(&chrono::Local).format("%a %b %d %H:%M %Z").to_string())
-            .unwrap_or_default()
+pub(crate) fn forecast_now(snap: &sb_core::model::Snapshot, now: f64) -> f64 {
+    snap.server_now.map(|at| at + (now - snap.fetched_at).max(0.)).unwrap_or(now)
+}
+
+pub(crate) fn local_date(at: f64) -> String {
+    chrono::DateTime::from_timestamp(at as i64, 0)
+        .map(|v| v.with_timezone(&chrono::Local).format("%a %b %d %Y %H:%M:%S %:z").to_string())
+        .unwrap_or_default()
+}
+
+pub(crate) fn forecast_period(f: &sb_core::api::Forecast) -> String {
+    format!("Based on usage from {} to {}.", local_date(f.first), local_date(f.last))
+}
+
+pub(crate) fn reset_start(account: &Account, kind: &str, now: f64) -> Option<f64> {
+    if account.metered || account.agent.is_acp() {
+        return None;
+    }
+    let window = match kind {
+        "five" => WinKind::Five,
+        "week" => WinKind::Week,
+        _ => return None,
     };
+    let at = account.windows.iter().find(|w| w.kind == window && w.group.is_none() && !w.absent)?.reset?;
+    (at > now && at.is_finite()).then_some(at + 60.)
+}
+
+pub(crate) fn forecast_line(f: &sb_core::api::Forecast) -> String {
+    let date = local_date;
     let window = if f.window == "five" { "5-hour" } else { "Weekly" };
     let pace = if f.reached {
         "Limit reached".into()
@@ -408,4 +445,24 @@ pub(crate) fn forecast_line(f: &sb_core::api::Forecast) -> String {
     };
     let prefix = if f.group.is_empty() { String::new() } else { format!("{}, ", f.group) };
     format!("{prefix}{window}, {pace}, resets {}", date(f.reset))
+}
+
+#[test]
+fn forecast_uses_the_server_instants_for_the_window_and_explanation() {
+    let mut f = sb_core::api::Forecast {
+        first: 1_800_000_000.,
+        last: 1_800_007_200.,
+        at: 1_800_014_400.,
+        reset: 1_800_018_000.,
+        window: "five".into(),
+        ..Default::default()
+    };
+    for at in [f.first, f.last] {
+        assert!(forecast_period(&f).contains(&local_date(at)));
+    }
+    for at in [f.at, f.reset] {
+        assert!(forecast_line(&f).contains(&local_date(at)));
+    }
+    f.reached = true;
+    assert!(forecast_line(&f).contains("Limit reached"));
 }

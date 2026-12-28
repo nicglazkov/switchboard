@@ -30,11 +30,21 @@ function Test-BuildFolder([string]$path, [string]$homeDir) {
     if ($full.Substring($h.Length) -notmatch '^(src[\\/]|switchboard-|sb-)[A-Za-z0-9._][A-Za-z0-9._\\/-]*$') {
         return "$path is not src\<name>, switchboard-<name> or sb-<name>"
     }
+    for ($parent = [IO.Path]::GetDirectoryName($full); $parent -and $parent.Length -ge $h.Length; $parent = [IO.Path]::GetDirectoryName($parent)) {
+        if ((Test-Path -LiteralPath $parent) -and ((Get-Item -LiteralPath $parent -Force -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            return "$path uses a linked folder"
+        }
+    }
     if (-not (Test-Path -LiteralPath $full)) { return }
     $item = Get-Item -LiteralPath $full -Force
     if (-not $item.PSIsContainer) { return "$path is a file" }
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return "$path is a link to another folder" }
-    if (Test-Path -LiteralPath (Join-Path $full $mark) -PathType Leaf) { return }
+    if (Test-Path -LiteralPath (Join-Path $full $mark) -PathType Leaf) {
+        if ((Get-Item -LiteralPath (Join-Path $full $mark) -Force -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            return "$path has a linked marker"
+        }
+        return
+    }
     if (@(Get-ChildItem -LiteralPath $full -Force -ErrorAction Stop).Count) {
         return "$path has files in it and no $mark file, so this script may not have made it. If it is an old build folder with nothing else in it, make an empty file with that name there first"
     }

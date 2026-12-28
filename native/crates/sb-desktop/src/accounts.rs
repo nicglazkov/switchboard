@@ -1990,8 +1990,7 @@ impl AccountsView {
                     let c = au::color(Color::Named(i), t);
                     let ink = t.ink;
                     sw = sw.child(
-                        div()
-                            .id(SharedString::from(format!("add-color-{i}")))
+                        ui::focusable(div().id(SharedString::from(format!("add-color-{i}"))), t)
                             .role(gpui::Role::RadioButton)
                             .aria_label(*label)
                             .aria_selected(on)
@@ -2350,8 +2349,7 @@ impl AccountsView {
             _ => remove_line(&own, everywhere),
         };
         let machines = self.removes(a, delete, cx);
-        let check = div()
-            .id("rm-delete")
+        let check = ui::focusable(div().id("rm-delete"), t)
             .role(gpui::Role::CheckBox)
             .aria_label("Also delete the account folder")
             .aria_toggled(if delete { gpui::Toggled::True } else { gpui::Toggled::False })

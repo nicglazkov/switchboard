@@ -49,6 +49,10 @@ for bin in switchboard-node-linux switchboard-hub-linux; do
   scp -q "$H:$REMOTE/dist/$bin" "dist/$bin$suffix"
   chmod +x "dist/$bin$suffix"
 done
-rsync -a "$H:$REMOTE/dist/symbols/" dist/symbols/
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+build=$(cat "dist/$base.build")
+[[ "$version" =~ ^[0-9][0-9.]+$ && "$build" =~ ^[0-9]+$ ]] || exit 2
+mkdir -p dist/symbols
+rsync -a "$H:$REMOTE/dist/symbols/$version-$build" dist/symbols/
 chmod +x "dist/$base"
 ls -l "dist/$base" "dist/$base.tar.gz" "dist/$base.deb"

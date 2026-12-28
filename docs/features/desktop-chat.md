@@ -32,11 +32,15 @@ If a speech engine is missing, type in the chat. On iPhone, tap **Talk** in Chat
 
 Turn on **Keep alerts on when I close the window** in **Settings > Notifications**. Closing the window now minimizes the app. Quit ends background alerts. The Mac menu bar or system tray can show how many chats need you. Click the count to open a waiting chat. Click again to go to the next one. If the chat runs in another terminal, the board shows its details. Only the count goes to the status item. Linux needs an AppIndicator library and desktop support.
 
+If a chat link leaves out the computer, Switchboard checks for one matching chat. When the list is incomplete or more than one chat matches, the board opens instead.
+
 ## Seasons and reading
 
 In **Settings > Appearance**, choose a fixed season or **Automatic**. Automatic uses the date and your choice of hemisphere. It never needs your location. The colors change in light and dark mode. The 3D harbor can show snow, blossoms or autumn light. Turn seasons off to restore the usual colors.
 
 Use **Text size** for the interface and **Terminal > Text size** for terminal letters. Turn on reduced motion in the operating system to limit animation. Screen readers can use the names and roles on controls such as the scheduled work button, account switch and text size choices. A label on a button does not describe every part of the harbor. Use the board for chat details.
+
+In a separate terminal window, use **Ctrl+F6** to move between areas. Put the cursor in the terminal before pasting. When a button has focus, paste stays out of the terminal.
 
 ## Local terminal input
 

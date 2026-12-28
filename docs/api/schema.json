@@ -656,7 +656,8 @@
       "query": {
         "machine": "str",
         "sid": "str",
-        "compare": "int"
+        "compare": "int",
+        "include_local": "int"
       }
     },
     "GET /api/projects": {

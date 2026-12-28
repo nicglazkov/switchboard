@@ -698,7 +698,15 @@ class SharedFiles:
     @staticmethod
     def _project_version(group, note):
         # Only the reviewed contents are forgotten across copies, never a later edit.
+        return _sha256(json.dumps([group, note['name'], note.get('text')]))
+
+    @staticmethod
+    def _legacy_version(group, note):
         return _sha256(json.dumps([group, note.get('agent'), note['name'], note.get('text')]))
+
+    @staticmethod
+    def _source_version(note):
+        return _sha256(json.dumps(['source', note['machine'], note.get('agent'), note['name'], note.get('text')]))
 
     def project_notes(self, query, *, annotate=True, pairs=None):
         """GET /api/project_notes (#223): read-only notes kept by other computers' agents for the same project."""
@@ -710,14 +718,17 @@ class SharedFiles:
         exclude = (one('exclude') or machine or '').strip()
         if machine and sid:
             try:
-                _, s = self.app._session(machine, sid, look=False)
+                computer, s = self.app._session(machine, sid, look=False)
             except Exception:
-                s = None
-            if isinstance(s, dict):
-                folder = str(s.get('folder') or '').strip() or folder
-                project = str(s.get('project') or '').strip()
-                if not project and folder:
-                    project = folder.rstrip('/\\').replace('\\', '/').rsplit('/', 1)[-1]
+                computer, s = None, None
+            # A quiet chat ("stale" only means that), a slow computer or one agent's list that failed says nothing
+            # against this chat's own folder.
+            if not isinstance(s, dict) or not isinstance(computer, dict) or not computer.get('online'):
+                raise self.HttpError(409, 'Could not check the project for this chat.')
+            folder = str(s.get('folder') or '').strip()
+            project = str(s.get('project') or '').strip()
+            if not project and folder:
+                project = folder.rstrip('/\\').replace('\\', '/').rsplit('/', 1)[-1]
         if not project and folder:
             project = folder.rstrip('/\\').replace('\\', '/').rsplit('/', 1)[-1]
         if not project:
@@ -738,6 +749,8 @@ class SharedFiles:
             if n == exclude and not (n == machine and one('compare') == '1'):
                 continue
             label = m.get('label') or n
+            if scan_secret(label):
+                label = 'Computer'
             if not m.get('online'):
                 offline.append({'machine': n, 'label': label, 'reason': 'Offline'})
                 continue
@@ -768,6 +781,9 @@ class SharedFiles:
                     if not refused and (text is None or not all(isinstance(row.get(k), str) and row[k].strip()
                                                                for k in ('agent', 'name'))):
                         return n, label, [], 'Could not check the notes on this computer.'
+                    if any(scan_secret(row.get(k)) for k in ('title', 'name', 'agent', 'agent_label', 'refused')):
+                        row = {}
+                        refused = 'This note may contain a secret.'
                     if text is not None and not refused:
                         refused = scan_secret(text)
                     if refused:
@@ -786,7 +802,8 @@ class SharedFiles:
                     })
                 return n, label, out, None
             except Exception as e:
-                return n, label, [], str(e)[:200]
+                reason = 'unknown verb' if 'unknown verb' in str(e).lower() else 'Could not check notes on this computer.'
+                return n, label, [], reason
 
         if targets:
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(targets))) as ex:
@@ -821,13 +838,16 @@ class SharedFiles:
                     old_id = _sha256(json.dumps([legacy, *parts]))
                     if old_id in removed or saved.get(old_id, {}).get('scope') == 'user':
                         removed.add(note['note_id'])
-        notes = [n for n in notes if n.get('note_id') not in saved and n.get('note_id') not in removed
-                 and self._project_version(scope_key, n) not in removed]
+        user_versions = {self._source_version(n) for n in saved.values() if n['scope'] == 'user'}
+        notes = [n for n in notes if self._source_version(n) not in user_versions
+                 and n.get('note_id') not in saved and n.get('note_id') not in removed
+                 and self._project_version(scope_key, n) not in removed
+                 and self._legacy_version(scope_key, n) not in removed and self._source_version(n) not in removed]
         local = []
         if compare:
             local = [n for n in notes if n['machine'] == machine]
             notes = [n for n in notes if n['machine'] != machine]
-            by_name = {(n['agent'], n['name']): n for n in local}
+            by_name = {} if one('include_local') == '1' else {(n['agent'], n['name']): n for n in local}
             for note in notes:
                 own = by_name.get((note['agent'], note['name']))
                 if own and own['text'] is not None and note['text'] is not None:
@@ -839,7 +859,12 @@ class SharedFiles:
                 continue
             if entry['scope'] != 'user' and entry['group'] != scope_key:
                 continue
-            notes.append(dict(entry, note_id=identity))
+            if any(scan_secret(entry.get(k)) for k in ('name', 'agent', 'agent_label', 'title', 'text', 'label')):
+                notes.append(dict(machine=entry['machine'], label='Computer', agent='unknown', agent_label='Agent',
+                                  title='Hidden note', name='Note', text=None, truncated=False,
+                                  refused='This note may contain a secret.', scope=entry['scope'], note_id=identity))
+            else:
+                notes.append(dict(entry, note_id=identity))
         if compare:
             # One comparison per distinct text, including local and saved versions.
             # Only a project copy may be replaced by a project choice.
@@ -848,21 +873,28 @@ class SharedFiles:
                 if (n.get('scope') not in (None, 'project') or n.get('truncated')
                         or not all(isinstance(n.get(k), str) and n[k] for k in ('agent', 'text', 'note_id'))):
                     continue
-                group_notes = choices.setdefault((n.get('agent'), n['name']), {})
+                group_notes = choices.setdefault(n['name'], {})
                 if n.get('scope') or n['text'] not in group_notes:
                     group_notes[n['text']] = n
             for group_notes in choices.values():
                 if len(group_notes) < 2:
                     continue
                 first, *others = group_notes.values()
-                if first in local:
+                if first in local and one('include_local') != '1':
                     continue
-                first['conflicts'] = [dict(note_id=n['note_id'], text=n['text'], label=n['label'], saved=bool(n.get('scope')))
-                                      for n in others]
+                first['conflicts'] = []
+                for n in others:
+                    label = n['label']
+                    if n['agent'] != first['agent']:
+                        label += ', ' + str(n.get('agent_label') or n['agent'])
+                    first['conflicts'].append(dict(note_id=n['note_id'], text=n['text'], label=label,
+                                                   saved=bool(n.get('scope'))))
                 if pairs is not None:
                     for n in others:
                         pairs[first['note_id'], n['note_id']] = first, n
                         pairs[n['note_id'], first['note_id']] = n, first
+            if one('include_local') == '1':
+                notes.extend(local)
         # A changed source and its reviewed copy remain independently selectable.
         versions = {}
         for n in notes:
@@ -891,11 +923,11 @@ class SharedFiles:
             query = {k: [body[k]] for k in ('machine', 'sid', 'folder', 'project') if isinstance(body.get(k), str)}
             if action == 'choose':
                 pairs = {}
-                current = self.project_notes(dict(query, compare=['1']), annotate=False, pairs=pairs)
+                current = self.project_notes(dict(query, compare=['1'], include_local=['1']), annotate=False, pairs=pairs)
                 other = body.get('other_id')
                 match, loser = pairs.get((identity, other), (None, None)) if isinstance(other, str) else (None, None)
             else:
-                current = self.project_notes(query, annotate=False)
+                current = self.project_notes(dict(query, compare=['1'], include_local=['1']), annotate=False)
                 match = next((n for n in current['notes'] if n.get('note_id') == identity and not n.get('scope')), None)
             if not match:
                 raise self.HttpError(409, 'The note changed or is offline. Review it again.')
@@ -929,7 +961,13 @@ class SharedFiles:
                 if action == 'remove' and forgotten['scope'] == 'project':
                     forget_version(forgotten['group'], forgotten)
                 removed.add(identity)
+                if forgotten['scope'] == 'user':
+                    removed.add(self._source_version(forgotten))
                 if action == 'remove_source':
+                    for copy in [forgotten] + [n for n in saved.values() if n['machine'] == source]:
+                        removed.add(self._source_version(copy))
+                        if copy['scope'] == 'project':
+                            removed.add(self._project_version(copy['group'], copy))
                     removed.update(k for k, n in saved.items() if n['machine'] == source)
                     saved = {k: n for k, n in saved.items() if n['machine'] != source}
             else:

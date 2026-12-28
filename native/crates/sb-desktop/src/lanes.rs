@@ -222,8 +222,15 @@ impl BoardView {
                 .justify_center()
                 .gap(px(8.))
                 .child(ui::mark(&t, 28.))
-                .child(div().mt(px(6.)).text_size(px(16.)).font_weight(FontWeight::BOLD).text_color(t.ink).child(title))
-                .child(div().max_w(px(440.)).text_size(px(13.)).text_color(t.dim).text_center().child(sub))
+                .child(
+                    div()
+                        .mt(px(6.))
+                        .text_size(ui::font(16.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(t.ink)
+                        .child(title),
+                )
+                .child(div().max_w(px(440.)).text_size(ui::font(13.)).text_color(t.dim).text_center().child(sub))
                 .into_any_element();
         }
         let hidden = app.hidden_set();
@@ -268,7 +275,7 @@ impl BoardView {
                         .pt(px(28.))
                         .flex()
                         .justify_center()
-                        .text_size(px(13.))
+                        .text_size(ui::font(13.))
                         .text_color(t.dim)
                         .child("No chats yet. Press N to start your first chat."),
                 )
@@ -421,7 +428,7 @@ impl BoardView {
                     .child(text)
                     .flex_1()
                     .min_w_0()
-                    .text_size(px(14.))
+                    .text_size(ui::font(14.))
                     .line_height(relative(1.4))
                     .text_color(if note.is_some() { t.ink2 } else { t.faint }),
             )
@@ -429,7 +436,7 @@ impl BoardView {
                 ui::line_btn(&t, "note-act", 30.)
                     .flex_none()
                     .px(px(12.))
-                    .text_size(px(13.))
+                    .text_size(ui::font(13.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(label.to_string())
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -548,17 +555,19 @@ impl BoardView {
                 .child(
                     div()
                         .truncate()
-                        .text_size(px(14.5))
+                        .text_size(ui::font(14.5))
                         .line_height(relative(1.35))
                         .font_weight(FontWeight::BOLD)
                         .text_color(t.ink)
                         .child(plane.name.clone()),
                 )
-                .child(div().text_size(px(12.5)).text_color(t.faint).child(plural(plane.tally.n as usize, "chat")))
+                .child(
+                    div().text_size(ui::font(12.5)).text_color(t.faint).child(plural(plane.tally.n as usize, "chat")),
+                )
                 .when_some(where_line, |d, line| {
                     d.child(
                         ui::wrap(line)
-                            .text_size(px(12.))
+                            .text_size(ui::font(12.))
                             .line_height(relative(1.35))
                             .text_color(if plane.only_on.is_some() { t.dim } else { t.faint }),
                     )
@@ -569,7 +578,7 @@ impl BoardView {
                             .when_some(c.app.away_reason(), |d, why| d.opacity(ui::OFF).tooltip(ui::tip_text(why)))
                             .mt(px(4.))
                             .h(px(28.))
-                            .text_size(px(12.5))
+                            .text_size(ui::font(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("+ New chat")
                             .on_click(c.cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -584,7 +593,7 @@ impl BoardView {
                         ui::ghost(&t, SharedString::from(format!("prep-proj-{prep_pid}")), None, None)
                             .when_some(c.app.away_reason(), |d, why| d.opacity(ui::OFF).tooltip(ui::tip_text(why)))
                             .h(px(26.))
-                            .text_size(px(12.))
+                            .text_size(ui::font(12.))
                             .child("Prepare...")
                             .on_click(c.cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 if this.app.read(cx).away().is_none() {
@@ -670,7 +679,7 @@ impl BoardView {
                     .items_center()
                     .justify_between()
                     .gap(px(12.))
-                    .child(ui::wrap(msg).text_size(px(12.5)).text_color(t.cold))
+                    .child(ui::wrap(msg).text_size(ui::font(12.5)).text_color(t.cold))
                     .when(pending, |d| d.child("Saving choice…"))
                     .child(
                         div()
@@ -682,7 +691,7 @@ impl BoardView {
                             .child(
                                 ui::line_btn(&t, SharedString::from(format!("fo-moved-{fid1}")), 26.)
                                     .px(px(8.))
-                                    .text_size(px(12.))
+                                    .text_size(ui::font(12.))
                                     .child(format!("Keep {dst_label}"))
                                     .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         let id = fid1.clone();
@@ -694,7 +703,7 @@ impl BoardView {
                             .child(
                                 ui::line_btn(&t, SharedString::from(format!("fo-orig-{fid2}")), 26.)
                                     .px(px(8.))
-                                    .text_size(px(12.))
+                                    .text_size(ui::font(12.))
                                     .child(format!("Keep {orig_label}"))
                                     .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         let id = fid2.clone();
@@ -706,7 +715,7 @@ impl BoardView {
                             .child(
                                 ui::ghost(&t, SharedString::from(format!("fo-both-moved-{fid3}")), None, None)
                                     .h(px(26.))
-                                    .text_size(px(12.))
+                                    .text_size(ui::font(12.))
                                     .child(format!("Keep both ({dst_label} pushes)"))
                                     .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         let id = fid3.clone();
@@ -718,7 +727,7 @@ impl BoardView {
                             .child(
                                 ui::ghost(&t, SharedString::from(format!("fo-both-orig-{fid4}")), None, None)
                                     .h(px(26.))
-                                    .text_size(px(12.))
+                                    .text_size(ui::font(12.))
                                     .child(format!("Keep both ({orig_label} pushes)"))
                                     .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         let id = fid4.clone();
@@ -761,12 +770,12 @@ impl BoardView {
                     .gap(px(2.))
                     .child(
                         ui::wrap(format!("{} {}", away.line(), away.home_status(c.now)))
-                            .text_size(px(14.))
+                            .text_size(ui::font(14.))
                             .line_height(relative(1.4))
                             .text_color(t.ink2),
                     )
                     .children(under.into_iter().map(|line| {
-                        ui::wrap(line).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.faint)
+                        ui::wrap(line).text_size(ui::font(12.5)).line_height(relative(1.45)).text_color(t.faint)
                     })),
             )
             .children(self.view_switch(c))
@@ -781,7 +790,7 @@ impl BoardView {
             .flex()
             .items_center()
             .gap(px(8.))
-            .text_size(px(13.))
+            .text_size(ui::font(13.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(ink)
             .child(ui::lamp(&t, col.lamp(), 7.))
@@ -804,7 +813,7 @@ impl BoardView {
                 div()
                     .py(px(14.))
                     .px(px(6.))
-                    .text_size(px(13.))
+                    .text_size(ui::font(13.))
                     .text_color(t.faint)
                     .child(if let Some(why) = c.app.away().and_then(|a| a.missing_of(&lane.machine)) {
                         // (the home computer is away: why this one's chats are not among those showing)
@@ -840,7 +849,7 @@ impl BoardView {
                         .gap(px(7.))
                         .when(n > 0, |d| {
                             d.child(ui::lamp(&t, Column::ALL[i].lamp(), 7.))
-                                .child(div().text_size(px(13.)).text_color(t.dim).child(n.to_string()))
+                                .child(div().text_size(ui::font(13.)).text_color(t.dim).child(n.to_string()))
                         })
                         .into_any_element()
                 })
@@ -891,7 +900,7 @@ impl BoardView {
             .flex()
             .items_center()
             .gap(px(7.))
-            .text_size(px(12.5))
+            .text_size(ui::font(12.5))
             .text_color(t.faint)
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
@@ -927,7 +936,7 @@ impl BoardView {
                 )
                 .px(px(6.))
                 .pt(px(4.))
-                .text_size(px(12.))
+                .text_size(ui::font(12.))
                 .text_color(t.faint),
             );
         }
@@ -959,7 +968,7 @@ impl BoardView {
             .flex()
             .items_center()
             .gap(px(10.))
-            .text_size(px(13.))
+            .text_size(ui::font(13.))
             .when(on, |d| d.bg(t.sel))
             .on_mouse_down(
                 MouseButton::Right,
@@ -994,7 +1003,7 @@ impl BoardView {
                 ui::line(s.sent_line(now).unwrap_or_default())
                     .flex_basis(px(0.))
                     .flex_grow(1.)
-                    .text_size(px(12.5))
+                    .text_size(ui::font(12.5))
                     .text_color(t.dim),
             )
             .child(
@@ -1006,7 +1015,7 @@ impl BoardView {
                     .flex_basis(px(0.))
                     .flex_grow(1.3)
                     .min_w_0()
-                    .text_size(px(12.5))
+                    .text_size(ui::font(12.5))
                     .text_color(t.faint)
                     .child(ui::line(from))
                     .when_some(from_key, |d, fk| {
@@ -1016,7 +1025,7 @@ impl BoardView {
                     }),
             )
             .child(div().flex_none().w(px(96.)).flex().justify_end().child(if busy {
-                div().text_size(px(12.5)).text_color(t.faint).child("Stopping").into_any_element()
+                div().text_size(ui::font(12.5)).text_color(t.faint).child("Stopping").into_any_element()
             } else if s.background() && s.alive {
                 self.stop_btn(c, format!("sent-{}", s.key), "Stop", move |this, cx| {
                     let k = k2.clone();
@@ -1028,7 +1037,7 @@ impl BoardView {
                 ui::ghost(&t, SharedString::from(format!("sent-c-{}", s.key)), Some("Clear"), None)
                     .h(px(26.))
                     .px(px(10.))
-                    .text_size(px(12.5))
+                    .text_size(ui::font(12.5))
                     .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
                         let k = k3.clone();
                         if this.sel.as_deref() == Some(k.as_str()) {
@@ -1118,7 +1127,7 @@ impl BoardView {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(14.5))
+                            .text_size(ui::font(14.5))
                             .line_height(relative(1.35))
                             .font_weight(FontWeight::BOLD)
                             .text_color(t.ink)
@@ -1143,20 +1152,31 @@ impl BoardView {
             )
             .when(!shut, |d| {
                 d.child(
-                    div().pl(px(16.)).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.faint).child(line1),
+                    div()
+                        .pl(px(16.))
+                        .text_size(ui::font(12.5))
+                        .line_height(relative(1.45))
+                        .text_color(t.faint)
+                        .child(line1),
                 )
                 .when_some(mem.filter(|_| !offline), |d, mem| {
                     d.child(
                         div()
                             .pl(px(16.))
-                            .text_size(px(12.5))
+                            .text_size(ui::font(12.5))
                             .line_height(relative(1.45))
                             .text_color(t.faint)
                             .child(mem),
                     )
                 })
                 .when_some(can.filter(|_| !offline), |d, can| {
-                    d.child(ui::wrap(can).pl(px(16.)).text_size(px(12.)).line_height(relative(1.4)).text_color(t.faint))
+                    d.child(
+                        ui::wrap(can)
+                            .pl(px(16.))
+                            .text_size(ui::font(12.))
+                            .line_height(relative(1.4))
+                            .text_color(t.faint),
+                    )
                 })
                 .when(!offline, |d| {
                     d.child(
@@ -1165,7 +1185,7 @@ impl BoardView {
                             .mt(px(6.))
                             .ml(px(10.))
                             .h(px(28.))
-                            .text_size(px(13.))
+                            .text_size(ui::font(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.ink2)
                             .child(ui::icon("plus", 14., t.ink2))
@@ -1201,7 +1221,7 @@ impl BoardView {
                 .flex()
                 .items_center()
                 .gap(px(5.))
-                .text_size(px(12.5))
+                .text_size(ui::font(12.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(t.need)
                 .cursor_pointer()
@@ -1224,7 +1244,7 @@ impl BoardView {
             div()
                 .flex()
                 .flex_col()
-                .child(div().text_size(px(12.)).text_color(c.t.dim).child(format!("On {}", s.machine_label)))
+                .child(div().text_size(ui::font(12.)).text_color(c.t.dim).child(format!("On {}", s.machine_label)))
                 .child(tree)
                 .into_any_element()
         } else {
@@ -1260,7 +1280,7 @@ impl BoardView {
                         .flex()
                         .items_center()
                         .gap(px(5.))
-                        .text_size(px(12.5))
+                        .text_size(ui::font(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.faint)
                         .cursor_pointer()
@@ -1412,6 +1432,15 @@ impl BoardView {
             .role(gpui::Role::ListBoxOption)
             .aria_label(card_a11y)
             .aria_selected(on)
+            .key_context("BoardCard")
+            .on_action(c.cx.listener({
+                let key = s.key.clone();
+                move |this, _: &crate::view::CardMenu, window, cx| {
+                    let size = window.viewport_size();
+                    this.open_menu(key.clone(), gpui::point(size.width * 0.5, size.height * 0.25), cx);
+                    window.focus(&this.menu_focus, cx);
+                }
+            }))
             .relative()
             .rounded(px(ui::R_CARD))
             .bg(t.panel)
@@ -1473,7 +1502,7 @@ impl BoardView {
                             .child(
                                 div()
                                     .max_w_full()
-                                    .text_size(px(13.5))
+                                    .text_size(ui::font(13.5))
                                     .line_height(relative(1.38))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.ink)
@@ -1500,7 +1529,7 @@ impl BoardView {
                     .items_center()
                     .gap_x(px(6.))
                     .gap_y(px(3.))
-                    .text_size(px(12.))
+                    .text_size(ui::font(12.))
                     .text_color(t.faint)
                     .when(!state.is_empty(), |d| {
                         let cut = state_cut || list.is_some();
@@ -1562,7 +1591,7 @@ impl BoardView {
                         .when(up.is_some(), |d| ui::focusable_flat(d, &t).role(gpui::Role::Button)
                             .aria_label(format!("Go to {f}")))
                         .min_w_0()
-                        .text_size(px(12.))
+                        .text_size(ui::font(12.))
                         .text_color(t.faint)
                         .child(ui::line(f))
                         // A sub-chat's line goes to the chat it belongs to, not to this card.
@@ -1578,10 +1607,10 @@ impl BoardView {
             })
             // its daily look at a scheduled task found something for you: one quiet line, cut short, no badge
             .when_some(s.check_line().map(check_text), |d, line| {
-                d.child(ui::line(line).text_size(px(12.)).text_color(t.dim))
+                d.child(ui::line(line).text_size(ui::font(12.)).text_color(t.dim))
             })
             .when_some(s.status_note_line(), |d, note| {
-                d.child(ui::line(note.to_string()).text_size(px(12.)).text_color(t.dim))
+                d.child(ui::line(note.to_string()).text_size(ui::font(12.)).text_color(t.dim))
             })
             .when_some(crate::waiting::on_row(c.app, s), |d, w| {
                 d.child(div().flex().child(ui::state_pill(&t, w, t.dim)))
@@ -1595,7 +1624,7 @@ impl BoardView {
                         .flex()
                         .items_center()
                         .gap(px(5.))
-                        .text_size(px(11.5))
+                        .text_size(ui::font(11.5))
                         .text_color(t.faint)
                         .child(ui::machine_icon(&s.machine, 14., t.machine(ml)))
                         .child(ui::line(s.machine_label.clone()).flex_1())
@@ -1638,7 +1667,7 @@ impl BoardView {
                         ui::line_btn(&t, SharedString::from(format!("carry-{orig_m}-{orig_sid}")), 26.)
                             .mt(px(2.))
                             .px(px(8.))
-                            .text_size(px(12.))
+                            .text_size(ui::font(12.))
                             .tooltip(ui::tip_text(format!(
                                 "Start an isolated copy on {dst_label} from the last checkpoint. {orig_label} may have newer work."
                             )))
@@ -1670,7 +1699,7 @@ impl BoardView {
                         .map(|line| {
                             ui::wrap(line)
                                 .w_full()
-                                .text_size(px(12.5))
+                                .text_size(ui::font(12.5))
                                 .line_height(relative(1.4))
                                 .text_color(t.ink2)
                                 .line_clamp(2)
@@ -1712,7 +1741,7 @@ impl BoardView {
             .items_center()
             .gap(px(3.))
             .rounded(px(ui::R_CHIP))
-            .text_size(px(12.))
+            .text_size(ui::font(12.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(t.dim)
             .cursor_pointer()
@@ -1761,7 +1790,7 @@ impl BoardView {
             .flex()
             .items_center()
             .gap(px(8.))
-            .text_size(px(13.))
+            .text_size(ui::font(13.))
             .text_color(if on { t.ink } else { t.ink2 })
             .cursor_pointer()
             .when(on, |d| d.bg(t.sel))
@@ -1795,7 +1824,7 @@ impl BoardView {
             .when(self.marks_claude(c, s), |d| d.child(ui::tag(&t, CLAUDE_TAG)))
             .children(crate::waiting::row_mark(&t, c.app, s))
             .children(self.list_chip(c, s, false))
-            .child(div().flex_none().text_size(px(12.)).text_color(t.faint).child(age))
+            .child(div().flex_none().text_size(ui::font(12.)).text_color(t.faint).child(age))
             .into_any_element()
     }
 
@@ -1834,7 +1863,7 @@ impl BoardView {
             ui::ghost(&t, id, None, None)
                 .h(px(24.))
                 .px(px(8.))
-                .text_size(px(12.5))
+                .text_size(ui::font(12.5))
                 .text_color(t.dim)
                 .child(ui::icon(ic, 13., t.faint))
                 .child(div().min_w_0().truncate().child(label))
@@ -1871,7 +1900,7 @@ impl BoardView {
             .bg(t.bg2)
             .border_t_1()
             .border_color(t.rule)
-            .text_size(px(12.5))
+            .text_size(ui::font(12.5))
             .text_color(t.faint)
             .when(w >= 720., |d| d.child(hint(&[&ui::mod_cap("K")], "commands")))
             .when(w >= 1040., |d| d.child(hint(&[&ui::mod_cap("T")], "terminal")))

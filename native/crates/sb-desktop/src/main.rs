@@ -91,6 +91,15 @@ use crate::theme::{Mode, Theme};
 pub static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
 fn open_alert(app: &gpui::Entity<AppState>, key: String, cx: &mut App) {
+    let a = app.read(cx);
+    let key = if key == "needs" {
+        status_item::waiting(a, AppState::now()).next().map(str::to_owned)
+    } else {
+        let complete = !key.starts_with("-:")
+            || (a.live
+                && a.snap.machines.iter().all(|m| m.online == Some(true) && m.error.is_none() && m.slow != Some(true)));
+        alerts::resolve_chat(&key, a.snap.machines.iter().flat_map(|m| &m.sessions).map(|s| s.key.as_str()), complete)
+    };
     for w in cx.windows() {
         let Some(board) = w.downcast::<view::BoardView>() else { continue };
         if board
@@ -99,12 +108,20 @@ fn open_alert(app: &gpui::Entity<AppState>, key: String, cx: &mut App) {
                     return false;
                 }
                 window.activate_window();
-                if app.read(cx).snap.session(&key).is_some_and(|s| s.alive && (s.background() || s.is_acp())) {
-                    v.enter(key.clone(), cx);
+                let Some(key) = key.as_ref() else {
+                    v.set_tab(0, cx);
+                    v.view_board(cx);
+                    v.select(None, cx);
+                    return true;
+                };
+                let state = app.read(cx);
+                if state.live && state.snap.session(key).is_some_and(|s| s.alive && (s.background() || s.is_acp())) {
+                    v.enter(key.to_owned(), cx);
                 } else {
                     v.set_tab(0, cx);
                     v.view_board(cx);
-                    app.update(cx, |s, cx| s.select(key.clone(), cx));
+                    v.select(None, cx);
+                    app.update(cx, |s, cx| s.select(key.to_owned(), cx));
                 }
                 true
             })
@@ -135,10 +152,6 @@ fn main() {
     if std::env::var_os("SB_PANIC_TEST").is_some() {
         panic!("SB_PANIC_TEST is set: a test crash");
     }
-    // The first start after an update: count it, or put the previous version back if this one failed before.
-    update::at_launch();
-    #[cfg(target_os = "windows")]
-    update::sweep_old();
     let cli_urls: Vec<String> = std::env::args_os().skip(1).filter_map(|s| s.into_string().ok()).collect();
     #[cfg(not(target_os = "macos"))]
     let link_port_file = logs::dir().map(|d| d.join("link-port"));
@@ -154,6 +167,10 @@ fn main() {
             return;
         }
     }
+    // The first start after an update: count it, or put the previous version back if this one failed before.
+    update::at_launch();
+    #[cfg(target_os = "windows")]
+    update::sweep_old();
     let application = gpui_platform::application().with_assets(assets::Assets);
     let (links, incoming) = std::sync::mpsc::channel();
     #[cfg(not(target_os = "macos"))]

@@ -243,8 +243,7 @@ impl Render for StopSlider {
             let on = lit == Some(i);
             let ink2 = t.ink2;
             labels = labels.child(
-                div()
-                    .id(("stop", i))
+                ui::focusable(div().id(("stop", i)), &t)
                     .role(gpui::Role::RadioButton)
                     .aria_label(s.label.to_string())
                     .aria_selected(on)

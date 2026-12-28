@@ -590,7 +590,7 @@ class Conversation(unittest.TestCase):
         rows.append(dict(k='note', what='turn'))
         self.assertIn('Check the chat', self.board('', w)['say'])
         for text, expected in [('Tests passed. Deploy is pending.', 'Deploy is pending.'),
-                               ('One. Two. Three.', 'One. Two. Three.'),
+                               ('One. Two. Three.', 'One. The rest is in the chat.'),
                                ('```\\ncode\\n```', 'in the chat'),
                                ('Tests passed. Password secret.', 'in the chat')]:
             t = self.board('Go check on the CI for Atlas')['ticket']

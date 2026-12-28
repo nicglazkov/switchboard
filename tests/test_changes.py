@@ -693,6 +693,10 @@ class RowTest(ChangesBase):
                 shutil.rmtree(own, ignore_errors=True)
                 for d in (old, new, other):
                     (d / 'objects').mkdir(parents=True)
+                self.sb._mark_git_scratch(old)
+                self.sb._mark_git_scratch(new)
+                unmarked = own / 'sb-git-personal'
+                unmarked.mkdir()
                 (own / 'sb-git-file').write_text('not a folder')
                 if os.name != 'nt':
                     os.symlink(other, own / 'sb-git-link')
@@ -701,6 +705,7 @@ class RowTest(ChangesBase):
                         os.utime(p, (5, 5), follow_symlinks=os.name == 'nt')
                 start()
                 self.assertFalse(old.exists())
+                self.assertTrue(unmarked.exists())
                 self.assertTrue(new.exists() and (other / 'objects').exists() and (own / 'sb-git-file').exists())
 
     def test_the_answer_says_which_of_the_other_chats_folders_are_in_the_checkout(self):

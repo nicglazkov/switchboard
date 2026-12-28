@@ -38,7 +38,7 @@ thread_local! {
     static SEEN: std::cell::Cell<Option<(std::time::Instant, bool)>> = const { std::cell::Cell::new(None) };
 }
 
-/// What GNOME said about less motion, once it was asked (`ask_desktop`).
+/// What the desktop said about less motion, once it was asked (`ask_desktop`).
 #[cfg(target_os = "linux")]
 static LESS: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
 
@@ -52,10 +52,36 @@ pub fn ask_desktop<T: 'static>(cx: &mut gpui::Context<T>) {
             return;
         }
         cx.spawn(async move |this, cx| {
-            let mut ask = sb_core::quiet::command("/usr/bin/gsettings");
-            ask.args(["get", "org.gnome.desktop.interface", "enable-animations"]);
-            let said = cx.background_executor().spawn(async move { said_within(ask, Duration::from_secs(2)) }).await;
-            if let Some(value) = said.as_deref().and_then(motion_setting) {
+            let less = cx
+                .background_executor()
+                .spawn(async move {
+                    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+                    if desktop.split(':').any(|name| name.eq_ignore_ascii_case("KDE")) {
+                        for exe in ["/usr/bin/kreadconfig6", "/usr/bin/kreadconfig5"] {
+                            if !std::path::Path::new(exe).is_file() {
+                                continue;
+                            }
+                            let mut ask = sb_core::quiet::command(exe);
+                            ask.args([
+                                "--file",
+                                "kdeglobals",
+                                "--group",
+                                "KDE",
+                                "--key",
+                                "AnimationDurationFactor",
+                                "--default",
+                                "1",
+                            ]);
+                            return said_within(ask, Duration::from_secs(2)).as_deref().and_then(plasma_motion);
+                        }
+                        return None;
+                    }
+                    let mut ask = sb_core::quiet::command("/usr/bin/gsettings");
+                    ask.args(["get", "org.gnome.desktop.interface", "enable-animations"]);
+                    said_within(ask, Duration::from_secs(2)).as_deref().and_then(motion_setting)
+                })
+                .await;
+            if let Some(value) = less {
                 *LESS.lock().unwrap_or_else(|e| e.into_inner()) = Some(value);
             }
             ASKED.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -78,6 +104,12 @@ fn motion_setting(output: &str) -> Option<bool> {
 }
 
 #[cfg(target_os = "linux")]
+fn plasma_motion(output: &str) -> Option<bool> {
+    let factor = output.trim().parse::<f32>().ok()?;
+    (factor.is_finite() && factor >= 0.).then_some(factor == 0.)
+}
+
+#[cfg(target_os = "linux")]
 fn desktop_motion(less: Option<bool>) -> bool {
     less.unwrap_or(true)
 }
@@ -88,6 +120,9 @@ fn still_while_reading_motion_preference() {
     assert_eq!(motion_setting("false\n"), Some(true));
     assert_eq!(motion_setting("true"), Some(false));
     assert_eq!(motion_setting(""), None);
+    assert_eq!(plasma_motion("0.0\n"), Some(true));
+    assert_eq!(plasma_motion("0.5"), Some(false));
+    assert_eq!(plasma_motion("NaN"), None);
     assert!(desktop_motion(None));
     assert!(desktop_motion(Some(true)));
     assert!(!desktop_motion(Some(false)));
@@ -101,7 +136,7 @@ fn said_within(mut cmd: std::process::Command, limit: Duration) -> Option<String
     use std::os::unix::net::UnixStream;
     use std::process::Stdio;
 
-    // Only a boolean is expected. A descendant can keep stdout open even after the program exits.
+    // Only a boolean or a number is expected. A descendant can keep stdout open even after the program exits.
     let (mut output, writer) = UnixStream::pair().ok()?;
     output.set_nonblocking(true).ok()?;
     let mut child = cmd.stdin(Stdio::null()).stdout(OwnedFd::from(writer)).stderr(Stdio::null()).spawn().ok()?;

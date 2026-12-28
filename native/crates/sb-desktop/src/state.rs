@@ -2636,13 +2636,14 @@ impl AppState {
         }
         for a in &step.new {
             let key = a.key();
-            let chat = self.snap.session(&key);
-            if !crate::alerts::for_person(
-                &a.kind,
-                chat.is_some_and(|s| s.is_sent()),
-                chat.is_some_and(|s| s.needs_you(now)),
-            ) || self.is_hidden(&key)
-                || (!sub_notify && chat.is_some_and(|s| s.parent.is_some()))
+            // Only a current row can tell us whether this was a message between chats.
+            let Some(chat) = self.snap.session(&key) else {
+                self.alerts.defer_question(a);
+                continue;
+            };
+            if !crate::alerts::for_person(&a.kind, chat.is_sent(), chat.needs_you(now))
+                || self.is_hidden(&key)
+                || (!sub_notify && chat.parent.is_some())
             {
                 continue;
             }
@@ -3080,6 +3081,10 @@ impl AppState {
 
     pub(crate) fn notes_key(&self, chat: &str) -> Option<String> {
         let s = self.snap.session(chat)?;
+        let computer = self.snap.machine(&s.machine)?;
+        if !self.live || computer.online != Some(true) {
+            return None;
+        }
         Some(notes_key(&self.storage_key(chat), &s.folder, &s.project))
     }
 
@@ -6419,6 +6424,18 @@ mod list_tests {
             s.retry_ids.get_mut("wake:a").unwrap().2 -= std::time::Duration::from_secs(900);
             assert!(s.retry_id("wake:a", choice).is_none());
         });
+    }
+
+    #[test]
+    fn closing_to_the_tray_is_opt_in_and_preserves_muting() {
+        let mut settings = Settings::default();
+        assert!(!settings.background_alerts);
+        settings.notify = Some(false);
+        settings.background_alerts = true;
+        let saved = serde_json::to_vec(&settings).unwrap();
+        let restored: Settings = serde_json::from_slice(&saved).unwrap();
+        assert!(restored.background_alerts);
+        assert_eq!(restored.notify, Some(false));
     }
 
     #[gpui::test]

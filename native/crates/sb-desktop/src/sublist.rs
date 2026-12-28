@@ -318,8 +318,7 @@ impl BoardView {
                     this.sub_list_close(window, cx)
                 },
             )));
-        let title = div()
-            .id("sl-title")
+        let title = ui::focusable(div().id("sl-title"), &t)
             .role(gpui::Role::Button)
             .aria_label(format!("Open parent chat {}", parent.topic))
             .cursor_pointer()

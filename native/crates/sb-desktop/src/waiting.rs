@@ -1194,14 +1194,35 @@ impl Waiting {
         cx.notify();
     }
 
-    fn save(&mut self, id: &str, cx: &mut Context<Self>) {
+    fn reset_preview(&self, id: &str, kind: &str, cx: &Context<Self>) -> Option<(f64, String)> {
+        let app = self.app.read(cx);
+        let item = app.snap.later.iter().find(|i| i.id == id)?;
+        let agent = item.agent.as_deref().unwrap_or("claude");
+        let account = item.account.as_deref().unwrap_or(if agent == "codex" { "codex-default" } else { "default" });
+        let source = app.accounts().into_iter().find(|a| a.id == account && a.agent.key() == agent)?;
+        let now = app.snap.server_now.unwrap_or_else(|| chrono::Local::now().timestamp() as f64);
+        let at = crate::usage::reset_start(&source, kind, now)?;
+        let computer = item.label.as_deref().unwrap_or(&item.machine);
+        let task = if item.prompt_cut {
+            self.edits.iter().find(|e| e.id == id && !e.original.is_empty())?.original.as_str()
+        } else {
+            item.prompt.as_deref().or(item.name.as_deref()).unwrap_or(&item.id)
+        };
+        Some((at, format!("Earliest start {} · {computer} · {}\n{task}", crate::usage::local_date(at), source.name)))
+    }
+
+    fn save(&mut self, id: &str, preview: Option<f64>, cx: &mut Context<Self>) {
         let Some(e) = self.edits.iter_mut().find(|e| e.id == id) else { return };
         let text = e.text.read(cx).value().trim().to_string();
         let body = if let Some(kind) = e.timing {
             let when = if kind == "now" {
                 serde_json::json!({"kind": "now"})
             } else {
-                let Some(w) = crate::sheet::queue_rule(kind, &text) else { return };
+                let Some(mut w) = crate::sheet::queue_rule(kind, &text) else { return };
+                if matches!(kind, "five" | "week") {
+                    let Some(at) = preview else { return };
+                    w["at"] = serde_json::json!(at);
+                }
                 w
             };
             serde_json::json!({"op":"change", "id":e.id, "when":when})
@@ -1318,6 +1339,7 @@ impl Waiting {
             .find(|e| e.id == it.id && if e.timing.is_some() { it.can_reschedule() } else { it.can_edit() });
         if it.can_reschedule() && edit.is_none() {
             let key = it.id.clone();
+            let fetch_prompt = it.prompt_cut;
             let initial_kind = if it.machine == "auto" && it.when_kind() == "on" { "at" } else { it.when_kind() };
             let initial_at = it.when_at().map(|ts| app.snap.local(ts)).and_then(|ts| {
                 chrono::DateTime::from_timestamp(ts.round() as i64, 0)
@@ -1346,6 +1368,34 @@ impl Waiting {
                             timing: Some(initial_kind),
                             sent: None,
                         });
+                        if fetch_prompt {
+                            let core = v.app.read(cx).core.clone();
+                            let id = key.clone();
+                            cx.spawn(async move |this, cx| {
+                                let target = id.clone();
+                                let got = cx.background_executor().spawn(async move { core.later_item(&target) }).await;
+                                let _ = this.update(cx, |v, cx| {
+                                    if let Some(text) = got.ok().and_then(|i| complete_prompt(&i, &id)) {
+                                        if let Some(edit) =
+                                            v.edits.iter_mut().find(|e| e.id == id && e.timing.is_some())
+                                        {
+                                            edit.original = text;
+                                            cx.notify();
+                                        }
+                                    } else {
+                                        v.app.update(cx, |s, cx| {
+                                            s.toast(
+                                                "Couldn’t read the whole task. Reopen Change start.",
+                                                None,
+                                                true,
+                                                cx,
+                                            )
+                                        });
+                                    }
+                                });
+                            })
+                            .detach();
+                        }
                         cx.notify();
                     }))
                     .into_any_element(),
@@ -1415,7 +1465,11 @@ impl Waiting {
     fn edit_box(&self, t: &Theme, e: &Edit, busy: bool, cx: &Context<Self>) -> AnyElement {
         let id = |what: &str| SharedString::from(format!("wt-{what}-{}", e.id));
         let value = e.text.read(cx).value().to_string();
+        let reset = e.timing.filter(|kind| matches!(*kind, "five" | "week"));
+        let preview = reset.and_then(|kind| self.reset_preview(&e.id, kind, cx));
+        let instant = preview.as_ref().map(|(at, _)| *at);
         let off = busy
+            || (reset.is_some() && instant.is_none())
             || match e.timing {
                 Some("now") => false,
                 Some(kind) => crate::sheet::queue_rule(kind, value.trim()).is_none(),
@@ -1462,6 +1516,13 @@ impl Waiting {
                     );
                 }
                 d.child(choices)
+                    .when(reset.is_some(), |d| {
+                        d.child(ui::wrap(
+                            preview
+                                .map(|(_, text)| text)
+                                .unwrap_or_else(|| "Waiting for the full task and this account’s reset time.".into()),
+                        ))
+                    })
                     .when(timing == "at", |d| d.child(small(t, "Choose a future local time within one year.")))
             })
             .when(e.timing.is_none() || e.timing == Some("at"), |d| {
@@ -1491,7 +1552,7 @@ impl Waiting {
                             .when(off, |d| d.opacity(ui::OFF).cursor_default())
                             .on_click(press(cx, move |this, _: &ClickEvent, _, cx| {
                                 if !off {
-                                    this.save(&mine, cx)
+                                    this.save(&mine, instant, cx)
                                 }
                             })),
                     )

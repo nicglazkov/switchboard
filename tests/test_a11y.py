@@ -37,7 +37,7 @@ def _controls(source):
             seen.add(step.start(1))
             end = ends[step.end() - 1] + 1
             methods.append((step[1], source[step.end():end - 1].strip()))
-        if methods or call[0].strip() in ('ui::icon_btn', 'ui::switch', 'InputState::new', 'TextareaState::new'):
+        if methods or call[0].strip().endswith(('ui::icon_btn', 'ui::switch', 'InputState::new', 'TextareaState::new')):
             yield call.start(), call[0].strip(), source[call.end() + 1:ends[call.end()]], methods
 
 
@@ -60,12 +60,21 @@ def _ghost_has_label(args):
     return False
 
 
+def _empty_name(value):
+    return not value or re.fullmatch(r'(?:"\s*"(?:\.into\(\)|\.to_string\(\))?|(?:String|SharedString)::new\(\))', value)
+
+
 def _missing_names(source):
     for pos, name, args, methods in _controls(source):
+        # Fully qualified helpers and imported constructors have the same requirements.
+        if '::ui::' in name:
+            name = 'ui::' + name.rsplit('::ui::', 1)[1]
+        if name.endswith(('::InputState::new', '::TextareaState::new')):
+            name = '::'.join(name.split('::')[-2:])
         fields = dict(methods)
         label = fields.get('aria_label')
         if label is not None:
-            if re.fullmatch(r'"\s*"', label) or not label:
+            if _empty_name(label):
                 yield pos
             continue
         if name in ('ui::switch', 'ui::icon_btn'):
@@ -73,7 +82,7 @@ def _missing_names(source):
         elif name in ('div', 'gpui::div', 'ui::focusable', 'ui::focusable_flat'):
             if name.startswith('ui::') and not args.lstrip().startswith(('div(', 'gpui::div(')):
                 continue  # Reused row, labeled when built.
-            if 'on_click' in fields or 'on_mouse_up' in fields or re.search(
+            if 'on_click' in fields or 'on_mouse_up' in fields or 'tab_index' in fields or re.search(
                     r'Role::(Button|Tab|Link|Switch|CheckBox|RadioButton|ListBoxOption)\b', fields.get('role', '')):
                 yield pos
         elif name in ('ui::line_btn', 'ui::primary_btn', 'ui::seg_btn', 'ui::ghost'):
@@ -87,7 +96,7 @@ def _missing_names(source):
                 yield pos
         elif name in ('InputState::new', 'TextareaState::new'):
             hint = fields.get('placeholder')
-            if not hint or re.fullmatch(r'"\s*"', hint):
+            if _empty_name(hint):
                 yield pos
 
 
@@ -160,6 +169,10 @@ class DesktopA11yTest(unittest.TestCase):
             'div().id("thing").on_click(handle) // .aria_label("Comment")',
             'ui::focusable(div().id(id), t).role(Role::Button)',
             'InputState::new(window, cx)',
+            'gpui_base::input::InputState::new(window, cx).placeholder(String::new())',
+            'crate::ui::icon_btn(t, id, "plus", 24.)',
+            'div().id("stop").tab_index(0).on_key_down(choose)',
+            'div().id("stop").aria_label("".into()).on_click(choose)',
             'TextareaState::new(window, cx).placeholder(" ")',
             'ui::ghost(t, ("up", i), None, Some("back")).on_click(go)',
             'ui::ghost(t, id, Some(" "), Some("back")).on_click(go)',
@@ -173,13 +186,83 @@ class DesktopA11yTest(unittest.TestCase):
         ):
             self.assertEqual(list(_missing_names(source)), [], source)
 
+    def test_keyboard_navigation_reaches_chat_and_new_chat_controls(self):
+        view = (DESKTOP / 'view.rs').read_text(encoding='utf-8')
+        for context, file in [('ChatPage', 'chatpage.rs'), ('NewSheet', 'sheet.rs')]:
+            source = (DESKTOP / file).read_text(encoding='utf-8')
+            self.assertIn(f'.key_context("{context}")', source)
+            for key, action in [('tab', 'FocusNext'), ('shift-tab', 'FocusPrev')]:
+                for scope in (context, context + ' > Input'):
+                    self.assertIn(f'KeyBinding::new("{key}", {action}, Some("{scope}"))', view)
+                self.assertIn(f'&crate::view::{action}', source)
+        terminal = (DESKTOP / 'term/mod.rs').read_text(encoding='utf-8')
+        self.assertIn('KeyBinding::new("tab", NoAction, t)', terminal)
+        self.assertIn('KeyBinding::new("ctrl-f6", crate::view::FocusNext, t)', terminal)
+
+    def test_text_size_reaches_the_main_tasks(self):
+        for file in ('ui', 'lanes', 'settings', 'chatpage', 'askcard', 'sheet', 'chrome'):
+            source = (DESKTOP / (file + '.rs')).read_text(encoding='utf-8')
+            self.assertNotIn('.text_size(px(', source, file)
+        for file in ('settings', 'view', 'detached'):
+            source = (DESKTOP / (file + '.rs')).read_text(encoding='utf-8')
+            self.assertIn('window.set_rem_size(px(16. * ui::text_scale(', source)
+
+    def test_detached_terminal_uses_the_saved_scale(self):
+        place = (DESKTOP / 'place.rs').read_text(encoding='utf-8')
+        self.assertIn('window.set_rem_size(px(16. * self.scale))', place)
+        self.assertIn('this.scale = scale', place)
+        view = (DESKTOP / 'view.rs').read_text(encoding='utf-8')
+        for key, action in [('ctrl-f6', 'FocusNext'), ('ctrl-shift-f6', 'FocusPrev')]:
+            self.assertIn(f'KeyBinding::new("{key}", {action}, Some("TermWindow"))', view)
+            self.assertIn(f'&crate::view::{action}', place)
+
+    def test_focus_follows_the_tab_and_the_menu_action(self):
+        chrome = (DESKTOP / 'chrome.rs').read_text(encoding='utf-8')
+        for prefix in ('tab', 'all-tab', 'tab-x', 'all-tab-x'):
+            self.assertIn('format!("' + prefix + '-{tab_id:?}")', chrome)
+        self.assertEqual(chrome.count('this.tab_index(tab_id)'), 4)
+        groups = (DESKTOP / 'tabgroups.rs').read_text(encoding='utf-8')
+        self.assertIn('tm-group-{tab:?}-{id}', groups)
+        menu = (DESKTOP / 'menu.rs').read_text(encoding='utf-8')
+        self.assertIn('item.focus_id(key)', menu)
+        view = (DESKTOP / 'view.rs').read_text(encoding='utf-8')
+        self.assertIn('Board && cardMenu', view)
+        self.assertIn('self.menu.as_ref().is_some_and', view)
+
+    def test_header_and_terminal_buttons_are_keyboard_stops(self):
+        for file, ids in [('chrome', ['hdr-logo', 'tab-all', 'week']), ('update', ['update-chip']),
+                          ('term/mod', ['term-back', 'term-colors', 'term-flags', 'term-attach', 'term-reconnect-now'])]:
+            source = (DESKTOP / (file + '.rs')).read_text(encoding='utf-8')
+            for name in ids:
+                self.assertIn(f'ui::focusable(div().id("{name}")', source)
+                block = source.split(f'.id("{name}")', 1)[1][:300]
+                self.assertIn('Role::Button', block)
+                self.assertIn('aria_label', block)
+
+    def test_card_menu_and_both_confirmation_choices_are_reachable(self):
+        view = (DESKTOP / 'view.rs').read_text(encoding='utf-8')
+        self.assertIn('KeyBinding::new("shift-f10", CardMenu, Some("BoardCard"))', view)
+        self.assertIn('.key_context("BoardCard")', (DESKTOP / 'lanes.rs').read_text(encoding='utf-8'))
+        for index, name in enumerate(('cancel', 'ok')):
+            control = view.split(f'.track_focus(&self.confirm_buttons[{index}])', 1)[1]
+            self.assertIn(f'.aria_label(conf.{name}.clone())', control[:150])
+        self.assertIn('self.confirm_buttons.iter().any(|f| f.is_focused(window))', view)
+
+    def test_motion_preference_covers_drawers_and_status_indicators(self):
+        for file, marker in [('view', '"sheet-in"'), ('flagsui', '"flags-in"'), ('settings', '"st-srv-in-'),
+                             ('term/mod', '"term-reconnect-dot"'), ('chrome', 'if l.working()'),
+                             ('stop', 'let button = ui::focusable(div().id(el)')]:
+            source = (DESKTOP / (file + '.rs')).read_text(encoding='utf-8')
+            pos = source.index(marker)
+            self.assertIn('reduce_motion()', source[pos-300:pos+120], file)
+
     def test_workflow_choices_are_named_focusable_and_expose_state(self):
         for name, cases in {
-            "sheet": {"nw-rec-": "selected", "fx-": "expanded", "fr-{}": "selected",
+            "sheet": {"nw-rec-{}:{pick}": "selected", "fx-": "expanded", "fr-{}": "selected",
                       "nw-cr-": "", "nw-br-{}": "", "fr-home": "selected"},
             "lanes": {"sent-{m}": "expanded", "sent-n-": "selected", "sent-f-": "",
                       "q-hist-": "", "from-{}": "", "flags-{}": "", "q-{}": "selected"},
-            "settings": {"st-season-prev": "selected", "st-m-{}": "", "st-crumb-": "", "st-dir-{i}": ""},
+            "settings": {"st-season-prev": "selected", "st-m-{}": "", "st-crumb-{m2}:{to}": "", "st-dir-{m2}:{to}": ""},
             "settings_shared": {"sf-copy-": "selected"},
             "switcher": {"div().id(ID)": "expanded", "sw-add-": "", "ui::focusable(row, t)": "selected"},
         }.items():

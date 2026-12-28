@@ -588,11 +588,18 @@ impl BoardView {
                         .flex()
                         .flex_col()
                         .child(self.flags_body(c, d))
-                        .with_animation(
-                            "flags-in",
-                            gpui::Animation::new(ui::FADE).with_easing(gpui::ease_out_quint()),
-                            |e, k| e.opacity(k).mr(px(-24. * (1. - k))),
-                        ),
+                        .map(|drawer| {
+                            if crate::acct_ui::reduce_motion() {
+                                return drawer.into_any_element();
+                            }
+                            drawer
+                                .with_animation(
+                                    "flags-in",
+                                    gpui::Animation::new(ui::FADE).with_easing(gpui::ease_out_quint()),
+                                    |e, k| e.opacity(k).mr(px(-24. * (1. - k))),
+                                )
+                                .into_any_element()
+                        }),
                 )
                 .into_any_element(),
         )

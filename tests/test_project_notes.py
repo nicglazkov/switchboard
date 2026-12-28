@@ -263,6 +263,103 @@ class ProjectNotesTest(unittest.TestCase):
         self.assertEqual(local.read_text(), 'Here')
         self.assertEqual(remote.read_text(), 'New edit')
 
+    def test_local_only_note_can_be_reviewed_and_seen_on_a_linked_copy(self):
+        path = self.note_file('studio', 'Use the test folder')
+        query = dict(machine=['studio'], sid=[self.studio_sid], compare=['1'])
+        projects = self.app.feat.projects
+        copies = [dict(machine=m, folder='switchboard') for m in ('studio', 'laptop')]
+        with mock.patch.object(projects, 'project_of', return_value='shared'), mock.patch.object(projects, 'copies', return_value=copies):
+            self.assertEqual(self.app.get('/api/project_notes', query)['notes'], [])
+            reply = self.app.get('/api/project_notes', dict(query, include_local=['1']))
+            note, = reply['notes']
+            self.assertEqual(note['machine'], 'studio')
+            self.assertNotIn('scope', note)
+            self.app.post('/api/shared_files/note', dict(machine='studio', sid=self.studio_sid, action='project',
+                          revision=reply['revision'], note_id=note['note_id']), ua='SwitchboardApp/2')
+            self.down.add('studio')
+            self.app.fleet.poll()
+            saved, = self.app.get('/api/project_notes', dict(machine=['laptop'], folder=['switchboard']))['notes']
+            self.assertEqual((saved['scope'], saved['text'], saved['machine']), ('project', path.read_text(), 'studio'))
+            self.assertFalse((self.homes['laptop'] / '.codex/memories/switchboard/note.md').exists())
+
+    def test_same_filename_across_agents_keeps_both_origins(self):
+        self.note_file('studio', 'Use blue')
+        other = self.homes['laptop'] / '.claude/projects/example-switchboard/memory'
+        other.mkdir(parents=True)
+        (other / 'note.md').write_text('Use green')
+        query = dict(machine=['studio'], sid=[self.studio_sid], compare=['1'], include_local=['1'])
+        rows = self.app.get('/api/project_notes', query)['notes']
+        self.assertEqual({r['agent'] for r in rows}, {'claude', 'codex'})
+        first, = [n for n in rows if n.get('conflicts')]
+        alternative, = first['conflicts']
+        self.assertEqual((first['text'], alternative['text']), ('Use green', 'Use blue'))
+        self.assertIn('Codex', alternative['label'])
+        reply = self.app.get('/api/project_notes', query)
+        self.app.post('/api/shared_files/note', dict(machine='studio', sid=self.studio_sid, action='choose',
+                      revision=reply['revision'], note_id=alternative['note_id'], other_id=first['note_id']),
+                      ua='SwitchboardApp/2')
+        self.note_file('tower', 'Use green')
+        kept, = self.app.get('/api/project_notes', query)['notes']
+        self.assertEqual((kept['scope'], kept['text']), ('project', 'Use blue'))
+
+    def test_bulk_removal_hides_offline_copies_but_allows_new_edits(self):
+        self.note_file('laptop', 'First')
+        duplicate = self.note_file('tower', 'First')
+        self.down.add('tower')
+        self.app.fleet.poll()
+        read = lambda: self.app.get('/api/project_notes', dict(machine=['studio'], sid=[self.studio_sid]))
+        first = read()
+        body = dict(machine='studio', sid=self.studio_sid, note_id=first['notes'][0]['note_id'])
+        for action in ('project', 'remove_source'):
+            self.app.post('/api/shared_files/note', dict(body, revision=read()['revision'], action=action),
+                          ua='SwitchboardDesktop/1')
+        self.down.clear()
+        self.app.fleet.poll()
+        self.app.feat.syncfiles.mem.loaded = False
+        self.assertEqual(read()['notes'], [])
+        duplicate.write_text('Second')
+        self.assertEqual([n['text'] for n in read()['notes']], ['Second'])
+
+    def test_an_offline_computer_cannot_confirm_a_save(self):
+        self.note_file('laptop', 'Reviewed text')
+        query = dict(machine=['studio'], sid=[self.studio_sid])
+        read = self.app.get('/api/project_notes', query)
+        body = dict(machine='studio', sid=self.studio_sid, revision=read['revision'],
+                    action='project', note_id=read['notes'][0]['note_id'])
+        computer, chat = self.app._session('studio', self.studio_sid)
+        with (mock.patch.object(self.app, '_session', return_value=(dict(computer, online=False), chat)),
+              self.assertRaises(server.HttpError)):
+            self.app.post('/api/shared_files/note', body, ua='SwitchboardDesktop/1')
+        # A chat that was quiet for days still has its notes.
+        with mock.patch.object(self.app, '_session', return_value=(computer, dict(chat, stale=True))):
+            self.assertEqual(self.app.get('/api/project_notes', query)['revision'], read['revision'])
+            self.app.post('/api/shared_files/note', body, ua='SwitchboardDesktop/1')
+        self.assertEqual(self.app.get('/api/project_notes', query)['notes'][0]['scope'], 'project')
+
+    def test_user_note_is_not_saved_twice_from_another_folder(self):
+        self.note_file('laptop', 'Same source')
+        query = dict(machine=['studio'], sid=[self.studio_sid])
+        read = self.app.get('/api/project_notes', query)
+        body = dict(machine='studio', sid=self.studio_sid, revision=read['revision'],
+                    action='user', note_id=read['notes'][0]['note_id'])
+        self.app.post('/api/shared_files/note', body, ua='SwitchboardDesktop/1')
+        other = dict(machine=['studio'], folder=['other/switchboard'])
+        only, = self.app.get('/api/project_notes', other)['notes']
+        self.assertEqual(only['scope'], 'user')
+
+    def test_unverified_chat_is_not_an_empty_project(self):
+        with mock.patch.object(self.app, '_session', side_effect=OSError()), self.assertRaises(server.HttpError):
+            self.app.get('/api/project_notes', dict(machine=['studio'], sid=[self.studio_sid]))
+
+    def test_note_secret_in_metadata_is_hidden_and_cannot_be_saved(self):
+        token = 'sk-ant-' + 'Abcdef0123456789xyz'
+        row = dict(agent='codex', name=token + '.md', text='Ordinary')
+        with mock.patch.object(self.app, '_call', return_value={'notes': [row]}):
+            response = self.app.get('/api/project_notes', dict(machine=['studio'], sid=[self.studio_sid]))
+        self.assertTrue(response['notes'])
+        self.assertNotIn(token, str(response))
+        self.assertTrue(all(n['refused'] and not n.get('note_id') for n in response['notes']))
+
     def test_offline_duplicate_cannot_revive_removed_project_note(self):
         self.note_file('laptop', 'Old')
         duplicate = self.note_file('tower', 'Old')

@@ -68,7 +68,7 @@ pub fn kind_tag(t: &Theme, k: AskKind) -> gpui::Div {
         .items_center()
         .rounded(px(9.))
         .bg(t.accent.alpha(if t.dark { 0.18 } else { 0.11 }))
-        .text_size(px(11.))
+        .text_size(ui::font(11.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(t.accent)
         .child(k.label())
@@ -82,7 +82,7 @@ pub fn btn(t: &Theme, id: impl Into<gpui::ElementId>, primary: bool, on: bool) -
         .min_h(px(32.))
         .py(px(5.))
         .max_w_full()
-        .text_size(px(13.))
+        .text_size(ui::font(13.))
         .line_height(relative(1.35))
         .when(on && !primary, |d| {
             d.bg(t.accent.alpha(if t.dark { 0.2 } else { 0.1 }))
@@ -125,11 +125,13 @@ fn check_row(t: &Theme, id: SharedString, on: bool, text: &str) -> gpui::Statefu
                 .when(!on, |d| d.shadow(vec![Theme::ring(t.line2)]))
                 .when(on, |d| d.child(ui::icon("check", 10., t.on_accent))),
         )
-        .child(ui::wrap(text.to_string()).flex_1().text_size(px(12.5)).line_height(relative(1.45)).text_color(if on {
-            t.ink
-        } else {
-            t.ink2
-        }))
+        .child(
+            ui::wrap(text.to_string())
+                .flex_1()
+                .text_size(ui::font(12.5))
+                .line_height(relative(1.45))
+                .text_color(if on { t.ink } else { t.ink2 }),
+        )
 }
 
 /// A one-line field (the note, "Or type it...").
@@ -145,7 +147,7 @@ pub fn field(t: &Theme, inp: &Entity<InputState>) -> gpui::Div {
         .border_1()
         .border_color(t.line2)
         .bg(t.bg)
-        .text_size(px(12.5))
+        .text_size(ui::font(12.5))
         .text_color(t.ink)
         .overflow_hidden()
         .child(div().flex_1().min_w_0().child(gpui_base::Input::new(inp)))
@@ -418,15 +420,19 @@ impl BoardView {
                             .map(|ag| ag.name())
                             .unwrap_or_else(|| s.agent.as_deref().filter(|ag| !ag.is_empty()).unwrap_or("Claude Code")),
                     )
-                    .map(|cap| div().min_w_0().text_size(px(12.)).text_color(t.dim).child(cap)),
+                    .map(|cap| div().min_w_0().text_size(ui::font(12.)).text_color(t.dim).child(cap)),
                 )
                 .child(
-                    div().min_w_0().text_size(px(12.)).text_color(if parked { t.dim } else { t.need }).child(waited),
+                    div()
+                        .min_w_0()
+                        .text_size(ui::font(12.))
+                        .text_color(if parked { t.dim } else { t.need })
+                        .child(waited),
                 ),
         );
         card = card.child(
             ui::wrap(a.summary.clone())
-                .text_size(px(13.5))
+                .text_size(ui::font(13.5))
                 .line_height(relative(1.45))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.ink),
@@ -502,7 +508,7 @@ impl BoardView {
                         .border_1()
                         .border_color(t.line2)
                         .bg(t.bg)
-                        .text_size(px(13.))
+                        .text_size(ui::font(13.))
                         .line_height(relative(1.45))
                         .text_color(t.ink)
                         .child(gpui_base::Textarea::new(&f.free)),
@@ -538,7 +544,7 @@ impl BoardView {
                                 d.child(
                                     div()
                                         .flex_none()
-                                        .text_size(px(11.))
+                                        .text_size(ui::font(11.))
                                         .font_weight(FontWeight::NORMAL)
                                         .text_color(t.dim)
                                         .child("Suggested answer"),
@@ -557,7 +563,7 @@ impl BoardView {
                 if !a.assumptions.is_empty() {
                     sec = sec.child(
                         ui::wrap("Assumptions. Clear any that are wrong.")
-                            .text_size(px(12.))
+                            .text_size(ui::font(12.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.ink2),
                     );
@@ -622,7 +628,7 @@ impl BoardView {
                                 .flex()
                                 .items_center()
                                 .rounded(px(13.))
-                                .text_size(px(12.5))
+                                .text_size(ui::font(12.5))
                                 .line_height(relative(1.35))
                                 .cursor_pointer()
                                 .when(on, |d| d.bg(t.accent).text_color(t.on_accent).font_weight(FontWeight::SEMIBOLD))
@@ -654,7 +660,7 @@ impl BoardView {
                         block
                             .child(
                                 ui::wrap(format!("{}. {}", qi + 1, q.q))
-                                    .text_size(px(12.5))
+                                    .text_size(ui::font(12.5))
                                     .line_height(relative(1.4))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.ink2),
@@ -663,7 +669,7 @@ impl BoardView {
                             .when(q.about_you, |d| {
                                 d.child(
                                     div()
-                                        .text_size(px(11.5))
+                                        .text_size(ui::font(11.5))
                                         .text_color(t.faint)
                                         .child("This question needs your own answer."),
                                 )
@@ -687,7 +693,7 @@ impl BoardView {
                             d.child(
                                 div()
                                     .min_w_0()
-                                    .text_size(px(12.))
+                                    .text_size(ui::font(12.))
                                     .text_color(t.faint)
                                     .child("Choose or type an answer for every question."),
                             )
@@ -778,7 +784,7 @@ impl BoardView {
                         "Relaunches with --chrome and keeps its history. Re-reads {} of context.",
                         s.ctx_label()
                     ))
-                    .text_size(px(12.))
+                    .text_size(ui::font(12.))
                     .line_height(relative(1.45))
                     .text_color(t.faint),
                 );
@@ -790,15 +796,16 @@ impl BoardView {
         if offline {
             card = card.child(
                 ui::wrap(format!("{} is offline. You can send answers when it reconnects.", s.machine_label))
-                    .text_size(px(12.))
+                    .text_size(ui::font(12.))
                     .text_color(t.dim),
             );
         } else if let Some(sent) = &f.sent {
-            card = card.child(ui::wrap(sent.clone()).text_size(px(12.)).line_height(relative(1.45)).text_color(t.warm));
+            card = card
+                .child(ui::wrap(sent.clone()).text_size(ui::font(12.)).line_height(relative(1.45)).text_color(t.warm));
         } else if a.kind != AskKind::Fix {
             card = card.child(
                 ui::wrap("Send opens the chat's terminal and submits your answer.")
-                    .text_size(px(11.5))
+                    .text_size(ui::font(11.5))
                     .text_color(t.faint),
             );
         }
@@ -829,7 +836,7 @@ impl BoardView {
                 div()
                     .w_full()
                     .min_w_0()
-                    .text_size(px(12.5))
+                    .text_size(ui::font(12.5))
                     .line_height(relative(1.4))
                     .text_color(ink)
                     .line_clamp(2)
@@ -843,7 +850,7 @@ impl BoardView {
                         .min_h(px(28.))
                         .py(px(3.))
                         .px(px(10.))
-                        .text_size(px(12.5))
+                        .text_size(ui::font(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(ui::icon(icon, 13., if primary { t.on_accent } else { t.ink2 }))
                         // one line on the card: a long option label ends in an ellipsis instead of growing the

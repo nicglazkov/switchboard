@@ -22,6 +22,24 @@ pub struct ApiProjectNote {
     pub refused: Option<String>,
 }
 
+impl ApiProjectNote {
+    pub fn reference(&self, machine: &str) -> Option<String> {
+        if self.truncated || self.refused.is_some() || self.note_id.is_none() {
+            return None;
+        }
+        match self.scope.as_deref()? {
+            "project" | "user" => {}
+            "computer" if self.machine == machine => {}
+            _ => return None,
+        }
+        let text = self.text.as_deref()?.trim();
+        if text.is_empty() || text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r')) {
+            return None;
+        }
+        Some(format!("Reviewed note for reference:\n> {}", text.replace('\r', "").replace('\n', "\n> ")))
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct ApiNoteVersion {
     pub note_id: String,
@@ -65,6 +83,24 @@ impl ApiProjectNotes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drafts_use_only_complete_saved_notes_in_scope() {
+        let mut note = ApiProjectNote {
+            machine: "desk".into(),
+            note_id: Some("id".into()),
+            text: Some("Build\n/exit".into()),
+            ..Default::default()
+        };
+        assert_eq!(note.reference("desk"), None);
+        note.scope = Some("computer".into());
+        assert_eq!(note.reference("other"), None);
+        assert!(note.reference("desk").unwrap().ends_with("> Build\n> /exit"));
+        note.scope = Some("project".into());
+        assert!(note.reference("other").is_some());
+        note.truncated = true;
+        assert_eq!(note.reference("desk"), None);
+    }
 
     #[test]
     fn missing_notes_are_not_an_empty_list() {

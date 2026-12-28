@@ -136,6 +136,8 @@ class AgentUploadTest(unittest.TestCase):
         stale = root / f'.part-{UID}'
         stale.write_bytes(b'x')
         t = time.time()
+        os.utime(old / 'f.png', (t - 8 * 86400,) * 2)
+        self.sb._mark_upload(old / 'f.png')
         os.utime(old, (t - 8 * 86400, t - 8 * 86400))
         os.utime(keep, (t - 30 * 86400, t - 30 * 86400))
         os.utime(stale, (t - 2 * 86400, t - 2 * 86400))
@@ -144,6 +146,21 @@ class AgentUploadTest(unittest.TestCase):
         self.assertFalse(stale.exists())
         self.assertTrue(new.exists())
         self.assertTrue(keep.exists())  # not one of its day folders: never touched
+
+    def test_cleanup_keeps_personal_files_and_replaced_uploads(self):
+        first = Path(self.put(PNG)['path'])
+        second = Path(self.put(PNG)['path'])
+        second.write_bytes(b'changed')
+        personal = first.parent / 'notes.txt'
+        personal.write_text('keep')
+        part = first.parent.parent / ('.part-' + UID)
+        part.write_text('cut off halfway')
+        self.assertTrue(Path(self.put(PNG)['path']).is_file())  # the same upload starts over
+        self.assertFalse(part.exists())
+        self.sb.prune_uploads(time.time() + 9 * 86400)
+        self.assertFalse(first.exists())
+        self.assertEqual(second.read_bytes(), b'changed')
+        self.assertTrue(personal.exists())
 
     def test_the_agent_says_it_can(self):
         self.assertIn('upload', self.sb.AGENT_FEATURES)

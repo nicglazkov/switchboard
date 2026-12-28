@@ -15,6 +15,14 @@ If Switchboard can't confirm that the last run ended, the schedule explains why 
 
 Use **Edit** to change future starts. Desktop keeps the schedule’s time zone. If the form offers to keep the current timing, leave the timing blank to change just the instructions. **Pause** keeps the schedule. **Resume** turns it back on. Deleting a schedule removes future starts. To stop a running chat, open that chat. On desktop, **Run now** requests an extra run.
 
+## Start one chat after a plan reset
+
+In New chat, pick a computer and an account. Choose the five-hour or weekly reset when available. Check the task, account, computer and earliest start before scheduling. The earliest start includes a minute for the provider to update its figures. If the time changes before the server accepts the request, check it again.
+
+An estimate of when you might reach a limit uses recent activity. It can disappear as the readings age. Scheduling uses the reset time, not that estimate.
+
+A chat can stay in **Starts later** past the displayed time if the computer is offline, another limit is full or Switchboard can’t verify the reset. Check the waiting reason. You can cancel or choose a specific time instead. Changing the time does not reset the plan.
+
 ## Catch up in Activity
 
 Open **Activity** in the desktop status bar. If it says **Notices**, open that instead and look for Activity. On iPhone, choose **Chats > Activity**.

@@ -9,7 +9,7 @@ at the first problem.
     release.py approve --versions 1.2.3,1.2.4      the same for a batch, before anything is built
     release.py approve --until 2027-01-31          every version up to and including that day
     release.py status              what is done and what is left
-    release.py clean               delete practice releases, and what a finished release no longer needs
+    release.py clean               delete completed practice releases, and what a finished release no longer needs
 
 After a problem, fix it and run the same command again: it carries on, and only repeats what the problem touched.
 Everything is built from a clean copy of one commit, never from the working folder, in ~/.cache/switchboard/releases.
@@ -276,6 +276,32 @@ def setting_problems(have, only):
 
 # ---- The run --------------------------------------------------------------------------------------------------------
 
+def practice_files(folder):
+    """Remember the finished practice so clean leaves later additions and edits alone."""
+    files = {}
+    def failed(error):
+        raise error
+    for root, dirs, names in os.walk(folder, onerror=failed):
+        for name in dirs + names:
+            path = os.path.join(root, name)
+            rel = os.path.relpath(path, folder)
+            if rel == 'state.json':
+                continue
+            st = os.lstat(path)
+            files[rel] = [st.st_ino, st.st_size, st.st_mtime_ns]
+    return files
+
+
+def install_checkout(checkout, dest):
+    # A retry can find a previous checkout or an unrelated folder at the destination.
+    if os.path.lexists(dest):
+        saved = tempfile.mkdtemp(dir=os.path.dirname(dest), prefix='previous-')
+        os.rename(dest, os.path.join(saved, os.path.basename(dest)))
+    os.rename(checkout, dest)
+    st = os.lstat(dest)
+    return [st.st_dev, st.st_ino]
+
+
 class Release:
     # name, what it says, what has to be done again when something before it changes, and whether only --real has it
     STEPS = [
@@ -319,7 +345,7 @@ class Release:
                            key=lambda x: -len(x[0]))
 
     def new_state(self):
-        return {'done': {}, 'files': {}, 'build': datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d%H%M%S'),
+        return {'run': os.path.basename(self.dir), 'done': {}, 'files': {}, 'build': datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d%H%M%S'),
                 'commit': self.commit}  # (only here: nothing that goes out has it)
 
     def steps(self):
@@ -482,24 +508,50 @@ class Release:
                 self.go_on()
             finally:
                 self.give_back()
+            candidate = os.path.join(self.dir, 'candidate-budget.json')
+            if self.real and os.path.isfile(candidate):
+                try:
+                    os.replace(candidate, os.path.join(WORK, 'published-budget.json'))
+                except OSError:
+                    say('Could not save resource measurements for next time')
             self.state['finished'] = datetime.datetime.now().isoformat(timespec='seconds')
         self.trim()
 
     def trim(self):
         """A finished run keeps what it made, its logs, and from a real one the symbols: only those can read its crash
         reports. A real one is never made again, whatever happens to its files."""
+        if self.state.get('trimmed'):
+            return
         self.state['files'] = {p: f for p, f in self.state['files'].items() if p.startswith('out' + os.sep)}
         self.save()
+        owned = []
+        for name in ('source', 'public'):
+            folder = os.path.join(self.dir, name)
+            if os.path.lexists(folder):
+                info = os.lstat(folder)
+                if os.path.islink(folder) or self.state.get(name + '_dir') != [info.st_dev, info.st_ino]:
+                    say(f'kept     {name}: could not verify the checkout')
+                    return
+                owned.append(folder)
         made = os.path.join(self.dist, 'symbols')
         if self.real and os.path.isdir(made):
+            if any(os.path.islink(path) for path in (os.path.dirname(self.dist), self.dist, made,
+                                                      os.path.join(self.dir, 'symbols'))):
+                say('kept     source: check the linked symbols folder')
+                return
             keep = os.path.join(self.dir, 'symbols')
             os.makedirs(keep, exist_ok=True)
             for name in os.listdir(made):
-                if not os.path.exists(os.path.join(keep, name)):
-                    shutil.move(os.path.join(made, name), os.path.join(keep, name))
-        for folder in (self.src, os.path.join(self.dir, 'public')):
-            if os.path.isdir(folder):
-                shutil.rmtree(folder)
+                dest = os.path.join(keep, name)
+                if os.path.lexists(dest):
+                    dest = os.path.join(tempfile.mkdtemp(dir=keep, prefix='additional-'), name)
+                shutil.move(os.path.join(made, name), dest)
+        for folder in owned:
+            shutil.rmtree(folder)
+        if not self.real and 'inventory' not in self.state and not glob.glob(os.path.join(self.dir, 'previous-*')):
+            self.state['inventory'] = practice_files(self.dir)
+        self.state['trimmed'] = True
+        self.save()
 
     def go_on(self):
         for name, title, _ in self.steps():
@@ -527,9 +579,11 @@ class Release:
     # -- the steps --
 
     def do_source(self):
-        shutil.rmtree(self.src, ignore_errors=True)
-        git('clone', '-q', '--no-checkout', REPO, self.src)
-        git('checkout', '-q', '--detach', self.commit, cwd=self.src)
+        with tempfile.TemporaryDirectory(dir=self.dir, prefix='checkout-') as scratch:
+            checkout = os.path.join(scratch, 'source')
+            git('clone', '-q', '--no-checkout', REPO, checkout)
+            git('checkout', '-q', '--detach', self.commit, cwd=checkout)
+            self.state['source_dir'] = install_checkout(checkout, self.src)
 
     def do_leaks(self):
         deny = os.path.expanduser('~/.config/switchboard/public-denylist.txt')
@@ -606,9 +660,11 @@ class Release:
             say('         skipped: there is no ~/.config/switchboard/public-denylist.txt to check it with')
             return
         dest = os.path.join(self.dir, 'public')
-        shutil.rmtree(dest, ignore_errors=True)
-        self.run('public', ['git', 'clone', '-q', self.public_repo() + '.git', dest], cwd=self.dir)
-        self.run('public', [sys.executable, 'scripts/public/export.py', '--to', dest, '-m', f'Switchboard {self.version}'])
+        with tempfile.TemporaryDirectory(dir=self.dir, prefix='export-') as scratch:
+            checkout = os.path.join(scratch, 'public')
+            self.run('public', ['git', 'clone', '-q', self.public_repo() + '.git', checkout], cwd=self.dir)
+            self.run('public', [sys.executable, 'scripts/public/export.py', '--to', checkout, '-m', f'Switchboard {self.version}'])
+            self.state['public_dir'] = install_checkout(checkout, dest)
         return [os.path.join(dest, 'CHANGELOG.md')]
 
     def public_repo(self):
@@ -690,7 +746,11 @@ class Release:
         for system in SYSTEMS:  # (a run whose builds were done before has none yet, and another computer may be publishing)
             self.take(system)
         self.whole()
-        self.run(step, [sys.executable, 'scripts/check-budgets.py', '--release', self.state['build']])
+        budget = [sys.executable, 'scripts/check-budgets.py', '--release', self.state['build'],
+                  '--packages', self.out, '--last', os.path.join(WORK, 'published-budget.json')]
+        if step == 'page':
+            budget.extend(['--snapshot', os.path.join(self.dir, 'candidate-budget.json')])
+        self.run(step, budget)
         newer = newer_release(github_releases(self.github_repo()), self.version)
         if newer:
             raise Stop(newer)
@@ -1158,11 +1218,31 @@ def clean():
         folder, m = os.path.join(WORK, name), RUN_FOLDER.fullmatch(name)
         if not m or os.path.islink(folder) or not os.path.isdir(folder):
             continue
+        version, short, _ = name.split('-', 2)
+        record = os.path.join(folder, 'state.json')
+        try:
+            if os.path.islink(record) or not os.path.isfile(record):
+                raise ValueError
+            with open(record, encoding='utf-8') as f:
+                state = json.load(f)
+            if (not isinstance(state, dict) or not isinstance(state.get('done'), dict)
+                    or not isinstance(state.get('files'), dict) or not isinstance(state.get('commit'), str)
+                    or not state['commit'].startswith(short) or state.get('run') != name):
+                raise ValueError
+        except (OSError, ValueError):
+            say(f'kept     {name}: could not verify the release record')
+            continue
         if m[1] != 'release':
+            try:
+                if not state.get('finished') or state.get('inventory') != practice_files(folder):
+                    say(f'kept     {name}: unfinished or changed')
+                    continue
+            except OSError:
+                say(f'kept     {name}: could not verify the files')
+                continue
             shutil.rmtree(folder)
             say(f'deleted  {name}')
             continue
-        version, short, _ = name.split('-', 2)
         rel = Release(short, True, SYSTEMS, version, {})
         if rel.state.get('finished'):
             rel.trim()

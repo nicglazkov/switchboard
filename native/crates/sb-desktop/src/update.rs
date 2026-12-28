@@ -501,9 +501,21 @@ fn starts(bin: &Path, version: &str) -> Result<(), String> {
 const STAGING: &str = ".Switchboard-update-v1";
 const OWNER: &[u8] = b"Switchboard desktop update v1";
 
+fn ordinary_dir(path: &Path) -> bool {
+    let Ok(meta) = path.symlink_metadata() else { return false };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return false;
+        }
+    }
+    meta.is_dir()
+}
+
 fn remove_staging(path: &Path) {
     let mark = path.join(".owner");
-    if !path.is_symlink() && !mark.is_symlink() && mark.is_file() && std::fs::read(mark).is_ok_and(|data| data == OWNER)
+    if ordinary_dir(path) && !mark.is_symlink() && mark.is_file() && std::fs::read(mark).is_ok_and(|data| data == OWNER)
     {
         up::remove_any(path);
     }
@@ -529,7 +541,7 @@ fn download_name(name: &str) -> bool {
 }
 
 fn cached_downloads(dir: &Path) -> std::io::Result<Vec<(PathBuf, std::fs::Metadata)>> {
-    if dir.is_symlink() {
+    if !ordinary_dir(dir) {
         return Err(std::io::Error::other("Linked cache folder"));
     }
     let mut files = Vec::new();
@@ -557,30 +569,43 @@ fn known_bytes(dir: Option<PathBuf>, names: &[&str]) -> Option<u64> {
 
 pub fn download_space(clear: bool) -> String {
     let cache = known_bytes(sb_core::cache::default_dir(), &["sessions.json", "folders.json"]);
-    let settings = known_bytes(sb_core::cache::settings_dir(), &["settings.json", "settings.json.bak"]);
+    let settings = known_bytes(
+        sb_core::cache::settings_dir(),
+        &["settings.json", "settings.json.bak", "update.json", "update.json.bad"],
+    );
     let size = |n: Option<u64>| n.map_or_else(|| "unknown".to_string(), |b| format!("{:.2} MB", b as f64 / 1e6));
     format!("Chat and folder cache {}. Settings {}. {}", size(cache), size(settings), downloads(clear))
 }
 
 fn downloads(clear: bool) -> String {
     let Some(dir) = download_dir() else { return "No download folder.".into() };
-    if !dir.exists() {
-        return "No cached updates.".into();
+    match dir.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return "No cached updates.".into(),
+        _ => return "Could not check the download folder.".into(),
     }
     let Ok(_guard) = update_lock(&dir) else { return "An update is in use. Try again later.".into() };
     let Ok(files) = cached_downloads(&dir) else { return "Could not read the download folder.".into() };
     let mut bytes = 0u64;
+    let mut failed = false;
     for (path, meta) in files {
         if clear && std::fs::remove_file(path).is_ok() {
             continue;
         }
+        failed |= clear;
         bytes += meta.len();
+    }
+    if failed {
+        return format!("Could not clear all downloads. {:.1} MB remain.", bytes as f64 / 1e6);
     }
     format!("{:.1} MB in saved downloads. Clearing them requires downloading again.", bytes as f64 / 1e6)
 }
 
 fn update_lock(dir: &Path) -> std::io::Result<Arc<std::fs::File>> {
     std::fs::create_dir_all(dir)?;
+    if !ordinary_dir(dir) {
+        return Err(std::io::Error::other("Linked update folder"));
+    }
     // (write, not append: Windows only locks a file opened with full write access)
     let file = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(dir.with_extension("lock"))?;
     file.try_lock().map_err(std::io::Error::from)?;
@@ -634,21 +659,17 @@ fn windows_tar() -> String {
 #[cfg(target_os = "windows")]
 pub fn sweep_old() {
     let Ok(exe) = std::env::current_exe() else { return };
-    let pending = up::state_path().is_some_and(|p| up::load_state(&p).pending.is_some());
-    let mut gone = vec![exe.with_extension("failed.exe")];
-    if !pending {
-        gone.push(exe.with_extension("old.exe"));
-    }
-    gone.retain(|p| p.exists());
-    if gone.is_empty() {
+    let (Some(state), Some(dir)) = (up::state_path(), download_dir()) else { return };
+    if up::load_state(&state).retired.is_none() {
         return;
     }
     std::thread::spawn(move || {
         for _ in 0..10 {
-            gone.retain(|p| std::fs::remove_file(p).is_err() && p.exists());
-            if gone.is_empty() {
+            let Ok(guard) = update_lock(&dir) else { return };
+            if !up::sweep_retired(&state, &exe) {
                 return;
             }
+            drop(guard);
             std::thread::sleep(Duration::from_secs(3));
         }
     });
@@ -703,10 +724,10 @@ impl BoardView {
         };
         let tint = if failed { t.bad } else { t.accent };
         Some(
-            div()
-                .id("update-chip")
+            ui::focusable(div().id("update-chip"), &t)
                 .role(gpui::Role::Button)
                 .aria_label(label.clone())
+                .aria_expanded(self.update_open)
                 .flex_none()
                 .h(px(28.))
                 .px(px(10.))
@@ -1081,6 +1102,20 @@ mod tests {
         assert_eq!(known_bytes(Some(dir.clone()), &["cache", "missing"]), Some(3));
         assert_eq!(known_bytes(Some(dir.clone()), &["."]), None);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn cleanup_keeps_linked_downloads_and_staging() {
+        let root = crate::testdir::path("linked-staging");
+        std::fs::create_dir_all(root.join("keep")).unwrap();
+        std::fs::write(root.join("keep/.owner"), OWNER).unwrap();
+        let link = root.join(STAGING);
+        std::os::unix::fs::symlink(root.join("keep"), &link).unwrap();
+        assert!(cached_downloads(&link).is_err());
+        remove_staging(&link);
+        assert!(link.is_symlink() && root.join("keep/.owner").exists());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

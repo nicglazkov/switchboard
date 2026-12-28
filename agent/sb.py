@@ -789,18 +789,29 @@ def sweep_tmp(now=None):
     pq = paths_q()
     for d in (paths()['state'], paths()['handoffs'], pq['queue'], pq['seeds'], SB_HOME, lib_root()):
         try:
-            names = [n for n in os.listdir(d) if n.endswith('.tmp') and not SECRET_TMP_RE.fullmatch(n)]
+            if not _tidy_dir(d):
+                continue
+            names = [n for n in os.listdir(d) if re.fullmatch(r'.+\.[0-9]+\.(?:[0-9]+|[0-9a-f]{8})\.tmp', n)
+                     and not SECRET_TMP_RE.fullmatch(n)]
         except OSError:
             continue
         for n in names:
             try:
                 f = Path(d) / n
-                if f.is_file() and now - f.stat().st_mtime > TMP_ORPHAN_AGE:
+                if not f.is_symlink() and f.is_file() and now - f.stat().st_mtime > TMP_ORPHAN_AGE:
                     f.unlink()
                     gone += 1
             except OSError:
                 pass
     return gone + sweep_git(now)
+
+
+def _mark_git_scratch(folder):
+    try:
+        with (Path(folder) / '.switchboard-git').open('xb') as mark:
+            mark.write(b'Switchboard scratch v1')
+    except OSError:
+        pass  # normal completion still removes this run's temporary folder
 
 
 def sweep_git(now=None):
@@ -813,8 +824,13 @@ def sweep_git(now=None):
     for d in left:
         try:
             st = os.lstat(d)
-            if stat.S_ISDIR(st.st_mode) and me in (None, st.st_uid) and now - st.st_mtime > GIT_ORPHAN_AGE:
-                shutil.rmtree(d, ignore_errors=True)
+            if (not stat.S_ISDIR(st.st_mode) or getattr(st, 'st_file_attributes', 0) & 0x400
+                    or me not in (None, st.st_uid) or now - st.st_mtime <= GIT_ORPHAN_AGE):
+                continue
+            marker = d / '.switchboard-git'
+            info = marker.lstat()
+            if stat.S_ISREG(info.st_mode) and info.st_size == len(b'Switchboard scratch v1') and marker.read_bytes() == b'Switchboard scratch v1':
+                shutil.rmtree(d)
                 gone += 1
         except OSError:
             pass
@@ -5557,7 +5573,9 @@ def gate_moved(inp):
 
 def review_scope(rec):
     cwd = rec.get('review_folder')
-    if not cwd or rec.get('tool') != 'Bash' or rec.get('choices') != ['allow', 'deny']:
+    if (not isinstance(cwd, str) or not cwd or _gate_hidden(cwd)
+            or rec.get('tool') != 'Bash' or rec.get('kind') != 'permission'
+            or any(rec.get(k) for k in ('more', 'hidden', 'cut')) or rec.get('choices') != ['allow', 'deny']):
         return None
     return gate_digest('Bash', [cwd, rec['digest'], rec['line']])
 
@@ -7538,12 +7556,6 @@ def stop_note_get(sid):
 def stop_note_put(sid, note):
     p = _stop_note_path(sid)
     _jput(p, note)
-    for old in p.parent.glob('*.json'):  # a chat that never came back
-        try:
-            if time.time() - old.stat().st_mtime > STOP_NOTE_KEEP:
-                old.unlink()
-        except OSError:
-            pass
 
 
 def stop_note_drop(sid):
@@ -8520,15 +8532,43 @@ PRUNE_MAX = 2000         # files one pass removes at most, so a first pass over 
 SID_FILE_RE = re.compile(r'([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.[A-Za-z0-9_.]+')
 
 
+def _tidy_dir(folder):
+    """Only descend through ordinary folders under the helper's own root."""
+    try:
+        while True:
+            info = folder.lstat()
+            if not stat.S_ISDIR(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
+                return False
+            if folder == SB_HOME:
+                return True
+            if folder == folder.parent:
+                return False
+            folder = folder.parent
+    except OSError:
+        return False
+
+
 def prune_by_age(now):
     """What goes by its age alone, whatever became of its chat: attached files and notes for a new chat (a week), stop
     notes, messages held for a terminal that is gone, and prompt files a killed run left. How many went."""
     gone = prune_uploads(now) + prune_seeds(now)
-    for d, names, keep in ((paths()['state'] / 'stopnotes', '*.json', STOP_NOTE_KEEP), (paths()['pending'], '*.json', 86400),
-                           (SB_HOME / 'tmp', 'prompt-*.txt', 86400)):
-        for f in d.glob(names):
+    for d, pattern, keep in ((paths()['state'] / 'stopnotes', r'[A-Za-z0-9_-]{1,64}\.json', STOP_NOTE_KEEP),
+                             (paths()['pending'], r'[0-9]+\.json', 86400),
+                             (SB_HOME / 'tmp', r'prompt-[0-9]+(?:-[0-9a-f]+)?\.txt', 86400)):
+        if not _tidy_dir(d):
+            continue
+        for f in d.glob('*'):
             try:
-                if f.lstat().st_mtime < now - keep:
+                if not re.fullmatch(pattern, f.name):
+                    continue
+                info = f.lstat()
+                if stat.S_ISREG(info.st_mode) and info.st_mtime < now - keep:
+                    if d.name == 'stopnotes' and stop_note_get(f.stem) is None:
+                        continue
+                    if d.name == 'pending':
+                        rec = _jdict(f)
+                        if not rec.get('session_id') or 'held' not in rec or type(rec.get('ts')) not in (int, float):
+                            continue
                     f.unlink()
                     gone += 1
             except OSError:
@@ -8542,6 +8582,8 @@ def prune_state(now, force=False):
     AND the chat's transcript is gone or as old; nothing is touched when the transcripts cannot be listed at all.
     Returns how many files went (None when it was not due)."""
     stamp = paths()['state'] / 'pruned.json'
+    if not _tidy_dir(stamp.parent):
+        return None
     if not force and 0 <= now - (_jdict(stamp).get('at') or 0) < PRUNE_EVERY:
         return None
     try:
@@ -8571,12 +8613,21 @@ def prune_state(now, force=False):
         except OSError:
             pass
     try:
-        for f in [f for kind in ('*.result.json', '*.start') for f in paths_q()['queue'].glob(kind)]:
+        queue = paths_q()['queue']
+        for f in (f for kind in ('*.result.json', '*.start') if _tidy_dir(queue) for f in queue.glob(kind)):
             if gone >= PRUNE_MAX:
                 break
             try:
-                if f.stat().st_mtime < now - PRUNE_RESULTS_S:
-                    drop(f)
+                info = f.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_mtime >= now - PRUNE_RESULTS_S:
+                    continue
+                if f.suffix == '.start':
+                    if info.st_size <= 5 and f.read_bytes() in (b'start', b'off'):
+                        drop(f)
+                else:
+                    result = _jget(f)
+                    if isinstance(result, dict) and type(result.get('finished')) in (int, float):
+                        drop(f)
             except OSError:
                 pass
     except OSError:
@@ -8594,6 +8645,8 @@ def prune_state(now, force=False):
     if not any_seen:  # no transcripts at all: the Claude folder is missing or moved, not every chat deleted
         return gone
     for d in (paths()['state'], paths()['handoffs']):
+        if not _tidy_dir(d):
+            continue
         try:
             files = list(d.iterdir())
         except OSError:
@@ -8601,6 +8654,13 @@ def prune_state(now, force=False):
         for f in files:
             m = SID_FILE_RE.fullmatch(f.name.removeprefix('thread-'))  # thread-<chat>: a whole thread's summary
             if not m or gone >= PRUNE_MAX:
+                continue
+            suffix = f.name.split('.', 1)[1]
+            if d == paths()['handoffs']:
+                if suffix not in ('md', 'cost.json'):
+                    continue
+            elif suffix not in ('json', 'ping', 'tools', 'held.json', 'ask.json', 'writing.ask.json',
+                                'carry.json', 'unshown.json', 'pass'):
                 continue
             try:
                 if f.name.endswith('.tools') and m.group(1) in live:
@@ -9766,6 +9826,82 @@ UNTITLED = 'Untitled chat'  # a running chat with nothing to name it by yet
 LIST_BAD_MAX = 20  # chats one list pass leaves out before it gives up
 
 
+_job_poll = threading.local()
+_job_counts = {}
+_job_counts_lock = threading.Lock()
+_job_counts_until = 0
+
+
+def _job_count(path, counts, deadline):
+    """Read appended Claude replies once. No number until the whole file is accounted for."""
+    with open(path, 'rb') as f:
+        stat = os.fstat(f.fileno())
+        identity = (stat.st_dev, stat.st_ino)
+        old = counts.get(path)
+        if not old or old[0] != identity or stat.st_size < old[1] or (
+                stat.st_size == old[1] and stat.st_mtime_ns != old[2]):
+            old = (identity, 0, stat.st_mtime_ns, {}, 0, b'')
+        _, offset, _, replies, total, tail = old
+        if tail is None:  # A complete record was unreadable. Appending cannot repair it.
+            return None
+        f.seek(offset)
+        while offset < stat.st_size:
+            if time.monotonic() >= deadline:
+                return None
+            room = 8 * 1024 * 1024 - len(tail)
+            chunk = f.readline(min(room, stat.st_size - offset))
+            if not chunk:
+                return None
+            offset += len(chunk)
+            line = tail + chunk
+            tail = b''
+            if not line.endswith(b'\n'):
+                tail = line if len(chunk) < room else None
+                counts[path] = identity, offset, stat.st_mtime_ns, replies, total, tail
+                return None
+            if b'"assistant"' in line:
+                # Keep an unknown count on malformed input, even if parsing raises.
+                counts[path] = identity, offset, stat.st_mtime_ns, replies, total, None
+                d = json.loads(line)
+                if isinstance(d, dict) and d.get('type') == 'assistant' and not d.get('isSidechain'):
+                    m = d.get('message') or {}
+                    u = m.get('usage')
+                    key = m.get('id') or d.get('uuid')
+                    if not key or not isinstance(u, dict) or any(
+                            type(u.get(k)) is not int or u[k] < 0 for k in ('input_tokens', 'output_tokens')):
+                        return None
+                    value = sum(usage_tokens(u).values())
+                    if type(value) is not int:
+                        return None
+                    total += value - replies.get(key, 0)
+                    replies[key] = value
+            counts[path] = identity, offset, stat.st_mtime_ns, replies, total, tail
+        return total if replies and not tail else None
+
+
+def _job_usage(files, rows):
+    global _job_counts_until
+    with _job_counts_lock:
+        # A list for a different purpose may arrive between fleet polls.
+        if not files:
+            if time.monotonic() >= _job_counts_until:
+                _job_counts.clear()
+            return
+        _job_counts_until = time.monotonic() + 300
+        for path in set(_job_counts).difference(files.values()):
+            del _job_counts[path]
+        deadline = time.monotonic() + 0.12
+        for row in rows:
+            path = files.get(row.get('sid'))
+            if path and row.get('agent', AGENT_CLAUDE) == AGENT_CLAUDE:
+                try:
+                    n = _job_count(path, _job_counts, deadline)
+                    if n is not None:
+                        row['tokens'] = n
+                except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+                    continue
+
+
 def list_sessions(now, agents, replaced_out=None, procs=None):
     """The machine's chats. One whose transcript cannot be read (a damaged file, a record in a shape this helper does
     not know) is left out and logged, and the rest of the list is as it would have been. It waits LIST_LOCK_WAIT for
@@ -9917,6 +10053,8 @@ def _list_sessions(now, agents, replaced_out, procs, skip, at):
     sched_before, sched_spent = dict(sched), 0.0
     for r in show:
         sid, f, c, a, active = r['sid'], r['f'], r['c'], r['a'], r['active']
+        if sid in getattr(_job_poll, 'wanted', ()):
+            _job_poll.files[sid] = f
         at['sid'] = sid
         turn_open = None  # only read where Claude Code's own word is in doubt: the server trusts status otherwise
         if a.get('status') == 'busy' or a.get('state') == 'running':
@@ -11553,13 +11691,24 @@ def rpc(req, now, agents=None):
                 device = {'os': os_name(), 'form': None}
             known = agents_known(ags)
             failures = []
-            sessions = agent_rows(now, ags, replaced, procs, uptime_s(), include_acp=True, prune=True, failures=failures)
+            requested = req.get('master_counters')
+            files = {}
+            _job_poll.files = files
+            _job_poll.wanted = {k for k in requested if isinstance(k, str)} if isinstance(requested, list) else set()
+            try:
+                sessions = agent_rows(now, ags, replaced, procs, uptime_s(), include_acp=True, prune=True, failures=failures)
+            finally:
+                del _job_poll.files, _job_poll.wanted
             known = known and not failures
             try:
                 handover_rows(sessions + replaced)
             except Exception:
                 log(f'handover links failed: {traceback.format_exc(limit=2)}')
             sessions, replaced = _only_sendable(sessions), _only_sendable(replaced)
+            try:
+                _job_usage(files, sessions + replaced)
+            except Exception:
+                log_once('job-counts', 'Job token counts unavailable.')
             try:
                 end_overdue()
                 prune_state(now)
@@ -13969,10 +14118,13 @@ def prune_seeds(now):
     """Notes for a new chat go after a week: a used one a week after it was used, one nobody used a week after it was
     written, unless a chat still waits for it."""
     old = []
-    for f in paths_q()['seeds'].glob('*.md'):
+    seeds = paths_q()['seeds']
+    if not _tidy_dir(seeds):
+        return 0
+    for f in seeds.glob('*.md'):
         m = re.fullmatch(r'([0-9a-f]{12})(\.msg|\.note)?(\.used)?\.md', f.name)
         try:
-            if m and f.stat().st_mtime < now - SEED_KEEP:
+            if m and not f.is_symlink() and f.stat().st_mtime < now - SEED_KEEP:
                 old.append((m.group(1), f))
         except OSError:
             pass
@@ -17096,9 +17248,35 @@ def upload_name(name):
     return f'{stem}.{ext}' if ext else stem
 
 
+def _upload_receipt(path, info):
+    import hashlib
+    identity = (path.name, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+    return path.with_name('.sb-upload-' + hashlib.sha256(repr(identity).encode()).hexdigest())
+
+
+def _mark_upload(path):
+    with _upload_receipt(path, path.lstat()).open('xb') as f:
+        f.write(b'Switchboard upload v1')
+
+
+def _owned_upload(path, info):
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or getattr(info, 'st_file_attributes', 0) & 0x400:
+        return None
+    mark = _upload_receipt(path, info)
+    try:
+        st = mark.lstat()
+        if stat.S_ISREG(st.st_mode) and st.st_size == len(b'Switchboard upload v1') and mark.read_bytes() == b'Switchboard upload v1':
+            return mark
+    except OSError:
+        pass
+    return None
+
+
 def prune_uploads(now=None):
     """Days older than a week, and parts of uploads that never finished, are removed."""
     now, root = now or time.time(), uploads_root()
+    if not _tidy_dir(root):
+        return 0
     try:
         days = list(root.iterdir())
     except OSError:
@@ -17107,10 +17285,22 @@ def prune_uploads(now=None):
     for d in days:
         try:
             st = d.lstat()
-            if d.is_dir() and not d.is_symlink() and re.fullmatch(r'\d{4}-\d{2}-\d{2}', d.name) and st.st_mtime < now - UPLOAD_KEEP_S:
-                shutil.rmtree(d, ignore_errors=True)
-                gone += 1
-            elif d.name.startswith('.part-') and st.st_mtime < now - 86400:
+            if _tidy_dir(d) and re.fullmatch(r'\d{4}-\d{2}-\d{2}', d.name) and st.st_mtime < now - UPLOAD_KEEP_S:
+                removed = False
+                for path in list(d.iterdir()):
+                    if path.name.startswith('.sb-upload-'):
+                        continue
+                    info = path.lstat()
+                    mark = _owned_upload(path, info)
+                    if mark and info.st_mtime < now - UPLOAD_KEEP_S:
+                        path.unlink()
+                        mark.unlink()
+                        removed = True
+                if removed:
+                    gone += 1
+                    d.rmdir()  # only if no other files remain
+            elif (stat.S_ISREG(st.st_mode) and d.name.startswith('.part-')
+                  and UPLOAD_ID.fullmatch(d.name[6:]) and st.st_mtime < now - 86400):
                 d.unlink()
                 gone += 1
         except OSError:
@@ -17273,7 +17463,11 @@ def rpc_upload(req, now=None):
         raise ValueError('bad upload data')
     root = uploads_root()
     root.mkdir(parents=True, exist_ok=True)
+    if not _tidy_dir(root):
+        raise ValueError('Check the upload folder.')
     part = root / f'.part-{uid}'
+    if part.is_symlink():
+        raise ValueError('Check the partial upload.')
     if off == 0:
         prune_uploads(now)
         parts, total = [], size
@@ -17281,7 +17475,9 @@ def rpc_upload(req, now=None):
             if p == part:
                 continue  # restarting this upload replaces its old bytes
             try:
-                st = p.stat()
+                st = p.lstat()
+                if not stat.S_ISREG(st.st_mode) or not UPLOAD_ID.fullmatch(p.name[6:]):
+                    continue
             except FileNotFoundError:
                 continue  # another upload just finished
             parts.append((st.st_mtime, p, st.st_size))
@@ -17289,14 +17485,25 @@ def rpc_upload(req, now=None):
         for _, p, length in sorted(parts):
             if total <= UPLOAD_PARTS_MAX:
                 break
-            p.unlink(missing_ok=True)
+            try:
+                p.unlink()
+            except FileNotFoundError:
+                continue
             total -= length
-        part.write_bytes(data)
-    else:
-        if not part.is_file() or part.stat().st_size != off:
+    try:
+        info = part.lstat()
+    except FileNotFoundError:
+        info = None
+    if info is not None:
+        # (ours by its name: 32 random digits in our own folder. A cut off or older upload can always start over)
+        if off and not (stat.S_ISREG(info.st_mode) and info.st_size == off):
             raise ValueError('the upload lost its place, so it stopped. Try again.')
-        with open(part, 'ab') as f:
-            f.write(data)
+        if not off:
+            part.unlink()
+    elif off:
+        raise ValueError('the upload lost its place, so it stopped. Try again.')
+    with open(part, 'ab' if off else 'xb') as f:
+        f.write(data)
     have = part.stat().st_size
     if have > size:
         part.unlink()
@@ -17314,6 +17521,8 @@ def rpc_upload(req, now=None):
         raise
     day = root / _dt.datetime.fromtimestamp(now or time.time()).strftime('%Y-%m-%d')
     day.mkdir(exist_ok=True)
+    if not _tidy_dir(day):
+        raise ValueError('Check the upload folder.')
     stem, dot, ext = name.rpartition('.')
     if not dot:
         stem, ext = name, ''
@@ -17334,7 +17543,12 @@ def rpc_upload(req, now=None):
     except OSError:
         # Release our empty reservation so a retry can use the original name.
         dest.unlink(missing_ok=True)
+        part.unlink(missing_ok=True)
         raise
+    try:
+        _mark_upload(dest)
+    except OSError:
+        pass
     return {'ok': True, 'path': str(dest), 'name': dest.name, 'size': have}
 
 
@@ -32818,6 +33032,8 @@ def codex_rows(now, alive=None, procs=None, up=None):
              'url': None, 'handoff': False, 'handoff_fresh': False, 'flags': flags, 'started': info['first_ts'] or r.get('created'),
              'now': dict(flags), 'launch': None, 'handoff_of': None, 'last_ts': info['last_ts'], 'archived': None,
              'account': a['id'], 'agent': AGENT_CODEX}
+        if r['sid'] in getattr(_job_poll, 'wanted', ()) and type(info.get('tokens')) is int and info['tokens'] >= 0:
+            s['tokens'] = info['tokens']
         if info.get('turn_error') and status not in ('busy', 'waiting'):
             s.update(state='failed', turn_error=info['turn_error'])
         if r.get('tools_missing'):
@@ -37548,6 +37764,7 @@ def rpc_changes(verb, req):
     sweep_git()
     own = Path(tempfile.mkdtemp(prefix='sb-git-')).resolve()
     try:
+        _mark_git_scratch(own)
         return {'chat_evidence': chat_evidence, 'changes': change_list, 'change_diff': change_diff, 'pr': pull_request, 'pr_again': pull_request_again,
                 'pr_open': pull_request_open}[verb](req, own)
     except _Slow:
@@ -38400,6 +38617,7 @@ def _tidy_snapshots(repo, now):
                for line in history.splitlines() for sha in line.split(None, 2)[:2]):
             continue
         with tempfile.TemporaryDirectory(prefix='sb-git-') as scratch:
+            _mark_git_scratch(scratch)
             check = _Git(repo.exe, *got, scratch, seconds=3, master='status')
             if check.subs or check.common != repo.gdir or check.unsure:
                 continue
@@ -38749,6 +38967,7 @@ def rpc_workspace(verb, req):
     sweep_git()
     own = Path(tempfile.mkdtemp(prefix='sb-git-')).resolve()
     try:
+        _mark_git_scratch(own)
         return {
             'ws_probe': ws_probe, 'ws_have': ws_have, 'ws_snapshot': ws_snapshot,
             'ws_apply': ws_apply, 'ws_verify': ws_verify, 'ws_drop': ws_drop,

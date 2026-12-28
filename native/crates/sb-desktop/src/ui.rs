@@ -9,6 +9,23 @@ use sb_core::Lamp;
 
 use crate::theme::{NUM, Theme};
 
+/// Text follows the window's rem size. Canvas coordinates stay in pixels.
+pub fn font(size: f32) -> gpui::Rems {
+    gpui::rems(size / 16.)
+}
+
+pub fn text_scale(setting: Option<f32>) -> f32 {
+    setting.filter(|v| v.is_finite()).unwrap_or(1.).clamp(1., 1.5)
+}
+
+#[test]
+fn text_size_stays_in_the_settings_range() {
+    assert_eq!(text_scale(None), 1.);
+    assert_eq!(text_scale(Some(f32::NAN)), 1.);
+    assert_eq!(text_scale(Some(1.3)), 1.3);
+    assert_eq!(text_scale(Some(3.)), 1.5);
+}
+
 /// How long buttons stay dead after what they stand for changed.
 #[cfg(not(test))]
 const QUIET: Duration = Duration::from_millis(500);
@@ -194,7 +211,7 @@ pub fn loading(t: &Theme, id: impl Into<gpui::ElementId>, text: impl Into<Shared
         .flex()
         .items_center()
         .gap(px(sb_core::chat_states::GAP))
-        .text_size(px(13.))
+        .text_size(font(13.))
         .text_color(t.faint)
         .child(spinner(id, 14., t.dim))
         .child(text.into())
@@ -287,12 +304,12 @@ fn tag_in(text: &str, bg: Hsla, ink: Hsla) -> Div {
     div()
         .flex_none()
         .px(px(6.))
-        .h(px(18.))
+        .h(font(18.))
         .flex()
         .items_center()
         .rounded(px(R_CHIP))
         .bg(bg)
-        .text_size(px(11.))
+        .text_size(font(11.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(ink)
         .child(text.to_string())
@@ -303,8 +320,8 @@ pub fn state_pill(t: &Theme, text: &str, c: Hsla) -> Div {
     use sb_core::chat_states::{CHIP_FONT, CHIP_INSET, CHIP_RADIUS, CHIP_VERTICAL};
     tag_in(text, c.alpha(if t.dark { 0.16 } else { 0.12 }), c)
         .rounded(px(CHIP_RADIUS))
-        .text_size(px(CHIP_FONT))
-        .h(px(CHIP_FONT + 2.0 * CHIP_VERTICAL + 1.0))
+        .text_size(font(CHIP_FONT))
+        .h(font(CHIP_FONT + 2.0 * CHIP_VERTICAL + 1.0))
         .px(px(CHIP_INSET))
 }
 
@@ -318,13 +335,13 @@ pub fn name_tag(t: &Theme, text: &str, kind: Option<sb_core::names::TagKind>) ->
             .flex_none()
             .pl(px(4.))
             .pr(px(6.))
-            .h(px(18.))
+            .h(font(18.))
             .flex()
             .items_center()
             .gap(px(3.))
             .rounded(px(R_CHIP))
             .bg(soft)
-            .text_size(px(11.))
+            .text_size(font(11.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(t.accent)
             .child(icon("for", 10., t.accent))
@@ -341,13 +358,13 @@ pub fn sent_mark(t: &Theme) -> Div {
         .flex_none()
         .pl(px(4.))
         .pr(px(6.))
-        .h(px(18.))
+        .h(font(18.))
         .flex()
         .items_center()
         .gap(px(3.))
         .rounded(px(R_CHIP))
         .bg(t.chip_bg)
-        .text_size(px(11.))
+        .text_size(font(11.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(t.ink2)
         .child(icon("for", 10., t.dim))
@@ -367,7 +384,7 @@ pub fn note_tag(t: &Theme, ic: &str, text: &str) -> Div {
         .border_1()
         .border_color(t.line2)
         .font_family(NUM)
-        .text_size(px(10.5))
+        .text_size(font(10.5))
         .text_color(t.ink2)
         .child(icon(ic, 11., t.ink2))
         .child(text.to_uppercase())
@@ -390,14 +407,14 @@ pub fn kbd_in(key: &str, ink: Hsla, ring: Hsla) -> Div {
         .rounded(px(R_MIN))
         .shadow(vec![Theme::ring(ring)])
         .font_family(NUM)
-        .text_size(px(10.5))
+        .text_size(font(10.5))
         .text_color(ink)
         .child(SharedString::from(key.to_string()))
 }
 
 /// Section label: small, bold, uppercase.
 pub fn lbl(text: &str, color: Hsla) -> Div {
-    div().text_size(px(9.5)).font_weight(FontWeight::BOLD).text_color(color).child(text.to_uppercase())
+    div().text_size(font(9.5)).font_weight(FontWeight::BOLD).text_color(color).child(text.to_uppercase())
 }
 
 /// A thin meter with an optional tick (where the week lands, or the 150k line).
@@ -417,7 +434,7 @@ pub fn meter(t: &Theme, frac: f32, color: Hsla, tick: Option<f32>, h: f32) -> Di
 
 /// Number text (JetBrains Mono).
 pub fn num(text: impl Into<SharedString>, size: f32, color: Hsla) -> Div {
-    div().flex_none().font_family(NUM).text_size(px(size)).text_color(color).child(text.into())
+    div().flex_none().font_family(NUM).text_size(font(size)).text_color(color).child(text.into())
 }
 
 /// Makes a control a keyboard stop: Tab reaches it, Enter or Space presses it, and it shows the focus ring only when
@@ -452,7 +469,7 @@ pub fn ghost(t: &Theme, id: impl Into<gpui::ElementId>, label: Option<&str>, ic:
         .flex()
         .items_center()
         .rounded(px(R_ITEM))
-        .text_size(px(12.))
+        .text_size(font(12.))
         .text_color(t.dim)
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
@@ -475,7 +492,7 @@ pub fn line_btn(t: &Theme, id: impl Into<gpui::ElementId>, h: f32) -> gpui::Stat
         .items_center()
         .rounded(px(R_CTRL))
         .shadow(vec![Theme::ring(t.line2)])
-        .text_size(px(12.5))
+        .text_size(font(12.5))
         .text_color(t.ink)
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
@@ -498,7 +515,7 @@ pub fn primary_btn(t: &Theme, id: impl Into<gpui::ElementId>, h: f32) -> gpui::S
         .bg(t.accent)
         .text_color(t.on_accent)
         .font_weight(FontWeight::BOLD)
-        .text_size(px(13.))
+        .text_size(font(13.))
         .cursor_pointer()
         .hover(move |s| s.bg(hov))
         .active(move |s| s.bg(down))
@@ -583,7 +600,7 @@ pub fn seg_btn(t: &Theme, id: impl Into<gpui::ElementId>, on: bool, disabled: bo
         .flex()
         .items_center()
         .rounded(px(R_ITEM))
-        .text_size(px(12.5))
+        .text_size(font(12.5))
         .when(on, |d| d.bg(t.panel).shadow(vec![Theme::ring(t.line2)]).text_color(t.ink).font_weight(FontWeight::BOLD))
         .when(!on && !disabled, |d| {
             d.text_color(t.ink2).cursor_pointer().hover(move |s| s.bg(hover)).active(move |s| s.bg(down))
@@ -733,7 +750,7 @@ pub fn check_chip(
         .when(!locked, |d| d.cursor_pointer())
         .when(!on && !locked, |d| d.hover(move |s| s.bg(hover)))
         .when(locked, |d| d.opacity(0.7))
-        .text_size(px(12.5))
+        .text_size(font(12.5))
         .text_color(if on { t.ink } else { t.ink2 })
         .child(check_mark(t, on, locked))
         .child(icon(ic, 13., if on { accent } else { t.dim }))
@@ -773,7 +790,7 @@ pub fn check_line(t: &Theme, id: impl Into<gpui::ElementId>, on: bool, label: &s
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
         .active(move |s| s.bg(press))
-        .text_size(px(12.5))
+        .text_size(font(12.5))
         .text_color(t.ink2)
         .child(check_mark(t, on, false))
         .child(div().whitespace_nowrap().child(label.to_string()))
@@ -791,7 +808,7 @@ pub fn tool_chip(t: &Theme, name: &str) -> Div {
         .gap(px(5.))
         .rounded(px(R_CHIP))
         .bg(t.chip_bg)
-        .text_size(px(12.))
+        .text_size(font(12.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(t.chip_ink)
         .child(icon("cube", 12., t.dim))
@@ -878,8 +895,8 @@ pub fn setting_row(
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .child(wrap(label.into()).text_size(px(13.5)).font_weight(FontWeight::MEDIUM).text_color(t.ink))
-                .children(note.map(|n| wrap(n).text_size(px(12.5)).line_height(relative(1.4)).text_color(t.faint))),
+                .child(wrap(label.into()).text_size(font(13.5)).font_weight(FontWeight::MEDIUM).text_color(t.ink))
+                .children(note.map(|n| wrap(n).text_size(font(12.5)).line_height(relative(1.4)).text_color(t.faint))),
         )
         .children(ctl.map(|c| div().flex_none().max_w_full().child(c)))
 }
@@ -905,9 +922,9 @@ pub fn option_row(
                 .flex()
                 .flex_col()
                 .gap(px(3.))
-                .child(wrap(label.into()).text_size(px(13.5)).font_weight(FontWeight::MEDIUM).text_color(t.ink))
-                .child(wrap(note.into()).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.ink2))
-                .child(wrap(small.into()).text_size(px(11.5)).line_height(relative(1.4)).text_color(t.faint)),
+                .child(wrap(label.into()).text_size(font(13.5)).font_weight(FontWeight::MEDIUM).text_color(t.ink))
+                .child(wrap(note.into()).text_size(font(12.5)).line_height(relative(1.45)).text_color(t.ink2))
+                .child(wrap(small.into()).text_size(font(11.5)).line_height(relative(1.4)).text_color(t.faint)),
         )
         .child(div().flex_none().pt(px(1.)).child(ctl))
 }
@@ -952,11 +969,11 @@ pub fn setup_card(
                 .gap(px(3.))
                 .child(
                     wrap(title.into())
-                        .text_size(px(sb_core::chat_states::BODY))
+                        .text_size(font(sb_core::chat_states::BODY))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.ink),
                 )
-                .child(wrap(body.into()).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.dim))
+                .child(wrap(body.into()).text_size(font(12.5)).line_height(relative(1.45)).text_color(t.dim))
                 .children(action.map(|a| {
                     div().mt(px(10.)).flex().flex_wrap().items_center().gap(px(sb_core::chat_states::GAP)).child(a)
                 })),
@@ -965,7 +982,7 @@ pub fn setup_card(
 
 /// The setup card's button, which goes to where the feature is set up ("Open Settings", "Open Library").
 pub fn setup_btn(t: &Theme, id: impl Into<gpui::ElementId>, label: &str) -> gpui::Stateful<Div> {
-    line_btn(t, id, 30.).aria_label(label.to_string()).px(px(12.)).text_size(px(12.5)).child(label.to_string())
+    line_btn(t, id, 30.).aria_label(label.to_string()).px(px(12.)).text_size(font(12.5)).child(label.to_string())
 }
 
 /// The compact form of the setup card, for a line inside a sheet: a note and the button that sets it up.
@@ -982,9 +999,14 @@ pub fn setup_note(t: &Theme, ic: &str, text: impl Into<SharedString>, btn: gpui:
         .gap(px(sb_core::chat_states::GAP))
         .child(icon(ic, 13., t.accent))
         .child(
-            wrap(text.into()).flex_1().min_w(px(180.)).text_size(px(12.)).line_height(relative(1.4)).text_color(t.ink2),
+            wrap(text.into())
+                .flex_1()
+                .min_w(px(180.))
+                .text_size(font(12.))
+                .line_height(relative(1.4))
+                .text_color(t.ink2),
         )
-        .child(btn.h(px(26.)).px(px(10.)).text_size(px(12.)))
+        .child(btn.h(px(26.)).px(px(10.)).text_size(font(12.)))
 }
 
 /// Which dropdown is open in a view, if any. A click outside closes it; the click on its own trigger that did so
@@ -1044,7 +1066,7 @@ pub fn dropdown(
         .max_w(px(280.))
         .when(open, |d| d.bg(t.press))
         .when_some(ic, |d, i| d.child(icon(i, 13., t.dim)))
-        .child(line(label).text_size(px(12.5)))
+        .child(line(label).text_size(font(12.5)))
         .child(icon("down", 11., t.faint))
 }
 
@@ -1311,7 +1333,7 @@ pub fn drop_menu(
             .items_center()
             .gap(px(sb_core::chat_states::GAP))
             .rounded(px(R_ITEM))
-            .text_size(px(13.))
+            .text_size(font(13.))
             .text_color(if it.off {
                 t.faint
             } else if it.on {
@@ -1320,7 +1342,7 @@ pub fn drop_menu(
                 t.ink2
             })
             .when(it.on, |d| d.font_weight(FontWeight::SEMIBOLD))
-            .when(it.fold.is_some(), |d| d.mt(px(2.)).text_size(px(12.)).text_color(t.dim))
+            .when(it.fold.is_some(), |d| d.mt(px(2.)).text_size(font(12.)).text_color(t.dim))
             .children(it.icon)
             .child(match it.sub {
                 Some(sub) => div()
@@ -1332,7 +1354,7 @@ pub fn drop_menu(
                     .child(wrap(it.label))
                     .child(
                         wrap(sub)
-                            .text_size(px(11.5))
+                            .text_size(font(11.5))
                             .font_weight(FontWeight::NORMAL)
                             .line_height(relative(1.3))
                             .text_color(t.dim),
@@ -1426,7 +1448,7 @@ impl gpui::Render for Tip {
             .border_1()
             .border_color(t.line)
             .shadow(t.drop())
-            .text_size(px(12.))
+            .text_size(font(12.))
             .text_color(t.ink2)
             .child(self.0.clone())
     }

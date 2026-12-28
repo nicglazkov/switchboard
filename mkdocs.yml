@@ -23,6 +23,7 @@ exclude_docs: |
   /HANDOFF.md
   /STATUS.md
   /measurements.md
+  /storage.md
   /model-notes.md
   /rebuild.md
   /release-by-hand.md

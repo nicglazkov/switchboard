@@ -517,29 +517,40 @@ def ssh_transport(target, req, timeout):
             pass
 
 
+def reviewable(session):
+    asks = session.get('asks')
+    if session.get('kind') != 'background' or not isinstance(asks, list) or len(asks) != 1:
+        return None
+    a = asks[0]
+    if (not isinstance(a, dict) or a.get('tool') != 'Bash' or a.get('kind') != 'permission'
+            or a.get('choices') != ['allow', 'deny'] or any(a.get(k) for k in ('more', 'cut', 'hidden'))
+            or not all(isinstance(a.get(k), str) and a[k].strip() and a[k].isprintable()
+                       for k in ('review', 'id', 'line', 'folder'))):
+        return None
+    return a
+
+
 def matching_permissions(machines):
-    groups, seen = {}, set()
+    groups, seen, ambiguous = {}, set(), set()
     for m in machines:
         if not m.get('online') or 'answer' not in (m.get('features') or []):
             continue
         for s in m.get('sessions') or []:
-            asks = s.get('asks')
-            if s.get('kind') != 'background' or not isinstance(asks, list) or len(asks) != 1:
-                continue
-            a = asks[0]
-            if (not isinstance(a, dict) or not a.get('review') or a.get('tool') != 'Bash'
-                    or a.get('choices') != ['allow', 'deny'] or a.get('kind') != 'permission'
-                    or any(a.get(k) for k in ('more', 'cut', 'hidden'))
-                    or not all(isinstance(a.get(k), str) and a[k] for k in ('review', 'id', 'line', 'folder'))):
-                continue
             identity = (m['name'], s.get('sid'))
-            if not identity[1] or identity in seen:
+            if not isinstance(identity[1], str) or not identity[1]:
+                continue
+            if identity in seen:
+                ambiguous.add(identity)
                 continue
             seen.add(identity)
+            a = reviewable(s)
+            if not a:
+                continue
             key = a['review'], a['line'], a['folder']
             groups.setdefault(key, []).append(dict(machine=m['name'], sid=s['sid'], id=a['id'],
                 review=a['review'], command=a['line'], folder=a['folder'], title=s.get('title') or s['sid']))
-    return [rows for rows in groups.values() if len(rows) > 1]
+    clean = ([r for r in rows if (r['machine'], r['sid']) not in ambiguous] for rows in groups.values())
+    return [rows for rows in clean if len(rows) > 1]
 
 
 class Forecast:
@@ -901,8 +912,11 @@ class Fleet:
                     sessions = self.state.get(m['name'], {}).get('sessions') or []
                     working = any(self._live(m['name'], s, self.clock()).get('activity') == 'working' for s in sessions)
                 req['keep_awake'] = working or m['target'] == 'node:' + str(self.own_machine() or '')
-        if getattr(self, 'master_disk', False):
+        if getattr(self, 'master_disk', False) or self.clock() < getattr(self, 'master_disk_until', 0):
             req['master_disk'] = True
+        counters = getattr(self, 'master_counters', {}).get(m['name'])
+        if counters:
+            req['master_counters'] = counters
         if m.get('root'):
             req['root'] = m['root']
         if isinstance(m.get('roam'), bool):  # nobody chose it here: the computer keeps the limit it has (#597)

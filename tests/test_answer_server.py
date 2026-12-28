@@ -241,7 +241,13 @@ class AnswerServerTest(unittest.TestCase):
         self.fails(409, old_app, '/api/answer', base, APP)
         self.assertEqual(self.m.got('answer'), [])
 
-        app = self.chat(status='waiting', asks=[{'id': QID, 'review': 'scope'}])
+        ask = dict(id=QID, review='scope', kind='permission', tool='Bash', choices=['allow', 'deny'],
+                   line='make test', folder='/project')
+        for asks in ([ask, ask], [dict(ask, hidden=True)], [dict(ask, choices=['allow', 'always', 'deny'])]):
+            changed = self.chat(status='waiting', asks=asks)
+            self.fails(409, changed, '/api/answer', base, APP)
+            self.assertEqual(self.m.got('answer'), [])
+        app = self.chat(status='waiting', asks=[ask])
         for bad_body, bad_ua in (
             (dict(base, by='chat'), APP),
             (base, 'curl/8.0 SwitchboardDesktop/1'),

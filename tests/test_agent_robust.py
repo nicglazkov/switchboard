@@ -459,7 +459,9 @@ class TidyTest(RpcBase):
 
     def put(self, d, name, at):
         f = d / name
-        f.write_text('{}')
+        f.write_text('{"session_id":"test","held":"hi","ts":1}' if d.name == 'pending' else
+                     '{"kind":"working","at":1}' if d.name == 'stopnotes' else
+                     '{"finished":1}' if name.endswith('.result.json') else '{}')
         self.os.utime(f, (at, at))
         return f
 
@@ -551,6 +553,38 @@ class TidyTest(RpcBase):
         self.sb.prune_seeds(time.time())
         self.assertTrue(used.exists())
 
+    def test_tidy_leaves_linked_uploads_and_seed_folders_alone(self):
+        outside = self.root / 'other'
+        outside.mkdir()
+        day = outside / '2020-01-01'
+        day.mkdir()
+        self.put(day, 'keep', self.long_ago)
+        os.utime(day, (self.long_ago, self.long_ago))
+        seed = self.put(outside, 'a' * 12 + '.md', self.long_ago)
+        for name in ('uploads', 'seeds'):
+            folder = self.sb.SB_HOME / name
+            if folder.exists():
+                folder.rmdir()
+            try:
+                folder.symlink_to(outside, target_is_directory=True)
+            except OSError:
+                self.skipTest('directory links unavailable')
+        self.assertEqual(self.sb.prune_uploads(NOW), 0)
+        self.assertEqual(self.sb.prune_seeds(NOW), 0)
+        self.assertTrue(seed.exists() and (day / 'keep').exists())
+
+    def test_unrelated_old_files_survive_both_cleanup_paths(self):
+        notes = self.state / 'stopnotes'
+        notes.mkdir()
+        keep = [notes / 'personal.json', self.sb.paths()['pending'] / '123.json', self.queue / 'personal.result.json', self.queue / 'personal.start',
+                self.handoffs / f'{self.GONE}.txt']
+        for path in keep:
+            path.write_text('{"mine":true}')
+            self.os.utime(path, (1, 1))
+        self.sb.stop_note_put(self.NEW, dict(kind='working', at=NOW))
+        self.sb.prune_state(NOW, force=True)
+        self.assertTrue(all(path.exists() for path in keep))
+
     def test_what_nothing_else_removes_goes_by_its_age(self):
         day = 86400
         (self.state / 'stopnotes').mkdir()
@@ -560,7 +594,9 @@ class TidyTest(RpcBase):
                self.put(self.sb.SB_HOME / 'tmp', 'prompt-1-ab.txt', NOW - 2 * day),
                self.put(self.handoffs, f'thread-{self.GONE}.md', self.long_ago),
                self.put(self.handoffs, f'thread-{self.GONE}.cost.json', self.long_ago)]
-        keep = [self.put(self.state / 'stopnotes', f'{self.OLD}.json', NOW - 59 * day),
+        keep = [self.put(self.sb.paths()['pending'], 'personal.json', self.long_ago),
+                self.put(self.sb.SB_HOME / 'tmp', 'prompt-draft.txt', self.long_ago),
+                self.put(self.state / 'stopnotes', f'{self.OLD}.json', NOW - 59 * day),
                 self.put(self.sb.paths()['pending'], '4243.json', NOW - 600),
                 self.put(self.sb.SB_HOME / 'tmp', 'prompt-2-ab.txt', NOW - 600),
                 self.put(self.handoffs, f'thread-{self.NEW}.md', self.long_ago)]

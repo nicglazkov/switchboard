@@ -7,7 +7,7 @@ description: Answer a waiting Claude Code chat from its card on the Switchboard 
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
 !!! note ""
-    This page covers the desktop app. Sending an answer needs the chat's computer to be online.
+    The card instructions cover the desktop app. The section on matching permissions also covers iPhone. Sending an answer needs the chat's computer to be online.
 
 This page shows how to reply to a Claude Code chat that is waiting for you, without going to the computer it
 runs on. The board is the app's main view of every chat. A waiting chat's card sits in the **Needs you** column
@@ -211,3 +211,9 @@ your answer when the computer is back on the board.
 
 Turn **Summarize waiting chats** on, or type your answer in the box. See
 [Where the question comes from](#where-the-question-comes-from).
+
+## Review matching permissions together
+
+On desktop and iPhone, **Review together** groups matching Bash permission requests. Check the command, folder, chat and computer for each one. Select only the chats you mean, then allow once or deny. Unselected questions stay open.
+
+Check the result for each chat. If a question changed, review it again. If a reply was lost, refresh the board and check the chat before answering again.

@@ -1,7 +1,7 @@
 //! What an agent still needs from the person while it works on (#652): the button in a chat's top corner, the list it
 //! opens, the line under the header while the agent can't go on, and on the board the same for every chat. The items,
-//! and how a link or a command may be shown, are sb_core::todo. Nothing here runs a command or answers a permission:
-//! a command is only copied, and permissions are never in the list.
+//! and how a link or a command may be shown, are sb_core::todo.
+//! Matching permissions have their own review and a separate button for the final answer.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -584,6 +584,32 @@ pub struct ForYou {
     _subs: [Subscription; 3],
 }
 
+fn selected_rows(
+    rows: &[sb_core::api::PermissionReview],
+    mut selected: HashSet<String>,
+) -> Vec<sb_core::api::PermissionReview> {
+    rows.iter().filter(|r| selected.remove(&review_key(r))).cloned().collect()
+}
+
+#[test]
+fn only_selected_questions_get_one_answer() {
+    let mut rows: Vec<_> = (0..5)
+        .map(|n| sb_core::api::PermissionReview {
+            machine: "desk".into(),
+            sid: n.to_string(),
+            id: format!("q{n}"),
+            title: "Build".into(),
+            command: "make test".into(),
+            folder: "/project".into(),
+            review: "scope".into(),
+        })
+        .collect();
+    let mut picked: HashSet<_> = rows.iter().take(3).map(review_key).collect();
+    picked.remove(&review_key(&rows[1]));
+    rows.push(rows[0].clone());
+    assert_eq!(selected_rows(&rows, picked), vec![rows[0].clone(), rows[2].clone()]);
+}
+
 fn review_key(row: &sb_core::api::PermissionReview) -> String {
     format!("{:?}", (&row.machine, &row.sid, &row.id, &row.review))
 }
@@ -792,6 +818,7 @@ impl ForYou {
             return;
         }
         self.reply = None;
+        self.selected.clear();
         (self.go, self.at) = (None, None);
         self.full.clear();
         if let Some(f) = self.before.take() {
@@ -1534,11 +1561,22 @@ impl ForYou {
             if let Some(result) = self.receipts.get(&id) {
                 list = list.child(ui::wrap(result.clone()));
             } else {
+                let shown = row.clone();
                 list = list.child(
                     ui::line_btn(t, SharedString::from(format!("select-{id}")), 36.)
-                        .aria_label(format!("Select {} on {} in {}", row.command, row.machine, row.folder))
+                        .aria_label(format!(
+                            "{} {} on {} in {}: {}",
+                            if self.selected.contains(&id) { "Deselect" } else { "Select" },
+                            row.title,
+                            row.machine,
+                            row.folder,
+                            row.command
+                        ))
                         .child(if self.selected.contains(&id) { "Selected" } else { "Select" })
                         .on_click(self.press(false, cx, move |v, _, cx| {
+                            if !v.review.contains(&shown) || v.receipts.contains_key(&id) {
+                                return;
+                            }
                             if !v.selected.remove(&id) {
                                 v.selected.insert(id.clone());
                             }
@@ -1551,16 +1589,18 @@ impl ForYou {
         if n > 0 && !waiting {
             for (choice, title) in [("allow", format!("Allow {n} once")), ("deny", format!("Deny {n}"))] {
                 let ids = self.selected.clone();
-                list = list.child(ui::line_btn(t, choice, 36.).child(title).on_click(self.press(
-                    false,
-                    cx,
-                    move |v, _, cx| {
-                        if ids == v.selected {
+                let displayed = self.review.clone();
+                list = list.child(ui::line_btn(t, choice, 36.).aria_label(title.clone()).child(title).on_click(
+                    self.press(false, cx, move |v, _, cx| {
+                        if ids == v.selected && displayed == v.review {
                             v.send_permissions(choice, cx);
                         }
-                    },
-                )));
+                    }),
+                ));
             }
+        }
+        if waiting {
+            return list;
         }
         list.child(ui::line_btn(t, "review-done", 36.).child("Done reviewing").on_click(self.press(
             false,
@@ -1590,9 +1630,9 @@ impl ForYou {
             return;
         }
         let selected = std::mem::take(&mut self.selected);
-        for row in self.review.clone() {
+        for row in selected_rows(&self.review, selected) {
             let id = review_key(&row);
-            if !selected.contains(&id) || self.receipts.contains_key(&id) {
+            if self.receipts.contains_key(&id) {
                 continue;
             }
             let key = format!("{}:{}", row.machine, row.sid);
@@ -1600,7 +1640,7 @@ impl ForYou {
                 s.requests.iter().any(|q| q.id == row.id && q.review.as_deref() == Some(row.review.as_str()))
             });
             if !still_same {
-                self.receipts.insert(id, "Changed. Review again.".into());
+                self.receipts.insert(id, "Question changed. Review it again.".into());
                 continue;
             }
             self.receipts.insert(id.clone(), "Sending…".into());
@@ -1626,7 +1666,11 @@ impl ForYou {
                     if Some(v.app.read(cx).chat_home()) != target_home {
                         return;
                     }
-                    let text = if result.is_ok() { "Answered" } else { "Check the chat before answering again." };
+                    let text = match result {
+                        Ok(()) => "Answered",
+                        Err(CoreError::Server { status: 409, .. }) => "Question changed. Review it again.",
+                        Err(_) => "Check the chat before answering again.",
+                    };
                     v.receipts.insert(id, text.into());
                     cx.notify();
                 });
@@ -2383,6 +2427,8 @@ mod tests {
                 review: "r".into(),
             };
             let other = sb_core::api::PermissionReview { sid: "b".into(), ..row.clone() };
+            let changed = sb_core::api::PermissionReview { review: "other".into(), ..row.clone() };
+            assert_ne!(super::review_key(&row), super::review_key(&changed));
             assert_ne!(super::review_key(&row), super::review_key(&other));
             a.snap.matching = vec![vec![row, other]];
         });

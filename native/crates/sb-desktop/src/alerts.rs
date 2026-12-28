@@ -83,6 +83,17 @@ impl Alerts {
         self.heard.clone()
     }
 
+    // An alert can arrive one poll before its chat. Let the next list offer it again
+    // only if it is still open. Keep the first-load and local handoff rules in step.
+    pub fn defer_question(&mut self, a: &ApiAlert) {
+        if a.kind == "ask" {
+            if let Some(told) = &mut self.told {
+                told.remove(&a.id);
+            }
+            self.heard.remove(&a.key());
+        }
+    }
+
     pub fn posted(&mut self, a: &ApiAlert) {
         self.shown.insert(a.key(), a.id.clone());
     }
@@ -103,7 +114,15 @@ pub fn session_link(url: &str) -> Option<String> {
     if !scheme.eq_ignore_ascii_case("switchboard") {
         return None;
     }
-    let (machine, sid) = rest.strip_prefix("session/")?.split_once('/')?;
+    // Board destinations have no colon, so they cannot collide with a chat key.
+    if rest.strip_suffix('/').unwrap_or(rest).eq_ignore_ascii_case("needs") {
+        return Some("needs".into());
+    }
+    let (host, path) = rest.split_once('/')?;
+    if !host.eq_ignore_ascii_case("session") {
+        return None;
+    }
+    let (machine, sid) = path.split_once('/')?;
     if [machine, sid].iter().any(|part| {
         part.is_empty()
             || part.len() > 128
@@ -112,6 +131,28 @@ pub fn session_link(url: &str) -> Option<String> {
         return None;
     }
     Some(format!("{machine}:{sid}"))
+}
+
+/// A notification with hidden text omits the computer. Never guess between copies.
+pub fn resolve_chat<'a>(key: &str, keys: impl Iterator<Item = &'a str>, complete: bool) -> Option<String> {
+    let Some(sid) = key.strip_prefix("-:") else { return Some(key.to_owned()) };
+    if !complete {
+        return None;
+    }
+    let mut matches = keys.filter(|k| k.split_once(':').is_some_and(|(_, id)| id == sid));
+    let first = matches.next()?;
+    matches.next().is_none().then(|| first.to_owned())
+}
+
+#[test]
+fn hidden_chat_links_require_one_match() {
+    let keys = ["desk:one", "server:one", "server:two"];
+    assert_eq!(resolve_chat("-:two", keys.into_iter(), true).as_deref(), Some("server:two"));
+    assert_eq!(resolve_chat("-:two", keys.into_iter(), false), None);
+    assert_eq!(resolve_chat("server:two", keys.into_iter(), false).as_deref(), Some("server:two"));
+    assert_eq!(resolve_chat("-:one", keys.into_iter(), true), None);
+    assert_eq!(resolve_chat("-:none", keys.into_iter(), true), None);
+    assert_eq!(resolve_chat("desk:one", keys.into_iter(), true).as_deref(), Some("desk:one"));
 }
 
 /// Keeps the single-instance session-link port file clean when the app exits (#208).
@@ -261,6 +302,10 @@ fn only_chat_links_target_a_tab() {
     assert_eq!(session_link("switchboard://session/work/../x"), None);
     assert_eq!(session_link("switchboard://session/work/x?resume=1"), None);
     assert_eq!(session_link("switchboard://pair/1"), None);
+    assert_eq!(session_link("switchboard://SESSION/-/x").as_deref(), Some("-:x"));
+    assert_eq!(session_link("switchboard://needs").as_deref(), Some("needs"));
+    assert_eq!(session_link("switchboard://NEEDS/").as_deref(), Some("needs"));
+    assert_eq!(session_link("switchboard://needs?run=1"), None);
     assert_eq!(session_link(&format!("switchboard://session/a/{sid}/more")), None);
 }
 
@@ -276,7 +321,9 @@ fn link_listener_forwards_valid_session_links_and_rejects_bad_ones() {
     let guard = start_link_listener(port_file.clone(), tx).expect("listener starts");
     assert!(try_forward_link(&port_file, "switchboard://session/studio/s1"));
     assert_eq!(rx.recv_timeout(Duration::from_secs(2)).ok().as_deref(), Some("studio:s1"));
-    // Non-session link is rejected without forwarding
+    assert!(try_forward_link(&port_file, "switchboard://needs"));
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).ok().as_deref(), Some("needs"));
+    // Pairing links are rejected without forwarding
     assert!(!try_forward_link(&port_file, "switchboard://pair/1"));
     assert!(rx.try_recv().is_err());
 
@@ -319,6 +366,18 @@ mod tests {
 
     fn is(new: &[&str], gone: &[&str]) -> (Vec<String>, Vec<String>) {
         (new.iter().map(|s| s.to_string()).collect(), gone.iter().map(|s| format!("studio:{s}")).collect())
+    }
+
+    #[test]
+    fn a_late_chat_can_still_notify_once_while_the_question_is_open() {
+        let mut al = Alerts::default();
+        step(&mut al, &[], None, &[]);
+        let list = [a("1", "x")];
+        let late = al.step(&list, true, None, &chats(&["x"]));
+        al.defer_question(&late.new[0]);
+        assert!(al.heard().is_empty());
+        assert_eq!(step(&mut al, &list, None, &["x"]), is(&["1"], &[]));
+        assert_eq!(step(&mut al, &list, None, &["x"]), is(&[], &[]));
     }
 
     #[test]

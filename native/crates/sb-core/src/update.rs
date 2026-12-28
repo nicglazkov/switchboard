@@ -402,6 +402,14 @@ pub fn download(
     total.store(o.size, Ordering::Relaxed);
     std::fs::create_dir_all(dir).map_err(save)?;
     let path = dir.join(&o.file);
+    let part = partial(o, dir);
+    for file in [&path, &part] {
+        match file.symlink_metadata() {
+            Ok(meta) if meta.is_file() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(CoreError::Bad("Check the update files in the download folder.".into())),
+        }
+    }
     if path.is_file() {
         if matches(o, &path).map_err(save)? {
             got.store(o.size, Ordering::Relaxed);
@@ -409,14 +417,16 @@ pub fn download(
         }
         let _ = std::fs::remove_file(&path);
     }
-    let part = partial(o, dir);
     // What other builds left part way is of no use now.
     if let Ok(entries) = std::fs::read_dir(dir) {
         let (start, own) = (format!("{}.", o.file), part.file_name());
         for e in entries.flatten() {
             let name = e.file_name();
             let n = name.to_string_lossy();
-            if n.starts_with(&start) && n.ends_with(".partial") && Some(name.as_os_str()) != own {
+            let Some(rest) = n.strip_prefix(start.as_str()) else { continue };
+            let hash = rest.strip_suffix(".partial").unwrap_or_default();
+            let ours = rest == "partial" || (hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()));
+            if ours && Some(name.as_os_str()) != own && e.file_type().is_ok_and(|kind| kind.is_file()) {
                 let _ = std::fs::remove_file(e.path());
             }
         }
@@ -532,6 +542,9 @@ pub fn check_due(now: f64, started: f64, last: Option<f64>, failed: u32, busy: b
 pub struct UpdState {
     #[serde(default)]
     pub pending: Option<Pending>,
+    /// A Windows program that could still be running when it was retired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired: Option<(PathBuf, String)>,
     /// A build that failed its first run; it is not offered again (until the user asks to try it again).
     #[serde(default)]
     pub bad_build: Option<String>,
@@ -771,31 +784,35 @@ fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Puts `new` at `target` and keeps the old build at `old`, so that either both moves happen or neither does. A copy
-/// an earlier update left at `old` is set aside first and deleted only once the new build is in place, so a swap
-/// that fails keeps it.
-fn put_in(kind: Kind, new: &Path, target: &Path, old: &Path) -> std::io::Result<()> {
-    let mut aside = old.as_os_str().to_owned();
-    aside.push(".prev");
-    let aside = PathBuf::from(aside);
-    if aside.exists() && !old.exists() {
-        // A swap that stopped half way left it there.
-        let _ = std::fs::rename(&aside, old);
+// Keep earlier copies where they are, including copies left by older installers.
+fn vacant(base: &Path) -> std::io::Result<PathBuf> {
+    let mut path = base.to_owned();
+    for i in 1u64.. {
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+            Err(e) if i > 1 => return Err(e),
+            _ => path = base.to_owned(),
+        }
+        path.as_mut_os_string().push(format!(".sb-{i}"));
     }
-    remove_any(&aside);
-    if old.exists() && std::fs::rename(old, &aside).is_err() {
-        remove_any(old);
-    }
-    let res = move_in(kind, new, target, old);
-    if res.is_ok() {
-        remove_any(&aside);
-    } else if aside.exists() && !old.exists() {
-        let _ = std::fs::rename(&aside, old);
-    }
-    res
+    unreachable!()
 }
 
-/// The moves of `put_in`, with nothing at `old` yet.
+fn original_name(path: &Path) -> PathBuf {
+    if let Some((base, number)) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.rsplit_once(".sb-"))
+        && number.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == number)
+    {
+        return path.with_file_name(base);
+    }
+    path.to_owned()
+}
+
+fn put_in(kind: Kind, new: &Path, target: &Path, old: &Path) -> std::io::Result<PathBuf> {
+    let backup = vacant(old)?;
+    move_in(kind, new, target, &backup)?;
+    Ok(backup)
+}
+
 fn move_in(kind: Kind, new: &Path, target: &Path, old: &Path) -> std::io::Result<()> {
     match kind {
         Kind::Bundle => {
@@ -830,12 +847,46 @@ fn move_in(kind: Kind, new: &Path, target: &Path, old: &Path) -> std::io::Result
     }
 }
 
+fn exe_receipt(path: &Path) -> Option<(PathBuf, String)> {
+    if !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash).ok()?;
+    Some((path.to_owned(), hex(&hash.finalize())))
+}
+
+/// Called under the update lock. True means retry after the other process exits.
+pub fn sweep_retired(state: &Path, exe: &Path) -> bool {
+    let mut st = load_state(state);
+    let Some((path, digest)) = st.retired.take() else { return false };
+    let base = original_name(&path);
+    if st.pending.is_some() || (base != exe.with_extension("failed.exe") && base != exe.with_extension("old.exe")) {
+        return false;
+    }
+    match exe_receipt(&path) {
+        Some((_, actual)) if actual == digest => {
+            if std::fs::remove_file(path).is_err() {
+                return true;
+            }
+        }
+        None if !matches!(path.try_exists(), Ok(false)) => return true,
+        _ => {}
+    }
+    let _ = save_state(state, &st);
+    false
+}
+
 /// Installs `new` (unpacked and checked) in place of `target` and records it in update.json at `state`, so the
 /// next start can tell whether it worked. If the record can't be written the swap is undone, so there is never an
 /// install that could not be rolled back.
 pub fn swap_in(kind: Kind, new: &Path, target: &Path, state: &Path, o: &Offer, from_build: &str) -> Result<(), String> {
     let old = old_path(kind, target);
-    put_in(kind, new, target, &old)
+    if kind == Kind::Exe {
+        sweep_retired(state, target);
+    }
+    let old = put_in(kind, new, target, &old)
         .map_err(|e| format!("Couldn't install the new version. {e} Check your permissions and try again."))?;
     let p = Pending {
         target: target.to_path_buf(),
@@ -848,6 +899,7 @@ pub fn swap_in(kind: Kind, new: &Path, target: &Path, state: &Path, o: &Offer, f
         trial_pid: None,
     };
     let mut st = load_state(state);
+    st.retired = if kind == Kind::Exe { exe_receipt(&p.old) } else { None };
     st.pending = Some(p.clone());
     if let Err(e) = save_state(state, &st) {
         if let Err(why) = put_back(kind, &p) {
@@ -861,6 +913,10 @@ pub fn swap_in(kind: Kind, new: &Path, target: &Path, state: &Path, o: &Offer, f
 /// Puts the old build back where the new one is. The new one is deleted, except a running Windows program, which
 /// is left as Switchboard.failed.exe for the next start to sweep.
 pub fn put_back(kind: Kind, p: &Pending) -> Result<(), String> {
+    restore(kind, p).map(|_| ())
+}
+
+fn restore(kind: Kind, p: &Pending) -> Result<Option<PathBuf>, String> {
     let err = |e: std::io::Error| format!("Couldn't restore the previous version. {e} Reinstall Switchboard.");
     if !p.old.exists() {
         return Err("The previous version is missing. Reinstall Switchboard.".into());
@@ -869,10 +925,9 @@ pub fn put_back(kind: Kind, p: &Pending) -> Result<(), String> {
         Kind::Bundle => {
             if exchange(&p.old, &p.target).is_ok() {
                 remove_any(&p.old);
-                return Ok(());
+                return Ok(None);
             }
-            let failed = p.target.with_extension("failed");
-            remove_any(&failed);
+            let failed = vacant(&p.target.with_extension("failed")).map_err(err)?;
             std::fs::rename(&p.target, &failed).map_err(err)?;
             std::fs::rename(&p.old, &p.target)
                 .inspect_err(|_| {
@@ -882,18 +937,18 @@ pub fn put_back(kind: Kind, p: &Pending) -> Result<(), String> {
             remove_any(&failed);
         }
         Kind::Exe => {
-            let failed = p.target.with_extension("failed.exe");
-            remove_any(&failed);
+            let failed = vacant(&p.target.with_extension("failed.exe")).map_err(err)?;
             std::fs::rename(&p.target, &failed).map_err(err)?;
             std::fs::rename(&p.old, &p.target)
                 .inspect_err(|_| {
                     let _ = std::fs::rename(&failed, &p.target);
                 })
                 .map_err(err)?;
+            return Ok(Some(failed));
         }
         Kind::Bin => std::fs::rename(&p.old, &p.target).map_err(err)?,
     }
-    Ok(())
+    Ok(None)
 }
 
 /// What the app does with update.json as it starts, before any window: count the new build's first start, put the
@@ -921,11 +976,15 @@ fn at_launch_as(
         Launch::Trial => st.pending = Some(Pending { starts: p.starts + 1, trial_pid: Some(me), ..p }),
         Launch::Second => return None,
         Launch::RollBack => {
-            if let Err(e) = put_back(kind, &p) {
-                log::error!("update: {e}");
-                return None;
-            }
+            let failed = match restore(kind, &p) {
+                Ok(path) => path,
+                Err(e) => {
+                    log::error!("update: {e}");
+                    return None;
+                }
+            };
             st.pending = None;
+            st.retired = failed.as_deref().and_then(exe_receipt);
             log::warn!("update: {} did not start cleanly, so {} is back", p.to_version, p.from_version);
             st.bad_build = Some(p.to_build.clone());
             st.bad_version = Some(p.to_version.clone()).filter(|v| !v.is_empty());
@@ -935,12 +994,23 @@ fn at_launch_as(
         }
         Launch::Forget => st.pending = None,
         Launch::DropOld => {
-            remove_any(&p.old);
+            discard_backup(&mut st, &p);
             st.pending = None;
         }
     }
     let _ = save_state(state, &st);
     None
+}
+
+fn discard_backup(st: &mut UpdState, p: &Pending) {
+    let base = original_name(&p.old);
+    if base == old_path(Kind::Exe, &p.target) {
+        if st.retired.is_some() && exe_receipt(&p.old) == st.retired && std::fs::remove_file(&p.old).is_ok() {
+            st.retired = None;
+        }
+    } else if base == old_path(Kind::Bin, &p.target) || base == old_path(Kind::Bundle, &p.target) {
+        remove_any(&p.old);
+    }
 }
 
 /// The new build has run a while (or quit cleanly): the old copy can go.
@@ -950,7 +1020,7 @@ pub fn report_healthy(state: &Path, running: Option<&str>) {
         return;
     }
     if let Some(p) = st.pending.take() {
-        remove_any(&p.old);
+        discard_backup(&mut st, &p);
     }
     let _ = save_state(state, &st);
 }
@@ -978,6 +1048,7 @@ pub fn forget_bad(state: &Path) -> std::io::Result<()> {
 
 /// The app that the kept copy `old` stands in for: the inverse of `old_path`.
 fn target_of_old(kind: Kind, old: &Path) -> Option<PathBuf> {
+    let old = original_name(old);
     let name = old.file_name()?.to_str()?;
     let (stem, ext) = match kind {
         Kind::Bundle => (name.strip_prefix('.')?.strip_suffix("-old.app")?, ".app"),
@@ -992,7 +1063,7 @@ fn target_of_old(kind: Kind, old: &Path) -> Option<PathBuf> {
 /// back. Answers the restored path.
 pub fn restore_if_stranded(kind: Kind, running: &Path) -> Option<PathBuf> {
     let target = target_of_old(kind, running)?;
-    if target.exists() {
+    if !matches!(target.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
         return None;
     }
     match std::fs::rename(running, &target) {
@@ -1458,11 +1529,14 @@ mod tests {
         older[10] ^= 1;
         let other = partial(&offer_for(&older, String::new()), &dir);
         std::fs::write(&other, &older).unwrap();
+        let personal = dir.join("Switchboard-mac.zip.notes.partial");
+        std::fs::write(&personal, "keep").unwrap();
         std::fs::write(dir.join("Switchboard-mac.zip.partial"), &older).unwrap();
         let file = download(&o, &dir, &AtomicU64::new(0), &AtomicU64::new(0), "t").unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b);
         assert_eq!(seen.lock().unwrap().as_slice(), &[None], "started from the first byte");
         assert!(!other.exists() && !dir.join("Switchboard-mac.zip.partial").exists(), "the old partial files are gone");
+        assert_eq!(std::fs::read_to_string(personal).unwrap(), "keep");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1550,8 +1624,19 @@ mod tests {
             assert_eq!(take_rollback_news(&state).as_deref(), Some("0.9.0"));
             assert_eq!(take_rollback_news(&state), None, "{kind:?}: said once");
             assert_eq!(load_state(&state).bad_build.as_deref(), Some(to.as_str()), "still not offered");
+            if kind == Kind::Exe {
+                let failed = target.with_extension("failed.exe");
+                assert!(st.retired.is_some());
+                std::fs::write(&failed, "replacement").unwrap();
+                assert!(!sweep_retired(&state, &target));
+                assert_eq!(says(kind, &failed), "replacement");
+                assert!(load_state(&state).retired.is_none());
+                std::fs::write(&failed, "new").unwrap();
+                assert!(!sweep_retired(&state, &target));
+                assert!(failed.exists());
+            }
             forget_bad(&state).unwrap();
-            assert_eq!(load_state(&state), UpdState::default());
+            assert_eq!(load_state(&state).bad_build, None);
 
             // Install again, and this time it reports healthy: the old copy goes and nothing is left pending.
             std::fs::create_dir_all(new.parent().unwrap()).unwrap();
@@ -1681,6 +1766,34 @@ mod tests {
     }
 
     #[test]
+    fn windows_legacy_copies_survive_install_and_rollback() {
+        let root = tmp("legacy-exe");
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("Switchboard.exe");
+        let state = root.join("update.json");
+        let new = root.join("new");
+        let offer = offer_for(b"x", String::new());
+        for ext in ["old.exe", "old.exe.prev", "failed.exe"] {
+            std::fs::write(target.with_extension(ext), "keep").unwrap();
+        }
+        app_at(Kind::Exe, &target, "current");
+        app_at(Kind::Exe, &new, "updated");
+        swap_in(Kind::Exe, &new, &target, &state, &offer, "previous").unwrap();
+        let pending = load_state(&state).pending.unwrap();
+        assert_eq!(target_of_old(Kind::Exe, &pending.old).as_ref(), Some(&target));
+        assert_eq!(at_launch(Kind::Exe, &state, Some(&offer.build)), None);
+        assert_eq!(at_launch(Kind::Exe, &state, Some(&offer.build)), Some(target.clone()));
+        let failed = load_state(&state).retired.unwrap().0;
+        assert!(!sweep_retired(&state, &target));
+        assert!(!failed.exists());
+        assert_eq!(says(Kind::Exe, &target), "current");
+        for ext in ["old.exe", "old.exe.prev", "failed.exe"] {
+            assert_eq!(says(Kind::Exe, &target.with_extension(ext)), "keep");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn a_swap_that_fails_keeps_the_copy_an_earlier_update_left() {
         for kind in [Kind::Bundle, Kind::Exe, Kind::Bin] {
             let root = tmp(&format!("swap-fails-{kind:?}"));
@@ -1696,9 +1809,10 @@ mod tests {
 
             let new = root.join("new");
             app_at(kind, &new, "new");
-            put_in(kind, &new, &target, &old).unwrap();
+            let backup = put_in(kind, &new, &target, &old).unwrap();
             assert_eq!(says(kind, &target), "new", "{kind:?}");
-            assert_eq!(says(kind, &old), "current", "{kind:?}: the copy kept is the build just replaced");
+            assert_eq!(says(kind, &old), "earlier");
+            assert_eq!(says(kind, &backup), "current");
             assert!(root.read_dir().unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".prev")));
             let _ = std::fs::remove_dir_all(&root);
         }

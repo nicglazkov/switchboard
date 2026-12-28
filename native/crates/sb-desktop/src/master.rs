@@ -48,6 +48,7 @@ pub struct Page {
     branch: Entity<InputState>,
     total: Entity<InputState>,
     concurrent: Entity<InputState>,
+    budgets: [Entity<InputState>; 5],
     plan_tasks: Entity<InputState>,
     computer: String,
     agent: &'static str,
@@ -104,6 +105,7 @@ impl Page {
             branch: cx.new(|cx| InputState::new(window, cx).placeholder("Integration branch")),
             total: cx.new(|cx| InputState::new(window, cx).placeholder("Total workers")),
             concurrent: cx.new(|cx| InputState::new(window, cx).placeholder("Workers at once")),
+            budgets: master::JOB_LIMITS.map(|_| cx.new(|cx| InputState::new(window, cx).placeholder("No limit"))),
             plan_tasks: cx.new(|cx| InputState::new(window, cx).placeholder("Optional tasks separated by commas")),
             computer: String::new(),
             agent: "",
@@ -292,6 +294,11 @@ impl Page {
                     if self.allow_home { "allowed" } else { "excluded" })))
                 .child(ui::wrap(format!("Rough estimate for {} workers, {} tokens and {} minutes. Reviews and retries can use more of your plans.",
                     e["planned_workers"], e["estimated_total_tokens"], e["estimated_minutes"])));
+            for (key, label) in master::JOB_LIMITS {
+                if let Some(n) = b["limits"][key].as_u64() {
+                    d = d.child(ui::wrap(format!("{label}, {n}")));
+                }
+            }
             if self.one_machine {
                 d = d.child("Workers use only the selected computer.");
             }
@@ -322,8 +329,12 @@ impl Page {
                     p.invalid = None;
                 }));
             }
-            for m in rows(e, "machines").iter().filter(|m| m["allowed"] == true) {
-                d = d.child(ui::wrap(format!("Available for workers: {}", text(m, "label"))));
+            for m in rows(e, "machines") {
+                if m["allowed"] == true {
+                    d = d.child(ui::wrap(format!("Available for workers: {}", text(m, "label"))));
+                } else {
+                    d = d.child(ui::wrap(text(m, "reason").to_owned()));
+                }
             }
             let back = self.button(t, "back-jobs", "Back to jobs", cx, |p, _, _| p.creating = false);
             if !self.submitted && !rows(e, "machines").iter().any(|m| m["allowed"] == true) {
@@ -382,9 +393,12 @@ impl Page {
                 cx,
                 |p, _, _| p.one_machine = !p.one_machine,
             ))
-            .child("Leave a worker limit blank for no limit.")
+            .child("Leave a limit blank for no limit.")
             .child(self.field(t, &self.concurrent, 200.))
             .child(self.field(t, &self.total, 200.))
+            .children(self.budgets.iter().zip(master::JOB_LIMITS).map(|(field, (_, label))| {
+                div().flex().flex_wrap().items_center().gap(px(8.)).child(label).child(self.field(t, field, 140.))
+            }))
             .child(self.button(
                 t,
                 "home-workers",
@@ -399,6 +413,7 @@ impl Page {
                 }
                 let value = |input: &Entity<InputState>| input.read(cx).value().to_string();
                 let tasks = if p.github { String::new() } else { value(&p.plan_tasks) };
+                let budgets = p.budgets.each_ref().map(value);
                 match master::job_plan(
                     &value(&p.goal),
                     &value(&p.folder),
@@ -406,6 +421,7 @@ impl Page {
                     &tasks,
                     &value(&p.concurrent),
                     &value(&p.total),
+                    budgets.each_ref().map(String::as_str),
                 ) {
                     Ok(mut body) => {
                         if p.github {
@@ -516,6 +532,19 @@ impl Page {
                     Err(e) => p.invalid = Some(e),
                 }
             }));
+        }
+        for (key, label) in [("total_workers", "Total workers")].into_iter().chain(master::JOB_LIMITS) {
+            if let Some(n) = limits[key].as_u64() {
+                let expected = limits.clone();
+                settings =
+                    settings.child(self.button(t, key, format!("Remove limit: {label}, {n}"), cx, move |p, _, cx| {
+                        let mut next = expected.clone();
+                        if let Some(map) = next.as_object_mut() {
+                            map.remove(key);
+                            p.request("limits", json!({"limits":next,"expected_limits":expected}), cx);
+                        }
+                    }));
+            }
         }
         div()
             .flex_none()
@@ -849,6 +878,8 @@ impl Page {
             if let Some(n) = w["usage"]["tokens"].as_i64() {
                 row = row
                     .child(ui::wrap(format!("{} tokens reported", sb_core::accounts::thousands(n))).text_color(t.dim));
+            } else {
+                row = row.child(ui::wrap("Token count unknown").text_color(t.dim));
             }
             for line in [text(w, "task"), text(w, "branch"), report] {
                 if !line.is_empty() {

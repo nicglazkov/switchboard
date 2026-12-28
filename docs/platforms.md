@@ -12,9 +12,9 @@ Include all five platforms in the pull request's Platform support section for co
 | Feature | Mac | Windows | Linux | iPhone | Android | Check | Scope |
 |---|---|---|---|---|---|---|---|
 | Chat and Terminal switch | Done | Done | Done | N/A | N/A | Code | Desktop Claude Code and Codex tabs require both controls. Phone apps use separate views. |
-| Independent folder checks | Partial | Partial | Partial | Planned | Planned | Code | Run enabled Git checks from Review & pictures. No automatic test run. |
-| Review imported pictures | Done | Done | Done | Done | Planned | Code | Import PNG files. Desktop compares side by side. |
-| Quick chat | Done | Done | Done | Partial | Planned | Code | Press Command or Control with Shift and J on desktop. On iPhone use Command with Shift and J. Choose a computer for files and send them in More options. The retired web app is outside this table. |
+| Independent folder checks | Partial | Partial | Partial | Partial | Planned | Code | Desktop and iPhone run enabled Git checks from Review and pictures. Tests and untracked files are outside the check. |
+| Review imported pictures | Done | Done | Done | Done | Planned | Code | Import PNG files for a job report. Desktop compares side by side. |
+| Quick chat | Done | Done | Done | Partial | Planned | Code | Press Command or Control with Shift and J on desktop. On iPhone use Command with Shift and J. With Auto, choose a computer in Quick chat, then tap Attach files. The retired web app is outside this table. |
 | Board by state | Done | Done | Done | Partial | Partial | Code | Phones group chats in a list. |
 | Chat states | Done | Done | Done | Done | Partial | Code | Android shows fewer agent details. |
 | Chats sent by agents | Done | Done | Done | Done | Done | Code | Expand a group to see its chats. |
@@ -32,7 +32,7 @@ Include all five platforms in the pull request's Platform support section for co
 | Rename a chat | Done | Done | Done | Done | Planned | Code | Names are saved on the server. |
 | Link related chats | Done | Done | Done | Done | Planned | Code | Threads keep earlier chats together. |
 | [Second opinion](features/review-and-pictures.md) | Partial | Partial | Partial | Partial | Planned | Code | Ask Claude Code about a Codex change summary. Follow up on the same revision and open linked lines when available. |
-| [Show me](features/review-and-pictures.md) | Partial | Partial | Partial | Partial | Planned | Code | Compare still PNG files exported by the project. |
+| [Show me](features/review-and-pictures.md) | Partial | Partial | Partial | Partial | Planned | Code | Compare still PNG files exported by the project. On iPhone choose Show both pictures. |
 | Send messages | Done | Done | Done | Done | Done | Code | The computer running the chat must be reachable. |
 | Composer shortcuts | Partial | Partial | Partial | Done | Partial | Code | Claude Code and Codex slash commands, file mentions, and mode controls on iPhone. |
 | Attach files | Done | Done | Done | Done | Done | Code | File pickers vary by system. |
@@ -75,7 +75,7 @@ Include all five platforms in the pull request's Platform support section for co
 | Server settings and updates | Done | Done | Done | Done | Partial | Code | iPhone shows server status, restart, logs, details copy, model notes updates and server updates. |
 | Appearance and text size | Done | Done | Done | Done | Partial | Code | Android has fewer themes. |
 | Chrome integration | Done | Done | Done | Done | Planned | Code | iPhone shows Chrome status across computers, sets the default Chrome computer and picks per chat. |
-| Computer use settings | Done | Done | Done | Planned | Planned | Code | Depends on the agent and operating system. |
+| Computer use settings | Done | Done | Done | Partial | Planned | Code | On iPhone, choose a supported computer for Claude Code in New chat or open Options in a compatible chat. |
 | Review app removal | Done | Done | Done | N/A | N/A | Code | Check what stays and whether other devices rely on this computer. Windows completes removal through its uninstaller. |
 | App updates | Done | Partial | Done | Planned | Planned | Code | Windows uses an installer. Phone distribution is separate. |
 | Codex details | Done | Done | Done | Done | Partial | Code | The available controls differ from Claude Code. |
@@ -83,8 +83,8 @@ Include all five platforms in the pull request's Platform support section for co
 | Voice and dictation | Done | Done | Done | Done | Partial | Code | Desktop and iPhone support spoken conversations. Android has dictation. |
 | App links | Planned | Planned | Planned | Done | Partial | Code | Phone link handling varies by destination. |
 | Accessibility | Partial | Partial | Partial | Partial | Partial | Code | Full screen reader coverage still needs device checks. |
-| Keyboard shortcuts | Done | Partial | Partial | Partial | Partial | Code | Terminal modifiers and hardware keyboards differ. |
-| Command palette and menus | Done | Done | Done | Partial | Partial | Code | Phones offer contextual menus. |
+| Keyboard shortcuts | Done | Partial | Partial | Partial | Partial | Code | On iPhone use Command with Shift and a bracket to step through Chats and open tabs. Terminal modifiers differ. |
+| Command palette and menus | Done | Done | Done | Partial | Partial | Code | iPhone Search includes actions, projects, computers and settings. Android offers contextual menus. |
 | Sub-chat trees | Done | Done | Done | Done | Partial | Code | Android has fewer management controls. |
 | Schedule a chat | Done | Done | Done | Done | Planned | Code | The server holds the start request. Desktop and iPhone explain when the previous run cannot be checked. |
 | Projects | Done | Done | Done | Done | Planned | Code | Group folders across computers, set preferred Auto copy, split folders and compare notes. Desktop and iPhone show conflicting versions side by side. Choose one to save for the project without changing the original files. |

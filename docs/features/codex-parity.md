@@ -1,6 +1,6 @@
 # Codex vs Claude Code parity (#177)
 
-Every row from section 4 of `docs/specs/2026-12-24-feature-push/helper.md`, showing what Codex supports in Switchboard and the reason where a capability cannot match Claude Code directly.
+This table shows what Codex supports in Switchboard and where it differs from Claude Code.
 
 | Feature | Status for Codex | Details / Reason |
 |---|---|---|

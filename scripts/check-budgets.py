@@ -19,6 +19,7 @@ import http.client
 import json
 import os
 import random
+import re
 import shutil
 import socket
 import statistics
@@ -42,87 +43,125 @@ POLICY = json.loads((ROOT / 'native/scripts/limits.json').read_text(encoding='ut
 DEFAULT_LIMITS = {**POLICY['synthetic'], **POLICY['systems'][sampler.SYSTEM]['synthetic']}
 
 
+def readings(path, notes):
+    """Keep good rows either side of an interrupted write. Staging stays strict."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            raise OSError
+        with path.open('rb') as stream:
+            for line in stream:
+                try:
+                    row = json.loads(line.decode('utf-8-sig'))
+                    if not isinstance(row, dict):
+                        raise ValueError
+                    yield row
+                except (ValueError, RecursionError):
+                    if notes is None:
+                        raise
+                    notes.add(path.name + ' invalid row')
+    except OSError:
+        if notes is None:
+            raise
+        notes.add(path.name)
+
+
 def evidence(folder, build, peaks=None, *, baseline=False, notes=None):
-    """Validate each build's raw idle samples and Linux isolated benchmark before publication."""
+    """Require complete evidence for staging. At release check each available reading."""
     failures = []
     for system, policy in POLICY['systems'].items():
         previous = None
-        try:
-            stream = (folder / (system + '.jsonl')).open(encoding='utf-8-sig')
-        except FileNotFoundError:
-            if notes is None:
-                raise
-            notes.add(f'{system} samples')
-            continue
-        with stream:
-            for line in stream:
-                if notes is not None and not line.strip():
-                    continue
-                row = json.loads(line)
-                elapsed = row['seconds']
-                if (row['system'] != system or str(row['build']) != build or not sampler.numeric(elapsed)
-                        or (previous is not None and previous >= elapsed)):
-                    raise ValueError('Wrong build or invalid sample time')
-                if (previous is None and elapsed != 0) or (previous is not None and elapsed > previous + 35):
+        for row in readings(folder / (system + '.jsonl'), notes):
+            elapsed = row.get('seconds')
+            if (row.get('system') != system or str(row.get('build')) != build
+                    or not sampler.numeric(elapsed) or not isinstance(row.get('parts', {}), dict)
+                    or (previous is not None and previous >= elapsed)):
+                if notes is None:
+                    raise ValueError('Wrong build or invalid sample')
+                notes.add(f'{system} invalid or unrelated sample')
+                continue
+            if (previous is None and elapsed != 0) or (previous is not None and elapsed > previous + 35):
+                if notes is None:
+                    raise ValueError('Missing intervals')
+                notes.add(f'{system} sampling intervals')
+            scope = system
+            arch = row.get('arch')
+            chats = row.get('chats')
+            workload = row.get('workload')
+            if isinstance(arch, str) and re.fullmatch('[A-Za-z0-9_.-]{1,32}', arch):
+                scope += ' ' + arch
+            # A label we don't know says nothing about how busy it was, so its processor time isn't judged.
+            odd = 'workload' in row and workload not in ('idle', 'busy', 'hidden')
+            if odd:
+                if notes is None:
+                    raise ValueError('Invalid workload')
+                notes.add(f'{system} workload')
+            elif workload:
+                scope += ' ' + workload
+            if type(chats) is int and 0 <= chats <= sys.maxsize:
+                scope += f' {chats} chats'
+            parts = row.get('parts', {})
+            if notes is None and parts.keys() - set(sampler.PARTS):
+                raise ValueError('Invalid parts')
+            for part in sampler.PARTS:
+                values = parts.get(part, {})
+                if not isinstance(values, dict):
                     if notes is None:
-                        raise ValueError('Missing intervals')
-                    notes.add(f'{system} sampling intervals')
-                parts = row.get('parts', {})
-                if not isinstance(parts, dict) or parts.keys() - set(sampler.PARTS):
-                    raise ValueError('Invalid parts')
-                for part in sampler.PARTS:
-                    values = parts.get(part, {})
-                    if not isinstance(values, dict):
                         raise ValueError('Invalid sample')
-                    for key in sampler.FIELDS:
-                        value = values.get(key)
-                        if value is not None and (not sampler.numeric(value)
-                                                  or (key == 'processes' and type(value) is not int)):
+                    notes.add(f'{system} {part} sample')
+                    continue
+                for key in sampler.FIELDS:
+                    value = values.get(key)
+                    if value is not None and (not sampler.numeric(value)
+                                              or (key == 'processes' and type(value) is not int)):
+                        if notes is None:
                             raise ValueError('Invalid counter')
-                        if key == 'cpu_pct' and previous is None:
+                        notes.add(f'{system} {part} {key}')
+                        continue
+                    if key == 'cpu_pct' and (elapsed == 0 or odd or workload == 'busy'):
+                        continue
+                    if value is None or (part == 'desktop' and key == 'processes' and value == 0):
+                        if notes is not None:
+                            notes.add(f'{system} {part} {key}')
                             continue
-                        if value is None or (part == 'desktop' and key == 'processes' and value == 0):
-                            if notes is not None:
-                                notes.add(f'{system} {part} {key}')
-                                continue
-                            if key not in values or key == 'processes':
-                                raise ValueError('Incomplete sample or desktop missing')
-                        if key not in policy['live']:
-                            continue
-                        limit = policy['live'][key]
-                        if peaks is not None and sampler.numeric(value):
-                            metric = f'{system} {part} {key}'
-                            peaks[metric] = max(value, peaks.get(metric, value))
-                        if baseline and not sampler.numeric(value):
-                            raise ValueError('Unavailable earlier counter')
-                        if not sampler.numeric(value) or value > limit:
-                            failures.append(f'{system} {part} {key} unavailable or above {limit}')
-                previous = elapsed
+                        if key not in values or key == 'processes':
+                            raise ValueError('Incomplete sample or desktop missing')
+                    if key not in policy['live']:
+                        continue
+                    limit = policy['live'][key]
+                    if peaks is not None and sampler.numeric(value):
+                        metric = f'{scope} {part} {key}'
+                        peaks[metric] = max(value, peaks.get(metric, value))
+                    if baseline and not sampler.numeric(value):
+                        raise ValueError('Unavailable earlier counter')
+                    if not sampler.numeric(value) or value > limit:
+                        failures.append(f'{system} {part} {key} above {limit} ({value})')
+            previous = elapsed
         if previous is None or previous < 60:
             if notes is None:
                 raise ValueError('Sample at least one minute')
             notes.add(f'{system} full minute of samples')
     try:
-        raw = (folder / 'linux.json').read_text(encoding='utf-8')
-    except FileNotFoundError:
+        path = folder / 'linux.json'
+        if path.is_symlink() or not path.is_file():
+            raise OSError
+        report = json.loads(path.read_text(encoding='utf-8-sig'))
+        if (not isinstance(report, dict) or report.get('system') != 'linux'
+                or str(report.get('build')) != build or not isinstance(report.get('measured'), dict)):
+            raise ValueError('Invalid benchmark or wrong build')
+    except (ValueError, OSError, RecursionError):
         if notes is None:
             raise
-        raw = ''
-    if notes is not None and not raw.strip():
         notes.add('Linux benchmark')
         return sorted(set(failures))
-    report = json.loads(raw)
-    if not isinstance(report, dict) or report.get('system') != 'linux' or str(report.get('build')) != build:
-        raise ValueError('Wrong benchmark build')
     limits = {**POLICY['synthetic'], **POLICY['systems']['linux']['synthetic']}
-    measured = report.get('measured', {})
-    if not isinstance(measured, dict):
-        raise ValueError('Expected benchmark measurements')
+    measured = report['measured']
     if notes is not None:
         for key in limits:
-            if measured.get(key) is None and not key.startswith('soak_'):
-                notes.add('Linux benchmark ' + key)
-        measured = {k: v for k, v in measured.items() if v is not None}
+            value = measured.get(key)
+            if not valid_peak('linux benchmark ' + key, value):
+                if key in measured or not key.startswith('soak_'):
+                    notes.add('Linux benchmark ' + key)
+                measured.pop(key, None)
     if baseline and check_limits(measured, dict.fromkeys(limits, math.inf), required=notes is None):
         raise ValueError('Incomplete earlier benchmark')
     if peaks is not None:
@@ -165,28 +204,86 @@ def stage_previous(folder, build, source):
     print(f'Previous release samples ready for build {old}.')
 
 
-def release_check(folder, build):
+def package_sizes(folder):
+    sizes = {}
+    for path in folder.iterdir():
+        if path.is_symlink() or not path.is_file():
+            continue
+        if path.name not in ('sb.py', 'get-server.sh') and not re.fullmatch(r'(?i)switchboard[-.][a-z0-9_.-]+', path.name):
+            continue
+        name = re.sub(r'\d+\.\d+\.\d+(?=\.(exe|dmg)$)', 'VERSION', path.name)
+        sizes['download bytes ' + name] = path.stat().st_size
+    return sizes
+
+
+def saved_peaks(path, build):
+    try:
+        if not path.is_symlink() and path.is_file():
+            data = json.loads(path.read_text(encoding='utf-8'))
+            old = data['build']
+            if isinstance(old, str) and old.isascii() and old.isdigit() and int(old) < int(build):
+                if isinstance(data['peaks'], dict):
+                    return old, {k: v for k, v in data['peaks'].items() if valid_peak(k, v)}
+    except (ValueError, TypeError, KeyError, OSError, RecursionError):
+        pass
+    return None, {}
+
+
+def valid_peak(key, value):
+    return (sampler.numeric(value) or (key.startswith('linux benchmark soak_')
+            and type(value) in (int, float) and value < 0 and sampler.numeric(-value)))
+
+
+def release_check(folder, build, packages=None, snapshot=None, last=None):
     current = {}
     missing = set()
-    failures = evidence(folder, build, current, notes=missing)
+    failures = evidence(folder, build, current, notes=missing) if folder else []
+    if packages:
+        try:
+            current.update(package_sizes(packages))
+        except OSError:
+            missing.add('download sizes')
+    if snapshot:
+        try:
+            with tempfile.TemporaryDirectory(dir=snapshot.parent) as tmp:
+                pending = Path(tmp) / 'measurements'
+                pending.write_text(json.dumps(dict(build=build, peaks=current)), encoding='utf-8')
+                pending.replace(snapshot)
+        except OSError:
+            print('Could not save this release’s measurements.')
     if missing:
         print('Not measured for this build: ' + ', '.join(sorted(missing)) + '.')
-    prior = folder / 'previous'
-    if prior.is_symlink() or (prior.exists() and not prior.is_dir()):
-        raise ValueError('Invalid previous evidence directory')
-    benchmark = prior / 'linux.json'
-    if not benchmark.is_file() or not benchmark.read_text(encoding='utf-8').strip():
+    source = os.environ.get('SB_PREVIOUS_BUDGET_DIR')
+    prior = Path(source) if source else (folder / 'previous' if folder else None)
+    published, stored = saved_peaks(last, build) if last else (None, {})
+    builds = set()
+    if prior and not prior.is_symlink() and prior.is_dir():
+        benchmark = prior / 'linux.json'
+        if not benchmark.is_symlink() and benchmark.is_file():
+            try:
+                builds.add(str(json.loads(benchmark.read_text(encoding='utf-8-sig'))['build']))
+            except (ValueError, OSError, KeyError, TypeError, RecursionError):
+                pass
+        for system in POLICY['systems']:
+            for row in readings(prior / (system + '.jsonl'), set()):
+                if row.get('system') == system and 'build' in row:
+                    builds.add(str(row['build']))
+    old = next(iter(builds), '')
+    if len(builds) == 1 and old.isascii() and old.isdigit() and len(old) <= 20 and int(old) < int(build):
+        peaks = stored if published == old else {}
+        missing = set()
+        evidence(prior, old, peaks, baseline=True, notes=missing)
+        if missing:
+            print('Previous measurements incomplete. Comparing shared readings only.')
+    elif published:
+        old, peaks = published, stored
+    else:
         print('No previous release samples for comparison.')
         return failures
-    old = earlier_build(prior, build)
-    peaks = {}
-    missing = set()
-    evidence(prior, old, peaks, baseline=True, notes=missing)
-    if missing:
-        print('Previous measurements incomplete. Skipping comparison.')
-        return failures
+    if not current.keys() & peaks.keys():
+        print('No matching measurements for comparison.')
     for metric, delta in sorted(growth(current, peaks).items()):
-        label = metric if metric.startswith('linux benchmark ') else metric + ' peak'
+        label = metric if metric.startswith(('linux benchmark ', 'download bytes ')) else metric + ' peak'
         print(f'{label} grew by {delta} since build {old}.')
     return failures
 
@@ -397,43 +494,70 @@ def isolated_env(home_dir, extra=None):
 
 def footprint(pid, root):
     files, size = 0, 0
-    for p in root.rglob('*'):
-        try:
-            if p.is_file() and not p.is_symlink():
-                size += p.stat().st_size
+
+    def failed(error):
+        raise error
+
+    for folder, _, names in os.walk(root, onerror=failed):
+        for name in names:
+            path = Path(folder) / name
+            if not path.is_symlink():
+                try:
+                    size += path.stat().st_size
+                except FileNotFoundError:
+                    continue
                 files += 1
-        except OSError:
-            continue
     parents = subprocess.check_output(['ps', '-e', '-o', 'ppid='], text=True).split()
-    return dict(rss=proc_stats(pid)[0], files=files, children=parents.count(str(pid)), disk=round(size / 1e6, 3))
+    rss, cpu = proc_stats(pid)
+    return dict(rss=rss, cpu_seconds=cpu, files=files, children=parents.count(str(pid)), disk=round(size / 1e6, 3))
 
 
 def soak_fleet(proc, ctrl, port, seconds):
-    # Exercise one long-lived server. Only fakefleet understands these control files.
-    until = time.monotonic() + seconds
+    # The tower stays awake to serve a different transcript on each fresh connection.
+    flags = [ctrl / 'empty-studio', ctrl / 'off-laptop', ctrl / 'sleep-studio']
     before = footprint(proc.pid, ctrl.parent)
-    flags = [ctrl / 'empty-studio', ctrl / 'off-laptop', ctrl / 'off-tower']
+    start = time.monotonic()
     cycle = 0
-    while time.monotonic() < until:
-        if proc.poll() is not None:
-            raise RuntimeError('Test fleet exited during soak')
-        for i, flag in enumerate(flags):
-            if cycle % 4 == i:
-                flag.touch()
-            else:
-                flag.unlink(missing_ok=True)
-        time_http(port, '/api/sessions', n=2)
-        time.sleep(max(0, min(6, until - time.monotonic())))
-        cycle += 1
-    for flag in flags:
-        flag.unlink(missing_ok=True)
+    result = {}
+    try:
+        while time.monotonic() - start < seconds:
+            if proc.poll() is not None:
+                raise RuntimeError('Test fleet exited during soak')
+            for i, flag in enumerate(flags):
+                if cycle % 4 == i:
+                    flag.touch()
+                else:
+                    flag.unlink(missing_ok=True)
+            time_http(port, '/api/sessions', n=2)
+            sid = uuid.uuid5(uuid.NAMESPACE_DNS, f'budget-tower-{cycle % 100}')
+            time_http(port, f'/api/transcript/tower/{sid}', n=1)
+            time.sleep(max(0, min(6, start + seconds - time.monotonic())))
+            cycle += 1
+    finally:
+        for flag in flags:
+            flag.unlink(missing_ok=True)
+    if seconds >= 24:
+        for action in ('empty', 'drop', 'sleep'):
+            if not (ctrl / ('saw-' + action)).exists():
+                raise RuntimeError('Test fleet missed the ' + action + ' phase')
+    for action in ('empty', 'drop', 'sleep'):
+        (ctrl / ('saw-' + action)).unlink(missing_ok=True)
     time.sleep(5)
     time_http(port, '/api/sessions', n=2)
+    for machine in ('studio', 'laptop'):
+        sid = uuid.uuid5(uuid.NAMESPACE_DNS, f'budget-{machine}-0')
+        time_http(port, f'/api/transcript/{machine}/{sid}', n=1)
     after = footprint(proc.pid, ctrl.parent)
-    return dict(soak_cycles=cycle, soak_rss_growth_mb=round(after['rss'] - before['rss'], 2),
-                soak_files_growth=after['files'] - before['files'],
-                soak_child_growth=after['children'] - before['children'],
-                soak_files=after['files'], soak_children=after['children'], soak_disk_mb=after['disk'])
+    elapsed = time.monotonic() - start
+    for key in ('rss', 'children', 'files', 'disk'):
+        result['soak_start_' + key] = before[key]
+    result.update(soak_cycles=cycle, soak_elapsed_s=round(elapsed, 2), soak_rss_mb=after['rss'],
+                  soak_cpu_pct=round(100 * (after['cpu_seconds'] - before['cpu_seconds']) / elapsed, 3),
+                  soak_rss_growth_mb=round(after['rss'] - before['rss'], 2),
+                  soak_files_growth=after['files'] - before['files'],
+                  soak_child_growth=after['children'] - before['children'],
+                  soak_files=after['files'], soak_children=after['children'], soak_disk_mb=after['disk'])
+    return result
 
 
 def measure_server(total_chats, idle_s=3.0, soak_seconds=0):
@@ -446,7 +570,8 @@ def measure_server(total_chats, idle_s=3.0, soak_seconds=0):
         live = td / 'live.json'
         live.write_text(json.dumps(make_live_json(total_chats)), encoding='utf-8')
         port = pick_port()
-        env = isolated_env(home, {'LAB_POLL': '2' if soak_seconds else '20'})
+        env = isolated_env(home, {'LAB_POLL': '2' if soak_seconds else '20',
+                                   'LAB_SOAK': '1' if soak_seconds else '0'})
         start = time.monotonic()
         proc = subprocess.Popen(
             [
@@ -684,7 +809,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description='Check Switchboard memory, CPU, and latency budgets.')
     ap.add_argument('--json', action='store_true', help='Print JSON report.')
     ap.add_argument('--measure-only', action='store_true', help='Print measurements without failing on limits.')
-    ap.add_argument('--overnight', action='store_true', help='Cycle the synthetic fleet for eight hours.')
+    duration = ap.add_mutually_exclusive_group()
+    duration.add_argument('--soak-smoke', action='store_true', help='Try one 24-second fleet cycle.')
+    duration.add_argument('--overnight', action='store_true', help='Cycle the synthetic fleet for eight hours.')
     ap.add_argument('--previous', type=Path, help='Previous release JSON from this command.')
     ap.add_argument('--reason', help='Written explanation for any relaxed limit.')
     ap.add_argument('--limits', help='Optional JSON file overriding metric limits.')
@@ -693,6 +820,9 @@ def main(argv=None):
     ap.add_argument('--idle-seconds', type=float, default=3.0, help='Idle sampling window in seconds (default 3.0).')
     ap.add_argument('--build', default=os.environ.get('SB_BUILD', ''))
     ap.add_argument('--release', help='Check saved build evidence in SB_BUDGET_DIR.')
+    ap.add_argument('--packages', type=Path)
+    ap.add_argument('--snapshot', type=Path)
+    ap.add_argument('--last', type=Path)
     ap.add_argument('--stage-previous', type=Path, help='Copy an earlier measurement directory into SB_BUDGET_DIR/previous.')
     args = ap.parse_args(argv)
     if args.stage_previous and (not args.release or not os.environ.get('SB_BUDGET_DIR')):
@@ -702,13 +832,14 @@ def main(argv=None):
             ap.error('Supply the candidate build number.')
         if not os.environ.get('SB_BUDGET_DIR'):
             # The ceilings are still first guesses, so a build nobody measured is said out loud and not held back.
-            print('Resource use was not measured for this build (SB_BUDGET_DIR is not set). See docs/measurements.md.')
-            return 0
+            print('Live and benchmark measurements unavailable (SB_BUDGET_DIR is not set). See docs/measurements.md.')
+            if not args.packages:
+                return 0
         try:
-            folder = Path(os.environ['SB_BUDGET_DIR'])
+            folder = Path(os.environ['SB_BUDGET_DIR']) if os.environ.get('SB_BUDGET_DIR') else None
             if args.stage_previous:
                 stage_previous(folder, args.release, args.stage_previous)
-            failed = release_check(folder, args.release)
+            failed = release_check(folder, args.release, args.packages, args.snapshot, args.last)
         except (OSError, KeyError, TypeError, ValueError, OverflowError):
             ap.error('Missing or invalid build measurements. See docs/measurements.md.')
         for line in failed:
@@ -732,13 +863,13 @@ def main(argv=None):
             ap.error('Explain relaxed limits with --reason.')
     previous = json.loads(args.previous.read_text(encoding='utf-8'))['measured'] if args.previous else {}
     measured = run_all(node_bin=args.node_bin, skip_node=args.skip_node, idle_s=args.idle_seconds,
-                       soak_seconds=8 * 3600 if args.overnight else 0)
+                       soak_seconds=8 * 3600 if args.overnight else (24 if args.soak_smoke else 0))
     increases = growth(measured, previous)
     failures = [] if args.measure_only else check_limits(measured, {
         k: v for k, v in limits.items() if not (args.skip_node and k.startswith('node_'))
     }, required=True)
 
-    if args.overnight and not args.measure_only:
+    if (args.overnight or args.soak_smoke) and not args.measure_only:
         failures.extend(f'Missing {k}' for k in limits if k.startswith('soak_') and k not in measured)
     if args.json:
         print(json.dumps({'system': sampler.SYSTEM, 'build': args.build, 'ok': not failures, 'measured': measured, 'limits': limits, 'failures': failures, 'growth': increases, 'reason': args.reason}, indent=2))

@@ -6945,7 +6945,7 @@ dependencies = [
 
 [[package]]
 name = "sb-core"
-version = "0.9.44"
+version = "0.9.45"
 dependencies = [
  "alacritty_terminal",
  "async-tungstenite",
@@ -6967,7 +6967,7 @@ dependencies = [
 
 [[package]]
 name = "sb-desktop"
-version = "0.9.44"
+version = "0.9.45"
 dependencies = [
  "alacritty_terminal",
  "chrono",
@@ -6981,6 +6981,7 @@ dependencies = [
  "portable-pty",
  "qrcode",
  "raw-window-handle",
+ "regex",
  "sb-core",
  "sb-scene",
  "serde",
@@ -6993,7 +6994,7 @@ dependencies = [
 
 [[package]]
 name = "sb-hub"
-version = "0.9.44"
+version = "0.9.45"
 dependencies = [
  "alacritty_terminal",
  "axum",
@@ -7012,7 +7013,7 @@ dependencies = [
 
 [[package]]
 name = "sb-install"
-version = "0.9.44"
+version = "0.9.45"
 dependencies = [
  "dirs",
  "flate2",
@@ -7033,7 +7034,7 @@ dependencies = [
 
 [[package]]
 name = "sb-link"
-version = "0.9.44"
+version = "0.9.45"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -7057,7 +7058,7 @@ dependencies = [
 
 [[package]]
 name = "sb-mobile"
-version = "0.9.44"
+version = "0.9.45"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -7081,7 +7082,7 @@ dependencies = [
 
 [[package]]
 name = "sb-node"
-version = "0.9.44"
+version = "0.9.45"
 dependencies = [
  "axum",
  "futures-util",
@@ -7100,7 +7101,7 @@ dependencies = [
 
 [[package]]
 name = "sb-scene"
-version = "0.9.44"
+version = "0.9.45"
 dependencies = [
  "bytemuck",
  "image",

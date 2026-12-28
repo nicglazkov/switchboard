@@ -34,6 +34,7 @@ actions!(
         Left,
         Right,
         Activate,
+        CardMenu,
         Fresh,
         Resume,
         Continue,
@@ -44,7 +45,6 @@ actions!(
         StartNew,
         PalNext,
         PalPrev,
-        SwapField,
         Quit,
         CloseWindow,
         CloseTab,
@@ -111,7 +111,16 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("l", Right, l),
         KeyBinding::new("right", Right, k),
         KeyBinding::new("enter", Activate, b),
+        KeyBinding::new("shift-f10", CardMenu, Some("BoardCard")),
+        KeyBinding::new("ctrl-f6", FocusNext, Some("TermWindow")),
+        KeyBinding::new("ctrl-shift-f6", FocusPrev, Some("TermWindow")),
+        KeyBinding::new("ctrl-f6", FocusNext, b),
+        KeyBinding::new("ctrl-shift-f6", FocusPrev, b),
         // Tab walks the buttons; the focus ring shows only once the keyboard is in use (ui::focusable).
+        KeyBinding::new("tab", FocusNext, Some("Board && confirming")),
+        KeyBinding::new("shift-tab", FocusPrev, Some("Board && confirming")),
+        KeyBinding::new("tab", FocusNext, Some("Board && cardMenu")),
+        KeyBinding::new("shift-tab", FocusPrev, Some("Board && cardMenu")),
         KeyBinding::new("tab", FocusNext, k),
         KeyBinding::new("shift-tab", FocusPrev, k),
         KeyBinding::new("tab", FocusNext, Some("Settings")),
@@ -128,9 +137,15 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", Escape, b),
         KeyBinding::new("secondary-enter", StartNew, b),
         KeyBinding::new("secondary-enter", StartNew, Some("NewSheet > Input")),
-        // Tab moves between the message and the new folder name instead of typing spaces into the message.
-        KeyBinding::new("tab", SwapField, Some("NewSheet > Input")),
-        KeyBinding::new("shift-tab", SwapField, Some("NewSheet > Input")),
+        // Include the sheet's controls in both directions. Keep Tab in a raw terminal.
+        KeyBinding::new("tab", FocusNext, Some("NewSheet")),
+        KeyBinding::new("shift-tab", FocusPrev, Some("NewSheet")),
+        KeyBinding::new("tab", FocusNext, Some("ChatPage")),
+        KeyBinding::new("shift-tab", FocusPrev, Some("ChatPage")),
+        KeyBinding::new("tab", FocusNext, Some("NewSheet > Input")),
+        KeyBinding::new("shift-tab", FocusPrev, Some("NewSheet > Input")),
+        KeyBinding::new("tab", FocusNext, Some("ChatPage > Input")),
+        KeyBinding::new("shift-tab", FocusPrev, Some("ChatPage > Input")),
         // The palette's arrows win over the text field's own up and down.
         KeyBinding::new("up", PalPrev, Some("LinkSheet > Input")),
         KeyBinding::new("down", PalNext, Some("LinkSheet > Input")),
@@ -455,6 +470,7 @@ pub struct BoardView {
     asked_from: Option<FocusHandle>,
     pub solo: Option<String>,
     pub focus: FocusHandle,
+    confirm_buttons: [FocusHandle; 2],
     pub sel: Option<String>,
     /// When the selection was last changed by hand: a job that began before then leaves it alone when it finishes.
     pub sel_at: f64,
@@ -551,7 +567,8 @@ pub struct BoardView {
     pub cont_open: Option<String>,
     /// The inspector's Attach tool picker: which chat, what is checked, and where it stands.
     pub tools_pick: Option<crate::inspector::ToolsPick>,
-    /// The right-click menu: which chat, and where the pointer was.
+    pub menu_focus: FocusHandle,
+    /// The chat and screen position for the context menu.
     pub menu: Option<(String, gpui::Point<gpui::Pixels>)>,
     pub confirm: Option<(String, Confirm)>,
     /// The confirm is the fix "Restart with Chrome" (not Start fresh).
@@ -1058,6 +1075,7 @@ impl BoardView {
             asked_from: None,
             solo,
             focus,
+            confirm_buttons: [cx.focus_handle(), cx.focus_handle()],
             sel: None,
             sel_at: 0.,
             field_focus: false,
@@ -1112,6 +1130,7 @@ impl BoardView {
             how_open: false,
             cont_open: None,
             tools_pick: None,
+            menu_focus: cx.focus_handle(),
             menu: None,
             confirm: None,
             confirm_chrome: false,
@@ -1225,8 +1244,6 @@ impl BoardView {
             Mode::Light => false,
             Mode::System => matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark),
         };
-        let scale = self.app.read(cx).settings.ui_text_scale.unwrap_or(1.0).clamp(1.0, 1.5);
-        window.set_rem_size(px(16. * scale));
         let season = crate::theme::active_season(&self.app.read(cx).settings, AppState::now());
         let t = Theme::for_look(dark, season);
         if cx.try_global::<Theme>().map(|x| (x.dark, x.season)) != Some((dark, season)) {
@@ -1330,7 +1347,6 @@ impl BoardView {
             if need
                 && let Some(s) = self.app.read(cx).snap.session(k).cloned()
                 && (!s.project.is_empty() || !s.folder.is_empty())
-                && self.app.read(cx).snap.machines.len() > 1
             {
                 self.load_project_notes(k.clone(), s.machine, s.sid, cx);
             }
@@ -1419,6 +1435,10 @@ impl BoardView {
     }
 
     fn on_activate(&mut self, _: &Activate, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.is_some() && self.confirm.is_none() {
+            cx.propagate();
+            return;
+        }
         // A button reached with Tab has the focus: Enter presses that button, not the selected card.
         // Setup's picture has nothing to press: there it's the page's main button too.
         let picture = self.picture.as_ref().is_some_and(|p| p.read(cx).focus.is_focused(window));
@@ -1449,12 +1469,17 @@ impl BoardView {
             return;
         }
         if self.confirm.is_some() {
-            self.confirm_ok(cx);
+            if self.confirm_buttons.iter().any(|f| f.is_focused(window)) {
+                cx.propagate();
+            } else {
+                self.confirm_ok(cx);
+            }
             return;
         }
         match &self.overlay {
             Overlay::Palette => return self.pal_run(self.pal_idx, window, cx),
-            Overlay::New(_) | Overlay::Link(_) | Overlay::Master(_) | Overlay::Prep(_) => return,
+            Overlay::New(_) => return cx.propagate(),
+            Overlay::Link(_) | Overlay::Master(_) | Overlay::Prep(_) => return,
             _ => {}
         }
         // Setup shows: Enter is for its page, never for the board behind it.
@@ -1600,7 +1625,7 @@ impl BoardView {
         } else if self.app.read(cx).busy_ask.is_some() {
             self.app.update(cx, |s, cx| s.answer_busy(None, cx));
         } else if self.menu.is_some() {
-            self.menu = None;
+            self.close_card_menu(window, cx);
         } else if self.app_menu_open {
             self.app_menu_open = false;
         } else if self.add_open {
@@ -2610,6 +2635,13 @@ impl BoardView {
         kc.add("Board");
         kc.add(self.voice.read(cx).key(cx));
         let s = self.key_state(cx);
+        if s.confirm {
+            kc.add("confirming");
+        }
+        if self.menu.is_some() {
+            kc.add("cardMenu");
+            return kc;
+        }
         if nav_keys_ok(&s) {
             kc.add("keys");
         }
@@ -3637,6 +3669,7 @@ fn capture_when_ready(out: std::path::PathBuf, window: &mut Window, cx: &mut Con
 
 impl Render for BoardView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_rem_size(px(16. * ui::text_scale(self.app.read(cx).settings.ui_text_scale)));
         let had = window.focused(cx);
         self.frame_drawn(window.is_window_active());
         ui::set_full_screen(window.is_fullscreen());
@@ -3649,6 +3682,10 @@ impl Render for BoardView {
             } else {
                 self.shot_setup(arg, cx);
             }
+        }
+        if self.menu.as_ref().is_some_and(|(key, _)| self.app.read(cx).snap.session(key).is_none()) {
+            self.menu = None;
+            window.focus(&self.focus, cx);
         }
         self.setup_focus(window, cx);
         self.setup_fields(window, cx);
@@ -3889,12 +3926,22 @@ impl Render for BoardView {
                 list.update(cx, |l, cx| l.toggle(window, cx));
             }))
             .on_action(cx.listener(|this, _: &FocusNext, window, cx| {
+                if this.confirm.is_some() {
+                    let next = usize::from(this.confirm_buttons[0].is_focused(window));
+                    window.focus(&this.confirm_buttons[next], cx);
+                    return;
+                }
                 if !this.harbor_tab(window, cx) {
                     window.focus_next(cx);
                 }
                 this.setup_follow(window);
             }))
             .on_action(cx.listener(|this, _: &FocusPrev, window, cx| {
+                if this.confirm.is_some() {
+                    let prev = usize::from(!this.confirm_buttons[1].is_focused(window));
+                    window.focus(&this.confirm_buttons[prev], cx);
+                    return;
+                }
                 window.focus_prev(cx);
                 this.setup_follow(window);
             }))
@@ -3999,13 +4046,13 @@ impl Render for BoardView {
             .bg(t.bg)
             .text_color(t.ink)
             .font_family(UI)
-            .text_size(px(13.))
+            .text_size(ui::font(13.))
             .child(self.titlebar(&c, decorations, active, maxed));
         // The details float in a panel over the board, which stays usable underneath; popped out, they live in
         // their own window. The panel comes in once, when it opens: another card swaps what it shows in place.
         // The status line stays above the panel so every action remains available.
         let panel = selected.as_ref().filter(|_| sheet_open).map(|k| {
-            div()
+            let panel = div()
                 .id("detail-sheet")
                 .absolute()
                 .top(px(4.))
@@ -4023,7 +4070,11 @@ impl Render for BoardView {
                     Some(list) => list,
                     None => self.inspector_panel(&c, k),
                 })
-                .child(self.ins_handle(&c))
+                .child(self.ins_handle(&c));
+            if crate::acct_ui::reduce_motion() {
+                return panel.into_any_element();
+            }
+            panel
                 .with_animation(
                     "sheet-in",
                     gpui::Animation::new(ui::FADE).with_easing(gpui::ease_out_quint()),
@@ -4707,8 +4758,12 @@ impl BoardView {
             .child(
                 div()
                     .id("confirm")
-                    .w(px(440.))
+                    .role(gpui::Role::Group)
+                    .aria_label(format!("{}. {}", conf.title, conf.body))
+                    .w(px(440. * ui::text_scale(c.app.settings.ui_text_scale)))
                     .max_w(relative(0.92))
+                    .max_h(relative(0.92))
+                    .overflow_y_scroll()
                     .p(px(22.))
                     .rounded(px(ui::R_SHEET))
                     .border_1()
@@ -4722,34 +4777,44 @@ impl BoardView {
                     .gap(px(10.))
                     .child(
                         div()
+                            .flex_none()
                             .min_w_0()
-                            .text_size(px(16.))
+                            .text_size(ui::font(16.))
                             .font_weight(FontWeight::BOLD)
                             .text_color(t.ink)
                             .child(conf.title.clone()),
                     )
                     .child(
                         div()
+                            .flex_none()
                             .min_w_0()
-                            .text_size(px(13.))
+                            .text_size(ui::font(13.))
                             .line_height(relative(1.55))
                             .text_color(t.dim)
                             .child(conf.body.clone()),
                     )
                     .child(
                         div()
+                            .flex_none()
                             .mt(px(10.))
                             .flex()
+                            .flex_wrap()
                             .justify_end()
                             .gap(px(8.))
                             .child(
                                 ui::line_btn(&t, "cf-no", 36.)
+                                    .track_focus(&self.confirm_buttons[0])
+                                    .aria_label(conf.cancel.clone())
                                     .px(px(14.))
                                     .gap(px(8.))
                                     .child(conf.cancel.clone())
                                     .when(leaves.is_none(), |b| {
                                         b.child(
-                                            div().font_family(NUM).text_size(px(11.)).text_color(t.faint).child("Esc"),
+                                            div()
+                                                .font_family(NUM)
+                                                .text_size(ui::font(11.))
+                                                .text_color(t.faint)
+                                                .child("Esc"),
                                         )
                                     })
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -4765,6 +4830,8 @@ impl BoardView {
                             )
                             .child(
                                 ui::primary_btn(&t, "cf-ok", 36.)
+                                    .track_focus(&self.confirm_buttons[1])
+                                    .aria_label(conf.ok.clone())
                                     .px(px(14.))
                                     .child(ui::icon(
                                         if leaves.is_some() {
@@ -4847,8 +4914,7 @@ impl BoardView {
                     sb_core::JobKind::Switch => "cube",
                     _ => "fresh",
                 };
-                let card = div()
-                    .id(SharedString::from(format!("job-{}", j.id)))
+                let card = ui::focusable(div().id(SharedString::from(format!("job-{}", j.id))), &t)
                     .role(gpui::Role::Button)
                     .aria_label(j.headline())
                     .w(px(CORNER_W))
@@ -5210,8 +5276,7 @@ impl BoardView {
                 } else {
                     ("info", t.dim)
                 };
-                let card = div()
-                    .id(SharedString::from(format!("toast-{}", to.id)))
+                let card = ui::focusable(div().id(SharedString::from(format!("toast-{}", to.id))), &t)
                     .role(gpui::Role::Button)
                     .aria_label(format!("Dismiss {}", to.title))
                     .relative()

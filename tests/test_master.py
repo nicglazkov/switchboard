@@ -770,13 +770,16 @@ class MasterAgentServerTest(unittest.TestCase):
         jid = app.post('/api/master', dict(goal='First', machine='studio', folder='repo'))['job']['id']
         master = jobs.jobs[jid]['master']
         master.update(status='starting', job='ticket', sid=None)
+        jobs.jobs[jid]['limits'] = dict(usage_tokens=500)
         reply = dict(state='error')
         with mock.patch.object(app, '_call', return_value=reply):
             jobs._poll_job(jid, {'studio': dict(online=True, sessions=[])})
             self.assertEqual(master['status'], 'starting')
+            self.assertEqual(jobs.jobs[jid]['limit_hit']['kind'], 'usage_unknown')
             reply['unstarted'] = True
             jobs._poll_job(jid, {'studio': dict(online=True, sessions=[])})
             self.assertEqual(master['status'], 'dead')
+        self.assertIsNone(jobs._budget_reason(jobs.jobs[jid]))
 
     def test_only_confirmed_launch_failure_releases_worker_and_notifies_master(self):
         app = self.make()
@@ -1095,6 +1098,7 @@ class MasterAgentServerTest(unittest.TestCase):
         with self.assertRaises(server.HttpError):
             app2.post('/api/master/tool', {'do': 'list', 'from': {'machine': 'studio', 'sid': master_sid}})
         self.assertEqual(rep['job']['master']['replaced'][0]['sid'], master_sid)
+        self.assertTrue(app2.feat.master.is_worker('studio/' + master_sid))
         rep_start = self.stub.calls_of('start', 'studio')[-1]
         self.assertIn('Refactor billing module', rep_start['prompt'])
         self.assertIn(wid, rep_start['prompt'])
@@ -1120,7 +1124,9 @@ class MasterAgentServerTest(unittest.TestCase):
             if s['sid'] == msid:
                 s['status'] = 'idle'
         app.fleet.poll()
-        app.feat.master.after_poll()
+        with mock.patch.object(app, 'message', return_value={'ok': True}) as notify:
+            app.feat.master.after_poll()
+            notify.assert_called_once()
 
         snap = app.sessions()
         studio_rows = next(m['sessions'] for m in snap['machines'] if m['name'] == 'studio')
@@ -1863,12 +1869,223 @@ class MasterAgentServerTest(unittest.TestCase):
             detail = app.get(f'/api/master/{jid}')['job']
         self.assertEqual(detail['master']['usage']['weighted'], 123)
         self.assertIsNone(detail['usage']['total_tokens'])
-        for key in ('usage_tokens', 'time_s'):
-            with self.assertRaisesRegex(server.HttpError, 'cannot enforce'):
-                app.post('/api/master', {'machine': 'studio', 'goal': 'Budget', 'limits': {key: 100}})
-            with self.assertRaisesRegex(server.HttpError, 'cannot enforce'):
-                app.post(f'/api/master/{jid}/limits', {'limits': {key: 100}})
-        self.assertEqual(app.get(f'/api/master/{jid}')['job']['limits']['max_workers'], 2)
+        limits = dict(max_workers=2, time_s=100, usage_tokens=500)
+        saved = app.post(f'/api/master/{jid}/limits', {'limits': limits})
+        self.assertEqual(saved['job']['limits'], limits)
+
+    def test_token_budget_waits_for_reports_and_counts_only_launched_chats(self):
+        app = self.make()
+        jobs = app.feat.master
+        job = app.post('/api/master', dict(goal='Count', folder='repo', machine='studio',
+                                          limits=dict(usage_tokens=100)))['job']
+        j = jobs.jobs[job['id']]
+        start = {'do': 'start', 'from': dict(machine='studio', sid=j['master']['sid']), 'machine': 'studio'}
+        first = app.post('/api/master/tool', dict(start, task='First'))['worker']
+        self.assertEqual(first['state'], 'queued')
+        self.assertIsNone(first['usage']['tokens'])
+        self.assertEqual(j['limit_hit']['kind'], 'usage_unknown')
+        self.stub.sessions['studio'][0]['tokens'] = 40
+        app.fleet.poll()
+        self.assertIn(j['master']['sid'], self.stub.calls_of('list', 'studio')[-1]['master_counters'])
+        jobs.after_poll()
+        w = j['workers'][first['id']]
+        self.assertEqual(w['state'], 'working')
+        second = app.post('/api/master/tool', dict(start, task='Second'))['worker']
+        self.assertEqual(second['state'], 'queued')
+        self.stub.sessions['studio'][1]['tokens'] = 60
+        app.fleet.poll()
+        jobs.after_poll()
+        self.assertEqual(j['usage']['total_tokens'], 100)
+        self.assertEqual(w['usage']['tokens'], 60)
+        self.assertEqual(j['limit_hit']['kind'], 'usage_tokens')
+        self.assertEqual(j['workers'][second['id']]['state'], 'queued')
+        self.assertEqual(w['state'], 'working')
+        self.assertEqual(len(self.stub.calls_of('start')), 2)
+        self.assertFalse(self.stub.calls_of('stop'))
+        with self.assertRaisesRegex(server.HttpError, 'Token limit'):
+            app.post('/api/master/tool', dict(start, task='Third'))
+
+    def test_time_includes_pause_and_blocks_new_turns_but_not_stop(self):
+        app, j, w, src = self.finished()
+        jobs = app.feat.master
+        path = '/api/master/' + j['id']
+        app.post(path + '/limits', dict(limits=dict(time_s=5)))
+        app.post(path + '/pause', {})
+        j['created'] = app.clock() - 6
+        app.post(path + '/resume', {})
+        self.assertEqual(j['limit_hit']['kind'], 'time_s')
+        with self.assertRaisesRegex(server.HttpError, 'Time limit'):
+            app.post('/api/master/tool', {'do':'start', 'from':src, 'task':'More', 'task_id':'task'})
+        with self.assertRaisesRegex(server.HttpError, 'Time limit'):
+            jobs._begin(j, w)
+        j['master']['status'] = 'idle'
+        jobs._event(j, 'worker_done', 'Ready')
+        with mock.patch.object(app, 'message') as send:
+            jobs._deliver_event(j)
+            send.assert_not_called()
+        self.assertIn('pending_event', j)
+        self.assertEqual(w['state'], 'done')
+        check = w['check'] = dict(head='a'*40, base_head='b'*40, status='checking')
+        with mock.patch.object(jobs, '_pins', return_value=('a'*40, 'b'*40)):
+            jobs._finish(j, w, check, 'failed', 'Try again')
+        self.assertEqual(check['status'], 'failed')
+        self.assertFalse(self.stub.calls_of('resume'))
+        self.assertFalse(self.stub.calls_of('stop'))
+        app.post(path + '/stop', {})
+        self.assertTrue(self.stub.calls_of('stop'))
+
+    def test_disk_preview_requests_measurement_before_first_job(self):
+        app = self.make()
+        app.fleet.state['studio']['disk'] = None
+        plan = dict(goal='Space', machine='studio', limits=dict(min_free_disk_mb=90000))
+        preview = app.post('/api/master/estimate', plan)
+        self.assertFalse(any(m['allowed'] for m in preview['estimate']['machines']))
+        app.fleet.poll()
+        self.assertTrue(self.stub.calls_of('list', 'studio')[-1]['master_disk'])
+        preview = app.post('/api/master/estimate', plan)
+        self.assertEqual([m['name'] for m in preview['estimate']['machines'] if m['allowed']], ['studio'])
+
+    def test_job_count_deduplicates_claude_replies_and_waits_for_complete_lines(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'chat.jsonl'
+            counts = {}
+            def line(key):
+                return json.dumps(dict(type='assistant', message=dict(id=key, usage=dict(
+                    input_tokens=5, output_tokens=3, cache_read_input_tokens=2, cache_creation_input_tokens=1))))
+            def read():
+                return sb_mod._job_count(path, counts, time.monotonic() + 5)
+            path.write_text(line('a') + '\n' + line('a') + '\n')
+            self.assertEqual(read(), 11)
+            with path.open('a') as out:
+                out.write(line('b'))
+            self.assertIsNone(read())
+            with path.open('a') as out:
+                out.write('\n')
+            self.assertEqual(read(), 22)
+            self.assertEqual(read(), 22)
+
+    def test_job_counter_reads_only_appends_across_unrelated_lists(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(sb_mod, '_job_counts', {}), \
+                mock.patch.object(sb_mod, '_job_counts_until', 0):
+            path = Path(folder) / 'chat.jsonl'
+            files = {'worker': path}
+            def count():
+                row = {'sid': 'worker'}
+                sb_mod._job_usage(files, [row])
+                return row.get('tokens')
+            def record(n):
+                return json.dumps(dict(type='assistant', message=dict(id='same', usage=dict(
+                    input_tokens=2, output_tokens=n)))).encode()
+            path.write_bytes(record(3) + b'\n' + record(6))
+            self.assertIsNone(count())
+            size = path.stat().st_size
+            sb_mod._job_usage({}, [])
+            with path.open('rb') as stream:
+                reader = mock.MagicMock(wraps=stream)
+                reader.__enter__.return_value = reader
+                with mock.patch.object(sb_mod, 'open', return_value=reader, create=True):
+                    self.assertIsNone(count())
+                    reader.seek.assert_called_once_with(size)
+                    reader.readline.assert_not_called()
+            with path.open('ab') as out:
+                out.write(b'\n')
+            self.assertEqual(count(), 8)
+            path.write_bytes(record(1) + b'\n')
+            self.assertEqual(count(), 3)
+
+    def test_final_waits_for_room_then_runs_on_master_without_token_counts(self):
+        app, j, w, _ = self.finished()
+        jobs = app.feat.master
+        w['state'] = 'merged'
+        j['tasks'][0]['status'] = 'done'
+        j['limits'] = dict(min_free_disk_mb=500, allow_home=False)
+        machine = app.fleet.state['studio']
+        machine['disk'] = None
+        with mock.patch.object(jobs, 'home_machine', return_value='studio'):
+            jobs._advance_checks(j['id'], {'studio': machine})
+            self.assertFalse(j.get('final'))
+            j['limits'] = dict(allow_home=False)
+            self.assertFalse(jobs._machine_room(j, 'studio', {})[0])
+            self.assertTrue(jobs._machine_room(j, 'studio', {}, final=True)[0])
+            j['limits'] = {}
+            jobs._advance_checks(j['id'], {'studio': machine})
+        self.assertEqual(j['final']['status'], 'checking')
+        self.assertTrue(j['final']['sid'])
+
+    def test_weekly_report_cannot_fill_in_missing_job_counts(self):
+        app, j, w, _ = self.finished()
+        jobs = app.feat.master
+        chats = [dict(sid=c['sid'], tokens=1, w=7) for c in (j['master'], w)]
+        with mock.patch.object(app.fleet, 'spend_view', return_value=dict(reports=dict(studio=dict(chats=chats)))):
+            jobs._refresh_usage(j, {'studio': dict(online=False, sessions=chats)})
+        self.assertIsNone(j['usage']['total_tokens'])
+        self.assertEqual(j['usage']['total_weighted'], 14)
+        self.assertIsNone(jobs._check_hard_limits(j, app.clock()))
+
+    def test_older_helper_keeps_question_visible_without_waking_master(self):
+        app, j, w, _ = self.finished()
+        jobs = app.feat.master
+        w.update(state='asked', question=dict(text='Which format?'))
+        j['master']['status'] = 'idle'
+        jobs._event(j, 'worker_asked', 'Question', wid=w['id'])
+        self.assertNotIn('wait_awake', app.fleet.state['studio']['features'])
+        jobs._deliver_event(j)
+        self.assertIn('pending_event', j)
+        self.assertFalse(self.stub.calls_of('resume'))
+        self.assertEqual(jobs._open_questions(j)[0]['wid'], w['id'])
+
+    def test_missing_tokens_surface_question_without_replacing_master_prompt(self):
+        app, j, w, _ = self.finished()
+        jobs = app.feat.master
+        w.update(state='asked', question=dict(text='Which format?'))
+        app.fleet.state['studio']['features'].append('wait_awake')
+        j['limits'] = dict(usage_tokens=100)
+        j['master']['status'] = 'idle'
+        jobs._event(j, 'worker_asked', 'Question', wid=w['id'])
+        with mock.patch.object(app, 'message') as send:
+            jobs._deliver_event(j)
+            send.assert_not_called()
+        self.assertIn('pending_event', j)
+        for status in ('idle', 'waiting'):
+            row = dict(sid=j['master']['sid'], status=status, needs='Allow?')
+            jobs.mark_escalated([dict(name='studio', sessions=[row])])
+            self.assertEqual(row['status'], 'waiting')
+            self.assertEqual(row['master_escalated'][0]['wid'], w['id'])
+            if status == 'waiting':
+                self.assertEqual(row['needs'], 'Allow?')
+            else:
+                self.assertIn('Which format?', row['needs'])
+        jobs.update_limits(j['id'], dict(limits={}))
+        self.assertFalse(jobs._open_questions(j))
+        with mock.patch.object(app, 'message', return_value=None) as send:
+            jobs._deliver_event(j)
+            jobs._deliver_event(j)
+            send.assert_called_once()
+        self.assertEqual(jobs._open_questions(j)[0]['wid'], w['id'])
+
+    def test_dead_master_keeps_worker_question_inside_job(self):
+        app, j, w, _ = self.finished()
+        jobs = app.feat.master
+        w.update(state='asked', question=dict(text='Which format?'))
+        j['master']['status'] = 'dead'
+        jobs._rebuild_index()
+        self.assertTrue(jobs.is_worker('studio/' + w['sid']))
+        self.assertEqual(jobs._summary(j)['escalated_questions'][0]['wid'], w['id'])
+        w.update(state='working', question=None)
+        self.assertFalse(jobs._summary(j)['escalated_questions'])
+
+    def test_master_notification_with_uncertain_delivery_is_not_repeated(self):
+        app, j, _, _ = self.finished()
+        jobs = app.feat.master
+        j['master']['status'] = 'idle'
+        jobs._event(j, 'worker_done', 'Ready')
+        exc = server.HttpError(502, 'Unknown')
+        exc.maybe_delivered = True
+        with mock.patch.object(app, 'message', side_effect=exc) as send:
+            jobs._deliver_event(j)
+            jobs._deliver_event(j)
+            send.assert_called_once()
+        self.assertEqual(j['events'][-1]['kind'], 'delivery_unknown')
 
 
 if __name__ == '__main__':

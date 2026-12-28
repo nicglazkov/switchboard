@@ -4,12 +4,39 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static CLICK: AtomicBool = AtomicBool::new(false);
 
+#[cfg(target_os = "linux")]
+static QUIT: AtomicBool = AtomicBool::new(false);
+
+fn tray_label(count: usize) -> String {
+    format!("Switchboard · Needs you ({count})")
+}
+
 pub fn install(app: gpui::Entity<crate::AppState>, links: std::sync::mpsc::Receiver<String>, cx: &mut App) {
+    let a = app.read(cx);
+    if a.settings.background_alerts {
+        show(Some(waiting(a, crate::AppState::now()).count()));
+    }
     cx.spawn(async move |cx| {
         let mut previous = None;
+        #[cfg(windows)]
+        let mut refresh = std::time::Instant::now();
         loop {
             cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
             cx.update(|cx| {
+                #[cfg(target_os = "linux")]
+                if QUIT.swap(false, Ordering::Relaxed) && app.read(cx).settings.background_alerts {
+                    cx.defer(crate::view::request_quit);
+                    return;
+                }
+                // Explorer can restart without the count changing.
+                #[cfg(windows)]
+                if refresh.elapsed().as_secs() >= 30 {
+                    refresh = std::time::Instant::now();
+                    let a = app.read(cx);
+                    if a.settings.background_alerts {
+                        platform::show(Some(waiting(a, crate::AppState::now()).count()));
+                    }
+                }
                 if let Some(key) = next_link(&links, app.read(cx).live) {
                     cx.activate(true);
                     crate::open_alert(&app, key, cx);
@@ -17,6 +44,10 @@ pub fn install(app: gpui::Entity<crate::AppState>, links: std::sync::mpsc::Recei
             });
             if CLICK.swap(false, Ordering::Relaxed) {
                 cx.update(|cx| {
+                    if !app.read(cx).settings.background_alerts {
+                        previous = None;
+                        return;
+                    }
                     cx.activate(true);
                     let a = app.read(cx);
                     let now = crate::AppState::now();
@@ -105,6 +136,10 @@ mod platform {
             let title = std::ffi::CString::new(format!("SB {n}")).unwrap();
             let string: *mut Object = msg_send![class!(NSString), stringWithUTF8String: title.as_ptr()];
             let _: () = msg_send![button, setTitle: string];
+            let label = std::ffi::CString::new(tray_label(n)).unwrap();
+            let text: *mut Object = msg_send![class!(NSString), stringWithUTF8String: label.as_ptr()];
+            let _: () = msg_send![button, setAccessibilityLabel: text];
+            let _: () = msg_send![button, setToolTip: text];
         }
     }
 }
@@ -168,7 +203,8 @@ mod platform {
     const EVENT: u32 = 0x8001;
     unsafe extern "system" fn receive(hwnd: isize, msg: u32, w: usize, l: isize) -> isize {
         if msg == EVENT {
-            if l == 0x202 {
+            if matches!(l, 0x202 | 0x401) {
+                // WM_LBUTTONUP or NIN_KEYSELECT
                 CLICK.store(true, Ordering::Relaxed);
             }
             return 0;
@@ -206,11 +242,12 @@ mod platform {
             if data.icon == 0 {
                 data.icon = LoadIconW(0, 32512);
             }
-            for (dest, ch) in data.tip.iter_mut().zip(format!("Switchboard · Needs you ({n})").encode_utf16()) {
+            for (dest, ch) in data.tip.iter_mut().zip(tray_label(n).encode_utf16()) {
                 *dest = ch;
             }
-            if Shell_NotifyIconW(1, &data) == 0 {
-                Shell_NotifyIconW(0, &data);
+            if Shell_NotifyIconW(1, &data) == 0 && Shell_NotifyIconW(0, &data) != 0 {
+                data.version = 3; // Keyboard notifications with the original callback layout.
+                Shell_NotifyIconW(4, &data);
             }
         }
     }
@@ -222,14 +259,27 @@ mod platform {
     use std::ffi::{CString, c_char, c_void};
     use std::io::{BufRead, Write};
     use std::process::Stdio;
-    use std::sync::{OnceLock, mpsc};
+    use std::sync::mpsc;
 
     // GTK owns its event loop. Isolate it from GPUI, and only try the desktop's existing
     // indicators. Without one the minimized taskbar button still carries the count.
     pub fn show(count: Option<usize>) {
-        static TX: OnceLock<mpsc::Sender<Option<usize>>> = OnceLock::new();
-        let tx = TX.get_or_init(|| {
-            let (tx, rx) = mpsc::channel::<Option<usize>>();
+        thread_local! {
+            static TX: std::cell::RefCell<Option<mpsc::Sender<usize>>> = const { std::cell::RefCell::new(None) };
+        }
+        TX.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let Some(n) = count else {
+                // Dropping the last sender closes the helper's input and ends GTK.
+                *slot = None;
+                return;
+            };
+            if slot.as_ref().is_some_and(|tx| tx.send(n).is_ok()) {
+                return;
+            }
+            let (tx, rx) = mpsc::channel::<usize>();
+            let _ = tx.send(n);
+            *slot = Some(tx);
             std::thread::spawn(move || {
                 let Ok(exe) = std::env::current_exe() else { return };
                 let Ok(mut child) = sb_core::quiet::command(exe)
@@ -244,26 +294,29 @@ mod platform {
                 let output = child.stdout.take().unwrap();
                 std::thread::spawn(move || {
                     for line in std::io::BufReader::new(output).lines().map_while(Result::ok) {
-                        if line == "open" {
-                            CLICK.store(true, Ordering::Relaxed);
+                        match line.as_str() {
+                            "open" => CLICK.store(true, Ordering::Relaxed),
+                            "quit" => QUIT.store(true, Ordering::Relaxed),
+                            _ => {}
                         }
                     }
                     let _ = child.wait();
                 });
                 for n in rx {
-                    if writeln!(input, "{}", n.map(|i| i.to_string()).unwrap_or_default()).is_err() {
+                    if writeln!(input, "{n}").is_err() {
                         break;
                     }
                 }
             });
-            tx
         });
-        let _ = tx.send(count);
     }
 
     type Ptr = *mut c_void;
     unsafe extern "C" fn clicked(_: Ptr, _: Ptr) {
         let _ = writeln!(std::io::stdout(), "open");
+    }
+    unsafe extern "C" fn quit(_: Ptr, _: Ptr) {
+        let _ = writeln!(std::io::stdout(), "quit");
     }
     pub fn run() {
         unsafe {
@@ -317,6 +370,9 @@ mod platform {
             let button = item(c"Open Switchboard".as_ptr());
             connect(button, c"activate".as_ptr(), clicked, nil, nil, 0);
             append(list, button);
+            let leave = item(c"Quit Switchboard".as_ptr());
+            connect(leave, c"activate".as_ptr(), quit, nil, nil, 0);
+            append(list, leave);
             show(list);
             attach(indicator, list);
             let (tx, rx) = mpsc::channel();
@@ -330,7 +386,7 @@ mod platform {
             loop {
                 match rx.recv_timeout(std::time::Duration::from_millis(40)) {
                     Ok(Some(n)) => {
-                        let text = CString::new(format!("Open Switchboard · Needs you ({n})")).unwrap();
+                        let text = CString::new(format!("Open {}", tray_label(n))).unwrap();
                         title(button, text.as_ptr());
                         label(indicator, CString::new(n.to_string()).unwrap().as_ptr(), c"99".as_ptr());
                         status(indicator, 1);
@@ -372,6 +428,8 @@ fn tray_target<'a>(mut keys: impl Iterator<Item = &'a str>, previous: Option<&st
 
 #[test]
 fn tray_cycles_waiting_chats_and_skips_answered_ones() {
+    assert_eq!(tray_label(0), "Switchboard · Needs you (0)");
+    assert_eq!(tray_label(14), "Switchboard · Needs you (14)");
     let chats = ["one", "two", "three"];
     assert_eq!(tray_target(std::iter::empty(), Some("one")), None);
     assert_eq!(tray_target(["one"].into_iter(), Some("one")).as_deref(), Some("one"));

@@ -789,8 +789,7 @@ impl BoardView {
                 let on = col == g.color;
                 let id = g.id.clone();
                 d.child(
-                    div()
-                        .id(("grp-color", k))
+                    ui::focusable(div().id(("grp-color", k)), &t)
                         .role(gpui::Role::RadioButton)
                         .aria_label(col.title())
                         .aria_selected(on)
@@ -938,13 +937,12 @@ impl BoardView {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .flex()
             .flex_col();
-        for (k, g) in groups.into_iter().enumerate() {
+        for g in groups {
             let hover = t.hover;
             let id = g.id.clone();
             let name = if g.name.is_empty() { format!("{} group", g.color.title()) } else { g.name.clone() };
             list = list.child(
-                div()
-                    .id(("tm-group", k))
+                ui::focusable(div().id(gpui::SharedString::from(format!("tm-group-{tab:?}-{id}"))), &t)
                     .role(gpui::Role::Button)
                     .aria_label(format!("Add tab to {name}"))
                     .h(px(32.))

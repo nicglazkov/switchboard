@@ -3,6 +3,35 @@
 Every user-visible change in each version of Switchboard, newest first. The app shows the same notes in
 About > What's new. Downloads are on the [releases page](https://github.com/nicglazkov/switchboard/releases).
 
+## 0.9.45 (2026-12-28)
+
+### Added
+
+- Talk to the board in everyday words. Ask “What’s waiting?” or “Which computers are online?” while discussing a request, then pick up where you left off.
+- Say “Start a new chat” and give the computer, agent and task in separate turns. You can change your mind before you confirm.
+- Say “Read the last reply from Work” to hear an answer. To stop a busy chat from the board, say “Stop Work” and confirm with “Yes”.
+- Set a time or token limit for one job. When it reaches the limit, new work waits and running chats can finish. Leave either limit blank to skip it.
+- Review project notes even if you use just one computer. Compare versions and put a saved note in an empty chat draft without sending it.
+- iPhone: Voice can resume after a call when the phone allows it. Voice settings show the battery change after half an hour of uninterrupted conversation on battery power.
+- iPhone: Attach files in Quick chat with Auto selected. Choose the computer for the files without leaving the form.
+- iPhone: Search for “current folder” to open the chat’s files. With a keyboard, use Command+Shift+F for Files and Command+Shift+[ or Command+Shift+] to move between tabs.
+- iPhone: Show both pictures of a change together. You can also copy a review, check results, commands and output.
+
+### Changed
+
+- Workers stay with their job on the board. If the master stops or reaches a limit, open the job to see unanswered worker questions.
+- Before scheduling a chat after a plan reset, check the task, computer, account and earliest start. If the server reports a different reset time, check it again.
+- When you review matching permission requests together, Switchboard checks your selection again before answering. Changed questions need a fresh review.
+- Desktop menus and confirmation buttons are easier to use with larger text, a keyboard or a screen reader.
+- iPhone: Chat headings take up less space while you type, leaving more room for messages above the keyboard.
+
+### Fixed
+
+- Pasting while a desktop button has keyboard focus no longer sends text to the terminal. Closing a board menu gives the keyboard back to the board.
+- A question alert can still appear if its chat arrives late. A link without a computer name opens the board when Switchboard can’t tell which chat you meant.
+- A chat planned for after a plan reset starts within 15 minutes of the time shown, even if the provider reports nothing new. Its computer still has to be on.
+- Windows: After an update, Switchboard checks that the old program file is the one it replaced before removing it.
+
 ## 0.9.44 (2026-12-28)
 
 ### Added

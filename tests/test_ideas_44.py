@@ -101,6 +101,60 @@ class ForecastTest(unittest.TestCase):
         self.assertIsNone(book.read('a', dict(updated=107200, five_hour=True, five_hour_reset=118000), 107200))
         self.assertEqual(book.rows, {})
 
+    def test_reset_confirmation_and_stale_readings(self):
+        queue = later.Later.__new__(later.Later)
+        queue.app = Mock()
+        queue.HttpError = server.HttpError
+        queue.app.clock.return_value = 900
+        queue._online = lambda _: True
+        usage = dict(five=dict(reset=1000, pct=80), updated=900)
+        queue.app.fleet.usage.return_value = usage
+        with self.assertRaises(server.HttpError):
+            queue.parse(dict(kind='reset', at=1020), 'node')
+        item = dict(machine='node', plan=dict(req=dict(agent='codex')))
+        item['when'] = queue._rule(item, dict(kind='reset', at=1060))
+        self.assertIsNotNone(queue._due(item, 1061))
+        usage['five'].update(reset=2000, pct=1, seen=1060)
+        self.assertIsNone(queue._due(item, 1061))
+        self.assertIsNotNone(queue._due(item, 1700))
+        queue.app.fleet.usage.assert_called_with(account='codex-default')
+
+    def test_closed_window_and_reset_deadline(self):
+        queue = later.Later.__new__(later.Later)
+        queue.app = Mock()
+        queue._online = lambda _: True
+        usage = dict(five=dict(reset=1000, pct=100), updated=900)
+        queue.app.fleet.usage.return_value = usage
+        for extra in ({}, dict(before_pct=100)):
+            item = dict(machine='node', when=dict(kind='reset', window='five', at=1060, **extra),
+                        plan=dict(req={}))
+            self.assertIsNotNone(queue._due(item, 1061))
+            usage['five']['seen'] = 1061
+            self.assertIsNone(queue._due(item, 1061))
+            usage['five']['seen'] = 900
+            usage['account'] = dict(at=1061, no_session=True)
+            self.assertIsNone(queue._due(item, 1061))
+            usage['account'] = dict(at=1061, limits=[dict(kind='session', pct=0)])
+            self.assertIsNone(queue._due(item, 1061))
+            del usage['account']
+            self.assertIsNotNone(queue._due(item, 1959))
+            self.assertIsNone(queue._due(item, 1960))
+            item['when']['window'] = 'week'
+            usage['week'] = dict(reset=9000, pct=10, seen=1061)
+            self.assertIsNone(queue._due(item, 1061))
+            del usage['week']
+
+    def test_started_item_shows_its_own_plan_limit(self):
+        queue = later.Later.__new__(later.Later)
+        queue.app = Mock()
+        item = dict(id='one', state='started', machine='node', sid='s', created=1,
+                    when=dict(kind='reset', window='five', at=1060), plan=dict(req={}))
+        chat = dict(sid='other', limit_hit=True)
+        queue.app.fleet.state = dict(node=dict(online=True, sessions=[chat]))
+        self.assertNotIn('waiting', queue.view(item))
+        chat.update(sid='s', stale=True)
+        self.assertIn('plan limit', queue.view(item)['waiting'])
+
     def test_moved_reset_and_other_limit(self):
         queue = later.Later.__new__(later.Later)
         queue.app = Mock()
@@ -109,7 +163,7 @@ class ForecastTest(unittest.TestCase):
                     plan=dict(req=dict(account='a')))
         usage = dict(five=dict(reset=2000, pct=90), updated=1100)
         queue.app.fleet.usage.return_value = usage
-        self.assertIn('moved', queue._due(item, 1100))
+        self.assertIsNone(queue._due(item, 1100))
         usage['five'].update(pct=1)
         usage['week'] = dict(reset=5000, pct=100)
         self.assertIn('weekly', queue._due(item, 1100))
@@ -139,6 +193,8 @@ class PermissionTest(unittest.TestCase):
         with self.assertRaises(sb.RpcError):
             sb.gate_answer(record(0, 'make'), dict(id=group[0]['id'], sid='0', choice='allow',
                            review=group[0]['review']), 0, lambda: [])
+        machine['sessions'].append(dict(rows[0], asks=[]))
+        self.assertEqual([r['sid'] for r in fleet.matching_permissions([machine])[0]], list('1234'))
         machine['online'] = False
         self.assertEqual(fleet.matching_permissions([machine]), [])
 
@@ -150,6 +206,11 @@ class PermissionTest(unittest.TestCase):
         app._call.side_effect = [server.HttpError(409, 'Offline'), {'ok': True}]
         frozen = [dict(machine='node', sid=str(i), id='q-' + str(i) * 32, choice='allow', review='scope')
                   for i in range(5)]
+        import threading
+        app.fleet.lock = threading.Lock()
+        app.fleet.state = {'node': dict(online=True, sessions=[
+            dict(sid=r['sid'], kind='background', asks=[dict(id=r['id'], review=r['review'], line='make test',
+                 folder='/project', kind='permission', tool='Bash', choices=['allow', 'deny'])]) for r in frozen])}
         selected = [frozen[0], frozen[2], frozen[4]]
         selected.remove(frozen[2])
         with self.assertRaises(server.HttpError):

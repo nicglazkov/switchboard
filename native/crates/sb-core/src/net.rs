@@ -1130,7 +1130,11 @@ impl Client {
 
     /// GET /api/project_notes (#223)
     pub fn project_notes(&self, machine: &str, sid: &str) -> Result<crate::project_notes::ApiProjectNotes, CoreError> {
-        self.get_json(&format!("/api/project_notes?machine={}&sid={}&compare=1", enc(machine), enc(sid)))
+        self.get_json(&format!(
+            "/api/project_notes?machine={}&sid={}&compare=1&include_local=1",
+            enc(machine),
+            enc(sid)
+        ))
     }
 
     fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, CoreError> {

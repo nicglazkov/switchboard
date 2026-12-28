@@ -535,6 +535,44 @@ class Later(unittest.TestCase):
         self.back()
         self.until(r['later'], 'started')
 
+    def test_confirmed_reset_edit_survives_reconnect_and_only_starts_once(self):
+        lid = self.new(prompt='Check the build')['later']
+        usage = dict(five=dict(reset=T0 + 900, pct=80), updated=T0)
+        self.app.fleet.usage = lambda account=None: usage
+        when = dict(kind='reset', window='five', at=T0 + 960)
+        self.refused(409, self.op, 'change', lid, when=dict(when, at=T0 + 959))
+        self.assertEqual(self.item(lid)['when']['kind'], 'on')
+        self.op('change', lid, when=when)
+        self.app = self.boot()
+        self.app.fleet.usage = lambda account=None: usage
+        self.assertEqual([it['id'] for it in self.items()], [lid])
+        self.now[0] += 961
+        usage.update(updated=self.now[0], five=dict(reset=T0 + 1200, pct=100))
+        self.back()
+        self.assertEqual(self.starts(), [])
+        self.assertIn('5-hour', self.item(lid)['waiting'])
+        self.now[0] += 320
+        usage.update(updated=self.now[0], five=dict(reset=T0 + 19000, pct=1))
+        for _ in range(2):
+            self.app.feat.later.tick()
+        self.until(lid, 'started')
+        self.assertEqual(self.starts(), ['Check the build'])
+
+    def test_reset_deadline_starts_once_without_another_report(self):
+        self.f.down.clear()
+        self.app.fleet.poll()
+        self.app.fleet.usage = lambda account=None: {'five': {'reset': T0 + 900}}
+        lid = self.new(prompt='Check the build', when={'kind': 'reset'})['later']
+        self.app.fleet.usage = lambda account=None: {}
+        self.now[0] += 960 + 899
+        self.app.feat.later.tick()
+        self.assertEqual(self.starts(), [])
+        self.now[0] += 1
+        self.app.feat.later.tick()
+        self.until(lid, 'started')
+        self.app.feat.later.tick()
+        self.assertEqual(self.starts(), ['Check the build'])
+
     def test_the_plans_reset(self):
         self.f.down.clear()
         self.app.fleet.poll()
@@ -547,6 +585,9 @@ class Later(unittest.TestCase):
         self.app.feat.later.tick()
         self.assertEqual(self.starts(), [])  # the numbers get a minute to catch up
         self.now[0] += 60
+        self.app.feat.later.tick()
+        self.assertEqual(self.starts(), [])
+        self.app.fleet.usage = lambda account=None: {'five': {'reset': T0 + 5000, 'pct': 0}, 'updated': self.now[0]}
         self.app.feat.later.tick()
         self.until(a, 'started')
         self.assertEqual(self.item(b)['state'], 'waiting')

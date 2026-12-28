@@ -176,7 +176,11 @@ class Later:
             at = (u.get(window) or {}).get('reset')
             if not num(at) or at <= now:
                 raise bad(f"The reset time for the {WINDOWS[window]} limit is unknown. Choose a specific time instead.")
+            if 'at' in spec and (not num(spec['at']) or abs(spec['at'] - at - RESET_SLACK) > 0.001):
+                raise self.HttpError(409, 'The reset time changed. Check the new time before scheduling.')
             pct = u[window].get('pct')
+            if 'at' in spec and not (num(pct) and 0 <= pct <= 100):
+                raise self.HttpError(409, 'Wait for plan usage to update, then schedule again.')
             return {'kind': 'reset', 'window': window, 'at': at + RESET_SLACK,
                     **({'before_pct': pct} if num(pct) else {})}
         raise bad('when is now, on, at or reset')
@@ -282,23 +286,32 @@ class Later:
         if w['kind'] != 'on' and now < w['at']:
             return f'Waiting for the {carryon.limit_name(w)} limit to reset.' if w['kind'] == 'reset' \
                 else 'Waiting for its start time.'
-        if w['kind'] == 'reset' and not it.get('chat'):
-            aid = it['plan']['req'].get('account')
+        if w['kind'] == 'reset' and not it.get('chat') and now < w['at'] + 15 * 60:
+            req = it['plan']['req']
+            aid = req.get('account') or ('codex-default' if req.get('agent') == 'codex' else None)
             usage = self.app.fleet.usage(account=aid) if aid else self.app.fleet.usage()
+            report = usage.get('account') or {}
+            confirmed = False
             for key in WINDOWS:
                 row = usage.get(key) or {}
+                seen = row.get('seen', usage.get('updated'))
+                kind = 'session' if key == 'five' else 'weekly_all'
+                direct = next((r for r in report.get('limits') or [] if r.get('kind') == kind), None)
+                if key == 'five' and report.get('no_session') is True:
+                    direct = {'pct': 0}
+                at = report.get('at')
+                if direct and num(at) and at <= now and (not num(seen) or at >= seen):
+                    row, seen = direct, at
+                if not num(seen) or not (w['at'] - RESET_SLACK <= seen <= now and now - seen <= 600):
+                    continue
                 reset, pct = row.get('reset'), row.get('pct')
-                if key == w.get('window') and 'before_pct' in w and not num(reset):
-                    return 'Waiting for the computer to report the reset.'
-                if num(reset) and reset + RESET_SLACK > now:
-                    if num(pct) and pct >= 100:
-                        return f'Waiting for the {WINDOWS[key]} limit to reset.'
-                    if key == w['window'] and reset + RESET_SLACK > w['at']:
-                        seen = row.get('seen', usage.get('updated'))
-                        if not (num(seen) and seen >= w['at'] - RESET_SLACK and num(pct)
-                                and num(w.get('before_pct'))
-                                and (pct < w['before_pct'] or (pct == 0 and w['before_pct'] == 0))):
-                            return 'The reset moved. Waiting for the new time.'
+                closed = num(reset) and reset <= seen
+                if not closed and num(pct) and pct >= 100:
+                    return f'Waiting for the {WINDOWS[key]} limit to reset.'
+                if key == w['window']:
+                    confirmed = closed or (num(pct) and 0 <= pct < 100)
+            if not confirmed:
+                return 'Waiting for the computer to report the reset.'
         if it.get('chat') and self._online(it['machine']) and now < (it.get('after') or 0):
             return f'{self.app._label(it["machine"])} could not be reached a moment ago. Waiting to try again.'
         if not self._online(it['machine']) or now < (it.get('after') or 0):
@@ -620,6 +633,11 @@ class Later:
             out['waiting'] = self._waits(it, now, places) or f'Next to start on {out["label"]}.'
         elif it['state'] == 'starting':
             out['waiting'] = f'Starting on {out["label"]}.'
+        elif it['state'] == 'started' and it.get('sid') and it['when']['kind'] == 'reset' and not it.get('chat'):
+            state = self.app.fleet.state.get(it['machine']) or {}
+            if state.get('online') and any(s.get('sid') == it['sid'] and s.get('limit_hit')
+                                           for s in state.get('sessions') or [] if isinstance(s, dict)):
+                out['waiting'] = 'Started, but the chat reached a plan limit.'
         sent = bool(it.get('dispatch'))
         out['can'] = {'waiting': ['cancel', 'move', 'change'], 'starting': [], 'started': ['clear']}.get(it['state'], ['retry', 'clear'])
         if it.get('chat') and it['state'] == 'waiting':
@@ -745,7 +763,9 @@ class Later:
         return it
 
     def _rule(self, it, spec):
-        when = self.parse(spec, it['machine'], it['plan']['req'].get('account'))
+        req = it['plan']['req']
+        account = req.get('account') or ('codex-default' if req.get('agent') == 'codex' else None)
+        when = self.parse(spec, it['machine'], account)
         return when or ({'kind': 'on'} if it['machine'] != 'auto' else {'kind': 'at', 'at': self.app.clock()})
 
     def _edit(self, it, body):

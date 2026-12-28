@@ -191,11 +191,18 @@ class MasterJobs(checks.Checks):
             raise self.HttpError(503, 'Could not save the job. Check storage before continuing.')
 
     def _rebuild_index(self):  # caller holds self.lock
-        wkeys, mkeys = set(), {}
+        wkeys, mkeys, counters = set(), {}, {}
         for jid, j in self.jobs.items():
             m = j.get('master') or {}
+            if j.get('state') not in ENDED_JOB:
+                for chat in [m, *m.get('replaced', []), *j.get('review_chats', []), *j.get('workers', {}).values()]:
+                    if chat.get('sid') and chat.get('machine'):
+                        counters.setdefault(chat['machine'], []).append(chat['sid'])
             if m.get('machine') and m.get('sid'):
                 mkeys[ck(m['machine'], m['sid'])] = jid
+            for old in m.get('replaced', []):
+                if old.get('machine') and old.get('sid'):
+                    wkeys.add(ck(old['machine'], old['sid']))
             # Keep finished reviews inside the job too. A live permission
             # question still needs a visible chat until the person answers it.
             waiting = {ck(c['machine'], c['sid']) for c in self._reviews(j) if c.get('sid') and c.get('waiting')}
@@ -204,12 +211,11 @@ class MasterJobs(checks.Checks):
                 if key not in waiting:
                     wkeys.add(key)
             for w in (j.get('workers') or {}).values():
-                if w.get('state') == 'asked' and (m.get('status') == 'dead' or j.get('state') == 'stopping'):
-                    continue  # No master can surface this outstanding question.
                 if w.get('machine') and w.get('sid'):
                     wkeys.add(ck(w['machine'], w['sid']))
         self.app.fleet.master_disk = any(j.get('state') not in ENDED_JOB and (j.get('limits') or {}).get('min_free_disk_mb')
                                          for j in self.jobs.values())
+        self.app.fleet.master_counters = counters
         self._worker_keys = wkeys
         self._master_keys = mkeys
 
@@ -241,7 +247,7 @@ class MasterJobs(checks.Checks):
         return None
 
     # ---- limits, machine room, and usage (#189)
-    def _machine_room(self, job, name, snap_by_name):
+    def _machine_room(self, job, name, snap_by_name, *, final=False):
         """(allowed, reason, info_dict) for placing a worker on `name`."""
         limits = job.get('limits') or {}
         st = snap_by_name.get(name) or self.app.fleet.state.get(name) or {}
@@ -273,7 +279,9 @@ class MasterJobs(checks.Checks):
             return False, 'Update Switchboard on this computer before starting workers.', dict(info, allowed=False)
         if name in mcaps and cap == 0:
             return False, f'{info["label"]} is excluded by this job\'s limits.', dict(info, allowed=False)
-        if is_home and limits.get('allow_home') is not True and not (isinstance(cap, int) and cap > 0):
+        # Final review runs beside the integration branch on the master's computer.
+        if (is_home and not final
+                and limits.get('allow_home') is not True and not (isinstance(cap, int) and cap > 0)):
             return False, f'{info["label"]} is the home computer and is left out by default until allowed.', dict(info, allowed=False)
         if isinstance(cap, int) and active_here >= cap:
             return False, f'{info["label"]} reached its worker limit ({cap}).', dict(info, allowed=False)
@@ -321,8 +329,7 @@ class MasterJobs(checks.Checks):
                 for c in rep.get('chats') or []:
                     if isinstance(c, dict) and c.get('sid'):
                         weighted = c.get('w') if type(c.get('w')) in (int, float) and 0 <= c['w'] < float('inf') else None
-                        tokens = c.get('tokens') if type(c.get('tokens')) is int and c['tokens'] >= 0 else None
-                        spend_by_chat[ck(mname, c['sid'])] = {'tokens': tokens, 'weighted': weighted}
+                        spend_by_chat[ck(mname, c['sid'])] = {'weighted': weighted}
         except Exception:
             pass
         if snap_by_name is None:
@@ -332,6 +339,8 @@ class MasterJobs(checks.Checks):
                 snap_by_name = {name: dict(m) for name, m in self.app.fleet.state.items()}
         row_tokens = {}
         for mname, m in snap_by_name.items():
+            if m.get('online') is False:
+                continue
             for s in (m.get('sessions') or []) + (m.get('replaced') or []):
                 if s.get('sid') and type(s.get('tokens')) is int and s['tokens'] >= 0:
                     row_tokens[ck(mname, s['sid'])] = int(s['tokens'])
@@ -348,7 +357,7 @@ class MasterJobs(checks.Checks):
                 return {'tokens': None, 'weighted': None}
             k = ck(mname, sid)
             current = spend_by_chat.get(k, {})
-            return {'tokens': row_tokens.get(k, current.get('tokens')),
+            return {'tokens': row_tokens.get(k),
                     'weighted': current.get('weighted')}
 
         m = job.get('master') or {}
@@ -361,7 +370,9 @@ class MasterJobs(checks.Checks):
                 if prior[key] is None:
                     prior[key] = (old.get('usage') or {}).get(key)
             old['usage'] = prior
-        masters = [m_use] + [old['usage'] for old in m.get('replaced', [])]
+        masters = [old['usage'] for old in m.get('replaced', [])]
+        if m.get('sid') or not m.get('unstarted'):
+            masters.append(m_use)
         def master_total(key):
             values = [usage[key] for usage in masters]
             return None if None in values else sum(values)
@@ -371,9 +382,13 @@ class MasterJobs(checks.Checks):
             u = of_chat(w.get('machine'), w.get('sid'), w.get('usage'))
             w['usage'] = u
             by_worker[wid] = dict(u)
+            if not w.get('sid') and (not w.get('job') or w.get('unstarted')):
+                continue
             w_tok = w_tok + u['tokens'] if w_tok is not None and u['tokens'] is not None else None
             w_wt = w_wt + u['weighted'] if w_wt is not None and u['weighted'] is not None else None
         reviews = [of_chat(r['machine'], r['sid'], None) for r in job.get('review_chats', [])]
+        if any(not c.get('sid') for c in self._reviews(job)):
+            reviews.append({'tokens': None, 'weighted': None})
         def total(key, *values):
             parts = [*values, *(u[key] for u in reviews)]
             return None if None in parts else sum(parts)
@@ -382,29 +397,47 @@ class MasterJobs(checks.Checks):
                         'total_tokens': total('tokens', master_total('tokens'), w_tok),
                         'total_weighted': total('weighted', master_total('weighted'), w_wt), 'by_worker': by_worker}
 
+    def _budget_reason(self, j):
+        with self.lock:
+            if (j.get('limits') or {}).get('usage_tokens'):
+                self._refresh_usage(j)
+            previous = j.get('limit_hit')
+            reason = self._check_hard_limits(j, self.app.clock(), new_worker=False)
+            if previous != j.get('limit_hit'):
+                self._save()
+            return reason
+
     def _check_hard_limits(self, job, now, new_worker=True):
-        """Checks user-set job-wide stop-starting limits (time_s, usage_tokens, total_workers).
-        Returns None if allowed, or sets job['limit_hit'] and returns the reason string."""
         limits = job.get('limits') or {}
-        if limits.get('time_s') is not None:
-            elapsed = int(now - (job.get('created') or now))
-            if elapsed >= limits['time_s']:
-                hit = {'kind': 'time_s', 'limit': limits['time_s'], 'current': elapsed, 'at': now,
-                       'message': f"Time limit reached ({elapsed}s of {limits['time_s']}s). Stopped starting new work; existing workers stay as they are."}
-                job['limit_hit'] = hit
-                return hit['message']
-        if limits.get('usage_tokens') is not None:
-            cur = int((job.get('usage') or {}).get('total_tokens') or 0)
-            if cur >= limits['usage_tokens']:
-                hit = {'kind': 'usage_tokens', 'limit': limits['usage_tokens'], 'current': cur, 'at': now,
-                       'message': f"Usage limit reached ({cur:,} of {limits['usage_tokens']:,} tokens). Stopped starting new work; existing workers stay as they are."}
-                job['limit_hit'] = hit
-                return hit['message']
+        previous = job.get('limit_hit') or {}
+        def block(kind, limit, current, message):
+            if previous.get('kind') == kind and previous.get('limit') == limit:
+                return previous['message']
+            job['limit_hit'] = dict(kind=kind, limit=limit, current=current, at=now, message=message)
+            return message
+
+        seconds = limits.get('time_s')
+        if seconds and now - job['created'] >= seconds:
+            return block('time_s', seconds, int(now - job['created']),
+                         f'Time limit reached ({seconds:,} seconds). No new work will start. Running chats can finish.')
+        tokens = limits.get('usage_tokens')
+        if tokens:
+            cur = (job.get('usage') or {}).get('total_tokens')
+            if previous.get('kind') == 'usage_tokens' and previous.get('limit') == tokens:
+                return previous['message']
+            if cur is None:
+                return block('usage_unknown', tokens, None,
+                             'Token count unknown. New work waits for a report from each chat. Running chats can finish.')
+            if cur >= tokens:
+                return block('usage_tokens', tokens, cur,
+                             f'Token limit reached ({cur:,} of {tokens:,}). No new work will start. Running chats can finish.')
+            if previous.get('kind') == 'usage_unknown':
+                job['limit_hit'] = None
         if new_worker and limits.get('total_workers') is not None:
             count = sum(1 for w in (job.get('workers') or {}).values() if w.get('machine'))
             if count >= limits['total_workers']:
                 hit = {'kind': 'total_workers', 'limit': limits['total_workers'], 'current': count, 'at': now,
-                       'message': f"Worker limit reached ({count} of {limits['total_workers']}). Stopped starting new work; existing workers stay as they are."}
+                       'message': f"Worker limit reached ({count} of {limits['total_workers']}). No more workers can start. Running chats can finish."}
                 job['limit_hit'] = hit
                 return hit['message']
         return None
@@ -459,6 +492,10 @@ class MasterJobs(checks.Checks):
         if body.get('one_machine') is True:
             probe['worker_machine'] = body.get('machine')
         machines, warnings = [], []
+        if limits.get('min_free_disk_mb'):
+            self.app.fleet.master_disk_until = self.app.clock() + 120
+            if any(m.get('online') and not m.get('disk') for m in snap_by_name.values()):
+                warnings.append('Some computers haven’t reported free disk space. Refresh and try again.')
         for name in self.app.fleet.order:
             ok, why, info = self._machine_room(probe, name, snap_by_name)
             if why:
@@ -467,14 +504,18 @@ class MasterJobs(checks.Checks):
         allowed_machines = [m for m in machines if m['allowed']]
         home = self.home_machine()
         if not allowed_machines:
-            warnings.append('No computer is currently available for workers. Allow the home computer or bring a computer online.')
+            warnings.append('No computer can take a worker right now. Check the limits and available computers.')
         est_tokens = planned * EST_TOKENS_PER_WORKER
-        if 'usage_tokens' in limits or 'time_s' in limits:
-            warnings.append('This version cannot start jobs with token or time budgets.')
+        if 'usage_tokens' in limits:
+            warnings.append('New work waits if any chat has no token count. Reports can lag and running chats can go over the limit.')
+        if 'time_s' in limits:
+            warnings.append('Time starts when you create the job and includes pauses. Running chats can finish.')
         if limits.get('usage_tokens') is not None and est_tokens > limits['usage_tokens']:
             warnings.append(f"Estimated usage ({est_tokens:,} tokens) exceeds your usage limit ({limits['usage_tokens']:,}).")
         conc = limits.get('max_workers') or max(1, len(allowed_machines) * 2)
         est_min = max(EST_MIN_PER_WORKER, int((planned / max(1, conc)) * EST_MIN_PER_WORKER))
+        if limits.get('time_s') and est_min * 60 > limits['time_s']:
+            warnings.append('The estimated time exceeds the time limit.')
         return {
             'ok': True, 'preview': True, 'plan_version': 2, 'goal': goal.strip(), 'limits': limits,
             'home_machine': home,
@@ -520,11 +561,8 @@ class MasterJobs(checks.Checks):
             raise self.HttpError(400, 'allow_nested must be true or false')
         try:
             limits = _clean_limits(body.get('limits'), self.app.fleet.machines)
-            if 'usage_tokens' in limits or 'time_s' in limits:
-                raise self.HttpError(409, 'This version cannot enforce token or time budgets. No changes were made.')
         except ValueError as e:
             raise self.HttpError(400, str(e))
-        now = self.app.clock()
         request = body.get('request_id')
         if not isinstance(request, str) or not re.fullmatch('[a-zA-Z0-9_-]{12,80}', request):
             raise self.HttpError(400, 'Supply a stable request_id and reuse it if the answer is lost.')
@@ -565,11 +603,11 @@ class MasterJobs(checks.Checks):
             'id': jid, 'goal': goal.strip(), 'title': title, 'folder': folder,
             'machine': machine, 'agent': agent, 'model': model, 'account': account,
             'base_branch': base_branch, 'check_cmd': check_cmd, 'allow_nested': allow_nested,
-            'state': 'running', 'created': now, 'updated': now, 'done_at': None,
+            'state': 'running', 'done_at': None,
             'limits': limits, 'limit_hit': None,
             'master': {'machine': machine, 'sid': m_sid, 'job': m_job, 'agent': agent,
                        'model': model, 'account': account, 'status': 'working' if m_sid else 'starting',
-                       'replaced': [], 'usage': {'tokens': 0, 'weighted': 0}},
+                       'replaced': [], 'usage': {'tokens': None, 'weighted': None}},
             'workers': {}, 'tasks': tasks, 'merge_queue': [], 'events': [], 'escalated': [],
             'usage': {'partial': True, 'master_tokens': None, 'workers_tokens': 0, 'total_tokens': None, 'total_weighted': None, 'by_worker': {}},
         }
@@ -592,8 +630,11 @@ class MasterJobs(checks.Checks):
             prompt += '\nUse only the issue IDs in workers(do="list"). Pass task_id and a short task name. Never publish.'
         if body.get('commands'):
             raise self.HttpError(400, 'Save the command for the project on the job page.')
+        if limits:
+            prompt += '\nRead the limits in workers(do="list"). Leave queued work in place. If a limit blocks work, report it and wait.'
         if job['fixed_plan']:
             prompt += '\nUse the saved task list and its exact task IDs. Do not replace the list.'
+        job['created'] = job['updated'] = self.app.clock()
         self._event(job, 'job_started', f'Master job started on {self.app._label(machine)}.{reason}')
         with self.lock:
             self.mem.need()
@@ -639,7 +680,7 @@ class MasterJobs(checks.Checks):
         except Exception as exc:
             with self.lock:
                 if isinstance(exc, self.HttpError) and not getattr(exc, 'maybe_delivered', False):
-                    m.update(status='dead', error='The master could not start.')
+                    m.update(status='dead', unstarted=True, error='The master could not start.')
                     self._event(j, 'launch_failed', 'The master could not start.')
                 else:
                     self._event(j, 'launch_unknown', 'Check the saved launch ticket before retrying.')
@@ -732,10 +773,10 @@ class MasterJobs(checks.Checks):
             j = self._need_job(jid)
             if j['state'] in ENDED_JOB or j['state'] == 'stopping':
                 raise self.HttpError(409, f"This job is {j['state']} and cannot be resumed.")
-            if not j.get('repo') or any(k in j['limits'] for k in ('usage_tokens', 'time_s')):
+            if not j.get('repo'):
                 raise self.HttpError(409, 'This older job cannot resume safely. Review its workers first.')
             j['state'] = 'running'
-            j['limit_hit'] = None
+            self._check_hard_limits(j, self.app.clock(), new_worker=False)
             j['updated'] = self.app.clock()
             self._event(j, 'job_resumed', 'Job resumed by the user.')
             self._save()
@@ -749,15 +790,15 @@ class MasterJobs(checks.Checks):
         """POST /api/master/<id>/limits: updates user-set limits on a job."""
         try:
             limits = _clean_limits(body.get('limits'), self.app.fleet.machines)
-            if 'usage_tokens' in limits or 'time_s' in limits:
-                raise self.HttpError(409, 'This version cannot enforce token or time budgets. No changes were made.')
         except ValueError as e:
             raise self.HttpError(400, str(e))
         with self.lock:
             j = self._need_job(jid)
             if 'expected_limits' in body and body['expected_limits'] != j.get('limits'):
                 raise self.HttpError(409, 'The limits changed. Reload the job and try again.')
-            self._record(j, limits=limits, limit_hit=None, updated=self.app.clock())
+            previous = j.get('limit_hit') or {}
+            hit = previous if previous.get('kind') == 'usage_tokens' and previous.get('limit') == limits.get('usage_tokens') else None
+            self._record(j, limits=limits, limit_hit=hit, updated=self.app.clock())
             out = self._detail(j)
         self.app.bump()
         return {'ok': True, 'job': out}
@@ -900,6 +941,9 @@ class MasterJobs(checks.Checks):
             title = j['title']
         if old.get('status') != 'dead' or j['state'] != 'running':
             raise self.HttpError(409, 'Replace only a confirmed stopped master in a running job.')
+        reason = self._budget_reason(j)
+        if reason:
+            raise self.HttpError(409, reason)
         new_job, new_sid = os.urandom(6).hex(), None
         now = self.app.clock()
         with self.lock:
@@ -910,7 +954,7 @@ class MasterJobs(checks.Checks):
             j.pop('grant_hash', None)
             j['master'] = {'machine': machine, 'sid': new_sid, 'job': new_job, 'agent': agent,
                            'model': model, 'account': account, 'status': 'working' if new_sid else 'starting',
-                           'replaced': replaced, 'usage': {'tokens': 0, 'weighted': 0}}
+                           'replaced': replaced, 'usage': {'tokens': None, 'weighted': None}}
             j['updated'] = now
             self._event(j, 'master_replaced', f'Master replaced on {self.app._label(machine)} from saved job state.')
             self._save()
@@ -1062,12 +1106,12 @@ class MasterJobs(checks.Checks):
                 raise self.HttpError(409, f"This job is {j['state']}, so no new workers can start.")
             self._refresh_usage(j)
             hit = self._check_hard_limits(j, now)
-            if hit:
+            if hit and j['limit_hit']['kind'] != 'usage_unknown':
                 self._event(j, 'limit_hit', hit)
                 self._save()
                 raise self.HttpError(409, hit)
             snap_by_name = {m['name']: m for m in self.app.fleet.snapshot()['machines']}
-            queue_why = self._must_queue(j)
+            queue_why = hit or self._must_queue(j)
             picked, pick_why = (None, None) if queue_why else self._pick_machine(j, req_machine, snap_by_name)
             if not queue_why and not picked:
                 if req_machine != 'auto':
@@ -1083,7 +1127,7 @@ class MasterJobs(checks.Checks):
                 'base_branch': base_branch, 'check_cmd': check_cmd,
                 'sid': None, 'job': None, 'state': 'queued' if queue_why else 'starting',
                 'question': None, 'report': None, 'error': None, 'note': queue_why,
-                'usage': {'tokens': 0, 'weighted': 0},
+                'usage': {'tokens': None, 'weighted': None},
                 'replaces': replaces, 'replaced_by': None,
                 'created': now, 'started_at': None, 'done_at': None, 'notified_state': None,
             }
@@ -1162,6 +1206,13 @@ class MasterJobs(checks.Checks):
                 if wt.get('needs_approval') is not False:
                     self._save()
                     raise self.HttpError(409, 'This worker folder needs approval. No chat started. Review the saved folder.')
+                reason = self._budget_reason(j)
+                if reason:
+                    raise self.HttpError(409, reason)
+                other = dict(j, workers={k: v for k, v in j['workers'].items() if k != wid})
+                allowed, reason, _ = self._machine_room(other, machine, {})
+                if not allowed:
+                    raise self.HttpError(409, reason)
                 w['account'] = wt.get('account') or w['account']
                 cur.update(job=ticket, started_at=self.app.clock(), account=w['account'])
                 self._save()
@@ -1173,6 +1224,8 @@ class MasterJobs(checks.Checks):
                 cur = self.jobs[jid]['workers'].get(wid)
                 if cur:
                     cur['state'] = 'starting' if cur.get('job') and (not isinstance(e, self.HttpError) or getattr(e, 'maybe_delivered', False)) else 'failed'
+                    if cur['state'] == 'failed' and not cur.get('sid'):
+                        cur['unstarted'] = True
                     cur['error'] = str(e)[:400]
                     if cur['state'] == 'starting':
                         self._event(self.jobs[jid], 'launch_unknown', 'Checking the saved worker launch ticket.', wid=wid)
@@ -1683,7 +1736,7 @@ class MasterJobs(checks.Checks):
                             return
                         if jr.get('unstarted') is True:
                             j['updated'] = self.app.clock()
-                            cur.update(state='failed', done_at=j['updated'], error=jr.get('error') or 'Worker did not start.')
+                            cur.update(state='failed', unstarted=True, done_at=j['updated'], error=jr.get('error') or 'Worker did not start.')
                             self._event(j, 'worker_failed', f'Worker {wid} did not start.', wid=wid)
                         else:
                             cur['error'] = jr.get('error') or 'Launch unconfirmed. Check the computer.'
@@ -1869,7 +1922,7 @@ class MasterJobs(checks.Checks):
         # Coalesce events and send a fixed instruction. Worker text stays in the job.
         with self.lock:
             seq, master = j.get('pending_event'), dict(j['master'])
-            if not seq or j['state'] != 'running' or master.get('status') != 'idle':
+            if not seq or j['state'] != 'running' or master.get('status') != 'idle' or self._budget_reason(j):
                 return
         body = dict(machine=master['machine'], sid=master['sid'], when='idle', wake=False,
                     id=f"event-{j['id']}-{seq}",
@@ -1877,13 +1930,24 @@ class MasterJobs(checks.Checks):
                          "Use escalate for questions that need the person.")
         try:
             result = self.app.message(body, 'master_event', None)
-        except self.HttpError:
-            return  # Retry on the next poll without blocking merges.
-        if result.get('ok'):
-            with self.lock:
-                if j.get('pending_event') == seq and j['master'].get('sid') == master['sid']:
-                    j.pop('pending_event')
-                    self._save()
+        except self.HttpError as exc:
+            if not getattr(exc, 'maybe_delivered', False):
+                return
+            result = None
+        except Exception:
+            result = None
+        if isinstance(result, dict) and result.get('ok') is False and result.get('need'):
+            return  # The helper asked for a decision before sending.
+        with self.lock:
+            if j.get('pending_event') != seq or j['master'].get('sid') != master['sid']:
+                return
+            j.pop('pending_event')
+            if not isinstance(result, dict) or result.get('ok') is not True:
+                j['notification_uncertain'] = True
+                self._event(j, 'delivery_unknown', 'The master may have received the update. Check the job before sending it again.')
+            else:
+                j.pop('notification_uncertain', None)
+            self._save()
 
     @serialized
     def _poll_job(self, jid, snap_by_name, usage=None):
@@ -1904,7 +1968,9 @@ class MasterJobs(checks.Checks):
                     cleared_batch = True
             rows = snap_by_name.get(m['machine']) or {}
             self._refresh_usage(j, snap_by_name, usage)
-            if cleared_batch:
+            previous = j.get('limit_hit')
+            self._check_hard_limits(j, self.app.clock(), new_worker=False)
+            if cleared_batch or previous != j.get('limit_hit'):
                 self._save()
         online = rows.get('online')
         if online and not m.get('sid') and m.get('job') and m.get('status') == 'starting':
@@ -1917,7 +1983,7 @@ class MasterJobs(checks.Checks):
                     m.update(sid=reply['sid'], status='working')
                 elif reply.get('state') == 'error':
                     if reply.get('unstarted') is True:
-                        m.update(status='dead', error=reply.get('error') or 'The master could not start.')
+                        m.update(status='dead', unstarted=True, error=reply.get('error') or 'The master could not start.')
                         self._event(j, 'launch_failed', 'The master could not start.')
                     else:
                         m.update(error=reply.get('error') or 'Launch unconfirmed. Check the computer.')
@@ -1949,7 +2015,9 @@ class MasterJobs(checks.Checks):
             self._deliver_event(j)
             self._drain_queued(jid)
             self._drain_merges(jid)
-            return j['state'] == 'running' and self._has_checks(j)
+            return (j['state'] == 'running' and (bool(self._reviews(j)) or
+                    ((j.get('limit_hit') or {}).get('kind') not in ('time_s', 'usage_tokens', 'usage_unknown')
+                     and self._has_checks(j))))
 
     def inspect_conflict(self, jid, merge_id):
         with self.lock:
@@ -2019,6 +2087,8 @@ class MasterJobs(checks.Checks):
                     self._poll_check(j, w, c, snap)
                 except self.HttpError:
                     self._record(c, reason='Check the reviewer and its computer. The result is unconfirmed.')
+        if self._budget_reason(j):
+            return
         for w in j['workers'].values():
             if self._ready(w) and not self._must_queue(j) and self._machine_room(j, w['machine'], snap)[0]:
                 try:
@@ -2027,7 +2097,8 @@ class MasterJobs(checks.Checks):
                     if not w.get('check'):
                         self._record(w, check=dict(status='not checked', reason=str(e)[:240]))
                 return
-        if self._final_ready(j):
+        if (self._final_ready(j) and not self._must_queue(j)
+                and self._machine_room(j, j['machine'], snap, final=True)[0]):
             try:
                 self._begin(j, None)
             except self.HttpError as e:
@@ -2035,13 +2106,30 @@ class MasterJobs(checks.Checks):
                     self._record(j, final=dict(status='not checked', reason=str(e)[:240]))
 
     # ---- board decoration (#186)
+    def _open_questions(self, j):
+        questions = [dict(e) for e in j.get('escalated') or [] if not e.get('answered') and not e.get('cancelled')]
+        master = j.get('master') or {}
+        helper = self.app.fleet.state.get(master.get('machine')) or {}
+        cannot_notify = (j.get('pending_event') and master.get('status') == 'idle'
+                         and 'wait_awake' not in (helper.get('features') or []))
+        if (master.get('status') == 'dead' or j.get('state') in ('paused', 'stopping')
+                or cannot_notify or j.get('notification_uncertain')
+                or (j.get('limit_hit') or {}).get('kind') in ('time_s', 'usage_tokens', 'usage_unknown')):
+            seen = {q['wid'] for q in questions}
+            for wid, w in j.get('workers', {}).items():
+                q = w.get('question') or {}
+                if w.get('state') == 'asked' and wid not in seen and q.get('text') and not q.get('answered'):
+                    questions.append(dict(id='held-' + wid, wid=wid, worker_name=w.get('name') or wid,
+                                          question=q['text'], at=q.get('asked_at')))
+        return questions
+
     def mark_escalated(self, machines):
         """Surfaces open escalated worker questions onto their master's row so Needs you counts and notes see them."""
         with self.lock:
             by_master = {}
             for j in self.jobs.values():
                 m = j.get('master') or {}
-                open_esc = [dict(e) for e in j.get('escalated') or [] if not e.get('answered') and not e.get('cancelled')]
+                open_esc = self._open_questions(j)
                 if m.get('machine') and m.get('sid') and open_esc:
                     by_master[ck(m['machine'], m['sid'])] = open_esc
         if not by_master:
@@ -2109,7 +2197,7 @@ class MasterJobs(checks.Checks):
     def _summary(self, j):
         ws = list((j.get('workers') or {}).values())
         tasks = j.get('tasks') or []
-        open_esc = [e for e in j.get('escalated') or [] if not e.get('answered') and not e.get('cancelled')]
+        open_esc = self._open_questions(j)
         return {
             'id': j['id'], 'goal': j['goal'], 'title': j['title'], 'folder': j['folder'],
             'machine': j['machine'], 'label': self.app._label(j['machine']),

@@ -100,12 +100,20 @@ class BuildFolderTest(unittest.TestCase):
         (self.home / 'src/other' / MARK).touch()
         self.assertEqual(self.take('src/other')[0], 0)
 
+    def test_linux_packaging_keeps_other_builds(self):
+        script = (ROOT / 'native/scripts/remote/linux-build.sh').read_text()
+        self.assertNotIn('rm -rf dist/symbols', script)
+        self.assertIn('mktemp -d dist/pkg.', script)
+        self.assertIn('linux-deb.sh "$arch" "$VER" "$SB_BUILD" "$pkg"', script)
+        self.assertIn('dist/symbols/$version-$build"', (ROOT / 'native/scripts/build-linux.sh').read_text())
+
     def test_links_files_and_the_home_folder_are_refused(self):
         (self.home / 'sb-link').symlink_to(self.home / 'Documents')
         (self.home / 'sb-file').write_text('x')
         (self.home / 'src' / 'up').symlink_to(self.home.parent)
+        (self.home / 'src/other' / MARK).symlink_to(self.home / MARK)
         (self.home / MARK).touch()  # even with a marker in the wrong place
-        for name in ('sb-link', 'sb-file', 'src/up', 'src/up/there'):
+        for name in ('sb-link', 'sb-file', 'src/up', 'src/up/there', 'src/other'):
             code, out = self.take(name)
             self.assertNotEqual(code, 0, name)
             self.assertIn('Nothing was changed', out)
@@ -250,7 +258,8 @@ printf "$FAKE_APP" > "build/ddev/Build/Products/$2-iphoneos/Switchboard.app/Swit
         (self.home / 'src/marked').mkdir()
         (self.home / 'src/marked' / MARK).touch()
         (self.home / 'sb-link').symlink_to(self.home / 'Documents')
-        names = {'src/new': True, 'src/marked': True, 'src/x': True, 'sb-y': True, 'src/other': False, 'src': False,
+        (self.home / 'src/other' / MARK).symlink_to(self.home / 'src/marked' / MARK)
+        names = {'sb-link/new': False, 'src/new': True, 'src/marked': True, 'src/x': True, 'sb-y': True, 'src/other': False, 'src': False,
                  'src/': False, '.': False, 'src/../..': False, 'Documents': False, 'sb-link': False, 'switchboard': False}
         for name, fine in names.items():
             script = self.tmp / 'check.ps1'

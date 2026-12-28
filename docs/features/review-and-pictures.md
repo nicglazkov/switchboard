@@ -26,7 +26,7 @@ Each question starts a separate run without project tools. Findings stay in the 
 1. Before asking for a change, export the project preview as **preview.png** at the root of the Git project. You can also use a PNG the agent already made. Pick the viewport and theme in the preview. If a command is needed, review and run it yourself.
 2. Enter the file name and describe the view, size and theme. Choose **Preview Before**. Check for private information. Choose **Discard** or **Save picture**. Saving Before replaces both previous pictures.
 3. Ask for the change. Once it is ready, export the same view at the same size and theme. Choose **Preview After** and save it. If the file was made earlier, the recorded revision and time describe when it was imported.
-4. Compare the pictures side by side on desktop or switch between **Before** and **After** on iPhone. Choose **Zoom** for details. Different dimensions are flagged. A missing picture does not change the chat result.
+4. Compare the pictures side by side on desktop or switch between **Before** and **After** on iPhone. On iPhone, **Show both pictures** lets you compare them together. Choose **Zoom** for details. Different dimensions are flagged. A missing picture does not change the chat result.
 
 Use a still PNG up to 720 KB, 4,096 pixels per side and 9 megapixels. Use letters, digits, spaces, underscores or hyphens in the name.
 No screen recording, window capture, build or launch runs here. The preview travels privately through the home computer to your app.

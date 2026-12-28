@@ -3696,6 +3696,7 @@ impl Forecast {
             && matches!(self.window.as_str(), "five" | "week")
             && (0.0..=600.).contains(&(now - self.last))
             && self.reset > now
+            && (self.reached || (self.at > now && self.at < self.reset))
     }
 }
 

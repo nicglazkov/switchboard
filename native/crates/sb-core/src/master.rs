@@ -89,6 +89,14 @@ pub fn limit_body(old: &Value, input: Option<&str>) -> Result<Value, &'static st
     Ok(json!({"limits": next, "expected_limits": old}))
 }
 
+pub const JOB_LIMITS: [(&str, &str); 5] = [
+    ("batch_size", "Workers per batch"),
+    ("usage_tokens", "Token limit"),
+    ("time_s", "Time limit in seconds"),
+    ("min_free_mem_mb", "Minimum free memory in MB"),
+    ("min_free_disk_mb", "Minimum free disk space in MB"),
+];
+
 pub fn job_plan(
     goal: &str,
     folder: &str,
@@ -96,15 +104,17 @@ pub fn job_plan(
     tasks: &str,
     concurrent: &str,
     total: &str,
+    extra: [&str; 5],
 ) -> Result<Value, &'static str> {
     let (goal, folder, branch) = (goal.trim(), folder.trim(), branch.trim());
     if goal.is_empty() || folder.is_empty() || branch.is_empty() || branch.eq_ignore_ascii_case("main") {
         return Err("Enter a goal, a project folder and an integration branch other than main.");
     }
     let mut limits = json!({});
-    for (key, value) in [("max_workers", concurrent), ("total_workers", total)] {
+    let additional = JOB_LIMITS.into_iter().zip(extra).map(|((key, _), value)| (key, value));
+    for (key, value) in [("max_workers", concurrent), ("total_workers", total)].into_iter().chain(additional) {
         if !value.trim().is_empty() {
-            let n = value.trim().parse::<u64>().ok().filter(|n| *n > 0).ok_or("Enter a positive worker count.")?;
+            let n = value.trim().parse::<u64>().ok().filter(|n| *n > 0).ok_or("Enter a whole number above zero.")?;
             limits[key] = n.into();
         }
     }
@@ -163,14 +173,25 @@ mod tests {
 
     #[test]
     fn plan_has_no_implicit_limits_and_freezes_named_tasks() {
-        let plain = job_plan("Goal", "repo", "stage", "", "", "").unwrap();
+        let plain = job_plan("Goal", "repo", "stage", "", "", "", [""; 5]).unwrap();
         assert_eq!(plain["limits"], json!({}));
-        let plan = job_plan("Goal", "repo", "stage", "One, Two", "2", "10").unwrap();
+        let plan = job_plan("Goal", "repo", "stage", "One, Two", "2", "10", [""; 5]).unwrap();
         assert_eq!(plan["tasks"], json!(["One", "Two"]));
         assert_eq!(plan["fixed_plan"], true);
         assert_eq!(plan["limits"], json!({"total_workers":10,"max_workers":2}));
         assert_ne!(plain["request_id"], plan["request_id"]);
-        assert!(job_plan("Goal", "repo", "Main", "", "", "").is_err());
+        assert!(job_plan("Goal", "repo", "Main", "", "", "", [""; 5]).is_err());
+    }
+
+    #[test]
+    fn job_budgets_are_optional_and_positive() {
+        let plan = job_plan("Goal", "repo", "stage", "", "", "", ["2", "500", "90", "40", "80"]).unwrap();
+        assert_eq!(
+            plan["limits"],
+            json!({"batch_size":2,"usage_tokens":500,"time_s":90,
+            "min_free_mem_mb":40,"min_free_disk_mb":80})
+        );
+        assert!(job_plan("Goal", "repo", "stage", "", "", "", ["", "", "0", "", ""]).is_err());
     }
 
     #[test]

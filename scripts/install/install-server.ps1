@@ -768,11 +768,22 @@ if (-not $HasHub -and -not $NoTasks) {
 if ($HubLeaves) { Say 'The hub that was here is stopped and removed (-NoHub). Computers that were linked with a code can be added again over ssh.' }
 Remove-Item -Recurse -Force $Old, $Bad, $New, (Join-Path $Base 'app.old'), "$HubExe.old", "$OwnPy.old" -ErrorAction SilentlyContinue
 
+# What to change by hand after a server that was here got other ports.
+function Ports-Changed {
+    Say 'The ports changed.'
+    if ($Port -ne ($WasPorts -split ',')[0]) {
+        Say "If you entered an address in the app, open Settings, Server. Keep the same home address and change the port to $Port."
+    }
+    if ($HasHub -and $HubPort -ne ($WasPorts -split ',')[2]) {
+        Say "For computers linked by address, open Add a computer and use a new code and command for hub port $HubPort."
+    }
+}
 if ($NoStart) {
     if ($Standby) {
         Say 'Installed as a standby: nothing runs. This computer can take over as the home computer.'
         Say 'On the home computer, run: switchboard-node home move <this computer>'; exit 0
     }
+    if ($NewPorts -and $HereBefore) { Ports-Changed }
     Say "Installed. Start it with: powershell -File `"$Ctl`" start"; exit 0
 }
 $v = VersionOf $App
@@ -780,13 +791,7 @@ if ($v) { Say "Switchboard $v is running now." }
 if ($NewPorts) {
     Say "Ports $Port, $DlPort and $HubPort, for the server, the downloads and the hub"
     if ($HereBefore) {
-        Say 'The ports changed.'
-        if ($Port -ne ($WasPorts -split ',')[0]) {
-            Say "If you entered an address in the app, open Settings, Server. Keep the same home address and change the port to $Port."
-        }
-        if ($HubPort -ne ($WasPorts -split ',')[2]) {
-            Say "For computers linked by address, open Add a computer and use a new code and command for hub port $HubPort."
-        }
+        Ports-Changed
         # (an update leaves the switchboard-node that is here as it is, and the status above says when it is too old for this)
         $KeysPy = Join-Path $App 'server\keys.py'
         $on = (Quietly { & $Py $KeysPy mode 2>$null } | Select-Object -First 1) -in 'both', 'only'

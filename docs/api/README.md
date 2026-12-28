@@ -47,7 +47,7 @@ An observed reply comes from an in-process request with a temporary home and sim
 
 `uncovered_paths` counts paths with no described response. `unverified_operations` counts individual methods without an in-process example, even when another method uses the same path. `optional_response_fields` lists selected nested fields that can be absent on older versions.
 
-- Use `compare=1` for project note comparisons. To choose a copy, send `action=choose`, the winning `note_id`, the losing `other_id`, the current revision and the original machine and chat or folder to `/api/shared_files/note`. Refresh after a conflict.
+- Use `compare=1` for project note comparisons. Add `include_local=1` to review notes from the current computer as separate rows, even when no other computer has a copy. Different contents under the same filename can come from different agents. Saving or removing a version changes the reviewed copy on the home computer. Original files stay in place. To choose a copy, send `action=choose`, the winning `note_id`, the losing `other_id`, the current revision and the original machine and chat or folder to `/api/shared_files/note`. Refresh after a conflict.
 - A schedule can include `hold_reason` when its last run cannot be verified. Keep the overlap check in place.
 - On the master checks route, send `action=inspect_conflict` and the merge ID as `merge`. The matching merge entry can include `copies` for this reply only.
 

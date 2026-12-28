@@ -1125,7 +1125,7 @@ ports_keep() {
       say "If you entered an address in the app, open Settings, Server. Keep the same home address and change the port to $PORT."
       warn "In Settings, Server, change the port on saved home addresses to $PORT"
     fi
-    if [ "$HUB_PORT" != "${PORTS_WAS##*,}" ]; then
+    if [ "$NO_HUB" = 0 ] && [ "$HUB_PORT" != "${PORTS_WAS##*,}" ]; then
       say "For computers linked by address, open Add a computer and use a new code and command for hub port $HUB_PORT."
       warn "Use Add a computer to link computers by address again on hub port $HUB_PORT"
     fi

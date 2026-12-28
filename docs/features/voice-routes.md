@@ -9,10 +9,16 @@ Choose **Talk** on the desktop board or tap **Talk** in Chats on iPhone. Wait fo
 - “Tell Work to check the tests” asks to send a message. Check the chat name and whether it will wake up.
 - “Start a chat about testing the new layout” uses the topic as the first message. Check the proposed agent, computer and folder. Switchboard can use choices from New chat or ask Auto to find a computer.
 - “What did it say?” can repeat a pending question or the last spoken reply available to Switchboard. Open the chat for the full answer.
+- “What’s waiting?” and “Which computers are online?” also work while you’re deciding whether to send a request. Answer the pending question when you’re ready.
+- Say “Start a new chat,” then “With Codex,” then give the task. If asked which computer to use, “Whatever’s free” asks Auto to choose an available computer. The agent can still use your plan or credits.
+- “Read the last reply from Work” reads suitable text aloud. Open the chat for anything skipped. Other people nearby can hear the reply.
+- “Stop Work” asks to stop that chat. Listen for its name and say “Yes.” Switchboard checks that the same chat is still working.
 
 ### Answer Switchboard
 
 Listen to the whole question. Say “Sure, go ahead” or “Not now,” or use the **Yes** or **No** button. The Yes button names the action. If Switchboard asks which chat you mean, say its name or choose a chat on screen.
+
+On iPhone, “Mm-hm” can mean yes after Switchboard asks you to confirm a proposal. To confirm a named stop, say “Yes.” Agent permissions still need a tap.
 
 “Maybe” asks Switchboard to repeat the question. You can add details before agreeing. Saying “Yes, and check the cost” can send the request with those extra words right away.
 
@@ -68,3 +74,11 @@ The first sound after you finish means the phone heard your turn. Check the chat
 Use **Send now** to finish a normal turn early or **Clear words** to remove the current words. If a message may have arrived, check the chat before sending it again.
 
 Both voices use the phone for recognition. Microphone audio stays on the phone. Recognized text goes to your chat. If you choose ChatGPT voice, OpenAI receives text to read aloud through your plan. If that reader disconnects, the phone takes over. You may hear the current sentence again. Ending voice leaves work already sent running.
+
+### Locking the iPhone or taking a call
+
+Start the conversation before locking the screen. You can keep talking while the phone is locked. Speak over a reply to interrupt playback without stopping the work. A permission still needs a tap.
+
+After a call, voice can resume if iOS allows it and the audio output is safe. If voice stays paused, check your headphones, open the phone and tap **Resume**.
+
+After 30 uninterrupted minutes unplugged, look in voice settings for **Last 30-minute reading**. The change in battery percentage includes everything running on the phone. Charging or pausing starts the measurement over.

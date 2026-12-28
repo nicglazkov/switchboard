@@ -812,7 +812,7 @@ class WindowsTest(unittest.TestCase):
         for name in ('install-server.ps1', 'switchboard.ps1', 'install-agent.ps1'):
             for line in (scripts.INSTALL / name).read_text().splitlines():
                 # (a Launcher line, and one with >>, is text for cmd.exe)
-                if re.search(r' 2>(\$null|&1)', line) and '>> ""$log""' not in line and not line.strip().startswith('Launcher ') and '& $exe @a' not in line and '-File $Ctl @a' not in line:
+                if re.search(r' 2>(\$null|&1)', line) and '>> ""$log""' not in line and not line.strip().startswith('Launcher ') and '& $exe @a' not in line and '-File $controller @a' not in line:
                     self.assertIn('Quietly {', line, name)
 
 
@@ -847,15 +847,16 @@ class SimulatedRetentionTest(unittest.TestCase):
                 sid = f'{day:08x}-1111-2222-3333-444444444444'
                 touch(proj / f'{sid}.jsonl', '{"type":"user"}\n', now)
                 touch(sb_home / 'state' / f'{sid}.json', '{"ok":true}', now)
-                touch(sb_home / 'state' / 'stopnotes' / f'{sid}.json', '{"kind":"working","text":"x"}', now)
+                touch(sb_home / 'state' / 'stopnotes' / f'{sid}.json', '{"kind":"working","text":"x","at":1}', now)
                 touch(sb_home / 'handoffs' / f'{sid}.md', 'handoff ' * 20, now)
                 touch(sb_home / 'handoffs' / f'thread-{sid}.md', 'thread ' * 20, now)
                 touch(sb_home / 'seeds' / f'{day:012x}.md', 'seed ' * 10, now)
-                touch(sb_home / 'pending' / f'{1000 + day}.json', '{"held":"hi"}', now)
-                touch(sb_home / 'queue' / f'j{day}.result.json', '{"ok":true}', now)
+                touch(sb_home / 'pending' / f'{1000 + day}.json', '{"session_id":"test","held":"hi","ts":1}', now)
+                touch(sb_home / 'queue' / f'j{day}.result.json', '{"ok":true,"finished":1}', now)
                 touch(sb_home / 'tmp' / f'prompt-{day}.txt', 'prompt', now)
                 uday = time.strftime('%Y-%m-%d', time.gmtime(now))
                 touch(sb_home / 'uploads' / uday / f'img-{day}.png', 'x' * 512, now)
+                sb._mark_upload(sb_home / 'uploads' / uday / f'img-{day}.png')
                 os.utime(sb_home / 'uploads' / uday, (now, now))
                 sb.prune_state(now, force=True)
                 if day == 65:

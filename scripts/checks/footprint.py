@@ -6,6 +6,7 @@ import argparse
 import json
 import math
 import os
+import platform
 from pathlib import Path
 import re
 import stat as mode
@@ -44,6 +45,8 @@ def role(command):
         return
     path = (script[1] or script[2]).replace('\\', '/').lower()
     name = path.split('/')[-1]
+    if path.endswith('/scripts/lab/fakefleet.py') or path == 'scripts/lab/fakefleet.py':
+        return 'server'
     if name == 'sb.py':
         verb = script[3].split(None, 1)[:1]
         if verb == ['launcher']:
@@ -189,7 +192,8 @@ def sample(rows, roots, old, elapsed):
 
 
 def numeric(v):
-    return type(v) in (float, int) and math.isfinite(v) and v >= 0
+    return (type(v) is int and 0 <= v <= sys.float_info.max
+            or type(v) is float and math.isfinite(v) and v >= 0)
 
 
 def summary(lines):
@@ -229,13 +233,51 @@ def table(first, peak, last):
               file=sys.stderr)
 
 
+def checkpoints(lines):
+    """First sample within 35 seconds after each mark, without filling holes."""
+    marks = {'start': 0, 'hour': 3600, 'day3': 259200}
+    points = dict.fromkeys(marks)
+    previous = -1
+    identity = None
+    for line in lines:
+        row = json.loads(line)
+        now = row['seconds']
+        label = {k: row[k] for k in ('system', 'arch', 'build', 'workload', 'chats')}
+        if identity is not None and label != identity or not numeric(now) or now <= previous:
+            raise ValueError
+        identity, previous = label, now
+        for name, target in marks.items():
+            if points[name] is None and target <= now <= target + 35:
+                summary([line])
+                parts = {}
+                for part in PARTS:
+                    values = row['parts'].get(part)
+                    if values and values['processes']:
+                        parts[part] = {key: values[key] for key in FIELDS}
+                    else:
+                        parts[part] = None
+                points[name] = dict(seconds=now, parts=parts)
+    if identity is None:
+        raise ValueError
+    return dict(**identity, checkpoints=points)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--seconds', type=float, default=60)
     parser.add_argument('--interval', type=float, default=10)
     parser.add_argument('--compare', nargs=2, type=Path)
     parser.add_argument('--build', type=int, default=0)
+    parser.add_argument('--workload', choices=('idle', 'hidden', 'busy'), default='idle')
+    parser.add_argument('--chats', type=int, help='Number of open test chats, supplied by the operator.')
+    parser.add_argument('--checkpoints', type=Path, help='Summarize start, one hour and three days from saved samples.')
     args = parser.parse_args()
+    if args.checkpoints:
+        with args.checkpoints.open(encoding='utf-8-sig') as stream:
+            print(json.dumps(checkpoints(stream), indent=2))
+        return
+    if args.chats is not None and args.chats < 0:
+        parser.error('Use a nonnegative number of chats.')
     if args.compare:
         peaks = []
         for path in args.compare:
@@ -248,9 +290,11 @@ def main():
     start = time.monotonic()
     old, prev, first, peak, last = {}, start, {}, {}, {}
     now = start
+    arch = platform.machine()
     while True:
         parts, old = sample(processes(), folders(), old, now-prev)
-        line = json.dumps(dict(system=SYSTEM, build=args.build, seconds=round(now-start, 3), parts=parts))
+        line = json.dumps(dict(system=SYSTEM, arch=arch, build=args.build, workload=args.workload,
+                               chats=args.chats, seconds=round(now-start, 3), parts=parts))
         print(line, flush=True)
         values = summary([line])[1]
         for k, v in values.items():

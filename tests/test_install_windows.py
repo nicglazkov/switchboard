@@ -401,6 +401,11 @@ Old-Downloads 'python.exe -m http.server 81310 --directory "C:\Example Folder\do
         self.assertEqual(code, 0, out)
         self.assertIn(f'change the port to {new[0]}', out)
         self.assertIn(f'new code and command for hub port {new[2]}', out)
+        new = new[1:] + new[:1]  # three other ports than now, and the hub goes
+        code, out = self.install(self.kit('3.0.0'), '-Ports', ','.join(new), '-NoStart', '-NoHub')
+        self.assertEqual(code, 0, out)
+        self.assertIn(f'change the port to {new[0]}', out)
+        self.assertNotIn('for hub port', out)
 
     def test_unconfirmed_ports_are_not_reported_restored(self):
         self.installed()

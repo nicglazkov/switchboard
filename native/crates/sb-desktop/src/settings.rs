@@ -962,8 +962,10 @@ impl SettingsView {
             .flex_col()
             .gap(px(4.))
             .mb(px(18.))
-            .child(div().text_size(px(20.)).font_weight(FontWeight::BOLD).text_color(t.ink).child(title.to_string()))
-            .child(ui::wrap(sub.to_string()).text_size(px(13.)).line_height(relative(1.45)).text_color(t.dim))
+            .child(
+                div().text_size(ui::font(20.)).font_weight(FontWeight::BOLD).text_color(t.ink).child(title.to_string()),
+            )
+            .child(ui::wrap(sub.to_string()).text_size(ui::font(13.)).line_height(relative(1.45)).text_color(t.dim))
             .into_any_element()
     }
 
@@ -1018,7 +1020,7 @@ impl SettingsView {
                 cx.listener(move |_, _: &ClickEvent, window, cx| crate::theme::set_hemisphere(is_south, window, cx)),
             ));
         }
-        let text_scale = st.ui_text_scale.unwrap_or(1.0);
+        let text_scale = ui::text_scale(st.ui_text_scale);
         let mut scale_seg = ui::seg_box(t);
         for (i, (sc, label)) in
             [(1.0_f32, "100%"), (1.15, "115%"), (1.3, "130%"), (1.5, "150%")].into_iter().enumerate()
@@ -1064,7 +1066,7 @@ impl SettingsView {
                                 div()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(10.5))
+                                    .text_size(ui::font(10.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(th.ink)
                                     .child(tag),
@@ -1083,7 +1085,7 @@ impl SettingsView {
                             .bg(th.panel)
                             .border_1()
                             .border_color(th.rule)
-                            .text_size(px(10.))
+                            .text_size(ui::font(10.))
                             .text_color(th.ink2)
                             .child("Readable text"),
                     )
@@ -1112,7 +1114,7 @@ impl SettingsView {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(ui::font(12.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(t.ink)
                                     .child(s.label()),
@@ -1212,7 +1214,7 @@ impl SettingsView {
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_size(px(13.))
+                                    .text_size(ui::font(13.))
                                     .text_color(if on { t.ink } else { t.ink2 })
                                     .child(name),
                             )
@@ -1336,7 +1338,7 @@ impl SettingsView {
                             .flex()
                             .justify_center()
                             .font_family(NUM)
-                            .text_size(px(14.))
+                            .text_size(ui::font(14.))
                             .text_color(t.ink)
                             .child(size.to_string()),
                     )
@@ -1487,7 +1489,7 @@ impl SettingsView {
                     .child(
                         ui::primary_btn(t, "st-chat-notify-confirm", 30.)
                             .px(px(12.))
-                            .text_size(px(12.5))
+                            .text_size(ui::font(12.5))
                             .child(CHAT_NOTIFY_CONFIRM)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.confirm_chat_notify_on(cx))),
                     )
@@ -1495,7 +1497,7 @@ impl SettingsView {
                         ui::ghost(t, "st-chat-notify-cancel", Some("Cancel"), None)
                             .h(px(30.))
                             .px(px(10.))
-                            .text_size(px(12.5))
+                            .text_size(ui::font(12.5))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_chat_notify_confirm(cx))),
                     );
                 row = row.child(confirm);
@@ -1668,13 +1670,16 @@ impl SettingsView {
                     .gap(px(3.))
                     .child(
                         div()
-                            .text_size(px(13.))
+                            .text_size(ui::font(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.ink2)
                             .child(title.to_string()),
                     )
                     .children(sub.map(|s| {
-                        ui::wrap(s.to_string()).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.faint)
+                        ui::wrap(s.to_string())
+                            .text_size(ui::font(12.5))
+                            .line_height(relative(1.45))
+                            .text_color(t.faint)
                     })),
             )
             .child(card)
@@ -1743,7 +1748,7 @@ impl SettingsView {
             .border_1()
             .border_color(if focused { t.accent } else { t.line2 })
             .bg(t.bg)
-            .text_size(px(13.))
+            .text_size(ui::font(13.))
             .text_color(t.ink)
             .child(gpui_base::Input::new(&self.field))
     }
@@ -1763,11 +1768,11 @@ impl SettingsView {
             .child(
                 ui::primary_btn(t, ids.1, 32.)
                     .px(px(12.))
-                    .text_size(px(13.))
+                    .text_size(ui::font(13.))
                     .child("Save")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_edit(cx))),
             )
-            .child(ui::ghost(t, ids.2, Some("Cancel"), None).h(px(32.)).px(px(10.)).text_size(px(13.)).on_click(
+            .child(ui::ghost(t, ids.2, Some("Cancel"), None).h(px(32.)).px(px(10.)).text_size(ui::font(13.)).on_click(
                 cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.edit = None;
                     cx.notify();
@@ -1793,7 +1798,7 @@ impl SettingsView {
                 return body
                     .child(
                         ui::wrap(format!("Couldn't load computers. {e} Check your home computer and try again."))
-                            .text_size(px(13.))
+                            .text_size(ui::font(13.))
                             .text_color(t.bad),
                     )
                     .into_any_element();
@@ -1857,15 +1862,13 @@ impl SettingsView {
                                     .gap(px(8.))
                                     .child(
                                         ui::wrap(m.label.clone())
-                                            .text_size(px(14.5))
+                                            .text_size(ui::font(14.5))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(t.ink),
                                     )
-                                    .child(div().text_size(px(12.5)).text_color(t.faint).child(if os.is_empty() {
-                                        m.name.clone()
-                                    } else {
-                                        format!("{os}, {}", m.name)
-                                    }))
+                                    .child(div().text_size(ui::font(12.5)).text_color(t.faint).child(
+                                        if os.is_empty() { m.name.clone() } else { format!("{os}, {}", m.name) },
+                                    ))
                                     .when(m.needs_root, |d| d.child(ui::note_tag(t, "folder", "Choose start folder"))),
                             )
                             .child(
@@ -1873,7 +1876,7 @@ impl SettingsView {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
-                                    .text_size(px(12.5))
+                                    .text_size(ui::font(12.5))
                                     .text_color(t.dim)
                                     .child(ui::icon("folder", 13., t.faint))
                                     .child(ui::wrap(folder).font_family(NUM)),
@@ -1884,7 +1887,7 @@ impl SettingsView {
                                     sb_core::keys::machine_line(&keys, &m.name),
                                     Self::versions_line(&m),
                                 ))
-                                .text_size(px(12.))
+                                .text_size(ui::font(12.))
                                 .text_color(t.faint),
                             ),
                     )
@@ -1919,7 +1922,7 @@ impl SettingsView {
         }
         body = body.child(card);
         if let Some(e) = &self.error {
-            body = body.child(ui::wrap(e.clone()).mt(px(10.)).text_size(px(13.)).text_color(t.bad));
+            body = body.child(ui::wrap(e.clone()).mt(px(10.)).text_size(ui::font(13.)).text_color(t.bad));
         }
         let field = |inp: &Entity<InputState>, w: f32| {
             div()
@@ -1932,7 +1935,7 @@ impl SettingsView {
                 .border_1()
                 .border_color(t.line2)
                 .bg(t.bg)
-                .text_size(px(13.))
+                .text_size(ui::font(13.))
                 .text_color(t.ink)
                 .child(gpui_base::Input::new(inp))
         };
@@ -1941,7 +1944,7 @@ impl SettingsView {
                 .flex()
                 .flex_col()
                 .gap(px(5.))
-                .child(div().text_size(px(12.)).text_color(t.dim).child(l.to_string()))
+                .child(div().text_size(ui::font(12.)).text_color(t.dim).child(l.to_string()))
                 .child(el)
         };
         if self.adding {
@@ -1967,7 +1970,7 @@ impl SettingsView {
                     .gap(px(12.))
                     .child(
                         div()
-                            .text_size(px(14.))
+                            .text_size(ui::font(14.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.ink)
                             .child("Add a computer over SSH"),
@@ -1976,7 +1979,7 @@ impl SettingsView {
                         ui::wrap(
                             "Switchboard uses your existing SSH keys. After connecting, choose where new chats start.",
                         )
-                        .text_size(px(12.5))
+                        .text_size(ui::font(12.5))
                         .text_color(t.dim),
                     )
                     .child(
@@ -1998,7 +2001,7 @@ impl SettingsView {
                                 ui::ghost(t, "st-add-x", Some("Cancel"), None)
                                     .h(px(32.))
                                     .px(px(10.))
-                                    .text_size(px(13.))
+                                    .text_size(ui::font(13.))
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.adding = false;
                                         cx.notify();
@@ -2007,7 +2010,7 @@ impl SettingsView {
                             .child(
                                 ui::primary_btn(t, "st-add-go", 32.)
                                     .px(px(14.))
-                                    .text_size(px(13.))
+                                    .text_size(ui::font(13.))
                                     .child("Add computer")
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.add(cx))),
                             ),
@@ -2023,18 +2026,20 @@ impl SettingsView {
                     .child(
                         ui::primary_btn(t, "st-pair", 34.)
                             .px(px(14.))
-                            .text_size(px(13.))
+                            .text_size(ui::font(13.))
                             .child(ui::icon("plus", 14., t.on_accent))
                             .child("Add a computer")
                             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| crate::files::open_pair(cx))),
                     )
                     .child(
-                        ui::line_btn(t, "st-ssh", 34.).px(px(14.)).text_size(px(13.)).child("Add over SSH").on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                        ui::line_btn(t, "st-ssh", 34.)
+                            .px(px(14.))
+                            .text_size(ui::font(13.))
+                            .child("Add over SSH")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.adding = true;
                                 cx.notify();
-                            }),
-                        ),
+                            })),
                     ),
             );
         }
@@ -2072,7 +2077,7 @@ impl SettingsView {
                             .border_1()
                             .border_color(t.line2)
                             .bg(t.panel)
-                            .text_size(px(13.))
+                            .text_size(ui::font(13.))
                             .text_color(t.ink)
                             .overflow_hidden()
                             .child(div().flex_1().min_w_0().child(gpui_base::Input::new(&self.addr))),
@@ -2080,7 +2085,7 @@ impl SettingsView {
                     .child(
                         ui::line_btn(t, "st-srv-add", 32.)
                             .px(px(12.))
-                            .text_size(px(13.))
+                            .text_size(ui::font(13.))
                             .child("Add address")
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.add_address(window, cx))),
                     ),
@@ -2088,7 +2093,7 @@ impl SettingsView {
             .children(saved.port_change(self.addr.read(cx).value().trim()).map(|(old, next)| {
                 ui::line_btn(t, "st-srv-port", 32.)
                     .px(px(12.))
-                    .text_size(px(13.))
+                    .text_size(ui::font(13.))
                     .child(format!("Replace {old} with {next}"))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         let typed = this.addr.read(cx).value().to_string();
@@ -2106,11 +2111,11 @@ impl SettingsView {
                     }))
             }))
             .child(match &self.addr_err {
-                Some(e) => ui::wrap(e.clone()).text_size(px(12.)).text_color(t.bad),
+                Some(e) => ui::wrap(e.clone()).text_size(ui::font(12.)).text_color(t.bad),
                 None => ui::wrap(
                     "If the port changed, enter the address with the new port, like studio.local:8140. Then choose Replace.",
                 )
-                .text_size(px(12.))
+                .text_size(ui::font(12.))
                 .text_color(t.faint),
             })
             .into_any_element();
@@ -2119,7 +2124,7 @@ impl SettingsView {
                 "No saved addresses yet. Switchboard looks for your home computer on the local network and saves its \
                  addresses when it connects.",
             )
-            .text_size(px(13.))
+            .text_size(ui::font(13.))
             .text_color(t.faint)
             .into_any_element();
             return Self::group(t, "Server addresses", Some(sub), vec![row, add_row]);
@@ -2182,14 +2187,16 @@ impl SettingsView {
                         this.app.update(cx, |s, cx| s.remove_server(&u, cx));
                     }))
                     .into_any_element();
-                div()
-                    .child(ui::setting_row(t, shown, Some(SharedString::from(words.join(", "))), Some(ctl)))
-                    .with_animation(
-                        SharedString::from(format!("st-srv-in-{url}")),
-                        gpui::Animation::new(ui::FADE).with_easing(gpui::ease_out_quint()),
-                        |d, k| d.opacity(k),
-                    )
-                    .into_any_element()
+                let row = div().child(ui::setting_row(t, shown, Some(SharedString::from(words.join(", "))), Some(ctl)));
+                if crate::acct_ui::reduce_motion() {
+                    return row.into_any_element();
+                }
+                row.with_animation(
+                    SharedString::from(format!("st-srv-in-{url}")),
+                    gpui::Animation::new(ui::FADE).with_easing(gpui::ease_out_quint()),
+                    |d, k| d.opacity(k),
+                )
+                .into_any_element()
             })
             .collect();
         rows.push(add_row);
@@ -2204,7 +2211,7 @@ impl SettingsView {
         let back = ui::ghost(t, "st-back", Some("All computers"), Some("back"))
             .h(px(28.))
             .px(px(8.))
-            .text_size(px(13.))
+            .text_size(ui::font(13.))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.go(Section::Machines, cx)));
         let n1 = name.clone();
         let label = m.label.clone();
@@ -2225,17 +2232,17 @@ impl SettingsView {
                         .gap(px(2.))
                         .child(
                             ui::wrap(m.label.clone())
-                                .text_size(px(20.))
+                                .text_size(ui::font(20.))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(t.ink),
                         )
-                        .child(ui::wrap(Self::status_line(&m)).text_size(px(13.)).text_color(match m.online {
+                        .child(ui::wrap(Self::status_line(&m)).text_size(ui::font(13.)).text_color(match m.online {
                             Some(true) => t.dim,
                             Some(false) => t.bad,
                             None => t.faint,
                         })),
                 )
-                .child(ui::line_btn(t, "st-rename", 30.).px(px(12.)).text_size(px(13.)).child("Rename").on_click(
+                .child(ui::line_btn(t, "st-rename", 30.).px(px(12.)).text_size(ui::font(13.)).child("Rename").on_click(
                     cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.start_edit(Edit::Name(n1.clone()), label.clone(), window, cx)
                     }),
@@ -2244,7 +2251,7 @@ impl SettingsView {
         };
         let mut body = div().flex().flex_col().child(div().mb(px(10.)).ml(px(-8.)).child(back)).child(title);
         if let Some(e) = &self.error {
-            body = body.child(ui::wrap(e.clone()).mt(px(12.)).text_size(px(13.)).text_color(t.bad));
+            body = body.child(ui::wrap(e.clone()).mt(px(12.)).text_size(ui::font(13.)).text_color(t.bad));
         }
 
         // About
@@ -2306,7 +2313,7 @@ impl SettingsView {
                 None,
                 Some(
                     div()
-                        .text_size(px(13.))
+                        .text_size(ui::font(13.))
                         .text_color(t.dim)
                         .child(if os.is_empty() { "Unknown".to_string() } else { os.to_string() })
                         .into_any_element(),
@@ -2317,7 +2324,12 @@ impl SettingsView {
                 "ID",
                 Some("This ID stays the same when you rename the computer.".into()),
                 Some(
-                    div().font_family(NUM).text_size(px(13.)).text_color(t.dim).child(name.clone()).into_any_element(),
+                    div()
+                        .font_family(NUM)
+                        .text_size(ui::font(13.))
+                        .text_color(t.dim)
+                        .child(name.clone())
+                        .into_any_element(),
                 ),
             ),
             Self::crow(t, "Connection", Some(how), None),
@@ -2329,16 +2341,16 @@ impl SettingsView {
                 } else {
                     Some("The helper version on this computer.".into())
                 },
-                v.agent
-                    .clone()
-                    .map(|c| div().font_family(NUM).text_size(px(13.)).text_color(t.dim).child(c).into_any_element()),
+                v.agent.clone().map(|c| {
+                    div().font_family(NUM).text_size(ui::font(13.)).text_color(t.dim).child(c).into_any_element()
+                }),
             ),
         ]);
         if !self.app.read(cx).snap.machine(&name).is_some_and(agents_ui::says_claude) {
             let version = v
                 .claude
                 .clone()
-                .map(|c| div().font_family(NUM).text_size(px(13.)).text_color(t.dim).child(c).into_any_element());
+                .map(|c| div().font_family(NUM).text_size(ui::font(13.)).text_color(t.dim).child(c).into_any_element());
             about.insert(3, Self::crow(t, "Claude Code", v.claude.is_none().then(|| unknown.into()), version));
         }
         let kind = match m.manual_form {
@@ -2383,7 +2395,7 @@ impl SettingsView {
                 Some(
                     ui::line_btn(t, "st-rm", 30.)
                         .px(px(12.))
-                        .text_size(px(13.))
+                        .text_size(ui::font(13.))
                         .text_color(t.bad)
                         .when(arming, |d| d.bg(t.bad.alpha(0.12)))
                         .child(if arming { "Confirm removal" } else { "Remove" })
@@ -2453,7 +2465,7 @@ impl SettingsView {
     fn remote_run_group(&self, t: &Theme, m: &ApiMachineRow, cx: &Context<Self>) -> Option<AnyElement> {
         if !m.has("remote_run") && m.remote_run != Some(true) {
             let why = ui::wrap("Update Switchboard on this computer to run remote commands here.")
-                .text_size(px(13.))
+                .text_size(ui::font(13.))
                 .text_color(t.dim)
                 .into_any_element();
             return Some(Self::group(t, "Remote commands", None, vec![why]));
@@ -2532,7 +2544,7 @@ impl SettingsView {
             if chats.is_empty() {
                 rows.push(
                     ui::wrap("No active chats on this computer yet. Mark a chat safe to repeat here once it starts.")
-                        .text_size(px(12.))
+                        .text_size(ui::font(12.))
                         .text_color(t.faint)
                         .into_any_element(),
                 );
@@ -2616,7 +2628,7 @@ impl SettingsView {
                                     .gap(px(3.))
                                     .child(
                                         ui::wrap("Where should new chats start?")
-                                            .text_size(px(13.5))
+                                            .text_size(ui::font(13.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(t.ink),
                                     )
@@ -2624,7 +2636,7 @@ impl SettingsView {
                                         ui::wrap(format!(
                                             "Chats currently start in the home folder. Suggested start folder is {sug}."
                                         ))
-                                        .text_size(px(12.5))
+                                        .text_size(ui::font(12.5))
                                         .line_height(relative(1.4))
                                         .text_color(t.dim),
                                     ),
@@ -2634,7 +2646,7 @@ impl SettingsView {
                         div().flex().flex_wrap().gap(px(8.)).child(
                             ui::primary_btn(t, "st-root-sug", 30.)
                                 .px(px(12.))
-                                .text_size(px(13.))
+                                .text_size(ui::font(13.))
                                 .child(format!("Use {sug}"))
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     this.use_folder(n1.clone(), s1.clone(), cx)
@@ -2656,7 +2668,7 @@ impl SettingsView {
                         } else {
                             "Enter a folder path, such as ~/Work."
                         })
-                        .text_size(px(12.5))
+                        .text_size(ui::font(12.5))
                         .text_color(t.faint),
                     )
                     .child(self.edit_row(t, ("st-root", "st-root-save", "st-root-x"), focused, cx))
@@ -2681,7 +2693,7 @@ impl SettingsView {
                             d.child(
                                 ui::line_btn(t, "st-root-pick", 30.)
                                     .px(px(12.))
-                                    .text_size(px(13.))
+                                    .text_size(ui::font(13.))
                                     .child("Choose")
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         this.browse(n2.clone(), String::new(), cx)
@@ -2692,7 +2704,7 @@ impl SettingsView {
                             ui::ghost(t, "st-root-type", Some("Type a path"), None)
                                 .h(px(30.))
                                 .px(px(8.))
-                                .text_size(px(13.))
+                                .text_size(ui::font(13.))
                                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                     this.picker = None;
                                     this.start_edit(Edit::Root(n3.clone()), root.clone(), window, cx)
@@ -2722,11 +2734,11 @@ impl SettingsView {
             let last = i == parts.len();
             let m2 = machine.clone();
             if i > 0 {
-                crumbs = crumbs.child(div().text_size(px(13.)).text_color(t.faint).child("/"));
+                crumbs = crumbs.child(div().text_size(ui::font(13.)).text_color(t.faint).child("/"));
             }
             crumbs = crumbs.child(
                 div()
-                    .id(SharedString::from(format!("st-crumb-{i}")))
+                    .id(SharedString::from(format!("st-crumb-{m2}:{to}")))
                     .when(!last, |d| {
                         ui::focusable_flat(d, t).role(gpui::Role::Button).aria_label(format!("Go to {label}"))
                     })
@@ -2734,7 +2746,7 @@ impl SettingsView {
                     .py(px(2.))
                     .rounded(px(ui::R_CHIP))
                     .font_family(NUM)
-                    .text_size(px(13.))
+                    .text_size(ui::font(13.))
                     .text_color(if last { t.ink } else { t.dim })
                     .when(last, |d| d.font_weight(FontWeight::SEMIBOLD))
                     .child(label)
@@ -2759,24 +2771,28 @@ impl SettingsView {
                 list = list.child(
                     ui::wrap(format!("Couldn't load folders. {e} Check access or enter a path."))
                         .py(px(10.))
-                        .text_size(px(13.))
+                        .text_size(ui::font(13.))
                         .text_color(t.bad),
                 )
             }
             Some(Ok(d)) if d.folders.is_empty() => {
                 list = list.child(
-                    div().py(px(10.)).text_size(px(13.)).text_color(t.faint).child("This folder has no subfolders."),
+                    div()
+                        .py(px(10.))
+                        .text_size(ui::font(13.))
+                        .text_color(t.faint)
+                        .child("This folder has no subfolders."),
                 )
             }
             Some(Ok(d)) => {
-                for (i, f) in d.folders.iter().enumerate() {
+                for f in &d.folders {
                     let (m2, to) = (machine.clone(), f.path.clone());
                     list = list.child(
-                        ui::focusable_flat(div().id(SharedString::from(format!("st-dir-{i}"))), t)
+                        ui::focusable_flat(div().id(SharedString::from(format!("st-dir-{m2}:{to}"))), t)
                             .role(gpui::Role::Button)
                             .aria_label(format!("Open {}", f.name))
                             .flex_none()
-                            .h(px(32.))
+                            .min_h(px(32.))
                             .px(px(8.))
                             .flex()
                             .items_center()
@@ -2786,7 +2802,9 @@ impl SettingsView {
                             .hover(move |s| s.bg(hover))
                             .active(|d| d.opacity(0.8))
                             .child(ui::icon("folder", 14., t.dim))
-                            .child(ui::wrap(f.name.clone()).flex_1().min_w_0().text_size(px(13.)).text_color(t.ink))
+                            .child(
+                                ui::wrap(f.name.clone()).flex_1().min_w_0().text_size(ui::font(13.)).text_color(t.ink),
+                            )
                             .when(f.kids, |d| d.child(ui::icon("chev", 12., t.faint)))
                             .on_click(
                                 cx.listener(move |this, _: &ClickEvent, _, cx| this.browse(m2.clone(), to.clone(), cx)),
@@ -2800,7 +2818,7 @@ impl SettingsView {
                             .flex_none()
                             .px(px(8.))
                             .py(px(8.))
-                            .text_size(px(12.))
+                            .text_size(ui::font(12.))
                             .text_color(t.faint)
                             .child("Showing 400 folders. Choose Type a path to open another."),
                     );
@@ -2825,14 +2843,14 @@ impl SettingsView {
                         ui::wrap("Open a folder, then choose Use this folder.")
                             .flex_1()
                             .min_w(px(180.))
-                            .text_size(px(12.5))
+                            .text_size(ui::font(12.5))
                             .text_color(t.faint),
                     )
                     .child(
                         ui::ghost(t, "st-pick-x", Some("Cancel"), None)
                             .h(px(30.))
                             .px(px(10.))
-                            .text_size(px(13.))
+                            .text_size(ui::font(13.))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.picker = None;
                                 cx.notify();
@@ -2841,7 +2859,7 @@ impl SettingsView {
                     .child(
                         ui::primary_btn(t, "st-pick-use", 30.)
                             .px(px(12.))
-                            .text_size(px(13.))
+                            .text_size(ui::font(13.))
                             .child("Use this folder")
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.use_folder(m3.clone(), pick2.clone(), cx)
@@ -2871,7 +2889,7 @@ impl SettingsView {
                     Some(sub),
                     vec![
                         ui::wrap(format!("Couldn't check this computer. {e} Check that it's online and try again."))
-                            .text_size(px(13.))
+                            .text_size(ui::font(13.))
                             .text_color(t.bad)
                             .into_any_element(),
                     ],
@@ -2952,12 +2970,12 @@ impl SettingsView {
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .child(div().text_size(px(13.5)).text_color(t.ink).child("Other capabilities"))
+                .child(div().text_size(ui::font(13.5)).text_color(t.ink).child("Other capabilities"))
                 .child(
                     ui::wrap(
                         "Describe anything Switchboard missed. Auto uses these descriptions when choosing a computer.",
                     )
-                    .text_size(px(12.5))
+                    .text_size(ui::font(12.5))
                     .text_color(t.faint),
                 ),
         );
@@ -2977,7 +2995,7 @@ impl SettingsView {
                     .rounded(px(ui::R_CTRL))
                     .bg(t.panel)
                     .child(ui::icon("check", 13., t.accent))
-                    .child(ui::wrap(line.clone()).flex_1().min_w_0().text_size(px(13.)).text_color(t.ink))
+                    .child(ui::wrap(line.clone()).flex_1().min_w_0().text_size(ui::font(13.)).text_color(t.ink))
                     .child(
                         ui::icon_btn(t, SharedString::from(format!("st-extra-x-{i}")), "x", 24.)
                             .aria_label(format!("Remove capability {line}"))
@@ -3004,14 +3022,14 @@ impl SettingsView {
                         .border_1()
                         .border_color(if focused { t.accent } else { t.line2 })
                         .bg(t.bg)
-                        .text_size(px(13.))
+                        .text_size(ui::font(13.))
                         .text_color(t.ink)
                         .child(gpui_base::Input::new(&self.extra)),
                 )
                 .child(
                     ui::line_btn(t, "st-extra-add", 32.)
                         .px(px(12.))
-                        .text_size(px(13.))
+                        .text_size(ui::font(13.))
                         .child("Add capability")
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.add_extra(window, cx))),
                 ),
@@ -3031,13 +3049,13 @@ impl SettingsView {
             None => vec![ui::loading(t, "st-mcp-load", "Loading MCP servers").into_any_element()],
             Some(Err(e)) => vec![
                 ui::wrap(e.clone())
-                    .text_size(px(13.))
+                    .text_size(ui::font(13.))
                     .text_color(if m.online == Some(true) { t.bad } else { t.faint })
                     .into_any_element(),
             ],
             Some(Ok(x)) if x.servers.is_empty() => vec![
                 ui::wrap("No MCP servers found in Claude Code's settings.")
-                    .text_size(px(13.))
+                    .text_size(ui::font(13.))
                     .text_color(t.faint)
                     .into_any_element(),
             ],
@@ -3052,41 +3070,40 @@ impl SettingsView {
                         if !s.headers.is_empty() {
                             uses.push(format!("Header names: {}", s.headers.join(", ")));
                         }
-                        let info =
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap(px(8.))
-                                        .child(
-                                            ui::wrap(s.name.clone())
-                                                .text_size(px(13.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(t.ink),
-                                        )
-                                        .child(ui::tag(t, &s.scope_label()))
-                                        .children(s.kind.as_deref().map(|k| ui::tag(t, &k.to_uppercase())))
-                                        .children(s.status.as_deref().map(|st| {
-                                            div().text_size(px(12.)).text_color(t.dim).child(st.to_string())
-                                        })),
-                                )
-                                .child(
-                                    ui::wrap(s.line())
-                                        .font_family(NUM)
-                                        .text_size(px(12.))
-                                        .line_height(relative(1.4))
-                                        .text_color(t.dim),
-                                )
-                                .when(!uses.is_empty(), |d| {
-                                    d.child(ui::wrap(uses.join(". ")).text_size(px(12.)).text_color(t.faint))
-                                });
+                        let info = div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        ui::wrap(s.name.clone())
+                                            .text_size(ui::font(13.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.ink),
+                                    )
+                                    .child(ui::tag(t, &s.scope_label()))
+                                    .children(s.kind.as_deref().map(|k| ui::tag(t, &k.to_uppercase())))
+                                    .children(s.status.as_deref().map(|st| {
+                                        div().text_size(ui::font(12.)).text_color(t.dim).child(st.to_string())
+                                    })),
+                            )
+                            .child(
+                                ui::wrap(s.line())
+                                    .font_family(NUM)
+                                    .text_size(ui::font(12.))
+                                    .line_height(relative(1.4))
+                                    .text_color(t.dim),
+                            )
+                            .when(!uses.is_empty(), |d| {
+                                d.child(ui::wrap(uses.join(". ")).text_size(ui::font(12.)).text_color(t.faint))
+                            });
                         // Add to library: plugins' servers already come from a plugin, so only the user's own ones.
                         let add = (lib.is_some() && s.scope != "plugin").then(|| {
                             let busy = app.lib_busy.contains(&format!("import:{}/mcp/{}", m.name, s.name));
@@ -3094,7 +3111,7 @@ impl SettingsView {
                             let (machine, source) = (m.name.clone(), s.name.clone());
                             ui::line_btn(t, SharedString::from(format!("st-mcp-lib-{}", s.name)), 28.)
                                 .px(px(10.))
-                                .text_size(px(12.5))
+                                .text_size(ui::font(12.5))
                                 .when(busy, |d| d.opacity(0.55))
                                 .child(ui::icon("cube", 13., t.dim))
                                 .child(if busy {
@@ -3256,7 +3273,7 @@ impl SettingsView {
                     )
                     .h(px(28.))
                     .px(px(8.))
-                    .text_size(px(12.5))
+                    .text_size(ui::font(12.5))
                     .when(arming, |d| d.text_color(t.bad))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_preset(i, &setup, cx)))
                     .into_any_element(),
@@ -3342,7 +3359,7 @@ impl SettingsView {
                 let to = time("st-n-quiet-to", &q.to, &q.from, |v, h, cx| {
                     save(v, serde_json::json!({"quiet_hours": {"to": h}}), cx)
                 });
-                let word = |s: &'static str| div().text_size(px(12.5)).text_color(t.dim).child(s);
+                let word = |s: &'static str| div().text_size(ui::font(12.5)).text_color(t.dim).child(s);
                 let both =
                     div().flex().items_center().gap(px(8.)).child(word("From")).child(from).child(word("to")).child(to);
                 rows.push(Self::crow(t, "Quiet hours", None, Some(both.into_any_element())));
@@ -3489,7 +3506,7 @@ impl SettingsView {
             .flex_wrap()
             .items_center()
             .gap(px(6.))
-            .text_size(px(12.5))
+            .text_size(ui::font(12.5))
             .text_color(t.ink2)
             .child("Configuration file on your home computer")
             .child(
@@ -3499,7 +3516,7 @@ impl SettingsView {
                     .rounded(px(ui::R_MIN))
                     .bg(t.panel3)
                     .font_family(NUM)
-                    .text_size(px(12.))
+                    .text_size(ui::font(12.))
                     .child(push.setup.clone().unwrap_or_default()),
             );
         let guide = SharedString::from(format!("{id}-guide"));
@@ -3509,7 +3526,7 @@ impl SettingsView {
         let action = div().flex().flex_col().gap(px(10.)).child(setup).child(div().flex().child(if card {
             ui::setup_btn(t, guide, "Open the setup guide").on_click(open_guide)
         } else {
-            ui::link(t, guide, "Open the setup guide").text_size(px(12.5)).on_click(open_guide)
+            ui::link(t, guide, "Open the setup guide").text_size(ui::font(12.5)).on_click(open_guide)
         }));
         if card {
             let title = if push.state.as_deref() == Some("broken") {
@@ -3620,7 +3637,7 @@ impl SettingsView {
                 ui::seg_btn(t, SharedString::from(format!("{id}-{sfx}")), false, off || busy)
                     .w(px(28.))
                     .justify_center()
-                    .text_size(px(15.))
+                    .text_size(ui::font(15.))
                     .child(label)
             };
             row = row.child(
@@ -3633,7 +3650,7 @@ impl SettingsView {
                         div()
                             .w(px(58.))
                             .text_center()
-                            .text_size(px(13.))
+                            .text_size(ui::font(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .font_features(ui::tnum())
                             .text_color(t.ink)
@@ -3645,7 +3662,7 @@ impl SettingsView {
                     ),
             );
         } else {
-            row = row.child(div().text_size(px(13.)).text_color(t.faint).child("Off"));
+            row = row.child(div().text_size(ui::font(13.)).text_color(t.faint).child("Off"));
         }
         let on = v.is_some();
         row.child(
@@ -3720,7 +3737,7 @@ impl SettingsView {
                             .gap(px(2.))
                             .child(
                                 div()
-                                    .text_size(px(13.5))
+                                    .text_size(ui::font(13.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.ink)
                                     .child("Lifted until midnight"),
@@ -3730,14 +3747,14 @@ impl SettingsView {
                                     "New messages can go through until midnight. Your account's own limits still \
                                      apply.",
                                 )
-                                .text_size(px(12.5))
+                                .text_size(ui::font(12.5))
                                 .text_color(t.faint),
                             ),
                     )
                     .child(
                         ui::line_btn(t, "bud-unlift", 30.)
                             .px(px(12.))
-                            .text_size(px(13.))
+                            .text_size(ui::font(13.))
                             .child("Restore hard limit")
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.app.update(cx, |s, cx| s.budget_op(serde_json::json!({"op": "unlift"}), cx))
@@ -3771,7 +3788,7 @@ impl SettingsView {
                             .gap(px(2.))
                             .child(
                                 div()
-                                    .text_size(px(14.))
+                                    .text_size(ui::font(14.))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(t.ink)
                                     .child("Hard limit reached"),
@@ -3781,7 +3798,7 @@ impl SettingsView {
                                     "{why} New messages are blocked. Check the board for background chats that \
                                      couldn't be stopped."
                                 ))
-                                .text_size(px(12.5))
+                                .text_size(ui::font(12.5))
                                 .line_height(relative(1.4))
                                 .text_color(t.dim),
                             ),
@@ -3789,7 +3806,7 @@ impl SettingsView {
                     .child(
                         ui::primary_btn(t, "bud-lift", 32.)
                             .px(px(14.))
-                            .text_size(px(13.))
+                            .text_size(ui::font(13.))
                             .child("Lift hard limit until midnight")
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.app.update(cx, |s, cx| s.budget_op(serde_json::json!({"op": "lift"}), cx))
@@ -3801,7 +3818,7 @@ impl SettingsView {
             body = body.child(
                 ui::wrap(sum)
                     .mt(px(14.))
-                    .text_size(px(12.5))
+                    .text_size(ui::font(12.5))
                     .line_height(relative(1.45))
                     .text_color(if st.over_budget() { t.cold } else { t.dim }),
             );
@@ -3931,8 +3948,8 @@ impl SettingsView {
                             .flex()
                             .flex_col()
                             .gap(px(1.))
-                            .child(div().text_size(px(14.)).text_color(t.ink).child(m.label.clone()))
-                            .child(div().text_size(px(12.5)).text_color(t.faint).child(state)),
+                            .child(div().text_size(ui::font(14.)).text_color(t.ink).child(m.label.clone()))
+                            .child(div().text_size(ui::font(12.5)).text_color(t.faint).child(state)),
                     ),
             );
         }
@@ -4008,7 +4025,7 @@ impl SettingsView {
             "Your chats and server stay here. The current uninstaller lists other files it will keep. If you have an older uninstaller, move your own files out of these folders first.",
         ));
         for line in &inventory.lines {
-            panel = panel.child(ui::wrap(line.clone()).text_size(px(13.)));
+            panel = panel.child(ui::wrap(line.clone()).text_size(ui::font(13.)));
         }
         panel
             .child(ui::line_btn(t, "keep", 32.).child("Cancel").on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
@@ -4052,16 +4069,16 @@ impl SettingsView {
         ));
         box_ = box_.child(ui::wrap(plan.inventory.warning()));
         for item in &plan.files.remove {
-            box_ = box_.child(ui::wrap(format!("Move {} to Trash", item.path.display())).text_size(px(13.)));
+            box_ = box_.child(ui::wrap(format!("Move {} to Trash", item.path.display())).text_size(ui::font(13.)));
         }
         if !plan.inventory.lines.is_empty() || !plan.files.keep.is_empty() {
             box_ = box_.child("These files and folders stay here");
         }
         for line in &plan.inventory.lines {
-            box_ = box_.child(ui::wrap(line.clone()).text_size(px(13.)));
+            box_ = box_.child(ui::wrap(line.clone()).text_size(ui::font(13.)));
         }
         for item in &plan.files.keep {
-            box_ = box_.child(ui::wrap(item.path.display().to_string()).text_size(px(13.)));
+            box_ = box_.child(ui::wrap(item.path.display().to_string()).text_size(ui::font(13.)));
         }
         let plan = plan.clone();
         box_.child(choose("keep", "Cancel"))
@@ -4101,7 +4118,7 @@ impl SettingsView {
             ui::ghost(t, "st-upd-how", Some("How updates work"), None)
                 .h(px(32.))
                 .px(px(10.))
-                .text_size(px(13.))
+                .text_size(ui::font(13.))
                 .on_click(|_, _, cx| {
                     crate::state::open_link(cx, &sb_core::brand::docs("updates/#builds-without-updates"))
                 })
@@ -4110,7 +4127,7 @@ impl SettingsView {
             ui::ghost(t, "st-upd-check", Some(if app.update_busy { "Checking" } else { "Check now" }), None)
                 .h(px(32.))
                 .px(px(10.))
-                .text_size(px(13.))
+                .text_size(ui::font(13.))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.app.update(cx, |s, cx| s.look_for_update(cx))))
                 .into_any_element()
         };
@@ -4123,7 +4140,7 @@ impl SettingsView {
                 .child(
                     ui::line_btn(t, "st-upd-retry", 32.)
                         .px(px(12.))
-                        .text_size(px(13.))
+                        .text_size(ui::font(13.))
                         .child("Offer this version again")
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.app.update(cx, |s, cx| s.retry_rolled_back(cx))
@@ -4175,6 +4192,7 @@ impl Focusable for SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_rem_size(px(16. * ui::text_scale(self.app.read(cx).settings.ui_text_scale)));
         let body = self.body(window, cx);
         crate::frame::framed(window, &Theme::get(cx), "Settings", body)
     }
@@ -4196,7 +4214,7 @@ impl SettingsView {
             .gap(px(10.))
             .rounded(px(ui::R_CTRL))
             .cursor_pointer()
-            .text_size(px(13.5))
+            .text_size(ui::font(13.5))
             .when(on, |d| d.bg(t.sel).text_color(t.ink).font_weight(FontWeight::SEMIBOLD))
             .when(!on, |d| d.text_color(t.ink2).hover(move |st| st.bg(hover)))
             .active(|d| d.opacity(0.8))
@@ -4256,7 +4274,7 @@ impl SettingsView {
                     .px(px(10.))
                     .flex()
                     .items_center()
-                    .text_size(px(11.5))
+                    .text_size(ui::font(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(t.faint)
                     .child(group),
@@ -4296,7 +4314,7 @@ impl SettingsView {
                                 .gap(px(8.))
                                 .rounded(px(ui::R_CTRL))
                                 .cursor_pointer()
-                                .text_size(px(13.))
+                                .text_size(ui::font(13.))
                                 .when(mon, |d| d.bg(t.sel).text_color(t.ink).font_weight(FontWeight::SEMIBOLD))
                                 .when(!mon, |d| d.text_color(t.dim).hover(move |st| st.bg(hover)))
                                 .active(|d| d.opacity(0.8))

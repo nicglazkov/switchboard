@@ -19,8 +19,10 @@ CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=off CARGO_PROFILE_RELEASE_STRIP=none \
 secs=$(( $(date +%s) - start ))
 VER=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 SYM=dist/symbols/$VER-$SB_BUILD
-rm -rf dist/symbols dist/pkg
-mkdir -p "$SYM" dist/pkg
+mkdir -p "$SYM"
+pkg=$(mktemp -d dist/pkg.XXXXXXXX)
+trap 'rm -rf -- "${pkg:?}"' EXIT
+trap 'exit 1' HUP INT TERM
 # Symbols to SYM/<name>.debug; the shipped copy is stripped and points at it by name (gnu-debuglink).
 for b in Switchboard switchboard-node; do
   objcopy --only-keep-debug "target/release/$b" "$SYM/$b.debug"
@@ -29,18 +31,18 @@ done
 mv dist/Switchboard.stripped dist/Switchboard-linux-${arch}
 echo "$SB_BUILD" > dist/Switchboard-linux-${arch}.build
 mv dist/switchboard-node.stripped dist/switchboard-node-linux
-cp dist/Switchboard-linux-${arch} dist/pkg/Switchboard
-cp packaging/linux/switchboard.desktop packaging/linux/switchboard.png packaging/THIRD-PARTY-NOTICES.txt dist/pkg/
+cp dist/Switchboard-linux-${arch} "$pkg"/Switchboard
+cp packaging/linux/switchboard.desktop packaging/linux/switchboard.png packaging/THIRD-PARTY-NOTICES.txt "$pkg"/
 # The server kit beside the program, for "Run the server on this computer" (sb-core/src/hostsetup.rs). build-linux.sh
 # syncs its sources to kit/; in a whole checkout they are one folder up.
 strip -o dist/switchboard-hub-linux target/release/switchboard-hub
 KIT_SRC=kit
 [ -f kit/server/server.py ] || KIT_SRC=..
-bash scripts/server-kit.sh "$KIT_SRC" dist/pkg/server-kit dist/switchboard-hub-linux dist/switchboard-node-linux
+bash scripts/server-kit.sh "$KIT_SRC" "$pkg"/server-kit dist/switchboard-hub-linux dist/switchboard-node-linux
 # (without the build account's name as the owner of the files)
-tar --owner=0 --group=0 --numeric-owner -czf dist/Switchboard-linux-${arch}.tar.gz -C dist/pkg \
+tar --owner=0 --group=0 --numeric-owner -czf dist/Switchboard-linux-${arch}.tar.gz -C "$pkg" \
   Switchboard switchboard.desktop switchboard.png THIRD-PARTY-NOTICES.txt server-kit
-bash scripts/linux-deb.sh "$arch" "$VER" "$SB_BUILD"
+bash scripts/linux-deb.sh "$arch" "$VER" "$SB_BUILD" "$pkg"
 python3 scripts/artifact_paths.py dist/Switchboard-linux-${arch} dist/Switchboard-linux-${arch}.tar.gz \
   dist/switchboard-node-linux dist/switchboard-hub-linux
 echo "symbols: $SYM ($(du -sk "$SYM" | cut -f1) KB)"

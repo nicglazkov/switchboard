@@ -183,7 +183,13 @@ class ReleaseTest(unittest.TestCase):
         for name, text in STUBS.items():
             self.put(name, 'set -eu\n' + text + '\n')
         self.put('native/scripts/limits.json', (ROOT / 'native/scripts/limits.json').read_text(encoding='utf-8'))
-        self.put('scripts/check-budgets.py', "import sys\nassert sys.argv[1] == '--release' and sys.argv[2].isdigit()\n")
+        self.put('scripts/check-budgets.py', """import sys
+from pathlib import Path
+assert sys.argv[1] == '--release' and sys.argv[2].isdigit()
+if '--snapshot' in sys.argv:
+    assert Path(sys.argv[sys.argv.index('--packages') + 1]).name == 'out'
+    Path(sys.argv[sys.argv.index('--snapshot') + 1]).write_text('candidate measurements')
+""")
         self.put('scripts/changelog.py', CHANGELOG_PY)
         self.put('scripts/public/leakscan.py', '')
         self.put('scripts/public/export.py', EXPORT_PY)
@@ -424,8 +430,11 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn('publish=yes', calls[-1])
         self.assertIn(' win= ', calls[-1])
         self.assertFalse([c for c in calls[:-1] if 'publish=yes' in c])
+        baseline = self.tmp / 'work' / 'published-budget.json'
+        self.assertFalse(baseline.exists())
         self.fail.unlink()
         said = self.release('--real')
+        self.assertEqual(baseline.read_text(), 'candidate measurements')
         for f in ('ci.yml', 'docs.yml'):
             self.assertIn(f'gh workflow run {f} --ref main', said)
         self.assertEqual([c for c in self.called() if c != 'gh list'], [calls[-1]])
@@ -818,19 +827,69 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual([p.name for p in (self.tmp / 'work').iterdir()], [rel.name])
         self.assertTrue((rel / 'source').is_dir())
         self.approve('1.2.3')
-        self.release('--real')
         (rel / 'source/native/dist/symbols/1.2.3-1').mkdir(parents=True)
         (rel / 'source/native/dist/symbols/1.2.3-1/a.debug').write_text('x')
+        self.release('--real')
         (self.tmp / 'work/mine').mkdir()
+        unowned = self.tmp / 'work/1.2.3-0123456789-practice'
+        unowned.mkdir()
+        (unowned / 'state.json').write_text('{}')
         self.release('clean')
         self.release('clean')
         self.assertTrue((rel / 'symbols/1.2.3-1/a.debug').is_file())
         self.assertTrue((rel / 'out/latest.json.sig').is_file())
         self.assertTrue((self.tmp / 'work/mine').is_dir())
+        self.assertTrue(unowned.is_dir())
         self.assertFalse((rel / 'source').exists() or (rel / 'public').exists())
         self.called()
         self.release('--real')  # it is out: nothing is made again
         self.assertEqual([c for c in self.called() if not c.startswith(('gh list', 'gh view'))], [])
+
+    def test_clean_keeps_changed_practice_and_copied_release_record(self):
+        self.release()
+        practice = self.folder()
+        mine = practice / 'later.txt'
+        mine.write_text('keep')
+        other = practice.with_name(practice.name + '-linux')
+        other.mkdir()
+        shutil.copyfile(practice / 'state.json', other / 'state.json')
+        self.release('clean')
+        self.assertTrue(other.exists())
+        self.assertTrue(mine.exists())
+
+    def test_clean_keeps_both_symbol_sets(self):
+        self.real_settings()
+        self.release('--real', code=3)
+        self.approve('1.2.3')
+        rel = self.folder('release')
+        for root, text in [(rel, 'first'), (rel / 'source/native/dist', 'second')]:
+            path = root / 'symbols/same/a.debug'
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        self.release('--real')
+        (rel / 'source').mkdir()
+        (rel / 'source/mine').write_text('keep')
+        self.release('clean')
+        self.assertTrue((rel / 'source/mine').exists())
+        self.assertEqual({p.read_text() for p in (rel / 'symbols').rglob('a.debug')}, {'first', 'second'})
+
+    def test_failed_checkout_only_removes_its_own_scratch(self):
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location('release_scratch', SCRIPTS / 'release.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        previous = self.tmp / 'source'
+        previous.mkdir()
+        run = mock.Mock(dir=str(self.tmp), src=str(previous), commit='example')
+
+        def interrupted(*args):
+            Path(args[-1]).mkdir()
+            raise OSError('interrupted')
+
+        with mock.patch.object(mod, 'git', interrupted), self.assertRaises(OSError):
+            mod.Release.do_source(run)
+        self.assertTrue(previous.is_dir())
+        self.assertEqual(list(self.tmp.glob('checkout-*')), [])
 
     def test_a_real_release_runs_the_release_script_of_its_own_commit(self):
         self.real_settings()

@@ -23,7 +23,7 @@ def has_ed25519():
     except OSError:
         return False
     finally:
-        shutil.rmtree(d)
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def dist_with_builds(d):

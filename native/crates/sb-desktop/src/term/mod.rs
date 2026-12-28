@@ -69,6 +69,8 @@ actions!(terminal, [TermCopy, TermPaste, TermPageUp, TermPageDown, TermBigger, T
 pub fn bind_keys(cx: &mut App) {
     let t = Some("Terminal");
     let mut b = vec![
+        KeyBinding::new("ctrl-f6", crate::view::FocusNext, t),
+        KeyBinding::new("ctrl-shift-f6", crate::view::FocusPrev, t),
         KeyBinding::new("enter", NoAction, t),
         KeyBinding::new("escape", NoAction, t),
         KeyBinding::new("tab", NoAction, t),
@@ -610,6 +612,7 @@ pub struct TermTab {
     /// The cursor's blink: showing now, and the timer that flips it while this tab has focus.
     blink_on: bool,
     blink_task: Option<gpui::Task<()>>,
+    blink_visibility: Option<Subscription>,
     /// Since when the tab has not been on screen, and the timer that has it let go of its connection (park.rs).
     hidden_since: Option<Instant>,
     park_task: Option<gpui::Task<()>>,
@@ -768,6 +771,7 @@ impl TermTab {
             up_seq: 0,
             blink_on: true,
             blink_task: None,
+            blink_visibility: None,
             hidden_since: None,
             park_task: None,
             waking: false,
@@ -943,6 +947,8 @@ impl TermTab {
     /// The tab is no longer on screen (another tab shows, or it closed): it stops counting as focused, so its bell
     /// shows on the tab again. Hidden, it gets no frame to notice by itself.
     pub fn hide(&mut self, cx: &mut Context<Self>) {
+        self.blink_visibility = None;
+        self.stop_blink();
         self.grid_view.update(cx, |g, _| g.hidden = true);
         self.close_colors(cx);
         self.find.update(cx, |b, cx| b.set_hidden(true, cx));
@@ -955,9 +961,6 @@ impl TermTab {
             p.update(cx, |p, _| p.hide());
         }
         self.asleep_hidden(cx);
-        // The blink stops where the tab is drawn, and it's not drawn now.
-        self.blink_task = None;
-        self.blink_on = true;
         if self.local.is_none() && self.hidden_since.is_none() {
             // off screen from now: after a while it lets go of its connection (park.rs)
             self.park_watch(cx);
@@ -1012,7 +1015,8 @@ impl TermTab {
             window.focus(&focus, cx);
         }
         self.unfocused();
-        self.blink_task = None;
+        self.blink_visibility = None;
+        self.stop_blink();
         self.show_changes(None, cx);
         if let Some(key) = self.chat(cx).map(|s| s.key.clone()) {
             v.update(cx, |v, cx| v.follow(&key, cx));
@@ -2810,8 +2814,12 @@ impl TermTab {
         true
     }
 
-    fn on_paste(&mut self, _: &TermPaste, _: &mut Window, cx: &mut Context<Self>) {
-        self.paste(cx);
+    fn on_paste(&mut self, _: &TermPaste, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus.is_focused(window) {
+            self.paste(cx);
+        } else {
+            cx.propagate();
+        }
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
@@ -3218,8 +3226,7 @@ impl TermTab {
     fn back_pill(&self, t: &Theme, back: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let lines = if back == 1 { "1 line up".to_string() } else { format!("{back} lines up") };
         div().absolute().right(px(18.)).bottom(px(12.)).child(
-            div()
-                .id("term-back")
+            ui::focusable(div().id("term-back"), t)
                 .role(gpui::Role::Button)
                 .aria_label("Back to latest output")
                 .h(px(28.))
@@ -3474,8 +3481,7 @@ impl TermTab {
         for (name, label) in to {
             let (hover, k) = (t.hover, key.clone());
             row = row.child(
-                div()
-                    .id(gpui::SharedString::from(format!("tcont-{name}")))
+                ui::focusable(div().id(gpui::SharedString::from(format!("tcont-{name}"))), t)
                     .role(gpui::Role::Button)
                     .aria_label(format!("Continue on {label}"))
                     .h(px(18.))
@@ -3502,10 +3508,10 @@ impl TermTab {
     fn colors_btn(&self, t: &Theme, pal: &colors::Palette, wide: bool, cx: &Context<Self>) -> impl IntoElement {
         let hover = t.hover;
         let name = colors::name_of(&colors::chosen(cx));
-        div()
-            .id("term-colors")
+        ui::focusable(div().id("term-colors"), t)
             .role(gpui::Role::Button)
             .aria_label("Terminal appearance")
+            .aria_expanded(self.colors_open)
             .flex_none()
             .h(px(24.))
             .px(px(8.))
@@ -3563,8 +3569,7 @@ impl TermTab {
         let row = |id: String, name: String, pal: colors::Palette, on: bool| {
             let pick = id.clone();
             let peek = id.clone();
-            div()
-                .id(gpui::SharedString::from(format!("scheme-{id}")))
+            ui::focusable(div().id(gpui::SharedString::from(format!("scheme-{id}"))), t)
                 .role(gpui::Role::RadioButton)
                 .aria_label(name.clone())
                 .aria_selected(on)
@@ -3732,8 +3737,7 @@ impl TermTab {
         let hover = t.hover;
         let sum = self.flags_sum.clone().filter(|_| wide).unwrap_or_else(|| "Flags".into());
         Some(
-            div()
-                .id("term-flags")
+            ui::focusable(div().id("term-flags"), t)
                 .role(gpui::Role::Button)
                 .aria_label("Change flags")
                 .flex_none()
@@ -3757,8 +3761,7 @@ impl TermTab {
 
     fn attach_btn(&self, t: &Theme, wide: bool, cx: &Context<Self>) -> AnyElement {
         let hover = t.hover;
-        div()
-            .id("term-attach")
+        ui::focusable(div().id("term-attach"), t)
             .role(gpui::Role::Button)
             .aria_label("Attach files")
             .flex_none()
@@ -3804,8 +3807,7 @@ impl TermTab {
                 }))
                 .when(!self.waking, |d| {
                     d.child(
-                        div()
-                            .id("term-reconnect-now")
+                        ui::focusable(div().id("term-reconnect-now"), t)
                             .role(gpui::Role::Button)
                             .aria_label("Reconnect now")
                             .flex_none()
@@ -3837,8 +3839,7 @@ impl TermTab {
         }
         let hover = t.hover;
         Some(
-            div()
-                .id("term-size-chip")
+            ui::focusable(div().id("term-size-chip"), t)
                 .role(gpui::Role::Button)
                 .aria_label("Fit terminal to this window")
                 .flex_none()
@@ -3987,6 +3988,20 @@ impl TermTab {
         self.local.is_some() || self.chat_home == self.app.read(cx).chat_home()
     }
 
+    pub(crate) fn add_reviewed_note(&self, key: &str, text: &str, cx: &mut Context<Self>) -> bool {
+        if !self.same_home(cx) || self.key.as_deref() != Some(key) {
+            return false;
+        }
+        let Some(page) = self.visible_page() else { return false };
+        page.update(cx, |p, cx| {
+            if p.chat() != key || !p.can_send(cx) || !p.typed().is_empty() {
+                return false;
+            }
+            p.add_text(text, cx);
+            true
+        })
+    }
+
     fn visible_page(&self) -> Option<Entity<ChatPage>> {
         self.page.clone().or_else(|| {
             let (key, chat) = self.view_choice.as_ref()?;
@@ -4085,8 +4100,9 @@ impl TermTab {
             let selected = show == *chat;
             let key = key.clone();
             ui::ghost(t, label, Some(label), None)
-                .role(gpui::Role::Button)
+                .role(gpui::Role::Tab)
                 .aria_label(label)
+                .aria_selected(selected)
                 .when(selected, |d| d.bg(t.hover).text_color(t.ink))
                 .on_click(cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {
                     if this.key.as_ref() != Some(&key) || selected {
@@ -4179,7 +4195,8 @@ impl Render for TermTab {
                 self.asleep_left(window, cx);
             }
             self.unfocused();
-            self.blink_task = None;
+            self.blink_visibility = None;
+            self.stop_blink();
             if self.focus.is_focused(window) {
                 page.update(cx, |p, cx| p.focus(window, cx));
             }
@@ -4468,6 +4485,8 @@ impl Render for TermTab {
         div()
             .id("term-tab")
             .key_context("Terminal")
+            .on_action(|_: &crate::view::FocusNext, window, cx| window.focus_next(cx))
+            .on_action(|_: &crate::view::FocusPrev, window, cx| window.focus_prev(cx))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .on_key_up(cx.listener(|this, ev: &gpui::KeyUpEvent, _, _| {
@@ -4481,7 +4500,9 @@ impl Render for TermTab {
             .on_action(cx.listener(|this, _: &gpui_base::input::Copy, _, cx| {
                 this.copy_selection(false, cx);
             }))
-            .on_action(cx.listener(|this, _: &gpui_base::input::Paste, _, cx| this.paste(cx)))
+            .on_action(cx.listener(|this, _: &gpui_base::input::Paste, window, cx| {
+                this.on_paste(&TermPaste, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &TermPageUp, _, cx| this.page(true, cx)))
             .on_action(cx.listener(|this, _: &TermRedraw, _, cx| this.redraw(cx)))
             .on_action(cx.listener(|this, _: &TermPageDown, _, cx| this.page(false, cx)))
@@ -4567,20 +4588,19 @@ pub(crate) fn step_size(up: Option<bool>, cx: &mut App) {
 /// The reconnecting bar's breathing amber dot.
 fn reconnect_dot(t: &Theme) -> AnyElement {
     use gpui::AnimationExt;
-    div()
-        .flex_none()
-        .size(px(8.))
-        .rounded_full()
-        .bg(t.cold)
-        .with_animation(
-            "term-reconnect-dot",
-            gpui::Animation::new(Duration::from_millis(1400))
-                .repeat()
-                .with_max_fps(crate::ui::PULSE_FPS)
-                .with_easing(gpui::pulsating_between(0.35, 1.0)),
-            |d, a| d.opacity(a),
-        )
-        .into_any_element()
+    let dot = div().flex_none().size(px(8.)).rounded_full().bg(t.cold);
+    if crate::acct_ui::reduce_motion() {
+        return dot.into_any_element();
+    }
+    dot.with_animation(
+        "term-reconnect-dot",
+        gpui::Animation::new(Duration::from_millis(1400))
+            .repeat()
+            .with_max_fps(crate::ui::PULSE_FPS)
+            .with_easing(gpui::pulsating_between(0.35, 1.0)),
+        |d, a| d.opacity(a),
+    )
+    .into_any_element()
 }
 
 /// One animated element (a breathing dot) as a view of its own. An animation asks its view for the next frame; as part
@@ -4689,11 +4709,29 @@ impl TermTab {
         draw
     }
 
+    fn stop_blink(&mut self) {
+        self.blink_task = None;
+        self.blink_on = true;
+    }
+
     /// Starts or stops the cursor's blink (530 ms, like most terminals). Only the focused tab blinks.
     fn run_blink(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !on {
-            self.blink_task = None;
-            self.blink_on = true;
+            self.blink_visibility = None;
+            self.stop_blink();
+            return;
+        }
+        if self.blink_visibility.is_none() {
+            self.blink_visibility = Some(cx.observe_window_visibility(window, |tab, visibility, _, cx| {
+                if visibility.is_visible() {
+                    cx.notify();
+                } else {
+                    tab.stop_blink();
+                }
+            }));
+        }
+        if !window.visibility().is_visible() {
+            self.stop_blink();
             return;
         }
         if self.blink_task.is_some() {
@@ -5415,6 +5453,22 @@ mod held_paste_tests {
     }
 
     #[gpui::test]
+    fn reviewed_note_requires_the_same_empty_chat_and_never_types_into_terminal(cx: &mut TestAppContext) {
+        let (tab, rx) = attached_chat(cx);
+        tab.update(cx, |t, cx| {
+            let key = t.key.clone().unwrap();
+            assert!(!t.add_reviewed_note(&key, "reference", cx));
+            t.view_choice = Some((key.clone(), true));
+            t.sync_conversation(cx);
+            assert!(!t.add_reviewed_note("other:2", "wrong", cx));
+            assert!(t.add_reviewed_note(&key, "reference", cx));
+            assert!(!t.add_reviewed_note(&key, "second", cx));
+            assert_eq!(t.visible_page().unwrap().read(cx).typed(), "reference");
+        });
+        assert!(sent(&rx).is_empty());
+    }
+
+    #[gpui::test]
     fn an_upload_finishes_in_the_visible_box_or_keeps_its_path(cx: &mut TestAppContext) {
         let (tab, rx) = attached_chat(cx);
         tab.update(cx, |t, cx| {
@@ -5589,6 +5643,26 @@ mod held_paste_tests {
         assert!(cx.debug_bounds("changes-view").is_none());
         let put = sent(&rx);
         assert!(put.contains("Push the branch fix to GitHub.") && !put.contains(['\r', '\n']), "{put:?}");
+    }
+
+    #[cfg(not(feature = "shots"))]
+    #[gpui::test]
+    fn paste_requires_the_grid_focus(cx: &mut TestAppContext) {
+        let (tab, rx) = attached_chat(cx);
+        let shown = tab.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| Shown(shown));
+        cx.run_until_parked();
+        tab.update_in(cx, |t, window, cx| {
+            let button = cx.focus_handle();
+            button.focus(window, cx);
+            cx.write_to_clipboard(ClipboardItem::new_string("private draft".into()));
+            sent(&rx);
+            t.on_paste(&TermPaste, window, cx);
+            assert_eq!(sent(&rx), "");
+            t.focus.focus(window, cx);
+            t.on_paste(&TermPaste, window, cx);
+            assert_eq!(sent(&rx), "private draft");
+        });
     }
 
     /// Walks every button there is on and over the terminal, so a new one is in here by itself.
@@ -6174,10 +6248,18 @@ mod held_paste_tests {
         for _ in 0..200 {
             let (tab, rx) = attached(cx);
             let weak = tab.downgrade();
-            tab.update(cx, |t, cx| t.closed(cx));
+            let grid = tab.update(cx, |t, cx| {
+                t.blink_on = false;
+                t.hide(cx);
+                assert!(t.blink_on && t.blink_task.is_none() && t.blink_visibility.is_none());
+                t.closed(cx);
+                t.grid_view.downgrade()
+            });
             drop(tab);
+            cx.update(|_| {}); // what the tab held is let go at the end of an update
             cx.run_until_parked();
             assert!(weak.upgrade().is_none());
+            assert!(grid.upgrade().is_none());
             assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).last(), Some(ToHub::Close));
         }
     }

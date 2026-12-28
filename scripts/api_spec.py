@@ -601,7 +601,7 @@ def operations(routes, responses):
                'changes/<id>/<sid>/file': dict(path='str', old='str', scope='str'),
                'library/sources': dict(machine='str'),
                'transcript/<id>/<sid>': dict(before='int', after='int', find='str', at='int'),
-               'project_notes': dict(machine='str', sid='str', compare='int'), 'projects/status': dict(project='str'),
+               'project_notes': dict(machine='str', sid='str', compare='int', include_local='int'), 'projects/status': dict(project='str'),
                'files/<id>': dict(folder='str', name='str'), 'folders/<id>': dict(parent='str'),
                'sessions': dict(all='int', changes='int'), 'chats': dict(q='str', exclude='str'),
                'usage': dict(account='str'), 'budget': dict(account='str')}

@@ -78,3 +78,11 @@ gets about 6,000 characters this way and a Codex chat about 30,000.
 After sharing a Markdown file, append `<!-- switchboard:local -->` to the exact shared text on the receiving computer. Put its own instructions after that marker. Leave everything before it unchanged. Preview the next share before applying it.
 
 Switchboard keeps that section when updating the shared text. It refuses to use a marked file as the source for other computers. The home server still reads the file for comparison and backup. The agent using it can send it to its provider. Keep secrets out of the file.
+
+## Review project notes yourself
+
+Open **Project notes** on desktop or **Compare project notes** on iPhone. You can review notes from just one computer. If two agents have different versions of the same file, compare them before choosing one for the project. Switchboard leaves the original files alone.
+
+The home computer keeps the copies you save. Saving a note does not change the agent’s instructions. Choose whether a copy is available across projects, in this project, or only in this project on the computer it came from. Removing all saved notes from a computer removes its saved copies across projects.
+
+To quote a saved note, open the matching chat with an empty message box and choose **Add to empty draft**. Review the text before sending. Sending shares it with the chat’s agent.

@@ -54,6 +54,7 @@ def shift(v, key=None):
 
 D = shift(D)
 NOW0 = time.time()
+SOAK = os.environ.get('LAB_SOAK') == '1'
 
 
 def started(s):
@@ -326,6 +327,8 @@ def agent(machine, req):
     with LOCK:
         if verb == 'list':
             if flag(f'empty-{machine}'):
+                if SOAK:
+                    (CTRL / 'saw-empty').touch()
                 return {'ok': True, 'machine': machine, 'sessions': [], 'replaced': [], 'limits': st['limits'], 'root': st['root']}
             now = time.time()
             out = []
@@ -341,7 +344,11 @@ def agent(machine, req):
             return {'ok': True, 'machine': machine, 'sessions': out, 'replaced': st['replaced'], 'limits': st['limits'],
                     'root': st['root'], 'launcher': st['launcher'], 'mem': MEM.get(machine),
                     'features': [] if flag('old-agent') else ['flags', 'ping', 'cleanup', 'browse', 'rename', 'summary', 'files',
-                                                                 'upload', 'busy', 'relaunch']}
+                                                                 'upload', 'busy', 'relaunch'] + (['transcript'] if SOAK else [])}
+        if SOAK and verb == 'transcript':
+            if not find(machine, lambda s: s['sid'] == req.get('sid')):
+                return {'ok': False, 'error': 'Unknown test chat'}
+            return {'ok': True, 'messages': [{'role': 'assistant', 'text': 'Test reply. ' * 1024}]}
         if verb == 'caps':
             c = json.loads(json.dumps(CAPS[machine]))
             if machine == 'laptop' and flag('iphone'):
@@ -490,14 +497,21 @@ def rpc_log(target, req):
 
 
 def transport(target, req, timeout):
-    rpc_log(target, req)
+    if not SOAK:
+        rpc_log(target, req)
     if target.startswith('node:'):  # a machine paired through the real hub (LAB_HUB=1)
         return srv.nodes_mod.transport(target, req, timeout)
     name = TARGETS.get(target)
     if name is None:  # a machine added in Settings over ssh: the lab has no such host
         time.sleep(0.3)
         raise OSError(f'ssh: Could not resolve hostname {target.split("@")[-1]}: Name or service not known')
+    if SOAK and flag(f'sleep-{name}'):
+        (CTRL / 'saw-sleep').touch()
+        time.sleep(1)
+        raise OSError('Test computer asleep')
     if flag(f'off-{name}'):
+        if SOAK:
+            (CTRL / 'saw-drop').touch()
         time.sleep(0.3)
         raise OSError('ssh: connect to host port 22: Operation timed out')
     time.sleep(0.15)

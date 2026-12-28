@@ -84,10 +84,10 @@ impl BoardView {
                 let bad = t.bad;
                 let start = self.stop_armed.as_ref().map(|a| a.at).unwrap_or(0.);
                 let frac0 = (1. - gone / ARM_SECS).clamp(0., 1.) as f32;
-                div()
-                    .id(el)
+                let calm = crate::acct_ui::reduce_motion();
+                let button = ui::focusable(div().id(el), &t)
                     .role(gpui::Role::Button)
-                    .aria_label("Confirm stop")
+                    .aria_label(format!("Confirm stop, {left} seconds remaining"))
                     .flex_none()
                     .relative()
                     .h(px(28.))
@@ -99,7 +99,7 @@ impl BoardView {
                     .rounded(px(ui::R_CTRL))
                     .overflow_hidden()
                     .bg(bad)
-                    .text_size(px(12.5))
+                    .text_size(ui::font(12.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(gpui::white())
                     .cursor_pointer()
@@ -117,11 +117,11 @@ impl BoardView {
                             .justify_center()
                             .rounded_full()
                             .bg(gpui::white().alpha(0.22))
-                            .text_size(px(11.5))
+                            .text_size(ui::font(11.5))
                             .font_weight(FontWeight::BOLD)
                             .child(left.to_string()),
                     )
-                    .child(
+                    .children((!calm).then(|| {
                         div()
                             .absolute()
                             .left_0()
@@ -133,8 +133,8 @@ impl BoardView {
                                 SharedString::from(format!("drain-{start}")),
                                 Animation::new(Duration::from_millis(((ARM_SECS - gone) * 1000.) as u64)),
                                 move |d, k| d.w(relative(frac0 * (1. - k))),
-                            ),
-                    )
+                            )
+                    }))
                     .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
                         cx.stop_propagation();
                         // Too soon after the first click (a double-click), or just timed out: nothing stops.
@@ -145,7 +145,11 @@ impl BoardView {
                         this.stop_armed = None;
                         go(this, cx);
                         cx.notify();
-                    }))
+                    }));
+                if calm {
+                    return button.into_any_element();
+                }
+                button
                     .with_animation(
                         SharedString::from(format!("morph-{start}")),
                         Animation::new(ui::FADE),
@@ -155,7 +159,7 @@ impl BoardView {
             }
             None => ui::line_btn(&t, el, 28.)
                 .px(px(11.))
-                .text_size(px(12.5))
+                .text_size(ui::font(12.5))
                 .child(ui::icon("stop", 13., t.dim))
                 .child(label.to_string())
                 .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {

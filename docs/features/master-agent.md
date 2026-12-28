@@ -54,7 +54,7 @@ are not isolated from one another's files. Nested delegation through this tool i
   Each worker gets a branch under `sb/<job>/<worker>` and a folder under
   `.switchboard-worktrees/<job>/<worker>` inside the shared folder.
 - Poll `list` for workers and events. Ignore event sequence numbers already seen.
-  Use `read` to check a report. Workers stay on the job page. A waiting worker can appear on the board if the master stops.
+  Use `read` to check a report. Workers stay on the job page. If the master stops, open the job to see unanswered questions.
   Use `escalate` for a question that needs attention. Answer directly in the
   worker chat. Use `message` with a stable `call_id` for an idle worker, including
   one that ended its report with a question. Live prompts need a person.
@@ -130,8 +130,10 @@ Changes, extra files and ignored files keep the folder in place.
 
 ## If the master stops answering
 
-A worker with an unanswered question can appear separately on the board when the master dies
-or a stop is incomplete. Open the question there. The job keeps its saved tasks and folders.
+Workers stay under the job on the board. The master gets the first chance to answer.
+If it stops, the job is paused or a limit or an unclear send holds the question back, open
+the job to see it, then open the worker chat to answer. A reviewer asking for permission can
+still appear separately. The job keeps its saved tasks and folders.
 Replacement requires an explicit request after the old master is confirmed stopped. Check the
 job before requesting a replacement.
 
@@ -139,16 +141,27 @@ job before requesting a replacement.
 
 There is no default worker, token or time cap. Worker placement skips the home
 computer unless `allow_home` is true or its entry in `machines` is positive.
+Final review runs on the computer with the integration branch, even when it is
+the home computer. Computer caps and free space requirements still apply.
 Set `max_workers`, `machines`, `total_workers` or `batch_size` to restrict new
 starts, including replacements. Set `min_free_mem_mb` and `min_free_disk_mb`
 to check available space before starting. Changing these limits leaves existing
 workers running. These settings apply only to the job's workers.
 
-The server refuses `time_s` and `usage_tokens` at creation and on edits.
-It cannot enforce those budgets. Usage is partial. Weekly weighted figures
-and raw tokens are separate. Totals include review chats and previous masters when their
-readings are available. A missing reading makes the corresponding total unknown. Estimates
-describe likely work and cannot cap provider charges or elapsed time.
+On desktop and iPhone, choose limits before you estimate the job. The estimate
+shows which computers have room. If a disk reading is missing, try the estimate
+again after the next refresh. Leave a field blank to set no limit.
+
+`time_s` counts seconds from job creation, including pauses. `usage_tokens`
+counts reported tokens across the master, previous masters, workers and reviews.
+When either limit is reached, running chats can finish. New starts, follow-ups,
+reviews and retries wait. You can remove a limit on the job page.
+
+Open the job to see each worker's count. A queued worker hasn't used any tokens.
+If a chat has started and its count is missing, the total is unknown. With a
+token limit, new work waits until the missing counts arrive. Older helpers may
+never send them. Reports can lag, and a running chat can go over the limit.
+Weekly weighted usage is a separate estimate.
 
 ## HTTP API for apps
 

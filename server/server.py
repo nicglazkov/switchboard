@@ -1055,7 +1055,7 @@ class App:
         by = body.get('by', 'you' if origin in features_mod.APP_ORIGINS else 'claude')
         if by not in features_mod.STARTED_BY:
             raise HttpError(400, 'by is "you" or "claude"')
-        when = self.feat.later.parse(body.get('when'), name, req.get('account'))
+        when = self.feat.later.parse(body.get('when'), name, req.get('account') or 'codex-default')
         if auto:
             if not when and not self.feat.auto.candidates(account=req.get('account'), agent='codex')[0]:
                 raise HttpError(400, self.feat.auto.none_reason('codex'))
@@ -1879,6 +1879,8 @@ class App:
         everything else itself, and its waiting process checks it again; nothing about the request is kept here. A question
         that the server asked for a chat (subchats.py) is answered here and never reaches the chat."""
         if self.feat.subs.asked(body.get('id')):
+            if 'review' in body:
+                raise HttpError(409, 'Review this question separately.')
             self._by_person('chat' if self._non_person_sender(body, origin, ua) else origin)
             return self.feat.subs.answer(body)
         name, sid = self._answerable(body)
@@ -1892,14 +1894,13 @@ class App:
                     or not isinstance(body.get('review'), str) or not body['review']
                     or body.get('answers') is not None or body.get('message') is not None):
                 raise HttpError(409, 'Review the question in the app.')
-            if hasattr(self, 'fleet') and isinstance(getattr(self.fleet, 'state', None), dict):
-                with self.fleet.lock:
-                    sessions = list((self.fleet.state.get(name) or {}).get('sessions') or [])
-                if not any(s.get('sid') == sid and any(isinstance(a, dict) and a.get('id') == body['id']
-                                                       and a.get('review') == body['review']
-                                                       for a in (s.get('asks') or []))
-                           for s in sessions):
-                    raise HttpError(409, 'Review the question in the app.')
+            with self.fleet.lock:
+                machine = self.fleet.state.get(name) or {}
+                sessions = [s for s in machine.get('sessions') or [] if s.get('sid') == sid]
+                ask = fleet_mod.reviewable(sessions[0]) if len(sessions) == 1 else None
+                if (not machine.get('online') or not ask or ask['id'] != body['id']
+                        or ask['review'] != body['review']):
+                    raise HttpError(409, 'The question changed. Review it again.')
             req['review'] = body['review']
         try:
             result = self._call(name, req)

@@ -158,12 +158,16 @@ class AgentDurableTest(RpcBase):
     def test_sweep_takes_only_old_temp_files(self):
         st = self.sb.paths()['state']
         old, new, real = st / 'a.json.1.2.tmp', st / 'b.json.3.4.tmp', st / 'a.json'
+        personal = st / 'mine.tmp'
+        personal.write_text('mine')
+        os.utime(personal, (NOW - 7200,) * 2)
         for f in (old, new, real):
             f.write_text('x')
         for f in (old, real):
             os.utime(f, (NOW - 7200,) * 2)
         os.utime(new, (NOW - 60,) * 2)
         self.assertEqual(self.sb.sweep_tmp(NOW), 1)
+        self.assertTrue(personal.exists())
         self.assertEqual((old.exists(), new.exists(), real.exists()), (False, True, True))
 
 

@@ -40,7 +40,12 @@ mod switcher;
 use sheetmore::{INDENT, LABEL_W, More};
 pub use sheetquick::ASK as QUICK_ASK;
 
-type TrustTarget = (String, String, String, bool, &'static str);
+type ResetReview = (&'static str, String, f64);
+type TrustTarget = (String, String, String, bool, &'static str, Option<ResetReview>);
+
+fn reset_matches(shown: &Option<ResetReview>, timing: &str, account: &str, at: f64) -> bool {
+    matches!(shown, Some((window, id, time)) if *window == timing && id == account && *time == at)
+}
 
 /// The first message box: its line height (13.5 px text at 1.5), padding, the rows it starts with, and the length at
 /// which it shows how much is in it.
@@ -226,6 +231,7 @@ pub struct NewSheet {
     failed: HashSet<String>,
     sending: bool,
     timing: &'static str,
+    shown_reset: Option<ResetReview>,
     at_time: Entity<InputState>,
     /// Open the new chat's terminal once it is running (on unless turned off here).
     open_term: bool,
@@ -392,6 +398,7 @@ impl NewSheet {
             failed: HashSet::new(),
             sending: false,
             timing: "now",
+            shown_reset: None,
             at_time: cx.new(|cx| InputState::new(window, cx).placeholder("YYYY-MM-DD HH:MM")),
             open_term: true,
             error: None,
@@ -546,15 +553,6 @@ impl NewSheet {
 
     pub fn focus_message(&self, window: &mut Window, cx: &mut App) {
         self.msg.update(cx, |m, cx| m.focus(window, cx));
-    }
-
-    fn swap_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.msg.focus_handle(cx).is_focused(window) {
-            self.newf.update(cx, |n, cx| n.focus(window, cx));
-        } else {
-            self.msg.update(cx, |m, cx| m.focus(window, cx));
-        }
-        cx.notify();
     }
 
     pub fn set_mode(&mut self, mode: &'static str, cx: &mut Context<Self>) {
@@ -892,13 +890,13 @@ impl NewSheet {
         let mut rows = div().flex().flex_col().gap(px(1.));
         let recent = self.recent.iter().filter(|f| f.recent.is_some_and(|r| r > 0.0) && !f.folder.is_empty()).take(5);
         let mut any = false;
-        for (i, f) in recent.enumerate() {
+        for f in recent {
             any = true;
             let on = self.folder == f.folder;
             let pick = f.folder.clone();
             let parent = places::parent(&f.folder).map(|p| places::shown(&p, &claude)).unwrap_or_default();
             rows = rows.child(
-                ui::focusable_flat(div().id(SharedString::from(format!("nw-rec-{i}"))), t)
+                ui::focusable_flat(div().id(SharedString::from(format!("nw-rec-{}:{pick}", self.machine))), t)
                     .role(gpui::Role::RadioButton)
                     .aria_label(format!("Recent folder {}", f.folder))
                     .aria_selected(on)
@@ -911,13 +909,13 @@ impl NewSheet {
                     .when(on, |d| d.bg(sel))
                     .when(!on, |d| d.cursor_pointer().hover(move |s| s.bg(hover)))
                     .child(ui::icon("folder", 14., t.accent))
-                    .child(ui::line(places::name_of(&f.folder, &claude)).text_size(px(13.)).text_color(t.ink))
-                    .child(ui::line(parent).flex_1().min_w_0().text_size(px(11.5)).text_color(t.faint))
+                    .child(ui::line(places::name_of(&f.folder, &claude)).text_size(ui::font(13.)).text_color(t.ink))
+                    .child(ui::line(parent).flex_1().min_w_0().text_size(ui::font(11.5)).text_color(t.faint))
                     .when_some(f.recent.filter(|r| *r > 0.0), |d, r| {
                         d.child(
                             div()
                                 .flex_none()
-                                .text_size(px(11.))
+                                .text_size(ui::font(11.))
                                 .text_color(t.faint)
                                 .child(fmt::sago(r, AppState::now())),
                         )
@@ -966,9 +964,12 @@ impl NewSheet {
                             .flex_col()
                             .gap(px(3.))
                             .child(
-                                ui::line(name).text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink),
+                                ui::line(name)
+                                    .text_size(ui::font(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.ink),
                             )
-                            .child(ui::wrap(path).font_family(NUM).text_size(px(11.)).text_color(t.dim)),
+                            .child(ui::wrap(path).font_family(NUM).text_size(ui::font(11.)).text_color(t.dim)),
                     ),
             )
             .child(
@@ -984,7 +985,7 @@ impl NewSheet {
                     .child(
                         ui::line_btn(t, "nw-choose", 30.)
                             .px(px(12.))
-                            .text_size(px(12.5))
+                            .text_size(ui::font(12.5))
                             .child(ui::icon("folder", 13., t.dim))
                             .child("Choose\u{2026}")
                             .on_click(
@@ -1014,7 +1015,7 @@ impl NewSheet {
                         d.child(
                             ui::wrap("Folders your chats use show here. Choose\u{2026} browses the whole computer.")
                                 .px(px(8.))
-                                .text_size(px(12.))
+                                .text_size(ui::font(12.))
                                 .text_color(t.faint),
                         )
                     }),
@@ -1208,6 +1209,16 @@ impl NewSheet {
         }
     }
 
+    fn reset_choice(&self, cx: &App) -> Option<(sb_core::accounts::Account, f64)> {
+        if self.is_auto() || self.agy_on(cx) {
+            return None;
+        }
+        let account = self.shown_account(&self.all_accounts(cx), cx)?;
+        let now = self.app.read(cx).snap.server_now.unwrap_or_else(|| chrono::Local::now().timestamp() as f64);
+        let at = crate::usage::reset_start(&account, self.timing, now)?;
+        Some((account, at))
+    }
+
     fn label(&self, cx: &App) -> String {
         if self.is_auto() {
             return sb_core::jobs::AUTO.to_string();
@@ -1328,7 +1339,7 @@ impl NewSheet {
     fn trust_target(&self, cx: &App) -> Option<TrustTarget> {
         let (folder, create) = self.target(cx)?;
         let agent = self.selected_agent(cx).key();
-        Some((self.app.read(cx).chat_home(), self.machine.clone(), folder, create, agent))
+        Some((self.app.read(cx).chat_home(), self.machine.clone(), folder, create, agent, self.shown_reset.clone()))
     }
 
     pub fn answer_trust(&mut self, yes: bool, cx: &mut Context<Self>) {
@@ -1365,7 +1376,7 @@ impl NewSheet {
             cx.notify();
             return;
         }
-        let req = match &codex {
+        let mut req = match &codex {
             _ if agy => self.agy_request(
                 self.agy.unwrap_or(sb_core::accounts::Agent::Antigravity),
                 folder,
@@ -1423,11 +1434,25 @@ impl NewSheet {
                 cx.notify();
                 return;
             }
-            let Some(when) = queue_rule(self.timing, self.at_time.read(cx).value().trim()) else {
+            let Some(mut when) = queue_rule(self.timing, self.at_time.read(cx).value().trim()) else {
                 self.error = Some("Enter a local time within the next year as YYYY-MM-DD HH:MM.".into());
                 cx.notify();
                 return;
             };
+            if matches!(self.timing, "five" | "week") {
+                let Some((account, at)) = self.reset_choice(cx) else {
+                    self.error = Some("Choose a computer and check the account’s reset time.".into());
+                    cx.notify();
+                    return;
+                };
+                if !reset_matches(&self.shown_reset, self.timing, &account.id, at) {
+                    self.error = Some("The account or reset time changed. Check both before scheduling.".into());
+                    cx.notify();
+                    return;
+                }
+                req.account = Some(account.id);
+                when["at"] = serde_json::json!(at);
+            }
             self.keep_draft(cx);
             let draft = self.draft_path.as_ref().map(|p| self.draft_saved.tracked(p));
             self.sending = true;
@@ -1628,7 +1653,7 @@ impl NewSheet {
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
             .active(|d| d.opacity(0.8))
-            .text_size(px(12.5))
+            .text_size(ui::font(12.5))
             .text_color(if on { t.ink } else { t.dim })
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.open_term = !this.open_term;
@@ -1721,7 +1746,7 @@ impl NewSheet {
             row = row.child(
                 ui::line(format!("{what} {} ready on {on}", if n == 1 { "is" } else { "are" }))
                     .flex_1()
-                    .text_size(px(12.5))
+                    .text_size(ui::font(12.5))
                     .text_color(t.dim),
             );
         }
@@ -1768,8 +1793,9 @@ impl NewSheet {
             );
         }
         if locked_any {
-            row = row
-                .child(div().text_size(px(12.)).text_color(t.faint).child("Locked tools stay on for every new chat."));
+            row = row.child(
+                div().text_size(ui::font(12.)).text_color(t.faint).child("Locked tools stay on for every new chat."),
+            );
         }
         Some(row.into_any_element())
     }
@@ -1806,7 +1832,7 @@ impl NewSheet {
                 .border_color(if on { accent.alpha(0.6) } else { t.line })
                 .when(on, |d| d.bg(accent.alpha(if t.dark { 0.16 } else { 0.08 })).text_color(t.ink))
                 .when(!on, |d| d.text_color(t.ink2).hover(move |s| s.bg(hover)))
-                .text_size(px(12.))
+                .text_size(ui::font(12.))
                 .child(label)
         };
         // Every saved setup shows (the server keeps up to 12): the row wraps onto more lines.
@@ -1823,14 +1849,14 @@ impl NewSheet {
                         .rounded(px(ui::R_CTRL))
                         .border_1()
                         .border_color(if focused { t.accent } else { t.line })
-                        .text_size(px(12.5))
+                        .text_size(ui::font(12.5))
                         .text_color(t.ink)
                         .child(gpui_base::Input::new(&self.preset)),
                 )
                 .child(
                     ui::primary_btn(t, "nw-ps-save", 28.)
                         .px(px(10.))
-                        .text_size(px(12.5))
+                        .text_size(ui::font(12.5))
                         .child("Save")
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_preset(cx))),
                 )
@@ -1838,7 +1864,7 @@ impl NewSheet {
                     ui::ghost(t, "nw-ps-cancel", None, None)
                         .h(px(28.))
                         .px(px(8.))
-                        .text_size(px(12.5))
+                        .text_size(ui::font(12.5))
                         .child("Cancel")
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.naming = false;
@@ -1880,7 +1906,7 @@ impl NewSheet {
                 ui::ghost(t, "nw-ps-new", None, None)
                     .h(px(26.))
                     .px(px(8.))
-                    .text_size(px(12.))
+                    .text_size(ui::font(12.))
                     .child(ui::icon("plus", 12., t.dim))
                     .child("Save setup")
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -1934,7 +1960,7 @@ impl NewSheet {
                     .justify_between()
                     .child(ui::lbl("First message", t.label))
                     .when_some(count, |d, c| {
-                        d.child(div().font_family(NUM).text_size(px(11.)).text_color(t.faint).child(c))
+                        d.child(div().font_family(NUM).text_size(ui::font(11.)).text_color(t.faint).child(c))
                     }),
             )
             .child(
@@ -1948,7 +1974,7 @@ impl NewSheet {
                     .border_color(if focused { t.accent } else { t.line })
                     .when(focused, |d| d.shadow(vec![Theme::ring(t.accent)]))
                     .bg(well)
-                    .text_size(px(13.5))
+                    .text_size(ui::font(13.5))
                     .line_height(relative(1.5))
                     .text_color(t.ink)
                     .child(gpui_base::Textarea::new(&self.msg))
@@ -2033,7 +2059,7 @@ impl NewSheet {
             .flex()
             .flex_col()
             .gap(px(5.))
-            .text_size(px(12.))
+            .text_size(ui::font(12.))
             .text_color(t.dim)
             .child(ui::wrap(format!("Selected: {label}")))
             .child(
@@ -2125,7 +2151,7 @@ impl NewSheet {
             .flex_wrap()
             .items_center()
             .gap(px(8.))
-            .text_size(px(12.))
+            .text_size(ui::font(12.))
             .text_color(t.dim)
             .child(ui::icon("globe", 13., t.faint));
         if !text.is_empty() {
@@ -2196,7 +2222,7 @@ impl NewSheet {
     /// flags, and the command the machine runs.
     fn options(&self, t: &Theme, other_focused: bool, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let label = |text: &str| {
-            div().flex_none().w(px(LABEL_W)).text_size(px(12.)).text_color(t.label).child(text.to_string())
+            div().flex_none().w(px(LABEL_W)).text_size(ui::font(12.)).text_color(t.label).child(text.to_string())
         };
         let locked = flags::effort_locked(self.mode);
         // Five choices each: dropdowns (two to four short choices are segmented buttons).
@@ -2266,7 +2292,7 @@ impl NewSheet {
             })
             .bg(well)
             .font_family(NUM)
-            .text_size(px(12.))
+            .text_size(ui::font(12.))
             .text_color(t.ink)
             .child(gpui_base::Input::new(&self.other));
         let cmd = flags::cmd_text(&self.opt, if self.locked() { ULTRA_MODEL } else { &self.model }, self.mode);
@@ -2297,7 +2323,7 @@ impl NewSheet {
             }))
             .child(div().flex().items_center().gap(px(10.)).child(label("Permissions")).child(perms))
             .child(div().flex().items_center().gap(px(10.)).child(label("Effort")).child(efforts).when(locked, |d| {
-                d.child(div().text_size(px(12.)).text_color(t.faint).child(if self.mode == "max" {
+                d.child(div().text_size(ui::font(12.)).text_color(t.faint).child(if self.mode == "max" {
                     "Max sets it."
                 } else {
                     "UltraCode sets it."
@@ -2306,7 +2332,7 @@ impl NewSheet {
             .child(div().flex().items_center().gap(px(10.)).child(label("Folders")).child(dirs))
             .child(self.more_section(t, window, cx))
             .child(div().flex().items_center().gap(px(10.)).child(label("Other flags")).child(other))
-            .when_some(err, |d, e| d.child(div().pl(px(INDENT)).text_size(px(12.)).text_color(t.bad).child(e)))
+            .when_some(err, |d, e| d.child(div().pl(px(INDENT)).text_size(ui::font(12.)).text_color(t.bad).child(e)))
             .child(
                 div()
                     .flex()
@@ -2314,7 +2340,7 @@ impl NewSheet {
                     .gap(px(8.))
                     .pl(px(INDENT))
                     .font_family(NUM)
-                    .text_size(px(11.5))
+                    .text_size(ui::font(11.5))
                     .text_color(t.faint)
                     .child(ui::icon("term", 12., t.faint))
                     .child(ui::wrap(cmd).flex_1()),
@@ -2337,7 +2363,7 @@ impl NewSheet {
                     .gap(px(4.))
                     .rounded(px(ui::R_CTRL))
                     .bg(t.chip_bg)
-                    .text_size(px(12.))
+                    .text_size(ui::font(12.))
                     .text_color(t.chip_ink)
                     .child(ui::icon("folder", 12., t.dim))
                     .child(fmt::last_seg(d))
@@ -2354,7 +2380,7 @@ impl NewSheet {
                 ui::ghost(t, "nw-dirs", None, None)
                     .h(px(26.))
                     .px(px(8.))
-                    .text_size(px(12.))
+                    .text_size(ui::font(12.))
                     .when(self.adding, |d| d.bg(t.sel))
                     .child(ui::icon("plus", 12., t.dim))
                     .child(if self.opt.dirs.is_empty() { "Add a folder" } else { "Add" })
@@ -2367,8 +2393,9 @@ impl NewSheet {
                     })),
             );
         } else if self.opt.dirs.is_empty() {
-            dirs = dirs
-                .child(div().text_size(px(12.)).text_color(t.faint).child("Choose a computer before adding folders."));
+            dirs = dirs.child(
+                div().text_size(ui::font(12.)).text_color(t.faint).child("Choose a computer before adding folders."),
+            );
         }
         dirs
     }
@@ -2420,7 +2447,7 @@ impl NewSheet {
                 .gap(px(10.))
                 .rounded(px(ui::R_CTRL))
                 .cursor_pointer()
-                .text_size(px(13.))
+                .text_size(ui::font(13.))
                 .text_color(if on { t.ink } else { t.ink2 })
                 .when(on, |d| d.bg(t.sel))
                 .when(!on, |d| d.hover(move |s| s.bg(hover)))
@@ -2430,7 +2457,7 @@ impl NewSheet {
                         div()
                             .flex_none()
                             .font_family(NUM)
-                            .text_size(px(11.5))
+                            .text_size(ui::font(11.5))
                             .text_color(t.faint)
                             .child(fmt::sago(r, AppState::now())),
                     )
@@ -2481,16 +2508,18 @@ impl NewSheet {
                     .flex_col()
                     .gap(px(2.))
                     .child(div().text_color(t.ink2).child(ui::runs_text(&runs, t.ink)))
-                    .children(others.iter().map(|line| ui::wrap(line.clone()).text_color(t.dim).text_size(px(12.))))
+                    .children(
+                        others.iter().map(|line| ui::wrap(line.clone()).text_color(t.dim).text_size(ui::font(12.))),
+                    )
                     .child(if self.selected_agent(cx) != sb_core::accounts::Agent::Claude {
-                        div().text_size(px(12.)).text_color(t.dim).child("Auto uses rules for this agent.")
+                        div().text_size(ui::font(12.)).text_color(t.dim).child("Auto uses rules for this agent.")
                     } else if self.rules_pick() {
                         div()
                             .flex()
                             .flex_col()
                             .items_start()
                             .gap(px(2.))
-                            .text_size(px(11.5))
+                            .text_size(ui::font(11.5))
                             .text_color(t.faint)
                             .child(ui::wrap(rules_note()))
                             .child(ui::link(t, "nw-ai-auto", "Open Settings").on_click(cx.listener(
@@ -2499,7 +2528,7 @@ impl NewSheet {
                                 },
                             )))
                     } else {
-                        div().text_size(px(11.5)).text_color(t.faint).child(if *typed {
+                        div().text_size(ui::font(11.5)).text_color(t.faint).child(if *typed {
                             "Auto checks again when you start. Project rules take priority."
                         } else {
                             "Type the first message and the pick follows it."
@@ -2512,7 +2541,7 @@ impl NewSheet {
             .flex()
             .items_start()
             .gap(px(7.))
-            .text_size(px(12.))
+            .text_size(ui::font(12.))
             .line_height(relative(1.4))
             .child(div().flex_none().pt(px(2.)).child(ui::icon("auto", 13., t.accent)))
             .child(body)
@@ -2540,7 +2569,7 @@ impl NewSheet {
                     .bg(t.accent.alpha(if t.dark { 0.16 } else { 0.10 }))
                     .child(ui::icon("auto", 17., t.accent)),
             )
-            .child(div().text_size(px(12.5)).line_height(relative(1.5)).text_color(t.ink2).child(ui::runs_text(
+            .child(div().text_size(ui::font(12.5)).line_height(relative(1.5)).text_color(t.ink2).child(ui::runs_text(
                 &[
                     TextRun { text: "Picked with the computer.".into(), bold: true },
                     TextRun {
@@ -2558,7 +2587,7 @@ impl NewSheet {
             div()
                 .ml(px(26. + depth as f32 * 16.))
                 .my(px(6.))
-                .text_size(px(12.5))
+                .text_size(ui::font(12.5))
                 .text_color(t.faint)
                 .child(text.to_string())
                 .into_any_element()
@@ -2626,7 +2655,7 @@ impl NewSheet {
                     .flex()
                     .flex_wrap()
                     .gap_x(px(4.))
-                    .text_size(px(12.))
+                    .text_size(ui::font(12.))
                     .text_color(t.faint)
                     .child("Anywhere in home is off here.")
                     .child(Self::link(t, "nw-roam", "Settings").on_click(
@@ -2661,7 +2690,7 @@ impl NewSheet {
                     .flex()
                     .items_center()
                     .rounded(px(ui::R_ITEM))
-                    .text_size(px(12.))
+                    .text_size(ui::font(12.))
                     .text_color(if i == last { t.ink } else { t.dim })
                     .when(i == last, |d| d.font_weight(FontWeight::SEMIBOLD))
                     .when(i != last, |d| {
@@ -2679,20 +2708,25 @@ impl NewSheet {
             .child(
                 div().px(px(4.)).pb(px(6.)).child(
                     Self::link(t, "nw-br-back", "Back to the Claude folder")
-                        .text_size(px(12.))
+                        .text_size(ui::font(12.))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.stop_browsing(cx))),
                 ),
             )
             .child(bar);
         let note = |text: String| {
-            ui::wrap(text).px(px(10.)).py(px(8.)).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.faint)
+            ui::wrap(text)
+                .px(px(10.))
+                .py(px(8.))
+                .text_size(ui::font(12.5))
+                .line_height(relative(1.45))
+                .text_color(t.faint)
         };
         if let Some(c) = n.closed() {
             let opened = n.privacy_opened.as_deref() == Some(n.folder.as_str());
             let w = crate::files::closed_words(&c, &n.name(), &n.machine_label(cx), opened);
             let m = self.machine.clone();
             let btn = w.button.map(|b| {
-                let btn = ui::line_btn(t, "nw-br-fix", 28.).px(px(10.)).text_size(px(12.)).child(b);
+                let btn = ui::line_btn(t, "nw-br-fix", 28.).px(px(10.)).text_size(ui::font(12.)).child(b);
                 match c {
                     Closed::Privacy { .. } if !opened => btn.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         if let Some(nav) = &this.nav {
@@ -2734,7 +2768,7 @@ impl NewSheet {
                                 .child(
                                     ui::wrap(w.title)
                                         .flex_1()
-                                        .text_size(px(12.5))
+                                        .text_size(ui::font(12.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .line_height(relative(1.35))
                                         .text_color(t.ink),
@@ -2743,7 +2777,7 @@ impl NewSheet {
                         .child(
                             ui::wrap(w.body)
                                 .pl(px(21.))
-                                .text_size(px(12.))
+                                .text_size(ui::font(12.))
                                 .line_height(relative(1.45))
                                 .text_color(t.dim),
                         )
@@ -2773,7 +2807,7 @@ impl NewSheet {
                     .rounded(px(ui::R_CTRL))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
-                    .text_size(px(13.))
+                    .text_size(ui::font(13.))
                     .text_color(t.ink2)
                     .child(ui::icon("folder", 14., t.accent))
                     .child(ui::line(d.name.clone()).flex_1())
@@ -2806,7 +2840,7 @@ impl NewSheet {
                 .border_t_1()
                 .border_color(t.rule)
                 .child(div().pt(px(1.)).child(ui::icon(ic, 12., color)))
-                .child(ui::wrap(text).flex_1().text_size(px(11.5)).line_height(relative(1.4)).text_color(t.dim))
+                .child(ui::wrap(text).flex_1().text_size(ui::font(11.5)).line_height(relative(1.4)).text_color(t.dim))
                 .into_any_element(),
         )
     }
@@ -2895,7 +2929,7 @@ impl NewSheet {
                         .gap(px(10.))
                         .rounded(px(ui::R_CTRL))
                         .cursor_pointer()
-                        .text_size(px(13.))
+                        .text_size(ui::font(13.))
                         .text_color(if on { t.ink } else { t.ink2 })
                         .when(on, |d| d.bg(t.sel))
                         .when(!on, |d| d.hover(move |s| s.bg(hover)))
@@ -2909,7 +2943,7 @@ impl NewSheet {
                                     .min_w_0()
                                     .max_w(px(120.))
                                     .font_family(NUM)
-                                    .text_size(px(11.))
+                                    .text_size(ui::font(11.))
                                     .text_color(t.faint)
                                     .child(ui::line(r)),
                             )
@@ -3032,7 +3066,7 @@ impl Render for NewSheet {
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .child(ui::wrap(text).flex_1().min_w_0().text_size(px(12.5)).text_color(t.dim))
+                            .child(ui::wrap(text).flex_1().min_w_0().text_size(ui::font(12.5)).text_color(t.dim))
                             .children(fix.map(|word| {
                                 ui::line_btn(&t, SharedString::from(format!("nm-help-{name}")), 28.)
                                     .aria_label(format!("{word} for {} on {}", agent.name(), m.label))
@@ -3118,7 +3152,7 @@ impl Render for NewSheet {
                 .flex()
                 .flex_col()
                 .gap(px(5.))
-                .text_size(px(12.))
+                .text_size(ui::font(12.))
                 .line_height(relative(1.45))
                 .text_color(t.ink2)
                 .child(ULTRA_NOTE)
@@ -3197,7 +3231,9 @@ impl Render for NewSheet {
             .children(self.codex_box(&t, cx))
             .when(!codex && !agy, |d| {
                 d.child(Self::field(&t, "Mode", modes).when(!locked, |d| {
-                    d.child(div().text_size(px(12.)).line_height(relative(1.35)).text_color(t.faint).child(mode_hint))
+                    d.child(
+                        div().text_size(ui::font(12.)).line_height(relative(1.35)).text_color(t.faint).child(mode_hint),
+                    )
                 }))
                 .children(ultra)
             })
@@ -3242,7 +3278,7 @@ impl Render for NewSheet {
                             .border_b_1()
                             .border_color(t.rule)
                             .bg(t.accent.alpha(if t.dark { 0.14 } else { 0.07 }))
-                            .text_size(px(12.))
+                            .text_size(ui::font(12.))
                             .text_color(t.ink)
                             .child(ui::icon("plus", 13., t.accent))
                             .child(ui::line("Folders Claude may also use").flex_1())
@@ -3263,7 +3299,7 @@ impl Render for NewSheet {
                             .border_b_1()
                             .border_color(t.rule)
                             .font_family(NUM)
-                            .text_size(px(11.5))
+                            .text_size(ui::font(11.5))
                             .text_color(t.ink2)
                             .child(if auto { ui::icon("auto", 14., t.accent) } else { ui::icon("folder", 14., t.dim) })
                             .child(ui::wrap(path).flex_1())
@@ -3294,7 +3330,7 @@ impl Render for NewSheet {
                         t.line
                     })
                     .bg(well)
-                    .text_size(px(12.5))
+                    .text_size(ui::font(12.5))
                     .text_color(t.ink)
                     .child(ui::icon(if auto { "folder" } else { "plus" }, 13., t.faint))
                     .child(
@@ -3310,7 +3346,7 @@ impl Render for NewSheet {
             .when(bad_name, |d| {
                 d.child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(ui::font(11.5))
                         .text_color(t.bad)
                         .child("Use letters, numbers, spaces, dots, dashes or underscores."),
                 )
@@ -3318,6 +3354,9 @@ impl Render for NewSheet {
         let right_w = if f32::from(window.viewport_size().width) < 820. { 250. } else { 300. };
         let right = div().relative().w(px(right_w)).flex_none().min_h(px(300.)).child(right);
 
+        let reset = if !self.quick && matches!(self.timing, "five" | "week") { self.reset_choice(cx) } else { None };
+        self.shown_reset = reset.as_ref().map(|(a, at)| (self.timing, a.id.clone(), *at));
+        let shown = self.shown_reset.clone();
         let start = ui::primary_btn(&t, "nw-go", 32.)
             .px(px(12.))
             .child(ui::icon("send", 15., t.on_accent))
@@ -3330,13 +3369,21 @@ impl Render for NewSheet {
             })
             .child(ui::kbd_in(&ui::mod_cap("↵"), t.on_accent.alpha(0.75), t.on_accent.alpha(0.35)))
             .when(!can, |d| d.opacity(0.5).cursor_default())
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.start(window, cx)));
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                if shown != this.shown_reset {
+                    this.error = Some("The account or reset time changed. Check both before scheduling.".into());
+                    cx.notify();
+                    return;
+                }
+                this.start(window, cx)
+            }));
 
         let trust = self.trust_overlay(&t, cx);
         div()
             .key_context("NewSheet")
             .relative()
-            .on_action(cx.listener(|this, _: &crate::view::SwapField, window, cx| this.swap_field(window, cx)))
+            .on_action(|_: &crate::view::FocusNext, window, cx| window.focus_next(cx))
+            .on_action(|_: &crate::view::FocusPrev, window, cx| window.focus_prev(cx))
             .max_h(px(sheet_max))
             .flex()
             .flex_col()
@@ -3383,12 +3430,12 @@ impl Render for NewSheet {
                             .gap(px(4.))
                             .child(
                                 div()
-                                    .text_size(px(15.))
+                                    .text_size(ui::font(15.))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(t.ink)
                                     .child("New chat"),
                             )
-                            .child(div().text_size(px(12.)).text_color(t.faint).child(if agy {
+                            .child(div().text_size(ui::font(12.)).text_color(t.faint).child(if agy {
                                 "Runs in the background on that computer. You read and answer it here."
                             } else {
                                 "Runs in the background on that computer, with a link to open it anywhere."
@@ -3418,6 +3465,15 @@ impl Render for NewSheet {
                             .child(
                                 div().flex().gap(px(22.)).pt(px(10.)).px(px(22.)).pb(px(14.)).child(left).child(right),
                             )
+                            .when(!self.quick && matches!(self.timing, "five" | "week"), |d| {
+                                let words = match reset.as_ref() {
+                                    Some((account, at)) => format!("Earliest start {} · {} · {}\n{}",
+                                        crate::usage::local_date(*at), self.label(cx), account.name,
+                                        self.msg.read(cx).value().trim()),
+                                    None => "Choose a computer and check the account’s reset time.".into(),
+                                };
+                                d.child(div().px(px(22.)).py(px(8.)).child(ui::wrap(words)))
+                            })
                             .child(if agy {
                                 div().into_any_element()
                             } else if !codex {
@@ -3432,10 +3488,10 @@ impl Render for NewSheet {
                 div().flex().flex_wrap().items_center().gap(px(6.)).px(px(18.)).py(px(6.))
                     .children({
                         let id = if self.on_codex(cx) { self.codex_account(cx).map(|a| a.id) }
-                            else if agy { None } else { Some(self.account_to_send(cx).unwrap_or_else(|| "default".into())) };
+                            else if agy { None } else { self.shown_account(&self.all_accounts(cx), cx).map(|a| a.id).or_else(|| Some("default".into())) };
                         let forecast = {
                             let snap = &self.app.read(cx).snap;
-                            let ref_now = snap.server_now.unwrap_or_else(|| chrono::Local::now().timestamp() as f64);
+                            let ref_now = crate::usage::forecast_now(snap, crate::state::AppState::now());
                             let provider = if self.on_codex(cx) { "codex" } else { "claude" };
                             snap.forecasts
                                 .iter()
@@ -3445,12 +3501,16 @@ impl Render for NewSheet {
                         forecast.map(|f| {
                             let kind = if f.window == "five" { "five" } else { "week" };
                             let line = crate::usage::forecast_line(&f);
+                            let period = crate::usage::forecast_period(&f);
                             div().flex().flex_col().min_w_0().child(ui::wrap(format!("{} · {line}", f.account)))
                                 .child(ui::seg_btn(&t, "after-reset", self.timing == kind, self.sending)
                                     .child("After reset").on_click(cx.listener(move |s, _, _, cx| {
                                         if !s.sending { s.timing = kind; cx.notify(); }
                                     })))
-                                .when(self.timing == kind, |d| d.child(ui::wrap(format!("{} · {}", self.label(cx), self.msg.read(cx).value().chars().take(100).collect::<String>()))))
+                                .child(ui::line_btn(&t, "forecast-period", 32.).child("How is this estimated?")
+                                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                                        s.app.update(cx, |app, cx| app.toast(period.clone(), None, false, cx));
+                                    })))
                         })
                     })
                     .children([("now", "Now"), ("on", "When online"), ("at", "At a time"),
@@ -3503,7 +3563,7 @@ impl Render for NewSheet {
                                     .min_w_0()
                                     .child(
                                         ui::line(topic)
-                                            .text_size(px(13.))
+                                            .text_size(ui::font(13.))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(t.ink),
                                     )
@@ -3512,18 +3572,18 @@ impl Render for NewSheet {
                             .child(match &self.error {
                                 // (nobody knows if it did)
                                 Some(e) if e == sb_core::talk::MAYBE_STARTED => {
-                                    ui::wrap(e.clone()).text_size(px(12.)).text_color(t.bad)
+                                    ui::wrap(e.clone()).text_size(ui::font(12.)).text_color(t.bad)
                                 }
                                 None if !self.sending
                                     && agy
                                     && self.agy_doubt(&self.msg.read(cx).value(), cx).is_some() =>
                                 {
-                                    ui::wrap(sb_core::talk::MAYBE_STARTED).text_size(px(12.)).text_color(t.bad)
+                                    ui::wrap(sb_core::talk::MAYBE_STARTED).text_size(ui::font(12.)).text_color(t.bad)
                                 }
                                 Some(e) if self.unsure => ui::wrap(format!(
                                     "Switchboard couldn't confirm that the chat started. {e} Check the board before trying again."
                                 ))
-                                .text_size(px(12.))
+                                .text_size(ui::font(12.))
                                 .text_color(t.bad),
                                 Some(e) => div()
                                     .flex()
@@ -3535,10 +3595,10 @@ impl Render for NewSheet {
                                         ui::wrap(format!(
                                             "Couldn't start the chat. {e} Check the computer and agent, then try again."
                                         ))
-                                        .text_size(px(12.))
+                                        .text_size(ui::font(12.))
                                         .text_color(t.bad),
                                     ),
-                                None => ui::wrap(where_text).text_size(px(12.)).text_color(if bad_name || offline {
+                                None => ui::wrap(where_text).text_size(ui::font(12.)).text_color(if bad_name || offline {
                                     t.bad
                                 } else {
                                     t.dim
@@ -3549,7 +3609,7 @@ impl Render for NewSheet {
                     .child(
                         ui::line_btn(&t, "nw-cancel", 32.)
                             .px(px(12.))
-                            .text_size(px(13.))
+                            .text_size(ui::font(13.))
                             .child("Cancel")
                             // Cancel keeps the draft for next time, as the X, Esc and a click outside do: "not
                             // now" should never cost a long first message.
@@ -3651,6 +3711,15 @@ mod tests {
             times.sort();
             println!("query={query:?} rows=10000 median={:?} p95={:?}", times[10], times[19]);
         }
+    }
+
+    #[test]
+    fn scheduling_checks_the_displayed_reset() {
+        let shown = Some(("five", "a".to_string(), 1060.));
+        assert!(reset_matches(&shown, "five", "a", 1060.));
+        assert!(!reset_matches(&shown, "five", "b", 1060.));
+        assert!(!reset_matches(&shown, "five", "a", 1061.));
+        assert!(!reset_matches(&shown, "week", "a", 1060.));
     }
 
     #[test]

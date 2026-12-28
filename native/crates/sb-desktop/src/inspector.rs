@@ -942,8 +942,7 @@ impl BoardView {
                     .flex_col()
                     .gap(px(6.))
                     .child(
-                        div()
-                            .id("ch-how")
+                        ui::focusable(div().id("ch-how"), &t)
                             .role(gpui::Role::Button)
                             .aria_label("How is this estimated?")
                             .flex()
@@ -2160,7 +2159,7 @@ impl BoardView {
             .justify_between()
             .gap(px(8.))
             .child(
-                div().flex().items_center().gap(px(6.)).child(ui::lbl("Notes on other computers", t.label)).child(
+                div().flex().items_center().gap(px(6.)).child(ui::lbl("Project notes", t.label)).child(
                     div()
                         .px(px(5.))
                         .py(px(1.))
@@ -2182,15 +2181,18 @@ impl BoardView {
             )));
 
         let body: AnyElement = match cur {
-            None | Some((_, None)) => div()
+            None => {
+                ui::wrap("Refresh to check project notes.").text_size(px(12.)).text_color(t.faint).into_any_element()
+            }
+            Some((_, None)) => div()
                 .text_size(px(12.))
                 .text_color(t.faint)
-                .child(format!("Checking other computers for {project} notes..."))
+                .child(format!("Checking notes for {project}…"))
                 .into_any_element(),
             Some((_, Some(Err(e)))) => div()
                 .text_size(px(12.))
                 .text_color(t.bad)
-                .child(ui::wrap(format!("Couldn't check other computers: {e}")))
+                .child(ui::wrap(format!("Couldn't check project notes: {e}")))
                 .into_any_element(),
             Some((_, Some(Ok(data)))) => {
                 let mut col = div().flex().flex_col().gap(px(8.));
@@ -2198,11 +2200,11 @@ impl BoardView {
                     col = col.child(div().text_size(px(12.)).text_color(t.dim).child(if data.incomplete() {
                         format!("Couldn’t check all computers for {project} notes.")
                     } else {
-                        format!("No notes for {project} on other online computers.")
+                        format!("No notes found for {project}.")
                     }));
                 } else {
                     for (index, note) in data.notes.iter().enumerate() {
-                        let nk = format!("{}:{}:{}:{index}", note.machine, note.agent, note.name);
+                        let nk = format!("{index}-{}-{}-{}-{:?}", note.machine, note.agent, note.name, note.note_id);
                         let open = self.proj_notes_open.contains(&nk);
                         let nk_click = nk.clone();
                         let preview = note.text.as_deref().map(|txt| {
@@ -2238,6 +2240,14 @@ impl BoardView {
                                             .text_color(t.ink),
                                     ),
                             );
+                        if let Some(saved) = &note.scope {
+                            let label = match saved.as_str() {
+                                "computer" => "Saved for this project on the source computer only",
+                                "user" => "Saved across projects",
+                                _ => "Saved for this project",
+                            };
+                            card = card.child(ui::wrap(label));
+                        }
                         let comparing = !note.conflicts.is_empty()
                             && note.note_id.is_some()
                             && data.revision.is_some()
@@ -2273,8 +2283,7 @@ impl BoardView {
                             );
                             if long {
                                 card = card.child(
-                                    div()
-                                        .id(SharedString::from(format!("ins-pnote-toggle-{nk}")))
+                                    ui::focusable(div().id(SharedString::from(format!("ins-pnote-toggle-{nk}"))), &t)
                                         .role(gpui::Role::Button)
                                         .aria_label(if open { "Show less" } else { "Show more" })
                                         .aria_expanded(open)
@@ -2291,33 +2300,34 @@ impl BoardView {
                                 );
                             }
                         }
-                        if let Some(scope) = &note.scope {
-                            card = card.child(ui::wrap(format!("Saved on home · {scope}")));
-                        }
                         if let (Some(id), Some(revision)) = (&note.note_id, &data.revision)
                             && (!long || open || comparing)
                         {
                             let actions: &[(&str, &str)] = if note.scope.is_some() {
                                 &[
-                                    ("remove", "Forget this version"),
-                                    ("remove_source", "Forget all saved notes from this computer"),
+                                    ("remove", "Remove saved copy"),
+                                    ("remove_source", "Remove all saved notes from the source computer"),
                                 ]
                             } else {
                                 &[
                                     ("project", "Save for this project"),
                                     ("user", "Save across projects"),
-                                    ("computer", "Save for the source computer only"),
+                                    ("computer", "Save for this project on the source computer only"),
                                 ]
                             };
+                            let shown = self.proj_notes_request;
                             let review = |label: &str, key_suffix: &str, body: serde_json::Value| {
                                 let (key, machine, sid) = (s.key.clone(), s.machine.clone(), s.sid.clone());
                                 let scope = scope.clone();
-                                let button = SharedString::from(format!("note-{index}-{key_suffix}"));
+                                let button = SharedString::from(format!("note-{index}-{id}-{key_suffix}"));
                                 ui::ghost(&t, button, Some(label), None).on_click(c.cx.listener(
                                     move |this, _: &ClickEvent, _, cx| {
                                         let (key, machine, sid) = (key.clone(), machine.clone(), sid.clone());
                                         let scope = scope.clone();
-                                        if this.app.read(cx).notes_key(&key).as_ref() != Some(&scope) {
+                                        if shown != this.proj_notes_request
+                                            || this.target().as_ref() != Some(&key)
+                                            || this.app.read(cx).notes_key(&key).as_ref() != Some(&scope)
+                                        {
                                             return;
                                         }
                                         let core = this.app.read(cx).page_core.clone();
@@ -2384,6 +2394,36 @@ impl BoardView {
                                     }
                                     card = card.child(pair);
                                 }
+                            }
+                            if let Some(text) = note.reference(&s.machine) {
+                                let key = s.key.clone();
+                                let owner = scope.clone();
+                                let request = self.proj_notes_request;
+                                let button = SharedString::from(format!("note-{index}-{id}-draft"));
+                                card = card.child(ui::ghost(&t, button, Some("Add to empty draft"), None).on_click(
+                                    c.cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        if request != this.proj_notes_request
+                                            || this.target().as_ref() != Some(&key)
+                                            || this.app.read(cx).notes_key(&key).as_ref() != Some(&owner)
+                                        {
+                                            return;
+                                        }
+                                        let tab = this
+                                            .tabs
+                                            .iter()
+                                            .find(|tab| tab.read(cx).key.as_ref() == Some(&key))
+                                            .cloned();
+                                        let added = tab.is_some_and(|tab| {
+                                            tab.update(cx, |tab, cx| tab.add_reviewed_note(&key, &text, cx))
+                                        });
+                                        let message = if added {
+                                            "Note added to the draft. Nothing sent."
+                                        } else {
+                                            "Open this chat with an empty message box first."
+                                        };
+                                        this.app.update(cx, |app, cx| app.toast(message, None, !added, cx));
+                                    }),
+                                ));
                             }
                             for &(action, label) in actions {
                                 let body = serde_json::json!({

@@ -101,6 +101,7 @@ pub struct TermWindow {
     tab: Entity<TermTab>,
     /// The window's title, for the title bar a Linux window draws when the system draws none.
     title: String,
+    scale: f32,
     _subs: Vec<Subscription>,
 }
 
@@ -162,7 +163,13 @@ impl TermWindow {
                 let rel = cx.on_release(|this: &mut TermWindow, cx| this.tab.update(cx, |t, cx| t.closed(cx)));
                 // A chat renamed anywhere, or moved to a new id by /clear: as the board does for its tabs.
                 let app = crate::state::app(cx);
-                let follow = cx.observe_in(&app, window, |this: &mut TermWindow, _, window, cx| {
+                let scale = ui::text_scale(app.read(cx).settings.ui_text_scale);
+                let follow = cx.observe_in(&app, window, |this: &mut TermWindow, app, window, cx| {
+                    let scale = ui::text_scale(app.read(cx).settings.ui_text_scale);
+                    if this.scale != scale {
+                        this.scale = scale;
+                        cx.notify();
+                    }
                     this.tab.update(cx, |t, cx| {
                         let key = t.sync_key(cx);
                         if t.sync_title(cx) || key {
@@ -191,7 +198,7 @@ impl TermWindow {
                         this.voice.update(cx, |voice, cx| voice.close(cx));
                     }
                 });
-                TermWindow { tab, title, voice, _subs: vec![sub, rel, follow, redraw, active] }
+                TermWindow { tab, title, voice, scale, _subs: vec![sub, rel, follow, redraw, active] }
             })
         });
         if let Err(e) = res {
@@ -203,6 +210,7 @@ impl TermWindow {
 impl Render for TermWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::get(cx);
+        window.set_rem_size(px(16. * self.scale));
         // Cmd+W here closes this window (the board's own Cmd+W never reaches it).
         let mut keys = gpui::KeyContext::new_with_defaults();
         keys.add("TermWindow");
@@ -210,6 +218,8 @@ impl Render for TermWindow {
         keys.add(self.voice.read(cx).key(cx));
         let body = div()
             .key_context(keys)
+            .on_action(|_: &crate::view::FocusNext, window, cx| window.focus_next(cx))
+            .on_action(|_: &crate::view::FocusPrev, window, cx| window.focus_prev(cx))
             .on_action(cx.listener(|this, _: &crate::view::ToggleVoice, _, cx| {
                 this.voice.update(cx, |voice, cx| voice.press(cx));
             }))
@@ -683,8 +693,7 @@ impl BoardView {
             .map(|p| {
                 let k = key.to_string();
                 let hover = t.hover;
-                div()
-                    .id(SharedString::from(format!("{prefix}-{p:?}")))
+                ui::focusable(div().id(SharedString::from(format!("{prefix}-{p:?}"))), &t)
                     .role(gpui::Role::Button)
                     .aria_label(p.title().to_string())
                     .h(px(30.))

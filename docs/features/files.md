@@ -122,3 +122,9 @@ and add the folders you need as places at that computer.
 
 Files says **This folder is empty** when everything in it is hidden, because dot files and private folders
 don't show. On a Mac, a folder you haven't given permission for can also look empty, and Files says so.
+
+## Files on iPhone
+
+In Quick chat with **Auto** selected, choose a computer when you attach files. Choosing the computer keeps your message and folder. Check both before starting the chat.
+
+With a keyboard, move between tabs with **Command+Shift+[** and **Command+Shift+]**. Press **Command+Shift+F** to open Files. From a chat, it uses the chat’s folder when known. From Chats, it uses the current computer filter. You can also search for “current folder” when the chat has a known folder.

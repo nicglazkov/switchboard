@@ -5,18 +5,19 @@ cd "$(dirname "$0")/.."
 case "$1" in x86_64) arch=amd64 ;; arm64) arch=arm64 ;; *) exit 2 ;; esac
 version=$2
 build=$3
+pkg=${4:-dist/pkg}
 [[ "$version" =~ ^[0-9][0-9.]+$ && "$build" =~ ^[0-9]+$ ]] || exit 2
 root=$(mktemp -d dist/deb.XXXXXXXX)
 trap 'rm -rf -- "$root"' EXIT
 install -d "$root/DEBIAN" "$root/usr/bin" "$root/usr/lib/switchboard"
 chmod 755 "$root"
-install -m755 dist/pkg/Switchboard "$root/usr/lib/switchboard/Switchboard"
-cp -a dist/pkg/server-kit "$root/usr/lib/switchboard/"
+install -m755 "$pkg"/Switchboard "$root/usr/lib/switchboard/Switchboard"
+cp -a "$pkg"/server-kit "$root/usr/lib/switchboard/"
 chmod -R a+rX,go-w "$root/usr/lib/switchboard/server-kit"
 ln -s ../lib/switchboard/Switchboard "$root/usr/bin/switchboard-app"
-install -Dm644 dist/pkg/switchboard.desktop "$root/usr/share/applications/switchboard.desktop"
-install -Dm644 dist/pkg/switchboard.png "$root/usr/share/icons/hicolor/512x512/apps/switchboard.png"
-install -Dm644 dist/pkg/THIRD-PARTY-NOTICES.txt "$root/usr/share/doc/switchboard/copyright"
+install -Dm644 "$pkg"/switchboard.desktop "$root/usr/share/applications/switchboard.desktop"
+install -Dm644 "$pkg"/switchboard.png "$root/usr/share/icons/hicolor/512x512/apps/switchboard.png"
+install -Dm644 "$pkg"/THIRD-PARTY-NOTICES.txt "$root/usr/share/doc/switchboard/copyright"
 cat > "$root/DEBIAN/control" <<META
 Package: switchboard
 Version: $version-$build

@@ -5,7 +5,7 @@
 
 use gpui::{
     AnyElement, ClickEvent, Decorations, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, div, prelude::*, px,
+    SharedString, StatefulInteractiveElement, Styled, div, prelude::*, px,
 };
 use sb_core::fmt;
 
@@ -85,8 +85,7 @@ impl BoardView {
                     // name on a line as tall as the mark so their centers meet.
                     .child({
                         let (hover, press) = (t.hover, t.press);
-                        div()
-                            .id("hdr-logo")
+                        ui::focusable(div().id("hdr-logo"), &t)
                             .role(gpui::Role::Button)
                             .aria_label("Settings")
                             .flex_none()
@@ -118,7 +117,7 @@ impl BoardView {
                                     .items_center()
                                     .font_family(BRAND)
                                     .font_weight(FontWeight::BOLD)
-                                    .text_size(px(13.5))
+                                    .text_size(ui::font(13.5))
                                     // Manrope sits high in its line: nudged down so its baseline meets Board's and its caps center on the mark.
                                     .relative()
                                     .top(px(1.))
@@ -137,7 +136,7 @@ impl BoardView {
                         .min_w_0()
                         .mx(px(12.))
                         .truncate()
-                        .text_size(px(12.))
+                        .text_size(ui::font(12.))
                         .text_color(updated.1)
                         .child(updated.0),
                 )
@@ -154,6 +153,7 @@ impl BoardView {
                             .role(gpui::Role::Button)
                             .aria_label("Talk from the board")
                             .px(px(10.))
+                            .mr(px(8.))
                             .child("Talk")
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.voice.update(cx, |voice, cx| voice.board(cx));
@@ -162,9 +162,16 @@ impl BoardView {
                 },
             )
             .when(self.tab > 0 && self.setup.is_none() && !self.voice.read(cx).open, |d| {
-                d.child(ui::line_btn(&t, "chat-voice", 30.).aria_label("Voice").px(px(10.)).child("Voice").on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.voice.update(cx, |voice, cx| voice.toggle(cx))),
-                ))
+                d.child(
+                    ui::line_btn(&t, "chat-voice", 30.)
+                        .aria_label("Voice")
+                        .px(px(10.))
+                        .mr(px(8.))
+                        .child("Voice")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.voice.update(cx, |voice, cx| voice.toggle(cx))
+                        })),
+                )
             })
             .children(self.update_chip(c))
             .child(self.week_chip(c))
@@ -205,6 +212,7 @@ impl BoardView {
                 .child(
                     ui::icon_btn(&t, "app-menu-btn", "dots", 28.)
                         .aria_label("Open app menu")
+                        .aria_expanded(self.app_menu_open)
                         .when(self.app_menu_open, |d| d.bg(t.press))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -231,8 +239,7 @@ impl BoardView {
                     keys: String,
                     act: fn() -> Box<dyn gpui::Action>| {
             let hover = t.hover;
-            div()
-                .id(id)
+            ui::focusable(div().id(id), &t)
                 .role(gpui::Role::Button)
                 .aria_label(title)
                 .h(px(30.))
@@ -241,7 +248,7 @@ impl BoardView {
                 .items_center()
                 .gap(px(10.))
                 .rounded(px(6.))
-                .text_size(px(13.))
+                .text_size(ui::font(13.))
                 .text_color(t.ink)
                 .cursor_pointer()
                 .hover(move |st| st.bg(hover))
@@ -342,7 +349,7 @@ impl BoardView {
         let mut strip = div().flex().items_center().gap(px(2.)).min_w_0().overflow_hidden().child(
             tab(&t, "tab-board", board_on)
                 .role(gpui::Role::Tab)
-                .aria_label(view.clone())
+                .aria_label(if needs > 0 { format!("{view}, Needs you ({needs})") } else { view.clone() })
                 .aria_selected(board_on)
                 .flex_none()
                 .pr(px(10.))
@@ -364,7 +371,7 @@ impl BoardView {
                             .justify_center()
                             .rounded_full()
                             .bg(t.need)
-                            .text_size(px(11.))
+                            .text_size(ui::font(11.))
                             .font_weight(FontWeight::BOLD)
                             .text_color(gpui::white())
                             .child(needs.to_string()),
@@ -546,6 +553,7 @@ impl BoardView {
             let grp = infos[i].group.map(|g| groups[g].color);
             let first_in_group = infos[i].group.is_some() && !prev_tab_in(&slots, si, &infos, infos[i].group);
             let hovered = self.tab_hover == Some(i);
+            let tab_id = self.tabs[i].entity_id();
             let tb = self.tabs[i].read(cx);
             let on = self.tab == i + 1;
             let can_star = tb.key.is_some();
@@ -567,7 +575,7 @@ impl BoardView {
             });
             terms = terms.child(
                 // A tab being renamed is full width, for the name field.
-                term_tab(&t, ("tab", i), on, if editing { TAB_W } else { tab_w })
+                term_tab(&t, SharedString::from(format!("tab-{tab_id:?}")), on, if editing { TAB_W } else { tab_w })
                     .role(gpui::Role::Tab)
                     .aria_label(tb.title.clone())
                     .aria_selected(on)
@@ -596,6 +604,7 @@ impl BoardView {
                         }),
                     )
                     .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                        let Some(i) = this.tab_index(tab_id) else { return };
                         this.set_tab(i + 1, cx);
                         if ev.click_count() >= 2 {
                             this.rename_tab(i, window, cx);
@@ -694,7 +703,7 @@ impl BoardView {
                                 .flex_none()
                                 .max_w(px(label_w))
                                 .text_color(t.faint)
-                                .text_size(px(12.5)),
+                                .text_size(ui::font(12.5)),
                         )
                     })
                     .when(tb.bell && !on, |d| d.child(div().flex_none().size(px(6.)).rounded_full().bg(t.need)))
@@ -722,8 +731,7 @@ impl BoardView {
                         )
                     })
                     .child(
-                        div()
-                            .id(("tab-x", i))
+                        ui::focusable_flat(div().id(SharedString::from(format!("tab-x-{tab_id:?}"))), &t)
                             .role(gpui::Role::Button)
                             .aria_label(format!("Close tab {}", tb.title))
                             .flex_none()
@@ -736,6 +744,7 @@ impl BoardView {
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 cx.stop_propagation();
+                                let Some(i) = this.tab_index(tab_id) else { return };
                                 this.close_tab(i, cx);
                             }))
                             .child(ui::icon("x", 11., if on { t.dim } else { t.faint })),
@@ -812,10 +821,10 @@ impl BoardView {
     fn all_tabs_btn(&self, c: &Ctx, n: usize) -> impl IntoElement {
         let t = c.t;
         let (hover, press) = (t.hover, t.press);
-        div()
-            .id("tab-all")
+        ui::focusable(div().id("tab-all"), &t)
             .role(gpui::Role::Button)
-            .aria_label("All tabs")
+            .aria_label(format!("All tabs ({n})"))
+            .aria_expanded(self.tabs_open)
             .flex_none()
             .ml(px(4.))
             .h(px(28.))
@@ -839,7 +848,9 @@ impl BoardView {
                 cx.notify();
             }))
             .child(ui::icon("list", 13., t.dim))
-            .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.dim).child(n.to_string()))
+            .child(
+                div().text_size(ui::font(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.dim).child(n.to_string()),
+            )
     }
 
     /// The tab list under its button: every open tab in the row's order (starred, each group under its name, the
@@ -874,7 +885,7 @@ impl BoardView {
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .text_size(px(11.5))
+                .text_size(ui::font(11.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(t.faint)
                 .when_some(color, |d, c| d.child(div().flex_none().size(px(8.)).rounded_full().bg(c)))
@@ -902,6 +913,7 @@ impl BoardView {
                 });
             }
             last = Some(p);
+            let tab_id = self.tabs[i].entity_id();
             let tb = self.tabs[i].read(cx);
             let on = self.tab == i + 1;
             let topic = sb_core::names::split(&tb.title).0;
@@ -911,8 +923,7 @@ impl BoardView {
                 _ => None,
             };
             list = list.child(
-                div()
-                    .id(("all-tab", i))
+                ui::focusable(div().id(SharedString::from(format!("all-tab-{tab_id:?}"))), &t)
                     .role(gpui::Role::Tab)
                     .aria_label(tb.title.clone())
                     .aria_selected(on)
@@ -926,7 +937,7 @@ impl BoardView {
                     .gap(px(9.))
                     .rounded(px(ui::R_ITEM))
                     .cursor_pointer()
-                    .text_size(px(13.))
+                    .text_size(ui::font(13.))
                     .text_color(if on { t.ink } else { t.ink2 })
                     .hover(move |s| s.bg(hover))
                     .when(on, |d| {
@@ -942,6 +953,7 @@ impl BoardView {
                         )
                     })
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        let Some(i) = this.tab_index(tab_id) else { return };
                         this.tabs_open = false;
                         if let Some(g) = &gid {
                             this.toggle_fold(g, cx);
@@ -962,14 +974,14 @@ impl BoardView {
                                 .flex_none()
                                 .max_w(px(110.))
                                 .text_color(t.faint)
-                                .text_size(px(12.)),
+                                .text_size(ui::font(12.)),
                         )
                     })
                     .when(tb.bell && !on, |d| d.child(div().flex_none().size(px(6.)).rounded_full().bg(t.need)))
                     .child(
-                        ui::focusable_flat(div().id(("all-tab-x", i)), &t)
+                        ui::focusable_flat(div().id(SharedString::from(format!("all-tab-x-{tab_id:?}"))), &t)
                             .role(gpui::Role::Button)
-                            .aria_label("Close tab")
+                            .aria_label(format!("Close tab {}", tb.title))
                             .flex_none()
                             .size(px(22.))
                             .flex()
@@ -982,6 +994,7 @@ impl BoardView {
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 cx.stop_propagation();
+                                let Some(i) = this.tab_index(tab_id) else { return };
                                 this.close_tab(i, cx);
                                 if this.tabs.len() < 2 {
                                     this.tabs_open = false;
@@ -1033,13 +1046,13 @@ impl BoardView {
                                 .pb(px(6.))
                                 .flex()
                                 .items_center()
-                                .text_size(px(13.))
+                                .text_size(ui::font(13.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.ink)
                                 .child(div().flex_1().child("Open tabs"))
                                 .child(
                                     div()
-                                        .text_size(px(12.))
+                                        .text_size(ui::font(12.))
                                         .font_weight(FontWeight::NORMAL)
                                         .text_color(t.faint)
                                         .child(format!("{n}")),
@@ -1359,7 +1372,7 @@ impl BoardView {
                             .items_center()
                             .gap(px(4.))
                             .when(old, |d| d.opacity(0.7))
-                            .when(show_five, |d| d.child(div().text_size(px(12.)).text_color(t.dim).child(label)))
+                            .when(show_five, |d| d.child(div().text_size(ui::font(12.)).text_color(t.dim).child(label)))
                             .child(div().w(px(if show_five { 40. } else { 24. })).child(au::win_meter(
                                 &t,
                                 format!("chip-{}-{i}", who.id),
@@ -1400,7 +1413,7 @@ impl BoardView {
                         .child(if o.limit {
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(12.))
+                                .text_size(ui::font(12.))
                                 .text_color(t.bad)
                                 .child(o.value.clone())
                         } else {
@@ -1419,6 +1432,8 @@ impl BoardView {
         let spoken =
             who.usage_windows().filter(|w| w.pct.is_some()).map(|w| w.spoken(c.now)).collect::<Vec<_>>().join(". ");
         ui::focusable(div().id("week"), &t)
+            .role(gpui::Role::Button)
+            .aria_expanded(open)
             .aria_label(format!("Usage. {}. {spoken}", chip.label()))
             .flex_none()
             .h(px(30.))
@@ -1426,7 +1441,7 @@ impl BoardView {
             .flex()
             .items_center()
             .rounded(px(ui::R_CTRL))
-            .text_size(px(13.))
+            .text_size(ui::font(13.))
             .whitespace_nowrap()
             .bg(if alarm {
                 bad.alpha(0.07)
@@ -1501,8 +1516,13 @@ impl BoardView {
                         .flex()
                         .flex_col()
                         .gap(px(1.))
-                        .child(ui::line(title).text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink))
-                        .child(ui::line(sub).text_size(px(12.)).text_color(t.dim)),
+                        .child(
+                            ui::line(title)
+                                .text_size(ui::font(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.ink),
+                        )
+                        .child(ui::line(sub).text_size(ui::font(12.)).text_color(t.dim)),
                 )
                 .when_some(keys, |d, k| d.child(ui::kbd(&t, &k)))
         };
@@ -1511,7 +1531,7 @@ impl BoardView {
                 .px(px(10.))
                 .pt(px(if first { 4. } else { 10. }))
                 .pb(px(4.))
-                .text_size(px(11.5))
+                .text_size(ui::font(11.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(t.faint)
                 .child(text)
@@ -1681,7 +1701,7 @@ pub fn live_dot(t: &Theme, l: &sb_core::live::Live, id: impl Into<gpui::ElementI
         return div().flex_none().size(px(size)).rounded_full().border_1().border_color(c).into_any_element();
     }
     let dot = div().flex_none().size(px(size)).rounded_full().bg(c);
-    if l.working() {
+    if l.working() && !crate::acct_ui::reduce_motion() {
         gpui::AnimationExt::with_animation(
             dot,
             id,
@@ -1747,7 +1767,7 @@ pub fn cost_badge(t: &Theme, text: &str, stale: bool) -> gpui::Div {
         .rounded(px(9.))
         .border_1()
         .border_color(c.alpha(if t.dark { 0.45 } else { 0.4 }))
-        .text_size(px(11.))
+        .text_size(ui::font(11.))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .font_features(ui::tnum())
         .text_color(c)
@@ -1781,7 +1801,7 @@ pub fn cache_chip(t: &Theme, tag: &sb_core::live::CacheTag, _big: bool, stale: b
         .border_1()
         .border_color(c.alpha(if t.dark { 0.5 } else { 0.45 }))
         .when(warm, |d| d.bg(c.alpha(if t.dark { 0.16 } else { 0.12 })))
-        .text_size(px(12.5))
+        .text_size(ui::font(12.5))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .font_features(ui::tnum())
         .text_color(c)
@@ -1810,7 +1830,7 @@ impl gpui::Render for TabDrag {
             .rounded(px(ui::R_CTRL))
             .bg(t.panel2)
             .shadow(t.drop())
-            .text_size(px(12.5))
+            .text_size(ui::font(12.5))
             .text_color(t.ink)
             .flex()
             .items_center()
@@ -1876,8 +1896,7 @@ impl BoardView {
 fn tab(t: &Theme, id: impl Into<gpui::ElementId>, on: bool) -> gpui::Stateful<gpui::Div> {
     let hover = t.hover;
     let accent = t.accent;
-    div()
-        .id(id.into())
+    ui::focusable_flat(div().id(id.into()), t)
         .relative()
         .h(px(30.))
         .pl(px(10.))
@@ -1886,7 +1905,7 @@ fn tab(t: &Theme, id: impl Into<gpui::ElementId>, on: bool) -> gpui::Stateful<gp
         .flex()
         .items_center()
         .rounded(px(ui::R_CTRL))
-        .text_size(px(13.5))
+        .text_size(ui::font(13.5))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .hover(move |s| s.bg(hover))
@@ -1938,8 +1957,7 @@ fn plus_offset(row_right: f32, arrow: f32, list: f32, lead: f32) -> f32 {
 /// under the pointer. Board and History keep `tab` (fixed tabs with an underline).
 fn term_tab(t: &Theme, id: impl Into<gpui::ElementId>, on: bool, w: f32) -> gpui::Stateful<gpui::Div> {
     let hover = t.hover;
-    div()
-        .id(id.into())
+    ui::focusable_flat(div().id(id.into()), t)
         .relative()
         .flex_none()
         .w(px(w))
@@ -1951,7 +1969,7 @@ fn term_tab(t: &Theme, id: impl Into<gpui::ElementId>, on: bool, w: f32) -> gpui
         .flex()
         .items_center()
         .rounded(px(ui::R_CTRL))
-        .text_size(px(13.))
+        .text_size(ui::font(13.))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .when(on, |d| {

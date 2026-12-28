@@ -22,7 +22,12 @@ d=$1 mark=$2
 no() { echo "~/$d $*" >&2; exit 3; }
 [ -n "$d" ] && [ -n "$HOME" ] && cd "$HOME" || no "could not be checked"
 home=$(pwd -P)
-[ ! -L "$d" ] || no "is a link to another folder."
+part=$d
+while :; do
+  [ ! -L "$part" ] || no "uses a link to another folder."
+  case "$part" in */*) part=${part%/*} ;; *) break ;; esac
+done
+[ ! -L "$d/$mark" ] || no "has a linked marker."
 if [ -e "$d" ]; then
   [ -d "$d" ] || no "is a file."
   real=$(cd "$d" && pwd -P) || no "could not be opened."

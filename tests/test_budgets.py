@@ -160,6 +160,96 @@ class BudgetLogicTest(unittest.TestCase):
                 self.assertEqual(mod.release_check(root, '42'), [])
                 out.assert_called_once_with('linux desktop rss_mib peak grew by 1 since build 41.')
 
+    def test_partial_mac_only_baseline_and_bad_rows_keep_real_overages(self):
+        from unittest.mock import patch
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td, patch('builtins.print') as output:
+            root = Path(td)
+            (root / 'previous').mkdir()
+            def sample(build, rss):
+                return json.dumps(dict(build=build, system='mac', seconds=0,
+                                       parts={'desktop': dict(processes=1, rss_mib=rss, files=False)}))
+            (root / 'previous/mac.jsonl').write_text(sample(41, 10))
+            (root / 'mac.jsonl').write_text(sample(43, 99999) + '\n{\n' + sample(42, 11))
+            (root / 'linux.json').write_text('{"build":42,"system":"linux","measured":{"server_start_ms":false}}')
+            self.assertEqual(mod.release_check(root, '42'), [])
+            self.assertIn('mac desktop rss_mib peak grew by 1 since build 41.', str(output.call_args_list))
+            (root / 'mac.jsonl').write_text(sample(42, 9999) + '\n{')
+            (root / 'linux.json').write_text('{"build":42,"system":"linux","measured":{"server_start_ms":5001,"server_rest_rss_mb":"?"}}')
+            self.assertEqual(len(mod.release_check(root, '42')), 2)
+
+    def test_compare_versioned_downloads_without_live_samples(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as td, patch('builtins.print') as output:
+            folder = Path(td)
+            last = folder / 'published.json'
+            old = folder / 'Switchboard-1.2.3.dmg'
+            old.write_bytes(b'123')
+            self.assertEqual(self.mod.release_check(None, '41', packages=folder, snapshot=last), [])
+            old.unlink()
+            (folder / 'Switchboard-1.2.4.dmg').write_bytes(b'12345')
+            self.assertEqual(self.mod.release_check(None, '42', packages=folder, last=last), [])
+            self.assertIn('download bytes Switchboard-VERSION.dmg grew by 2 since build 41.', str(output.call_args_list))
+            self.assertEqual(self.mod.saved_peaks(last, '41'), (None, {}))
+            self.assertEqual(json.loads(last.read_text())['build'], '41')
+
+    def test_soak_smoke_cycles_and_restores_all_machines(self):
+        from unittest.mock import Mock, patch
+        mod = self.mod
+        now, chats = [0], []
+        def request(port, path, n):
+            if 'transcript' in path:
+                chats.append(path)
+            for flag, action in [('off-laptop', 'drop'), ('sleep-studio', 'sleep'), ('empty-studio', 'empty')]:
+                if (ctrl / flag).exists():
+                    (ctrl / ('saw-' + action)).touch()
+        first = dict(rss=10, files=1, children=0, disk=1, cpu_seconds=1)
+        last = dict(first, rss=75, children=1, files=202, cpu_seconds=2)
+        with tempfile.TemporaryDirectory() as td, patch.object(mod, 'time_http', request), \
+                patch.object(mod, 'footprint', side_effect=[first, last]), patch.object(mod, 'time') as clock:
+            ctrl = Path(td)
+            clock.monotonic.side_effect = lambda: now[0]
+            clock.sleep.side_effect = lambda seconds: now.__setitem__(0, now[0] + seconds)
+            result = mod.soak_fleet(Mock(pid=1, **{'poll.return_value': None}), ctrl, 1234, 24)
+            self.assertEqual(result['soak_cycles'], 4)
+            self.assertEqual(len(set(chats)), 6)
+            self.assertEqual(len(mod.check_limits(result)), 3)
+            self.assertEqual(list(ctrl.iterdir()), [])
+
+    def test_long_run_marks_keep_gaps_and_absent_parts_unknown(self):
+        f = self.mod.sampler
+        def line(seconds, chats=20):
+            return json.dumps(dict(system='mac', arch='arm64', build=42, workload='hidden', chats=chats,
+                                   seconds=seconds, parts={'desktop': dict.fromkeys(f.FIELDS, 1)}))
+        points = f.checkpoints([line(0), line(3601), line(259200)])['checkpoints']
+        self.assertEqual(points['hour']['seconds'], 3601)
+        self.assertIsNone(points['day3']['parts']['helper'])
+        self.assertIsNone(f.checkpoints([line(0), line(3700)])['checkpoints']['hour'])
+        with self.assertRaises(ValueError):
+            f.checkpoints([line(0), line(3600, 19)])
+
+    def test_busy_cpu_is_not_idle_and_cpu_architectures_stay_separate(self):
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            samples = [dict(build=42, system='mac', seconds=i, arch=arch, workload=mode, chats=20,
+                            parts={'desktop': dict(processes=1, cpu_pct=99, rss_mib=20)})
+                       for i, (arch, mode) in enumerate([('arm64', 'idle'), ('arm64', 'busy'), ('x86_64', 'hidden')])]
+            (root / 'mac.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in samples))
+            peaks = {}
+            self.assertEqual(len(mod.evidence(root, '42', peaks, notes=set())), 1)
+            self.assertIn('mac arm64 busy 20 chats desktop rss_mib', peaks)
+            self.assertNotIn('mac arm64 busy 20 chats desktop cpu_pct', peaks)
+            self.assertIn('mac x86_64 hidden 20 chats desktop cpu_pct', peaks)
+            self.assertEqual(mod.sampler.role('python3 scripts/lab/fakefleet.py test'), 'server')
+            for label in ('busy ', None, ['busy'], 3):  # a label nobody knows: a note, and memory still counts
+                row = dict(samples[1], workload=label, parts={'desktop': dict(processes=1, cpu_pct=99, rss_mib=10 ** 6)})
+                (root / 'mac.jsonl').write_text(json.dumps(dict(row, seconds=0)) + '\n' + json.dumps(row) + '\n')
+                notes = set()
+                failures = mod.evidence(root, '42', {}, notes=notes)
+                self.assertIn('mac workload', notes)
+                self.assertTrue(failures and all('rss_mib' in f for f in failures), failures)
+
     def test_disk_ignores_links(self):
         with tempfile.TemporaryDirectory() as td:
             folder = Path(td)

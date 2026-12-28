@@ -134,6 +134,10 @@ Above the form, **Defaults** clears every choice, **Last used** fills in what yo
 and each saved setup has its own button. To remove a setup, open **Settings**, then **Chats**, and find
 it under **Saved setups**.
 
+## Start later
+
+To [start after a plan reset](scheduled-work.md#start-one-chat-after-a-plan-reset), choose a computer and check the account’s reset time. In Quick chat on iPhone, [choose a computer for attachments](files.md#files-on-iphone) even if you started with Auto.
+
 ## Start in a folder Claude hasn't worked in
 
 Before Claude works in a folder outside the Claude folder for the first time, Switchboard asks **Let Claude

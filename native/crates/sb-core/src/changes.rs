@@ -577,6 +577,7 @@ mod tests {
             group: group.into(),
             window: "week".into(),
             last: 1000.,
+            at: 1500.,
             reset: 1800.,
             ..Default::default()
         };
@@ -592,6 +593,7 @@ mod tests {
         assert_eq!(pools, vec!["Models", "Other"]);
         assert!(!rows[0].applies("a", "codex", true, 1000.));
         assert!(rows[2].applies("a", "claude", true, 1000.));
+        assert!(!rows[2].applies("a", "claude", true, 1500.));
         assert!(!rows[2].applies("a", "claude", true, 1601.));
         let old = sample("default", "", "");
         assert!(old.applies("default", "claude", true, 1000.));
