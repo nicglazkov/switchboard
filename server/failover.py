@@ -689,7 +689,10 @@ class Failover:
         choice = body.get('choice')
         if choice not in ('keep_moved', 'keep_original', 'keep_both'):
             raise self.HttpError(400, 'choice must be keep_moved, keep_original, or keep_both')
-        primary = body.get('primary') if body.get('primary') in ('moved', 'original') else 'moved'
+        raw_primary = body.get('primary')
+        if raw_primary is not None and raw_primary not in ('moved', 'original'):
+            raise self.HttpError(400, 'primary must be moved or original')
+        primary = raw_primary or 'moved'
 
         with self.lock:
             self.mem.need()

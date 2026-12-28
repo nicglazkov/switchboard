@@ -1,7 +1,10 @@
 import re
 import unittest
 
-from scripts.chat_states import ROOT, STATES, outputs
+try:
+    from scripts.chat_states import ROOT, STATES, outputs
+except ImportError:
+    raise unittest.SkipTest('the public copy does not have this script')
 
 
 class SharedStates(unittest.TestCase):
@@ -26,6 +29,9 @@ class SharedStates(unittest.TestCase):
                 continue
             case = {"need": "needs", "run": "working", "stall": "stalled"}.get(key, key)
             live = (phone / "LiveState.swift").read_text(encoding="utf-8")
+            if key == "failed":  # not an activity of its own: it replaces the word of a quiet chat
+                self.assertIn("turnError == nil ? word : ChatStateTokens.failed", live)
+                continue
             self.assertTrue(any(f"case .{case}: word = {value}" in live
                                 for value in (f'"{row[0]}"', f"ChatStateTokens.{key}")), key)
 

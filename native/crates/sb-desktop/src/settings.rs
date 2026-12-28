@@ -378,6 +378,7 @@ pub struct SettingsView {
     add_label: Entity<InputState>,
     add_target: Entity<InputState>,
     error: Option<String>,
+    download_space: Option<String>,
     /// "Let chats start other chats" is being saved.
     starts_saving: bool,
     /// "Notify me about sub-chats too" is being saved.
@@ -563,6 +564,7 @@ impl SettingsView {
             add_label,
             add_target,
             error: None,
+            download_space: None,
             starts_saving: false,
             sub_notify_saving: false,
             chat_notify_saving: false,
@@ -1669,7 +1671,7 @@ impl SettingsView {
     /// A row whose control is a wide run of choices and whose note is a paragraph: the control sits under the
     /// words, always. Side by side, whether it wrapped depended on the note's length, so two such rows in one
     /// group came out different, one with its note squeezed into a narrow column.
-    fn crow_under(t: &Theme, label: &'static str, note: &'static str, ctl: AnyElement) -> AnyElement {
+    fn crow_under(t: &Theme, label: &'static str, note: impl Into<SharedString>, ctl: AnyElement) -> AnyElement {
         div()
             .w_full()
             .flex()
@@ -2242,10 +2244,14 @@ impl SettingsView {
                     v.send(serde_json::json!({"op":"keep_awake","machine":id,"keep_awake":!on}), cx);
                 },
             ));
-            let note = if m.has("keep_awake") {
+            let base_note = if m.has("keep_awake") {
                 "While a chat works or this computer runs the server, ask the system to stay awake on power. Uses more energy. Stops on battery."
             } else {
                 "Support unconfirmed. Update the helper and check the connection. Staying awake uses more energy and stops on battery."
+            };
+            let note = match m.awake_status_line() {
+                Some(status) => format!("{status} {base_note}"),
+                None => base_note.to_string(),
             };
             about.push(Self::crow_under(
                 t,
@@ -3903,12 +3909,12 @@ impl SettingsView {
             }))
         };
         let Some(plan) = &r.plan else {
-            return box_.child(choose("review", "Remove Switchboard from this computer")).into_any_element();
+            return box_.child(choose("review", "Review app removal")).into_any_element();
         };
         box_ = box_.child(ui::wrap(
-            "Only the app moves to the Trash. Chats, sign-ins, settings, shortcuts, the helper and the server stay.",
+            "Only the app moves to the Trash. The helper, home server, chats, settings, sign-ins, keys, caches and shortcuts stay.",
         ));
-        for (verb, items) in [("Remove", &plan.remove), ("Keep", &plan.keep)] {
+        for (verb, items) in [("Remove", &plan.files.remove), ("Keep", &plan.files.keep)] {
             for item in items {
                 box_ = box_.child(ui::wrap(format!("{verb} {}", item.path.display())).text_size(px(13.)));
             }
@@ -3991,6 +3997,26 @@ impl SettingsView {
                 &format!("Switchboard {}. Updating keeps your saved settings and setup choices.", sb_core::version()),
             ))
             .child(Self::row(t, "New versions", Some(&crate::update::status_line(app)), ctl))
+            .child(Self::row(
+                t,
+                "App storage",
+                self.download_space.as_deref(),
+                div()
+                    .flex()
+                    .child(ui::ghost(t, "cache-size", Some("Check size"), None).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.download_space = Some(crate::update::download_space(false));
+                            cx.notify();
+                        },
+                    )))
+                    .child(ui::ghost(t, "cache-clear", Some("Clear downloads"), None).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.download_space = Some(crate::update::download_space(true));
+                            cx.notify();
+                        },
+                    )))
+                    .into_any_element(),
+            ))
             .children(self.model_notes_row(t, cx))
             .child(self.removal_panel(t, cx))
             .into_any_element()

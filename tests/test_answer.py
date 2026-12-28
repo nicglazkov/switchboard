@@ -539,6 +539,7 @@ class AnswerTest(AnswerBase):
 
     def test_interrupt(self):
         box, _ = self.ask()
+        self.assertIn('question', self.rpc('interrupt', by=BY, voice=True)['error'])
         self.assertEqual(self.rpc('interrupt', by=BY)['how'], 'prompt')
         d = self.decision(box)
         self.assertEqual((d['behavior'], d['interrupt']), ('deny', True))

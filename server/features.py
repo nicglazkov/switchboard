@@ -2047,6 +2047,20 @@ def clean_why(s):
     return s if s[-1] in '.!?' else s + '.'
 
 
+def route_tools(cands, prompt):
+    # A general topic ("train", "Swift") is a preference. Concrete build commands need the actual tool.
+    hard = [key for key, pattern in (
+        ('ios', r'\b(?:xcodebuild|xcrun|requires? xcode)\b'),
+        ('android', r'\b(?:adb (?:install|shell|devices)|requires? (?:the )?android sdk)\b'),
+        ('cuda', r'\b(?:nvcc|requires? cuda)\b'),
+        ('windows', r'\b(?:requires? windows|windows.only build)\b'),
+    ) if re.search(pattern, prompt, re.I)]
+    needs = [k for k, rx in NEED_RE if rx.search(prompt)]
+    eligible = [c for c in cands if all(has_need(c[2], k) for k in hard)]
+    best = max((sum(has_need(c[2], k) for k in needs) for c in eligible), default=0)
+    return [c for c in eligible if sum(has_need(c[2], k) for k in needs) == best], hard
+
+
 def rules_pick(cands, prompt, folder='', busy=None):
     """cands: [(name, label, caps)]. (name, folder, why) by keywords, then a named repo, then room (busy chats, free memory)."""
     needs = [k for k, rx in NEED_RE if rx.search(prompt or '')]
@@ -2388,8 +2402,8 @@ class Auto:
         prompt, folder = str(prompt or '')[:8000], str(folder or '').strip().strip('/\\')
         allowed = set(only) if only is not None else None
         ag = 'codex' if codex else (agent or 'claude').strip().lower()
-        if ag == 'codex':
-            # Codex work stays within the selected provider; never send its prompt to Claude.
+        if ag != 'claude':
+            # Never send another provider’s prompt to Claude for a routing decision.
             rules_only = True
         if ag not in ('claude', 'codex', *fleet_mod.ACP):
             raise self.HttpError(400, fleet_mod.AGENTS_ARE)
@@ -2429,6 +2443,15 @@ class Auto:
         by = {m['name']: m for m in snap['machines']}
         busy = {n: sum(1 for s in (by.get(n) or {}).get('sessions') or [] if s.get('status') == 'busy' and not s.get('stalled'))
                 for n, _, _ in cands}
+        askers = cands
+        cands, required = route_tools(cands, prompt)
+        if not cands:
+            capable = {m['name'] for m in snap['machines'] if not m.get('online')
+                       and (allowed is None or m['name'] in allowed)
+                       and all(has_need(self.caps(m['name']), k) for k in required)}
+            if capable and any(self.enabled().get(n) and self._agent_ok(by[n], ag, account) for n in capable):
+                raise self.unavailable(snap, ag, account, capable)
+            raise self.HttpError(400, 'No available computer has ' + and_join([NEED_NAME[k] for k in required]) + '.')
         name, rfolder, why = rules_pick(cands, prompt, folder, busy=busy)
         pick = {'machine': name, 'folder': rfolder, 'why': why, 'by': 'rules'}
         ai = self.ai_on()
@@ -2437,7 +2460,7 @@ class Auto:
         if not rules_only and ai:
             t0 = time.time()
             try:
-                pick = self.ask_claude(cands, snap, prompt, folder)
+                pick = self.ask_claude(cands, snap, prompt, folder, askers)
                 pick['ms'] = round((time.time() - t0) * 1000)
             except Exception as e:
                 log(f'auto: Claude did not pick ({e}); the rules did')
@@ -2449,7 +2472,13 @@ class Auto:
         else:
             pick['folder'] = repo_match(caps.get('repos'), pick.get('folder')) or ''
             pick['create'] = False
-        return dict(pick, ok=True, label=self.app._label(pick['machine']))
+        eligible = {n for n, _, _ in cands}
+        alternatives = [{'machine': n, 'label': label, 'why': (
+            'Missing ' + and_join([NEED_NAME[k] for k in sorted(set(required).union(
+                k for k, rx in NEED_RE if rx.search(prompt))) if not has_need(c, k)]) + '.'
+            if n not in eligible else ('Also eligible. ' + (f"{busy[n]} active chat" + ('s.' if busy[n] != 1 else '.') if busy[n] else 'No active chats.')))}
+            for n, label, c in askers if n != pick['machine']]
+        return dict(pick, ok=True, label=self.app._label(pick['machine']), alternatives=alternatives)
 
     def ai_on(self):
         """Whether the user turned on Claude picks for Auto (the ai_auto_machine setting, options.py)."""
@@ -2465,8 +2494,8 @@ class Auto:
         mac = [n for n, _, c in cands if c.get('os') == 'mac' and ((by.get(n) or {}).get('launcher') or {}).get('alive')]
         return win + mac
 
-    def ask_claude(self, cands, snap, prompt, folder):
-        askers = self.askers(cands, snap)
+    def ask_claude(self, cands, snap, prompt, folder, available=None):
+        askers = self.askers(available or cands, snap)
         if not askers:
             raise RuntimeError('no computer can ask Claude right now')
         by = {m['name']: m for m in snap['machines']}
@@ -2670,7 +2699,7 @@ def quick_topic(task, room, any_name=True):
 class Dispatch:
     LINKS, topic = ORIGIN_LINKS, staticmethod(quick_topic)
     # what a task's record keeps of one turn of its chat: a message to it starts over (subchats.tell)
-    PER_TURN = ASK_KEYS + ('report', 'report_end', 'note', 'unread', 'blind', 'error', 'unsure', 'done_at', 'read_at', 'stopped', 'stop_after', 'stop_tries',
+    PER_TURN = ASK_KEYS + ('report', 'report_end', 'note', 'unread', 'blind', 'error', 'failed_at', 'unsure', 'done_at', 'read_at', 'stopped', 'stop_after', 'stop_tries',
                            'answered', 'without', 'launched', 'old', 'before', 'unsent', 'stop')
 
     def __init__(self, app, auto, http_error):
@@ -2783,7 +2812,7 @@ class Dispatch:
             if isinstance(acct, str) and isinstance(body.get('machine'), str) and body['machine'] in app.fleet.machines:
                 app.sure_of(body['machine'], 'that account')
             raise self.HttpError(400, 'No computer has that account.')
-        target, pick, defer_auto = body.get('machine'), None, False
+        target, pick, defer_auto = body.get('machine', 'auto'), None, False
         when = None
         if target == 'auto':
             when = self.later.parse(body.get('when'), 'auto', acct)
@@ -3607,6 +3636,19 @@ class Dispatch:
             rec.pop('report', None)
             self._ask(rec, now, kind, words, last_use(row))
             poll_soon(rec['machine'])
+            return
+        if row.get('turn_error') and status not in ('busy', 'waiting'):
+            old = rec.get('old') or {}
+            if (old.get('failure') == row['turn_error'] and old.get('failed_at') == row.get('last_ts')
+                    and now - rec['launched'] < OLD_REPORT_S):
+                self._going_on(rec)
+                poll_soon(rec['machine'])
+                return
+            rec.pop('report', None)
+            rec.pop('report_end', None)
+            rec.pop('unread', None)
+            self._over(rec, 'failed', now)
+            rec['error'], rec['failed_at'] = row['turn_error'], row.get('last_ts')
             return
         replied = (row.get('ctx') or 0) > 0 or row.get('agent') in fleet_mod.ACP  # (busy there from the first message on)
         if (status == 'idle' and replied) or (status not in LIVE and (replied or now - rec['launched'] > 60)):
@@ -4763,7 +4805,9 @@ class Features:
         if m:
             return self.workspace.stop_remote_run(m.group(1), body)
         if path == '/api/groups':
-            return self.groups.op(body)
+            out = self.groups.op(body)
+            self.app.bump()
+            return out
         if path == '/api/budget':
             body = dict(body)
             return self.budget_for(self.account_arg(body.pop('account', None))).op(body)

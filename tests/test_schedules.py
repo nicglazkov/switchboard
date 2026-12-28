@@ -232,6 +232,8 @@ class SchedulesServerTest(unittest.TestCase):
     def test_monthly_tool_watch_schedule_preset_validates_and_runs_on_the_first(self):
         import json
         preset_path = Path(__file__).resolve().parent.parent / 'docs' / 'specs' / '2026-12-24-feature-push' / 'tool-watch-schedule.json'
+        if not preset_path.exists():
+            self.skipTest('the public copy does not have this preset')
         body = json.loads(preset_path.read_text(encoding='utf-8'))
         # Test against a concrete machine so build_new_plan runs without Auto enabled in this fixture.
         body['machine'] = 'desk'

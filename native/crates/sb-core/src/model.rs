@@ -284,6 +284,7 @@ pub struct Session {
     pub handoff: bool,
     pub repeats: u32,
     pub stalled: bool,
+    pub turn_error: Option<String>,
     pub waiting: bool,
     pub stale: bool,
     /// What it is doing, from the server (or worked out from an older server's status).
@@ -703,6 +704,9 @@ impl Session {
         !link || (self.as_of > 0.0 && now - self.as_of > LIVE_STALE)
     }
     pub fn word(&self, now: f64) -> &'static str {
+        if self.turn_error.is_some() {
+            return crate::chat_states::FAILED;
+        }
         if self.parked(now) {
             return crate::chat_states::PARKED;
         }
@@ -1828,6 +1832,7 @@ pub fn session_at(
         bg_id: s.bg_id.clone().filter(|u| !u.is_empty()),
         handoff: s.handoff.unwrap_or(false),
         repeats,
+        turn_error: s.turn_error.clone(),
         stalled,
         waiting,
         stale,

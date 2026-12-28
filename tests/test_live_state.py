@@ -240,6 +240,27 @@ class ServerLiveTest(unittest.TestCase):
         self.app.ping({'machine': 'desk', 'session_id': SID_A, 'why': 'wait', 'kind': 'permission_prompt'})
         self.assertEqual(self.row()[2]['activity'], 'needs')
 
+    def test_a_failed_chat_stops_saying_so_once_it_works_again(self):
+        self.f.rows = [s(state='failed', turn_error='Usage limit reached.')]
+        self.app.fleet.poll()
+        self.assertEqual(self.row()[2]['turn_error'], 'Usage limit reached.')
+        self.now[0] = NOW + 5
+        self.app.ping({'machine': 'desk', 'session_id': SID_A, 'why': 'stop'})  # the failed turn's own end
+        self.assertEqual(self.row()[2]['turn_error'], 'Usage limit reached.')
+        for ping, act in (({'why': 'prompt'}, 'working'), ({'why': 'status', 'ctx': 41_000}, 'working'),
+                          ({'why': 'wait', 'kind': 'permission_prompt'}, 'needs')):
+            self.app.ping(dict({'machine': 'desk', 'session_id': SID_A}, **ping))
+            row = self.row()[2]
+            self.assertEqual((row['activity'], row.get('turn_error'), row.get('state')), (act, None, None), ping)
+        self.now[0] = NOW + 12  # it failed again: the machine says so
+        self.app.fleet.poll()
+        self.assertEqual(self.row()[2]['turn_error'], 'Usage limit reached.')
+        self.f.rows = [s(state='failed', status='stopped', turn_error='Usage limit reached.')]
+        self.app.fleet.poll()
+        self.now[0] = NOW + 13
+        self.app.ping({'machine': 'desk', 'session_id': SID_A, 'why': 'prompt'})  # late, for a chat that has closed
+        self.assertEqual(self.row()[2]['turn_error'], 'Usage limit reached.')
+
     def test_held_comes_from_the_guard(self):
         self.f.rows = [s(status='waiting')]
         self.app.fleet.poll()

@@ -138,6 +138,17 @@ class GroupsTest(unittest.TestCase):
         self.assertEqual(self.app.get('/api/groups')['groups'],
                          [{'id': 'abcd1234', 'name': '', 'color': 'grey', 'members': [sid(1)]}])
 
+    def test_group_changes_bump_stream_version(self):
+        v0 = self.app.version
+        g = self.op(op='create', name='Review', color='blue')['group']
+        self.assertGreater(self.app.version, v0)
+        v1 = self.app.version
+        self.op(op='add', id=g['id'], thread=sid(1))
+        self.assertGreater(self.app.version, v1)
+        v2 = self.app.version
+        self.op(op='delete', id=g['id'])
+        self.assertGreater(self.app.version, v2)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1,0 +1,557 @@
+//! No audio or UI here. Time is seconds since the start of the conversation.
+use sb_core::talk::{ApiTranscript, new_id};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+
+pub fn normalized(s: &str) -> String {
+    s.to_lowercase()
+        .replace('’', "'")
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn safe(s: &str) -> bool {
+    let s = s.trim();
+    !s.is_empty()
+        && !s.starts_with(['!', '/'])
+        && !s.chars().any(char::is_control)
+        && !matches!(normalized(s).as_str(), "exit" | "quit" | "logout" | "bye")
+        && s.chars().count() <= 400_000
+}
+
+fn delay(s: &str, duration: f64) -> f64 {
+    let tail = normalized(s);
+    let last = tail.split_whitespace().next_back().unwrap_or("");
+    let complete = s.ends_with(['.', '!', '?', '。', '？', '！']);
+    if s.ends_with(',')
+        || matches!(
+            last,
+            "and"
+                | "so"
+                | "because"
+                | "um"
+                | "uh"
+                | "or"
+                | "but"
+                | "then"
+                | "one"
+                | "two"
+                | "three"
+                | "first"
+                | "second"
+                | "third"
+        )
+        || (!complete && last.chars().all(char::is_numeric))
+    {
+        3.5
+    } else if duration >= 60. {
+        2.5
+    } else if complete {
+        0.8
+    } else {
+        1.6
+    }
+}
+
+#[derive(Default)]
+pub struct Mind {
+    pub words: String,
+    pub locked: bool,
+    pub muted: bool,
+    pub heard: String,
+    pub cut: Option<String>,
+    pub waiting: bool,
+    pub more: bool,
+    pub suppressed: bool,
+    pub echo: String,
+    pub until: f64,
+    ignored: String,
+    committed: String,
+    began: f64,
+    changed: f64,
+    release: bool,
+    manual_end: Option<f64>,
+}
+
+pub fn tail(s: &str, n: usize) -> String {
+    s.chars().rev().take(n).collect::<Vec<_>>().into_iter().rev().collect()
+}
+
+impl Mind {
+    pub fn activity(&mut self, now: f64) {
+        if !self.words.is_empty() {
+            self.changed = self.changed.max(now);
+        }
+    }
+
+    pub fn recognize(&mut self, input: &str, now: f64, playback: Option<&str>) -> bool {
+        if self.muted {
+            return false;
+        }
+        let mut text = input.trim().to_owned();
+        let phrase = normalized(&text);
+        if phrase.is_empty() {
+            return false;
+        }
+        if playback.is_some() || now < self.until {
+            let recent = if now < self.until { self.echo.as_str() } else { "" };
+            let sample = normalized(&format!("{} {}", recent, tail(playback.unwrap_or_default(), 120)));
+            if matches!(phrase.as_str(), "mm hm" | "mm hmm" | "mhm" | "yeah" | "right" | "okay")
+                || format!(" {sample} ").contains(&format!(" {phrase} "))
+            {
+                self.ignored = phrase;
+                return false;
+            }
+        }
+        if !self.ignored.is_empty() {
+            if phrase == self.ignored {
+                return false;
+            }
+            if phrase.starts_with(&format!("{} ", self.ignored)) {
+                text =
+                    text.split_whitespace().skip(self.ignored.split_whitespace().count()).collect::<Vec<_>>().join(" ");
+                let rest = normalized(&text);
+                if rest.is_empty()
+                    || playback.is_some_and(|p| format!(" {} ", normalized(p)).contains(&format!(" {rest} ")))
+                {
+                    self.ignored = phrase;
+                    return false;
+                }
+            }
+        }
+        if self.waiting {
+            self.more = true;
+            self.waiting = false;
+        }
+        self.suppressed = true;
+        if self.words.is_empty() {
+            self.began = now;
+        }
+        let words = format!("{} {}", self.committed, text).trim().to_owned();
+        if words != self.words {
+            self.changed = now;
+            self.words = words;
+        }
+        let key = normalized(&self.words);
+        self.locked |= ["take your time", "wait until i'm done", "let me talk", "wait until i ask"]
+            .iter()
+            .any(|s| key.starts_with(*s));
+        self.release = self.locked
+            && key != "wait until i'm done"
+            && (key == "i'm done" || key.ends_with(" i'm done") || key.ends_with("okay go ahead"));
+        true
+    }
+
+    pub fn seal(&mut self) {
+        self.committed.clone_from(&self.words);
+        self.ignored.clear();
+    }
+
+    pub fn hold(&mut self) {
+        self.locked = !self.words.is_empty();
+        self.release = false;
+        self.manual_end = None;
+    }
+
+    pub fn released(&mut self, now: f64) {
+        self.manual_end = Some(now);
+    }
+
+    pub fn due(&self, now: f64) -> bool {
+        !self.muted
+            && !self.words.is_empty()
+            && if self.locked {
+                self.release && now - self.changed >= 0.8
+            } else if let Some(at) = self.manual_end {
+                now - at.max(self.changed) >= 0.4
+            } else {
+                now - self.changed >= delay(&self.words, now - self.began)
+            }
+    }
+
+    pub fn clear(&mut self) {
+        self.words.clear();
+        self.committed.clear();
+        self.ignored.clear();
+        self.release = false;
+        self.locked = false;
+        self.manual_end = None;
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Draft {
+    pub prep: Value,
+    pub prep_id: String,
+    pub send_id: String,
+    pub wire: Option<String>,
+    pub job: Option<String>,
+    pub at: u64,
+    pub uncertain: bool,
+    pub wake: bool,
+}
+
+impl Draft {
+    pub fn new(key: &str, lease: &str, mind: &Mind, at: u64) -> Self {
+        let (machine, sid) = key.split_once(':').unwrap_or_default();
+        let prep = json!({"machine":machine,"sid":sid,"id":lease,"op":"next","message_id":new_id(),
+            "text":mind.words,"cut":mind.cut.is_some(),"heard":mind.cut.as_deref().unwrap_or(""),"more":mind.more});
+        Self { prep, prep_id: new_id(), send_id: new_id(), wire: None, job: None, at, uncertain: false, wake: false }
+    }
+
+    pub fn body(&self) -> (Value, String) {
+        match &self.wire {
+            None => (self.prep.clone(), self.prep_id.clone()),
+            Some(text) => (
+                json!({"machine":self.prep["machine"],"sid":self.prep["sid"],
+                "id":self.prep["message_id"],"text":text,"voice":true,"wake":self.wake,"when":"idle"}),
+                self.send_id.clone(),
+            ),
+        }
+    }
+
+    pub fn belongs_to(&self, key: &str) -> bool {
+        key.split_once(':').is_some_and(|(machine, sid)| self.prep["machine"] == machine && self.prep["sid"] == sid)
+    }
+
+    pub fn fresh(&self, now: u64) -> bool {
+        // The durable request receipt expires after 900 seconds. Job history can be pruned.
+        now >= self.at && now - self.at < 14 * 60
+    }
+}
+
+#[derive(Default)]
+pub struct Feed {
+    pub after: Option<u64>,
+    pub expect: Option<String>,
+    pub working: bool,
+    seen: HashMap<(u64, String), String>,
+    pending: Option<String>,
+    mentioned: bool,
+}
+
+impl Feed {
+    pub fn read(&mut self, page: ApiTranscript, discard: bool) -> Vec<String> {
+        let baseline = self.after.is_none() || page.reset;
+        if baseline {
+            self.seen.clear();
+            self.pending = None;
+        }
+        self.after = Some(page.end);
+        self.working = page.working.unwrap_or(self.working);
+        let mut out = Vec::new();
+        for (idx, item) in page.items.into_iter().enumerate() {
+            let raw = item.text.unwrap_or_default();
+            let offset =
+                item.o.unwrap_or_else(|| if item.id.is_some() { 0 } else { page.start.saturating_add(idx as u64) });
+            let key = (offset, format!("{}:{}", item.k, item.id.unwrap_or_default()));
+            let old = self.seen.insert(key, raw.clone());
+            if old.as_ref() == Some(&raw) {
+                continue;
+            }
+            if item.k == "user" {
+                out.clear();
+                self.pending = None;
+                self.mentioned = false;
+                if !baseline && self.expect.as_ref().is_some_and(|w| w == &raw || Some(w) == item.paste.as_ref()) {
+                    self.expect = None;
+                }
+                continue;
+            }
+            if baseline || discard || self.expect.is_some() {
+                continue;
+            }
+            if item.k != "text" {
+                if old.is_none() {
+                    self.flush(&mut out, true);
+                }
+                continue;
+            }
+            let Some(suffix) = raw.strip_prefix(old.as_deref().unwrap_or("")) else {
+                self.pending = None;
+                continue;
+            };
+            if old.is_none() {
+                self.flush(&mut out, true);
+            }
+            self.pending.get_or_insert_with(String::new).push_str(suffix);
+            self.flush(&mut out, !self.working);
+        }
+        if discard || self.expect.is_some() {
+            self.pending = None;
+        }
+        if !self.working {
+            self.flush(&mut out, true);
+        }
+        out
+    }
+
+    fn flush(&mut self, out: &mut Vec<String>, end: bool) {
+        let Some(text) = self.pending.take() else { return };
+        let mut fence = None;
+        let mut used = 0;
+        let mut pos = 0;
+        for line in text.split_inclusive('\n') {
+            pos += line.len();
+            let trimmed = line.trim();
+            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                let marker = &trimmed[..3];
+                if fence == Some(marker) {
+                    fence = None;
+                    used = pos;
+                } else if fence.is_none() {
+                    fence = Some(marker);
+                }
+                continue;
+            }
+            if fence.is_some() {
+                continue;
+            }
+            let mut part = line;
+            if !end && !line.ends_with('\n') {
+                let Some((i, c)) = line.char_indices().rev().find(|(i, c)| {
+                    ".!?。？！".contains(*c) && line[*i + c.len_utf8()..].chars().next().is_none_or(char::is_whitespace)
+                }) else {
+                    break;
+                };
+                part = &line[..i + c.len_utf8()];
+                if part.matches('`').count() % 2 != 0 || part.contains('[') {
+                    break;
+                }
+            }
+            let low = trimmed.to_lowercase();
+            let skip = line.starts_with("    ")
+                || line.starts_with('\t')
+                || line.contains('|')
+                || [
+                    "git ",
+                    "sudo ",
+                    "npm ",
+                    "pip ",
+                    "curl ",
+                    "brew ",
+                    "python ",
+                    "python3 ",
+                    "swift ",
+                    "cargo ",
+                    "rm ",
+                    "func ",
+                    "let ",
+                    "var ",
+                    "const ",
+                    "import ",
+                    "def ",
+                    "class ",
+                    "export ",
+                    "docker ",
+                    "xcodebuild ",
+                    "$ ",
+                ]
+                .iter()
+                .any(|p| low.starts_with(*p))
+                || ["token", "secret", "password", "passphrase", "api key", "bearer"].iter().any(|p| low.contains(*p));
+            if !end && !line.ends_with('\n') && skip {
+                break;
+            }
+            if skip && part.len() < line.len() {
+                break;
+            }
+            used = pos - line.len() + part.len();
+            if skip {
+                continue;
+            }
+            let mut sentence = String::new();
+            let mut prose = part.to_string();
+            while let Some(start) = prose.find("](") {
+                let Some(end) = prose[start..].find(')') else {
+                    prose.truncate(start);
+                    break;
+                };
+                prose.replace_range(start..=start + end, "");
+            }
+            let prose = prose.replace("![", "").replace('[', "");
+            for section in prose.split('`').step_by(2) {
+                for word in section.split_whitespace() {
+                    if word.contains(['/', '\\', '|'])
+                        || word.contains("](")
+                        || word
+                            .split_once('.')
+                            .is_some_and(|(_, rest)| rest.chars().take_while(|c| c.is_alphabetic()).count() >= 2)
+                    {
+                        continue;
+                    }
+                    let word = word.trim_start_matches(['#', '>', '-']).replace(['*', '_', '~'], "");
+                    if !word.chars().any(char::is_alphanumeric) {
+                        continue;
+                    }
+                    if !sentence.is_empty() {
+                        sentence.push(' ');
+                    }
+                    sentence.push_str(&word);
+                    if word.ends_with(['.', '!', '?', '。', '？', '！']) || sentence.len() >= 300 {
+                        out.push(std::mem::take(&mut sentence));
+                    }
+                }
+            }
+            if !sentence.is_empty() {
+                out.push(sentence);
+            }
+        }
+        self.mentioned |= !out.is_empty();
+        if end && !self.mentioned && !text.trim().is_empty() {
+            out.push("The details are in the chat.".into());
+            self.mentioned = true;
+        }
+        if !end && used < text.len() {
+            self.pending = Some(text[used..].to_owned());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn page(entries: Value, working: bool) -> ApiTranscript {
+        serde_json::from_value(json!({"items":entries,"working":working})).unwrap()
+    }
+
+    #[test]
+    fn pauses_follow_the_words_and_long_turns() {
+        for (text, seconds, expected) in [
+            ("Ready?", 0., 0.8),
+            ("Maybe", 8., 1.6),
+            ("so", 0., 3.5),
+            ("First", 0., 3.5),
+            ("Item 3", 0., 3.5),
+            ("Ready?", 65., 2.5),
+            ("and", 75., 3.5),
+        ] {
+            assert_eq!(delay(text, seconds), expected);
+        }
+        for s in ["", "/clear", "!run", "exit", "hello\rthere"] {
+            assert!(!safe(s));
+        }
+        assert!(safe("Can we stop here?"));
+    }
+
+    #[test]
+    fn long_turn_survives_request_boundaries_and_mute() {
+        let mut m = Mind::default();
+        m.recognize("Wait until I ask you to respond", 0., None);
+        m.seal();
+        for n in 1..=24 {
+            m.recognize(&format!("Part {n}"), n as f64 * 50., None);
+            m.seal();
+            assert!(!m.due(n as f64 * 50. + 4.));
+        }
+        m.muted = true;
+        assert!(!m.recognize("I'm done", 1201., None));
+        m.muted = false;
+        assert!(m.words.ends_with("Part 23 Part 24"));
+        m.recognize("I'm done", 1202., None);
+        assert!(m.due(1203.));
+        m.clear();
+        assert!(!m.due(1300.));
+    }
+
+    #[test]
+    fn release_waits_for_a_final_revision_and_mute_locks_it() {
+        let mut m = Mind::default();
+        m.recognize("Draft", 1., None);
+        m.released(2.);
+        m.recognize("Draft this", 2.3, None);
+        assert!(!m.due(2.5));
+        assert!(m.due(2.8));
+        m.hold();
+        assert!(!m.due(20.));
+    }
+
+    #[test]
+    fn new_audio_extends_the_pause_while_recognition_catches_up() {
+        let mut m = Mind::default();
+        m.recognize("First thought.", 1., None);
+        m.activity(1.7);
+        assert!(!m.due(2.1));
+        assert!(m.due(2.6));
+        m.clear();
+        m.echo = "cancel that".into();
+        m.until = 3.;
+        assert!(m.recognize("cancel that", 4., Some("New reply")));
+    }
+
+    #[test]
+    fn echo_does_not_interrupt_and_more_is_kept() {
+        let mut m = Mind { waiting: true, ..Default::default() };
+        assert!(!m.recognize("yeah", 0., Some("Here is the plan")));
+        assert!(!m.recognize("the plan", 0.1, Some("Here is the plan")));
+        assert!(m.recognize("the plan actually wait", 0.2, Some("Here is the plan")));
+        assert_eq!(m.words, "actually wait");
+        assert!(m.more && m.suppressed);
+    }
+
+    #[test]
+    fn retries_keep_the_lease_message_and_file_receipt_distinct() {
+        let m = Mind { words: "continue".into(), cut: Some("You heard this".into()), ..Default::default() };
+        let mut d = Draft::new("work:chat", &new_id(), &m, 10);
+        let (prepare, first) = d.body();
+        assert_eq!(prepare["heard"], "You heard this");
+        assert_ne!(prepare["id"], prepare["message_id"]);
+        assert!(!d.fresh(850));
+        d.wire = Some("Read the full message in /up/spoken-message.txt".into());
+        d.uncertain = true;
+        let saved: Draft = serde_json::from_slice(&serde_json::to_vec(&d).unwrap()).unwrap();
+        let (send, second) = saved.body();
+        assert_ne!(first, second);
+        assert_eq!(send["id"], prepare["message_id"]);
+        assert_eq!(send["voice"], true);
+        assert_eq!(send["wake"], false);
+        assert_eq!((send, second), d.body());
+        assert!(saved.belongs_to("work:chat"));
+        assert!(!saved.belongs_to("work:other"));
+        assert!(saved.fresh(849));
+        assert!(!saved.fresh(850));
+        assert!(!saved.fresh(10 + 23 * 3600));
+    }
+
+    #[test]
+    fn historical_words_after_a_reset_cannot_unlock_playback() {
+        let mut f = Feed::default();
+        f.read(page(json!([]), false), false);
+        f.expect = Some("continue".into());
+        let mut old = page(json!([{"k":"user","text":"continue"}]), false);
+        old.reset = true;
+        f.read(old, false);
+        assert_eq!(f.expect.as_deref(), Some("continue"));
+    }
+
+    #[test]
+    fn growing_replies_and_tools_are_spoken_once() {
+        let mut f = Feed::default();
+        let mut read = |text: &str, work| f.read(page(json!([{"k":"text","o":1,"text":text}]), work), false);
+        assert!(read("Old.", true).is_empty());
+        assert_eq!(read("Old. First. Sec", true), ["First."]);
+        assert_eq!(read("Old. First. Second. Last", true), ["Second."]);
+        assert_eq!(read("Old. First. Second. Last", false), ["Last"]);
+        assert!(read("Old. First. Second. Last", false).is_empty());
+        assert_eq!(
+            f.read(page(json!([{"k":"text","o":2,"text":"Checking"},{"k":"tool","o":3}]), true), false),
+            ["Checking"]
+        );
+    }
+
+    #[test]
+    fn interrupted_reply_waits_for_matching_user_and_skips_code() {
+        let mut f = Feed::default();
+        f.read(page(json!([]), false), false);
+        f.expect = Some("wait".into());
+        assert!(f.read(page(json!([{"k":"text","text":"Old answer."}]), false), false).is_empty());
+        let reply = "**Read** [this](https://example.org) first. Change `mode` now.\n```\nprivate\n```\ncol | row\nTry /tmp/file before continuing.";
+        assert_eq!(
+            f.read(page(json!([{"k":"user","o":2,"text":"wait"},{"k":"text","o":3,"text":reply}]), false), false),
+            ["Read this first.", "Change now.", "Try before continuing."]
+        );
+    }
+}

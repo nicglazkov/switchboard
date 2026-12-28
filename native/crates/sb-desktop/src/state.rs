@@ -1869,6 +1869,20 @@ impl AppState {
         }
     }
 
+    pub fn track_settings(&self) -> Option<crate::save::Receipt> {
+        self.settings_path.as_ref().map(|p| {
+            let Ok(bytes) = serde_json::to_vec_pretty(&self.settings) else {
+                return crate::save::Receipt::failed();
+            };
+            crate::save::tracked(crate::save::Write {
+                path: p.clone(),
+                bytes: Some(bytes),
+                bak: SETTINGS_BAK,
+                force: true,
+            })
+        })
+    }
+
     /// Saves the settings after something the app noted by itself (the server that answered, a notice that
     /// timed out). While a damaged settings file has no good copy this writes nothing: see `write_settings`.
     fn save_settings_quietly(&self) {
@@ -2870,12 +2884,12 @@ impl AppState {
     }
 
     /// Such a start goes out: its id is known again if the same is asked while nobody knows its end.
-    pub fn agy_start_out(&mut self, (id, body): (String, String)) {
+    pub fn agy_start_out(&mut self, (id, body): (String, String)) -> Option<crate::save::Receipt> {
         // (counted from the first time it went out)
         if self.settings.unsure_start.as_ref().is_none_or(|u| u.id != id) {
             self.settings.unsure_start = Some(talk::UnsureStart { body, id, at: Self::now() });
-            self.save_settings();
         }
+        self.track_settings()
     }
 
     /// The server's answer to a start: what to say when it wasn't a yes.
@@ -5108,7 +5122,7 @@ impl AppState {
         req: NewRequest,
         label: String,
         name: String,
-        once: Option<String>,
+        once: (String, Vec<crate::save::Receipt>),
         done: impl FnOnce(Result<Option<String>, CoreError>, &mut App) + 'static,
         cx: &mut Context<Self>,
     ) {
@@ -5116,9 +5130,9 @@ impl AppState {
         let kind = if req.machine == "auto" { JobKind::Auto } else { JobKind::Start };
         self.call(
             cx,
-            move |core| match once {
-                Some(id) => core.start_once(req, &id),
-                None => core.start_new(req),
+            move |core| {
+                crate::save::before_send(once.1)?;
+                core.start_once(req, &once.0)
             },
             move |st, res, cx| {
                 match res {

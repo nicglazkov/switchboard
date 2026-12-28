@@ -1009,8 +1009,15 @@ impl SettingsView {
         let mut card = div().flex().flex_col().gap(px(12.)).text_color(t.ink2).text_size(px(13.)).child(Self::head(
             t,
             "Connections",
-            "This computer only. Changing the relay can disconnect devices. Update each device or pair it again.",
+            "Connect paired devices directly first. Change home, then save the same choice on each device before leaving the network.",
         ));
+        if let Some((used, left)) = app.keys.server.as_ref().and_then(|r| r.relay_files) {
+            card = card.child(ui::wrap(format!(
+                "Relay files this month: {} MB used, {} MB left.",
+                used / 1_000_000,
+                left / 1_000_000
+            )));
+        }
         let unknown = keys::NodeStatus::default();
         let n = app.keys.node.as_ref().unwrap_or(&unknown);
         if app.keys.node.is_none() {

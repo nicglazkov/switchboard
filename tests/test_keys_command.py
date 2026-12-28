@@ -335,7 +335,7 @@ class Downloads(scripts.Scripts):
                 self.shim('launchctl', scripts.LOGGED)
                 self.shim('systemctl', scripts.LOGGED)
                 shutil.rmtree(self.tmp / 'kit-1.0.0', ignore_errors=True)
-                code, out = self.run_script(self.kit('1.0.0'), '--yes', '--no-setup', '--plain', '--no-start', '--no-hub')
+                code, out = self.run_script(self.kit('1.0.0'), '--yes', '--no-setup', '--plain', '--service', '--no-start', '--no-hub')
                 self.assertEqual(code, 0, out)
                 port = self.env['SWITCHBOARD_DOWNLOADS_PORT']
                 py, app, dl = str(self.fake / 'python3'), str(self.share / 'app'), str(self.share / 'downloads')
@@ -651,7 +651,7 @@ class WindowsScripts(unittest.TestCase):
 
     def test_without_tasks_nothing_is_registered_and_the_command_runs_the_parts_itself(self):
         inst, ctl = self.text('install-server.ps1'), self.text('switchboard.ps1')
-        task = inst[inst.index('function Task('):inst.index("Task 'SwitchboardServer'")]
+        task = inst[inst.index('function Task('):inst.index("\n    Task 'SwitchboardServer'")]
         self.assertLess(task.index('if ($NoTasks) { return }'), task.index('schtasks /Create'))
         self.assertEqual(inst.count('schtasks /Create'), 1)
         self.assertIn("$Base = if ($env:SWITCHBOARD_BASE) { $env:SWITCHBOARD_BASE } else { Join-Path $env:LOCALAPPDATA 'Switchboard' }", inst)

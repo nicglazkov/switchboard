@@ -2123,6 +2123,27 @@ impl Shared {
         Ok(Some(if waiting { Removed::Waiting } else { Removed::Done }))
     }
 
+    /// Renames a paired device on disk and publishes an updated signed roster so offline copies stay in sync (#525).
+    pub async fn rename(self: &Arc<Shared>, id: &DeviceId, name: &str) -> Result<bool, String> {
+        if self.kit.frozen() {
+            return Err(home::MOVING.into());
+        }
+        let rt = self.running()?;
+        let home = Shared::home_of(&rt)?;
+        let changed = home.paired.rename(id, name).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::InvalidInput {
+                "Use a name with 1 to 64 characters.".into()
+            } else {
+                format!("The list of paired devices couldn't be saved ({e}).")
+            }
+        })?;
+        if changed {
+            let (me, r) = (self.clone(), rt.clone());
+            tokio::spawn(async move { me.publish_while_up(&r).await });
+        }
+        Ok(changed)
+    }
+
     /// Asks the hub to forget each computer that was removed and that it may still know. Until it has, the
     /// computer's token opens the hub, so this is asked again every few seconds, and after a restart. The ones
     /// still to do, each with why.
@@ -2817,6 +2838,27 @@ impl Shared {
         let _busy = self.busy.lock().await;
         let before = self.config();
         let old = self.relay_for(before.as_ref(), before.as_ref().and_then(|c| c.home.as_ref()));
+        // A device with only the old rendezvous has no way to learn a
+        // replacement. Keep the working route until it can reach us directly.
+        let next = match url {
+            Some("switchboard") => self.offered_relay(),
+            Some("tailscale" | "same_network") => None,
+            other => other,
+        };
+        if matches!(self.role(), Role::Home)
+            && old.0.is_some()
+            && old.0.as_deref() != next
+            && self.devices()?.iter().any(|d| d.path.as_deref() != Some("direct"))
+        {
+            return Err("Connect every paired device directly first. Bring it onto the same network or use Tailscale. The relay hasn’t changed.".into());
+        }
+        if matches!(self.role(), Role::Member(_)) && old.0.as_deref() != next {
+            let confirmed = self.roster().is_some_and(|r| r.body.relay.as_deref() == next);
+            let direct = self.tunnel().is_some_and(|t| t.status().path.is_some_and(|p| p.name() == "direct"));
+            if !confirmed || !direct {
+                return Err("Connect directly to home first. Choose the same connection there, then try again.".into());
+            }
+        }
         self.set_relay(url)?;
         let new = self.relay_for(self.config().as_ref(), None);
         if old != new || self.runtime().is_some_and(|rt| rt.relay != new) {

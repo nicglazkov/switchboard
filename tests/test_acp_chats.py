@@ -820,9 +820,11 @@ class SayTest(ChatBase):
         sid = self.start('sign in')
         self.quiet(sid)
         self.assertEqual(self.lines(sid), ['user: sign in', f'note: {self.sb.ACP_SIGN_IN}'])
+        self.assertEqual(self.row(sid)['turn_error'], 'Sign in again.')
         self.ok('say', sid=sid, text='hello')
         self.quiet(sid)
         self.assertEqual(self.lines(sid)[-1], 'text: You wrote: hello')
+        self.assertNotIn('turn_error', self.row(sid))
 
     def test_an_error_never_shows_the_agents_own_words(self):
         e = self.sb.AcpError({'code': -32603, 'message': 'open https://example.com/?code=SECRET'})

@@ -1,5 +1,5 @@
 """Search everything that was said (agent/sb.py rpc_search, server/features.py Search). Every chat here is made up."""
-import json, os, random, shutil, signal, stat, sys, unittest
+import json, os, random, shutil, signal, stat, subprocess, sys, time, unittest
 from unittest import mock
 from pathlib import Path
 from tests.test_codex import SID_X, SID_Y
@@ -16,6 +16,26 @@ SID_1, SID_2 = '11111111-1111-4222-8333-444444444444', '22222222-1111-4222-8333-
 def said(who, text, at=0, **kw):
     c = text if who == 'user' else [{'type': 'text', 'text': text}]
     return dict({'type': who, 'uuid': f'{who}{at}', 'timestamp': _iso(NOW - 5000 + at), 'message': {'role': who, 'content': c}}, **kw)
+
+
+# Start a fresh interpreter before SQLite or Apple's logging can run.
+# The fixture paths are inherited from CodexBase, including the shared test index.
+SEARCH_CHILD = """
+import os, signal, sys, time
+from pathlib import Path
+from tests.helpers import fresh_sb
+sb = fresh_sb(Path(sys.argv[1]))
+sb.spawn_search = lambda *args: None
+sb.os.nice = lambda n: 0
+sb.SEARCH_INLINE = 30
+pragmas = sb._search_pragmas
+sb._search_pragmas = lambda db: (pragmas(db), db.execute('PRAGMA synchronous=OFF'))
+"""
+
+
+def search_child(tmp, script, *args):
+    return subprocess.Popen([sys.executable, '-c', SEARCH_CHILD + script, str(tmp), *map(str, args)],
+                            cwd=Path(__file__).resolve().parents[1])
 
 
 class SearchBase(Chats):
@@ -328,7 +348,7 @@ class HelperSearch(SearchBase):
         self.assertEqual(self.sids('marigold'), [SID_1])
         self.sound()
 
-    @unittest.skipUnless(hasattr(os, 'fork'), 'needs fork')
+    @unittest.skipUnless(hasattr(signal, 'SIGKILL'), 'needs SIGKILL')
     def test_a_cleanup_killed_at_any_step_is_finished_by_the_next(self):
         rnd = random.Random(8)
         sids = [f'{i:08x}-1111-4222-8333-444444444444' for i in range(8)]
@@ -341,28 +361,31 @@ class HelperSearch(SearchBase):
 
         def tidy(at):
             """One pass in a process of its own, killed just before its at-th statement."""
-            class DB:
-                def __init__(s, db):
-                    s.db, s.n = db, 0
+            child = search_child(self.tmp, """
+steps, at = Path(sys.argv[2]), int(sys.argv[3])
+class DB:
+    def __init__(s, db):
+        s.db, s.n = db, 0
 
-                def __getattr__(s, k):
-                    return getattr(s.db, k)
+    def __getattr__(s, k):
+        return getattr(s.db, k)
 
-                def execute(s, *a):
-                    s.n += 1
-                    steps.write_text(str(s.n))
-                    if s.n == at:
-                        os.kill(os.getpid(), signal.SIGKILL)
-                    return s.db.execute(*a)
-            pid = os.fork()
-            if pid:
-                return os.waitpid(pid, 0)[1]
+    def execute(s, *a):
+        s.n += 1
+        steps.write_text(str(s.n))
+        if s.n == at:
+            os.kill(os.getpid(), signal.SIGKILL)
+        return s.db.execute(*a)
+init = sb.SearchPass.__init__
+sb.SearchPass.__init__ = lambda run, db, *a, **k: init(run, DB(db), *a, **k)
+sb.run_search_index(True)
+""", steps, at or 0)
             try:
-                init = self.sb.SearchPass.__init__
-                self.sb.SearchPass.__init__ = lambda run, db, *a, **k: init(run, DB(db), *a, **k)
-                self.sb.run_search_index(True)
+                return child.wait(timeout=60)
             finally:
-                os._exit(0)
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
         self.assertEqual(tidy(None), 0)
         n, marked = int(steps.read_text()) - 8, 0  # (a little fewer another time: some are done by the clock)
         self.assertGreater(n, 40)
@@ -370,7 +393,7 @@ class HelperSearch(SearchBase):
             with self.subTest(at=at):
                 shutil.rmtree(d)
                 shutil.copytree(keep, d)
-                self.assertEqual(tidy(at), signal.SIGKILL)
+                self.assertEqual(tidy(at), -signal.SIGKILL)
                 marked += (d / 'clean').exists()
                 left = [x for i, x in enumerate(sids) if x in gone and self.left(f'mark{i:03d}z', x)]
                 self.assertTrue((d / 'clean').exists() or not left or len(left) == len(gone), 'begun, and nothing says so')
@@ -498,29 +521,35 @@ class HelperSearch(SearchBase):
         self.assertEqual(got, sids)
         self.assertEqual(self.sids('marigold', before=kw['before'], after=sids[3], same=True), sids[3:])
 
-    @unittest.skipIf(os.name == 'nt', 'fork')
     def test_several_first_searches_at_once(self):
         self.chat(SID_1, [said('user', 'marigold')])
         for turn in range(12):
             self.sb.search_remove()
             go, ready, kids = self.tmp / f'go{turn}', self.tmp / f'ready{turn}', []
             ready.mkdir()
-            for n in range(6):
-                pid = os.fork()
-                if not pid:
-                    ok = False
-                    try:
-                        (ready / str(n)).touch()
-                        while not go.exists():
-                            pass
-                        ok = self.sb.rpc({'verb': 'search', 'q': 'marigold'}, NOW, agents=[])['ok']
-                    finally:
-                        os._exit(0 if ok else 1)
-                kids.append(pid)
-            while len(list(ready.iterdir())) < 6:
-                pass
-            go.touch()
-            self.assertEqual([os.waitpid(k, 0)[1] for k in kids], [0] * 6, turn)
+            try:
+                for n in range(6):
+                    kids.append(search_child(self.tmp, """
+Path(sys.argv[2]).touch()
+go = Path(sys.argv[3])
+while not go.exists():
+    time.sleep(0.002)
+result = sb.rpc({'verb': 'search', 'q': 'marigold'}, float(sys.argv[4]), agents=[])
+if not result['ok']:
+    raise RuntimeError(result)
+""", ready / str(n), go, NOW))
+                deadline = time.monotonic() + 60
+                while len(list(ready.iterdir())) < 6:
+                    if time.monotonic() >= deadline or any(k.poll() is not None for k in kids):
+                        self.fail('A search child failed to reach the start barrier')
+                    time.sleep(0.005)
+                go.touch()
+                self.assertEqual([k.wait(timeout=60) for k in kids], [0] * 6, turn)
+            finally:
+                for k in kids:
+                    if k.poll() is None:
+                        k.kill()
+                    k.wait()
             self.assertEqual(self.sids('marigold'), [SID_1])
         self.sound()
 

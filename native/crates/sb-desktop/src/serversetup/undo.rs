@@ -25,10 +25,17 @@ pub(super) fn reversible(change: &Change) -> bool {
     !matches!(change, Change::Server { .. })
 }
 
+pub(super) fn server_matches(current: Option<&str>, base: &str) -> bool {
+    current == Some(base)
+}
+
 #[test]
 fn old_server_receipts_do_not_authorize_directory_removal() {
     assert!(!reversible(&Change::Server { receipt: "old".into() }));
     assert!(reversible(&Change::Switch { key: "here".into(), label: "Alerts".into(), on: true }));
+    assert!(server_matches(Some("http://127.0.0.1:8130"), "http://127.0.0.1:8130"));
+    assert!(!server_matches(Some("http://10.0.0.5:8130"), "http://127.0.0.1:8130"));
+    assert!(!server_matches(None, "http://127.0.0.1:8130"));
 }
 
 impl BoardView {
@@ -101,17 +108,20 @@ impl BoardView {
                     match job {
                         Change::Server { .. } => false,
                         Change::Name { id, was, now } => {
-                            if core.server().as_deref() != Some(base.as_str()) {
+                            if !server_matches(core.server().as_deref(), &base) {
                                 return false;
                             }
                             let body =
                                 serde_json::json!({"op":"restore_label","machine":id,"expected":now,"label":was});
-                            core.machines_edit(&body)
+                            core.machines_edit_at(&base, &body)
                                 .is_ok_and(|r| r.machines.iter().any(|m| m.name == id && m.label == was))
                         }
                         Change::Switch { key, on, .. } => {
                             if key == hostsetup::HERE {
                                 return true;
+                            }
+                            if !server_matches(core.server().as_deref(), &base) {
+                                return false;
                             }
                             let Ok(live) = core.setup_options(&base) else { return false };
                             let Some(row) = live.options.iter().find(|o| o.key == key) else { return false };

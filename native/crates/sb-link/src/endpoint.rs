@@ -323,6 +323,30 @@ pub struct PathStatus {
     pub conn_id: u64,
 }
 
+// The API sees loopback for every tunnel. Associate its source port with
+// the actual QUIC connection before any HTTP bytes can arrive. Never trust
+// an HTTP header or a device-wide path from another concurrent connection.
+static API_PATHS: std::sync::LazyLock<Mutex<HashMap<u16, Connection>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct ApiPort(u16);
+
+impl Drop for ApiPort {
+    fn drop(&mut self) {
+        API_PATHS.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
+}
+
+pub fn api_path(port: u16) -> &'static str {
+    let conn = API_PATHS.lock().unwrap_or_else(|e| e.into_inner()).get(&port).cloned();
+    match conn.as_ref().map(path_of) {
+        None => "local",
+        Some((Some(PathKind::Direct), ..)) => "direct",
+        Some((Some(PathKind::Relay), ..)) => "relay",
+        _ => "checking",
+    }
+}
+
 fn path_of(conn: &Connection) -> (Option<PathKind>, Option<u64>, Option<SocketAddr>) {
     let paths = conn.paths();
     let Some(p) = paths.iter().find(|p| p.is_selected()) else { return (None, None, None) };
@@ -695,6 +719,7 @@ impl LinkEndpoint {
                 self.called.lock().unwrap_or_else(|e| e.into_inner()).insert(id, at);
             }
             let (targets, owns) = (targets(), owns.cloned());
+            let incoming = conn.clone();
             tokio::spawn(async move {
                 let mut stream = LinkStream::new(send, recv);
                 let Ok(target) = tunnel::read_header(&mut stream).await else { return };
@@ -705,7 +730,21 @@ impl LinkEndpoint {
                     }
                     return;
                 }
-                let _ = tunnel::serve_to(stream, target, &targets, &PipeOptions::default()).await;
+                if target == Target::Api {
+                    let Some(addr) = targets.addr(target) else { return };
+                    let Ok(Ok(tcp)) =
+                        tokio::time::timeout(tunnel::CONNECT_TIMEOUT, tokio::net::TcpStream::connect(addr)).await
+                    else {
+                        return;
+                    };
+                    let Ok(local) = tcp.local_addr() else { return };
+                    let _ = tcp.set_nodelay(true);
+                    let _port = ApiPort(local.port());
+                    API_PATHS.lock().unwrap_or_else(|e| e.into_inner()).insert(local.port(), incoming);
+                    let _ = tunnel::pipe(stream, tcp, &PipeOptions::default()).await;
+                } else {
+                    let _ = tunnel::serve_to(stream, target, &targets, &PipeOptions::default()).await;
+                }
             });
         }
         self.touch(id);
@@ -818,13 +857,27 @@ impl LinkEndpoint {
 
     // ---- the joining side -----------------------------------------------------------------------------------
 
+    // With no cached address we need rendezvous first. Otherwise give
+    // the direct route a head start, bounded even on a stale LAN address.
+    async fn direct_first(&self, peer: &Peer, alpn: &'static [u8]) -> Option<Connection> {
+        if peer.addrs.is_empty() || peer.relay.as_ref()? != self.relay.as_ref()? {
+            return None;
+        }
+        let addr = addr_of(peer, None).ok()?;
+        let wait = Duration::from_millis(750).min(self.clocks.dial);
+        tokio::time::timeout(wait, self.ep.connect(addr, alpn)).await.ok()?.ok()
+    }
+
     /// Connects to `peer` to pair with it and opens the one stream the exchange runs on.
     pub async fn pair_dial(&self, peer: &Peer) -> io::Result<PairOutgoing> {
         let addr = addr_of(peer, self.relay.as_deref())?;
-        let conn = tokio::time::timeout(self.clocks.dial, self.ep.connect(addr, ALPN_PAIR))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the other computer did not answer"))?
-            .map_err(|e| other(format!("{e:#}")))?;
+        let conn = match self.direct_first(peer, ALPN_PAIR).await {
+            Some(conn) => conn,
+            None => tokio::time::timeout(self.clocks.dial, self.ep.connect(addr, ALPN_PAIR))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the other computer did not answer"))?
+                .map_err(|e| other(format!("{e:#}")))?,
+        };
         let (send, recv) = conn.open_bi().await.map_err(other)?;
         let channel = channel_of(&conn)?;
         Ok(PairOutgoing { stream: LinkStream::new(send, recv), host: peer.id, joiner: self.id, channel, conn })
@@ -836,7 +889,10 @@ impl LinkEndpoint {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let addr = addr_of(peer, self.relay.as_deref())?;
         let exchange = async {
-            let conn = self.ep.connect(addr, ALPN_LIST).await.map_err(|e| other(format!("{e:#}")))?;
+            let conn = match self.direct_first(peer, ALPN_LIST).await {
+                Some(conn) => conn,
+                None => self.ep.connect(addr, ALPN_LIST).await.map_err(|e| other(format!("{e:#}")))?,
+            };
             let (send, recv) = conn.open_bi().await.map_err(other)?;
             let mut stream = LinkStream::new(send, recv);
             stream.write_all(list).await?;
@@ -903,18 +959,23 @@ impl Tunnel {
         let mut wait = clocks.backoff_first;
         loop {
             let began = Instant::now();
-            let dialled = match addr_of(&self.peer(), self.ep.relay.as_deref()) {
-                Ok(addr) => match tokio::time::timeout(clocks.dial, self.ep.ep.connect(addr, ALPN_TUNNEL)).await {
-                    Ok(Ok(conn)) => Ok(conn),
-                    Ok(Err(e)) if stopped(&e) => {
-                        self.failed(format!("{e:#}"));
-                        self.ep.ended.send_replace(true);
-                        return;
-                    }
-                    Ok(Err(e)) => Err(format!("{e:#}")),
-                    Err(_) => Err("the other computer did not answer".to_string()),
-                },
-                Err(e) => Err(e.to_string()),
+            let peer = self.peer();
+            let dialled = if let Some(conn) = self.ep.direct_first(&peer, ALPN_TUNNEL).await {
+                Ok(conn)
+            } else {
+                match addr_of(&peer, self.ep.relay.as_deref()) {
+                    Ok(addr) => match tokio::time::timeout(clocks.dial, self.ep.ep.connect(addr, ALPN_TUNNEL)).await {
+                        Ok(Ok(conn)) => Ok(conn),
+                        Ok(Err(e)) if stopped(&e) => {
+                            self.failed(format!("{e:#}"));
+                            self.ep.ended.send_replace(true);
+                            return;
+                        }
+                        Ok(Err(e)) => Err(format!("{e:#}")),
+                        Err(_) => Err("the other computer did not answer".to_string()),
+                    },
+                    Err(e) => Err(e.to_string()),
+                }
             };
             // The handshake is over here before home has looked at who it is. A device that home turned down last time
             // waits for that, or it would count as connected for a moment each time it dials.

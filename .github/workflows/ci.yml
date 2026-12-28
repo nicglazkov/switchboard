@@ -87,5 +87,10 @@ jobs:
         run: cargo clippy -p sb-core -p sb-link -p sb-hub -p sb-node -p sb-mobile --all-targets --locked -- -D warnings
       - name: Tests
         run: cargo test -p sb-core -p sb-link -p sb-hub -p sb-node -p sb-mobile --locked
+      - name: Check resource limits with the local test fleet
+        run: |
+          cargo build --locked -p sb-node --bin switchboard-node
+          cd ..
+          python3 scripts/check-budgets.py --node-bin native/target/debug/switchboard-node --json
       - name: Known problems in the libraries
         run: scripts/check-libraries.sh

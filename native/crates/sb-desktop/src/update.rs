@@ -323,14 +323,7 @@ impl AppState {
     /// Undoes Install on quit (the download stays, so choosing it again is quick).
     fn cancel_on_quit(&mut self, cx: &mut Context<Self>) {
         if let Upd::OnQuit(st) = &self.upd {
-            for d in &st.scratch {
-                if d.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".Switchboard-update")) {
-                    up::remove_any(d);
-                }
-            }
-            if st.new.extension().is_some_and(|x| x == "new") {
-                up::remove_any(&st.new);
-            }
+            clean_staged_unpack(st);
             self.upd = Upd::Idle;
             cx.notify();
         }
@@ -392,32 +385,31 @@ fn can_replace(app: &Path) -> Result<(), String> {
 
 /// Unpacks the checked download next to the app it replaces (the same folder, so the swap is a rename), and runs
 /// the new build once with --version to be sure it starts on this computer.
-fn stage(file: &Path, dir: &Path, o: &Offer, guard: Arc<std::fs::File>) -> Result<Staged, String> {
+fn stage(file: &Path, _dir: &Path, o: &Offer, guard: Arc<std::fs::File>) -> Result<Staged, String> {
     let target = this_app()?;
     let folder = target.parent().ok_or("No folder above the app")?.to_path_buf();
-    let unpack = folder.join(".Switchboard-update");
+    let unpack = folder.join(STAGING);
+    remove_staging(&unpack);
+    std::fs::create_dir(&unpack).map_err(|e| format!("Could not create an update folder. {e}"))?;
+    std::fs::write(unpack.join(".owner"), OWNER).map_err(|e| format!("Could not mark the update folder. {e}"))?;
     let run = |cmd: &str, args: &[&str]| {
         run(cmd, args).map_err(|e| format!("Couldn't unpack the update. {e} Download it again."))
     };
     let (new, bin) = match up::kind() {
         up::Kind::Bundle => {
-            up::remove_any(&unpack);
             run("ditto", &["-x", "-k", &file.to_string_lossy(), &unpack.to_string_lossy()])?;
             let new = unpack.join("Switchboard.app");
             let bin = new.join("Contents").join("MacOS").join("Switchboard");
             (new, bin)
         }
         up::Kind::Exe => {
-            up::remove_any(&unpack);
-            std::fs::create_dir_all(&unpack)
-                .map_err(|e| format!("Couldn't unpack the update. {e} Download it again."))?;
             run(&windows_tar(), &["-xf", &file.to_string_lossy(), "-C", &unpack.to_string_lossy()])?;
             let new = unpack.join("Switchboard.exe");
             (new.clone(), new)
         }
         up::Kind::Bin => {
             // The download is the binary itself.
-            let new = target.with_extension("new");
+            let new = unpack.join("Switchboard.new");
             std::fs::copy(file, &new).map_err(|e| format!("Couldn't unpack the update. {e} Download it again."))?;
             #[cfg(unix)]
             {
@@ -438,7 +430,7 @@ fn stage(file: &Path, dir: &Path, o: &Offer, guard: Arc<std::fs::File>) -> Resul
         return Err(fail("The downloaded file doesn't contain Switchboard. Download the release again.".into()));
     }
     starts(&bin, &o.version).map_err(fail)?;
-    Ok(Staged { _guard: guard, new, target, offer: o.clone(), scratch: vec![unpack, dir.to_path_buf()] })
+    Ok(Staged { _guard: guard, new, target, offer: o.clone(), scratch: vec![unpack, file.to_path_buf()] })
 }
 
 /// Runs `bin --version` and expects "Switchboard <version>" back within a few seconds.
@@ -473,16 +465,85 @@ fn starts(bin: &Path, version: &str) -> Result<(), String> {
     Err(bad("it didn't answer"))
 }
 
-/// Remove unpacked staging left behind by a crash, force quit, or failed swap, and sweep old downloads (#268).
+const STAGING: &str = ".Switchboard-update-v1";
+const OWNER: &[u8] = b"Switchboard desktop update v1";
+
+fn remove_staging(path: &Path) {
+    let mark = path.join(".owner");
+    if !path.is_symlink() && !mark.is_symlink() && mark.is_file() && std::fs::read(mark).is_ok_and(|data| data == OWNER)
+    {
+        up::remove_any(path);
+    }
+}
+
 fn clean_staged_unpack(st: &Staged) {
-    for d in &st.scratch {
-        if d.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".Switchboard-update")) {
-            up::remove_any(d);
+    for path in &st.scratch {
+        if path.file_name().is_some_and(|name| name == STAGING) {
+            remove_staging(path);
         }
     }
-    if st.new.extension().is_some_and(|x| x == "new") {
-        up::remove_any(&st.new);
+}
+
+fn download_name(name: &str) -> bool {
+    let base = match name.strip_suffix(".partial") {
+        Some(part) => match part.rsplit_once('.') {
+            Some((file, hash)) if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) => file,
+            _ => part,
+        },
+        None => name,
+    };
+    matches!(base, "Switchboard-mac.zip" | "Switchboard-windows.zip" | "Switchboard-linux-x86_64")
+}
+
+fn cached_downloads(dir: &Path) -> std::io::Result<Vec<(PathBuf, std::fs::Metadata)>> {
+    if dir.is_symlink() {
+        return Err(std::io::Error::other("Linked cache folder"));
     }
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() && download_name(&entry.file_name().to_string_lossy()) {
+            files.push((entry.path(), entry.metadata()?));
+        }
+    }
+    Ok(files)
+}
+
+fn known_bytes(dir: Option<PathBuf>, names: &[&str]) -> Option<u64> {
+    let dir = dir?;
+    let mut total = 0;
+    for name in names {
+        match dir.join(name).symlink_metadata() {
+            Ok(meta) if meta.is_file() => total += meta.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            _ => return None,
+        }
+    }
+    Some(total)
+}
+
+pub fn download_space(clear: bool) -> String {
+    let cache = known_bytes(sb_core::cache::default_dir(), &["sessions.json", "folders.json"]);
+    let settings = known_bytes(sb_core::cache::settings_dir(), &["settings.json", "settings.json.bak"]);
+    let size = |n: Option<u64>| n.map_or_else(|| "unknown".to_string(), |b| format!("{:.2} MB", b as f64 / 1e6));
+    format!("Chat and folder cache {}. Settings {}. {}", size(cache), size(settings), downloads(clear))
+}
+
+fn downloads(clear: bool) -> String {
+    let Some(dir) = download_dir() else { return "No download folder.".into() };
+    if !dir.exists() {
+        return "No cached updates.".into();
+    }
+    let Ok(_guard) = update_lock(&dir) else { return "An update is in use. Try again later.".into() };
+    let Ok(files) = cached_downloads(&dir) else { return "Could not read the download folder.".into() };
+    let mut bytes = 0u64;
+    for (path, meta) in files {
+        if clear && std::fs::remove_file(path).is_ok() {
+            continue;
+        }
+        bytes += meta.len();
+    }
+    format!("{:.1} MB in saved downloads. Clearing them requires downloading again.", bytes as f64 / 1e6)
 }
 
 fn update_lock(dir: &Path) -> std::io::Result<Arc<std::fs::File>> {
@@ -493,32 +554,14 @@ fn update_lock(dir: &Path) -> std::io::Result<Arc<std::fs::File>> {
     Ok(Arc::new(file))
 }
 
-fn sweep_stale_staging_in(app_folder: &Path, target: Option<&Path>, downloads: Option<&Path>, now: SystemTime) {
+fn sweep_stale_staging_in(app_folder: &Path, _target: Option<&Path>, downloads: Option<&Path>, now: SystemTime) {
     let Some(dir) = downloads else { return };
     let Ok(_guard) = update_lock(dir) else { return };
-    let unpack = app_folder.join(".Switchboard-update");
-    if unpack.exists() {
-        up::remove_any(&unpack);
-    }
-    if up::kind() == up::Kind::Bin
-        && let Some(t) = target
-    {
-        let new = t.with_extension("new");
-        if new.exists() {
-            up::remove_any(&new);
-        }
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        let stale = entry
-            .metadata()
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| now.duration_since(t).ok())
-            .is_some_and(|age| age > STALE_DOWNLOAD_AGE);
-        if stale {
-            up::remove_any(&p);
+    remove_staging(&app_folder.join(STAGING));
+    let Ok(files) = cached_downloads(dir) else { return };
+    for (path, meta) in files {
+        if meta.modified().ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|age| age > STALE_DOWNLOAD_AGE) {
+            let _ = std::fs::remove_file(path);
         }
     }
 }
@@ -534,8 +577,11 @@ fn swap(st: &Staged) -> Result<PathBuf, String> {
         clean_staged_unpack(st);
         return Err(e);
     }
-    for d in &st.scratch {
-        up::remove_any(d);
+    clean_staged_unpack(st);
+    for path in &st.scratch {
+        if path.file_name().is_some_and(|n| download_name(&n.to_string_lossy())) {
+            let _ = std::fs::remove_file(path);
+        }
     }
     Ok(target)
 }
@@ -947,17 +993,33 @@ mod tests {
     }
 
     #[test]
+    fn storage_counts_only_named_files_and_reports_unknown_sizes() {
+        let dir = crate::testdir::path("storage-size");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cache"), b"abc").unwrap();
+        std::fs::write(dir.join("other"), b"mine").unwrap();
+        assert_eq!(known_bytes(Some(dir.clone()), &["cache", "missing"]), Some(3));
+        assert_eq!(known_bytes(Some(dir.clone()), &["."]), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn stale_update_staging_and_old_downloads_are_swept_on_launch() {
         let dir = crate::testdir::path("sb-upd-sweep");
         let _ = std::fs::remove_dir_all(&dir);
         let app_dir = dir.join("apps");
         let dl_dir = dir.join("updates");
-        let unpack = app_dir.join(".Switchboard-update");
+        let unpack = app_dir.join(STAGING);
         std::fs::create_dir_all(&unpack).unwrap();
         std::fs::create_dir_all(&dl_dir).unwrap();
         std::fs::write(unpack.join("payload"), b"big").unwrap();
-        let fresh = dl_dir.join("fresh.zip");
-        let old = dl_dir.join("old.zip");
+        let unrelated = dl_dir.join("notes.zip");
+        std::fs::write(&unrelated, b"mine").unwrap();
+        sweep_stale_staging_in(&app_dir, None, Some(&dl_dir), SystemTime::now());
+        assert!(unpack.exists(), "unmarked folders are never ours");
+        std::fs::write(unpack.join(".owner"), OWNER).unwrap();
+        let fresh = dl_dir.join("Switchboard-mac.zip");
+        let old = dl_dir.join("Switchboard-mac.zip.0123456789abcdef.partial");
         std::fs::write(&fresh, b"new").unwrap();
         std::fs::write(&old, b"old").unwrap();
 
@@ -972,6 +1034,7 @@ mod tests {
 
         // Eight days later, stale downloads go too.
         sweep_stale_staging_in(&app_dir, None, Some(&dl_dir), now + Duration::from_secs(8 * 86400));
+        assert!(unrelated.exists());
         assert!(!fresh.exists() && !old.exists(), "old update downloads must be swept");
         let _ = std::fs::remove_dir_all(&dir);
     }

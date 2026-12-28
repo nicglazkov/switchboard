@@ -147,6 +147,17 @@ class AnswerServerTest(unittest.TestCase):
         self.assertEqual(len(self.m.got('cancel_card')), 1)
         self.assertEqual(self.chat(kind='interactive').post('/api/message', body)['need'], 'terminal')
 
+    def test_voice_stop_requires_a_guarded_helper_and_checks_running_work(self):
+        app = self.chat(status='busy')
+        body = dict(machine='desk', sid=SID, when='voice')
+        self.fails(409, app, '/api/interrupt', body, APP)
+        self.assertFalse(self.m.got('interrupt'))
+        app.fleet.state['desk']['features'] = ['answer', 'busy', 'voice_interrupt']
+        self.m.said.update(interrupt={'how': 'stop'}, busy={'live': True, 'subagents': ['Look']})
+        self.assertEqual(app.post('/api/interrupt', body, APP)['need'], 'busy')
+        self.assertTrue(self.m.got('interrupt')[0]['voice'])
+        self.assertFalse(self.m.got('stop'))
+
     def test_interrupt(self):
         app, body = self.chat(status='busy'), {'machine': 'desk', 'sid': SID}
         self.m.said['interrupt'] = {'how': 'prompt'}

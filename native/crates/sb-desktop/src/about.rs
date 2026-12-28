@@ -46,6 +46,31 @@ pub type Release = (&'static str, &'static [Group]);
 /// "Android:", "Server:"). scripts/changelog.py writes CHANGELOG.md from this list.
 pub const RELEASES: &[Release] = &[
     (
+        "0.9.41",
+        &[
+            Added(&[
+                "Talk with a chat out loud on the desktop. It answers in short spoken sentences.",
+                "iPhone: Talk on the Chats page asks which chat you mean, or starts a new one, before you pick anything.",
+                "iPhone: a ChatGPT plan can be the voice of any chat, also one that runs Claude. It's off until you turn it on, and it uses that plan.",
+                "iPhone: Quick chat on the Chats page starts a chat with your usual choices.",
+                "A chat whose last turn ended in an error says Failed and gives the reason.",
+                "Choose how your devices connect, Tailscale or your own relay, in Settings and during setup.",
+                "Setup has a Start at login switch for the home server.",
+            ]),
+            Changed(&[
+                "An install without questions no longer turns on start at login by itself. Pass --service to ask for it.",
+                "A phone you rename keeps its new name on every computer.",
+                "Shared files keep your own part of a file, also after a blank line.",
+            ]),
+            Fixed(&[
+                "Pictures an agent can't read are refused before they're sent, so they no longer break the chat.",
+                "Work that was waiting for a computer starts as soon as that computer is back.",
+                "Group changes show on the board right away.",
+                "iPhone: the Computers page no longer freezes.",
+            ]),
+        ],
+    ),
+    (
         "0.9.40",
         &[
             Added(&[

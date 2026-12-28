@@ -713,9 +713,12 @@ class MasterAgentServerTest(unittest.TestCase):
 
         with self.assertRaises(server.HttpError):
             app.post('/api/master', {'goal': 'Nested', 'folder': 'repo', 'machine': 'studio', 'allow_nested': True})
-        with self.assertRaisesRegex(server.HttpError, 'Wait for an idle worker'):
+        with self.assertRaisesRegex(server.HttpError, 'call_id'):
             app.post('/api/master/tool', {'do': 'message', 'from': {'machine': 'studio', 'sid': msid},
-                                          'worker': w1['worker']['id'], 'call_id': 'more-1', 'text': 'Also handle pagination.'})
+                                          'worker': w1['worker']['id'], 'text': 'Also handle pagination.'})
+        with self.assertRaisesRegex(server.HttpError, 'idle worker'):
+            app.post('/api/master/tool', {'do': 'message', 'from': {'machine': 'studio', 'sid': msid},
+                                          'worker': w1['worker']['id'], 'call_id': 'msg-busy', 'text': 'Also handle pagination.'})
         for s in self.stub.sessions['studio']:
             if s['sid'] == w1['worker']['sid']:
                 s['status'] = 'idle'
@@ -724,8 +727,22 @@ class MasterAgentServerTest(unittest.TestCase):
                                            'worker': w1['worker']['id']})
         self.assertEqual(rd['worker']['state'], 'done')
 
-        rep = app.post('/api/master/tool', {'do': 'replace', 'from': {'machine': 'studio', 'sid': msid},
-                                            'worker': w2['worker']['id'], 'reason': 'stuck', 'agent': 'claude'})
+        replace = {'do': 'replace', 'from': {'machine': 'studio', 'sid': msid},
+                   'worker': w2['worker']['id'], 'reason': 'stuck', 'agent': 'claude'}
+        with self.assertRaises(server.HttpError):
+            app.post('/api/master/tool', dict(replace, task='   '))
+        for bad in (dict(replace, machine=['studio']), dict(replace, agent=['claude'])):
+            with self.assertRaises(server.HttpError) as caught:
+                app.post('/api/master/tool', bad)
+            self.assertEqual(caught.exception.code, 400)
+        with mock.patch.object(app, '_call', side_effect=server.HttpError(502, 'lost stop')):
+            with self.assertRaises(server.HttpError):
+                app.post('/api/master/tool', dict(replace))
+        rep = app.post('/api/master/tool', dict(replace))
+        self.assertIsNone(rep['worker'].get('model'))
+        again = app.post('/api/master/tool', dict(replace))
+        self.assertEqual(again['worker']['id'], rep['worker']['id'])
+        self.assertEqual(again['replaced'], w2['worker']['id'])
         self.assertEqual(rep['replaced'], w2['worker']['id'])
         self.assertEqual(rep['worker']['replaces'], w2['worker']['id'])
         self.assertEqual(rep['worker']['agent'], 'claude')

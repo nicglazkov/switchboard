@@ -11,7 +11,7 @@ description: How to run your own relay for Switchboard on a small Linux server, 
 
 This page is for setting up your own relay. A relay is a small server that lets two of your computers connect
 when they can't reach each other directly, for example a laptop on a cafe network and a home computer behind a
-home router. Pairing with a short code such as `K7PM-2XQ9` and pairing a phone both need one.
+home router. For a short code, choose the same relay on both devices. To pair directly, use a pairing link and the home IP address and port.
 
 The relay passes traffic that is encrypted between your devices, so it can't read any of it. It does see which
 devices talk to each other, from which addresses, and how much. On your own relay, nobody else sees that.
@@ -209,8 +209,8 @@ scripts/deploy-relay.sh root@relay.example.com uninstall
   limits keep that affordable, and nobody who uses it can read or join your connections.
 - A Mac's helper can't reach a relay on a local network address. macOS blocks it without asking. Give Macs
   the relay's public or Tailscale address.
-- A phone has no relay setting. It uses the relay in the link it paired with, so set the relay on the home
-  computer before you pair a phone. See [Pair a phone](pair-a-phone.md).
+- On iPhone choose the same relay when joining or in Settings > Connections. Change home first while all
+  paired devices can reach it directly. Keep them connected until each one has saved the new setting. See [Pair a phone](pair-a-phone.md).
 - A test relay has no certificate. `install --dev --port 3340 --user` serves plain HTTP for a private or
   Tailscale address only. Its address is `http://` followed by the server's address and `:3340`.
 

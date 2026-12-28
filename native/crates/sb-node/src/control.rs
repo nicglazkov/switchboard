@@ -132,7 +132,11 @@ fn body(bytes: &[u8]) -> Result<Value, Box<Response>> {
 
 async fn status(State(k): State<Arc<Shared>>) -> Response {
     match k.status() {
-        Ok(s) => answer(serde_json::to_value(s).unwrap_or(Value::Null)),
+        Ok(s) => {
+            let mut status = serde_json::to_value(s).unwrap_or(Value::Null);
+            status["shared_relay"] = json!(k.connection()["method"] == "switchboard");
+            answer(status)
+        }
         Err(_) => {
             let why = k.idle();
             let body = json!({"ok": false, "error": why.text, "kind": why.kind, "version": crate::VERSION});
@@ -200,6 +204,30 @@ async fn devices_remove(State(k): State<Arc<Shared>>, bytes: axum::body::Bytes) 
     }
 }
 
+async fn file_path(State(k): State<Arc<Shared>>, axum::extract::Path(port): axum::extract::Path<u16>) -> Response {
+    let mut state = k.connection();
+    state["path"] = json!(sb_link::endpoint::api_path(port));
+    answer(state)
+}
+
+async fn devices_rename(State(k): State<Arc<Shared>>, bytes: axum::body::Bytes) -> Response {
+    let v = match body(&bytes) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let Some(id) = v["id"].as_str().and_then(|s| s.parse::<DeviceId>().ok()) else {
+        return refuse(StatusCode::BAD_REQUEST, "that isn't a device id");
+    };
+    let Some(name) = v["name"].as_str().map(str::trim).filter(|s| !s.is_empty() && s.chars().count() <= 64) else {
+        return refuse(StatusCode::BAD_REQUEST, "Use a name with 1 to 64 characters.");
+    };
+    match k.rename(&id, name).await {
+        Ok(true) => answer(json!({"ok": true})),
+        Ok(false) => refuse(StatusCode::NOT_FOUND, "no such device is paired"),
+        Err(e) => refuse(StatusCode::CONFLICT, e),
+    }
+}
+
 async fn connection(State(k): State<Arc<Shared>>) -> Response {
     answer(k.connection())
 }
@@ -260,7 +288,9 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/pair/join", post(pair_join))
         .route("/devices", get(devices))
         .route("/devices/remove", post(devices_remove))
+        .route("/devices/rename", post(devices_rename))
         .route("/connection", get(connection))
+        .route("/file-path/{port}", get(file_path))
         .route("/relay", post(relay))
         .route("/home/status", get(home_status))
         .route("/home/move", post(home_move))

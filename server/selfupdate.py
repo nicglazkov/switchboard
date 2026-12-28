@@ -299,8 +299,7 @@ def windows_install(top, no_hub, no_logon, st, log):
             '-NoSetup', '-NoLink', '-KeepPython']
     if no_hub:
         argv.append('-NoHub')
-    if no_logon:
-        argv.append('-NoLogon')
+    argv.append('-NoLogon' if no_logon else '-Logon')
     st.put(step='server')
     p = subprocess.Popen(argv, cwd=str(top), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, text=True, errors='replace', creationflags=0x08000000)

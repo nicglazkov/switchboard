@@ -364,6 +364,19 @@ fn a_first_copy_needs_both_capabilities() {
     assert!(prep_supported(&["project_prep".into(), "workspace_snap".into(), "prep_copy".into()], true));
 }
 
+fn show_copy_picker(copies: usize, other_targets: usize) -> bool {
+    copies > 1 || (copies > 0 && other_targets > 0)
+}
+
+#[test]
+fn copy_picker_shows_existing_copy_when_another_computer_is_offered() {
+    assert!(!show_copy_picker(0, 0));
+    assert!(!show_copy_picker(0, 2));
+    assert!(!show_copy_picker(1, 0));
+    assert!(show_copy_picker(1, 1));
+    assert!(show_copy_picker(2, 0));
+}
+
 impl Render for PrepModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::get(cx);
@@ -411,7 +424,7 @@ impl Render for PrepModal {
                 ),
         );
 
-        if copies.len() > 1 {
+        if show_copy_picker(copies.len(), other_targets.len()) {
             let mut row = div().flex().flex_wrap().items_center().gap(px(6.));
             for (i, cp) in copies.into_iter().enumerate() {
                 let selected = cp.machine == self.machine && cp.folder == self.folder;

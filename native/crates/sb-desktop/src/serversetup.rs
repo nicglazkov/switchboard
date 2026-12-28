@@ -249,6 +249,7 @@ pub struct Setup {
     /// Who has them, and the user's yes to other ports in their place.
     who: Vec<String>,
     other_ports: bool,
+    start_at_login: bool,
     kit: Option<Kit>,
     /// The kit was looked for (None before the first check).
     kit_looked: bool,
@@ -339,6 +340,7 @@ impl Setup {
             busy: None,
             who: vec![],
             other_ports: false,
+            start_at_login: false,
             kit: None,
             kit_looked: false,
             installed: false,
@@ -690,7 +692,10 @@ impl BoardView {
             s.turn(Page::Failed);
             return;
         };
-        let (prog, args) = kit.command(s.os, s.other_ports);
+        let (prog, mut args) = kit.command(s.os, s.other_ports);
+        if !s.before {
+            args.push(hostsetup::startup_flag(s.os, s.start_at_login).into());
+        }
         let py = match &s.python {
             Some(Python::Found { path, .. }) => Some(path.clone()),
             _ => None,
@@ -1514,16 +1519,13 @@ impl BoardView {
                 .child(div().flex_none().pt(px(2.)).child(ui::icon(ic, 13., t.dim)))
                 .child(ui::wrap(text).flex_1().text_size(px(13.)).line_height(relative(1.45)).text_color(t.ink2))
         };
-        let services = match s.os {
-            Os::Mac => {
-                "The server starts now. A background item starts it again when you log in. You don't need an \
-                 administrator password."
-            }
-            Os::Linux => {
-                "The server starts now. A user service starts it again when you log in. You don't need an \
-                 administrator password."
-            }
-            Os::Windows => "The server starts now. A Windows task starts it again when you sign in.",
+        let had = s.installed || s.again;
+        let services = if had {
+            "The server starts now. Your existing sign-in startup choice stays the same."
+        } else if s.start_at_login {
+            "The server starts now and each time you sign in, so your phones can reach it."
+        } else {
+            "The server starts now. After restarting this computer, start it yourself to reconnect your phones."
         };
         let location = if s.os == Os::Windows {
             "The server will be installed in %LOCALAPPDATA%\\Switchboard\\app."
@@ -1536,7 +1538,17 @@ impl BoardView {
             .gap(px(10.))
             .child(item("folder", location.into()))
             .child(item("relaunch", services.into()))
-            .child(item("info", hostsetup::login_tip(s.os, false)))
+            .when(!had, |d| {
+                let label = if s.start_at_login { "Start at login: On" } else { "Start at login: Off" };
+                d.child(side_btn(&t, "setup-start-login", label).on_click(c.cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        if let Some(setup) = &mut this.setup {
+                            setup.start_at_login = !setup.start_at_login;
+                            cx.notify();
+                        }
+                    },
+                )))
+            })
             .child(if hub {
                 item(
                     "term",
@@ -1837,8 +1849,16 @@ impl BoardView {
         let cols = div().flex().flex_wrap().items_start().gap(px(28.));
         // What this computer has to do as the server, when it is the server.
         let cols = cols.when(!far, |d| {
-            let login =
-                (!s.again).then(|| col("Starting at login", hostsetup::login_tip(s.os, s.install.by_hand), None));
+            let login = (!s.again).then(|| {
+                let note = if s.before {
+                    "Your existing choice was kept."
+                } else if s.start_at_login && !s.install.by_hand {
+                    "On. The server starts when you sign in."
+                } else {
+                    "Off. Start the server yourself after restarting this computer."
+                };
+                col("Starting at login", note.into(), None)
+            });
             d.child(col("Keep the home computer awake", awake, open)).children(login)
         });
         let mut there: Vec<String> = Self::others(c.app)

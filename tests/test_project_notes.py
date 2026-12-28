@@ -109,6 +109,51 @@ class ProjectNotesTest(unittest.TestCase):
         self.assertIsNone(creds['text'])
         self.assertIsNotNone(creds['refused'])
 
+    def test_only_reviewed_versions_are_saved_and_forgotten(self):
+        folder = self.homes['laptop'] / '.codex/memories/switchboard'
+        folder.mkdir(parents=True)
+        path = folder / 'note.md'
+        path.write_text('Original')
+        query = dict(machine=['studio'], sid=[self.studio_sid])
+        read = lambda: self.app.get('/api/project_notes', query)
+        initial = read()
+        body = dict(machine='studio', sid=self.studio_sid, revision=initial['revision'],
+                    action='project', note_id=initial['notes'][0]['note_id'])
+        route = '/api/shared_files/note'
+        with self.assertRaises(server.HttpError):
+            self.app.post(route, body)
+        path.write_text('Changed')
+        with self.assertRaises(server.HttpError):
+            self.app.post(route, body, ua='SwitchboardApp/2')
+        path.write_text('Original')
+        self.app.post(route, body, ua='SwitchboardDesktop/1')
+        path.write_text('Changed')
+        self.assertEqual({n['text'] for n in read()['notes']}, {'Original', 'Changed'})
+        self.down.add('laptop')
+        self.app.fleet.poll()
+        saved = read()
+        self.assertEqual(saved['notes'][0]['scope'], 'project')
+        self.app.post(route, dict(body, action='remove_source', revision=saved['revision']), ua='SwitchboardApp/2')
+        self.down.clear()
+        self.app.fleet.poll()
+        path.write_text('Original')
+        self.assertFalse(read()['notes'])
+        with self.assertRaises(server.HttpError):
+            self.app.post(route, body, ua='SwitchboardDesktop/1')
+        self.assertEqual(path.read_text(), 'Original')
+
+    def test_memory_directory_link_cannot_export_unrelated_files(self):
+        home = self.homes['laptop']
+        folder = home / '.claude/projects/example-switchboard'
+        folder.mkdir(parents=True)
+        (home / 'unrelated.md').write_text('Unrelated')
+        try:
+            (folder / 'memory').symlink_to(home, target_is_directory=True)
+        except OSError:
+            self.skipTest('Directory symlinks unavailable')
+        result = self.app.get('/api/project_notes', {'project': ['switchboard']})
+        self.assertEqual(result['notes'], [])
+
     def test_refused_note_does_not_leak_title_or_text(self):
         from unittest.mock import patch
         data = {'notes': [{'name': 'note.md', 'title': 'private heading', 'text': 'private body', 'refused': 'Skipped'}]}
@@ -126,6 +171,14 @@ class ProjectNotesTest(unittest.TestCase):
         self.assertEqual(len(res['offline']), 1)
         self.assertEqual(res['offline'][0]['machine'], 'tower')
         self.assertEqual(res['offline'][0]['label'], 'Tower')
+
+    def test_corrupt_saved_note_entry_is_ignored_on_reload(self):
+        path = Path(self.app.state_dir) / 'shared_files.json'
+        path.write_text('{"notes": {"bad": {"scope": "project"}, "notdict": 5}, "revision": "r1", "removed": [123, "ok"]}')
+        self.app.feat.syncfiles.mem.open()
+        res = self.app.get('/api/project_notes', {'machine': ['studio'], 'sid': [self.studio_sid]})
+        self.assertTrue(res['ok'])
+        self.assertEqual(res['notes'], [])
 
 
 if __name__ == '__main__':

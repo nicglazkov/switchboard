@@ -659,6 +659,17 @@ esac
 has_systemd() { [ "$OSN" = linux ] && command -v systemctl >/dev/null && systemctl --user show-environment >/dev/null 2>&1; }
 # Someone who turned starting at login off keeps it off through updates, which run this with no flags for it.
 BY_HAND="$SHARE/no-service"
+if [ "$SERVICE" = 1 ] && [ "$NO_SERVICE" = 1 ]; then
+  die "choose either --service or --no-service."
+fi
+if [ "$UNINSTALL" = 0 ] && [ "$SERVICE" = 0 ] && [ "$NO_SERVICE" = 0 ] && [ ! -e "$APP" ] && [ ! -e "$SHARE/app.old" ] && [ ! -e "$BY_HAND" ]; then
+  NO_SERVICE=1
+  if [ "$YES" = 0 ] && [ "$NO_SETUP" = 0 ] && [ -t 0 ]; then
+    printf 'Start the server at login so other devices can reach it? [y/N] '
+    read -r answer || answer=''
+    case "$answer" in y|Y|yes|Yes|YES) NO_SERVICE=0 ;; esac
+  fi
+fi
 if [ "$SERVICE" = 1 ]; then NO_SERVICE=0; elif [ -f "$BY_HAND" ]; then NO_SERVICE=1; fi
 [ -f "$BY_HAND" ] && BY_HAND_WAS=1
 # What starts the server with the computer, and where --no-service and --standby put it (gone with run/ on uninstall).

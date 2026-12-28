@@ -67,13 +67,20 @@ if verb in ('start', 'restart'):
 SCHTASKS = r'''#!/bin/sh
 echo "schtasks $*" >> "$FAKE_LOG"
 case "$*" in *"/Create"*"/TN ${FAKE_NO_TASK:-none} "*) exit 1 ;; esac
-verb=$1
-while [ $# -gt 0 ]; do [ "$1" = /TN ] && name=$2; shift; done
+verb=$1; xml=""; want_xml=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    /TN) name=$2; shift ;;
+    /XML) if [ "$verb" = /Create ]; then xml=$2; shift; else want_xml=1; fi ;;
+  esac
+  shift
+done
 d="$(dirname "$0")/../tasks"; mkdir -p "$d"
 case "$verb" in
-  /Create) touch "$d/$name" ;;
+  /Create) if [ -n "$xml" ] && [ -f "$xml" ]; then cp "$xml" "$d/$name"; else touch "$d/$name"; fi ;;
   /Query) [ -z "$FAKE_NO_QUERY" ] || { echo "ERROR: Access is denied." >&2; exit 1; }
-          [ -e "$d/$name" ] || { echo "ERROR: The system cannot find the file specified." >&2; exit 1; } ;;
+          [ -e "$d/$name" ] || { echo "ERROR: The system cannot find the file specified." >&2; exit 1; }
+          [ "$want_xml" = 0 ] || cat "$d/$name" ;;
   /Delete) [ -e "$d/$name" ] && [ "$name" != "${FAKE_KEEP_TASK:-}" ] || { echo "ERROR: Access is denied." >&2; exit 1; }
            rm "${d:?}/${name:?}" ;;
 esac
@@ -123,6 +130,13 @@ class Encodings(unittest.TestCase):
         self.assertIn('$OurPorts = if ($NotedPort) { @($NotedPort) } elseif ($env:SWITCHBOARD_PORT) { @($env:SWITCHBOARD_PORT) } else { @() }', inst)
         self.assertIn('$d.ParentProcessId -eq $_.ProcessId', inst)
         self.assertIn('$d.CreationDate -ge $_.CreationDate', inst)
+
+    def test_windows_login_choice_survives_update_and_tolerates_omitted_enabled(self):
+        inst = (INSTALL / 'install-server.ps1').read_text(encoding='utf-8')
+        self.assertIn("if ($Logon -and ($NoLogon -or $NoTasks))", inst)
+        self.assertIn("Join-Path $Base 'old\\app'", inst)
+        self.assertIn("if ($trig) { $PrevNoLogon = ($trig.Enabled -ieq 'false') }", inst)
+        self.assertIn("$NoLogon = $PrevNoLogon", inst)
 
 
 @unittest.skipUnless(PWSH and os.name != 'nt', 'needs pwsh, on Linux or a Mac')
@@ -468,7 +482,10 @@ class Announcer(Windows):
         ps = [subprocess.Popen(['sleep', '600']) for _ in range(3)]
         for p in ps:
             self.addCleanup(lambda p=p: (p.kill(), p.wait()))
-        srv_cmd = f'python.exe "{second}\\app\\server\\server.py"'
+        # Match Join-Path in StopServer. On the Linux PowerShell runner a literal
+        # backslash in the fake command line would never match the resolved script.
+        script = second / 'app' / 'server' / 'server.py'
+        srv_cmd = f'python.exe "{script}"'
         rows = [
             {'Name': 'python.exe', 'ProcessId': 4242, 'CreationDate': '2026-12-27T10:00:00', 'CommandLine': srv_cmd},
             {'Name': 'dns-sd.exe', 'ProcessId': ps[0].pid, 'ParentProcessId': 4242, 'CreationDate': '2026-12-27T10:00:05',
@@ -555,10 +572,16 @@ class Again(Windows):
     def test_optional_settings_and_what_starts_at_sign_in(self):
         kit = self.kit('1.0.0')
         (kit / 'scripts' / 'install' / 'setup.py').write_text('import sys\nprint(sys.argv[1:])\n')
-        code, out = self.install(kit, '-Set', 'ai_chat_names=on,ai_ask_cards=off')
+        code, out = self.install(kit, '-Logon', '-Set', 'ai_chat_names=on,ai_ask_cards=off')
         self.assertEqual(code, 0, out)
         self.assertIn(f"['--server', 'http://127.0.0.1:{self.port}', '--set', 'ai_chat_names=on,ai_ask_cards=off']", out)
         self.assertEqual(out.count('The server starts when you sign in'), 2, 'before it and in the last lines')
+        # An update without flags preserves sign-in startup, including when <Enabled> is omitted from XML.
+        task = self.tmp / 'tasks' / 'SwitchboardServer'
+        task.write_text(task.read_text('utf-16').replace('<Enabled>true</Enabled>', ''), encoding='utf-16')
+        code, out = self.install(self.kit('1.0.1'))
+        self.assertEqual(code, 0, out)
+        self.assertIn('<Enabled>true</Enabled>', task.read_text('utf-16'))
         code, out = self.install(kit, '-NoTasks')
         self.assertEqual(code, 0, out)
         self.assertNotIn('--set', out)

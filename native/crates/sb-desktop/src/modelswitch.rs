@@ -1122,7 +1122,7 @@ impl ModelSwitch {
                 req,
                 label,
                 name,
-                Some(once),
+                (once, Vec::new()),
                 move |res, cx| {
                     let went = res.as_ref().map(|_| ()).map_err(|e| e.clone());
                     let at = answered(&me, win, (key, Kind::Sub), &id, went, cx);

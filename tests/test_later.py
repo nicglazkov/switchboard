@@ -877,6 +877,62 @@ class Tool(unittest.TestCase):
         self.assertEqual((bad, out['state']), (False, 'starting'))
         self.assertEqual([b.get('when') for b in sent], [ON, None])
 
+    def test_refresh_does_not_wait_for_queue_and_coalesces_ticks(self):
+        app = server.App(fleet.Fleet([], lambda *args: None), state_dir=Path(mkdtemp()),
+                         web_dir=Path(mkdtemp()), poll_every=0)
+        entered, release, again = threading.Event(), threading.Event(), threading.Event()
+        calls = []
+
+        def tick():
+            calls.append(1)
+            if len(calls) == 1:
+                entered.set()
+                release.wait(5)
+            else:
+                again.set()
+
+        with mock.patch.object(app.feat.later, 'tick', tick):
+            first = threading.Thread(target=app.refresh, daemon=True)
+            first.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                first.join(1)
+                self.assertFalse(first.is_alive())
+                app.refresh()
+                app.refresh()
+                self.assertEqual(len(calls), 1)
+            finally:
+                release.set()
+            self.assertTrue(again.wait(2))
+            self.assertEqual(len(calls), 2)
+
+    def test_refresh_starts_waiting_work_when_computer_comes_online(self):
+        online, started = [False], []
+
+        def call(target, req, timeout):
+            if not online[0]:
+                raise OSError('offline')
+            if req['verb'] == 'list':
+                return {'ok': True, 'sessions': [], 'features': ['start_id']}
+            if req['verb'] == 'start':
+                started.append(req['prompt'])
+                return {'ok': True, 'job': 'j-1', 'sid': '11111111-1111-4111-8111-111111111111'}
+            return {'ok': True}
+
+        app = server.App(fleet.Fleet([{'name': 'tower', 'label': 'Tower', 'target': 't'}], call),
+                         state_dir=Path(mkdtemp()), web_dir=Path(mkdtemp()), sleep=lambda s: None,
+                         poll_every=0, retry_waits=(0, 0), clock=lambda: T0)
+        app.fleet.poll()
+        app.post('/api/new', {'machine': 'tower', 'folder': 'demo', 'prompt': 'Run when back', 'when': ON})
+        self.assertEqual([i['state'] for i in app.get('/api/later')['items']], ['waiting'])
+        online[0] = True
+        app.post('/api/refresh', {})
+        for _ in range(100):
+            if started:
+                break
+            time.sleep(0.01)
+        self.assertEqual(started, ['Run when back'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1012,6 +1012,65 @@ class ProjectStatusTests(unittest.TestCase):
         self.assertFalse(lap['known'])
         self.assertIn('offline', lap['reason'].lower())
 
+    def test_decorate_uses_canonical_name_over_worktree_folder(self):
+        cfg_dir = self.tmp / 'srv-canon'
+        cfg_dir.mkdir()
+        app = mock.MagicMock()
+        app.state_dir = cfg_dir
+        app.fleet.machines = {'studio': {'label': 'Studio'}, 'laptop': {'label': 'Laptop'}}
+        app.fleet.state = {
+            'studio': {'online': True, 'features': ['projects'], 'sessions': []},
+            'laptop': {'online': True, 'features': ['projects'], 'sessions': []},
+        }
+        app._label.side_effect = lambda m: app.fleet.machines[m]['label']
+        app.clock.return_value = 1000.0
+        app._call.side_effect = lambda m, req, timeout=25: {
+            'ok': True,
+            'folders': (
+                [{'folder': 'aaa-wt', 'git': True, 'worktree_of': 'real-app', 'key': 'r:222222222222', 'label': 'github.com/org/real-app'},
+                 {'folder': 'real-app', 'git': True, 'key': 'r:222222222222', 'label': 'github.com/org/real-app'}]
+                if m == 'studio' else []
+            ),
+        }
+        p = projects.Projects(app, cfg_dir, server.HttpError)
+        p.refresh([{'name': 'studio', 'ok': True, 'features': ['projects']}], force=True, wait=5)
+        snap = {'machines': [{'name': 'studio', 'sessions': [{'folder': 'aaa-wt'}]}]}
+        p.decorate(snap)
+        self.assertEqual(snap['projects'][0]['name'], 'real-app')
+
+    def test_removing_non_git_folder_also_suppresses_its_subfolders(self):
+        cfg_dir = self.tmp / 'srv-sub'
+        cfg_dir.mkdir()
+        app = mock.MagicMock()
+        app.state_dir = cfg_dir
+        app.fleet.machines = {'studio': {'label': 'Studio'}}
+        app.fleet.state = {
+            'studio': {'online': True, 'features': ['projects'], 'sessions': [{'folder': 'notes/sub'}]},
+        }
+        app._machine.side_effect = lambda m: m
+        app._label.side_effect = lambda m: 'Studio'
+        app.clock.return_value = 1000.0
+        app._call.side_effect = lambda m, req, timeout=25: {
+            'ok': True,
+            'folders': [{'folder': f, 'git': False} for f in (req.get('folders') or [])],
+        }
+        p = projects.Projects(app, cfg_dir, server.HttpError)
+        p.post('/api/projects', {'op': 'add', 'machine': 'studio', 'folder': 'notes'})
+        p.post('/api/projects', {'op': 'remove', 'machine': 'studio', 'folder': 'notes'})
+        # Even if a chat lives in notes/sub, removing notes suppresses rediscovery of its non-git subfolder.
+        p.fetch('studio')
+        self.assertIsNone(p.project_of('studio', 'notes/sub'))
+        app.fleet.state['studio']['sessions'].append({'folder': 'notes/repo'})
+        app._call.side_effect = lambda m, req, timeout=25: {
+            'ok': True, 'folders': [{'folder': f, 'git': f == 'notes/repo'} for f in req['folders']],
+        }
+        p.fetch('studio')
+        self.assertIsNotNone(p.project_of('studio', 'notes/repo'))
+        self.assertIsNone(p.project_of('studio', 'notes/sub'))
+        # Explicitly adding notes/sub still overrides the parent removal.
+        p.post('/api/projects', {'op': 'add', 'machine': 'studio', 'folder': 'notes/sub'})
+        self.assertIsNotNone(p.project_of('studio', 'notes/sub'))
+
 
 if __name__ == '__main__':
     unittest.main()

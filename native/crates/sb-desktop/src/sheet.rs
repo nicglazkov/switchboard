@@ -83,20 +83,28 @@ impl Draft {
     /// Writes it, or removes the file when there is no message to keep. In the background (save.rs), so typing never
     /// waits for the disk.
     pub fn save(&self, path: &std::path::Path) {
+        if let Some(w) = self.write(path) {
+            crate::save::save(w);
+        }
+    }
+
+    fn tracked(&self, path: &std::path::Path) -> crate::save::Receipt {
+        self.write(path).map(crate::save::tracked).unwrap_or_else(crate::save::Receipt::failed)
+    }
+
+    fn write(&self, path: &std::path::Path) -> Option<crate::save::Write> {
         let bytes = if self.msg.trim().is_empty() {
             None
         } else {
             match serde_json::to_vec_pretty(self) {
                 Ok(b) => Some(b),
-                Err(e) => return log::warn!("could not keep the New session draft: {e}"),
+                Err(e) => {
+                    log::warn!("could not keep the New session draft: {e}");
+                    return None;
+                }
             }
         };
-        crate::save::save(crate::save::Write {
-            path: path.to_path_buf(),
-            bytes,
-            bak: sb_core::durable::Bak::None,
-            force: false,
-        });
+        Some(crate::save::Write { path: path.to_path_buf(), bytes, bak: sb_core::durable::Bak::None, force: false })
     }
 }
 
@@ -142,7 +150,7 @@ fn lc_first(t: &str) -> String {
 /// The rules' preview of where Auto would run it.
 #[derive(Clone)]
 enum Preview {
-    Pick { label: String, why: String, typed: bool },
+    Pick { label: String, why: String, others: Vec<String>, typed: bool },
     Off(String),
 }
 
@@ -718,6 +726,7 @@ impl NewSheet {
                     Ok(r) => Preview::Pick {
                         label: r.label.or(r.machine).unwrap_or_else(|| "a computer".into()),
                         why: r.why.unwrap_or_default(),
+                        others: r.alternatives.into_iter().map(|a| format!("{}: {}", a.label, a.why)).collect(),
                         typed: !msg.trim().is_empty(),
                     },
                     Err(e) => Preview::Off(e.to_string()),
@@ -1375,9 +1384,7 @@ impl NewSheet {
                 return;
             };
             self.keep_draft(cx);
-            if let Some(p) = &self.draft_path {
-                self.draft_saved.save(p);
-            }
+            let draft = self.draft_path.as_ref().map(|p| self.draft_saved.tracked(p));
             self.sending = true;
             self.error = None;
             let me = cx.entity().downgrade();
@@ -1386,10 +1393,13 @@ impl NewSheet {
             let submitted = self.draft(cx);
             self.app.update(cx, |st, cx| {
                 st.settings.pending_queue = Some(id.clone());
-                st.save_settings();
+                let settings = st.track_settings();
                 st.call(
                     cx,
-                    move |core| core.queue_start(&req, when, &sent),
+                    move |core| {
+                        crate::save::before_send(draft.into_iter().chain(settings))?;
+                        core.queue_start(&req, when, &sent)
+                    },
                     move |st, result, cx| {
                         if st.settings.pending_queue.as_ref() == Some(&id)
                             && (result.is_ok() || matches!(&result, Err(CoreError::Server { status: 400..=499, .. })))
@@ -1427,15 +1437,13 @@ impl NewSheet {
         }
         let once = self.agy_once(&req, cx);
         let quiet_codex = codex.is_some() && req.prompt.is_empty();
-        self.app.update(cx, |s, _| s.agy_start_out(once.clone()));
+        let settings = self.app.update(cx, |s, _| s.agy_start_out(once.clone()));
         let label = self.label(cx);
         let name = self.name(cx);
         // What was typed is saved before it is sent (the last keys may still be waiting for their pause): if the
         // sheet is closed and the start then fails, the message is there next time.
         self.keep_draft(cx);
-        if let Some(p) = &self.draft_path {
-            self.draft_saved.save(p);
-        }
+        let draft = self.draft_path.as_ref().map(|p| self.draft_saved.tracked(p));
         // The harbor already blocks opening another sheet while sending. Keep the
         // draft until the server answers, including across a process exit.
         let submitted = self.draft_saved.clone();
@@ -1453,7 +1461,7 @@ impl NewSheet {
                 req,
                 label,
                 name,
-                Some(once.0.clone()),
+                (once.0.clone(), draft.into_iter().chain(settings).collect()),
                 move |res: Result<Option<String>, CoreError>, cx: &mut App| {
                     let agy_said = app.update(cx, |s, _| s.agy_start_said(&once.0, &res));
                     let said = agy_said.clone();
@@ -2315,7 +2323,7 @@ impl NewSheet {
         let body = match &self.prev {
             None => div().text_color(t.faint).child("Finding the best fit..."),
             Some(Preview::Off(e)) => div().text_color(t.bad).child(e.clone()),
-            Some(Preview::Pick { label, why, typed }) => {
+            Some(Preview::Pick { label, why, others, typed }) => {
                 let why = lc_first(why);
                 let mut runs = vec![run("Auto: ", false), run(label, true)];
                 if !why.is_empty() {
@@ -2328,6 +2336,7 @@ impl NewSheet {
                     .flex_col()
                     .gap(px(2.))
                     .child(div().text_color(t.ink2).child(ui::runs_text(&runs, t.ink)))
+                    .children(others.iter().map(|line| ui::wrap(line.clone()).text_color(t.dim).text_size(px(12.))))
                     .child(if self.rules_pick() {
                         div()
                             .flex()
@@ -3518,5 +3527,23 @@ mod preview_tests {
         cx.run_until_parked();
         // there is no server in a test, so what Auto says is that it can't be asked
         w.update(cx, |s, _, _| assert!(matches!(s.prev, Some(Preview::Off(_))))).unwrap();
+    }
+
+    #[test]
+    fn draft_save_now_flushes_to_disk_immediately() {
+        let dir = crate::testdir::path("sb-draft-now");
+        let path = dir.join("new-draft.json");
+        let draft = Draft {
+            msg: "Keep this draft safe".into(),
+            machine: "studio".into(),
+            saved: AppState::now(),
+            ..Default::default()
+        };
+        assert!(crate::save::before_send([draft.tracked(&path)]).is_ok());
+        // Read directly from disk (bypassing crate::save::read's in-memory buffer) to prove it flushed.
+        let raw = std::fs::read(&path).expect("draft must already be on disk");
+        let loaded: Draft = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(loaded.msg, "Keep this draft safe");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

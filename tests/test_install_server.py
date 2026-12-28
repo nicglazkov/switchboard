@@ -582,7 +582,7 @@ esac
 exit 0
 ''')
         kit1 = self.kit('1.0.0')
-        code, out = self.run_script(kit1, '--yes', '--no-setup', '--plain', '--no-start', '--hub-binary', self.hub('A'))
+        code, out = self.run_script(kit1, '--yes', '--no-setup', '--plain', '--service', '--no-start', '--hub-binary', self.hub('A'))
         self.assertEqual(code, 0, out)
         Path(self.env['FAKE_LOG'] + '.refuse_hub').write_text('1')
         kit2 = self.kit('2.0.0', server=BAD_SERVER)
@@ -651,7 +651,7 @@ exit 0
                     log.write_text('')
                     return self.run_script(self.kit(f'{version}-{system}', server), '--yes', '--no-setup', '--plain', '--no-link', *args,
                                            SWITCHBOARD_INSTALL_WAIT='1')
-                code, out = install('1', '--no-start', '--hub-binary', self.hub('A'))
+                code, out = install('1', '--service', '--no-start', '--hub-binary', self.hub('A'))
                 self.assertEqual(code, 0, out)
                 was = unit.read_text()
                 shutil.rmtree(self.share / 'app.old', ignore_errors=True)
@@ -1301,7 +1301,36 @@ class ServiceFiles(Scripts):
         self.shim('systemctl', self.systemctl)
         self.shim('mv', MV)
         shutil.rmtree(self.tmp / 'kit-1.0.0', ignore_errors=True)
-        return self.run_script(self.kit('1.0.0'), '--yes', '--no-setup', '--plain', '--no-start', *(args or ('--no-hub',)), **env)
+        # Service file fixtures explicitly choose login startup on first install.
+        flags = [] if (self.share / 'app').exists() or '--standby' in args or '--no-service' in args else ['--service']
+        return self.run_script(self.kit('1.0.0'), '--yes', '--no-setup', '--plain', '--no-start', *flags, *(args or ('--no-hub',)), **env)
+
+    def test_unattended_setup_does_not_opt_in_at_login(self):
+        for system, unit in (('Darwin', 'Library/LaunchAgents/com.switchboard.server.plist'),
+                             ('Linux', '.config/systemd/user/switchboard.service')):
+            with self.subTest(system=system):
+                shutil.rmtree(self.share, ignore_errors=True)
+                shutil.rmtree(self.home / Path(unit).parent, ignore_errors=True)
+                self.shim('uname', UNAME % system)
+                self.shim('launchctl', LOGGED)
+                self.shim('systemctl', self.systemctl)
+                for version in ('1.0.0', '1.0.1'):
+                    code, out = self.run_script(self.kit(f'{version}-{system}'), '--yes', '--no-setup', '--plain', '--no-start', '--no-hub')
+                    self.assertEqual(code, 0, out)
+                    self.assertFalse((self.home / unit).exists())
+                    self.assertTrue((self.share / 'no-service').exists())
+                # Explicit --service opts in and survives a plain update without flags.
+                code, out = self.run_script(self.kit(f'1.0.2-{system}'), '--yes', '--no-setup', '--plain', '--no-start', '--no-hub', '--service')
+                self.assertEqual(code, 0, out)
+                self.assertTrue((self.home / unit).is_file())
+                self.assertFalse((self.share / 'no-service').exists())
+                code, out = self.run_script(self.kit(f'1.0.3-{system}'), '--yes', '--no-setup', '--plain', '--no-start', '--no-hub')
+                self.assertEqual(code, 0, out)
+                self.assertTrue((self.home / unit).is_file())
+                self.assertFalse((self.share / 'no-service').exists())
+                # Conflicting flags are refused.
+                code, out = self.run_script(self.kit(f'1.0.4-{system}'), '--yes', '--no-setup', '--plain', '--no-start', '--no-hub', '--service', '--no-service')
+                self.assertNotEqual(code, 0, out)
 
     def test_a_hub_kept_to_one_address_stays_there(self):
         for system, where in (('Linux', '.config/systemd/user/switchboard-hub.service'), ('Darwin', 'Library/LaunchAgents/com.switchboard.hub.plist')):
@@ -1441,7 +1470,7 @@ class ServiceFiles(Scripts):
                                         SWITCHBOARD_INSTALL_WAIT='1')
             return out
         agents = self.home / 'Library/LaunchAgents'
-        out = go('1.0.0')  # (launchctl is a stand-in, so nothing answers and the script stops there)
+        out = go('1.0.0', '--service')  # (launchctl is a stand-in, so nothing answers and the script stops there)
         self.assertLess(out.index('The server starts when you log in'), out.index('== Running it (launchd)'))
         self.assertIn('install again with --no-service', out)
         self.assertEqual(len(list(agents.glob('*.plist'))), 2)

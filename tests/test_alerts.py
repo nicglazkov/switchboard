@@ -330,6 +330,12 @@ class FinishedTest(Base):
         self.turn(900)
         self.assertEqual(self.told(), [])
 
+    def test_failed_turn_does_not_send_finished(self):
+        self.look(0, s(status='busy', turn_started=NOW - 900))
+        self.look(20, s(status='idle', turn_error='Usage limit reached.'))
+        self.look(20, s(status='idle', turn_error='Usage limit reached.'))
+        self.assertEqual(self.told(), [])
+
     def test_a_chat_somebody_stopped_did_not_finish(self):
         self.look(0, s(status='busy', turn_started=NOW - 900))
         self.look(20, s(status='stopped'))

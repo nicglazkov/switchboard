@@ -44,6 +44,7 @@
 #                     all off on a new install, and an update leaves them as they are. The names:
 #                     switchboard.ps1 setup --options
 #   -NoSetup          don't run first-run setup at the end
+#   -Logon / -NoLogon start at sign-in or only on demand. New installs default to on demand.
 #   -NoTasks          no logon tasks: nothing starts when you sign in, and switchboard.ps1 start runs every part
 #                     itself, switchboard-node too. The server's tasks from an earlier install go (-Standby too). With SWITCHBOARD_BASE set to another folder and the
 #                     SWITCHBOARD_ ports set, this is a second server beside the real one (they are kept in
@@ -51,7 +52,7 @@
 #   -Uninstall        stop and remove everything this put in place (settings and history are kept)
 param([switch]$NoStart, [switch]$NoSetup, [switch]$Uninstall, [string]$HubBinary = '', [string]$NodeDir = '',
       [switch]$NoHub, [switch]$NoLink, [switch]$Keys, [switch]$NoKeys, [switch]$NoTasks, [switch]$Standby, [string[]]$Set = @(),
-      [switch]$OtherPorts, [switch]$KeepPython, [switch]$NoLogon, [string[]]$Ports = @())
+      [switch]$OtherPorts, [switch]$KeepPython, [switch]$NoLogon, [switch]$Logon, [string[]]$Ports = @())
 if ($Standby) { $NoStart = $true; $NoTasks = $true; $NoLink = $true; $NoSetup = $true }
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -78,6 +79,16 @@ $Tasks = @('SwitchboardServer', 'SwitchboardHub', 'SwitchboardDownloads')
 # move it to the usual ones. A setting that is already in the environment wins (as in switchboard.ps1).
 $EnvFile = Join-Path $Base 'env.txt'
 $ByHandHere = Test-Path (Join-Path $Base 'by-hand.txt')
+if ($Logon -and ($NoLogon -or $NoTasks)) { throw 'Choose one startup method.' }
+if (-not $Uninstall -and -not $Logon -and -not $NoTasks) {
+    if ($ByHandHere) { $NoTasks = $true }
+    elseif (-not $NoLogon -and -not (Test-Path $App) -and -not (Test-Path (Join-Path $Base 'app.old')) -and -not (Test-Path (Join-Path $Base 'old\app'))) {
+        $NoLogon = $true
+        if (-not $NoSetup -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+            $NoLogon = (Read-Host 'Start the server at sign-in so other devices can reach it? [y/N]') -notmatch '^\s*(y|yes)\s*$'
+        }
+    }
+}
 $NotedPort = if ($ByHandHere -and (Test-Path $EnvFile)) { Get-Content $EnvFile | ForEach-Object { if ($_ -match '^\s*SWITCHBOARD_PORT=(\d+)') { $Matches[1] } } | Select-Object -First 1 }
 if (($NoTasks -or ($Uninstall -and $ByHandHere)) -and (Test-Path $EnvFile)) {
     foreach ($l in Get-Content $EnvFile) {
@@ -519,6 +530,21 @@ elseif ($NewPorts) {  # the same address, on the new port
 }
 $ByHandNote = Join-Path $Base 'by-hand.txt'
 # What starts when you sign in, and how to turn it off. Said before it's set up, and again at the end.
+$PrevNoLogon = $true
+if (HasTask 'SwitchboardServer') {
+    $raw = (@(Quietly { schtasks /Query /TN SwitchboardServer /XML 2>$null }) -join "`n").Trim()
+    $xmlAt = $raw.IndexOf('<')
+    if ($xmlAt -ge 0) {
+        try {
+            [xml]$previous = $raw.Substring($xmlAt)
+            $trig = @($previous.Task.Triggers.LogonTrigger)[0]
+            if ($trig) { $PrevNoLogon = ($trig.Enabled -ieq 'false') }
+        } catch { }
+    }
+}
+if (-not ($NoTasks -or $Logon -or $NoLogon)) {
+    $NoLogon = $PrevNoLogon
+}
 $LoginWords = if ($NoLogon) { @('Sign-in startup stays off.') } elseif ($NoTasks) { @("The server doesn't start by itself. After a restart, run: powershell -File `"$Ctl`" start") } else {
     @('The server starts when you sign in, because your other computers and phones need it.', 'To turn that off, open Settings > Server in Switchboard.') }
 # A small script that runs one part with no window. As UTF-16, which Windows Script Host reads whatever the PC's own
@@ -676,6 +702,7 @@ try {
             }
             Start-Sleep 1
             $back = PutBack
+            $NoLogon = $PrevNoLogon
             foreach ($t in $Gone) { try { LogonTask $t } catch { $Why += ". Also, $($_.Exception.Message)" } }
             if ($WasUp -or -not $NoStart) { Ctl-Out @('start') | Out-Null; $up = Answers $Wait } else { $up = $false }
             $v = VersionOf $App

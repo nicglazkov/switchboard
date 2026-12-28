@@ -188,6 +188,18 @@ class AutoServer(unittest.TestCase):
         self.assertEqual((r['machine'], r['label'], r['why'], r['by']), ('desk', 'Desk', 'Has Xcode 26.', 'rules'))
         self.assertEqual(self.f.verbs('ask'), [])
 
+    def test_wrong_tool_cannot_win_even_with_claude(self):
+        app = self.make()
+        self.f.answer = {'machine': 'tower', 'why': 'more room'}
+        r = app.post('/api/route', {'prompt': 'Run xcodebuild for the iOS target'})
+        self.assertEqual((r['machine'], r['by']), ('desk', 'rules'))
+        self.assertIn('Xcode', r['alternatives'][0]['why'])
+        self.f.down.add('desk')
+        app.fleet.poll()
+        with self.assertRaises(server.HttpError) as caught:
+            app.post('/api/route', {'prompt': 'Run xcodebuild', 'rules': True})
+        self.assertIn('Offline', str(caught.exception))
+
     def test_claude_picks_on_the_pc_first(self):
         app = self.make()
         r = app.post('/api/route', {'prompt': 'Fix the switchboard iOS widget', 'folder': ''})

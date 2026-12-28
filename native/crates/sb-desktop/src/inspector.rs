@@ -2096,7 +2096,7 @@ impl BoardView {
 
     /// Read-only project notes kept by agents on other computers for this chat's project (#223).
     fn ins_project_notes(&self, c: &Ctx, s: &Session) -> Option<AnyElement> {
-        if (s.project.is_empty() && s.folder.is_empty()) || c.app.snap.machines.len() <= 1 {
+        if s.project.is_empty() && s.folder.is_empty() {
             return None;
         }
         let t = c.t;
@@ -2119,7 +2119,7 @@ impl BoardView {
                         .bg(t.bg2)
                         .text_size(px(10.5))
                         .text_color(t.faint)
-                        .child("Read-only"),
+                        .child("Originals stay read-only"),
                 ),
             )
             .child(ui::ghost(&t, "ins-pnotes-refresh", Some("Refresh"), None).on_click(c.cx.listener(
@@ -2150,8 +2150,8 @@ impl BoardView {
                             .child(format!("No notes for {project} on other online computers.")),
                     );
                 } else {
-                    for note in &data.notes {
-                        let nk = format!("{}:{}:{}", note.machine, note.agent, note.name);
+                    for (index, note) in data.notes.iter().enumerate() {
+                        let nk = format!("{}:{}:{}:{index}", note.machine, note.agent, note.name);
                         let open = self.proj_notes_open.contains(&nk);
                         let nk_click = nk.clone();
                         let preview = note.text.as_deref().map(|txt| {
@@ -2225,6 +2225,57 @@ impl BoardView {
                                             cx.notify();
                                         })),
                                 );
+                            }
+                        }
+                        if let Some(scope) = &note.scope {
+                            card = card.child(ui::wrap(format!("Saved on home · {scope}")));
+                        }
+                        if let (Some(id), Some(revision)) = (&note.note_id, &data.revision)
+                            && (!long || open)
+                        {
+                            let actions: &[(&str, &str)] = if note.scope.is_some() {
+                                &[
+                                    ("remove", "Forget this version"),
+                                    ("remove_source", "Forget all saved notes from this computer"),
+                                ]
+                            } else {
+                                &[
+                                    ("project", "Save for this project"),
+                                    ("user", "Save across projects"),
+                                    ("computer", "Save for the source computer only"),
+                                ]
+                            };
+                            for &(action, label) in actions {
+                                let body = serde_json::json!({
+                                    "action": action, "note_id": id, "revision": revision,
+                                    "machine": s.machine, "sid": s.sid
+                                });
+                                let (key, machine, sid) = (s.key.clone(), s.machine.clone(), s.sid.clone());
+                                let button = SharedString::from(format!("note-{index}-{action}"));
+                                card = card.child(ui::ghost(&t, button, Some(label), None).on_click(c.cx.listener(
+                                    move |this, _: &ClickEvent, _, cx| {
+                                        let (key, machine, sid) = (key.clone(), machine.clone(), sid.clone());
+                                        let core = this.app.read(cx).core.clone();
+                                        let edit = body.clone();
+                                        this.proj_notes = Some((key.clone(), None));
+                                        cx.spawn(async move |this, cx| {
+                                            let res = cx
+                                                .background_executor()
+                                                .spawn(async move { core.review_note(&edit) })
+                                                .await;
+                                            let _ = this.update(cx, |v, cx| {
+                                                if v.proj_notes.as_ref().is_some_and(|(k, _)| k == &key) {
+                                                    match res {
+                                                        Ok(()) => v.load_project_notes(key, machine, sid, cx),
+                                                        Err(e) => v.proj_notes = Some((key, Some(Err(e.to_string())))),
+                                                    }
+                                                    cx.notify();
+                                                }
+                                            });
+                                        })
+                                        .detach();
+                                    },
+                                )));
                             }
                         }
                         col = col.child(card);

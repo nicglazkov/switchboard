@@ -608,6 +608,27 @@ async fn a_computer_pairs_with_a_link_reaches_home_and_is_cut_off_when_removed()
     assert!(now - d["last_seen"].as_u64().unwrap() <= 1, "{d}");
     let id = d["id"].as_str().unwrap().to_string();
 
+    // A name is limited in characters, even when its UTF-8 encoding is longer.
+    let unicode = "家".repeat(64);
+    let (status, _) = control(&home, "POST", "/devices/rename", Some(json!({"id": id, "name": unicode}))).await;
+    assert_eq!(status, 200);
+    let (status, _) = control(&home, "POST", "/devices/rename", Some(json!({"id": id, "name": "家".repeat(65)}))).await;
+    assert_eq!(status, 400);
+    // rename: updates paired.json and publishes a signed roster with the new device name
+    let (status, v) = control(&home, "POST", "/devices/rename", Some(json!({"id": "nonsense", "name": "Bad"}))).await;
+    assert_eq!(status, 400, "{v}");
+    let (status, v) = control(&home, "POST", "/devices/rename", Some(json!({"id": id, "name": "   "}))).await;
+    assert_eq!(status, 400, "{v}");
+    let (status, v) = control(&home, "POST", "/devices/rename", Some(json!({"id": id, "name": "Travel Laptop"}))).await;
+    assert_eq!((status, v["ok"].as_bool()), (200, Some(true)), "{v}");
+    until("the signed roster has the new name", || {
+        home.roster()
+            .is_some_and(|r| r.body.devices.iter().any(|dev| dev.id.to_string() == id && dev.name == "Travel Laptop"))
+    })
+    .await;
+    let (_, v) = control(&home, "GET", "/devices", None).await;
+    assert_eq!(v["devices"][0]["name"].as_str(), Some("Travel Laptop"), "{v}");
+
     // removed: cut off at once, gone from the hub, and told so
     let (status, v) = control(&home, "POST", "/devices/remove", Some(json!({"id": "nonsense"}))).await;
     assert_eq!(status, 400, "{v}");

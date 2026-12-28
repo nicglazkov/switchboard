@@ -3,7 +3,10 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts/agents'))
-import merge_checks  # noqa: E402
+try:
+    import merge_checks  # noqa: E402
+except ImportError:
+    raise unittest.SkipTest('the public copy does not have this script')
 
 
 class MergeChecksTest(unittest.TestCase):

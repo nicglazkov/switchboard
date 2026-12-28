@@ -22,6 +22,22 @@ class Rehearsal(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'hub, helper, node'):
             lab.check_versions('2', dict(server='2', hub='1'))
 
+    def test_uninstall_checks_programs_and_personal_files(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            marker = home / '.config/switchboard/rehearsal.txt'
+            marker.parent.mkdir(parents=True)
+            marker.write_text('before')
+            app = home / '.local/share/switchboard/app'
+            app.mkdir(parents=True)
+            with self.assertRaisesRegex(ValueError, 'Still installed'):
+                lab.check_uninstall(home)
+            app.rmdir()
+            lab.check_uninstall(home)
+            marker.write_text('changed')
+            with self.assertRaisesRegex(ValueError, 'personal'):
+                lab.check_uninstall(home)
+
     def test_restore_keeps_both_copies(self):
         with tempfile.TemporaryDirectory() as root:
             saved, home = Path(root) / 'saved', Path(root) / 'home'

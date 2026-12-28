@@ -717,8 +717,16 @@ class Release:
         render = load(os.path.join(self.src, 'native/scripts/publish_render.py'), 'release_render')
         if render.kit_version(kit) != self.version:
             raise Stop('the server kit has another version')
+        image = os.environ.get('SB_REHEARSAL_IMAGE')
+        if image:
+            older = rehearsal_kits(WORK, self.version)
+            self.run('rehearsal', [sys.executable, 'scripts/lab/rehearse.py', image, *older, kit])
+        else:
+            say('Upgrade, rollback and uninstall not checked. Set SB_REHEARSAL_IMAGE to a local Linux image.')
         with tarfile.open(kit) as t:
             names = t.getnames()
+            for group, size in kit_sizes(t.getmembers()).items():
+                say(f'Server kit {group} before compression: {size} bytes')
         # (a practice of one system too: without them a server only installs where Python already is)
         lack = [k for k in KIT_PYTHONS if not any(n.endswith(f'/python/python-{k}.tar.gz') for n in names)]
         if lack:
@@ -915,6 +923,42 @@ def github_release(repo, number):
     if len(rows) != 1:
         raise Stop("GitHub's answer about the release could not be read")
     return rows[0]
+
+
+def kit_sizes(members):
+    sizes = {}
+    for member in members:
+        if not member.isfile():
+            continue
+        path = member.name.split('/', 1)[-1]
+        group = next((prefix for prefix in ('native/dist', 'server/vendor', 'python', 'native', 'server', 'agent')
+                      if path.startswith(prefix + '/')), 'other')
+        sizes[group] = sizes.get(group, 0) + member.size
+    return dict(sorted(sizes.items()))
+
+
+def rehearsal_kits(work, version):
+    versions = {}
+    for path in glob.glob(os.path.join(work, '*-release', 'out', 'parts.json')):
+        with open(path, encoding='utf-8') as f:
+            row = json.load(f)
+        key = tuple(map(int, row['version'].split('.')))
+        if row['practice'] or key >= tuple(map(int, version.split('.'))):
+            continue
+        versions[key] = max(versions.get(key, ('', '')), (str(row['build']), path))
+    if len(versions) < 2:
+        raise Stop('Keep the last two server kits and their inventories for rehearsal.')
+    kits = []
+    for key in sorted(versions)[-2:]:
+        path = versions[key][1]
+        kit = os.path.join(os.path.dirname(path), 'switchboard-server-kit.tar.gz')
+        with open(path, encoding='utf-8') as f:
+            files = json.load(f)['files']
+        if not os.path.isfile(kit) or not any(
+                item['file'] == os.path.basename(kit) and item['sha256'] == sha256(kit) for item in files):
+            raise Stop('Missing or changed rehearsal kit for ' + '.'.join(map(str, key)))
+        kits.append(kit)
+    return kits
 
 
 def package_growth(parts, work):

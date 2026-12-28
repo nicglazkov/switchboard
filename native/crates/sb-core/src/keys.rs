@@ -273,6 +273,7 @@ pub struct ReadyMachine {
 /// `GET /api/keys/readiness`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Readiness {
+    pub relay_files: Option<(u64, u64)>,
     pub keys: Mode,
     pub ready: bool,
     pub days: u64,
@@ -548,6 +549,7 @@ pub fn read_readiness(v: &Value) -> Readiness {
         })
         .collect();
     Readiness {
+        relay_files: v["relay_files"]["used"].as_u64().zip(v["relay_files"]["left"].as_u64()),
         keys: Mode::read(v.get("keys")),
         // Ready only when the server says so and lists nothing in the way.
         ready: v.get("ready").and_then(Value::as_bool) == Some(true) && blockers.is_empty(),
@@ -2003,12 +2005,12 @@ pub const CONNECTIONS: [(&str, &str, &str); 4] = [
     (
         "tailscale",
         "My own Tailscale",
-        "Set up Tailscale on both devices. Switchboard won't contact a relay, but Tailscale may use its own.",
+        "For the most privacy, set up Tailscale on both devices. Only Tailscale may use a relay.",
     ),
     (
         "switchboard",
         "Switchboard relay",
-        "Our relay can see device IDs, addresses and timing even when devices connect directly. It sees who uses it and how much it carries, but can't read chats or files.",
+        "Easy setup. Our relay sees device IDs, addresses, timing and traffic volume, even during direct setup. It can't read chats or files. Relay files slow after 250 MB and stop at 1 GB per home each month. Chats stay unlimited.",
     ),
     (
         "custom",
@@ -2047,6 +2049,13 @@ pub fn custom_relay(text: &str) -> Result<String, String> {
         return Err("Enter the HTTPS address of a relay you trust.".into());
     }
     Ok(url)
+}
+
+#[test]
+fn relay_file_balance_is_optional() {
+    assert_eq!(read_readiness(&serde_json::json!({})).relay_files, None);
+    let v = serde_json::json!({"relay_files": {"used": 250000000, "left": 750000000}});
+    assert_eq!(read_readiness(&v).relay_files, Some((250_000_000, 750_000_000)));
 }
 
 #[test]

@@ -21,7 +21,7 @@ class Upload(LabCase):
         return p
 
     def test_a_file_lands_on_the_chats_machine(self):
-        data = os.urandom(50_000)
+        data = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
         code, r = self.lab.upload('studio', 'Screen Shot 2026-10-13.png', data)
         self.assertEqual(code, 200, r)
         p = self.check_landed(r, data)

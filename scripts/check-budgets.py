@@ -1,0 +1,583 @@
+#!/usr/bin/env python3
+"""Measure memory, idle processor use, and response time for the server, helper,
+and link program at rest and with 300 chats, and fail when any limit is passed.
+
+Everything runs inside temporary folders with isolated HOME, ports below 32768 on
+127.0.0.1, and fake hub/control addresses so a live Switchboard is never touched.
+
+Usage:
+  python3 scripts/check-budgets.py
+  python3 scripts/check-budgets.py --json
+  python3 scripts/check-budgets.py --measure-only
+  python3 scripts/check-budgets.py --limits path/to/limits.json
+  python3 scripts/check-budgets.py --node-bin native/target/release/switchboard-node
+"""
+import argparse
+import http.client
+import json
+import os
+import random
+import shutil
+import socket
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+# Default release limits (updated in docs/measurements.md).
+# Each limit has headroom above the measured numbers so normal jitter passes
+# while real regressions in memory, idle CPU, or list latency fail the build.
+DEFAULT_LIMITS = {
+    'server_start_ms': 5000.0,
+    'soak_rss_growth_mb': 64,
+    'soak_files_growth': 200,
+    'soak_child_growth': 0,
+    'server_300_disk_mb': 128.0,
+    'server_rest_rss_mb': 95.0,
+    'server_rest_cpu_pct': 3.0,
+    'server_rest_sessions_ms': 40.0,
+    'server_300_rss_mb': 115.0,
+    'server_300_cpu_pct': 5.0,
+    'server_300_sessions_ms': 85.0,
+    'helper_rest_rss_mb': 70.0,
+    'helper_rest_cpu_pct': 3.0,
+    'helper_rest_list_ms': 60.0,
+    'helper_300_rss_mb': 85.0,
+    'helper_300_list_ms': 140.0,
+    'node_rest_rss_mb': 60.0,
+    'node_rest_cpu_pct': 2.0,
+    'node_rest_status_ms': 25.0,
+}
+
+METRIC_LABELS = {
+    'server_start_ms': 'Time to first successful server response (ms)',
+    'server_300_disk_mb': 'Server temporary home with 300 chats (MB)',
+    'server_rest_rss_mb': 'Server at rest, memory (MB)',
+    'server_rest_cpu_pct': 'Server at rest, idle CPU (%)',
+    'server_rest_sessions_ms': 'Server at rest, /api/sessions median (ms)',
+    'server_300_rss_mb': 'Server with 300 chats, memory (MB)',
+    'server_300_cpu_pct': 'Server with 300 chats, idle CPU (%)',
+    'server_300_sessions_ms': 'Server with 300 chats, /api/sessions median (ms)',
+    'helper_rest_rss_mb': 'Helper launcher at rest, memory (MB)',
+    'helper_rest_cpu_pct': 'Helper launcher at rest, idle CPU (%)',
+    'helper_rest_list_ms': 'Helper at rest, list_sessions warm median (ms)',
+    'helper_300_rss_mb': 'Helper with 300 chats, peak memory (MB)',
+    'helper_300_list_ms': 'Helper with 300 chats, list_sessions warm median (ms)',
+    'node_rest_rss_mb': 'Link program at rest, memory (MB)',
+    'node_rest_cpu_pct': 'Link program at rest, idle CPU (%)',
+    'node_rest_status_ms': 'Link program at rest, /status median (ms)',
+}
+
+
+def pick_port(low=18000, high=31000):
+    """Pick an unused TCP port on 127.0.0.1 below 32768."""
+    rng = random.Random()
+    for _ in range(80):
+        port = rng.randint(low, high)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind(('127.0.0.1', port))
+                return port
+            except OSError:
+                continue
+    raise RuntimeError('could not find a free port below 32768')
+
+
+def parse_ps_time(raw):
+    """Parse ps time field like '0:01.23', '12:34', or '1-02:03:04' into seconds."""
+    text = raw.strip()
+    days = 0
+    if '-' in text:
+        d, text = text.split('-', 1)
+        days = int(d)
+    parts = text.split(':')
+    if len(parts) == 2:
+        mins, secs = int(parts[0]), float(parts[1])
+        hours = 0
+    elif len(parts) == 3:
+        hours, mins, secs = int(parts[0]), int(parts[1]), float(parts[2])
+    else:
+        return float(text)
+    return days * 86400 + hours * 3600 + mins * 60 + secs
+
+
+def proc_stats(pid):
+    """Return (rss_mb, cpu_seconds) for a running process using ps."""
+    out = subprocess.check_output(
+        ['ps', '-p', str(pid), '-o', 'rss=,time='],
+        text=True,
+        stderr=subprocess.DEVNULL,
+    ).strip()
+    if not out:
+        raise RuntimeError(f'process {pid} exited before measurement')
+    rss_kb, cpu_str = out.split(None, 1)
+    return int(rss_kb) / 1024.0, parse_ps_time(cpu_str)
+
+
+def sample_idle(pid, duration_s=3.0):
+    """Sample memory (MB) and average CPU (% of one core) over duration_s."""
+    rss0, cpu0 = proc_stats(pid)
+    t0 = time.monotonic()
+    time.sleep(duration_s)
+    rss1, cpu1 = proc_stats(pid)
+    elapsed = max(0.001, time.monotonic() - t0)
+    cpu_pct = max(0.0, (cpu1 - cpu0) / elapsed * 100.0)
+    return round(max(rss0, rss1), 2), round(cpu_pct, 2)
+
+
+def stop_proc(proc):
+    if proc is None or proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+def make_live_json(total_chats):
+    """Build a synthetic live.json payload for fakefleet.py with 0 or N chats."""
+    now = time.time()
+    specs = [
+        ('studio', 'Studio', 'Desktop/Claude', 'mac'),
+        ('laptop', 'Laptop', 'Desktop/Claude', 'mac'),
+        ('tower', 'Tower', 'Documents/code', 'windows'),
+    ]
+    per_machine = total_chats // len(specs)
+    rem = total_chats % len(specs)
+    machines = []
+    for mi, (name, label, root, os_name) in enumerate(specs):
+        count = per_machine + (1 if mi < rem else 0)
+        sessions = []
+        for i in range(count):
+            t = now - (i * 7200 + mi * 120)
+            # Every 10 chats share a topic and folder across days so thread
+            # folding runs on a realistic mix of threads and standalone chats.
+            topic = i % 10
+            sessions.append({
+                'sid': str(uuid.uuid5(uuid.NAMESPACE_DNS, f'budget-{name}-{i}')),
+                'title': f'Project task {topic} build fix review',
+                'folder': f'repo-{topic}',
+                'cwd': f'/tmp/repo-{topic}',
+                'ctx': 50000 + topic * 15000,
+                'cold': i >= 5,
+                'mtime': t,
+                'active': t,
+                'started': t - 1800,
+                'kind': 'background',
+                'status': 'busy' if i < 2 else 'idle',
+                'state': 'working' if i < 2 else 'idle',
+                'model': 'claude-opus-4-6',
+                'agent': 'claude',
+            })
+        machines.append({
+            'name': name,
+            'label': label,
+            'root': root,
+            'os': os_name,
+            'sessions': sessions,
+            'replaced': [],
+            'limits': {
+                'five_hour': 18,
+                'five_hour_reset': now + 9000,
+                'seven_day': 32,
+                'seven_day_reset': now + 345600,
+                'updated': now,
+            },
+        })
+    return {'now': now, 'machines': machines}
+
+
+def wait_http(port, path, expect_codes=(200,), timeout_s=15.0):
+    deadline = time.monotonic() + timeout_s
+    last_err = None
+    while time.monotonic() < deadline:
+        conn = None
+        try:
+            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=2.0)
+            conn.request('GET', path, headers={'Host': f'127.0.0.1:{port}'})
+            resp = conn.getresponse()
+            body = resp.read()
+            if resp.status in expect_codes:
+                return resp.status, body
+            last_err = f'status {resp.status}'
+        except OSError as e:
+            last_err = str(e)
+        finally:
+            if conn is not None:
+                conn.close()
+        time.sleep(0.1)
+    raise RuntimeError(f'127.0.0.1:{port}{path} not ready in {timeout_s}s ({last_err})')
+
+
+def time_http(port, path, n=10, expect_codes=(200,)):
+    samples = []
+    for _ in range(n):
+        t0 = time.perf_counter()
+        conn = http.client.HTTPConnection('127.0.0.1', port, timeout=10.0)
+        try:
+            conn.request('GET', path, headers={'Host': f'127.0.0.1:{port}'})
+            resp = conn.getresponse()
+            resp.read()
+            if resp.status not in expect_codes:
+                raise RuntimeError(f'GET {path} returned {resp.status}')
+        finally:
+            conn.close()
+        samples.append((time.perf_counter() - t0) * 1000.0)
+    return round(statistics.median(samples), 2)
+
+
+def isolated_env(home_dir, extra=None):
+    env = {
+        'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
+        'HOME': str(home_dir),
+        'TMPDIR': str(home_dir / 'tmp'),
+        'SB_HOME': str(home_dir / '.claude' / 'switchboard'),
+        'SWITCHBOARD_CONFIG_DIR': str(home_dir / '.config' / 'switchboard'),
+        'SWITCHBOARD_HUB_URL': 'http://127.0.0.1:1',
+        'SWITCHBOARD_NODE_CONTROL': '127.0.0.1:1',
+        'SWITCHBOARD_NODE_API_TARGET': '127.0.0.1:1',
+        'SWITCHBOARD_NODE_HUB_FORWARD': '127.0.0.1:1',
+        'PYTHONUNBUFFERED': '1',
+    }
+    (home_dir / 'tmp').mkdir(parents=True, exist_ok=True)
+    if extra:
+        env.update(extra)
+    return env
+
+
+def footprint(pid, root):
+    files, size = 0, 0
+    for p in root.rglob('*'):
+        try:
+            if p.is_file() and not p.is_symlink():
+                size += p.stat().st_size
+                files += 1
+        except OSError:
+            continue
+    parents = subprocess.check_output(['ps', '-e', '-o', 'ppid='], text=True).split()
+    return dict(rss=proc_stats(pid)[0], files=files, children=parents.count(str(pid)), disk=round(size / 1e6, 3))
+
+
+def soak_fleet(proc, ctrl, port, seconds):
+    # Exercise one long-lived server. Only fakefleet understands these control files.
+    until = time.monotonic() + seconds
+    before = footprint(proc.pid, ctrl.parent)
+    flags = [ctrl / 'empty-studio', ctrl / 'off-laptop', ctrl / 'off-tower']
+    cycle = 0
+    while time.monotonic() < until:
+        if proc.poll() is not None:
+            raise RuntimeError('Test fleet exited during soak')
+        for i, flag in enumerate(flags):
+            if cycle % 4 == i:
+                flag.touch()
+            else:
+                flag.unlink(missing_ok=True)
+        time_http(port, '/api/sessions', n=2)
+        time.sleep(max(0, min(6, until - time.monotonic())))
+        cycle += 1
+    for flag in flags:
+        flag.unlink(missing_ok=True)
+    time.sleep(5)
+    time_http(port, '/api/sessions', n=2)
+    after = footprint(proc.pid, ctrl.parent)
+    return dict(soak_cycles=cycle, soak_rss_growth_mb=round(after['rss'] - before['rss'], 2),
+                soak_files_growth=after['files'] - before['files'],
+                soak_child_growth=after['children'] - before['children'],
+                soak_files=after['files'], soak_children=after['children'], soak_disk_mb=after['disk'])
+
+
+def measure_server(total_chats, idle_s=3.0, soak_seconds=0):
+    with tempfile.TemporaryDirectory(prefix='sb-budget-srv-') as td:
+        td = Path(td)
+        home = td / 'home'
+        ctrl = td / 'ctrl'
+        home.mkdir()
+        ctrl.mkdir()
+        live = td / 'live.json'
+        live.write_text(json.dumps(make_live_json(total_chats)), encoding='utf-8')
+        port = pick_port()
+        env = isolated_env(home, {'LAB_POLL': '2' if soak_seconds else '20'})
+        start = time.monotonic()
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(ROOT / 'scripts' / 'lab' / 'fakefleet.py'),
+                str(ROOT),
+                str(live),
+                str(port),
+                '127.0.0.1',
+                str(ctrl),
+            ],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            wait_http(port, '/api/sessions', expect_codes=(200,), timeout_s=20.0)
+            startup = (time.monotonic() - start) * 1000
+            # Warm one request so lazy caches settle before timing.
+            time_http(port, '/api/sessions', n=2)
+            sess_ms = time_http(port, '/api/sessions', n=10)
+            rss_mb, cpu_pct = sample_idle(proc.pid, duration_s=idle_s)
+            disk = footprint(proc.pid, td)['disk']
+            extra = soak_fleet(proc, ctrl, port, soak_seconds) if soak_seconds else {}
+            return rss_mb, cpu_pct, sess_ms, round(startup, 2), disk, extra
+        finally:
+            stop_proc(proc)
+
+
+def measure_helper_rest(idle_s=3.0):
+    """Measure resident launcher RSS/CPU and 0-chat list_sessions latency."""
+    with tempfile.TemporaryDirectory(prefix='sb-budget-hlp0-') as td:
+        td = Path(td)
+        home = td / 'home'
+        home.mkdir()
+        env = isolated_env(home)
+        proc = subprocess.Popen(
+            [sys.executable, str(ROOT / 'agent' / 'sb.py'), 'launcher'],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            beat = home / '.claude' / 'switchboard' / 'queue' / '.launcher'
+            deadline = time.monotonic() + 10.0
+            while not beat.exists() and time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise RuntimeError('helper launcher exited before becoming ready')
+                time.sleep(0.05)
+            time.sleep(0.5)
+            rss_mb, cpu_pct = sample_idle(proc.pid, duration_s=idle_s)
+        finally:
+            stop_proc(proc)
+        list_ms, _ = measure_helper_list_child(home, env, num_chats=0)
+        return rss_mb, cpu_pct, list_ms
+
+
+def measure_helper_list_child(home, env, num_chats):
+    """Run sb.list_sessions in a fresh child process and report warm median ms and peak RSS."""
+    proj = home / '.claude' / 'projects' / '-tmp-repo-0'
+    proj.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    for i in range(num_chats):
+        sid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f'hlp-budget-{i}'))
+        p = proj / f'{sid}.jsonl'
+        folder_idx = i % 10
+        lines = [
+            json.dumps({
+                'type': 'user',
+                'sessionId': sid,
+                'cwd': f'/tmp/repo-{folder_idx}',
+                'timestamp': '2026-12-27T10:00:00.000Z',
+                'message': {'role': 'user', 'content': f'Work on task {i} in repo-{folder_idx}'},
+            }),
+            json.dumps({
+                'type': 'assistant',
+                'sessionId': sid,
+                'timestamp': '2026-12-27T10:01:00.000Z',
+                'message': {
+                    'role': 'assistant',
+                    'model': 'claude-opus-4-6',
+                    'usage': {
+                        'input_tokens': 1200,
+                        'cache_read_input_tokens': 45000,
+                        'cache_creation_input_tokens': 500,
+                        'output_tokens': 300,
+                    },
+                    'content': [{'type': 'text', 'text': f'Finished task {i}.'}],
+                },
+            }),
+        ]
+        p.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        ts = now - i * 120
+        os.utime(p, (ts, ts))
+
+    probe = '\n'.join([
+        'import json, resource, statistics, sys, time',
+        f'sys.path.insert(0, {str(ROOT / "agent")!r})',
+        'import sb',
+        'now = time.time()',
+        'sb.list_sessions(now, [], procs={})',
+        'samples = []',
+        'for _ in range(7):',
+        '    t0 = time.perf_counter()',
+        '    sb.list_sessions(now, [], procs={})',
+        '    samples.append((time.perf_counter() - t0) * 1000.0)',
+        'ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss',
+        'rss_mb = (ru / (1024.0 * 1024.0)) if sys.platform == "darwin" else (ru / 1024.0)',
+        'print(json.dumps({"list_ms": round(statistics.median(samples), 2), "rss_mb": round(rss_mb, 2)}))',
+    ])
+    out = subprocess.check_output([sys.executable, '-c', probe], env=env, text=True).strip()
+    res = json.loads(out)
+    return res['list_ms'], res['rss_mb']
+
+
+def measure_helper_300():
+    with tempfile.TemporaryDirectory(prefix='sb-budget-hlp300-') as td:
+        td = Path(td)
+        home = td / 'home'
+        home.mkdir()
+        env = isolated_env(home)
+        return measure_helper_list_child(home, env, num_chats=300)
+
+
+def find_node_bin(explicit=None):
+    if explicit:
+        p = Path(explicit)
+        return p if p.is_file() else None
+    for cand in (
+        ROOT / 'native' / 'target' / 'release' / 'switchboard-node',
+        ROOT / 'native' / 'target' / 'debug' / 'switchboard-node',
+    ):
+        if cand.is_file():
+            return cand
+    found = shutil.which('switchboard-node')
+    return Path(found) if found else None
+
+
+def measure_node(node_bin, idle_s=3.0):
+    with tempfile.TemporaryDirectory(prefix='sb-budget-node-') as td:
+        td = Path(td)
+        home = td / 'home'
+        cfg = home / '.config' / 'switchboard'
+        cfg.mkdir(parents=True)
+        port = pick_port()
+        env = isolated_env(home, {
+            'SWITCHBOARD_NODE_CONTROL': f'127.0.0.1:{port}',
+            'SWITCHBOARD_NODE_CONFIG': str(cfg / 'node.json'),
+            'SWITCHBOARD_SB': str(ROOT / 'agent' / 'sb.py'),
+        })
+        proc = subprocess.Popen(
+            [str(node_bin), 'run'],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            # With keys off, /status answers 503 JSON on the control socket.
+            wait_http(port, '/status', expect_codes=(200, 503), timeout_s=15.0)
+            status_ms = time_http(port, '/status', n=10, expect_codes=(200, 503))
+            rss_mb, cpu_pct = sample_idle(proc.pid, duration_s=idle_s)
+            return rss_mb, cpu_pct, status_ms
+        finally:
+            stop_proc(proc)
+
+
+def check_limits(measured, limits=None):
+    """Compare measured metrics against limits. Returns list of failure strings."""
+    limits = DEFAULT_LIMITS if limits is None else limits
+    failures = []
+    for key, limit in limits.items():
+        if key not in measured:
+            continue
+        val = measured[key]
+        if val > limit:
+            label = METRIC_LABELS.get(key, key)
+            failures.append(f'{label}: {val} exceeds limit {limit} ({key})')
+    return failures
+
+
+def run_all(node_bin=None, skip_node=False, idle_s=3.0, soak_seconds=0):
+    measured = {}
+    s0_rss, s0_cpu, s0_ms, startup, _, _ = measure_server(0, idle_s=idle_s)
+    measured['server_start_ms'] = startup
+    measured['server_rest_rss_mb'] = s0_rss
+    measured['server_rest_cpu_pct'] = s0_cpu
+    measured['server_rest_sessions_ms'] = s0_ms
+
+    s3_rss, s3_cpu, s3_ms, _, disk, extra = measure_server(300, idle_s=idle_s, soak_seconds=soak_seconds)
+    measured.update(extra)
+    measured['server_300_disk_mb'] = disk
+    measured['server_300_rss_mb'] = s3_rss
+    measured['server_300_cpu_pct'] = s3_cpu
+    measured['server_300_sessions_ms'] = s3_ms
+
+    h0_rss, h0_cpu, h0_ms = measure_helper_rest(idle_s=idle_s)
+    measured['helper_rest_rss_mb'] = h0_rss
+    measured['helper_rest_cpu_pct'] = h0_cpu
+    measured['helper_rest_list_ms'] = h0_ms
+
+    h3_ms, h3_rss = measure_helper_300()
+    measured['helper_300_rss_mb'] = h3_rss
+    measured['helper_300_list_ms'] = h3_ms
+
+    if not skip_node:
+        resolved = find_node_bin(node_bin)
+        if resolved is None:
+            raise RuntimeError(
+                'switchboard-node binary not found; build with '
+                '`cargo build -p sb-node --bin switchboard-node` or pass --node-bin / --skip-node'
+            )
+        n_rss, n_cpu, n_ms = measure_node(resolved, idle_s=idle_s)
+        measured['node_rest_rss_mb'] = n_rss
+        measured['node_rest_cpu_pct'] = n_cpu
+        measured['node_rest_status_ms'] = n_ms
+
+    return measured
+
+
+def growth(measured, previous):
+    return {k: round(v - previous[k], 3) for k, v in measured.items()
+            if isinstance(v, (float, int)) and isinstance(previous.get(k), (float, int)) and v > previous[k]}
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description='Check Switchboard memory, CPU, and latency budgets.')
+    ap.add_argument('--json', action='store_true', help='Print JSON report.')
+    ap.add_argument('--measure-only', action='store_true', help='Print measurements without failing on limits.')
+    ap.add_argument('--overnight', action='store_true', help='Cycle the synthetic fleet for eight hours.')
+    ap.add_argument('--previous', type=Path, help='Previous release JSON from this command.')
+    ap.add_argument('--reason', help='Written explanation for any relaxed limit.')
+    ap.add_argument('--limits', help='Optional JSON file overriding metric limits.')
+    ap.add_argument('--node-bin', help='Path to switchboard-node binary.')
+    ap.add_argument('--skip-node', action='store_true', help='Skip switchboard-node checks.')
+    ap.add_argument('--idle-seconds', type=float, default=3.0, help='Idle sampling window in seconds (default 3.0).')
+    args = ap.parse_args(argv)
+
+    limits = dict(DEFAULT_LIMITS)
+    if args.limits:
+        limits.update(json.loads(Path(args.limits).read_text(encoding='utf-8')))
+
+    for k, v in DEFAULT_LIMITS.items():
+        got = limits.get(k)
+        if got is not None and not isinstance(got, (int, float)):
+            ap.error(f'Limit for {k} must be a number or null.')
+        if (got is None or got > v) and not (args.reason or '').strip():
+            ap.error('Explain relaxed limits with --reason.')
+    previous = json.loads(args.previous.read_text(encoding='utf-8'))['measured'] if args.previous else {}
+    measured = run_all(node_bin=args.node_bin, skip_node=args.skip_node, idle_s=args.idle_seconds,
+                       soak_seconds=8 * 3600 if args.overnight else 0)
+    increases = growth(measured, previous)
+    failures = [] if args.measure_only else check_limits(measured, limits)
+
+    if args.json:
+        print(json.dumps({'ok': not failures, 'measured': measured, 'limits': limits, 'failures': failures, 'growth': increases, 'reason': args.reason}, indent=2))
+    else:
+        for key, change in increases.items():
+            print(f'[GREW] {key}: +{change}')
+        for key, val in measured.items():
+            lim = limits.get(key)
+            status = 'OK' if (lim is None or val <= lim) else 'OVER'
+            label = METRIC_LABELS.get(key, key)
+            lim_str = f' (limit {lim})' if lim is not None else ''
+            print(f'[{status:4s}] {label}: {val}{lim_str}')
+        if failures:
+            print('\nBudget check failed:', file=sys.stderr)
+            for f in failures:
+                print('  - ' + f, file=sys.stderr)
+
+    return 1 if failures else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

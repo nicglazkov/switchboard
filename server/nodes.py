@@ -310,8 +310,7 @@ def control_call(method, path, body=None, timeout=10, control=None):
     return v
 
 
-# Proposed decimal bytes per home per UTC month. No meter or enforcement until
-# relay-side monthly accounting is available. This policy is for files only.
+# Decimal bytes per home per UTC month. relay_files applies this only to shared file traffic.
 RELAY_SLOW_BYTES = 250_000_000
 RELAY_STOP_BYTES = 1_000_000_000
 
@@ -453,6 +452,12 @@ def device_remove(dev, control=None):
     has to forget the computer: the node keeps asking it."""
     v = control_call('POST', '/devices/remove', {'id': dev}, control=control)
     return {'ok': True, 'waiting': True} if v.get('waiting') is True else {'ok': True}
+
+
+def device_rename(dev, name, control=None):
+    """POST /devices/rename {"id", "name"}: update the device's name in paired.json and re-sign the offline roster."""
+    control_call('POST', '/devices/rename', {'id': dev, 'name': name}, control=control)
+    return {'ok': True}
 
 
 def home_stay(control=None):

@@ -13,6 +13,7 @@ import chatnames  # noqa: E402
 import durable  # noqa: E402
 import fleet as fleet_mod  # noqa: E402
 import term as term_mod  # noqa: E402
+import relay_files  # noqa: E402
 import nodes as nodes_mod  # noqa: E402
 import alerts as alerts_mod  # noqa: E402
 import phones as phones_mod  # noqa: E402
@@ -173,8 +174,9 @@ JOB_RE = re.compile(r'[0-9a-f]{12}|[a-z]-[0-9a-f]{12}')
 REQUEST_RE = re.compile(r'[0-9a-f]{32}')  # X-Request-Id (App.once)
 # What a repeat must not do twice, also after a restart. Only these answers are written down: others can hold a pairing code,
 # a sign-in or a file's text.
-ONCE_SAVED = {f'/api/{n}' for n in ('new', 'message', 'action', 'relaunch', 'handover', 'compact', 'continue', 'model_switch', 'limit-switch',
-                                    'remote_run', 'failover', 'schedules', 'move', 'wake')}
+ONCE_SAVED = {f'/api/{n}' for n in ('upload', 'new', 'message', 'action', 'relaunch', 'handover', 'compact', 'continue', 'model_switch', 'limit-switch',
+                                    'remote_run', 'failover', 'schedules', 'move', 'wake', 'later', 'groups', 'projects', 'pr',
+                                    'answer', 'shared_files/apply', 'shared_files/undo', 'subchats', 'master')}
 ONCE_SIZE = 4096
 ONCE_KEEP, ONCE_WAIT = 900, 60  # how long a request's answer is kept for a repeat, and how long the repeat waits for it
 TOKEN_RE = re.compile(r'[0-9a-f]{64,200}')
@@ -597,6 +599,7 @@ class App:
         self.once_mem = durable.Memory(self.state_dir / 'onces.json', self._take_onces, bak=False)
         self.once_mem.open()
         self._jobs_unsaved = False  # the last save failed: the next look at any job tries again
+        self._queue_worker = self._queue_again = False
         self._refresh_cv, self._refresh_on, self._refresh_n, self._refresh_done = threading.Condition(), False, 0, 0
         self.chrome_lock = threading.Lock()
         self.devices_lock = threading.Lock()  # devices.json and widget_tokens.json: read, change and save as one step
@@ -612,6 +615,7 @@ class App:
         if hasattr(fleet, 'on_change'):
             fleet.on_change = self._machine_changed
         self.voice = voice_mod.Voice(self)
+        self.voice_plan = voice_mod.VoicePlan(self, HttpError)
         self.feat = features_mod.Features(self, self.cfg_dir, HttpError)  # v2: reaper, threads, auto, dispatch
         self._busy_checks = {}
         self._ended = {}  # (computer, chat) -> how often it said a reply ended: what waits for it checks then (_wait_on)
@@ -1889,6 +1893,12 @@ class App:
         if old:
             return old
         _, s = self._session(name, sid, look=True)
+        # A chat can fall asleep between preparing a spoken message and sending it.
+        # Older apps do not send this field and retain their existing confirmation flow.
+        if body.get('voice') is True and (s.get('asks') or s.get('ask') or s.get('waiting')):
+            raise HttpError(409, 'Answer the question in the chat first.')
+        if body.get('voice') is True and body.get('wake') is False and s.get('status') not in ('idle', 'busy', 'waiting'):
+            raise HttpError(409, 'This chat is asleep. Confirm before waking it.')
         if s.get('kind') == 'interactive' and s.get('status') not in (None, 'stopped'):
             return {'ok': False, 'need': 'terminal', 'error': f'This chat is open in a terminal on {self._label(name)}. Type your message there.'}
         if origin in features_mod.APP_ORIGINS:
@@ -1938,9 +1948,18 @@ class App:
         answered with a no that ends the turn; otherwise the running copy is stopped, and a message resumes it."""
         name, sid = self._answerable(body)
         when = body.get('when')
-        if when not in (None, 'now'):
-            raise HttpError(400, 'when is "now" or left out')
-        r = self._call(name, {'verb': 'interrupt', 'sid': sid, 'by': self._who(body, origin, peer)})
+        req = {'verb': 'interrupt', 'sid': sid, 'by': self._who(body, origin, peer)}
+        if when == 'voice':  # Older servers reject this value before calling an unguarded helper.
+            if 'voice_interrupt' not in ((self.fleet.state.get(name) or {}).get('features') or []):
+                raise HttpError(409, 'Use the chat to stop work on this computer.')
+            _, chat = self._session(name, sid, look=True)
+            if chat.get('status') != 'busy' or chat.get('ask') or chat.get('asks') or chat.get('waiting'):
+                raise HttpError(409, 'Check the chat before stopping work.')
+            req['voice'] = True
+            when = None  # Keep the ordinary checks for commands and subagents.
+        elif when not in (None, 'now'):
+            raise HttpError(400, 'when is "now", "voice" or left out')
+        r = self._call(name, req)
         if r.get('how') != 'stop':
             self._poll_soon(name, 0.3)
             return r
@@ -2721,6 +2740,7 @@ class App:
                     o = None
                 held = self.guard.held(mname, s.get('sid'))
                 s['held'] = held
+                hook = None
                 if o or held or 'activity' not in s:
                     if o and 'ctx' in o:
                         s['ctx'] = o['ctx']
@@ -2734,6 +2754,11 @@ class App:
                         # machine could not say what runs: there the ping is all anyone knows)
                     s.update(fleet_mod.derive(s, now, skew, held, hook, updated))
                 s['stalled'] = s['activity'] == 'stalled'
+                # The next turn is on: the last one's error is over. A stop says nothing: a failed turn stops too.
+                if s.get('turn_error') and ((hook or {}).get('why') in ('prompt', 'wait') or s['activity'] in ('working', 'needs')):
+                    s.pop('turn_error')
+                    if s.get('state') == 'failed':
+                        s['state'] = None
         if getattr(self, 'feat', None):
             try:
                 self.feat.dispatch.surface(snap['machines'])
@@ -2842,6 +2867,7 @@ class App:
         days = min(keys_mod.DAYS_MAX, max(keys_mod.DAYS_MIN, int(days))) if str(days).isdigit() else self.ready_days()
         cfg = self.server_cfg
         devices, home, err, old = None, None, None, None
+        node = {}
         try:
             devices = self.phones.named(nodes_mod.devices())['devices']
             node = nodes_mod.node_status()
@@ -2856,6 +2882,11 @@ class App:
         r = keys_mod.readiness(cfg.keys if cfg else keys_mod.OFF, machines, devices, self.direct.view(), self.clock(),
                                days=days, home=home, node_error=err, node_old=old,
                                settings_lost=bool(cfg and cfg.status == durable.BROKEN))
+        if node.get('shared_relay') is True:
+            try:
+                r['relay_files'] = relay_files.Meter(self.state_dir).take()
+            except relay_files.Refused:
+                pass
         return dict(r, switch=cfg is not None, here=self.asked_here(peer))
 
     def keys_device_remove(self, dev):
@@ -3708,10 +3739,30 @@ class App:
             mine = self._refresh_n
         try:
             self.fleet.poll()
+            # A due message can wait for a remote helper. Share one worker across
+            # refreshes, with a trailing pass for polls completed during a tick.
+            with self._refresh_cv:
+                if self._queue_worker:
+                    self._queue_again = True
+                else:
+                    threading.Thread(target=self._refresh_queue, daemon=True).start()
+                    self._queue_worker = True
         finally:
             with self._refresh_cv:
                 self._refresh_on, self._refresh_done = False, mine  # also when it failed: nobody waits for ever
                 self._refresh_cv.notify_all()
+
+    def _refresh_queue(self):
+        while True:
+            try:
+                self.feat.later.tick()
+            except Exception:
+                log('queue failed: ' + traceback.format_exc())
+            with self._refresh_cv:
+                if not self._queue_again:
+                    self._queue_worker = False
+                    return
+                self._queue_again = False
 
     def jobs_open(self):
         """Whether the list of jobs is what jobs.json holds (durable.Memory). Called with no lock held: the first time
@@ -4728,7 +4779,7 @@ class App:
         return provider_icons_mod.read_icon(self.state_dir, name)
 
     # ---- routes
-    def get(self, path, query=None, host='', peer=None):
+    def get(self, path, query=None, host='', peer=None, preview_limit=None):
         r = self.feat.get(path, query)
         if r is not None:
             return r
@@ -4773,7 +4824,13 @@ class App:
             return dict(serverctl.info(self.state_dir, keys=self.server_cfg.keys if self.server_cfg else None), stores=self.stores())
         if path == '/api/connections':
             try:
-                return nodes_mod.connection()
+                info = nodes_mod.connection()
+                if info['method'] == 'switchboard':
+                    try:
+                        info['files'] = relay_files.Meter(self.state_dir).take()
+                    except relay_files.Refused as e:
+                        raise HttpError(503, str(e))
+                return info
             except OSError as e:
                 raise HttpError(502, f"Couldn't check the home connection. {e}")
         if path == '/api/keys/readiness':  # would switching to keys only cut anything off (keys.py)
@@ -4827,7 +4884,12 @@ class App:
             req = {'verb': 'files', 'folder': (query or {}).get('folder', [''])[0]}
             if query and 'name' in query:
                 req['name'] = query['name'][0]
-            return self._call(name, req)
+                if preview_limit is not None:
+                    req['preview_limit'] = preview_limit
+            result = self._call(name, req)
+            if result.get('preview_too_large'):
+                raise HttpError(429, relay_files.FULL)
+            return result
         m = re.fullmatch(r'/api/asks/([a-z0-9]+)/([0-9a-f-]{36})', path)
         if m:  # what a chat asks now, in full, and what was answered before
             ours = self.feat.subs.asks(m.group(1), m.group(2))  # what the server asks for it (subchats.py)
@@ -4891,7 +4953,7 @@ class App:
             err = None
             raw_err = rec.get('err')
             if isinstance(raw_err, dict) and isinstance(raw_err.get('code'), int) and isinstance(raw_err.get('msg'), str):
-                err = HttpError(raw_err['code'], raw_err['msg'])
+                err = HttpError(raw_err['code'], raw_err['msg'], raw_err.get('extra'))
                 err.maybe_delivered = raw_err.get('uncertain') is True
             elif 'out' not in rec or raw_err is not None:
                 err = HttpError(504, 'This request may have arrived. Check before trying again.')
@@ -4929,6 +4991,12 @@ class App:
                 if len(str(o['err'])) > ONCE_SIZE:
                     continue
                 rec['err'] = {'code': o['err'].code, 'msg': str(o['err']), 'uncertain': o['err'].maybe_delivered}
+                # Restore actionable refusals without recording arbitrary helper payloads.
+                extra = {k: v for k, v in o['err'].extra.items()
+                         if k in ('need', 'folder_shown', 'declined', 'own', 'agent', 'folder', 'pushed', 'kind')
+                         and isinstance(v, (str, bool)) and len(str(v)) <= 512}
+                if extra:
+                    rec['err']['extra'] = extra
             else:
                 try:
                     if len(json.dumps(o['out'])) > ONCE_SIZE:
@@ -4951,11 +5019,11 @@ class App:
     def once(self, rid, run, path=None, body=None):
         """Run a request, unless one with the same id came before: then this is a repeat (the helper asks at the
         server's next address when no answer came), and it gets the first one's result, waited for if need be."""
-        if not isinstance(rid, str) or not REQUEST_RE.fullmatch(rid):
+        if path == '/api/voice_plan' or not isinstance(rid, str) or not REQUEST_RE.fullmatch(rid):
             return run()
         save = path == 'voice-turn' or path in ONCE_SAVED or (path == '/api/prep' and isinstance(body, dict) and body.get('op') == 'run')
         digest = None
-        if save and body is not None:
+        if body is not None:
             digest = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
         now = self.clock()
         with self.once_lock:
@@ -5000,11 +5068,15 @@ class App:
         ua = ua or ''
         origin = ('iPhone' if 'SwitchboardApp' in ua else 'Android' if 'SwitchboardAndroid' in ua
                   else 'desktop' if 'SwitchboardDesktop' in ua else 'web')
-        if path == '/api/voice':
+        if path == '/api/voice_plan':
+            return self.voice_plan.post(body, origin)
+        if path == '/api/voice' and body.get('op') != 'board':
             return self.voice.post(body, origin, peer, ua)
         if path == '/api/voice_mode':  # a spoken conversation with one chat (#181)
             if origin not in features_mod.APP_ORIGINS or self._non_person_sender(body, origin, ua):
                 raise HttpError(403, 'Open this in the Switchboard app.')
+            if body.get('op') == 'board':
+                return self.voice.post(body, origin, peer, ua)
             return voice_mod.mode(self, body, HttpError)
         if path == '/api/term':
             return self.term_ticket(body, host, ua)
@@ -5358,6 +5430,43 @@ def make_handler(app):
             except (OSError, ValueError):
                 pass
 
+        def _file(self, machine, size, commit=True):
+            cfg = getattr(app, 'server_cfg', None)
+            if not cfg or cfg.keys == keys_mod.OFF:
+                return None, 0
+            # The second leg uses the hub target, which may differ from the display ID.
+            # SSH never travels through a paired device with the same name.
+            target = (app.fleet.machines.get(machine) or {}).get('target') or ''
+            machine = target[len(nodes_mod.PREFIX):] if target.startswith(nodes_mod.PREFIX) else None
+            if machine and machine == app.fleet.own_machine():
+                machine = None
+            port = self.client_address[1] if keys_mod.is_loopback(self.client_address[0]) else 0
+            try:
+                return relay_files.admit(app.state_dir, nodes_mod, port, machine, size, commit)
+            except relay_files.Refused as e:
+                raise HttpError(429, str(e))
+
+        def _upload_body(self, machine, n):
+            meter, slow = self._file(machine, n)
+            if not slow:
+                raw = self._body(n)
+                if len(raw) != n:
+                    raise HttpError(400, 'Upload interrupted. Try again.')
+                return raw
+            self._left = 0
+            data = bytearray(self.rfile.read(n - slow))
+            while slow:
+                step = min(slow, 65536)
+                meter.pace(step)
+                chunk = self.rfile.read(step)
+                data.extend(chunk)
+                if len(chunk) != step:
+                    break
+                slow -= step
+            if len(data) != n:
+                raise HttpError(400, 'Upload interrupted. Try again.')
+            return bytes(data)
+
         def _body(self, n):
             self._left = 0
             return self.rfile.read(n) if n else b''
@@ -5428,6 +5537,14 @@ def make_handler(app):
             except OSError as e:
                 return self._send(502, {'ok': False, 'error': f"GitHub didn't answer ({e})"})
             with resp:
+                try:
+                    length = str(headers.get('Content-Length') or '')
+                    size = int(length) if length.isdecimal() and len(length) <= 18 else 0
+                    meter, slow = self._file(None, size)
+                    if meter and not size:
+                        raise HttpError(409, 'Unknown file size. Connect directly to download it.')
+                except HttpError as e:
+                    return self._send(e.code, {'ok': False, 'error': str(e)})
                 self.send_response(status)
                 for k, v in headers.items():
                     self.send_header(k, v)
@@ -5439,6 +5556,8 @@ def make_handler(app):
                 left = int(headers['Content-Length']) if str(headers.get('Content-Length')).isdigit() else 0
                 try:
                     while chunk := resp.read(releases_mod.CHUNK):
+                        if slow:
+                            meter.pace(min(len(chunk), max(0, slow - left + len(chunk))))
                         self.wfile.write(chunk)
                         left -= len(chunk)
                     if left > 0:  # GitHub went away, which reads as the end: closed now, so the app resumes at once
@@ -5509,6 +5628,39 @@ def make_handler(app):
             path = u.path
             if path == '/api/stream':
                 return self._stream(parse_qs(u.query))
+            if path == '/api/file-check':
+                def check_file():
+                    q = parse_qs(u.query)
+                    size = q.get('size', [''])[0]
+                    if not size.isdecimal() or len(size) > 10:
+                        raise HttpError(400, 'Check the file size.')
+                    meter, slow = self._file(q.get('machine', [''])[0], int(size), False)
+                    return {'ok': True, 'shared_relay': bool(meter), 'slower': bool(slow)}
+                return self._guarded(check_file)
+            artifact = re.fullmatch(r'/api/remote_run/(r-[0-9a-f]{12})/file', path)
+            if artifact:
+                def fetch_artifact():
+                    try:
+                        return app.feat.workspace.fetch_remote_file(artifact.group(1), parse_qs(u.query),
+                                                                    admit=lambda m: self._file(m, 1, False)[0])
+                    except relay_files.Refused as e:
+                        raise HttpError(429, str(e))
+                return self._guarded(fetch_artifact)
+            if path.startswith('/api/files/') and 'name' in parse_qs(u.query, keep_blank_values=True):
+                def preview_file():
+                    meter, _ = self._file(path.split('/')[-1], 1, False)
+                    query = parse_qs(u.query, keep_blank_values=True)
+                    if not meter:
+                        return app.get(path, query)
+                    try:
+                        data = app.get(path, query, preview_limit=meter.take()['left'])
+                        text = (data.get('file') or {}).get('text')
+                        if text:
+                            meter.pace(meter.take(len(text.encode()), True)['slow'])
+                        return data
+                    except relay_files.Refused as e:
+                        raise HttpError(429, str(e))
+                return self._guarded(preview_file)
             if path.startswith('/api/app/files/'):
                 return self._app_file(path[len('/api/app/files/'):])
             if path == '/api/provider-icon':
@@ -5534,6 +5686,16 @@ def make_handler(app):
             v = (self.headers.get('Content-Length') or '0').strip()
             self._left = int(v) if v.isdigit() and not self.headers.get('Transfer-Encoding') else None
 
+            def deliver(query, raw):
+                rid = self.headers.get('X-Request-Id') or ''
+                if re.fullmatch(r'[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}', rid):
+                    rid = uuid.UUID(rid).hex  # iPhone uploads use UUID strings.
+                if not REQUEST_RE.fullmatch(rid):
+                    return app.upload(query, raw)
+                signature = {'machine': query.get('machine', [''])[0], 'name': query.get('name', [''])[0],
+                             'sha256': hashlib.sha256(raw).hexdigest()}
+                return app.once(rid, lambda: app.upload(query, raw), path, signature)
+
             def upload():
                 ctype = self.headers.get('Content-Type') or ''
                 if self.headers.get('X-Switchboard') == '1' and 'application/json' in ctype:
@@ -5548,13 +5710,17 @@ def make_handler(app):
                         raise HttpError(400, 'bad file')
                     if not isinstance(b, dict) or not isinstance(b.get('machine'), str):
                         raise HttpError(400, 'bad file')
-                    return app.upload({'machine': [b['machine']], 'name': [str(b.get('name') or 'file')[:120]]}, raw)
+                    meter, slow = self._file(b['machine'], len(raw))
+                    if slow:
+                        meter.pace(slow)
+                    return deliver({'machine': [b['machine']], 'name': [str(b.get('name') or 'file')[:120]]}, raw)
                 if self.headers.get('X-Switchboard') != '1' or 'application/octet-stream' not in ctype:
                     raise HttpError(403, 'missing X-Switchboard header')
                 n = self._length()
                 if n > UPLOAD_MAX:
                     raise HttpError(413, f'That file is {_mb(n)}. Files up to {_mb(UPLOAD_MAX)} can be attached.')
-                return app.upload(parse_qs(u.query, keep_blank_values=True), self._body(n))
+                query = parse_qs(u.query, keep_blank_values=True)
+                return deliver(query, self._upload_body(query.get('machine', [''])[0], n))
             if path == '/api/upload':
                 return self._guarded(upload)
 

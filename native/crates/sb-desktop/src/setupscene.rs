@@ -160,30 +160,206 @@ fn names(s: &Setup, who: &Who, small: bool) -> Vec<Name> {
 const COARSE: usize = 8;
 const BESIDE: [usize; 2] = [1000, 150];
 
-/// What goes around a still where it doesn't fill the space: its edges, carried on. There's only water and sky, so it's
-/// small and soft. Blue, green, red, alpha, like `from`, which is `w` by `h`.
+/// Manhattan distance across the three color channels (BGRA).
+fn color_dist(a: [u8; 4], b: [u8; 4]) -> u32 {
+    (0..3).map(|i| a[i].abs_diff(b[i]) as u32).sum()
+}
+
+/// Component-wise median of a non-empty list of BGRA pixels.
+fn median_px(list: &[[u8; 4]]) -> [u8; 4] {
+    let mut out = [0u8; 4];
+    for ch in 0..4 {
+        let mut vals: Vec<u8> = list.iter().map(|p| p[ch]).collect();
+        vals.sort_unstable();
+        out[ch] = vals[vals.len() / 2];
+    }
+    out
+}
+
+/// Linear blend between two BGRA pixels (`t` in 0..=1).
+fn mix_px(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
+    std::array::from_fn(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t).round().clamp(0., 255.) as u8)
+}
+
+/// Plain sky and water color for each coarse row `y` of a still.
+///
+/// Tracks sky downward from row 0 without bridging across water, tracks water upward from the bottom row
+/// (bridging across rows fully covered by islands or boat houses), and interpolates any remaining gap rows.
+fn plain_rows(small: &[[u8; 4]], smooth: &[bool], cw: usize, ch: usize) -> Vec<[u8; 4]> {
+    let row_seed = |y: usize| -> [u8; 4] {
+        let row = &small[y * cw..(y + 1) * cw];
+        let flat: Vec<[u8; 4]> = row.iter().enumerate().filter(|&(x, _)| smooth[y * cw + x]).map(|(_, &p)| p).collect();
+        if flat.len() >= 2 { median_px(&flat) } else { median_px(row) }
+    };
+
+    let mut top: Vec<Option<([u8; 4], usize)>> = vec![None; ch];
+    let mut prev_sky = row_seed(0);
+    let min_sky = (cw / 8).max(2);
+    for y in 0..ch {
+        let matches: Vec<[u8; 4]> = (0..cw)
+            .filter_map(|x| {
+                let idx = y * cw + x;
+                (smooth[idx] && color_dist(small[idx], prev_sky) <= 45).then_some(small[idx])
+            })
+            .collect();
+        if matches.len() >= min_sky {
+            let m = median_px(&matches);
+            top[y] = Some((m, matches.len()));
+            prev_sky = m;
+        } else if y == 0 {
+            top[0] = Some((prev_sky, 1));
+        } else {
+            break;
+        }
+    }
+
+    let mut bot: Vec<Option<([u8; 4], usize)>> = vec![None; ch];
+    let mut prev_water = row_seed(ch - 1);
+    let mut consecutive = true;
+    let min_water = (cw / 16).max(2);
+    for y in (0..ch).rev() {
+        if let Some((sky, n)) = top[y]
+            && n >= cw / 3
+            && color_dist(sky, prev_water) > 45
+        {
+            break;
+        }
+        let tol = if consecutive { 45 } else { 75 };
+        let matches: Vec<[u8; 4]> = (0..cw)
+            .filter_map(|x| {
+                let idx = y * cw + x;
+                (smooth[idx] && color_dist(small[idx], prev_water) <= tol).then_some(small[idx])
+            })
+            .collect();
+        if matches.len() >= min_water {
+            let m = median_px(&matches);
+            bot[y] = Some((m, matches.len()));
+            prev_water = m;
+            consecutive = true;
+        } else if y == ch - 1 {
+            bot[y] = Some((prev_water, 1));
+        } else {
+            consecutive = false;
+        }
+    }
+
+    let mut known: Vec<Option<[u8; 4]>> = (0..ch)
+        .map(|y| match (top[y], bot[y]) {
+            (Some((s, ns)), Some((w, nw))) => Some(if ns >= nw { s } else { w }),
+            (Some((s, _)), None) => Some(s),
+            (None, Some((w, _))) => Some(w),
+            (None, None) => None,
+        })
+        .collect();
+
+    // Fill any completely occluded rows by interpolating between the nearest plain rows above and below.
+    let mut y = 0;
+    while y < ch {
+        if known[y].is_some() {
+            y += 1;
+            continue;
+        }
+        let start = y;
+        while y < ch && known[y].is_none() {
+            y += 1;
+        }
+        let end = y;
+        let above = start.checked_sub(1).and_then(|i| known[i]);
+        let below = (end < ch).then(|| known[end]).flatten();
+        for (row, slot) in known.iter_mut().enumerate().take(end).skip(start) {
+            *slot = Some(match (above, below) {
+                (Some(a), Some(b)) => {
+                    let t = (row - start + 1) as f32 / (end - start + 1) as f32;
+                    mix_px(a, b, t)
+                }
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => row_seed(row),
+            });
+        }
+    }
+    known.into_iter().map(|p| p.unwrap_or([0, 0, 0, 255])).collect()
+}
+
+/// What goes around a still where it doesn't fill the space: plain sky and water, carried on without smearing
+/// structures (boat houses, piers, lighthouse) that touch the edges. Blue, green, red, alpha, like `from` (`w` by `h`).
 fn around(from: &[u8], w: usize, h: usize) -> Option<image::RgbaImage> {
     let (cw, ch) = (w / COARSE, h / COARSE);
     if cw == 0 || ch == 0 || from.len() < w * h * 4 {
         return None;
     }
-    let small: Vec<[u8; 4]> = (0..cw * ch)
-        .map(|n| {
-            let (x, y) = (n % cw * COARSE, n / cw * COARSE);
-            let mut sum = [0u32; 4];
-            for row in y..y + COARSE {
-                for p in from[(row * w + x) * 4..][..COARSE * 4].chunks(4) {
-                    (0..4).for_each(|i| sum[i] += p[i] as u32);
-                }
+    let mut small = Vec::with_capacity(cw * ch);
+    let mut mad = Vec::with_capacity(cw * ch);
+    for n in 0..cw * ch {
+        let (x, y) = (n % cw * COARSE, n / cw * COARSE);
+        let mut sum = [0u32; 4];
+        for row in y..y + COARSE {
+            for p in from[(row * w + x) * 4..][..COARSE * 4].chunks(4) {
+                (0..4).for_each(|i| sum[i] += p[i] as u32);
             }
-            sum.map(|v| (v / (COARSE * COARSE) as u32) as u8)
-        })
-        .collect();
+        }
+        let mean = sum.map(|v| (v / (COARSE * COARSE) as u32) as u8);
+        let mut dev = 0u32;
+        for row in y..y + COARSE {
+            for p in from[(row * w + x) * 4..][..COARSE * 4].chunks(4) {
+                dev += (0..3).map(|i| p[i].abs_diff(mean[i]) as u32).sum::<u32>();
+            }
+        }
+        small.push(mean);
+        mad.push(dev / (COARSE * COARSE * 3) as u32);
+    }
+
     let [bx, by] = BESIDE;
     let size = [cw + 2 * bx, ch + 2 * by].map(|v| v as u32);
+    if cw < 4 || ch < 3 {
+        return Some(image::RgbaImage::from_fn(size[0], size[1], |x, y| {
+            let (x, y) = ((x as usize).clamp(bx, bx + cw - 1) - bx, (y as usize).clamp(by, by + ch - 1) - by);
+            image::Rgba(small[y * cw + x])
+        }));
+    }
+
+    let smooth: Vec<bool> = (0..cw * ch)
+        .map(|idx| {
+            if mad[idx] > 8 {
+                return false;
+            }
+            let (x, y) = (idx % cw, idx / cw);
+            let left_ok = x > 0 && color_dist(small[idx], small[idx - 1]) <= 24;
+            let right_ok = x + 1 < cw && color_dist(small[idx], small[idx + 1]) <= 24;
+            let up_ok = y > 0 && color_dist(small[idx], small[idx - cw]) <= 24;
+            let down_ok = y + 1 < ch && color_dist(small[idx], small[idx + cw]) <= 24;
+            (left_ok || right_ok) && (up_ok || down_ok)
+        })
+        .collect();
+
+    let bg = plain_rows(&small, &smooth, cw, ch);
+    let edge_ok = |x: usize, y: usize| -> bool {
+        let idx = y * cw + x;
+        smooth[idx] && color_dist(small[idx], bg[y]) <= 32
+    };
+    let left_edge: Vec<[u8; 4]> = (0..ch).map(|y| if edge_ok(0, y) { small[y * cw] } else { bg[y] }).collect();
+    let right_edge: Vec<[u8; 4]> =
+        (0..ch).map(|y| if edge_ok(cw - 1, y) { small[y * cw + cw - 1] } else { bg[y] }).collect();
+    let top_edge: Vec<[u8; 4]> = (0..cw).map(|x| if edge_ok(x, 0) { small[x] } else { bg[0] }).collect();
+    let bot_edge: Vec<[u8; 4]> =
+        (0..cw).map(|x| if edge_ok(x, ch - 1) { small[(ch - 1) * cw + x] } else { bg[ch - 1] }).collect();
+
     Some(image::RgbaImage::from_fn(size[0], size[1], |x, y| {
-        let (x, y) = ((x as usize).clamp(bx, bx + cw - 1) - bx, (y as usize).clamp(by, by + ch - 1) - by);
-        image::Rgba(small[y * cw + x])
+        let (x, y) = (x as usize, y as usize);
+        let px = if x <= bx {
+            let cy = y.clamp(by, by + ch - 1) - by;
+            left_edge[cy]
+        } else if x >= bx + cw - 1 {
+            let cy = y.clamp(by, by + ch - 1) - by;
+            right_edge[cy]
+        } else if y <= by {
+            top_edge[x - bx]
+        } else if y >= by + ch - 1 {
+            bot_edge[x - bx]
+        } else {
+            small[(y - by) * cw + (x - bx)]
+        };
+        image::Rgba(px)
     }))
 }
 
@@ -1287,5 +1463,101 @@ mod tests {
         let one = w / a.width() as f32;
         assert!((x + bx as f32 * one - 10.).abs() < 0.01 && (y + by as f32 * one - 20.).abs() < 0.01);
         assert!((h / a.height() as f32 - one).abs() < 0.01);
+    }
+
+    #[test]
+    fn around_fills_edges_with_plain_sky_and_water_without_smearing_structures() {
+        // Synthetic harbor: sky on top rows, water on bottom rows, boat house cut off at left edge,
+        // wooden pier cut off at right edge, and lighthouse touching the top edge.
+        let (cw, ch) = (20, 12);
+        let (w, h) = (cw * COARSE, ch * COARSE);
+        let sky = [240u8, 225, 215, 255];
+        let water = [190u8, 125, 70, 255];
+        let house_wall = [245u8, 245, 245, 255];
+        let house_roof = [170u8, 40, 15, 255];
+        let pier = [70u8, 130, 175, 255];
+        let mut from = vec![0u8; w * h * 4];
+        for py in 0..h {
+            let cy = py / COARSE;
+            for px in 0..w {
+                let cx = px / COARSE;
+                let col = if cy < 4 {
+                    if (8..11).contains(&cx) { house_wall } else { sky }
+                } else if (5..9).contains(&cy) && cx < 4 {
+                    if cy == 5 { house_roof } else { house_wall }
+                } else if (6..8).contains(&cy) && cx >= cw - 3 {
+                    pier
+                } else {
+                    water
+                };
+                let off = (py * w + px) * 4;
+                from[off..off + 4].copy_from_slice(&col);
+            }
+        }
+        let a = around(&from, w, h).expect("around image");
+        let [bx, by] = BESIDE.map(|v| v as u32);
+        // Left margin beside the boat house rows must be plain water, never roof or white wall.
+        for cy in 5..9u32 {
+            let left = a.get_pixel(0, by + cy).0;
+            let seam = a.get_pixel(bx, by + cy).0;
+            assert!(color_dist(left, water) <= 5, "left row {cy} smeared: {left:?}");
+            assert!(color_dist(seam, water) <= 5, "left seam {cy} smeared: {seam:?}");
+        }
+        // Right margin beside the pier rows must be plain water, never brown pier.
+        for cy in 6..8u32 {
+            let right = a.get_pixel(bx + cw as u32 + 10, by + cy).0;
+            assert!(color_dist(right, water) <= 5, "right row {cy} smeared: {right:?}");
+        }
+        // Top margin above the lighthouse must be plain sky, never white tower.
+        for cx in 8..11u32 {
+            let top = a.get_pixel(bx + cx, 0).0;
+            assert!(color_dist(top, sky) <= 5, "top col {cx} smeared: {top:?}");
+        }
+    }
+
+    #[test]
+    fn real_stills_never_smear_boat_houses_or_piers_into_side_margins() {
+        for still in sb_scene::all_stills() {
+            let img = image::load_from_memory_with_format(still.jpeg, image::ImageFormat::Jpeg)
+                .expect("decode embedded still")
+                .into_rgba8();
+            // Convert RGBA -> BGRA as GPUI RenderImage stores it.
+            let (w, h) = (img.width() as usize, img.height() as usize);
+            let mut bgra = img.into_raw();
+            for p in bgra.as_chunks_mut::<4>().0 {
+                p.swap(0, 2);
+            }
+            let a = around(&bgra, w, h).expect("around for still");
+            let [bx, by] = BESIDE.map(|v| v as u32);
+            let cw = (w / COARSE) as u32;
+            let ch = (h / COARSE) as u32;
+            // Side margins must transition smoothly row-to-row (no sudden boat-house roof/wall/pier stripes).
+            for (side, x) in [("left", 0u32), ("right", bx + cw + 10)] {
+                let mut worst = 0u32;
+                let mut worst_y = 0u32;
+                for cy in 1..ch {
+                    let prev = a.get_pixel(x, by + cy - 1).0;
+                    let curr = a.get_pixel(x, by + cy).0;
+                    let d = color_dist(prev, curr);
+                    if d > worst {
+                        worst = d;
+                        worst_y = cy;
+                    }
+                }
+                assert!(
+                    worst <= 90,
+                    "still '{}' {} margin has a harsh jump ({worst}) at row {worst_y}",
+                    still.name,
+                    side
+                );
+            }
+            // Top margin must stay uniform sky across the whole width (no lighthouse stretched upward).
+            let mut top_worst = 0u32;
+            for cx in 1..cw {
+                let d = color_dist(a.get_pixel(bx + cx - 1, 0).0, a.get_pixel(bx + cx, 0).0);
+                top_worst = top_worst.max(d);
+            }
+            assert!(top_worst <= 60, "still '{}' top margin has a harsh jump ({top_worst})", still.name);
+        }
     }
 }

@@ -303,12 +303,13 @@ def step_connection(ask, helper=None):
     ask.out('Set up Tailscale: https://tailscale.com/docs/how-to/quickstart')
     choices = [
         ('later', 'Choose later. Keep the current connection.'),
-        ('tailscale', 'My own Tailscale. Set it up on both devices. Only Tailscale may use its relay.'),
+        ('tailscale', 'My own Tailscale. For the most privacy, set it up on both devices. Only Tailscale may use its relay.'),
         ('custom', 'My own relay. Its operator sees connection details and traffic volume but cannot read chats or files.'),
         ('same_network', 'Same network. Use a pairing link and the home address. No relay.'),
     ]
     if status['available']:
-        choices.append(('switchboard', 'Switchboard relay. We see device IDs, addresses, who connects, when and how much. We cannot read chats or files.'))
+        choices.append(('switchboard', 'Switchboard relay. Easy setup. We see device IDs, addresses, who connects, when and how much. '
+                                        'We cannot read chats or files. Relay files slow after 250 MB and stop at 1 GB per home each month. Chats stay unlimited.'))
     else:
         ask.out("Switchboard relay isn't available yet. Use Tailscale or connect on the same network.")
     while True:

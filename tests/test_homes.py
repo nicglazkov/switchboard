@@ -173,4 +173,9 @@ class Homes(unittest.TestCase):
             argv = launch.call_args.args[0]
             for flag in ('-NoLogon', '-KeepPython', '-NoSetup', '-NoLink', '-NoHub'):
                 self.assertIn(flag, argv)
+            self.assertNotIn('-Logon', argv)
             self.assertNotIn('-NoTasks', argv)
+            self.assertEqual(selfupdate.windows_install(Path(tmp), True, False, state, Mock())[0], 0)
+            argv_on = launch.call_args.args[0]
+            self.assertIn('-Logon', argv_on)
+            self.assertNotIn('-NoLogon', argv_on)

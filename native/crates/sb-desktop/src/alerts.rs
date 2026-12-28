@@ -98,7 +98,12 @@ pub fn for_person(kind: &str, sent: bool, needs: bool) -> bool {
 }
 
 pub fn session_link(url: &str) -> Option<String> {
-    let (machine, sid) = url.strip_prefix("switchboard://session/")?.split_once('/')?;
+    let trimmed = url.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("switchboard") {
+        return None;
+    }
+    let (machine, sid) = rest.strip_prefix("session/")?.split_once('/')?;
     if [machine, sid].iter().any(|part| {
         part.is_empty()
             || part.len() > 128
@@ -165,16 +170,29 @@ pub fn start_link_listener(port_file: PathBuf, tx: Sender<String>) -> Option<Lin
     if let Some(parent) = port_file.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    if std::fs::symlink_metadata(&port_file).is_ok_and(|m| m.file_type().is_symlink()) {
+        return None;
+    }
+    let tmp = port_file.with_extension(format!("tmp-{}", sb_core::talk::new_id()));
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f =
-            std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&port_file).ok()?;
-        f.write_all(content.as_bytes()).ok()?;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).ok()?;
+        if f.write_all(content.as_bytes()).is_err() || f.sync_all().is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return None;
+        }
     }
     #[cfg(not(unix))]
     {
-        std::fs::write(&port_file, content.as_bytes()).ok()?;
+        if std::fs::write(&tmp, content.as_bytes()).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return None;
+        }
+    }
+    if std::fs::rename(&tmp, &port_file).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return None;
     }
     let want = token.clone();
     std::thread::Builder::new()
@@ -224,6 +242,7 @@ fn messages_between_chats_stay_quiet() {
 fn only_chat_links_target_a_tab() {
     let sid = "00000000-0000-0000-0000-000000000001";
     assert_eq!(session_link(&format!("switchboard://session/a/{sid}")), Some(format!("a:{sid}")));
+    assert_eq!(session_link(&format!("  SWITCHBOARD://session/a/{sid}\n")), Some(format!("a:{sid}")));
     assert_eq!(session_link("switchboard://session/work-1/s_2"), Some("work-1:s_2".into()));
     assert_eq!(session_link("switchboard://session/work/../x"), None);
     assert_eq!(session_link("switchboard://session/work/x?resume=1"), None);
@@ -248,6 +267,16 @@ fn link_listener_forwards_valid_session_links_and_rejects_bad_ones() {
     assert!(rx.try_recv().is_err());
 
     drop(guard);
+    #[cfg(unix)]
+    {
+        let target = dir.join("other");
+        let _ = std::fs::write(&target, b"keep");
+        let sym = dir.join("sym-port");
+        let _ = std::os::unix::fs::symlink(&target, &sym);
+        let (tx2, _rx2) = std::sync::mpsc::channel();
+        assert!(start_link_listener(sym, tx2).is_none());
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+    }
     assert!(!port_file.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }

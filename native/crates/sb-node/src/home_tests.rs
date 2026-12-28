@@ -1050,8 +1050,11 @@ async fn a_backup_opens_with_its_code_only_and_the_restored_home_takes_removals_
     assert_eq!(e.kind, "is_home", "{e}");
 
     // the laptop reaches it and shows the list it holds: the tower, removed after the backup, is removed again
+    // Reconnect and reconciliation can finish on different ticks. A roster change can
+    // itself reopen the connection. Check both milestones without requiring simultaneity.
+    looking("the laptop reconnects after restore", &[&new, &t.laptop], || reaches_home(&t.laptop)).await;
     looking("the removal is taken from the laptop", &[&new, &t.laptop], || {
-        reaches_home(&t.laptop) && new.devices().is_ok_and(|d| d.iter().all(|d| d.id != t.tower_id))
+        new.devices().is_ok_and(|d| d.iter().all(|d| d.id != t.tower_id))
     })
     .await;
     new.publish_now().await;

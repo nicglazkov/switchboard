@@ -219,6 +219,43 @@ class DurableOnceTests(unittest.TestCase):
             # And the persisted record from disk was still loaded!
             self.assertEqual(app.once(persisted, lambda: {'ok': False}, '/api/new'), {'ok': True, 'from': 'disk'})
 
+    def test_mutating_routes_persist_request_ids_across_restart(self):
+        for i, route in enumerate(('/api/later', '/api/groups', '/api/projects', '/api/pr', '/api/answer',
+                                   '/api/shared_files/apply', '/api/shared_files/undo', '/api/subchats', '/api/master')):
+            rid = f'{i + 1:032x}'
+            body = {'op': 'create', 'n': i}
+            out1 = self._app().once(rid, lambda r=route: {'ok': True, 'route': r}, route, body)
+            out2 = self._app().once(rid, lambda: self.fail(f'{route} ran twice after restart'), route, body)
+            self.assertEqual(out2, out1)
+
+    def test_replay_keeps_the_actionable_error_without_private_fields(self):
+        rid = '7' * 32
+        def refuse():
+            raise server_mod.HttpError(409, 'Review the folder.', {'need': 'trust', 'declined': True, 'token': 'private-token'})
+        with self.assertRaises(server_mod.HttpError):
+            self._app().once(rid, refuse, '/api/new', {})
+        with self.assertRaises(server_mod.HttpError) as caught:
+            self._app().once(rid, lambda: self.fail('ran twice'), '/api/new', {})
+        self.assertEqual(caught.exception.extra, {'need': 'trust', 'declined': True})
+        self.assertNotIn('private-token', (self.state_dir / 'onces.json').read_text())
+
+    def test_private_routes_never_write_replies(self):
+        app = self._app()
+        for i, route in enumerate(('/api/pair', '/api/pair_device', '/api/accounts', '/api/shared_files/diff')):
+            app.once(f'{i + 1:032x}', lambda: {'secret': 'private material'}, route, {})
+        app.once('a' * 32, lambda: {'ok': True}, '/api/message', {})
+        self.assertNotIn('private material', (self.state_dir / 'onces.json').read_text())
+
+    def test_unsaved_route_rejects_reused_id_with_different_body(self):
+        app = self._app()
+        rid = '9' * 32
+        out = app.once(rid, lambda: {'ok': True, 'x': 1}, '/api/unsaved', {'a': 1})
+        self.assertEqual(out, {'ok': True, 'x': 1})
+        self.assertEqual(app.once(rid, lambda: self.fail('same body ran twice'), '/api/unsaved', {'a': 1}), out)
+        with self.assertRaises(server_mod.HttpError) as ctx:
+            app.once(rid, lambda: self.fail('different body ran'), '/api/unsaved', {'a': 2})
+        self.assertEqual(ctx.exception.code, 409)
+
 
 if __name__ == '__main__':
     unittest.main()

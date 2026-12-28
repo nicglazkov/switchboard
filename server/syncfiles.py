@@ -103,8 +103,16 @@ LOCAL_MARK = '<!-- switchboard:local -->'
 def _local_tail(text, previous):
     # Only a new section after the exact last shared bytes is a local addition.
     prefix, mark, tail = text.partition(LOCAL_MARK)
-    if mark and previous and _sha256(prefix) == previous:
-        return mark + tail
+    if not mark or not previous:
+        return ''
+    # Hash the common part once, even for a file ending in thousands of blank lines.
+    start = len(prefix.rstrip('\r\n'))
+    digest = hashlib.sha256(prefix[:start].encode('utf-8'))
+    for cut in range(start, len(prefix) + 1):
+        if digest.hexdigest() == previous:
+            return prefix[cut:] + mark + tail
+        if cut < len(prefix):
+            digest.update(prefix[cut].encode('ascii'))
     return ''
 
 
@@ -160,6 +168,14 @@ class SharedFiles:
     def _take(self, d, status):
         d = d if isinstance(d, dict) else {}
         self.state = {
+            'notes': {
+                k: v for k, v in (d.get('notes') or {}).items()
+                if isinstance(k, str) and isinstance(v, dict)
+                and isinstance(v.get('scope'), str) and isinstance(v.get('machine'), str)
+                and isinstance(v.get('name'), str) and isinstance(v.get('label'), str)
+            },
+            'revision': str(d.get('revision') or '0'),
+            'removed': [x for x in (d.get('removed') or []) if isinstance(x, str)],
             'modes': {k: v for k, v in (d.get('modes') or {}).items() if isinstance(k, str) and v in MODES},
             'sources': {k: v for k, v in (d.get('sources') or {}).items() if isinstance(k, str) and isinstance(v, str)},
             'synced': {
@@ -397,7 +413,7 @@ class SharedFiles:
         if targets is not None:
             if not isinstance(targets, list) or not all(isinstance(t, str) and t in self.app.fleet.machines for t in targets):
                 raise self.HttpError(400, 'targets must be a list of known computers')
-            targets = [t for t in targets if t != source]
+            targets = list(dict.fromkeys(t for t in targets if t != source))
         else:
             targets = [m for m in self.app.fleet.machines if m != source]
         machines_info, per_machine = self._fetch_all([source, *targets], file_id=fid)
@@ -612,6 +628,8 @@ class SharedFiles:
                 for m in restored:
                     smap.pop(m, None)
             self._save()
+        for machine in restored:
+            self._retire_backup(entry.get('batch_id'), machine, fid)
         return {'ok': True, 'id': fid, 'path_shown': path_shown, 'restored': restored, 'offline': offline, 'errors': errors}
 
     def project_notes(self, query):
@@ -708,8 +726,65 @@ class SharedFiles:
                     if own['text'] != note['text'] or own['truncated'] or note['truncated']:
                         note['local_text'] = own['text']
                         note['local_truncated'] = own['truncated']
+        # Save only explicit, reviewed versions. Keep conflicts as separate facts.
+        group = self.app.feat.projects.project_of(machine, folder) if machine and folder else None
+        scope_key = 'group:' + str(group) if group else 'name:' + project.casefold()
+        with self.lock:
+            self.mem.open()
+            revision = self.state.get('revision', '0')
+            saved = dict(self.state.get('notes', {}))
+            removed = set(self.state.get('removed', []))
+        for note in notes:
+            if note['text'] and not note['truncated']:
+                note['note_id'] = _sha256(json.dumps([scope_key, note['machine'], note['agent'], note['name'], note['text']]))
+        notes = [n for n in notes if n.get('note_id') not in saved and n.get('note_id') not in removed]
+        for identity, entry in saved.items():
+            if entry['scope'] == 'computer' and entry['machine'] != machine:
+                continue
+            if entry['scope'] == 'project' and entry['group'] != scope_key:
+                continue
+            notes.append(dict(entry, note_id=identity))
         notes.sort(key=lambda x: (0 if x['name'].upper() == 'MEMORY.MD' else 1, -(x.get('mtime') or 0), x['label'].lower()))
-        return {'ok': True, 'project': project, 'notes': notes, 'offline': offline, 'unsupported': unsupported}
+        return {'ok': True, 'project': project, 'notes': notes, 'offline': offline, 'unsupported': unsupported,
+                'revision': revision, 'group': scope_key}
+
+    def review_note(self, body, origin):
+        self.app._by_person(origin)
+        identity, action = body.get('note_id'), body.get('action')
+        if not isinstance(identity, str) or not re.fullmatch('[a-f0-9]{64}', identity):
+            raise self.HttpError(400, 'Open the project notes again.')
+        if action in ('project', 'user', 'computer'):
+            if not isinstance(body.get('machine'), str) or body['machine'] not in self.app.fleet.machines:
+                raise self.HttpError(400, 'Choose a listed computer.')
+            query = {k: [body[k]] for k in ('machine', 'sid', 'folder') if isinstance(body.get(k), str)}
+            current = self.project_notes(query)
+            match = next((n for n in current['notes'] if n.get('note_id') == identity and not n.get('scope')), None)
+            if not match:
+                raise self.HttpError(409, 'The note changed or is offline. Review it again.')
+            entry = {k: match[k] for k in ('machine', 'label', 'agent', 'agent_label', 'name', 'title', 'text', 'mtime')}
+            entry.update(scope=action, group=current['group'], truncated=False)
+        elif action not in ('remove', 'remove_source'):
+            raise self.HttpError(400, 'Choose where the note belongs.')
+        with self.lock:
+            self.mem.open()
+            if body.get('revision') != self.state.get('revision', '0'):
+                raise self.HttpError(409, 'Someone changed the saved notes. Refresh and check again.')
+            saved = dict(self.state.get('notes', {}))
+            removed = set(self.state.get('removed', []))
+            if action in ('remove', 'remove_source'):
+                if identity not in saved:
+                    raise self.HttpError(409, 'This copy was already removed.')
+                source = saved.pop(identity)['machine']
+                removed.add(identity)
+                if action == 'remove_source':
+                    removed.update(k for k, n in saved.items() if n['machine'] == source)
+                    saved = {k: n for k, n in saved.items() if n['machine'] != source}
+            else:
+                saved[identity] = entry
+            # One authority, no peer writes or offline replay. Forget private text in the backup too.
+            with self.mem.change(lambda: self.state, fresh=True):
+                self.state.update(notes=saved, revision=uuid.uuid4().hex, removed=sorted(removed))
+        return {'ok': True}
 
     def get(self, path, query=None):
         if path == '/api/shared_files':
@@ -719,6 +794,8 @@ class SharedFiles:
         return None
 
     def post(self, path, body, origin='web'):
+        if path == '/api/shared_files/note':
+            return self.review_note(body, origin)
         if path == '/api/shared_files/mode':
             return self.set_mode(body, origin)
         if path == '/api/shared_files/diff':

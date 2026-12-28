@@ -5,6 +5,8 @@ use serde::Deserialize;
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ApiProjectNote {
+    pub note_id: Option<String>,
+    pub scope: Option<String>,
     pub machine: String,
     pub label: String,
     pub agent: String,
@@ -30,6 +32,7 @@ pub struct ApiProjectNoteSkip {
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ApiProjectNotes {
+    pub revision: Option<String>,
     pub ok: bool,
     pub project: String,
     pub notes: Vec<ApiProjectNote>,

@@ -57,14 +57,21 @@ class Everyday(unittest.TestCase):
         )
         p = phones.Phones(app, ValueError)
         device = dict(id='abcdefgh', kind='phone', name='Tablet')
-        with patch.object(phones.nodes_mod, 'devices', return_value=dict(devices=[device])):
+        with patch.object(phones.nodes_mod, 'devices', return_value=dict(devices=[device])), \
+                patch.object(phones.nodes_mod, 'device_rename', return_value={'ok': True}) as rename_node:
             p.rename(dict(rename='abcdefgh', name='Pocket'))
+        rename_node.assert_called_once_with('abcdefgh', 'Pocket')
         self.assertEqual(store['devices.json']['tok1']['name'], 'Pocket')
         self.assertEqual(store['widget_tokens.json']['wtok1']['name'], 'Pocket')
+        # An older or offline node that rejects /devices/rename never breaks renaming
+        with patch.object(phones.nodes_mod, 'devices', return_value=dict(devices=[device])), \
+                patch.object(phones.nodes_mod, 'device_rename', side_effect=OSError('404')):
+            p.rename(dict(rename='abcdefgh', name='Pocket 2'))
+        self.assertEqual(store['phone-names.json']['abcdefgh'], 'Pocket 2')
         # Even when the node is offline, push device view still shows the new name
         with patch.object(phones.nodes_mod, 'devices', side_effect=OSError('offline')):
             view = p.view()
-        self.assertEqual([d['name'] for d in view['devices']], ['Pocket', 'Pocket'])
+        self.assertEqual([d['name'] for d in view['devices']], ['Pocket 2', 'Pocket 2'])
 
     def test_undo_wont_overwrite_a_later_rename(self):
         import fleet

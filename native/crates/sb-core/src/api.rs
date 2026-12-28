@@ -1521,6 +1521,8 @@ pub struct ApiSession {
     #[serde(default)]
     pub stalled: Option<bool>,
     #[serde(default)]
+    pub turn_error: Option<String>,
+    #[serde(default)]
     pub held: Option<bool>,
     /// This chat's own Chrome machine (the server's chrome.json), when one was picked or carried over.
     #[serde(default)]
@@ -2413,9 +2415,17 @@ pub struct ApiChatPick {
     pub in_thread: Option<bool>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct RouteAlternative {
+    pub label: String,
+    pub why: String,
+}
+
 /// v2: POST /api/route, where Auto would run a task.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ApiRoute {
+    #[serde(default)]
+    pub alternatives: Vec<RouteAlternative>,
     #[serde(default)]
     pub ok: Option<bool>,
     #[serde(default)]
@@ -2611,6 +2621,15 @@ pub struct ApiMachines {
     pub max: Option<u64>,
 }
 
+/// Live OS keep-awake status reported by the computer's helper (`held`, `battery`, `unavailable`, `off`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ApiAwakeState {
+    #[serde(default)]
+    pub state: String,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    pub at: Option<f64>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ApiMachineRow {
     #[serde(default)]
@@ -2624,6 +2643,8 @@ pub struct ApiMachineRow {
     pub form: Option<String>,
     #[serde(default)]
     pub keep_awake: Option<bool>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub awake_state: Option<ApiAwakeState>,
     /// "link" (paired with switchboard-node) or "ssh".
     #[serde(default)]
     pub via: Option<String>,
@@ -3561,4 +3582,43 @@ pub struct ApiServerUpdate {
 #[serde(default)]
 pub struct ApiServerLogs {
     pub text: String,
+}
+
+impl ApiMachineRow {
+    /// Human-readable status of the helper's live OS wake lock, when reported.
+    pub fn awake_status_line(&self) -> Option<&'static str> {
+        let state = self.awake_state.as_ref()?.state.as_str();
+        match state {
+            "held" => Some("Keeping awake now."),
+            "battery" => Some("Paused on battery."),
+            "unavailable" => Some("The operating system could not keep this computer awake."),
+            "off" if self.keep_awake == Some(true) => Some("Waiting for active work."),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod awake_state_tests {
+    use super::*;
+
+    #[test]
+    fn awake_state_deserializes_and_reports_os_hold_status() {
+        for (raw_state, keep_awake, expected) in [
+            (r#"{"state":"held","at":1790000000}"#, true, Some("Keeping awake now.")),
+            (r#"{"state":"battery","at":1790000000}"#, true, Some("Paused on battery.")),
+            (
+                r#"{"state":"unavailable","at":1790000000}"#,
+                true,
+                Some("The operating system could not keep this computer awake."),
+            ),
+            (r#"{"state":"off","at":1790000000}"#, true, Some("Waiting for active work.")),
+            (r#"{"state":"off","at":1790000000}"#, false, None),
+            ("null", true, None),
+        ] {
+            let json = format!(r#"{{"name":"studio","keep_awake":{keep_awake},"awake_state":{raw_state}}}"#);
+            let row: ApiMachineRow = serde_json::from_str(&json).unwrap();
+            assert_eq!(row.awake_status_line(), expected, "state={raw_state} keep_awake={keep_awake}");
+        }
+    }
 }

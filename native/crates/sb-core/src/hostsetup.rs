@@ -1019,6 +1019,16 @@ impl Install {
 // The words for the last step
 // ---------------------------------------------------------------------------------------------------------------
 
+/// Only used on a first install. Updates leave the installed startup choice alone.
+pub fn startup_flag(os: Os, on: bool) -> &'static str {
+    match (os, on) {
+        (Os::Windows, true) => "-Logon",
+        (Os::Windows, false) => "-NoLogon",
+        (_, true) => "--service",
+        (_, false) => "--no-service",
+    }
+}
+
 /// What starts at login, why, and how to turn it off. `by_hand`: the installer found nothing that could start it.
 pub fn login_tip(os: Os, by_hand: bool) -> String {
     if by_hand {
@@ -1403,6 +1413,10 @@ mod tests {
 
     #[test]
     fn starting_at_login_is_said_as_it_is() {
+        assert_eq!(startup_flag(Os::Windows, false), "-NoLogon");
+        assert_eq!(startup_flag(Os::Windows, true), "-Logon");
+        assert_eq!(startup_flag(Os::Mac, false), "--no-service");
+        assert_eq!(startup_flag(Os::Linux, true), "--service");
         assert!(login_tip(Os::Mac, false).contains("without automatic startup"));
         assert!(login_tip(Os::Linux, false).ends_with("--no-service."));
         assert!(login_tip(Os::Windows, false).ends_with("-NoTasks."));

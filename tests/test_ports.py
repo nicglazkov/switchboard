@@ -394,7 +394,7 @@ class MovedPorts(Installs):
                 self.shim('uname', UNAME % system)
                 self.cfg.mkdir(parents=True, exist_ok=True)
                 (self.cfg / 'server.json').write_text(json.dumps({'origins': [f'http://studio.local:{self.was[0]}']}, indent=1))
-                code, out = self.run_it(f'1.0.0-{system}', '--no-start', *self.to(self.was))
+                code, out = self.run_it(f'1.0.0-{system}', '--service', '--no-start', *self.to(self.was))
                 self.assertEqual(code, 0, out)
                 before = self.state(units)
                 self.assertEqual(len(before), 6, before)
@@ -412,7 +412,7 @@ class MovedPorts(Installs):
         for system, units, at in self.stand_ins():
             with self.subTest(system):
                 self.shim('uname', UNAME % system)
-                code, out = self.run_it(f'1.0.0-{system}', '--no-start', *self.to(self.was))
+                code, out = self.run_it(f'1.0.0-{system}', '--service', '--no-start', *self.to(self.was))
                 self.assertEqual(code, 0, out)
                 before = self.state(units)
                 self.shim('mv', MV.replace('-TERM', '-KILL'))

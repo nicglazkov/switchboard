@@ -878,3 +878,16 @@ fn a_direct_phone_never_uses_a_relay_from_an_old_link() {
         assert!(p.pair_with_address("invalid".into(), "Phone".into(), "bad".into()).is_err());
     }
 }
+
+#[test]
+fn explicit_direct_pairing_ignores_a_relay_in_the_link() {
+    let home = home();
+    let phone = phone();
+    let (secret, _) = home.offers.mint_link(unix_now());
+    let link =
+        PairLink { home: home.key_id, relay: Some("https://relay.example".into()), secret, name: "Personal".into() };
+    let addr = home.addrs()[0].to_string();
+    let info = phone.pair_using(link.to_string(), "Phone".into(), "tailscale".into(), addr).unwrap();
+    assert_eq!(info.relay, None);
+    assert_eq!(info.id, home.key_id.to_string());
+}

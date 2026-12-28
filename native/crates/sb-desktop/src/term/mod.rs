@@ -1051,6 +1051,7 @@ impl TermTab {
             expensive: None,
             stale: None,
             hint: false,
+            failed: false,
             cache: match kind {
                 K::Warm => {
                     Some(CacheTag { kind: K::Warm, word: "Warm", detail: clock(left), urgent: left > 0 && left <= 60 })
@@ -4197,7 +4198,7 @@ impl Render for TermTab {
             let ctx_k = snap_s.as_ref().map(|s| s.ctx).unwrap_or(0);
             // Two things, each in its own place: on the left what the chat is doing (Needs you, Working, Idle...),
             // on the right its cache (Warm 4:12, Cold). A chat that needs you still says whether its cache is warm.
-            let quiet = matches!(l.kind, K::Warm | K::Cold | K::Idle) && !l.working();
+            let quiet = matches!(l.kind, K::Warm | K::Cold | K::Idle) && !l.working() && !l.failed;
             let word = if quiet { "Idle" } else { l.word };
             // Working says for how long: since its turn began when the server knows that, else since this terminal
             // first showed it working. Everything else is the shared detail.
@@ -5727,6 +5728,19 @@ mod held_paste_tests {
             t.on_hub(t.epoch, vec![FromHub::CutOff], cx);
             assert_eq!(notes(t), 1);
         });
+    }
+
+    #[gpui::test]
+    fn closing_two_hundred_tabs_releases_their_terminals(cx: &mut TestAppContext) {
+        for _ in 0..200 {
+            let (tab, rx) = attached(cx);
+            let weak = tab.downgrade();
+            tab.update(cx, |t, cx| t.closed(cx));
+            drop(tab);
+            cx.run_until_parked();
+            assert!(weak.upgrade().is_none());
+            assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).last(), Some(ToHub::Close));
+        }
     }
 
     #[gpui::test]

@@ -1322,6 +1322,8 @@ impl BoardView {
         let stale = live.stale.is_some();
         let (state, state_c): (String, gpui::Hsla) = if let Some(j) = job {
             (j.state_word().to_string(), if j.waiting.is_some() { t.dim } else { t.run })
+        } else if let Some(reason) = &s.turn_error {
+            (reason.clone(), t.bad)
         } else {
             match col {
                 Column::Need if s.held => ("Message on hold".into(), t.need),
@@ -1742,8 +1744,9 @@ impl BoardView {
         let full = fmt::when(s.active, c.now);
         let check = s.check_line().map(check_text);
         let said = s
-            .parked(c.now)
-            .then(|| s.phrase(c.now))
+            .turn_error
+            .clone()
+            .or_else(|| s.parked(c.now).then(|| s.phrase(c.now)))
             .or_else(|| check.clone())
             .or_else(|| s.status_note_line().map(str::to_string));
         // (the row's tooltip names the provider: its icon can't have one of its own there)

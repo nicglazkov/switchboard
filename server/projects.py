@@ -138,8 +138,12 @@ class Projects:
                 removed = {(m, self._fold(m, f)) for m, f in c['removed']}
                 for m, r in self._rows():
                     f = self._fold(m, r['folder'])
-                    if not r.get('git') and ((m, f) in removed or any((m, a) in added for a in _above(f))):
-                        continue  # removed by the user, or a chat's subfolder of a folder the user made a project
+                    if not r.get('git') and (
+                        (m, f) in removed
+                        or ((m, f) not in added and any((m, a) in removed for a in _above(f)))
+                        or any((m, a) in added for a in _above(f))
+                    ):
+                        continue  # removed by the user (or under a removed folder), or a subfolder of an added project
                     out[(m, f)] = (of(m, r), r)
                 self._map, self._for = out, tuple(self.app.fleet.machines)
             return self._map
@@ -207,15 +211,21 @@ class Projects:
             name = m['name']
             for s in m.get('sessions') or []:
                 s['project'] = self.project_of(name, s.get('folder'), table=t) if t else None
-        by_p = {}
+        grouped = {}
         for (m, _), (pid, r) in t.items():
-            folder = r.get('folder') or ''
-            name = Path(folder.replace('\\', '/')).name or folder or pid
-            row = by_p.setdefault(pid, {'id': pid, 'name': name, 'copies': []})
-            label = self.app._label(m) if hasattr(self.app, '_label') else m
-            row['copies'].append({'machine': m, 'label': label, 'folder': folder})
-        for row in by_p.values():
-            row['copies'].sort(key=lambda c: (c['label'].lower(), c['folder'].lower()))
+            grouped.setdefault(pid, []).append((m, r))
+        by_p = {}
+        for pid, rows in grouped.items():
+            cm, cr = min(rows, key=lambda x: (natural(self._key(*x)) != pid, not x[1].get('label'),
+                                              bool(x[1].get('worktree_of')), x[0], x[1]['folder']))
+            name = (cr.get('label') or cr['folder']).rsplit('/', 1)[-1] or (self.app._label(cm) if hasattr(self.app, '_label') else cm)
+            copies = []
+            for m, r in rows:
+                folder = r.get('folder') or ''
+                label = self.app._label(m) if hasattr(self.app, '_label') else m
+                copies.append({'machine': m, 'label': label, 'folder': folder})
+            copies.sort(key=lambda c: (c['label'].lower(), c['folder'].lower()))
+            by_p[pid] = {'id': pid, 'name': name, 'copies': copies}
         snap['projects'] = sorted(by_p.values(), key=lambda p: (p['name'].lower(), p['id']))
 
     # ---- asking the computers
@@ -250,6 +260,8 @@ class Projects:
         c = self.cfg()
         mine = {f for m, f in c['added'] if m == name} | set(also)
         drop = {self._fold(name, f) for m, f in c['removed'] if m == name} - {self._fold(name, f) for f in also}
+        # Only the helper can tell whether a nested chat has its own Git checkout.
+        # Filter non-Git descendants in table() once we know.
         chats = {f for f in _chat_folders(self.app.fleet.state.get(name) or {}) if self._fold(name, f) not in drop}
         want = (sorted(mine) + sorted(chats - mine))[:200]
         try:

@@ -224,7 +224,7 @@ class StoppedInstallTest(scripts.Installs):
                 time.sleep(0.3)
             return [line for _, line in self.parts(home).values()] + [n for n in names if (run / n).read_text().startswith('up')]
         install = ('bash', '-c', 'echo $$ > "$FAKE_RUN/pid"; exec bash "$@"', 'x', str(self.kits[NEW] / 'scripts/install/install-server.sh'),
-                   '--yes', '--no-setup', '--plain', '--hub-binary', str(self.fake / f'hub-{NEW}'))
+                   '--yes', '--no-setup', '--plain', '--service', '--hub-binary', str(self.fake / f'hub-{NEW}'))
         try:
             code, out = runs(*install, STOP_AT=str(at))
             self.assertTrue((run / 'step').exists(), f'it ended before its first step: {code}: {out[-600:]}')

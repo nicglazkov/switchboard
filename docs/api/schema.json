@@ -77,6 +77,9 @@
     "/api/failover": [
       "features.py"
     ],
+    "/api/file-check": [
+      "server.py"
+    ],
     "/api/files/<id>": [
       "server.py"
     ],
@@ -253,7 +256,8 @@
       "features.py"
     ],
     "/api/remote_run/(r-[0-9a-f]{12})/file": [
-      "features.py"
+      "features.py",
+      "server.py"
     ],
     "/api/remote_run/(r-[0-9a-f]{12})/stop": [
       "features.py"
@@ -311,6 +315,9 @@
       "syncfiles.py"
     ],
     "/api/shared_files/mode": [
+      "syncfiles.py"
+    ],
+    "/api/shared_files/note": [
       "syncfiles.py"
     ],
     "/api/shared_files/undo": [
@@ -383,6 +390,9 @@
       "server.py"
     ],
     "/api/voice_mode": [
+      "server.py"
+    ],
+    "/api/voice_plan": [
       "server.py"
     ],
     "/api/wake": [
@@ -533,13 +543,16 @@
       "ok": "bool"
     },
     "GET /api/project_notes": {
+      "group": "str",
       "notes": "list",
       "offline": "list",
       "ok": "bool",
       "project": "str",
+      "revision": "str",
       "unsupported": "list"
     },
     "POST /api/route": {
+      "alternatives": "list",
       "by": "str",
       "create": "bool",
       "folder": "str",
@@ -564,11 +577,13 @@
         "status",
         "online",
         "label",
-        "shared_files",
+        "files",
         "path_shown",
         "can_undo",
         "project",
-        "agent_label"
+        "agent_label",
+        "keep_awake",
+        "awake_state"
       ]
     },
     "swift": {

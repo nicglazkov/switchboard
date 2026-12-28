@@ -959,6 +959,10 @@ class MasterJobs(checks.Checks):
                 raise self.HttpError(409, 'Wait for the final review before adding work.')
             j.pop('final', None)
             j['workers'][wid] = w
+            if replaces:
+                # Persist both sides before the launch RPC. Its answer can be lost.
+                j['workers'][replaces]['replaced_by'] = wid
+                j['workers'][replaces].pop('replacement_requested', None)
             j['updated'] = now
             if task_id:
                 for t in j.get('tasks') or []:
@@ -1180,36 +1184,49 @@ class MasterJobs(checks.Checks):
             j = self._need_job(jid)
             old = dict(self._need_worker(j, wid))
             if old.get('replaced_by'):
-                return {'ok': True, 'again': True, 'worker': self._worker_view(j['workers'][old['replaced_by']])}
-            if body.get('agent') not in (None, 'claude', 'codex') or (body.get('machine') or 'auto') not in ('auto', *self.app.fleet.machines):
+                return {'ok': True, 'again': True, 'replaced': wid, 'worker': self._worker_view(j['workers'][old['replaced_by']])}
+            req_agent = body.get('agent')
+            req_machine = body.get('machine')
+            if (req_agent is not None and (not isinstance(req_agent, str) or req_agent not in ('claude', 'codex'))
+                    or (req_machine is not None and (not isinstance(req_machine, str) or (req_machine or 'auto') not in ('auto', *self.app.fleet.machines)))):
                 raise self.HttpError(400, 'Choose a supported agent and computer before replacing the worker.')
             if (old.get('check') or {}).get('status') == 'checking':
                 raise self.HttpError(409, 'Wait for the review before replacing the worker.')
-            if old.get('state') in ('merging', 'merged') or old.get('replacement_requested') or self._check_hard_limits(j, self.app.clock()):
-                raise self.HttpError(409, 'Check the job limits and existing replacement before trying again.')
-            j['workers'][wid]['replacement_requested'] = True
-            self._save()
+            if old.get('state') in ('merging', 'merged') or (j.get('final') or {}).get('status') == 'checking':
+                raise self.HttpError(409, 'Wait for the review or merge to finish.')
+            self._refresh_usage(j)
+            hit = self._check_hard_limits(j, self.app.clock())
+            if hit:
+                raise self.HttpError(409, hit)
+            agent = body.get('agent') or old.get('agent') or 'claude'
+            same_agent = agent == old.get('agent')
+            task = body.get('task') if body.get('task') is not None else old['task']
+            name = body.get('name') if body.get('name') is not None else f"{old['name']} (2)"[:64]
+            if not isinstance(task, str) or not task.strip() or len(task) > 18000:
+                raise self.HttpError(400, 'Choose a valid replacement task.')
+            if not isinstance(name, str) or not name.strip() or len(name) > 64:
+                raise self.HttpError(400, 'Choose a valid replacement name.')
+            for key in ('model', 'account'):
+                if body.get(key) is not None and (not isinstance(body[key], str) or not body[key].strip()):
+                    raise self.HttpError(400, 'Choose a valid model and account.')
+            if not same_agent and old.get('account') and not body.get('account'):
+                raise self.HttpError(409, 'Choose the replacement agent’s account first.')
             base = old.get('base_branch') or j.get('base_branch')
-        self._stop_worker_remote(jid, wid, old, base)
-        new_body = {
-            'task': body.get('task') or old['task'],
-            'name': body.get('name') or f"{old['name']} (2)"[:64],
-            'task_id': old.get('task_id'),
-            'agent': body.get('agent') or old.get('agent') or 'claude',
-            'model': body.get('model') if body.get('model') is not None else old.get('model'),
-            'account': body.get('account') if body.get('account') is not None else old.get('account'),
-            'machine': body.get('machine') or old.get('req_machine') or 'auto',
-            'folder': old.get('repo_folder'),
-            'base_branch': base,
-            'check_cmd': old.get('check_cmd'),
-        }
+            new_body = {
+                'task': task, 'name': name, 'task_id': old.get('task_id'), 'agent': agent,
+                'model': body.get('model') or (old.get('model') if same_agent else None),
+                'account': body.get('account') or old.get('account'),
+                'machine': body.get('machine') or old.get('req_machine') or 'auto',
+                'folder': old.get('repo_folder'), 'base_branch': base, 'check_cmd': old.get('check_cmd'),
+            }
+        # _authorized serializes job operations. A refused stop must leave the replacement retryable.
+        if old.get('state') != 'stopped':
+            self._stop_worker_remote(jid, wid, old, base)
         res = self._tool_start(jid, new_body, replaces=wid)
         new_wid = res['worker']['id']
         with self.lock:
             j = self.jobs[jid]
-            j['workers'][wid]['replaced_by'] = new_wid
-            reason = body.get('reason') or 'replaced by master'
-            self._event(j, 'worker_replaced', f'Worker {wid} replaced by {new_wid} ({reason}).', wid=new_wid)
+            self._event(j, 'worker_replaced', f'Worker {wid} replaced by {new_wid}.', wid=new_wid)
             self._save()
         return {'ok': True, 'replaced': wid, 'worker': res['worker']}
 

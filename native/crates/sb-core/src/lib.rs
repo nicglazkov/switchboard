@@ -428,8 +428,12 @@ impl Core {
     }
 
     /// POST /api/shared_files/undo (#222): restore the last backup for a shared file.
-    pub fn shared_file_undo(&self, id: &str) -> Result<shared_files::ApiSharedUndo, CoreError> {
-        self.client.shared_file_undo(id)
+    pub fn shared_file_undo(&self, id: &str, batch: &str) -> Result<shared_files::ApiSharedUndo, CoreError> {
+        self.client.shared_file_undo(id, batch)
+    }
+
+    pub fn review_note(&self, body: &serde_json::Value) -> Result<(), CoreError> {
+        self.client.review_note(body)
     }
 
     /// GET /api/project_notes (#223): read-only notes kept on other computers for a chat's project.
@@ -545,6 +549,11 @@ impl Core {
     /// v2, Settings: rename, reorder, set the folder, remove or add a machine.
     pub fn machines_edit(&self, body: &serde_json::Value) -> Result<api::ApiMachines, CoreError> {
         self.client.machines_edit(body)
+    }
+
+    /// Undo belongs to the home selected during setup, even if discovery changes mid-request.
+    pub fn machines_edit_at(&self, base: &str, body: &serde_json::Value) -> Result<api::ApiMachines, CoreError> {
+        self.client.machines_edit_at(base, body)
     }
 
     /// v2, Settings: one level of folders under a machine's home folder, to pick its Claude folder from.
@@ -809,6 +818,28 @@ impl Core {
     /// What an agent on `machine` lists (GET /api/models?agent=), or None when the server has none for it.
     pub fn models_for(&self, agent: &str, machine: &str) -> Option<api::ApiModels> {
         self.client.models_for(agent, machine).ok().filter(|m| !m.models.is_empty())
+    }
+
+    pub fn spoken(&self, base: &str, body: &serde_json::Value, rid: &str) -> Result<serde_json::Value, CoreError> {
+        self.client.spoken(base, body, rid)
+    }
+
+    pub fn spoken_job(&self, base: &str, id: &str) -> Result<api::ApiJob, CoreError> {
+        self.client.spoken_job(base, id)
+    }
+
+    pub fn spoken_stop(&self, base: &str, machine: &str, sid: &str) -> Result<(), CoreError> {
+        self.client.spoken_stop(base, machine, sid)
+    }
+
+    pub fn spoken_feed(
+        &self,
+        base: &str,
+        machine: &str,
+        sid: &str,
+        after: Option<u64>,
+    ) -> Result<talk::ApiTranscript, CoreError> {
+        self.client.spoken_feed(base, machine, sid, after)
     }
 
     pub fn voice(&self, body: &serde_json::Value) -> Option<serde_json::Value> {

@@ -65,6 +65,8 @@ pub struct Live {
     pub stale: Option<String>,
     /// A quiet chat's terminal shows output right now.
     pub hint: bool,
+    /// The last turn ended in an error: the word and the pill say so, in the color of trouble.
+    pub failed: bool,
     /// The cache on its own, whatever the chat is doing: a chat that needs you is still warm or cold, and the
     /// terminal's strip and the iPhone's header keep it in one fixed place. None for a chat with nothing cached yet.
     pub cache: Option<CacheTag>,
@@ -150,7 +152,9 @@ pub fn live(s: &Session, now: f64, link: bool, last_out: Option<f64>) -> Live {
         .stale_data(now, link)
         .then(|| if s.as_of > 0.0 { as_of_text(now - s.as_of) } else { "as of earlier".to_string() });
     let left = if cache == Cache::Warm && stale.is_none() { (s.cache_until - now).ceil().max(0.0) as u64 } else { 0 };
-    let hint = s.activity == Activity::Quiet && last_out.is_some_and(|t| now - t < QUIET && now >= t - 1.0);
+    let hint = s.turn_error.is_none()
+        && s.activity == Activity::Quiet
+        && last_out.is_some_and(|t| now - t < QUIET && now >= t - 1.0);
     let cache_detail = match cache_kind {
         LiveKind::Warm => format!("cache good for {}", clock(left)),
         LiveKind::Cold => format!("next message re-reads {k}"),
@@ -229,15 +233,16 @@ pub fn live(s: &Session, now: f64, link: bool, last_out: Option<f64>) -> Live {
     };
     Live {
         kind,
-        word,
-        detail,
-        pill,
+        word: if s.turn_error.is_some() { crate::chat_states::FAILED } else { word },
+        detail: s.turn_error.clone().unwrap_or(detail),
+        pill: if s.turn_error.is_some() { Some(crate::chat_states::FAILED) } else { pill },
         pill_kind,
         left,
         urgent: left > 0 && left <= 60,
         expensive,
         stale,
         hint,
+        failed: s.turn_error.is_some(),
         cache: cache_tag,
     }
 }
@@ -324,6 +329,16 @@ mod tests {
     }
 
     const N: f64 = 1_791_782_309.0;
+
+    #[test]
+    fn provider_error_beats_a_recent_output_hint() {
+        let s = one(json!({"sid":"a", "activity":"quiet", "turn_error":"Sign in again."}), N, N);
+        let l = live(&s, N, true, Some(N));
+        assert_eq!(l.word, "Failed");
+        assert_eq!(l.detail, "Sign in again.");
+        assert_eq!(l.pill, Some("Failed"));
+        assert!(l.failed);
+    }
 
     #[test]
     fn skew_correction_puts_cold_at_on_this_clock() {

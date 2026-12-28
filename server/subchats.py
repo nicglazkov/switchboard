@@ -1875,14 +1875,14 @@ class SubChats:
         for did, rec in sorted(self._all(name, sid).items(), key=lambda kv: -kv[1]['created']):
             if rec.get('key') not in keys:
                 continue
-            if rec['state'] == 'failed' and not rec.get('unsent'):  # (unsent: a message to it failed. The chat is there)
+            if rec['state'] == 'failed' and not rec.get('sid'):  # a provider failure still has a chat
                 if rec.get('unsure'):
                     raise self.HttpError(409, f'You started this before, and nobody knows what became of it. {UNSURE}')
                 continue
             if now - rec['created'] < SAME_FOR or self._works(rec):
                 return dict(self.dispatch._answer(did, rec), agent=rec.get('agent'), name=rec.get('name'), folder=rec.get('folder'), again=True,
                             note='You started this chat before, so this is the same one and nothing new was started. '
-                                 + ("Your last message didn't reach it. Send it again with tell_chat. " if rec['state'] == 'failed' else '') +
+                                 + ("Your last message didn't reach it. Send it again with tell_chat. " if rec.get('unsent') else '') +
                                  'To start another one with the same task, give it a different name.')
         return None
 
@@ -1950,6 +1950,10 @@ class SubChats:
             try:  # what it said last, so that this isn't taken for its answer
                 r = self.app._call(rec['machine'], {'verb': 'report', 'sid': rec['sid']}, timeout=20)
                 old = {'text': r.get('text') or '', 'at': r.get('at')}
+                if row and row.get('turn_error'):
+                    old.update(failure=row['turn_error'], failed_at=row.get('last_ts'))
+                elif not row and rec.get('error') and rec.get('failed_at') is not None:  # off the list since it failed
+                    old.update(failure=rec['error'], failed_at=rec['failed_at'])
             except self.HttpError as e:
                 raise self.HttpError(409, f"{self.app._label(rec['machine'])} can't reach that chat right now, so nothing was sent. {e}")
             with d.placing:

@@ -321,6 +321,7 @@ impl BoardView {
         let old = live.stale.is_some();
         let (word, ink) = match (c.app.job_for(&s.key), say) {
             (Some(j), _) => (j.state_word().to_lowercase(), t.run),
+            (None, _) if s.turn_error.is_some() => (live.text(), t.bad),
             (None, Say::Needs) => ("needs you".into(), t.need),
             (None, Say::Works) => ("working".into(), t.run),
             (None, Say::Stalled) => ("stalled".into(), t.dim),

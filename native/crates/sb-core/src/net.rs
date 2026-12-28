@@ -1084,12 +1084,16 @@ impl Client {
     }
 
     /// POST /api/shared_files/undo (#222)
-    pub fn shared_file_undo(&self, id: &str) -> Result<crate::shared_files::ApiSharedUndo, CoreError> {
-        let body = serde_json::json!({"id": id});
+    pub fn shared_file_undo(&self, id: &str, batch: &str) -> Result<crate::shared_files::ApiSharedUndo, CoreError> {
+        let body = serde_json::json!({"id": id, "batch_id": batch});
         self.with_base(|base| {
             let raw = self.post_json(base, "/api/shared_files/undo", &body)?;
             serde_json::from_slice(&raw).map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))
         })
+    }
+
+    pub fn review_note(&self, body: &serde_json::Value) -> Result<(), CoreError> {
+        self.with_base(|base| self.post_json(base, "/api/shared_files/note", body).map(|_| ()))
     }
 
     /// GET /api/project_notes (#223)
@@ -1144,6 +1148,14 @@ impl Client {
         use std::sync::atomic::Ordering;
         self.with_base(|base| {
             sent.store(0, Ordering::Relaxed);
+            let check_url = format!("{base}/api/file-check?machine={}&size={}", enc(machine), data.len());
+            let mut preflight =
+                self.stream_agent.get(&check_url).header("X-Switchboard", "1").call().map_err(|e| post_failed(&e))?;
+            let status = preflight.status().as_u16();
+            let reply = preflight.body_mut().read_to_vec().map_err(|e| post_failed(&e))?;
+            if status != 404 {
+                check(status, &reply)?;
+            }
             let mut reader = Counted { inner: data, sent };
             let url = format!("{base}/api/upload?machine={}&name={}", enc(machine), enc(name));
             // The long-lived agent: the server passes a big file to its machine in chunks before it answers.
@@ -1209,10 +1221,12 @@ impl Client {
 
     /// v2: POST /api/machines {op: rename|root|order|remove|add, ...}; answers with the list as it is now.
     pub fn machines_edit(&self, body: &serde_json::Value) -> Result<crate::api::ApiMachines, CoreError> {
-        self.with_base(|base| {
-            let raw = self.post_json(base, "/api/machines", body)?;
-            serde_json::from_slice(&raw).map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))
-        })
+        self.with_base(|base| self.machines_edit_at(base, body))
+    }
+
+    pub fn machines_edit_at(&self, base: &str, body: &serde_json::Value) -> Result<crate::api::ApiMachines, CoreError> {
+        let raw = self.post_json(base, "/api/machines", body)?;
+        serde_json::from_slice(&raw).map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))
     }
 
     /// v2, Settings: GET /api/machines/<name>/folders?path= (the folders under its home folder)
@@ -1850,6 +1864,52 @@ impl Client {
     }
 
     /// Voice sends one text turn. Never surface a raw error or response body.
+    // A spoken turn belongs to one home. Never retry it through discovery.
+    pub(crate) fn spoken(
+        &self,
+        base: &str,
+        body: &serde_json::Value,
+        rid: &str,
+    ) -> Result<serde_json::Value, CoreError> {
+        if self.base().as_deref() != Some(base) {
+            return Err(CoreError::Unreachable);
+        }
+        let path = if body["voice"] == true { "/api/message" } else { "/api/voice_mode" };
+        let (code, raw) = self.post_raw_as(base, path, body, Some(rid))?;
+        check(code, &raw)?;
+        let value: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| CoreError::Bad(e.to_string()))?;
+        if value["ok"] != true && value["job"].as_str().is_none() {
+            return Err(CoreError::Bad("Check whether the message arrived.".into()));
+        }
+        Ok(value)
+    }
+
+    pub(crate) fn spoken_job(&self, base: &str, id: &str) -> Result<ApiJob, CoreError> {
+        let raw = self.get_bytes(base, &format!("/api/job/server/{}", enc(id)))?;
+        serde_json::from_slice(&raw).map_err(|e| CoreError::Bad(e.to_string()))
+    }
+
+    pub(crate) fn spoken_stop(&self, base: &str, machine: &str, sid: &str) -> Result<(), CoreError> {
+        if self.base().as_deref() != Some(base) {
+            return Err(CoreError::Unreachable);
+        }
+        let body = serde_json::json!({"machine":machine,"sid":sid,"when":"voice"});
+        self.post_json(base, "/api/interrupt", &body).map(|_| ())
+    }
+
+    pub(crate) fn spoken_feed(
+        &self,
+        base: &str,
+        machine: &str,
+        sid: &str,
+        after: Option<u64>,
+    ) -> Result<crate::talk::ApiTranscript, CoreError> {
+        let at = after.map(|n| format!("?after={n}")).unwrap_or_default();
+        let path = format!("/api/transcript/{}/{}{at}", enc(machine), enc(sid));
+        let raw = self.get_bytes(base, &path)?;
+        serde_json::from_slice(&raw).map_err(|e| CoreError::Bad(e.to_string()))
+    }
+
     pub fn voice(&self, body: &serde_json::Value) -> Option<serde_json::Value> {
         let raw = self.with_base(|base| self.post_json(base, "/api/voice", body)).ok()?;
         serde_json::from_slice(&raw).ok()
@@ -2734,6 +2794,17 @@ mod tests {
             client.schedules_receipt(&serde_json::json!({"op":"create"}), "fedcba9876543210fedcba9876543210").unwrap();
         }
         server.join().unwrap();
+    }
+
+    #[test]
+    fn undo_does_not_follow_a_changed_server() {
+        let (original, old_calls) = hangs_up();
+        let (current, new_calls) = hangs_up();
+        let client = client_at(&current);
+        let body = serde_json::json!({"op": "restore_label", "machine": "desk", "expected": "New", "label": "Old"});
+        assert!(client.machines_edit_at(&original, &body).is_err());
+        assert_eq!(old_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(new_calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]

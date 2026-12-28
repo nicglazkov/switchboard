@@ -550,7 +550,7 @@ class Workspace:
                 self._save_runs()
         return True
 
-    def fetch_remote_file(self, run_id, query=None):
+    def fetch_remote_file(self, run_id, query=None, admit=None):
         """GET /api/remote_run/<run_id>/file?path=<rel>: bring one named non-secret artifact back."""
         if not RUN_ID_RE.fullmatch(run_id):
             raise self.HttpError(400, 'bad run_id')
@@ -559,8 +559,18 @@ class Workspace:
         path = ((query or {}).get('path') or [''])[0]
         if not path:
             raise self.HttpError(400, 'path is required')
+        meter = admit(rec['dst']) if admit else None
+        req = {'verb': 'cmd_fetch_file', 'run_id': run_id, 'path': path}
+        if meter:
+            req['file_limit'] = meter.take()['left']
         try:
-            return self.app._call(rec['dst'], {'verb': 'cmd_fetch_file', 'run_id': run_id, 'path': path}, timeout=30)
+            result = self.app._call(rec['dst'], req, timeout=30)
+            if meter:
+                import relay_files
+                if result.get('too_large'):
+                    raise self.HttpError(429, relay_files.FULL)
+                meter.pace(meter.take(result.get('size'), True)['slow'])
+            return result
         except self.HttpError as e:
             if 'secret' in str(e).lower() or 'key' in str(e).lower() or 'outside' in str(e).lower():
                 raise self.HttpError(403, str(e))

@@ -80,6 +80,12 @@ class Phones:
                             changed = True
                     if changed:
                         self.app._save_json(file, d)
+        # Update the node's paired list and signed offline roster when the node supports it; older or offline nodes
+        # still keep the rename in phone-names.json without failing.
+        try:
+            nodes_mod.device_rename(dev, clean)
+        except OSError:
+            pass
         return {'ok': True}
 
     def listed(self):

@@ -95,6 +95,18 @@ class ArtifactPathsTest(unittest.TestCase):
                 self.assertEqual(len(ap.home_paths(data)), 1, (home, code))
         self.assertTrue(ap.home_paths(b'\0/home/casey'), 'a path that ends at the name')  # leakscan: allow
 
+    def test_release_size_gate(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        with TemporaryDirectory() as tmp:
+            archive = Path(tmp) / 'app.zip'
+            archive.write_bytes(zipped('app', b'abc'))
+            self.assertIsNone(ap.package_limit(archive))
+            with patch.object(ap, 'EXPANDED_BYTES', 2):
+                self.assertIn('expanded', ap.package_limit(archive))
+            with patch.object(ap, 'DOWNLOAD_BYTES', 1):
+                self.assertIn('download', ap.package_limit(archive))
+
     def test_names_that_are_nobodys_pass(self):
         for ok in (b'/home/holds', b'/home/left', b'/home/stay', b'/Users/you/Claude', b'C:\\Users\\Public\\x', b'/home/linuxbrew/.linuxbrew/bin', b'/home/$USER/x',  # leakscan: allow
                    b'/home/status', b'https://example.com/users/casey/x',
@@ -141,7 +153,8 @@ class ArtifactPathsTest(unittest.TestCase):
     def test_the_sources_in_the_server_kit_pass(self):
         # pack-server-kit.sh puts them in the kit, and one example path in a comment would stop every release.
         kit = [ROOT / p for p in ('native/scripts', 'native/crates', 'native/packaging', 'server', 'scripts/install', 'agent')]
-        kit = [f for d in kit for f in d.rglob('*') if f.is_file() and '__pycache__' not in f.parts]
+        kit = [f for d in kit for f in d.rglob('*') if f.is_file()
+               and '__pycache__' not in f.parts and f.suffix not in ('.pyc', '.pyo')]
         with contextlib.redirect_stdout(io.StringIO()) as out:  # not as a command: Windows has no command line this long
             r = ap.main([*map(str, kit)])
         self.assertEqual(r, 0, out.getvalue())

@@ -1329,6 +1329,9 @@ impl BoardView {
                 self.load_project_notes(k.clone(), s.machine, s.sid, cx);
             }
         }
+        if self.tab == 0 && self.sel != key && self.voice.read(cx).open {
+            self.voice.update(cx, |v, cx| v.close(cx));
+        }
         self.sel = key;
         cx.notify();
     }
@@ -1969,6 +1972,9 @@ impl BoardView {
         if i >= self.tabs.len() {
             return;
         }
+        if self.tab == i + 1 && self.float.is_none() {
+            self.voice.update(cx, |voice, cx| voice.close(cx));
+        }
         let tab = self.tabs.remove(i);
         let key = tab.read(cx).key.clone();
         tab.update(cx, |t, cx| t.closed(cx));
@@ -2043,6 +2049,9 @@ impl BoardView {
             Some(tab) => !self.leave_setup(Go::Tab(tab), cx),
             None => false,
         };
+        if self.tab != n && self.voice.read(cx).open {
+            self.voice.update(cx, |v, cx| v.close(cx));
+        }
         self.tab = if stays { 0 } else { n };
         // A tab in a folded group: its group opens, so the tab row shows where you are.
         self.unfold_shown(cx);
@@ -3767,6 +3776,19 @@ impl Render for BoardView {
         let now = AppState::now();
         let selected =
             self.sel.as_ref().filter(|k| app.snap.session(k).is_some() || app.snap.replaced_row(k).is_some()).cloned();
+        let voice_target = if self.setup.is_some() {
+            None
+        } else if let Some(tab) = self.float.as_ref().or(term_tab.as_ref()) {
+            tab.read(cx).key.clone()
+        } else if self.tab == 0 && self.main == Main::Board && self.pier.view.is_none() {
+            selected.clone()
+        } else {
+            None
+        };
+        let voice = self.voice.read(cx);
+        *voice.target.borrow_mut() = voice_target;
+        let voice_tab = term_tab.is_some() && self.setup.is_none() && self.float.is_none();
+        let voice_open = voice.open;
         // Reserve the details column even while closed. Narrow windows use an overlay.
         let sheet_w = crate::lanes::panel_w(w, app.settings.inspector_w);
         let sheet_open = self.setup.is_none()
@@ -3955,7 +3977,14 @@ impl Render for BoardView {
         });
         root = match term_tab {
             _ if self.setup.is_some() => root.children(self.setup.as_ref().map(|s| self.setup_view(&c, s))),
-            Some(tab) => root.child(div().flex_1().min_h_0().flex().flex_col().child(tab)),
+            Some(tab) => {
+                let mut row = div().flex_1().min_h_0().flex();
+                if voice_open && voice_tab {
+                    row =
+                        row.child(div().relative().w(px(344_f32.min(w * 0.45))).flex_none().child(self.voice.clone()));
+                }
+                root.child(row.child(div().flex_1().min_w_0().min_h_0().flex().flex_col().child(tab)))
+            }
             None if self.main == Main::History => root.child(self.history_view(&c, w)).child(self.statusbar(&c, w)),
             None if self.pier.view.is_some() => {
                 root.child(self.harbor_screen(&c, self.sub_bar(&c, g))).child(self.statusbar(&c, w))
@@ -4046,7 +4075,7 @@ impl Render for BoardView {
         if let Decorations::Client { tiling } = decorations {
             root = root.children(crate::frame::edges(tiling));
         }
-        root.child(self.voice.clone())
+        root.children((!voice_tab && voice_open).then(|| self.voice.clone()))
     }
 }
 
@@ -4898,13 +4927,13 @@ impl BoardView {
                                 // A finished card says plainly how it goes away (a click anywhere on it does too).
                                 let jid = j.id.clone();
                                 d.child(
-                                    ui::icon_btn(&t, SharedString::from(format!("job-x-{}", j.id)), "x", 24.).on_click(
-                                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    ui::icon_btn(&t, SharedString::from(format!("job-x-{}", j.id)), "x", 24.)
+                                        .aria_label("Dismiss finished job")
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                             cx.stop_propagation();
                                             let id = jid.clone();
                                             this.app.update(cx, |s, cx| s.drop_job(&id, true, cx));
-                                        }),
-                                    ),
+                                        })),
                                 )
                             }),
                     )
@@ -5099,12 +5128,14 @@ impl BoardView {
                                 )
                             }),
                     )
-                    .child(ui::icon_btn(&t, SharedString::from(format!("setup-x-{m}-{}", i.id)), "x", 24.).on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            let (m, id) = (mx.clone(), idx.clone());
-                            this.app.update(cx, |s, cx| s.park_setup(&m, &id, cx));
-                        }),
-                    ));
+                    .child(
+                        ui::icon_btn(&t, SharedString::from(format!("setup-x-{m}-{}", i.id)), "x", 24.)
+                            .aria_label("Dismiss setup reminder")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                let (m, id) = (mx.clone(), idx.clone());
+                                this.app.update(cx, |s, cx| s.park_setup(&m, &id, cx));
+                            })),
+                    );
                 ui::rise(card, SharedString::from(format!("setup-in-{m}-{}", i.id)))
             })
             .collect();
@@ -5176,12 +5207,14 @@ impl BoardView {
                                 })),
                         )
                     })
-                    .child(ui::icon_btn(&t, SharedString::from(format!("toast-x-{}", to.id)), "x", 24.).on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.app.update(cx, |s, cx| s.drop_toast(id, cx));
-                        }),
-                    ));
+                    .child(
+                        ui::icon_btn(&t, SharedString::from(format!("toast-x-{}", to.id)), "x", 24.)
+                            .aria_label("Dismiss notification")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.app.update(cx, |s, cx| s.drop_toast(id, cx));
+                            })),
+                    );
                 ui::rise(card, SharedString::from(format!("toast-in-{}", to.id)))
             })
             .collect();

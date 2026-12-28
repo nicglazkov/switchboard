@@ -29,6 +29,7 @@ pub(super) struct Pane {
     pub diff_loading: Option<String>,
     /// File id currently saving mode, applying, or undoing.
     pub busy: Option<String>,
+    pub reviewed: std::collections::BTreeMap<String, ApiSharedDiff>,
     pub notice: Option<(String, bool)>,
 }
 
@@ -37,6 +38,7 @@ impl SettingsView {
         if self.shared.loading {
             return;
         }
+        self.shared.reviewed.clear();
         self.shared.loading = true;
         let core = self.app.read(cx).core.clone();
         cx.spawn(async move |this, cx| {
@@ -103,6 +105,53 @@ impl SettingsView {
         cx.notify();
     }
 
+    fn apply_reviewed(&mut self, cx: &mut Context<Self>) {
+        if self.shared.busy.is_some() || self.shared.reviewed.is_empty() {
+            return;
+        }
+        let edits = std::mem::take(&mut self.shared.reviewed);
+        let core = self.app.read(cx).core.clone();
+        self.shared.busy = Some("batch".into());
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut written = 0;
+                    let mut skipped = 0;
+                    for (id, diff) in edits {
+                        let expected = diff
+                            .diffs
+                            .iter()
+                            .filter(|d| d.changed && !d.changed_since_share && d.refused.is_none())
+                            .map(|d| (d.machine.clone(), d.target_sha256.clone()))
+                            .collect();
+                        match core.shared_file_apply(&id, &diff.source, &diff.source_sha256, &expected) {
+                            Ok(r) => {
+                                written += r.written.len();
+                                skipped += r.refused.len() + r.offline.len();
+                            }
+                            Err(_) => {
+                                return (format!("Could not confirm {id}. Stopped here. Check the copies."), true);
+                            }
+                        }
+                    }
+                    (
+                        format!("Updated {written} copies. Skipped {skipped}. Backups are available per file."),
+                        skipped > 0,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.shared.busy = None;
+                v.shared.notice = Some(result);
+                v.shared_load(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn shared_apply(&mut self, diff: ApiSharedDiff, cx: &mut Context<Self>) {
         if self.shared.busy.is_some() {
             return;
@@ -151,7 +200,7 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn shared_undo(&mut self, id: String, cx: &mut Context<Self>) {
+    fn shared_undo(&mut self, id: String, batch: String, cx: &mut Context<Self>) {
         if self.shared.busy.is_some() {
             return;
         }
@@ -160,7 +209,7 @@ impl SettingsView {
         let core = self.app.read(cx).core.clone();
         cx.spawn(async move |this, cx| {
             let id2 = id.clone();
-            let res = cx.background_executor().spawn(async move { core.shared_file_undo(&id2) }).await;
+            let res = cx.background_executor().spawn(async move { core.shared_file_undo(&id2, &batch) }).await;
             let _ = this.update(cx, |v, cx| {
                 v.shared.busy = None;
                 match res {
@@ -274,13 +323,14 @@ impl SettingsView {
                     })),
             );
         }
-        if f.can_undo {
+        if let Some(last) = f.last_apply.as_ref().filter(|_| f.can_undo) {
+            let batch = last.batch_id.clone();
             let id = f.id.clone();
             acts = acts.child(
                 ui::ghost(t, SharedString::from(format!("sf-undo-{}", f.id)), Some("Undo last sync"), None)
                     .when(busy, |b| b.opacity(ui::OFF))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.shared_undo(id.clone(), cx);
+                        this.shared_undo(id.clone(), batch.clone(), cx);
                     })),
             );
         }
@@ -361,6 +411,16 @@ impl SettingsView {
                 let d_apply = d.clone();
                 let mut bar = div().flex().flex_wrap().items_center().gap(px(8.)).mt(px(4.));
                 if any_change {
+                    let reviewed = d.clone();
+                    bar = bar.child(ui::line_btn(t, "sf-add-reviewed", 28.).child("Add to reviewed changes").on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            if this.shared.busy.is_none() {
+                                this.shared.reviewed.insert(reviewed.id.clone(), reviewed.clone());
+                                this.shared.diff = None;
+                                cx.notify();
+                            }
+                        }),
+                    ));
                     bar = bar.child(
                         ui::primary_btn(t, SharedString::from(format!("sf-apply-{}", f.id)), 28.)
                             .when(busy, |b| b.opacity(ui::OFF))
@@ -486,6 +546,30 @@ impl SettingsView {
                 .into_any_element(),
             Some(Ok(data)) => {
                 let mut list = div().flex().flex_col().gap(px(10.));
+                if !self.shared.reviewed.is_empty() {
+                    for diff in self.shared.reviewed.values() {
+                        let names = diff
+                            .diffs
+                            .iter()
+                            .filter(|d| d.changed && !d.changed_since_share && d.refused.is_none())
+                            .map(|d| d.label.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        list =
+                            list.child(ui::wrap(format!("{} from {} → {names}", diff.path_shown, diff.source_label)));
+                    }
+                    list = list.child(
+                        ui::primary_btn(t, "sf-batch", 30.)
+                            .child("Apply all reviewed changes with backups")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.apply_reviewed(cx))),
+                    );
+                    list = list.child(ui::line_btn(t, "sf-reset-reviewed", 28.).child("Clear review").on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.shared.reviewed.clear();
+                            cx.notify();
+                        }),
+                    ));
+                }
                 if data.files.is_empty() {
                     list = list.child(
                         div()

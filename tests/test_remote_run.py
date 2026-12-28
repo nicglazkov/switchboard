@@ -188,6 +188,19 @@ class RemoteCommandTests(unittest.TestCase):
         self.assertEqual(raw, b'SIGNED-2.0.0-rc1\n')
         self.assertEqual(art['sha256'], hashlib.sha256(raw).hexdigest())
 
+        from unittest.mock import Mock
+        meter = Mock()
+        meter.take.return_value = {'left': len(raw) - 1}
+        admit = Mock(return_value=meter)
+        with self.assertRaises(srv.HttpError) as refused:
+            app.workspace.fetch_remote_file(run_id, {'path': ['dist/app.signed']}, admit=admit)
+        self.assertEqual(refused.exception.code, 429)
+        meter.pace.assert_not_called()
+        meter.take.return_value = {'left': len(raw), 'slow': 5}
+        self.assertEqual(app.workspace.fetch_remote_file(run_id, {'path': ['dist/app.signed']}, admit=admit), art)
+        meter.take.assert_called_with(len(raw), True)
+        meter.pace.assert_called_once_with(5)
+
         # Secret / key files and traversal attempts are strictly refused (keys stay on Studio)
         for blocked in ('signing.key', '.env', '../outside.txt'):
             with self.assertRaises(srv.HttpError) as ctx:

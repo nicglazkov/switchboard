@@ -313,6 +313,39 @@ impl HomeLink {
         self.pair_at(&input, &name, vec![])
     }
 
+    /// Scope this choice to one pairing. A link or welcome cannot override an explicit opt-out.
+    pub fn pair_using(
+        &self,
+        input: String,
+        name: String,
+        method: String,
+        address: String,
+    ) -> Result<HomeInfo, LinkError> {
+        let address = address.trim();
+        let mut addrs = Vec::new();
+        let relay = match method.as_str() {
+            "tailscale" | "same_network" => {
+                let addr = address
+                    .parse::<SocketAddr>()
+                    .ok()
+                    .filter(|a| a.port() != 0)
+                    .ok_or_else(|| LinkError::Input { text: "Enter the home IP address and port.".into() })?;
+                addrs.push(addr);
+                None
+            }
+            "switchboard" if switchboard_relay_available() => Some(BUILT_IN_RELAY.trim().to_string()),
+            "custom" if address.starts_with("https://") && sb_link::endpoint::can_use_relay(address) => {
+                Some(address.to_string())
+            }
+            _ => {
+                return Err(LinkError::Input {
+                    text: "Choose an available connection or enter an HTTPS relay address.".into(),
+                });
+            }
+        };
+        self.pair_via(&input, &name, addrs, Some(relay))
+    }
+
     /// Pair with a numeric home or Tailscale socket address, without discovery.
     pub fn pair_with_address(&self, input: String, name: String, address: String) -> Result<HomeInfo, LinkError> {
         let addr = address
@@ -481,12 +514,22 @@ impl HomeLink {
     /// `pair`, with addresses to try for home when neither the link nor this phone names a relay (the same
     /// network, in tests).
     pub fn pair_at(&self, input: &str, name: &str, addrs: Vec<SocketAddr>) -> Result<HomeInfo, LinkError> {
+        self.pair_via(input, name, addrs, None)
+    }
+
+    fn pair_via(
+        &self,
+        input: &str,
+        name: &str,
+        addrs: Vec<SocketAddr>,
+        choice: Option<Option<String>>,
+    ) -> Result<HomeInfo, LinkError> {
         let tidy = words::input(input)?;
         let input = PairInput::parse(&tidy).map_err(|e| LinkError::Input { text: e.to_string() })?;
         let home = self.rt().block_on(async {
             let _turn = self.turn.lock().await;
             self.halt().await; // one endpoint with this key at a time
-            self.join(input, name, addrs.clone()).await
+            self.join(input, name, addrs.clone(), choice).await
         })?;
         self.tell();
         if !addrs.is_empty() {
@@ -502,11 +545,17 @@ impl HomeLink {
         }
     }
 
-    async fn join(&self, input: PairInput, name: &str, addrs: Vec<SocketAddr>) -> Result<HomeInfo, LinkError> {
-        let own = self.selected_relay(None);
+    async fn join(
+        &self,
+        input: PairInput,
+        name: &str,
+        addrs: Vec<SocketAddr>,
+        choice: Option<Option<String>>,
+    ) -> Result<HomeInfo, LinkError> {
+        let own = choice.clone().unwrap_or_else(|| self.selected_relay(None));
         let (peer, secret) = match input {
             PairInput::Link(link) => {
-                let relay = self.selected_relay(link.relay.as_deref());
+                let relay = choice.clone().unwrap_or_else(|| self.selected_relay(link.relay.as_deref()));
                 (Peer { id: link.home, relay, addrs }, Secret::from(&link))
             }
             PairInput::Code(code) => {
@@ -549,7 +598,7 @@ impl HomeLink {
         Ok(HomeInfo {
             id: welcome.home_id.to_string(),
             name: welcome.home_name.clone(),
-            relay: self.selected_relay(welcome.relay.as_deref().or(peer.relay.as_deref())),
+            relay: choice.unwrap_or_else(|| self.selected_relay(welcome.relay.as_deref().or(peer.relay.as_deref()))),
         })
     }
 

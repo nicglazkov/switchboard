@@ -30,7 +30,7 @@ fn speech() {
     assert!(Command::new("ar").args(["rcs", &format!("{out}/libspeech_bridge.a"), &obj]).status().unwrap().success());
     println!("cargo:rustc-link-search=native={out}");
     println!("cargo:rustc-link-lib=static=speech_bridge");
-    for framework in ["Speech", "AVFoundation", "Foundation"] {
+    for framework in ["Speech", "AVFoundation", "Foundation", "CoreAudio"] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }
 }

@@ -56,6 +56,29 @@ class Box(Fake):
         return super().__call__(target, req, timeout)
 
 
+class ProviderTurns(unittest.TestCase):
+    def test_only_explicit_provider_errors_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sb = fresh_sb(tmp)
+            reply = {'type': 'assistant', 'message': {'content': 'Usage limit reached.'}}
+            bad = dict(reply, isApiErrorMessage=True, error='rate_limit')
+            read = lambda rows: sb.transcript_stats(write_transcript(tmp, rows)).get('turn_error')
+            self.assertEqual(read([bad]), 'Usage limit reached.')
+            self.assertIsNone(read([bad, reply]))
+            self.assertEqual(read([dict(bad, error='authentication_failed')]), 'Sign in again.')
+            self.assertEqual(sb.turn_failure(-32603, 'INVALID_ARGUMENT media data is empty'), 'The picture was empty.')
+
+    def test_codex_error_clears_on_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sb = fresh_sb(tmp)
+            event = lambda kind: dict(type='event_msg', payload=dict(type=kind, message='401 token expired'))
+            rows = [event('task_started'), event('error'), event('task_complete')]
+            info = lambda: sb.codex_tail_info(write_transcript(tmp, rows))
+            self.assertEqual(info()['turn_error'], 'Sign in again.')
+            rows.extend([event('task_started'), event('agent_message'), event('task_complete')])
+            self.assertNotIn('turn_error', info())
+
+
 class DispatchServer(unittest.TestCase):
     def make(self, clock=time.time):
         self.f = Box()
@@ -91,6 +114,17 @@ class DispatchServer(unittest.TestCase):
                 return r
             time.sleep(0.01)
         self.fail(f'stuck at {r}')
+
+    def test_provider_failure_is_not_a_previous_report(self):
+        app = self.make()
+        did = self.send()['id']
+        self.started()
+        self.until(did, 'working')
+        self.f.row.update(status='idle', state='failed', turn_error='Sign in again.')
+        app.fleet.poll()
+        result = self.until(did, 'failed')
+        self.assertEqual(result['error'], 'Sign in again.')
+        self.assertIsNone(result['report'])
 
     def test_the_whole_trip(self):
         app = self.make()

@@ -297,6 +297,27 @@ class Server(unittest.TestCase):
     def ask(self, **kw):
         return voice.mode(self, dict({'machine': 'desk', 'sid': SID, 'id': TALK}, **kw), HttpError)
 
+    def test_desktop_voice_rechecks_sleep_and_never_answers(self):
+        app = mock.Mock()
+        app.jobs_lock = mock.MagicMock()
+        app._answerable.return_value = ('work', SID)
+        app._sent_before.return_value = None
+        for status in ('stopped', None, 'waiting'):
+            app._session.return_value = ({}, {'status': status})
+            with self.assertRaises(server_mod.HttpError) as error:
+                server_mod.App.message(app, dict(text='yes', id='d' * 32, voice=True, wake=False), 'app', '')
+            self.assertEqual(error.exception.code, 409)
+        app._session.return_value = ({}, {'status': 'busy', 'asks': [{'id': 'new'}]})
+        with self.assertRaises(server_mod.HttpError) as error:
+            server_mod.App.message(app, dict(text='yes', id='d' * 32, voice=True, wake=True), 'app', '')
+        self.assertEqual(error.exception.code, 409)
+        app._answer_waiting.assert_not_called()
+        app._submit.assert_not_called()
+        app.relaunch_edit.assert_not_called()
+        app._sent_before.return_value = {'ok': True, 'job': 'existing'}
+        self.assertEqual(server_mod.App.message(app, dict(text='yes', id='d' * 32, voice=True, wake=False),
+                                                'app', '')['job'], 'existing')
+
     def test_open_next_and_close(self):
         self.assertEqual(self.ask(op='on'), {'ok': True, 'hidden': True})
         r = self.ask(op='next', text='Hello', heard='so', cut=True)

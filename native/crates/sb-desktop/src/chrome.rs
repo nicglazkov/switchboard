@@ -141,6 +141,29 @@ impl BoardView {
                 )
             })
             .when(self.tabs_crowded.get() && app.error.is_none(), |d| d.child(div().w(px(12.))))
+            .when(
+                self.tab == 0
+                    && self.main == crate::view::Main::Board
+                    && self.setup.is_none()
+                    && !self.voice.read(cx).open,
+                |d| {
+                    d.child(
+                        ui::line_btn(&t, "board-voice", 30.)
+                            .role(gpui::Role::Button)
+                            .aria_label("Talk from the board")
+                            .px(px(10.))
+                            .child("Talk")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.voice.update(cx, |voice, cx| voice.board(cx));
+                            })),
+                    )
+                },
+            )
+            .when(self.tab > 0 && self.setup.is_none() && !self.voice.read(cx).open, |d| {
+                d.child(ui::line_btn(&t, "chat-voice", 30.).aria_label("Voice").px(px(10.)).child("Voice").on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.voice.update(cx, |voice, cx| voice.toggle(cx))),
+                ))
+            })
             .children(self.update_chip(c))
             .child(self.week_chip(c))
             .child(div().w(px(8.)))
@@ -179,6 +202,7 @@ impl BoardView {
                 .child(div().w(px(8.)))
                 .child(
                     ui::icon_btn(&t, "app-menu-btn", "dots", 28.)
+                        .aria_label("Open app menu")
                         .when(self.app_menu_open, |d| d.bg(t.press))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1582,6 +1606,7 @@ pub fn live_color(t: &Theme, l: &sb_core::live::Live) -> gpui::Hsla {
         return t.faint;
     }
     match l.kind {
+        _ if l.failed => t.bad,
         _ if l.hint => t.run,
         K::Run => t.run,
         K::Warm => t.warm,
@@ -1599,6 +1624,7 @@ pub fn pill_color(t: &Theme, l: &sb_core::live::Live) -> gpui::Hsla {
         return t.faint;
     }
     match l.pill_kind {
+        _ if l.failed => t.bad,
         K::Run => t.run,
         K::Stall => t.stall,
         K::Parked | K::Idle => t.idle,
@@ -1938,6 +1964,7 @@ fn shell_sub(program: &str, default: bool) -> String {
 fn settings_btn(c: &Ctx) -> impl IntoElement {
     let t = c.t;
     ui::icon_btn(&t, "hdr-settings", "gear", 28.)
+        .aria_label("Settings")
         .flex_none()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| {

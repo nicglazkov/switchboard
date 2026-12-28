@@ -19,10 +19,24 @@ def load_budgets_module():
     return mod
 
 
+HERE = unittest.skipUnless((ROOT / 'scripts/check-budgets.py').exists(), 'the public copy does not have this script')
+
+
+@HERE
 class BudgetLogicTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.mod = load_budgets_module()
+
+    def test_growth_and_new_resource_limits(self):
+        self.assertEqual(self.mod.growth({'a': 12, 'b': 1, 'c': 3}, {'a': 9, 'b': 4}), {'a': 3})
+        self.assertEqual(len(self.mod.check_limits({'server_start_ms': 5001, 'server_300_disk_mb': 129})), 2)
+        with tempfile.TemporaryDirectory() as td:
+            lim = Path(td) / 'limits.json'
+            lim.write_text(json.dumps({'server_start_ms': None}), encoding='utf-8')
+            with self.assertRaises(SystemExit) as caught:
+                self.mod.main(['--limits', str(lim), '--skip-node'])
+            self.assertEqual(caught.exception.code, 2)
 
     def test_parse_ps_time_formats(self):
         self.assertAlmostEqual(self.mod.parse_ps_time('0:00.25'), 0.25, places=3)
@@ -124,6 +138,7 @@ class OptimizationEquivalenceTest(unittest.TestCase):
         finally:
             sb.SB_HOME = orig_home
 
+    @HERE
     def test_cli_fails_when_limit_exceeded(self):
         mod = load_budgets_module()
         with tempfile.TemporaryDirectory() as td:

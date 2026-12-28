@@ -877,6 +877,32 @@ class ReleaseTest(unittest.TestCase):
 
 
 class PackageGrowthTest(unittest.TestCase):
+    def test_rehearsal_uses_two_distinct_real_versions_and_checks_hashes(self):
+        spec = importlib.util.spec_from_file_location('release_kits', SCRIPTS / 'release.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        import tarfile
+        members = [tarfile.TarInfo('kit/' + name) for name in ('native/dist/node', 'native/src', 'python/a.tgz')]
+        for member in members:
+            member.size = 42
+        self.assertEqual(mod.kit_sizes(members), {'native/dist': 42, 'native': 42, 'python': 42})
+        with tempfile.TemporaryDirectory() as work:
+            expected = []
+            for version in ('1.8', '1.9', '1.10', '1.11'):
+                folder = Path(work) / (version + '-release') / 'out'
+                folder.mkdir(parents=True)
+                kit = folder / 'switchboard-server-kit.tar.gz'
+                kit.write_text(version)
+                info = dict(version=version, build='1', practice=version == '1.11',
+                            files=[dict(file=kit.name, sha256=mod.sha256(kit))])
+                (folder / 'parts.json').write_text(json.dumps(info))
+                if version in ('1.9', '1.10'):
+                    expected.append(str(kit))
+            self.assertEqual(mod.rehearsal_kits(work, '1.12'), expected)
+            Path(expected[0]).write_text('changed')
+            with self.assertRaises(mod.Stop):
+                mod.rehearsal_kits(work, '1.12')
+
     def test_compares_previous_release_and_marks_new_files(self):
         spec = importlib.util.spec_from_file_location('release_sizes', SCRIPTS / 'release.py')
         mod = importlib.util.module_from_spec(spec)

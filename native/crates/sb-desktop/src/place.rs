@@ -169,6 +169,13 @@ impl TermWindow {
                             cx.notify();
                         }
                     });
+                    let key = this.tab.read(cx).key.clone();
+                    if *this.voice.read(cx).target.borrow() != key {
+                        this.voice.update(cx, |voice, cx| {
+                            voice.close(cx);
+                            *voice.target.borrow_mut() = key;
+                        });
+                    }
                     this.retitle(window, cx);
                 });
                 let me = cx.entity().downgrade();
@@ -199,6 +206,7 @@ impl Render for TermWindow {
         // Cmd+W here closes this window (the board's own Cmd+W never reaches it).
         let mut keys = gpui::KeyContext::new_with_defaults();
         keys.add("TermWindow");
+        *self.voice.read(cx).target.borrow_mut() = self.tab.read(cx).key.clone();
         keys.add(self.voice.read(cx).key(cx));
         let body = div()
             .key_context(keys)
@@ -265,6 +273,7 @@ impl BoardView {
                 TermWindow::open(tab, cx)
             }
             Place::Float => {
+                self.voice.update(cx, |voice, cx| voice.close(cx));
                 self.watch_tab(&tab, cx);
                 if let Some(old) = self.float.replace(tab) {
                     if old.read(cx).busy().is_some() {
@@ -321,6 +330,7 @@ impl BoardView {
     /// The floating sheet back into the tab row.
     pub fn float_to_tab(&mut self, cx: &mut Context<Self>) {
         if let Some(tab) = self.float.take() {
+            self.voice.update(cx, |voice, cx| voice.close(cx));
             self.watch_tab(&tab, cx);
             self.tabs.push(tab);
             self.set_tab(self.tabs.len(), cx);
@@ -329,6 +339,7 @@ impl BoardView {
 
     pub fn float_to_window(&mut self, cx: &mut Context<Self>) {
         if let Some(tab) = self.float.take() {
+            self.voice.update(cx, |voice, cx| voice.close(cx));
             self.unwatch_tab(&tab);
             TermWindow::open(tab, cx);
             cx.notify();
@@ -348,6 +359,7 @@ impl BoardView {
     /// Closes the floating sheet without asking.
     pub fn force_close_float(&mut self, cx: &mut Context<Self>) {
         if let Some(tab) = self.float.take() {
+            self.voice.update(cx, |voice, cx| voice.close(cx));
             self.unwatch_tab(&tab);
             tab.update(cx, |t, cx| t.closed(cx));
             cx.notify();
@@ -653,6 +665,7 @@ impl BoardView {
                                 )
                                 .child(
                                     ui::icon_btn(&t, "fl-close", "x", 28.)
+                                        .aria_label("Close floating terminal")
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_float(cx))),
                                 ),
                         )
@@ -822,6 +835,10 @@ mod tests {
         cx.run_until_parked();
         own.read_with(cx, |t, _| assert_eq!((t.key.as_deref(), t.title.as_str()), (Some("studio:new"), "Two")));
         let tw = cx.windows().into_iter().find_map(|w| w.downcast::<TermWindow>()).unwrap();
-        tw.update(cx, |v, _, _| assert_eq!(v.title, "Two, Studio")).unwrap();
+        tw.update(cx, |v, _, cx| {
+            assert_eq!(v.title, "Two, Studio");
+            assert_eq!(v.voice.read(cx).target.borrow().as_deref(), Some("studio:new"));
+        })
+        .unwrap();
     }
 }

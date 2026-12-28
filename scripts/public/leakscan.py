@@ -245,6 +245,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('paths', nargs='+')
     ap.add_argument('--deny', default=os.environ.get('SWITCHBOARD_DENYLIST'))
+    ap.add_argument('--secrets-only', action='store_true', help='Report only secret counts in private CI.')
     ap.add_argument('--history', action='store_true')
     ap.add_argument('--known', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'known-history.txt'))
     ap.add_argument('--write-known', metavar='FILE')
@@ -256,6 +257,10 @@ def main():
         scan_tree(p, deny, found, skipped, a.strict)
         if a.history:
             scan_history(p, deny, found, skipped)
+    if a.secrets_only:
+        count = sum(any(': ' + rule + ': ' in line for rule in ('private key', 'api key')) for line in found)
+        print(f'leakscan: {count} possible secrets and {len(skipped)} skipped files', file=sys.stderr)
+        return int(bool(count or (a.strict and skipped)))
     if a.write_known:
         known = sorted({place(line) for line in found} - {None})
         with open(a.write_known, 'w', encoding='utf-8') as f:

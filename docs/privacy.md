@@ -143,6 +143,20 @@ It can't see your chats, your files, your terminals or the names of your compute
 your home computer itself. While a short pairing code is live, the relay also sees the meeting point worked out
 from that code. Keep the code and pairing link private.
 
+**Switchboard relay.** When offered and chosen, the shared relay handles connection details in memory
+while routing traffic. It keeps no access log or message history. A device can stay connected while idle.
+A separate check before a relayed file tells the service the home computer's IP address and the time of
+the check. It sends no device ID, file name, size or content. The service does not log these checks.
+It keeps the server's total outbound bytes, last network counter and boot ID on disk. It replaces that
+record every five seconds and starts a new total at the start of each UTC month. The hosting provider
+may keep its own network and billing records. Switchboard does not control their retention.
+
+Your home computer stores only the UTC month and combined file byte count for this allowance. It replaces
+last month's count on the next relayed file. All paired devices share 1 GB each month. Files slow to
+256 kB/s after 250 MB. An accepted transfer counts at its requested size even if interrupted. A retry can
+count again. Direct transfers, your own relay and chats use none of this allowance. If the shared service
+is busy it can pause new files earlier. Check Settings > Connections for the balance.
+
 For keyed connections, Switchboard contacts only the relay it is given and uses no lookup service to find your
 computers. You can run the relay yourself. See
 [Run your own relay](features/run-your-own-relay.md).

@@ -1274,6 +1274,21 @@ class TellTest(Base):
         until(self.sent)
         self.wait_job(self.app.feat.dispatch.d[did]['job'])
 
+    def test_a_failed_turn_can_be_followed_by_a_good_one(self):
+        self.make()
+        did, sid = self.child()
+        row = self.f.chat(sid)
+        row.update(state='failed', turn_error='Usage limit reached.')
+        self.reports(did, sid, 'Earlier reply')
+        self.assertEqual(self.until(did, 'failed')['error'], 'Usage limit reached.')
+        self.assertEqual(self.tell(did)['state'], 'working')
+        self.arrived(did)
+        self.assertEqual(self.check(did)['state'], 'working')
+        row.pop('turn_error')
+        row.pop('state')
+        self.reports(did, sid, 'Done.', at=200.0)
+        self.assertEqual(self.until(did, 'done')['report'], 'Done.')
+
     def test_a_follow_up_goes_out_once_and_its_answer_is_the_next_report(self):
         for agent, verb in (('claude', 'resume'), ('codex', 'resume'), ('antigravity', 'say')):
             self.make()

@@ -264,6 +264,30 @@ def scan(path, commit=None):
     return out
 
 
+# Both release commands already pass the final downloads through this gate.
+DOWNLOAD_BYTES = 512 * 1024 * 1024
+EXPANDED_BYTES = 1536 * 1024 * 1024
+
+
+def package_limit(path):
+    if not os.path.isfile(path):
+        return None
+    if os.path.getsize(path) > DOWNLOAD_BYTES:
+        return 'download exceeds 512 MiB'
+    try:
+        if str(path).endswith('.zip'):
+            with zipfile.ZipFile(path) as archive:
+                size = sum(item.file_size for item in archive.infolist())
+        elif str(path).endswith(('.tar.gz', '.tgz')):
+            with tarfile.open(path, 'r:gz') as archive:
+                size = sum(item.size for item in archive if item.isfile())
+        else:
+            return None
+    except (OSError, EOFError, tarfile.TarError, zipfile.BadZipFile):
+        return 'could not measure expanded package'
+    return 'expanded package exceeds 1536 MiB' if size > EXPANDED_BYTES else None
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('paths', nargs='+')
@@ -275,6 +299,11 @@ def main(argv=None):
     bad = 0
     for path in a.paths:
         name = os.path.basename(os.path.abspath(path))
+        over = package_limit(path)
+        if over:
+            print(f'package: {name}: {over}. Document a limit change before release.', file=sys.stderr)
+            bad += 1
+            continue
         found = scan(path, a.commit)
         if not found:
             print(f'paths: {name}: clean')
@@ -287,7 +316,7 @@ def main(argv=None):
                 print('    ' + re.split(r'[\x00-\x1f\ufffd]', t)[0])
         sys.stdout.flush()
     if bad:
-        print('paths: a build has private details in it. Nothing may be signed or published until it is clean.',
+        print('paths: a build failed its privacy or package check. Nothing may be signed or published until it is clean.',
               file=sys.stderr)
     return 1 if bad else 0
 

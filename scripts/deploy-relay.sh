@@ -5,6 +5,7 @@
 #
 #   scripts/deploy-relay.sh [HOST] install --hostname relay.example.com --contact you@example.com
 #   scripts/deploy-relay.sh [HOST] install --dev [--port 3340] [--user]
+#   scripts/deploy-relay.sh guard FULLCHAIN KEY   shared service only, locally on Linux
 #   scripts/deploy-relay.sh [HOST] status | logs | uninstall
 #   scripts/deploy-relay.sh config|unit [install options]     print what install would write, change nothing
 #
@@ -40,7 +41,12 @@ SHA_x86_64=935892e4ad570d694f7ad2780f800077b99fd72d9a56ac982792fdd04ef631b4
 SHA_aarch64=99a14d2ff541711f1b175a15e0c1571a45f46c171d655cda29849d91d90a5c9c
 
 die() { echo "deploy-relay: $*" >&2; exit 1; }
-usage() { sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'; }
+
+if [[ ${1:-} == guard ]]; then
+  shift
+  exec bash "$(dirname "$0")/relay/install-guard.sh" "$@"
+fi
 
 is_verb() { case "$1" in install|status|logs|uninstall|config|unit) return 0 ;; *) return 1 ;; esac; }
 
@@ -170,6 +176,12 @@ unit_text() {
   echo "Wants=network-online.target"
   echo
   echo "[Service]"
+  if [ "$LIMITS" = 0 ]; then
+    echo "Environment=RUST_LOG=off"
+    echo "StandardOutput=null"
+    echo "StandardError=null"
+    echo "LimitCORE=0"
+  fi
   echo "ExecStart=\"$BIN\" --config-path \"$CONF\"$dev"
   echo "WorkingDirectory=$STATE"
   echo "Restart=on-failure"

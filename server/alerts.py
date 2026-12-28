@@ -171,7 +171,7 @@ class Alerts:
         link = getattr(self.app, 'feat', None) and self.app.feat.subs.of(k)
         is_sub = (s.get('started_by') == 'chat' or bool(link and link.get('by') == 'chat')
                   or (bool(s.get('parent')) and s.get('started_by') != 'you' and not (link and link.get('by') == 'you')))
-        if is_sub and not prefs.get('sub_notify'):
+        if s.get('turn_error') or (is_sub and not prefs.get('sub_notify')):
             self._moved_on(k)
             self.turns.pop(k, None)
             self._close(k, now)

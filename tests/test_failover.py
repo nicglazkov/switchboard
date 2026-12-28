@@ -361,6 +361,13 @@ class FailoverTests(unittest.TestCase):
         self.assertIsNone(self.fo.push_blocked_reason('laptop', sid=SID1))
         self.assertIsNotNone(self.fo.push_blocked_reason('studio', sid=DST_SID))
 
+        # Invalid primary is rejected with 400 instead of silently defaulting to moved
+        with self.assertRaises(FakeHttpError) as ctx:
+            self.fo.post({'op': 'resolve', 'fork_id': fork_id, 'choice': 'keep_both', 'primary': 'both'}, origin='desktop')
+        self.assertEqual(ctx.exception.code, 400)
+        self.assertIsNone(self.fo.push_blocked_reason('laptop', sid=SID1))
+        self.assertIsNotNone(self.fo.push_blocked_reason('studio', sid=DST_SID))
+
 
 if __name__ == '__main__':
     unittest.main()

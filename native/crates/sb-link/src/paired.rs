@@ -183,6 +183,38 @@ impl Paired {
         self.save(&mut s, next, removing, gone)
     }
 
+    /// Renames a paired device in place, keeping its key, kind, machine, and timestamps intact.
+    /// Returns Ok(false) when no device with `id` is listed.
+    pub fn rename(&self, id: &DeviceId, name: &str) -> io::Result<bool> {
+        let clean = crate::clean(name, NAME_MAX);
+        if clean.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "name is empty"));
+        }
+        let mut s = self.state();
+        if s.unread.is_none() && !s.list.iter().any(|d| d.id == *id) {
+            return Ok(false);
+        }
+        let mut changed = false;
+        let next: Vec<Device> = s
+            .list
+            .iter()
+            .cloned()
+            .map(|mut d| {
+                if d.id == *id {
+                    d.name = clean.clone();
+                    changed = true;
+                }
+                d
+            })
+            .collect();
+        if !changed && s.unread.is_none() {
+            return Ok(false);
+        }
+        let removing = s.removing.clone();
+        let gone = s.gone.clone();
+        self.save(&mut s, next, removing, gone).map(|()| true)
+    }
+
     /// Forgets a device: it is refused from now on, and it is gone from the copy too. Ok(false) when it was not
     /// in the list. Its token at the hub, if it has one, is not this list's to say anything about: see `expel`.
     pub fn remove(&self, id: &DeviceId) -> io::Result<bool> {
@@ -469,6 +501,26 @@ mod tests {
         let b = device("b", Kind::Phone);
         p.add(b.clone()).unwrap();
         assert_eq!(ids(&Paired::load(&path)), [b.id]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn renaming_a_device_persists_without_changing_its_other_fields() {
+        let d = scratch("paired-rename");
+        let path = d.join("paired.json");
+        let phone = device("Old Phone", Kind::Phone);
+        let other = device("Other", Kind::Computer);
+        let p = Paired::load(&path);
+        p.add(phone.clone()).unwrap();
+        assert!(p.rename(&phone.id, "  Pocket Phone  ").unwrap());
+        assert!(!p.rename(&other.id, "Nope").unwrap());
+        assert!(p.rename(&phone.id, "   ").is_err());
+        let reloaded = Paired::load(&path);
+        let got = reloaded.get(&phone.id).expect("phone stays listed");
+        assert_eq!(got.name, "Pocket Phone");
+        assert_eq!(got.kind, Kind::Phone);
+        assert_eq!(got.via, phone.via);
+        assert_eq!(got.paired, phone.paired);
         let _ = fs::remove_dir_all(&d);
     }
 

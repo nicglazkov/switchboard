@@ -435,7 +435,7 @@ mod tests {
         };
         let first = once(&w, cx);
         assert_ne!(first.0, once(&w, cx).0, "nothing is waiting for an answer");
-        app.update(cx, |a, _| a.agy_start_out(first.clone()));
+        let _ = app.update(cx, |a, _| a.agy_start_out(first.clone()));
         let lost = Err(CoreError::Timeout);
         let said = app.update(cx, |a, _| a.agy_start_said(&first.0, &lost));
         assert_eq!(said.as_deref(), Some(talk::MAYBE_STARTED));

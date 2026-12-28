@@ -1,6 +1,7 @@
 """Rehearse two upgrades and restores inside disposable, offline Linux containers."""
 import argparse
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -64,6 +65,18 @@ def verify(home, kit):
         raise ValueError('The helper could not list chats.')
 
 
+def check_uninstall(home):
+    programs = ['.local/bin/switchboard' + suffix for suffix in ('', '-hub', '-node')]
+    programs += ['.local/share/switchboard/' + name for name in
+                 ('app', 'downloads', 'app.old', 'downloads.old', 'env', 'python', 'no-service')]
+    left = [name for name in programs if os.path.lexists(home / name)]
+    if left:
+        raise ValueError('Still installed: ' + ', '.join(left))
+    marker = home / '.config/switchboard/rehearsal.txt'
+    if marker.read_text(encoding='utf-8') != 'before':
+        raise ValueError('Uninstall changed a personal file.')
+
+
 def inside():
     home = Path('/tmp/home')
     if not Path('/.dockerenv').exists() or Path.home() != home or Path.cwd() != home.parent or home.exists():
@@ -121,6 +134,10 @@ def inside():
                     raise ValueError('Background work stopped during ' + action)
         finally:
             worker.terminate()
+    # Check the candidate, not the version we just rolled back to.
+    install(new)
+    run(ctl, 'uninstall', '--yes')
+    check_uninstall(home)
 
 
 def main():

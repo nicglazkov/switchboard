@@ -1,13 +1,15 @@
 """Short lived voice turns. Speech stays on the device. Never log inputs or exceptions."""
+import copy
 import hashlib
 import re
 import secrets
 import threading
 import time
+import unicodedata
 
 
 def key(s):
-    return ' '.join(s.casefold().replace('-', ' ').replace('_', ' ').split())
+    return ' '.join(unicodedata.normalize('NFC', s.casefold()).replace('-', ' ').replace('_', ' ').split())
 
 
 def plain(s):
@@ -54,8 +56,10 @@ class Voice:
     def keep(self, owner, data, say, seconds=45, **extra):
         token = secrets.token_urlsafe(24)
         with self.lock:
+            if owner[3]:
+                self.tickets = {k: v for k, v in self.tickets.items() if v[0] != owner}
             if len(self.tickets) >= 512:
-                return reply('Voice is busy. Try again shortly.')
+                return reply('Voice is busy. Try again shortly.', keep=True)
             self.tickets[token] = (owner, self.clock() + seconds, data)
         return reply(say, ticket=token, **extra)
 
@@ -63,29 +67,56 @@ class Voice:
         try:
             return self.turn(body, origin, peer, ua)
         except Exception:
-            return reply('I could not confirm what happened. Check the chat before trying again.')
+            return reply('I could not confirm what happened. Check the chat before trying again.', keep=True)
 
     def turn(self, body, origin, peer, ua):
-        owner = (origin, peer, body['session'])
+        board_mode = body.get('op') == 'board'
+        owner = (origin, peer, body['session'], board_mode)
         if not isinstance(owner[2], str) or not re.fullmatch('[A-Za-z0-9_-]{16,80}', owner[2]):
             return reply('Open voice again.')
         text = body.get('text', '').strip()
-        if len(text) > 4000 or not text.isprintable():
-            return reply('Try a shorter message.')
+        if len(text) > (LONGEST if board_mode else 4000) or not text.isprintable():
+            return reply('Try a shorter message.', keep=True)
         word = text.lower().rstrip('?.!')
+        if board_mode and len(text) <= 500:
+            polite = re.sub(r'^please +', '', word)
+            if self.command(polite):
+                word = polite
+                text = re.sub(r'^please +', '', text, flags=re.I)
         # Lowercasing can expand one character into two. Capture message offsets
         # in the original text so no leading character gets dropped.
         token = body.get('ticket')
+        if board_mode and word in ('stop talking', 'end voice', 'go back', 'back to the board'):
+            with self.lock:
+                self.tickets = {k: v for k, v in self.tickets.items() if v[0] != owner}
+            return reply('Back on the board.', end=word in ('stop talking', 'end voice'))
         with self.lock:
             self.tickets = {k: v for k, v in self.tickets.items() if v[1] > self.clock() and (token or v[0] != owner)}
             item = self.tickets.get(token)
             if token and (not item or item[0] != owner):
-                return reply('That request expired or was already used.')
-            if token and (not item[2].get('watch') or word in ('cancel', 'no', 'stop')):
+                return reply('That request expired or was already used.', keep=board_mode)
+            if token and (not item[2].get('watch') or (board_mode and word) or word in ('cancel', 'no', 'stop')):
                 del self.tickets[token]
-        if word in ('cancel', 'no', 'stop'):
+        if board_mode and token and item[2].get('watch') and word in ('cancel that', 'stop working'):
+            return reply('Check the chat to stop work that already started.', keep=True)
+        if word in ('cancel', 'no', 'stop') or (board_mode and token and word in ('cancel that', 'stop working')):
             return reply('Cancelled.')
         if token and item[2].get('watch'):
+            if board_mode and word:
+                if self.command(word):
+                    return self.turn(dict(body, ticket=None, heard=False, text=text), origin, peer, ua)
+                data = item[2]
+                if data.get('job'):
+                    job = self.app.job('server', data['job'])
+                    if job.get('state') != 'done' or job.get('maybe_sent') or job.get('machine') != data['machine']:
+                        return reply('Still waiting for the chat. Your words are saved.', keep=True)
+                    data = dict(data, sid=job.get('sid') or data['sid'])
+                rows = [c for c in self.chats() if (c['machine'], c['sid']) == (data['machine'], data['sid'])]
+                if len(rows) != 1 or text.startswith(('/', '!')) or word in ('yes', 'allow once', 'deny'):
+                    return reply('Check the chat before sending.', keep=True)
+                c = rows[0]
+                label = self.label(c)
+                return self.confirm(owner, dict(name=label, label=label, text=text, chat=self.identity(c)), 'Send this reply')
             result = self.watch(owner, token, item[2])
             if not result.get('watch'):
                 with self.lock:
@@ -93,11 +124,40 @@ class Voice:
             return result
         if token:
             action = item[2]
+            if board_mode and 'ask' in action and body.get('tap_only'):
+                return reply('Tap to answer in the chat.')
+            if board_mode and 'choose' in action:
+                if body.get('heard') is not True or word in ('yes', 'allow once', 'deny'):
+                    return reply('Nothing sent. Check your saved words.', keep=True)
+                name = re.sub(r'^(?:the |on )', '', word)
+                candidates = [c for c in self.chats() if self.identity(c) in action['choose']]
+                selected = [c for c in candidates if key(name) in (key(c['machine']), key(c['computer']),
+                                                                   key(self.label(c)), key(c['title']))]
+                if len(selected) != 1:
+                    return reply('I still can’t tell which chat. Check your saved words.', keep=True)
+                c = selected[0]
+                label = self.label(c)
+                wake = c.get('status') not in ('busy', 'idle')
+                return self.confirm(owner, dict(name=label, label=label, chat=self.identity(c), text=action['text'],
+                                                wake=wake), 'Wake and send' if wake else 'Send this request')
+            if board_mode and self.command(word):
+                if not action.get('follow') and (action.get('text') or action.get('opening') or action.get('answer')):
+                    return reply('I saved both requests. Check them before sending.', keep=True)
+                return self.turn(dict(body, ticket=None, heard=False, text=text), origin, peer, ua)
             if body.get('heard') is not True:
-                return reply('Nothing sent. Listen to the question first.')
+                return reply('Nothing sent. Listen to the question first.', keep=board_mode)
             if action.pop('follow', False):
                 if not word or word == 'yes':
                     return reply('Nothing sent.')
+                if board_mode:
+                    if word in ('allow', 'allow once', 'deny') or text.startswith(('/', '!')):
+                        return reply('Open the chat to do that.')
+                    if re.search(r'\b(?:in|for|on) (?:the )?(?:project|chat) ', word):
+                        return self.turn(dict(body, ticket=None, heard=False, text=text), origin, peer, ua)
+                    action['text'] = text
+                    if action.get('wake'):
+                        return self.confirm(owner, action, 'Wake and send')
+                    return self.apply(owner, action, origin, peer, ua)
                 if re.match(r'(tell|ask|message|send to|which chats|who needs|read the question|start work|go check) ', word):
                     return self.turn(dict(session=owner[2], text=text), origin, peer, ua)
                 return self.confirm(owner, dict(action, text=text), 'Send this reply')
@@ -111,59 +171,166 @@ class Voice:
                     return self.confirm(owner, action, 'Choose ' + option['label'])
                 return self.confirm(owner, action, 'Allow once' if word == 'allow once' else 'Deny')
             if word != 'yes':
-                return reply('Nothing sent. Say the request again.')
+                return reply('Nothing sent. Check your saved words.', keep=board_mode)
             return self.apply(owner, action, origin, peer, ua)
 
         board = self.app.fleet.snapshot()['machines']
         chats = self.chats(board)
+        if board_mode:
+            if word in ('yes', 'allow once', 'deny', 'one', 'two', 'three', 'four', 'go ahead'):
+                return reply('Nothing pending. What would you like to do?')
+            if re.fullmatch(r"(?:what|who)(?: is|['’]s) working|which chats are (?:working|busy)", word):
+                busy = [self.label(c) for c in chats if c.get('status') == 'busy']
+                return reply(self.summary(busy, 'Working') if busy else 'I see no working chats.')
+
         if re.fullmatch(r'(?:which|what) chats? (?:need|needs|are waiting for) me|what needs (?:me|my attention)|who needs me', word):
             needed = [self.label(c) for c in chats if c.get('activity') in ('held', 'needs')
                       or (not c.get('activity') and (c.get('asks') or c.get('status') == 'waiting'))]
             partial = not board or any(not m.get('online') or m.get('sessions') is None for m in board)
             if not needed:
                 return reply("I couldn't check every computer. Check the board." if partial else 'No chats need you right now.')
+            if board_mode:
+                return reply(self.summary(needed, 'Needs you') + (" Some computers are offline." if partial else ''), listen=True)
             more = f' And {len(needed) - 5} more.' if len(needed) > 5 else ''
             if partial:
                 more += " I couldn't check every computer."
             return reply('Needs you. ' + '. '.join(needed[:5]) + '.' + more, listen=True)
-        m = re.fullmatch(r'(?:please )?(?:go )?(?:check|look)(?: on| at)? (?:the )?(?:ci|c i|build|tests) (?:for|in|on) (.+)', word)
+        # A long explanation is a request, even if it starts with a command word.
+        short = not board_mode or len(text) <= 500
+        m = short and re.fullmatch(r'(?:please )?(?:go )?(?:check|look)(?: on| at)? (?:the )?(?:ci|c i|build|tests) (?:for|in|on) (.+)', word)
         if m:
             return self.project(owner, m[1], text)
         m = re.fullmatch(r'(?:start work|start a chat|start) (?:in|for|on) (.+?) (?:to|and) (.+)', text, re.I)
         if m:
             return self.project(owner, m[1], m[2])
-        question = re.fullmatch(r'(?:read(?: out)? (?:the )?(?:question|request) (?:in|from|for)|what is) (.+?)(?: asking)?', word)
-        send = re.fullmatch(r'(?:tell|ask|message|send to) (.+?) (?:to|that|saying) (.+)', text, re.I)
-        if not question and not send:
+        answer = short and board_mode and re.fullmatch(r'answer (.+?) with (.+)', word)
+        question = answer or short and re.fullmatch(r'(?:read(?: out| me)? (?:the )?(?:question|request) (?:in|from|for)|what is) (.+?)(?: asking)?', word)
+        if board_mode and word.startswith('what is ') and not word.endswith(' asking'):
+            question = None
+        send = re.fullmatch(r'(?:tell|ask|message|send to) (.{1,160}?) (?:to|that|saying) (.+)', text, re.I)
+        opening = short and board_mode and re.fullmatch(r'(?:open|talk to|switch to) (?:chat )?(.+)', word)
+        if board_mode and send and key(send[1]).split(' ')[0] in ('me', 'us'):
+            send = None
+        if board_mode and not question and not send and not opening:
+            # Preserve the original request, including politeness and punctuation.
+            destination = re.search(r'\b(?:in|for|on) (?:the )?(?:chat )?([^.!?]{1,100})$', word)
+            if destination:
+                title = destination[1].strip()
+                found = self.matches(chats, title)
+                if len(found) > 1:
+                    return self.choose_chat(owner, found, text)
+                if found:
+                    c = found[0]
+                    if c.get('asks') or c.get('status') == 'waiting':
+                        return reply('That chat has a question. Check your saved words.', keep=True)
+                    wake = c.get('status') not in ('busy', 'idle')
+                    return self.confirm(owner, dict(name=title, chat=self.identity(c), label=self.label(c),
+                                                    text=text, wake=wake), 'Wake and send' if wake else 'Send this request')
+                if self.projects(title):
+                    return self.project(owner, title, text)
+            named = re.fullmatch(r'(.+) (?:in|for|on) (?:the )?project (.{1,100})', text.rstrip('.?!'), re.I)
+            if named:
+                return self.project(owner, named[2], text)
+            if not word:
+                return reply('What would you like to work on?')
+            if word in ('open', 'switch to', 'talk to', 'tell', 'ask', 'message', 'send'):
+                return reply('Which chat did you mean?')
+            defaults = body.get('defaults') or {}
+            agents = {'claude': 'Claude Code', 'codex': 'Codex', 'antigravity': 'Antigravity',
+                      'opencode': 'OpenCode', 'copilot': 'GitHub Copilot'}
+            agent = defaults.get('agent') or 'claude'
+            if agent not in agents:
+                return reply('Choose an agent in New chat.', keep=True)
+            # Never replay trust, flags, tools, approvals or the old prompt.
+            options = {k: defaults[k] for k in ('agent', 'account', 'model')
+                       if isinstance(defaults.get(k), str) and defaults[k]}
+            if agent in ('antigravity', 'opencode', 'copilot'):
+                options.pop('account', None)
+            machine = defaults.get('machine')
+            folder = defaults.get('folder') or ''
+            if machine and machine != 'auto':
+                row = next((m for m in board if m['name'] == machine), None)
+                if not row or not row.get('online'):
+                    return reply('The last computer is unavailable. Choose one in New chat.', keep=True)
+                pick = dict(machine=machine, folder=folder, label=row.get('label') or machine)
+            else:
+                try:
+                    route = dict(rules_only=True)
+                    if defaults:
+                        route.update(folder=folder, agent=agent, account=options.get('account'))
+                    pick = self.app.feat.auto.route(text, **route)
+                except Exception:
+                    return reply('I couldn’t find an available computer. Check New chat.', keep=True)
+            if not pick.get('machine') or pick.get('create'):
+                return reply('Choose a computer and folder in New chat.', keep=True)
+            c = dict(machine=pick['machine'], folder=pick.get('folder') or '',
+                     computer=pick.get('label') or pick['machine'],
+                     title=(pick.get('folder') or 'the main folder').replace('/', ' slash '))
+            action = dict(new=c, text=text, label=self.label(c), options=options, route=route if not machine or machine == 'auto' else None)
+            return self.confirm(owner, action, 'Start a new chat with ' + agents[agent])
+        if not question and not send and not opening:
             return reply('Try “Which chats need me?” or “Tell Atlas to check the tests.”')
-        name = (question or send)[1]
+        name = (question or send or opening)[1]
         matches = self.matches(chats, name)
+        if send and board_mode:
+            # A title may itself include a command separator.
+            rest = text.split(' ', 1)[1]
+            if text.lower().startswith('send to '):
+                rest = rest[3:]
+            candidates = [rest[:m.start()] for m in re.finditer(r' (?:to|that|saying) ', rest[:170], re.I)]
+            if any(self.matches(chats, n) for n in candidates[1:]):
+                return reply('Which chat did you mean?', keep=True)
         if len(matches) != 1:
-            return self.clarify(matches)
+            if board_mode and send:
+                return self.choose_chat(owner, matches, send[2])
+            return self.clarify(matches, keep=not opening)
         c = matches[0]
         action = dict(name=name, chat=self.identity(c), label=self.label(c))
         if action['label'] == 'a chat with a private title':
-            return reply('Open that chat on screen.')
+            return reply('Open that chat on screen.', keep=board_mode)
+        if board_mode:
+            action['wake'] = c.get('status') not in ('busy', 'idle', 'waiting')
+            if opening:
+                return self.confirm(owner, dict(action, opening=True), 'Talk')
         if question:
             q = self.ask(c)
             allowed = harmless(q)
             if not q:
                 return reply('I found no single question to read. Check the chat.')
+            if board_mode and ('deny' not in allowed or body.get('tap_only')):
+                return reply('Tap to answer in the chat.')
             if not allowed:
-                return reply('Check the details and click to answer in ' + action['label'] + '.')
-            action['ask'] = q
+                return reply('Check the details and answer in ' + action['label'] + '.')
+            action['ask'] = copy.deepcopy(q)  # what was read out, whatever happens to the live one
             line = 'Read the project readme? Say allow once or deny.'
             if 'deny' not in allowed:
                 line = q['line'] + ' ' + ' '.join(f"Option {i+1}, {o['label']}." for i, o in enumerate(q['questions'][0]['options']))
+            if answer:
+                chosen = allowed.get(answer[2])
+                if not chosen:
+                    return reply('Check the question and tap to answer.')
+                action['answer'] = chosen
+                choice = answer[2]
+                if chosen['choice'] == 'answer':
+                    choice = q['questions'][0]['options'][chosen['answers'][0]['pick'][0]]['label']
+                ending = '?' if board_mode else ' with yes or no.'
+                return self.keep(owner, action, f"Read the project readme in {action['label']}? Confirm {choice}{ending}", confirm=True)
+            if board_mode:
+                line = f"Read the project readme in {action['label']}? Say allow once or deny."
+                return self.keep(owner, action, line)
             return self.keep(owner, action, action['label'] + '. ' + line)
         if c.get('status') == 'waiting' or c.get('asks'):
-            return reply('Answer the open question first.')
+            return reply('Answer the open question first.', keep=board_mode)
         action['text'] = send[2]
-        return self.confirm(owner, action, 'Send this message')
+        return self.confirm(owner, action, 'Wake and send' if action.get('wake') else 'Send this message')
+
+    @staticmethod
+    def command(word):
+        return re.match(r"^(?:open|talk to|switch to|tell|ask|answer|message|send|start|read (?:out |me )?(?:the )?(?:question|request)|what needs|who needs|which chats|what chats|what is (?:working|.+ asking)|who is working|what['’]s working|(?:please )?(?:go )?(?:check|look)(?: on| at)? (?:the )?(?:ci|c i|build|tests) (?:for|in|on))\b", word)
 
     @staticmethod
     def matches(chats, name):
-        return [c for c in chats if key(name) in (key(c['title']), key(c['title'] + ' on ' + c['machine']),
+        return [c for c in chats if key(name) and key(name) in (key(c['title']), key(c['title'] + ' on ' + c['machine']),
                                                   key(c['title'] + ' on ' + c['computer']))]
 
     def chats(self, board=None):
@@ -185,12 +352,27 @@ class Voice:
         computer = c['computer'] if plain(c['computer']) else c['machine']
         return c['title'] + ' on ' + computer if plain(c['title']) and plain(computer) else 'a chat with a private title'
 
-    def clarify(self, rows):
+    @staticmethod
+    def summary(labels, lead):
+        more = f' and {len(labels)-2} more' if len(labels) > 2 else ''
+        return lead + ', ' + ', '.join(labels[:2]) + more + '.'
+
+    def choose_chat(self, owner, matches, text):
+        if not matches:
+            return self.keep(owner, dict(choose={self.identity(c) for c in self.chats()}, text=text),
+                             'I could not find that name. Which chat should get your request?', confirm=True)
+        labels = [self.label(c) for c in matches]
+        if len(set(map(key, labels))) != len(labels) or not all(plain(label) for label in labels):
+            return self.clarify(matches)
+        return self.keep(owner, dict(choose={self.identity(c) for c in matches}, text=text),
+                         'Which one, ' + ' or '.join(labels[:2]) + '?', confirm=True)
+
+    def clarify(self, rows, keep=True):
         if not rows:
-            return reply('I could not find that name. Nothing sent.')
+            return reply('I could not find that name. Which chat did you mean?', keep=keep)
         if len({key(self.label(c)) for c in rows}) != len(rows):
-            return reply('More than one has that name on the same computer. Choose it on screen.')
-        return reply('Which one? ' + '. '.join(self.label(c) for c in rows[:4]) + '. Repeat the request with the computer name.', listen=True)
+            return reply('More than one has that name on the same computer. Choose it on screen.', keep=True)
+        return reply('Which one, ' + ' or '.join(self.label(c) for c in rows[:2]) + '? Include the computer name.', listen=True, keep=keep)
 
     def projects(self, name):
         rows = [dict(title=p['name'], machine=c['machine'], computer=c.get('label') or c['machine'],
@@ -203,25 +385,48 @@ class Voice:
         if len(rows) != 1:
             return self.clarify(rows)
         c = rows[0]
-        return self.confirm(owner, dict(project=c, name=name, label=self.label(c), text=text), 'Start a new chat')
+        return self.confirm(owner, dict(project=c, name=name, label=self.label(c), text=text), 'Start a new chat with Claude Code')
 
     def confirm(self, owner, action, what):
         if not plain(action['label']) or action['label'] == 'a chat with a private title' or action.get('text', '').lstrip().startswith(('/', '!')):
-            return reply('Open the chat to do that.')
-        return self.keep(owner, action, f"{what} in {action['label']}? Say yes or no.", confirm=True)
+            return reply('Open the chat to do that.', keep=owner[3])
+        if len(action.get('text', '')) > LONG:
+            what += ' with the full request attached'
+        # Both board clients filter immediate repetitions of the speaker's last words.
+        ending = '?' if owner[3] else '? Say yes or no.'
+        if what == 'Talk':
+            return self.keep(owner, action, f"Talk to {action['label']}{ending}", confirm=True)
+        return self.keep(owner, action, f"{what} in {action['label']}{ending}", confirm=True)
 
     def ask(self, c):
-        asks = self.app.get('/api/asks/{machine}/{sid}'.format(**c))['asks']
+        result = self.app.get('/api/asks/{machine}/{sid}'.format(**c))
+        if result.get('can') is False or result.get('says') is not None:
+            return {}
+        asks = result['asks']
         return asks[0] if len(asks) == 1 else {}
 
     def apply(self, owner, a, origin, peer, ua):
-        stale = reply('That changed. Nothing sent.')
+        stale = reply('That changed. Nothing sent.', keep=owner[3])
         sid = None
-        if 'project' in a:
+        if 'new' in a:
+            c = a['new']
+            if a['route']:
+                pick = self.app.feat.auto.route(a['text'], **a['route'])
+            else:
+                rows = self.app.fleet.snapshot()['machines']
+                row = next((m for m in rows if m['name'] == c['machine'] and m.get('online')), None)
+                if not row:
+                    return stale
+                pick = dict(machine=row['name'], label=row.get('label'), folder=c['folder'])
+            if (pick.get('machine'), pick.get('folder') or '', pick.get('label') or pick.get('machine')) != (
+                    c['machine'], c['folder'], c['computer']) or pick.get('create'):
+                return stale
+            result = self.app.post('/api/new', dict(machine=c['machine'], folder=c['folder'], prompt=board_text(self.app, c['machine'], a['text']), **a['options']), ua, peer=peer)
+        elif 'project' in a:
             c = a['project']
             if self.projects(a['name']) != [c] or self.projects(a['label']) != [c]:
                 return stale
-            result = self.app.post('/api/new', dict(machine=c['machine'], folder=c['folder'], prompt=a['text']), ua, peer=peer)
+            result = self.app.post('/api/new', dict(machine=c['machine'], folder=c['folder'], prompt=board_text(self.app, c['machine'], a['text'])), ua, peer=peer)
         else:
             chats = self.chats()
             matches = self.matches(chats, a['name'])
@@ -232,6 +437,10 @@ class Voice:
                 return stale
             sid = c['sid']
             target = dict(machine=c['machine'], sid=sid)
+            if owner[3] and 'answer' not in a and (c.get('held') or c.get('activity') == 'held'):
+                return reply('This chat is on hold. Check the chat first.', keep=True)
+            if a.pop('opening', False):
+                return self.keep(owner, dict(a, follow=True), 'Talking to '+a['label']+'.', 3600, follow=True, focus=target)
             if 'answer' in a:
                 if self.ask(c) != a['ask']:
                     return stale
@@ -239,30 +448,44 @@ class Voice:
             else:
                 if c.get('asks') or c.get('status') == 'waiting':
                     return stale
-                result = self.app.message(dict(target, text=a['text'], when='idle', id=secrets.token_hex(12), voice=True), origin, peer)
+                if owner[3] and not a.get('wake') and c.get('status') not in ('idle', 'busy'):
+                    return self.confirm(owner, dict(a, wake=True), 'Wake and send')
+                message = dict(target, text=a['text'], when='idle', id=secrets.token_hex(12), voice=True)
+                if owner[3]:
+                    message['wake'] = bool(a.get('wake'))
+                    if 'voice_turn' in ((getattr(self.app.fleet, 'state', {}).get(c['machine']) or {}).get('features') or []):
+                        lease = hashlib.sha256(owner[2].encode()).hexdigest()[:32]
+                        prepared = mode(self.app, dict(target, id=lease, op='next', text=a['text'], message_id=message['id']), ValueError)
+                        message['text'] = prepared['send']
+                    else:
+                        message['text'] = board_text(self.app, c['machine'], a['text'])
+                result = self.app.message(message, origin, peer)
         if not result.get('ok') or result.get('already'):
-            return reply('Check the chat. I could not confirm delivery.')
+            return reply('Check the chat. I could not confirm delivery.', keep=True)
         data = dict(watch=True, job=result.get('job'), machine=c['machine'], sid=sid, label=a['label'], last=c.get('last_ts'),
                     answered=a.get('ask', {}).get('id'))
-        return self.keep(owner, data, 'Sent. I’ll check for a reply.', 900, watch=True)
+        return self.keep(owner, data, 'I’ll check for a reply.', 3600 if owner[3] else 900, watch=True)
 
     def watch(self, owner, token, data):
         if data['job']:
             job = self.app.job('server', data['job'])
             if job.get('machine') != data['machine']:
-                return reply('The computer changed. Check the chat.')
+                return reply('The computer changed. Check the chat.', keep=owner[3])
             if job.get('maybe_sent'):
-                return reply('The request may have arrived. Check the chat before trying again.')
+                return reply('The request may have arrived. Check the chat before trying again.', keep=owner[3])
             if job['state'] == 'error':
-                return reply('The request failed. Check the chat.')
+                return reply('The request failed. Check the chat.', keep=owner[3])
             if job['state'] != 'done':
                 return reply('', watch=True, ticket=token)
-            data = dict(data, sid=job.get('sid') or data['sid'])
+            # The job may expire long before a long-running chat finishes.
+            data.update(sid=job.get('sid') or data['sid'], job=None)
         for c in self.chats():
             if (c['machine'], c['sid']) != (data['machine'], data['sid']):
                 continue
             if (c.get('status') == 'waiting' or c.get('asks')) and (
                     not data['answered'] or self.ask(c).get('id') != data['answered']):
+                if owner[3]:
+                    return reply(data['label'] + ' needs you.', focus=dict(machine=c['machine'], sid=c['sid']))
                 return reply(data['label'] + ' needs you.', listen=True)
             if (c.get('status') in ('idle', 'done', 'stopped') and not c.get('turn_open')
                     and c.get('last_ts') and c['last_ts'] != data['last']):
@@ -275,18 +498,31 @@ class Voice:
                     return reply(data['label'] + ' reported an error. Check the chat.')
                 if rows and rows[-1].get('k') == 'text':
                     text = rows[-1]['text']
-                    line = data['label'] + ' replied. ' + (text if plain(text) else 'The answer is in the chat.')
+                    brief = plain(text) and (not owner[3] or not re.search(r'[.?!]\s+\S', text))
+                    line = data['label'] + ' replied. ' + (text if brief else 'The answer is in the chat.')
                     label = self.label(c)
+                    if owner[3] and (not plain(label) or len(self.matches(self.chats(), label)) != 1):
+                        return reply(line, focus=dict(machine=c['machine'], sid=c['sid']))
                     if plain(label) and len(self.matches(self.chats(), label)) == 1:
                         action = dict(follow=True, chat=self.identity(c), name=label, label=label)
-                        return self.keep(owner, action, line + ' What should I say back?')
+                        return self.keep(owner, action, line if owner[3] else line + ' What should I say back?', 3600 if owner[3] else 45, follow=owner[3],
+                                         **({'focus': dict(machine=c['machine'], sid=c['sid'])} if owner[3] else {}))
                     return reply(line)
+                if owner[3] and rows and rows[-1].get('k') not in ('user', 'tool'):
+                    return reply(data['label'] + ' finished. Check the chat.')
             break
         return reply('', watch=True, ticket=token)
 
 
 LONG = 19_000       # a message is at most 20,000 characters, so a longer one goes as a file
 LONGEST = 400_000   # hours of talking
+
+
+def board_text(app, machine, text):
+    if len(text) <= LONG:
+        return text
+    path = app.upload({'machine': [machine], 'name': ['spoken-message.txt']}, text.encode())['path']
+    return f'Read my full spoken request in {path} before answering.'
 
 
 def mode(app, body, HttpError):
@@ -334,3 +570,63 @@ def mode(app, body, HttpError):
     else:
         prepared = prepare()
     return dict(ok=True, hidden=prepared['hidden'], **({'send': prompt(prepared['path'])} if op == 'next' else {}))
+
+
+class VoicePlan:
+    """One in-memory slot per personal Switchboard home. Audio never enters this protocol."""
+    def __init__(self, app, error, clock=time.monotonic):
+        self.app, self.error, self.clock = app, error, clock
+        self.lock = threading.Lock()
+        self.owner = self.secret = None
+        self.trial = False
+        self.until = 0
+
+    def post(self, body, origin):
+        self.app._by_person(origin)
+        if origin != 'iPhone':
+            raise self.error(403, 'Open Talk in the iPhone app.')
+        name = self.app._machine(body)
+        sid, session, op = (body.get(k) for k in ('sid', 'session', 'op'))
+        if not isinstance(sid, str) or not sid or not isinstance(session, str) or not re.fullmatch('[a-f0-9]{32}', session):
+            raise self.error(400, 'Open Talk again.')
+        owner = name, sid, session
+        req = dict(verb='voice_plan', op=op)
+        if op == 'start':
+            offer = body.get('sdp')
+            if body.get('confirmed') is not True or type(body.get('trial', False)) is not bool:
+                raise self.error(403, 'Choose ChatGPT voice first.')
+            if not isinstance(offer, str) or not offer.startswith('v=0') or len(offer) > 65536:
+                raise self.error(400, 'Invalid voice offer.')
+            self.app._session(name, sid)
+            req['sdp'] = offer
+        elif op == 'poll' and type(body.get('after')) is int and body['after'] >= 0:
+            req['after'] = body['after']
+        elif op == 'say' and isinstance(body.get('text'), str) and body['text'].strip():
+            req['text'] = body['text']
+        elif op not in ('renew', 'end'):
+            raise self.error(400, 'Unknown voice request.')
+        with self.lock:
+            now = self.clock()
+            if now >= self.until:
+                self.owner = self.secret = None
+            if op == 'start':
+                if self.owner:
+                    raise self.error(409, 'ChatGPT voice is already open.')
+                self.trial = body.get('trial', False)
+                self.owner, self.secret = owner, secrets.token_hex(32)
+                self.until = now + 60
+            elif self.owner != owner:
+                raise self.error(409, 'ChatGPT voice ended.')
+            if op == 'renew' and self.trial:
+                raise self.error(409, 'The trial cannot be extended.')
+            req['secret'] = self.secret
+            try:
+                reply = self.app._call(name, req, timeout=28 if op == 'start' else 9)
+            except Exception:
+                # A lost answer can mean it started. Reserve the slot until End or expiry.
+                raise self.error(502, 'ChatGPT voice is unavailable.') from None
+            if op == 'end':
+                self.owner = self.secret = None
+            elif op == 'renew':
+                self.until = now + 60
+            return {k: reply[k] for k in ('ok', 'events', 'sdp') if k in reply}

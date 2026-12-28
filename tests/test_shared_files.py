@@ -120,6 +120,40 @@ class HelperSyncFilesTest(unittest.TestCase):
         self.assertIn('symbolic link', str(ctx2.exception))
         self.assertFalse((outside_dir / 'note.md').exists())
 
+    def test_changed_backup_never_replaces_current_instructions(self):
+        p = self.home / '.claude/CLAUDE.md'
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b'before')
+        fid = 'claude:CLAUDE.md'
+        w = self.sb.rpc_sync_file_write(dict(id=fid, text='after',
+            expected_sha256=self.sb.hashlib.sha256(b'before').hexdigest()), 1000)
+        backup = self.sb._sync_backup_dir() / (w['backup_id'] + '.bak')
+        backup.write_bytes(b'replaced')
+        with self.assertRaises(self.sb.RpcError):
+            self.sb.rpc_sync_file_undo(dict(id=fid, backup_id=w['backup_id']), 1001)
+        self.assertEqual(p.read_bytes(), b'after')
+        self.assertTrue(backup.exists())
+
+    def test_undo_restores_crlf_original_over_max_and_rejects_corrupt_meta(self):
+        p = self.home / '.claude/CLAUDE.md'
+        p.parent.mkdir(parents=True, exist_ok=True)
+        # Original file with CRLF lines slightly larger than SYNC_FILE_MAX when raw bytes are counted
+        original = (b'a\r\n' * (self.sb.SYNC_FILE_MAX // 3 + 100))
+        self.assertGreater(len(original), self.sb.SYNC_FILE_MAX)
+        p.write_bytes(original)
+        fid = 'claude:CLAUDE.md'
+        norm_sha = self.sb.hashlib.sha256(original.decode('utf-8').replace('\r\n', '\n').encode('utf-8')).hexdigest()
+        w = self.sb.rpc_sync_file_write({'id': fid, 'text': 'short', 'expected_sha256': norm_sha}, 1000)
+        self.assertEqual(p.read_bytes(), b'short')
+        self.sb.rpc_sync_file_undo({'id': fid, 'backup_id': w['backup_id']}, 1001)
+        self.assertEqual(p.read_bytes(), original)
+
+        # Corrupt JSON backup metadata raises RpcError instead of raw ValueError
+        bad_id = 'bk-1000-0123456789'
+        (self.sb._sync_backup_dir() / f'{bad_id}.json').write_text('{not-json', encoding='utf-8')
+        with self.assertRaises(self.sb.RpcError):
+            self.sb.rpc_sync_file_undo({'id': fid, 'backup_id': bad_id}, 1002)
+
     def test_write_saves_backup_and_undo_restores_exact_bytes(self):
         (self.home / '.claude').mkdir(parents=True)
         p = self.home / '.claude' / 'CLAUDE.md'
@@ -322,6 +356,29 @@ class ServerSharedFilesTest(unittest.TestCase):
         self.assertEqual(target.read_text(), 'Second\n' + extra)
         with self.assertRaises(server.HttpError):
             self.app.post('/api/shared_files/diff', {'source': 'laptop', 'id': 'claude:CLAUDE.md'}, ua='SwitchboardDesktop/1.0')
+        self.app.post('/api/shared_files/undo', {'id': 'claude:CLAUDE.md'}, ua='SwitchboardDesktop/1.0')
+        self.assertEqual(target.read_text(), 'First\n' + extra)
+
+    def test_many_blank_lines_preserve_exact_shared_boundary(self):
+        shared = 'shared café\r\n'
+        extra = '\r\n' * 4096 + syncfiles.LOCAL_MARK + 'local'
+        previous = syncfiles._sha256(shared)
+        self.assertEqual(syncfiles._local_tail(shared + extra, previous), extra)
+        self.assertEqual(syncfiles._local_tail('edited' + extra, previous), '')
+
+    def test_local_section_after_blank_line_is_preserved(self):
+        source, target = [self.homes[n] / '.claude' / 'CLAUDE.md' for n in ('studio', 'laptop')]
+        for path in (source, target):
+            path.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text('First\n')
+        self._apply_preview()
+        extra = '\n<!-- switchboard:local -->\nLocal instructions\n'
+        target.write_text('First\n' + extra)
+        source.write_text('Second\n')
+        diff = self.app.post('/api/shared_files/diff', {'id': 'claude:CLAUDE.md', 'source': 'studio'}, ua='SwitchboardDesktop/1.0')
+        self.assertFalse(diff['diffs'][0]['changed_since_share'])
+        self.assertEqual(self._apply_preview(diff)['written'], ['laptop'])
+        self.assertEqual(target.read_text(), 'Second\n' + extra)
         self.app.post('/api/shared_files/undo', {'id': 'claude:CLAUDE.md'}, ua='SwitchboardDesktop/1.0')
         self.assertEqual(target.read_text(), 'First\n' + extra)
 

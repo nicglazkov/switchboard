@@ -168,7 +168,8 @@ CLIENT_CONTRACTS = {
         ],
         'fields': [
             'machines', 'sessions', 'sid', 'folder', 'status', 'online', 'label',
-            'shared_files', 'path_shown', 'can_undo', 'project', 'agent_label',
+            'files', 'path_shown', 'can_undo', 'project', 'agent_label',
+            'keep_awake', 'awake_state',
         ],
     },
     'swift': {
@@ -195,6 +196,7 @@ CLIENT_CONTRACTS = {
 CLIENT_FIELD_TYPES = {
     'machines': 'list',
     'sessions': 'list',
+    'files': 'list',
     'sid': 'str',
     'folder': 'str',
     'status': 'str',
@@ -204,27 +206,44 @@ CLIENT_FIELD_TYPES = {
     'can_undo': 'bool',
     'project': 'str',
     'agent_label': 'str',
+    'keep_awake': 'bool',
+    'awake_state': 'dict',
 }
 
 
 def _typed_field_re(lang, field, kind):
     f = re.escape(field)
     if lang == 'rust':
-        ty = {'list': r'(?:Option<\s*)?Vec<', 'str': r'(?:Option<\s*)?String\b', 'bool': r'(?:Option<\s*)?bool\b'}[kind]
+        ty = {
+            'list': r'(?:Option<\s*)?Vec<',
+            'str': r'(?:Option<\s*)?String\b',
+            'bool': r'(?:Option<\s*)?bool\b',
+            'dict': r'(?:Option<\s*)?(?:Api[A-Z]\w*|serde_json::Value|BTreeMap<|HashMap<)',
+        }[kind]
         return re.compile(r'\bpub\s+' + f + r'\s*:\s*' + ty)
     if lang == 'swift':
-        ty = {'list': r'\[[^\]]+\]\??', 'str': r'String\??', 'bool': r'Bool\??'}[kind]
+        ty = {
+            'list': r'\[[^\]]+\]\??',
+            'str': r'String\??',
+            'bool': r'Bool\??',
+            'dict': r'(?:[A-Z]\w*|\[String:\s*[^\]]+\])\??',
+        }[kind]
         return re.compile(r'\b(?:var|let)\s+' + f + r'\s*:\s*' + ty)
     if lang == 'kotlin':
-        ty = {'list': r'List<', 'str': r'String\??', 'bool': r'Boolean\??'}[kind]
+        ty = {
+            'list': r'List<',
+            'str': r'String\??',
+            'bool': r'Boolean\??',
+            'dict': r'(?:Map<|[A-Z]\w*\??)',
+        }[kind]
         return re.compile(r'\b(?:val|var)\s+' + f + r'\s*:\s*' + ty)
     return re.compile(r'\b' + f + r'\b')
 
 
 def check_client_types(contracts=None, root=None, skipped=None):
     """Verify every present client wire layer (Rust, Swift, Kotlin) declares the shared contract fields with matching
-    types. In a public checkout where optional client trees (such as ios/ or android-native/) are absent, those
-    clients are recorded in `skipped` with a reason while all present clients are still checked."""
+    types. Every contract field must declare an expected type in CLIENT_FIELD_TYPES (never silently falling back to
+    an untyped name search)."""
     base = Path(root) if root is not None else ROOT
     specs = CLIENT_CONTRACTS if contracts is None else contracts
     errors = []
@@ -243,11 +262,10 @@ def check_client_types(contracts=None, root=None, skipped=None):
             combined += '\n' + p.read_text(encoding='utf-8')
         for field in spec['fields']:
             kind = CLIENT_FIELD_TYPES.get(field)
-            if kind:
-                if not _typed_field_re(lang, field, kind).search(combined):
-                    errors.append(f'{lang}: expected typed field {field!r} ({kind}) in {spec["files"]}')
-            elif not re.search(r'\b' + re.escape(field) + r'\b', combined):
-                errors.append(f'{lang}: expected field {field!r} in {spec["files"]}')
+            if not kind:
+                errors.append(f'{lang}: contract field {field!r} has no declared type in CLIENT_FIELD_TYPES')
+            elif not _typed_field_re(lang, field, kind).search(combined):
+                errors.append(f'{lang}: expected typed field {field!r} ({kind}) in {spec["files"]}')
     return errors
 
 

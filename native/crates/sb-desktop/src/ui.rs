@@ -300,7 +300,12 @@ fn tag_in(text: &str, bg: Hsla, ink: Hsla) -> Div {
 
 /// A card's live state on the right of its name: "working", "warm", "cold". A soft fill of the state's color.
 pub fn state_pill(t: &Theme, text: &str, c: Hsla) -> Div {
-    tag_in(text, c.alpha(if t.dark { 0.16 } else { 0.12 }), c).rounded(px(9.)).px(px(7.))
+    use sb_core::chat_states::{CHIP_FONT, CHIP_INSET, CHIP_RADIUS, CHIP_VERTICAL};
+    tag_in(text, c.alpha(if t.dark { 0.16 } else { 0.12 }), c)
+        .rounded(px(CHIP_RADIUS))
+        .text_size(px(CHIP_FONT))
+        .h(px(CHIP_FONT + 2.0 * CHIP_VERTICAL + 1.0))
+        .px(px(CHIP_INSET))
 }
 
 /// A name's tag by its kind: UltraCode in the accent, "for Studio" (a dispatched chat doing another machine's work) in

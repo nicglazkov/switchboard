@@ -42,3 +42,45 @@ impl Audio {
         }
     }
 }
+
+impl Audio {
+    pub fn cue(&mut self, data: &'static [u8]) {
+        unsafe {
+            let class = SBVoiceClass();
+            let bytes = data.as_ptr() as *const std::ffi::c_void;
+            let _: () = msg_send![class, cue: bytes length: data.len()];
+        }
+    }
+
+    pub fn duck(&mut self, on: bool) {
+        unsafe {
+            let class = SBVoiceClass();
+            if on {
+                let _: () = msg_send![class, duck];
+            } else {
+                let _: () = msg_send![class, restore];
+            }
+        }
+    }
+
+    pub fn mute(&mut self) {
+        unsafe {
+            let class = SBVoiceClass();
+            let _: () = msg_send![class, mute];
+        }
+    }
+
+    pub fn hush(&mut self) {
+        unsafe {
+            let class = SBVoiceClass();
+            let _: () = msg_send![class, hush];
+        }
+    }
+
+    pub fn seal(&mut self) {
+        unsafe {
+            let class = SBVoiceClass();
+            let _: () = msg_send![class, seal];
+        }
+    }
+}
