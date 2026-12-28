@@ -230,7 +230,7 @@ CUR="" DIE_MSG="" STEP_N=0 STEP_TOTAL=0 T0=0 LOG_MARK=0
 # update leaves the server that was working, not the new files with nothing running.
 # SWAPPED: 0 nothing to go back to, 1 the new server hasn't answered, 2 it has, and what was kept is being removed.
 SWAPPED=0 STOPPED=0 WAS_UP=0 PUT_BACK=0 SAID_BACK=0 PY_NEW=0 WENT_OFF="" BY_HAND_WAS=0 UNIT_BACK=0 IN_PLACE=0 RESTART=0 FINISHED=0
-UNDO_DONE=0 UNDO_DID=0 UNDO_LEFT=""
+UNDO_DONE=0 UNDO_DID=0 UNDO_LEFT="" DL_SWAP="" FIRST_PORTS="" PORTS_UNDONE=1
 # What named the ports before this install moved them (ports_aside), and what the environment said of them.
 PORTS_OLD="$SHARE/run/ports-was"
 ENV_PORT="${SWITCHBOARD_PORT:-}" ENV_DL_PORT="${SWITCHBOARD_DOWNLOADS_PORT:-}" ENV_HUB_PORT="${SWITCHBOARD_HUB_PORT:-}"
@@ -325,6 +325,7 @@ put_back_all() {
     [ "$UNIT_BACK" = 0 ] || [ "$MODE" != systemd ] || { systemctl --user daemon-reload; systemctl --user enable switchboard-hub; }
     # The Python the old server ran with goes back too. With none kept, the new one stays: the services name it.
     folder_back "$SHARE/python"
+    [ ! -e "$SHARE/python.old" ] && [ ! -e "$BIN/switchboard-hub.old" ] && [ ! -e "$HUB_UNIT.old" ] || return 0
     for f in $WENT_OFF; do  # (the service files --no-service took away: see services_off)
       [ -f "$SVC_DIR/$f" ] || mv -f "$SVC_OFF/$f" "$SVC_DIR/$f"  # (it may not have got to that one)
       [ "$OSN" = mac ] || { systemctl --user daemon-reload; systemctl --user enable "${f%.service}"; }
@@ -332,7 +333,9 @@ put_back_all() {
     ports_back  # (after the service files are back in their places, with the Python that is back)
     if [ "$BY_HAND_WAS" = 1 ]; then : >"$BY_HAND"; else rm -f "$BY_HAND"; fi
     # Last, because app.old says that this isn't finished: a run killed before it is put right by selfupdate.py.
+    [ ! -e "$PORTS_OLD" ] || return 0
     folder_back "$APP"
+    [ ! -e "$APP.old" ] || return 0
   } >/dev/null 2>&1 || true
   BACK_DOWN=""
   # (--standby and --no-start start nothing new, but a server that was running runs again; check each part #565)
@@ -386,7 +389,7 @@ undo_first_install() {
     "$BIN/switchboard" stop >/dev/null 2>&1 || true
   fi
   for f in $SVC_FILES; do
-    rm -f "$SVC_DIR/$f.new" 2>/dev/null || true
+    case " $SVC_STAGE_WAS " in *" $f "*) ;; *) rm -f "$SVC_DIR/$f.new" 2>/dev/null || true ;; esac
     case " ${SVC_WAS:-} " in *" $f "*) continue ;; esac
     [ -e "$SVC_DIR/$f" ] || [ -L "$SVC_DIR/$f" ] || continue
     UNDO_DID=1
@@ -406,8 +409,11 @@ undo_first_install() {
     UNDO_DID=1
     "$BIN/switchboard-node" uninstall >/dev/null 2>&1 || true
   fi
-  for f in "$SHARE/app.new" "$SHARE/python.new" "$BIN/switchboard.new" "$BIN/switchboard-hub.new" "$SHARE/env.new" \
-           "$SHARE/downloads/node.new" "$SHARE/downloads/python.new" "$SHARE/downloads/python.tmp"; do
+  # Even without an old app there can be saved origins, download links and a local node.
+  if [ -n "$FIRST_PORTS" ] && ! ports_py save "$FIRST_PORTS"; then
+    PORTS_UNDONE=0
+  fi
+  for f in "${UNDO_STAGING[@]}"; do
     undo_rm "$f"
   done
   undo_rm "$APP"
@@ -422,7 +428,7 @@ undo_first_install() {
   [ "${RUN_WAS:-1}" = 1 ] || undo_rm "$SHARE/run"
   [ "${ENV_WAS:-1}" = 1 ] || undo_rm "$SHARE/env"
   [ "${BY_HAND_WAS:-1}" = 1 ] || undo_rm "$BY_HAND"
-  [ "${PORTS_JSON_WAS:-1}" = 1 ] || undo_rm "$CFG/ports.json"
+  [ -z "$FIRST_PORTS" ] || [ "$PORTS_UNDONE" = 0 ] || [ "${PORTS_JSON_WAS:-1}" = 1 ] || undo_rm "$PORTS_PATH"
   [ "${BIN_HUB_WAS:-1}" = 1 ] || undo_rm "$BIN/switchboard-hub"
   if [ "$CTL_ASIDE" = 1 ] && { [ -e "$BIN/switchboard-before" ] || [ -L "$BIN/switchboard-before" ]; }; then
     UNDO_DID=1
@@ -439,7 +445,7 @@ undo_first_install() {
   if [ "$OSN" = mac ] && [ "${LA_LOGS_WAS:-1}" = 0 ]; then
     undo_rm "$HOME/Library/Logs/Switchboard"
   fi
-  [ "$UNDO_DID" = 0 ] || clean_apple_pycache >/dev/null 2>&1 || true
+  [ "$UNDO_DID" = 0 ] || [ "${CACHE_WAS:-1}" = 1 ] || clean_apple_pycache >/dev/null 2>&1 || true
   if [ "${LOGS_WAS:-1}" = 0 ] && [ "$FANCY" = 0 ]; then
     rm -rf "$SHARE/logs" 2>/dev/null || true
   fi
@@ -480,6 +486,9 @@ now_here() {
     fi
   elif [ "$PUT_BACK" = 2 ]; then printf '%s' "$NOT_BACK_NOTE"
   elif [ "$UNDO_DONE" = 1 ]; then
+    if [ "$PORTS_UNDONE" = 0 ]; then
+      printf 'Could not restore the saved addresses. Check %s before installing again. ' "$(tilde "$PORTS_PATH")"
+    fi
     if [ -n "$UNDO_LEFT" ]; then
       local list; list=$(printf '%s' "$UNDO_LEFT" | tr '\n' ',' | sed 's/,/, /g')
       if [ -x "$BIN/switchboard" ] && is_our_ctl "$BIN/switchboard"; then
@@ -487,7 +496,7 @@ now_here() {
       else
         printf 'Some files could not be removed: %s. Remove them yourself (for example with rm -rf).' "$list"
       fi
-    elif [ "$UNDO_DID" = 1 ]; then
+    elif [ "$UNDO_DID" = 1 ] && [ "$PORTS_UNDONE" = 1 ]; then
       printf 'What this install put in place was removed.'
     fi
   elif [ "$IN_PLACE" = 0 ]; then :
@@ -527,6 +536,9 @@ run_step() {  # $1 = plain title, $2 = title on a terminal, $3 = what the spinne
 on_exit() {  # $1 = the exit code
   local rc=$1 note=""
   set +e  # (printing may fail)
+  if [ -n "${DL_SWAP:-}" ] && [ ! -e "$DL_SWAP" ] && [ -d "$DL_SWAP.old" ]; then
+    mv "$DL_SWAP.old" "$DL_SWAP"
+  fi
   if [ "$FINISHED" = 0 ]; then
     if [ "$UNINSTALL" = 0 ] && [ "${HERE_BEFORE:-1}" = 0 ] && { [ "$rc" = 129 ] || [ "$rc" = 130 ] || [ "$rc" = 143 ]; }; then
       to_the_end undo_first_install
@@ -634,6 +646,8 @@ one_at_a_time() {
   ( put_back_all ) || true
   SWAPPED=0
   STOPPED=0 UNIT_BACK=0
+  [ ! -e "$PORTS_OLD" ] || die "Could not restore the previous ports. Check storage and run the installer again."
+  [ ! -e "$APP.old" ] || die "$NOT_BACK_NOTE"
 }
 
 VERSION=""
@@ -694,14 +708,15 @@ HERE_BEFORE=1
 BIN_WAS=0; [ -d "$BIN" ] && BIN_WAS=1
 BIN_SB_WAS=0; { [ -e "$BIN/switchboard" ] || [ -L "$BIN/switchboard" ]; } && BIN_SB_WAS=1
 BIN_HUB_WAS=0; { [ -e "$BIN/switchboard-hub" ] || [ -L "$BIN/switchboard-hub" ]; } && BIN_HUB_WAS=1
-PY_WAS=0; [ -e "$SHARE/python" ] && PY_WAS=1
-ENV_WAS=0; [ -e "$SHARE/env" ] && ENV_WAS=1
-DL_WAS=0; [ -e "$SHARE/downloads" ] && DL_WAS=1
-RUN_WAS=0; [ -e "$SHARE/run" ] && RUN_WAS=1
-LOGS_WAS=0; [ -e "$SHARE/logs" ] && LOGS_WAS=1
-LA_LOGS_WAS=0; [ -e "$HOME/Library/Logs/Switchboard" ] && LA_LOGS_WAS=1
+PY_WAS=0; { [ -e "$SHARE/python" ] || [ -L "$SHARE/python" ]; } && PY_WAS=1
+ENV_WAS=0; { [ -e "$SHARE/env" ] || [ -L "$SHARE/env" ]; } && ENV_WAS=1
+DL_WAS=0; { [ -e "$SHARE/downloads" ] || [ -L "$SHARE/downloads" ]; } && DL_WAS=1
+RUN_WAS=0; { [ -e "$SHARE/run" ] || [ -L "$SHARE/run" ]; } && RUN_WAS=1
+LOGS_WAS=0; { [ -e "$SHARE/logs" ] || [ -L "$SHARE/logs" ]; } && LOGS_WAS=1
+LA_LOGS_WAS=0; { [ -e "$HOME/Library/Logs/Switchboard" ] || [ -L "$HOME/Library/Logs/Switchboard" ]; } && LA_LOGS_WAS=1
 CFG_WAS=0; [ -d "$CFG" ] && CFG_WAS=1
-PORTS_JSON_WAS=0; [ -e "$CFG/ports.json" ] && PORTS_JSON_WAS=1
+PORTS_PATH="${SWITCHBOARD_CONFIG_DIR:-$CFG}/ports.json"
+PORTS_JSON_WAS=0; { [ -e "$PORTS_PATH" ] || [ -L "$PORTS_PATH" ]; } && PORTS_JSON_WAS=1
 # Only a first self-link can enable keys automatically. Keep existing choices.
 NEW_KEYS=0
 if [ "$KEYS" = 0 ] && [ -z "${SWITCHBOARD_CONFIG_DIR:-}${SWITCHBOARD_NODE_CONFIG:-}" ] &&
@@ -709,21 +724,39 @@ if [ "$KEYS" = 0 ] && [ -z "${SWITCHBOARD_CONFIG_DIR:-}${SWITCHBOARD_NODE_CONFIG
    [ ! -e "$CFG/server.json.bak" ] && [ ! -e "$CFG/node.json" ] && [ ! -e "$CFG/device.key" ]; then
   NEW_KEYS=1
 fi
-NODE_WAS=0; [ -e "${SWITCHBOARD_NODE_CONFIG:-$CFG/node.json}" ] && NODE_WAS=1
-SVC_WAS=""
+CACHE_WAS=0; { [ -e "$HOME/Library/Caches/com.apple.python" ] || [ -L "$HOME/Library/Caches/com.apple.python" ]; } && CACHE_WAS=1
+NODE_WAS=0
+for _f in "${SWITCHBOARD_NODE_CONFIG:-$CFG/node.json}" "$BIN/switchboard-node"; do
+  if [ -e "$_f" ] || [ -L "$_f" ]; then NODE_WAS=1; fi
+done
+SVC_WAS="" SVC_STAGE_WAS=""
 for _f in $SVC_FILES; do
+  if [ -e "$SVC_DIR/$_f.new" ] || [ -L "$SVC_DIR/$_f.new" ]; then SVC_STAGE_WAS="$SVC_STAGE_WAS $_f"; fi
   if [ -e "$SVC_DIR/$_f" ] || [ -L "$SVC_DIR/$_f" ]; then SVC_WAS="$SVC_WAS $_f"; fi
 done
 
 if [ "$UNINSTALL" = 0 ]; then
+  if [ -L "$SHARE/env.new" ] || [ "$SHARE/env.new" -ef "$SHARE/env" ] ||
+     { [ -e "$SHARE/env.new" ] && [ ! -f "$SHARE/env.new" ]; }; then
+    die "Move $(tilde "$SHARE/env.new") somewhere safe before installing."
+  fi
   if [ ! -e "$APP" ] && [ ! -L "$APP" ] && [ ! -d "$SHARE/app.old" ]; then
     # Outside our private tree these names may belong to another program.
     for _f in "$BIN/switchboard.new" "$BIN/switchboard-hub.new" "$BIN/switchboard-hub.old"; do
       if [ -e "$_f" ] || [ -L "$_f" ]; then die "Move $(tilde "$_f") somewhere safe before installing."; fi
     done
+    UNDO_STAGING=("$BIN/switchboard.new" "$BIN/switchboard-hub.new")
+    for _f in "$SHARE/app.new" "$SHARE/python.new" "$SHARE/env.new" "$DL.new" "$SHARE/downloads/python.new" "$SHARE/downloads/python.tmp"; do
+      if [ ! -e "$_f" ] && [ ! -L "$_f" ]; then UNDO_STAGING+=("$_f"); fi
+    done
     HERE_BEFORE=0
   fi
   one_at_a_time
+  for live in "$DL" "$SHARE/downloads/python"; do
+    if [ ! -e "$live" ] && [ ! -L "$live" ] && [ -d "$live.old" ]; then
+      mv "$live.old" "$live" || die "Could not restore $(tilde "$live")."
+    fi
+  done
 fi
 
 if [ "$FANCY" = 1 ]; then
@@ -1076,9 +1109,10 @@ ports_devices() {
   fi
 }
 ports_keep() {
-  [ "$PORTS" != "$PORTS_FILE" ] || return 0
+  [ "$PORTS" != "$PORTS_FILE" ] || grep -q '"moving_from"' "${SWITCHBOARD_CONFIG_DIR:-$CFG}/ports.json" 2>/dev/null || return 0
   ports_aside || die "could not write in $(tilde "$SHARE/run")."
-  ports_py save "$PORTS" || die "could not write $(tilde "$CFG/ports.json")."
+  [ "$HERE_BEFORE" = 1 ] || FIRST_PORTS="$PORTS_FILE"
+  ports_py save "$PORTS" || die "could not write $(tilde "$PORTS_PATH")."
   # A hub that was told where to listen (hub_listen) stays at that address, on the new port.
   if grep -q '^export SWITCHBOARD_HUB_LISTEN=' "$SHARE/env" 2>/dev/null; then
     sed "s/^\(export SWITCHBOARD_HUB_LISTEN=.*\):[0-9]*/\1:$HUB_PORT/" "$SHARE/env" > "$SHARE/env.new"
@@ -1086,8 +1120,15 @@ ports_keep() {
   fi
   say "Ports $(ports_words), for the server, the downloads and the hub"
   if [ "$HERE_BEFORE" = 1 ] && [ "$PORTS" != "$PORTS_WAS" ]; then
-    say "The ports changed. Phones, apps and computers that use this computer's address have to be connected again, at the new one."
-    warn "The ports changed: connect again what uses this computer's address"
+    say "The ports changed."
+    if [ "$PORT" != "${PORTS_WAS%%,*}" ]; then
+      say "If you entered an address in the app, open Settings, Server. Keep the same home address and change the port to $PORT."
+      warn "In Settings, Server, change the port on saved home addresses to $PORT"
+    fi
+    if [ "$HUB_PORT" != "${PORTS_WAS##*,}" ]; then
+      say "For computers linked by address, open Add a computer and use a new code and command for hub port $HUB_PORT."
+      warn "Use Add a computer to link computers by address again on hub port $HUB_PORT"
+    fi
   fi
 }
 
@@ -1230,6 +1271,16 @@ else
 fi
 
 # ---------------------------------------------------------------- the server
+# Read the existing settings completely before replacing the file.
+save_env() {
+  if [ -e "$SHARE/env" ] || [ -L "$SHARE/env" ]; then
+    { grep -v "^export $1=" "$SHARE/env" || [ "$?" = 1 ]; } > "$SHARE/env.new" || die "could not copy $(tilde "$SHARE/env")."
+  else
+    : > "$SHARE/env.new"
+  fi
+  printf 'export %s=%s\n' "$1" "$2" >> "$SHARE/env.new"
+  mv -f "$SHARE/env.new" "$SHARE/env"
+}
 s_server() {
   mkdir -p "$SHARE" "$BIN" "$CFG"
   NEW="$SHARE/app.new"
@@ -1282,8 +1333,7 @@ s_server() {
   install -m 755 "$HERE/switchboard" "$BIN/switchboard.new"
   mv -f "$BIN/switchboard.new" "$BIN/switchboard"
   # (other settings somebody put in this file stay)
-  { grep -v '^export SWITCHBOARD_TZ=' "$SHARE/env" 2>/dev/null || true; printf 'export SWITCHBOARD_TZ=%s\n' "$TZNAME"; } > "$SHARE/env.new"
-  mv -f "$SHARE/env.new" "$SHARE/env"
+  save_env SWITCHBOARD_TZ "$TZNAME"
   say "Server in $APP"
   detail "$(tilde "$APP")"
 }
@@ -1322,6 +1372,20 @@ s_hub() {
   fi
 }
 
+publish_downloads() {
+  local live="$1"
+  DL_SWAP="$live"
+  if [ -d "$live" ]; then
+    rm -rf "$live.old"
+    mv "$live" "$live.old"
+  fi
+  if ! mv "$live.new" "$live"; then
+    [ ! -d "$live.old" ] || mv "$live.old" "$live"
+    die "could not replace $(tilde "$live")."
+  fi
+  DL_SWAP=""
+  rm -rf "$live.old"
+}
 s_downloads() {
   # A killed copy can leave partial binaries or the last kit's checksum list.
   rm -rf "${DL:?}.new"
@@ -1354,15 +1418,14 @@ s_downloads() {
   pys=$(cd "$SHARE/downloads/python.new" && ls python-*.tar.gz 2>/dev/null | tr '\n' ' ' || true)
   # (a kit with none leaves what an earlier install put there: it is the Python this server still runs with)
   if [ -n "$pys" ]; then
-    rm -rf "$SHARE/downloads/python"
     ( cd "$SHARE/downloads/python.new" && chmod 644 ./python-*.tar.gz && if command -v sha256sum >/dev/null; then sha256sum python-*.tar.gz > SHA256SUMS; else shasum -a 256 python-*.tar.gz > SHA256SUMS; fi )
-    mv "$SHARE/downloads/python.new" "$SHARE/downloads/python"
+    publish_downloads "$SHARE/downloads/python"
     say "  ready: Python for $(printf '%s' "$pys" | sed 's/python-//g; s/\.tar\.gz//g; s/ $//; s/ /, /g')"
   else
     rm -rf "$SHARE/downloads/python.new"
   fi
   ( cd "$DL.new" && if command -v sha256sum >/dev/null; then sha256sum -- * > SHA256SUMS; else shasum -a 256 -- * > SHA256SUMS; fi )
-  rm -rf "$DL.old"; [ -d "$DL" ] && mv "$DL" "$DL.old"; mv "$DL.new" "$DL"; rm -rf "$DL.old"
+  publish_downloads "$DL"
   for f in install-agent.sh install-agent.ps1; do [ -f "$HERE/$f" ] && install -m 644 "$HERE/$f" "$SHARE/downloads/$f"; done
   local ready="" missing=""
   for f in switchboard-node-mac switchboard-node-linux switchboard-node.exe; do
@@ -1441,8 +1504,7 @@ services_off() {  # $1 = where the hub listened
   [ "$OSN" = mac ] || systemctl --user daemon-reload >/dev/null 2>&1 || true
   # The switchboard command reads env where the services had this in their own files.
   if [ "$1" != "0.0.0.0:$HUB_PORT" ] || grep -q '^export SWITCHBOARD_HUB_LISTEN=' "$SHARE/env" 2>/dev/null; then
-    { grep -v '^export SWITCHBOARD_HUB_LISTEN=' "$SHARE/env" 2>/dev/null || true; printf 'export SWITCHBOARD_HUB_LISTEN=%s\n' "$1"; } > "$SHARE/env.new"
-    mv -f "$SHARE/env.new" "$SHARE/env"
+    save_env SWITCHBOARD_HUB_LISTEN "$1"
   fi
   say "Switchboard no longer starts with this computer."
 }

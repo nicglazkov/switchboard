@@ -86,12 +86,14 @@ pub fn path(settings_dir: &Path) -> PathBuf {
 /// The saved record. A file that is there but unreadable still counts as made, so choices are never applied twice.
 pub fn read(settings_dir: &Path) -> Option<Record> {
     let p = path(settings_dir);
-    let bytes = std::fs::read(&p).ok()?;
-    Some(serde_json::from_slice(&bytes).unwrap_or(Record {
-        choices: Choices::default(),
-        version: String::new(),
-        at: 0,
-    }))
+    let unknown = Record { choices: Choices::default(), version: String::new(), at: 0 };
+    match p.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Ok(m) if m.is_file() => {
+            Some(std::fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(unknown))
+        }
+        _ => Some(unknown),
+    }
 }
 
 /// What to do with the user's choices on this install.
@@ -200,6 +202,14 @@ mod tests {
         c.toggle(Choice::DesktopShortcut);
         assert!(c.get(Choice::DesktopShortcut));
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_record_does_not_reapply_choices() {
+        let d = dir("unreadable");
+        std::fs::create_dir_all(path(&d)).unwrap();
+        assert!(matches!(decide(read(&d), Choices::default()), Decision::Keep(_)));
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

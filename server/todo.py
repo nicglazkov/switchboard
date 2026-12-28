@@ -129,11 +129,18 @@ class Todo:
         items = [i for _, i in pairs if i['state'] == 'open' or now - (i.get('ended') or i['at']) < DAY]
         return [self._view(i) for i in sorted(items, key=lambda i: (i['state'] != 'open', not i.get('blocks'), i['at'] if i['state'] == 'open' else -(i.get('ended') or 0)))]
 
+    def _has_lists(self):
+        # A busy file at startup should not require opening a checklist to recover.
+        if not self.mem.loaded:
+            with self.lock:
+                self.mem.open()
+        return bool(self.lists)
+
     # ---- the board
     def surface(self, machines):
         """An item the chat can't go on without is its Needs you card once it stopped. A chat that already asks keeps its one
         card, which then says which item it is about. A permission stays what it is."""
-        if not self.lists:
+        if not self._has_lists():
             return
         heads, now = self.where(machines), self.app.clock()
         with self.lock:
@@ -161,7 +168,7 @@ class Todo:
 
     def mark(self, machines):
         """`todo` on each row that has items, and what its sub-chats need as `subs.todo`. After SubChats.mark."""
-        if not self.lists:
+        if not self._has_lists():
             return
         heads, rows = self.where(machines), {}
         with self.lock:
@@ -214,6 +221,7 @@ class Todo:
                 if link and heads.get(up, up) == key:
                     under.append((m['name'], s, k))
         with self.lock:
+            self.mem.need()
             pairs = self._of(key, heads)
             subs = [{'machine': n, 'sid': s['sid'], 'title': s.get('title'), 'items': [i for i in self._shown(self._of(k, heads)) if i['state'] == 'open']}
                     for n, s, k in under]
@@ -224,6 +232,7 @@ class Todo:
         snap, out = self.app.fleet.snapshot()['machines'], []
         heads = self.where(snap)
         with self.lock:
+            self.mem.need()
             for m in snap if self.lists else ():
                 for s in m.get('sessions') or []:
                     pairs = self._of(ck(m['name'], s.get('sid')), heads)
@@ -544,18 +553,21 @@ class Todo:
 
     def tick(self):
         """After each poll: what a computer didn't take, or delivered without the server hearing of it."""
-        if not self.lists and not self.clear_pending:
+        if not self._has_lists() and not self.clear_pending:
             return
         now, heads = self.app.clock(), self.where()
         with self.lock:
-            lost = False
-            for k, v in self.lists.items():
+            finished = {}
+            for v in self.lists.values():
                 for i in v['items']:
-                    if i.get('job') and (self.app.jobs.get(i['job']) or {}).get('state') in (None, 'done', 'error') and now - (i.get('job_at') or 0) > PUSH_AGAIN:
-                        i.pop('job')  # its message ended and nobody said so (a restart): told once more at worst
-                        lost = True
-            if lost:
-                self._save()
+                    jid = i.get('job')
+                    if jid and now - (i.get('job_at') or 0) > PUSH_AGAIN:
+                        job = self.app.jobs.get(jid)
+                        if job and job.get('state') in ('done', 'error'):
+                            finished[jid] = dict(job)
+        for jid, job in finished.items():
+            self.job_done(jid, job)
+        with self.lock:
             due = {heads.get(k, k) for k, v in self.lists.items() if any(i.get('key') and not i.get('job') for i in v['items'])}
             due.update(self.clear_pending)
             ready = []
@@ -573,7 +585,7 @@ class Todo:
         sid = req.get('sid')
         if plan.get('said') and isinstance(sid, str) and req.get('verb') == 'say':
             self._remember_turn(ck(name, sid), self.app.clock())  # (Antigravity and OpenCode have no hook that says it)
-        if not self.lists or not plan.get('said') or not isinstance(sid, str) or not isinstance(req.get(field), str):
+        if not plan.get('said') or not isinstance(sid, str) or not isinstance(req.get(field), str) or not self._has_lists():
             return req
         if req[field].lstrip().startswith('/'):
             return req  # a command would take it for its own words
@@ -590,10 +602,13 @@ class Todo:
                 keys.add(m['key'])
             if not keys:
                 return req
-            for _, i in self._of(key, heads):
-                if i.get('key') in keys:
-                    i.update(job=jid, job_at=self.app.clock())
-            self._save()
+            try:
+                with self.mem.change(self._held):
+                    for _, i in self._of(key, heads):
+                        if i.get('key') in keys:
+                            i.update(job=jid, job_at=self.app.clock())
+            except OSError as exc:
+                raise self.HttpError(503, "Couldn't save checklist delivery. Nothing was sent.") from exc
         self.push(key, now=True)  # first: its helper would add them to this message once more
         return dict(req, **{field: text})
 
@@ -603,7 +618,9 @@ class Todo:
         return f"From the user, on this chat's checklist in Switchboard{over}:\n" + '\n'.join(lines)
 
     def job_done(self, jid, job):
-        """That message arrived, or it didn't: then the next one takes it along."""
+        """Only a definite failure releases the checklist for another message."""
+        if job.get('state') != 'done' and (job.get('maybe_sent') or job.get('unclear')):
+            return
         with self.lock:
             hit = False
             for k, v in self.lists.items():
@@ -626,6 +643,7 @@ class Todo:
         heads = self.where()
         name, sid = heads.get(key, key).split('/', 1)
         with self.lock:
+            self.mem.need()
             marks = self._marks(ck(name, sid), heads)
         if not marks:
             return {'ok': True, 'state': 'none'}

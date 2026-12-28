@@ -219,6 +219,123 @@ class ProjectNotesTest(unittest.TestCase):
             self.app.post(route, body, ua='SwitchboardDesktop/1')
         self.assertEqual(path.read_text(), 'Original')
 
+    def note_file(self, machine, text):
+        folder = self.homes[machine] / '.codex/memories/switchboard'
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / 'note.md'
+        path.write_text(text)
+        return path
+
+    def test_choose_opposing_edits_only_after_reviewing_both(self):
+        local = self.note_file('studio', 'Here')
+        remote = self.note_file('laptop', 'There')
+        query = dict(machine=['studio'], folder=['switchboard'], compare=['1'])
+        read = lambda: self.app.get('/api/project_notes', query)
+        post = lambda body: self.app.post('/api/shared_files/note', body, ua='SwitchboardDesktop/1')
+        initial = read()
+        row, = initial['notes']
+        other, = row['conflicts']
+        self.assertEqual((row['text'], other['text'], other['saved']), ('There', 'Here', False))
+        choice = dict(machine='studio', folder='switchboard', revision=initial['revision'],
+                      action='choose', note_id=other['note_id'], other_id=row['note_id'])
+        local.write_text('Another edit')
+        with self.assertRaises(server.HttpError) as err:
+            post(choice)
+        self.assertEqual(err.exception.code, 409)
+        self.assertEqual(read()['revision'], initial['revision'])
+        local.write_text('Here')
+        with mock.patch.object(self.app.feat.syncfiles.mem, 'save', side_effect=OSError()):
+            with self.assertRaises(OSError):
+                self.app.feat.syncfiles.review_note(choice, 'desktop')
+        self.assertEqual(read()['notes'][0]['conflicts'], [other])
+        post(choice)
+        winner, = read()['notes']
+        self.assertEqual((winner['scope'], winner['text']), ('project', 'Here'))
+        self.assertNotIn('conflicts', winner)
+        self.assertNotIn('There', (self.state / 'shared_files.json').read_text())
+        self.assertEqual(remote.read_text(), 'There')
+        remote.write_text('New edit')
+        changed = read()
+        row, = [r for r in changed['notes'] if r.get('conflicts')]
+        self.assertEqual((row['text'], row['conflicts'][0]['saved']), ('New edit', True))
+        post(dict(choice, revision=changed['revision'], note_id=row['note_id'], other_id=winner['note_id']))
+        self.assertEqual([(n['scope'], n['text']) for n in read()['notes']], [('project', 'New edit')])
+        self.assertEqual(local.read_text(), 'Here')
+        self.assertEqual(remote.read_text(), 'New edit')
+
+    def test_offline_duplicate_cannot_revive_removed_project_note(self):
+        self.note_file('laptop', 'Old')
+        duplicate = self.note_file('tower', 'Old')
+        self.down.add('tower')
+        self.app.fleet.poll()
+        query = dict(machine=['studio'], sid=[self.studio_sid], compare=['1'])
+        read = lambda: self.app.get('/api/project_notes', query)
+        first = read()
+        body = dict(machine='studio', sid=self.studio_sid, action='project', revision=first['revision'],
+                    note_id=first['notes'][0]['note_id'])
+        post = lambda body: self.app.post('/api/shared_files/note', body, ua='SwitchboardDesktop/1')
+        post(body)
+        post(dict(body, action='remove', revision=read()['revision']))
+        self.app.feat.syncfiles.mem.loaded = False
+        self.down.clear()
+        self.app.fleet.poll()
+        self.assertFalse(read()['notes'])
+        self.assertEqual(duplicate.read_text(), 'Old')
+        duplicate.write_text('Edited offline')
+        self.assertEqual([n['text'] for n in read()['notes']], ['Edited offline'])
+
+    def test_peer_conflict_cannot_be_decided_by_a_stale_or_unrelated_choice(self):
+        self.note_file('laptop', 'First')
+        self.note_file('tower', 'Second')
+        read = lambda: self.app.get('/api/project_notes', dict(machine=['studio'], sid=[self.studio_sid], compare=['1']))
+        current = read()
+        primary, = [n for n in current['notes'] if n.get('conflicts')]
+        alternative, = primary['conflicts']
+        body = dict(machine='studio', sid=self.studio_sid, action='choose', revision=current['revision'],
+                    note_id=primary['note_id'], other_id=alternative['note_id'])
+        post = lambda body: self.app.post('/api/shared_files/note', body, ua='SwitchboardDesktop/1')
+        with self.assertRaises(server.HttpError):
+            post(dict(body, other_id='0'*64))
+        post(body)
+        with self.assertRaises(server.HttpError):
+            post(dict(body, note_id=body['other_id'], other_id=body['note_id']))
+        self.assertEqual([n['text'] for n in read()['notes']], [primary['text']])
+
+    def test_choice_forgets_identical_saved_project_versions(self):
+        self.note_file('laptop', 'Old')
+        self.note_file('tower', 'Old')
+        self.note_file('studio', 'New')
+        query = dict(machine=['studio'], sid=[self.studio_sid], compare=['1'])
+        read = lambda: self.app.get('/api/project_notes', query)
+        post = lambda **kw: self.app.post('/api/shared_files/note', dict(
+            machine='studio', sid=self.studio_sid, **kw), ua='SwitchboardDesktop/1')
+        for row in read()['notes']:
+            post(action='project', revision=read()['revision'], note_id=row['note_id'])
+        current = read()
+        saved, = [n for n in current['notes'] if n.get('conflicts')]
+        other, = saved['conflicts']
+        self.assertEqual((saved['text'], other['text']), ('Old', 'New'))
+        post(action='choose', revision=current['revision'], note_id=other['note_id'], other_id=saved['note_id'])
+        self.app.feat.syncfiles.mem.loaded = False
+        self.assertEqual([n['text'] for n in read()['notes']], ['New'])
+
+    def test_bad_note_identity_cannot_create_a_choice(self):
+        query = dict(machine=['studio'], sid=[self.studio_sid], compare=['1'])
+        with mock.patch.object(self.app, '_call', return_value={'notes': [{'text': 'Unknown'}]}):
+            reply = self.app.get('/api/project_notes', query)
+            self.assertFalse(reply['notes'])
+            self.assertTrue(reply['offline'])
+        row = dict(name='note.md', agent='codex', text='Readable', mtime='unknown')
+        with mock.patch.object(self.app, '_call', return_value={'notes': [row]}):
+            reply = self.app.get('/api/project_notes', query)
+            self.assertTrue(reply['notes'])
+            self.assertIsNone(reply['notes'][0]['mtime'])
+
+    def test_missing_notes_list_is_not_a_confirmed_empty_list(self):
+        with mock.patch.object(self.app, '_call', return_value={'ok': True}):
+            reply = self.app.get('/api/project_notes', dict(machine=['studio'], sid=[self.studio_sid]))
+        self.assertEqual({x['machine'] for x in reply['offline']}, {'tower', 'laptop'})
+
     def test_memory_directory_link_cannot_export_unrelated_files(self):
         home = self.homes['laptop']
         folder = home / '.claude/projects/example-switchboard'

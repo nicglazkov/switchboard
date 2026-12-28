@@ -183,7 +183,9 @@ def hub():
     raw = _probe(HUB_URL + '/healthz')
     try:
         h = json.loads(raw) if raw else {}
-    except ValueError:
+    except (ValueError, RecursionError):
+        h = {}
+    if not isinstance(h, dict):
         h = {}
     return {'installed': installed, 'running': bool(h.get('ok')), 'version': h.get('version') or '',
             'open': h.get('open') or 0, 'linked': h.get('linked') or 0}

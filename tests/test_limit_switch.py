@@ -136,6 +136,19 @@ class LimitSwitchTest(unittest.TestCase):
         self.assertFalse(by_id['out']['available'])
         self.assertIn('Signed out', by_id['out']['why'])
 
+    def test_matching_ids_on_other_computers_do_not_exhaust_local_codex_or_claude(self):
+        self.app.fleet.limits = limit_switch_mod.fleet_mod.Fleet().limits
+        local = self.app.machines[0]['accounts']
+        for a in local:
+            a['limits'] = {'five_hour': 8, 'five_hour_reset': self.app.now + 600}
+        self.app.machines.append({'name': 'other', 'accounts': [
+            {'agent': 'codex', 'id': aid, 'limits': {'five_hour': 100, 'five_hour_reset': self.app.now + 600}}
+            for aid in ('codex-1', 'work')]})
+        candidates = {c['id']: c for c in self.ls.options('studio', self.app.sid)['candidates']}
+        for aid in ('codex-1', 'work'):
+            self.assertEqual(candidates[aid]['five_pct'], 8)
+            self.assertTrue(candidates[aid]['available'])
+
     def test_preview_returns_carries_lost_and_cost_without_starting(self):
         res = self.ls.post({
             'op': 'preview',

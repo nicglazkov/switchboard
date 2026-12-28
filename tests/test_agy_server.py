@@ -236,61 +236,95 @@ class AgyServerTest(unittest.TestCase):
         self.wait(app, app._acp_switch('desk', SID, 'gemini-4-neon', None, when='once')['job'])
         self.assertTrue(self.m.got('resume')[-1]['model_once'])
 
+    def hold_retry(self, app):
+        retry, waiting, release = threading.Event(), threading.Event(), threading.Event()
+
+        def pause(seconds):
+            if release.is_set():
+                return
+            # Only the first job exists until it asks to retry. Its successor
+            # must wait for its turn before the retry can proceed.
+            (waiting if retry.is_set() else retry).set()
+            if not release.wait(30):
+                raise AssertionError('Retry never released')
+        app.sleep = pause
+        self.addCleanup(release.set)
+        return retry, waiting, release
+
     def test_a_message_never_overtakes_a_change_of_the_model(self):
         app = self.pickable()
-        order, gate, real = [], threading.Event(), app._call
+        order, real = [], app._call
+        retry, waiting, gate = self.hold_retry(app)
         def call(name, req, timeout=40):
             if req['verb'] in ('say', 'resume'):
                 order.append(req['verb'])
                 if order == ['resume']:  # the first try doesn't get there, and the next one only after the message was given
                     raise server.HttpError(502, 'no route')
             return real(name, req, timeout)
-        app._call, app.sleep = call, lambda s: gate.wait(10) if order == ['resume'] else time.sleep(0.01)
+        app._call = call
         first = app.post('/api/relaunch', {'machine': 'desk', 'sid': SID, 'model': 'gemini-4-neon', 'effort': 'low'})['job']
-        for _ in range(500):
-            if order:
-                break
-            time.sleep(0.01)
+        self.assertTrue(retry.wait(10))
         second = self.send(app)
-        time.sleep(0.2)
+        self.assertTrue(waiting.wait(10))
         self.assertEqual(order, ['resume'])
         gate.set()
         self.assertEqual((self.wait(app, first)['state'], self.wait(app, second)['state'], order), ('done', 'done', ['resume', 'resume', 'say']))
 
     def test_two_messages_behind_a_change_keep_their_order(self):
         app = self.pickable()
-        order, gate, more, real = [], threading.Event(), threading.Event(), app._call
+        order, real = [], app._call
+        first, waiting = threading.Event(), threading.Event()
+        local = threading.local()
+        in_turn = app._in_turn
+        behind = {text: threading.Event() for text in ('one', 'two')}
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+
+        def observe(jid):
+            local.text = app.jobs[jid]['plan']['req'].get('text')
+            in_turn(jid)
+
+        def pause(seconds):
+            text = getattr(local, 'text', None)
+            if text in behind:
+                behind[text].set()
+                gate.wait(30)
+            if first.is_set() and text == 'two':
+                waiting.set()
+
         def call(name, req, timeout=40):
             if req['verb'] in ('say', 'resume'):
                 if req['verb'] == 'resume':
-                    gate.wait(10)
-                elif req['text'] == 'one':  # the first one is slow to get there
-                    more.wait(1)
+                    gate.wait(30)
+                elif req['text'] == 'one':
+                    first.set()
+                    if not waiting.wait(10):
+                        raise AssertionError('Second message never waited its turn')
                 order.append(req.get('text') or req['verb'])
             return real(name, req, timeout)
-        app._call = call
+        app._call, app._in_turn, app.sleep = call, observe, pause
         jobs = [app.post('/api/relaunch', {'machine': 'desk', 'sid': SID, 'model': 'gemini-4-neon'})['job']]
         jobs += [app.post('/api/message', {'machine': 'desk', 'sid': SID, 'text': t})['job'] for t in ('one', 'two')]
+        for blocked in behind.values():
+            self.assertTrue(blocked.wait(10))
         gate.set()
         self.assertEqual(([self.wait(app, j)['state'] for j in jobs], order), (['done'] * 3, ['resume', 'one', 'two']))
 
     def test_a_change_never_overtakes_a_message(self):
         app = self.pickable()
-        order, gate, real = [], threading.Event(), app._call
+        order, real = [], app._call
+        retry, waiting, gate = self.hold_retry(app)
         def call(name, req, timeout=40):
             if req['verb'] in ('say', 'resume'):
                 order.append(req['verb'])
                 if order == ['say']:
                     raise server.HttpError(502, 'no route')
             return real(name, req, timeout)
-        app._call, app.sleep = call, lambda s: gate.wait(10) if order == ['say'] else time.sleep(0.01)
+        app._call = call
         first = self.send(app)
-        for _ in range(500):
-            if order:
-                break
-            time.sleep(0.01)
+        self.assertTrue(retry.wait(10))
         second = app.post('/api/relaunch', {'machine': 'desk', 'sid': SID, 'model': 'gemini-4-neon'})['job']
-        time.sleep(0.2)
+        self.assertTrue(waiting.wait(10))
         gate.set()
         self.wait(app, first), self.wait(app, second)
         self.assertEqual(order, ['say', 'say', 'resume'])
@@ -298,20 +332,49 @@ class AgyServerTest(unittest.TestCase):
     def test_a_change_that_failed_takes_the_message_behind_it_along(self):
         app = self.pickable()
         gate, real = threading.Event(), app._call
+        waiting = threading.Event()
+        self.addCleanup(gate.set)
+        app.sleep = lambda _: (waiting.set(), gate.wait(30))
         def call(name, req, timeout=40):
             if req['verb'] == 'resume':
-                gate.wait(10)
+                gate.wait(30)
                 raise server.HttpError(409, 'no')
             return real(name, req, timeout)
         app._call = call
         first = app.post('/api/relaunch', {'machine': 'desk', 'sid': SID, 'model': 'gemini-4-neon'})['job']
         second = self.send(app)
+        self.assertTrue(waiting.wait(10))
         gate.set()
         self.assertEqual(self.wait(app, first)['state'], 'error')
         j = self.wait(app, second)
         self.assertEqual((j['state'], self.m.got('say')), ('error', []))
         self.assertIn("wasn't sent", j['error'])
         self.assertEqual(self.wait(app, self.send(app))['state'], 'done')  # sent again by the person, it goes
+
+    def test_a_message_that_gets_going_after_the_change_failed_is_not_sent_either(self):
+        app = self.pickable()
+        gate, late, real, turn = threading.Event(), threading.Event(), app._call, app._in_turn
+        self.addCleanup(gate.set)
+        self.addCleanup(late.set)
+        def call(name, req, timeout=40):
+            if req['verb'] == 'resume':
+                gate.wait(30)
+                raise server.HttpError(409, 'no')
+            return real(name, req, timeout)
+        def in_turn(jid):
+            if app.jobs[jid]['plan']['req']['verb'] == 'say':
+                late.wait(30)
+            return turn(jid)
+        app._call, app._in_turn = call, in_turn
+        first = app.post('/api/relaunch', {'machine': 'desk', 'sid': SID, 'model': 'gemini-4-neon'})['job']
+        second = self.send(app)
+        time.sleep(0.05)
+        gate.set()
+        self.assertEqual(self.wait(app, first)['state'], 'error')
+        late.set()
+        self.assertEqual((self.wait(app, second)['state'], self.m.got('say')), ('error', []))
+        time.sleep(0.05)
+        self.assertEqual(self.wait(app, self.send(app))['state'], 'done')
 
     def test_a_message_with_a_new_model_waits_for_an_open_question(self):
         app = self.pickable()

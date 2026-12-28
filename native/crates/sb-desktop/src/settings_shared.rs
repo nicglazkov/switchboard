@@ -50,6 +50,32 @@ fn selected(diff: &ApiSharedDiff, home: &str, local: &LocalCopies) -> ApiSharedD
     chosen
 }
 
+fn copy_status(c: &sb_core::shared_files::ApiSharedCopy, picked: bool) -> &'static str {
+    if !c.online {
+        "offline"
+    } else if !c.supported {
+        "update needed"
+    } else if c.refused.is_some() {
+        "refused"
+    } else if c.exists == Some(true) {
+        if picked { "source" } else { "present" }
+    } else if c.exists == Some(false) {
+        "not there"
+    } else {
+        "couldn't check"
+    }
+}
+
+#[test]
+fn an_unanswered_file_check_is_not_absence() {
+    use sb_core::shared_files::ApiSharedCopy;
+    let mut c = ApiSharedCopy { online: true, supported: true, error: Some("Timeout".into()), ..Default::default() };
+    assert_eq!(copy_status(&c, false), "couldn't check");
+    c.error = None;
+    c.exists = Some(false);
+    assert_eq!(copy_status(&c, false), "not there");
+}
+
 impl Pane {
     fn invalidate(&mut self) {
         self.ticket += 1;
@@ -331,17 +357,7 @@ impl SettingsView {
         for c in &f.copies {
             let picked = src.as_deref() == Some(c.machine.as_str());
             let can_pick = c.online && c.supported && c.exists == Some(true) && c.refused.is_none();
-            let tag = if !c.online {
-                "offline"
-            } else if !c.supported {
-                "update needed"
-            } else if c.refused.is_some() {
-                "refused"
-            } else if c.exists == Some(true) {
-                if picked { "source" } else { "present" }
-            } else {
-                "not there"
-            };
+            let tag = copy_status(c, picked);
             let id = f.id.clone();
             let m = c.machine.clone();
             let chip = div()

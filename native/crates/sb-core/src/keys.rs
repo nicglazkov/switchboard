@@ -801,7 +801,9 @@ pub fn read_answer(status: u16, raw: &[u8]) -> Result<Value, NodeError> {
     let v: Option<Value> = serde_json::from_slice(raw).ok().filter(Value::is_object);
     let refused = v.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool) == Some(false);
     if (200..300).contains(&status) && !refused {
-        return v.ok_or_else(|| NodeError::Bad("The node's answer couldn't be read.".into()));
+        return v
+            .filter(|v| v["ok"] == true)
+            .ok_or_else(|| NodeError::Bad("The node's answer couldn't be read.".into()));
     }
     // 404 with no JSON: something else holds the port, or a node from before this route.
     let Some(v) = v else {
@@ -1140,7 +1142,7 @@ pub struct ModeRefusal {
 /// (the caller says that in the usual way).
 pub fn read_mode_answer(status: u16, raw: &[u8]) -> Option<Result<bool, ModeRefusal>> {
     let v: Value = serde_json::from_slice(raw).ok().filter(Value::is_object)?;
-    if (200..300).contains(&status) && v.get("ok").and_then(Value::as_bool) != Some(false) {
+    if (200..300).contains(&status) && v["ok"] == true {
         return Some(Ok(v.get("restarting").and_then(Value::as_bool) == Some(true)));
     }
     if status != 409 {
@@ -1491,25 +1493,30 @@ pub fn read_input(typed: &str) -> Result<String, InputProblem> {
         return Err(InputProblem::Empty);
     }
     if typed.contains(':') {
-        let ok = typed.len() <= 1024
+        // Allow the longest escaped name and relay. The node checks each field.
+        let ok = typed.len() <= 2048
             && typed.starts_with(LINK_PREFIX)
             && typed.len() > LINK_PREFIX.len()
             && !typed.chars().any(|c| c.is_whitespace() || c.is_control());
         return if ok { Ok(typed.to_string()) } else { Err(InputProblem::NotALink) };
     }
     let mut out = String::new();
-    for c in typed.chars().take(64) {
-        if c.is_whitespace() || matches!(c, '-' | '\u{2010}'..='\u{2015}' | '\u{2212}' | '_' | '.') {
+    let mut count = 0;
+    for c in typed.chars() {
+        if code_gap(c) {
             continue;
         }
         let up = c.to_ascii_uppercase();
         if !CODE_ALPHABET.contains(up) {
             return Err(InputProblem::Letter(c));
         }
-        out.push(up);
+        count += 1;
+        if count <= CODE_LEN {
+            out.push(up);
+        }
     }
-    if out.len() != CODE_LEN {
-        return Err(InputProblem::Length(out.len()));
+    if count != CODE_LEN {
+        return Err(InputProblem::Length(count));
     }
     Ok(group_code(&out))
 }
@@ -1798,12 +1805,17 @@ impl Join {
 
     /// The field changed: what was said about the last try no longer applies. Nothing changes while a join runs.
     pub fn edited(&mut self) -> bool {
+        if self.busy() {
+            return false;
+        }
+        let address = std::mem::take(&mut self.wants_addr);
+        self.addr_problem = None;
         let offered = std::mem::take(&mut self.replace);
         if matches!(self.step, JoinStep::Invalid(_) | JoinStep::Failed(_)) {
             self.step = JoinStep::Idle;
             return true;
         }
-        offered
+        offered || address
     }
 
     /// Back to the start (the screen was left).
@@ -2284,6 +2296,10 @@ mod tests {
 
     #[test]
     fn an_answer_that_says_no_keeps_the_nodes_words() {
+        for raw in [b"{}".as_slice(), br#"{"ok":"yes"}"#] {
+            assert!(matches!(read_answer(200, raw), Err(NodeError::Bad(_))));
+            assert_eq!(read_mode_answer(200, raw), None);
+        }
         assert!(read_answer(200, br#"{"ok": true}"#).is_ok());
         assert_eq!(
             read_answer(403, br#"{"ok": false, "error": "That code is wrong.", "kind": "wrong_code"}"#),
@@ -2590,6 +2606,7 @@ mod tests {
         assert_eq!(read_input(""), Err(InputProblem::Empty));
         assert_eq!(read_input("   "), Err(InputProblem::Empty));
         assert_eq!(read_input("ABCD-EFG"), Err(InputProblem::Length(7)));
+        assert_eq!(read_input(&format!("ABCDEFGH{}J", "-".repeat(60))), Err(InputProblem::Length(9)));
         assert_eq!(read_input("ABCD-EFGH-J"), Err(InputProblem::Length(9)));
         assert_eq!(read_input("ABCD-EFG0"), Err(InputProblem::Letter('0')));
         assert_eq!(read_input("ABCD-EFG!"), Err(InputProblem::Letter('!')));
@@ -2902,6 +2919,20 @@ mod tests {
         assert!(j.needs_address());
         j.reset();
         assert!(!j.needs_address());
+    }
+
+    #[test]
+    fn changing_a_link_to_a_code_drops_the_old_address_prompt() {
+        let mut j = Join::default();
+        let link = "switchboard://pair/1?h=aa";
+        let (run, _) = j.start(link).unwrap();
+        j.finish(run, Err(NodeError::Said { status: 409, kind: Some("link_no_relay".into()), message: "x".into() }));
+        assert!(j.needs_address());
+        assert!(j.start_with(link, "").is_none());
+        assert!(j.edited());
+        assert!(!j.needs_address());
+        assert!(j.address_problem().is_none());
+        assert!(j.start("ABCD-EFGH").is_some());
     }
 
     #[test]

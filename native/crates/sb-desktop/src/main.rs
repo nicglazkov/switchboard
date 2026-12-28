@@ -52,6 +52,7 @@ mod pull_form;
 mod qr;
 #[cfg(unix)]
 mod removal;
+mod removal_inventory;
 mod rename;
 mod requests;
 mod said;
@@ -102,6 +103,7 @@ fn open_alert(app: &gpui::Entity<AppState>, key: String, cx: &mut App) {
                     v.enter(key.clone(), cx);
                 } else {
                     v.set_tab(0, cx);
+                    v.view_board(cx);
                     app.update(cx, |s, cx| s.select(key.clone(), cx));
                 }
                 true
@@ -114,6 +116,8 @@ fn open_alert(app: &gpui::Entity<AppState>, key: String, cx: &mut App) {
 }
 
 fn main() {
+    #[cfg(windows)]
+    term::local::interrupt_helper();
     #[cfg(target_os = "linux")]
     if std::env::args_os().nth(1).is_some_and(|a| a == "--status-item") {
         status_item::run();

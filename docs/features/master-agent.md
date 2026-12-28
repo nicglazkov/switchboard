@@ -15,9 +15,14 @@ before choosing **Start job**. The estimate covers workers. The master,
 reviewers and retries also use the selected accounts. After a lost reply,
 retry the same start on that page or check Jobs before starting again.
 
-On Android, open the chat filter menu and choose Jobs. Open a job to see its
-workers, open their chats, refresh, pause, resume or stop. On iPhone open
-the job from its master chat.
+On iPhone, open **Chats > Jobs > New job**. Choose Claude Code or Codex
+and a computer. Enter the project folder and an existing integration branch
+that nobody has checked out. Pick GitHub issues, enter tasks separated by
+commas or leave the list blank for the master to plan. Tap **Estimate job**,
+check the plan and tap **Start job**. You can also open a job from its master chat.
+
+On Android, open the chat filter menu and choose **Jobs**. You can open an
+existing job, see its workers, open their chats, refresh, pause, resume or stop.
 
 Stop keeps the report and launch and merge receipts. The server retains
 the job in `master_jobs.json` and normally keeps the previous file in
@@ -109,8 +114,14 @@ The queue runs in order. Git prepares the merge without changing a checkout.
 The helper updates the integration branch only from the reviewed commit.
 A conflict sends the worker one follow-up with the file names while the job is running.
 If the worker cannot take it, check the job events and the worker chat.
-Review changes again after a conflict. If the reply was lost, a retry can only
-check whether the branch already contains the reviewed work. An unresolved
+Review changes again after a conflict. After an interruption, choose
+**Check and compare copies** on the job page. Switchboard checks the reviewed
+commits and shows both versions of up to four conflicting text files. Long
+previews stop at 4,096 characters. For other files, use the commit IDs in the
+repository. The comparison leaves the branches and queue alone.
+
+A retry after a lost reply checks for the reviewed work or confirms a conflict.
+It never applies the merge again or sends another worker message. An unresolved
 merge holds the queue for manual inspection.
 
 Open a merged worker's details to remove its clean folder and keep its branch.

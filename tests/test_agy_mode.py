@@ -8,6 +8,33 @@ from tests.test_agy_model import NO_WIN, ModelBase
 
 
 class ModeTest(ModelBase):
+    def setUp(self):
+        super().setUp()
+        # A checkout or temp folder below a real profile can inherit its .gemini rules.
+        outside = set(self.tmp.parents)
+        exists, listing = self.sb.os.path.lexists, self.sb._agy_dir
+
+        self.inherited_rules = any(exists(d / name) for d in outside
+                                   for name in ('.gemini', '.agents', '.agent', '_agents', '_agent'))
+
+        def local(path):
+            if getattr(path, 'name', '') == '.gemini' and path.parent in outside:
+                return False
+            return exists(path)
+
+        def folders(path, *args):
+            return [] if path.parent in outside else listing(path, *args)
+
+        for patch in (mock.patch.object(self.sb.os.path, 'lexists', local),
+                      mock.patch.object(self.sb, '_agy_dir', folders)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def start(self, prompt='hello', **kw):
+        if self.inherited_rules and kw.get('asks'):
+            self.here()  # the keeper needs the same isolated view of parent folders
+        return super().start(prompt, **kw)
+
     def order(self):
         """What agy was sent that matters here, in turn."""
         out = []
@@ -194,11 +221,13 @@ class ModeTest(ModelBase):
         self.assertEqual(self.key(), '', 'text for the model')
 
     def test_a_large_plugin_folder_has_a_lasting_fingerprint(self):
+        from tests.helpers import fixture_symlink
         d = self.sb.user_home() / '.gemini/config/plugins/x/node_modules'
         d.mkdir(parents=True)
         for i in range(2100):
             (d / f'{i}.js').write_text('1')
-        (d / 'back').symlink_to(d.parent)
+        with self.subTest(link='plugin loop'):
+            fixture_symlink(d.parent, d / 'back', target_is_directory=True)
         one = self.key()
         self.assertTrue(one)
         self.assertEqual(self.key(), one)

@@ -4,6 +4,18 @@ This choice applies to connections with device keys. It leaves existing server a
 firewall settings and the device key mode alone. Tailscale must already be running on each
 device. Direct means Switchboard is using an IP path. Tailscale may still relay that traffic.
 
+## When the home computer changes ports
+
+If you connect with a device key, keep the pairing. If you connect by address, update each address you use, including any Tailscale address.
+
+1. On a phone, open **Connect by address**. On a desktop, open **Server addresses** in Settings.
+2. Enter the same host with its new **server** port. Keep the same HTTP or HTTPS scheme.
+3. Check the old and new addresses and choose **Replace**. If several addresses match, add the new one, check that it connects and remove the old one.
+
+The home computer updates its own matching HTTP addresses, local download links and local helper connection. It leaves HTTPS addresses and addresses on unrelated ports alone. If a change stops halfway through, the server tries to finish it at startup.
+
+A remote helper connected by hub address needs the new **hub** port and a new pairing code. See [When a port is taken](../install.md#when-a-port-is-taken) for the steps and the three port settings.
+
 ## Home API
 
 Read `GET /api/connections` through the existing authenticated connection to the selected

@@ -44,6 +44,20 @@
       },
       "observed": true
     },
+    "GET /api/app": {
+      "version": 1,
+      "body": null,
+      "response": {
+        "base": "str",
+        "feed": "object",
+        "latest": "object",
+        "ok": "bool",
+        "page": "str",
+        "set_up": "bool",
+        "source": "str"
+      },
+      "observed": true
+    },
     "GET /api/asks/<id>/<sid>": {
       "version": 1,
       "body": null,
@@ -96,10 +110,10 @@
       "body": null,
       "response": {
         "ok": "bool",
-        "sid": "str",
-        "repo": "bool"
+        "repo": "bool",
+        "sid": "str"
       },
-      "observed": false,
+      "observed": true,
       "query": {
         "scope": "str"
       }
@@ -151,6 +165,19 @@
       },
       "observed": true
     },
+    "GET /api/connections": {
+      "version": 1,
+      "body": null,
+      "response": {
+        "active": "bool",
+        "available": "bool",
+        "method": "str",
+        "ok": "bool",
+        "source": "null",
+        "url": "null"
+      },
+      "observed": true
+    },
     "GET /api/dispatch": {
       "version": 1,
       "body": null,
@@ -164,11 +191,44 @@
       "version": 1,
       "body": null,
       "response": {
-        "ok": "bool",
+        "elapsed": "int",
         "id": "str",
-        "state": "str"
+        "label": "str",
+        "machine": "str",
+        "name": "str",
+        "ok": "bool",
+        "report": "null",
+        "sid": "null",
+        "state": "str",
+        "url": "null"
       },
-      "observed": false
+      "observed": true
+    },
+    "GET /api/failover": {
+      "version": 1,
+      "body": null,
+      "response": {
+        "checkpoints": "list",
+        "enabled_machines": "object",
+        "forks": "list",
+        "ok": "bool",
+        "safe_to_repeat": "list"
+      },
+      "observed": true
+    },
+    "GET /api/file-check": {
+      "version": 1,
+      "body": null,
+      "response": {
+        "ok": "bool",
+        "shared_relay": "bool",
+        "slower": "bool"
+      },
+      "observed": true,
+      "query": {
+        "machine": "str",
+        "size": "int"
+      }
     },
     "GET /api/files/<id>": {
       "version": 1,
@@ -187,6 +247,45 @@
       "query": {
         "folder": "str",
         "name": "str"
+      }
+    },
+    "GET /api/flags": {
+      "version": 1,
+      "body": null,
+      "response": {
+        "active": "list",
+        "complete": "bool",
+        "kind": "str",
+        "label": "str",
+        "machine": "str",
+        "ok": "bool",
+        "other": "list",
+        "running": "bool",
+        "short": "str",
+        "sid": "str",
+        "source": "null",
+        "status": "str",
+        "summary": "str",
+        "title": "str"
+      },
+      "observed": true,
+      "query": {
+        "machine": "str",
+        "sid": "str"
+      }
+    },
+    "GET /api/folder_check/<id>": {
+      "version": 1,
+      "body": null,
+      "response": {
+        "folder": "str",
+        "ok": "bool",
+        "shown": "str",
+        "trust": "str"
+      },
+      "observed": true,
+      "query": {
+        "folder": "str"
       }
     },
     "GET /api/folders/<id>": {
@@ -211,20 +310,82 @@
       },
       "observed": true
     },
-    "GET /api/job/<id>/<job>": {
+    "GET /api/handoff/<id>/<sid>": {
       "version": 1,
       "body": null,
       "response": {
         "ok": "bool",
-        "state": "str"
+        "text": "str"
       },
-      "observed": false
+      "observed": true
+    },
+    "GET /api/job/<id>/<job>": {
+      "version": 1,
+      "body": null,
+      "response": {
+        "bg_id": "null",
+        "by": "null",
+        "dropped_flags": "null",
+        "error": "null",
+        "kind": "str",
+        "label": "str",
+        "machine": "str",
+        "maybe_sent": "null",
+        "missing_tools": "null",
+        "name": "null",
+        "note": "null",
+        "ok": "bool",
+        "picked": "null",
+        "sid": "null",
+        "state": "str",
+        "step": "str",
+        "url": "null"
+      },
+      "observed": true
+    },
+    "GET /api/keys/devices": {
+      "version": 1,
+      "body": null,
+      "response": {
+        "devices": "list",
+        "ok": "bool",
+        "roster": "null"
+      },
+      "observed": true
+    },
+    "GET /api/keys/readiness": {
+      "version": 1,
+      "body": null,
+      "response": {
+        "blockers": "list",
+        "days": "int",
+        "direct": "list",
+        "here": "bool",
+        "keys": "str",
+        "machines": "list",
+        "now": "float",
+        "ok": "bool",
+        "phones": "list",
+        "ready": "bool",
+        "switch": "bool",
+        "watching_since": "float"
+      },
+      "observed": true
     },
     "GET /api/later": {
       "version": 1,
       "body": null,
       "response": {
         "items": "list",
+        "ok": "bool"
+      },
+      "observed": true
+    },
+    "GET /api/later/<qid>": {
+      "version": 1,
+      "body": null,
+      "response": {
+        "item": "object",
         "ok": "bool"
       },
       "observed": true
@@ -245,13 +406,33 @@
       "version": 1,
       "body": null,
       "response": {
+        "mcp": "list",
         "ok": "bool",
-        "skills": "list",
-        "mcp": "list"
+        "skills": "list"
       },
-      "observed": false,
+      "observed": true,
       "query": {
         "machine": "str"
+      }
+    },
+    "GET /api/limit-switch": {
+      "version": 1,
+      "body": null,
+      "response": {
+        "at_limit": "bool",
+        "can_switch": "bool",
+        "candidates": "list",
+        "current_account": "str",
+        "current_agent": "str",
+        "label": "str",
+        "machine": "str",
+        "ok": "bool",
+        "sid": "str"
+      },
+      "observed": true,
+      "query": {
+        "machine": "str",
+        "sid": "str"
       }
     },
     "GET /api/machines": {
@@ -261,6 +442,50 @@
         "machines": "list",
         "max": "int",
         "ok": "bool"
+      },
+      "observed": true
+    },
+    "GET /api/machines/<id>/caps": {
+      "version": 1,
+      "body": null,
+      "response": {
+        "can": "str",
+        "error": "null",
+        "extra": "list",
+        "measured": "float",
+        "off": "list",
+        "ok": "bool",
+        "on": "bool",
+        "tools": "list"
+      },
+      "observed": true
+    },
+    "GET /api/machines/<id>/folders": {
+      "version": 1,
+      "body": null,
+      "response": {
+        "current": "str",
+        "folders": "list",
+        "ok": "bool",
+        "path": "str",
+        "set": "bool",
+        "shown": "str",
+        "suggest": "str"
+      },
+      "observed": true,
+      "query": {
+        "path": "str"
+      }
+    },
+    "GET /api/machines/<id>/mcp": {
+      "version": 1,
+      "body": null,
+      "response": {
+        "agents": "list",
+        "ok": "bool",
+        "root": "str",
+        "servers": "list",
+        "styles": "list"
       },
       "observed": true
     },
@@ -311,6 +536,17 @@
         "os": "str",
         "places": "list",
         "roam": "bool"
+      },
+      "observed": true
+    },
+    "GET /api/pr/<id>/<sid>": {
+      "version": 1,
+      "body": null,
+      "response": {
+        "branch": "str",
+        "ok": "bool",
+        "pr": "null",
+        "repo": "bool"
       },
       "observed": true
     },
@@ -366,6 +602,34 @@
       },
       "observed": true
     },
+    "GET /api/prep": {
+      "version": 1,
+      "body": null,
+      "response": {
+        "folder": "str",
+        "label": "str",
+        "machine": "str",
+        "missing_accounts": "list",
+        "missing_keys": "list",
+        "missing_tools": "list",
+        "needs_approval": "bool",
+        "note": "str",
+        "ok": "bool",
+        "plan_hash": "str",
+        "ready": "bool",
+        "ready_at": "null",
+        "scope": "str",
+        "setup_files": "list",
+        "skipped_commands": "list",
+        "steps": "list",
+        "supported": "bool"
+      },
+      "observed": true,
+      "query": {
+        "machine": "str",
+        "folder": "str"
+      }
+    },
     "GET /api/project_notes": {
       "version": 1,
       "body": null,
@@ -379,9 +643,20 @@
         "unsupported": "list"
       },
       "observed": true,
+      "optional_response_fields": {
+        "notes[].conflicts": [
+          {
+            "note_id": "str",
+            "text": "str",
+            "label": "str",
+            "saved": "bool"
+          }
+        ]
+      },
       "query": {
         "machine": "str",
-        "sid": "str"
+        "sid": "str",
+        "compare": "int"
       }
     },
     "GET /api/projects": {
@@ -439,6 +714,46 @@
       },
       "observed": true
     },
+    "GET /api/remote_run/<run>": {
+      "version": 1,
+      "body": null,
+      "response": {
+        "done": "bool",
+        "excluded_secrets": "list",
+        "exit_code": "null",
+        "keep_work": "bool",
+        "machine": "str",
+        "next_offset": "int",
+        "offset": "int",
+        "ok": "bool",
+        "output": "str",
+        "run_id": "str",
+        "snap_id": "null",
+        "state": "str",
+        "truncated": "bool"
+      },
+      "observed": true,
+      "query": {
+        "offset": "int",
+        "wait_s": "float"
+      }
+    },
+    "GET /api/remote_run/<run>/file": {
+      "version": 1,
+      "body": null,
+      "response": {
+        "b64": "str",
+        "ok": "bool",
+        "path": "str",
+        "run_id": "str",
+        "sha256": "str",
+        "size": "int"
+      },
+      "observed": true,
+      "query": {
+        "path": "str"
+      }
+    },
     "GET /api/schedules": {
       "version": 1,
       "body": null,
@@ -447,7 +762,10 @@
         "schedules": "list",
         "tz": "str"
       },
-      "observed": true
+      "observed": true,
+      "optional_response_fields": {
+        "schedules[].hold_reason": "str"
+      }
     },
     "GET /api/schedules/<sch>": {
       "version": 1,
@@ -456,7 +774,69 @@
         "ok": "bool",
         "schedule": "object"
       },
-      "observed": false
+      "observed": true,
+      "optional_response_fields": {
+        "schedule.hold_reason": "str"
+      }
+    },
+    "GET /api/search": {
+      "version": 1,
+      "body": null,
+      "response": {
+        "chats": "list",
+        "missing": "list",
+        "more": "bool",
+        "next": "null",
+        "ok": "bool",
+        "reading": "list",
+        "total": "int"
+      },
+      "observed": true,
+      "query": {
+        "q": "str"
+      }
+    },
+    "GET /api/search/index": {
+      "version": 1,
+      "body": null,
+      "response": {
+        "machines": "list",
+        "ok": "bool"
+      },
+      "observed": true
+    },
+    "GET /api/server": {
+      "version": 1,
+      "body": null,
+      "response": {
+        "can_manage": "bool",
+        "commit": "str",
+        "disk": "object",
+        "downloads": "object",
+        "host": "str",
+        "hub": "object",
+        "install_line": "str",
+        "mode": "str",
+        "ok": "bool",
+        "os": "str",
+        "python": "str",
+        "started": "float",
+        "stores": "list",
+        "update": "null",
+        "version": "str",
+        "version_note": "str",
+        "why_not": "str"
+      },
+      "observed": true
+    },
+    "GET /api/server/logs": {
+      "version": 1,
+      "body": null,
+      "response": {
+        "ok": "bool",
+        "text": "str"
+      },
+      "observed": true
     },
     "GET /api/sessions": {
       "version": 1,
@@ -517,6 +897,19 @@
       },
       "observed": false
     },
+    "GET /api/subagents/<id>/<sid>": {
+      "version": 1,
+      "body": null,
+      "response": {
+        "agents": "list",
+        "counts": "object",
+        "more": "int",
+        "now": "float",
+        "ok": "bool",
+        "sid": "str"
+      },
+      "observed": true
+    },
     "GET /api/summary": {
       "version": 1,
       "body": null,
@@ -543,12 +936,51 @@
       },
       "observed": true
     },
+    "GET /api/summary/<id>/<sid>": {
+      "version": 1,
+      "body": null,
+      "response": {
+        "answer": "str",
+        "ctx": "int",
+        "cwd": "str",
+        "first": "object",
+        "last": "float",
+        "model": "str",
+        "ok": "bool",
+        "recent": "list",
+        "sid": "str",
+        "size": "int",
+        "title": "str"
+      },
+      "observed": true
+    },
+    "GET /api/thread/<id>/<sid>": {
+      "version": 1,
+      "body": null,
+      "response": {
+        "chats": "list",
+        "ok": "bool",
+        "thread": "str"
+      },
+      "observed": true
+    },
     "GET /api/todo": {
       "version": 1,
       "body": null,
       "response": {
         "chats": "list",
         "ok": "bool"
+      },
+      "observed": true
+    },
+    "GET /api/todo/<id>/<sid>": {
+      "version": 1,
+      "body": null,
+      "response": {
+        "items": "list",
+        "ok": "bool",
+        "subs": "list",
+        "todo": "object"
       },
       "observed": true
     },
@@ -571,6 +1003,17 @@
         "find": "str",
         "at": "int"
       }
+    },
+    "GET /api/updates": {
+      "version": 1,
+      "body": null,
+      "response": {
+        "error": "null",
+        "ok": "bool",
+        "updates": "list",
+        "waiting": "int"
+      },
+      "observed": true
     },
     "GET /api/usage": {
       "version": 1,
@@ -600,8 +1043,10 @@
         "sid": "str",
         "verb": "str"
       },
-      "response": null,
-      "observed": false
+      "response": {
+        "ok": "bool"
+      },
+      "observed": true
     },
     "POST /api/alerts": {
       "version": 1,
@@ -623,8 +1068,23 @@
         "id": "str",
         "choice": "str"
       },
-      "response": null,
-      "observed": false
+      "response": {
+        "ok": "bool"
+      },
+      "observed": true
+    },
+    "POST /api/chat-evidence": {
+      "version": 1,
+      "body": {
+        "machine": "str",
+        "sid": "str",
+        "op": "str"
+      },
+      "response": {
+        "ok": "bool",
+        "previews": "list"
+      },
+      "observed": true
     },
     "POST /api/chrome": {
       "version": 1,
@@ -644,8 +1104,43 @@
         "machine": "str",
         "sid": "str"
       },
-      "response": null,
-      "observed": false
+      "response": {
+        "chats": "int",
+        "cost": "object",
+        "found": "int",
+        "label": "str",
+        "machine": "str",
+        "notes": "int",
+        "ok": "bool",
+        "sid": "str"
+      },
+      "observed": true
+    },
+    "POST /api/continue": {
+      "version": 1,
+      "body": {
+        "machine": "str",
+        "sid": "str",
+        "to": "str",
+        "folder": "str",
+        "preview": "bool"
+      },
+      "response": {
+        "agent": "str",
+        "carries": "list",
+        "choices": "list",
+        "context_limit": "int",
+        "lost": "list",
+        "messages": "int",
+        "native_file": "bool",
+        "ok": "bool",
+        "recommended": "str",
+        "to_agent": "str",
+        "tokens_guess": "int",
+        "uncommitted": "int",
+        "work": "object"
+      },
+      "observed": true
     },
     "POST /api/continue/preview": {
       "version": 1,
@@ -662,6 +1157,19 @@
       },
       "observed": false
     },
+    "POST /api/devices": {
+      "version": 1,
+      "body": {
+        "token": "str",
+        "name": "str"
+      },
+      "response": {
+        "note": "str",
+        "ok": "bool",
+        "push": "bool"
+      },
+      "observed": true
+    },
     "POST /api/dispatch": {
       "version": 1,
       "body": {
@@ -674,12 +1182,14 @@
         "id": "str"
       },
       "response": {
-        "ok": "bool",
+        "account": "str",
         "id": "str",
+        "job": "str",
+        "label": "str",
         "machine": "str",
-        "label": "str"
+        "ok": "bool"
       },
-      "observed": false
+      "observed": true
     },
     "POST /api/dispatch/<did>/pass_on": {
       "version": 1,
@@ -689,8 +1199,10 @@
           "sid": "str"
         }
       },
-      "response": null,
-      "observed": false
+      "response": {
+        "ok": "bool"
+      },
+      "observed": true
     },
     "POST /api/dispatch/<did>/stop": {
       "version": 1,
@@ -700,8 +1212,29 @@
           "sid": "str"
         }
       },
-      "response": null,
-      "observed": false
+      "response": {
+        "id": "str",
+        "label": "str",
+        "machine": "str",
+        "note": "str",
+        "ok": "bool",
+        "state": "str",
+        "stopping": "bool"
+      },
+      "observed": true
+    },
+    "POST /api/event": {
+      "version": 1,
+      "body": {
+        "event": "str",
+        "machine": "str",
+        "session_id": "str",
+        "why": "str"
+      },
+      "response": {
+        "ok": "bool"
+      },
+      "observed": true
     },
     "POST /api/flags": {
       "version": 1,
@@ -710,8 +1243,17 @@
         "sid": "str",
         "want": {}
       },
-      "response": null,
-      "observed": false
+      "response": {
+        "body": "object",
+        "busy": "bool",
+        "changes": "list",
+        "cmds": "list",
+        "dropped": "list",
+        "ok": "bool",
+        "relaunch": "bool",
+        "running": "bool"
+      },
+      "observed": true
     },
     "POST /api/groups": {
       "version": 1,
@@ -734,8 +1276,19 @@
         "agent": "str",
         "preview": "bool"
       },
-      "response": null,
-      "observed": false
+      "response": {
+        "carries": "null",
+        "choices": "list",
+        "context_limit": "int",
+        "lost": "null",
+        "messages": "null",
+        "note": "null",
+        "ok": "bool",
+        "recommended": "str",
+        "tokens_guess": "null",
+        "uncommitted": "int"
+      },
+      "observed": true
     },
     "POST /api/interrupt": {
       "version": 1,
@@ -743,8 +1296,21 @@
         "machine": "str",
         "sid": "str"
       },
-      "response": null,
-      "observed": false
+      "response": {
+        "how": "str",
+        "ok": "bool"
+      },
+      "observed": true
+    },
+    "POST /api/job/cancel": {
+      "version": 1,
+      "body": {
+        "job": "str"
+      },
+      "response": {
+        "ok": "bool"
+      },
+      "observed": true
     },
     "POST /api/keys/devices": {
       "version": 1,
@@ -753,6 +1319,18 @@
       },
       "response": null,
       "observed": false
+    },
+    "POST /api/keys/mode": {
+      "version": 1,
+      "body": {
+        "keys": "str"
+      },
+      "response": {
+        "keys": "str",
+        "ok": "bool",
+        "restarting": "bool"
+      },
+      "observed": true
     },
     "POST /api/later": {
       "version": 1,
@@ -774,12 +1352,12 @@
         ]
       },
       "response": {
-        "ok": "bool",
         "machine": "str",
+        "ok": "bool",
         "sid": "str",
         "tools": "list"
       },
-      "observed": false
+      "observed": true
     },
     "POST /api/library/connect": {
       "version": 1,
@@ -803,10 +1381,10 @@
         "on": "bool"
       },
       "response": {
-        "ok": "bool",
-        "defaults": "list"
+        "defaults": "list",
+        "ok": "bool"
       },
-      "observed": false
+      "observed": true
     },
     "POST /api/library/delete": {
       "version": 1,
@@ -817,7 +1395,7 @@
         "ok": "bool",
         "tool": "str"
       },
-      "observed": false
+      "observed": true
     },
     "POST /api/library/import": {
       "version": 1,
@@ -826,8 +1404,12 @@
         "kind": "str",
         "source": "str"
       },
-      "response": null,
-      "observed": false
+      "response": {
+        "ok": "bool",
+        "tool": "str",
+        "version": "int"
+      },
+      "observed": true
     },
     "POST /api/library/new": {
       "version": 1,
@@ -863,11 +1445,11 @@
         "version": "int"
       },
       "response": {
+        "latest": "int",
         "ok": "bool",
-        "tool": "str",
-        "latest": "int"
+        "tool": "str"
       },
-      "observed": false
+      "observed": true
     },
     "POST /api/library/update": {
       "version": 1,
@@ -876,13 +1458,25 @@
         "description": "str"
       },
       "response": {
+        "auto": "bool",
+        "description": "str",
         "ok": "bool",
         "tool": "str",
-        "auto": "bool",
-        "when": "str",
-        "description": "str"
+        "when": "str"
       },
-      "observed": false
+      "observed": true
+    },
+    "POST /api/live": {
+      "version": 1,
+      "body": {
+        "job": "str",
+        "token": "str"
+      },
+      "response": {
+        "done": "bool",
+        "ok": "bool"
+      },
+      "observed": true
     },
     "POST /api/master": {
       "version": 1,
@@ -927,7 +1521,10 @@
           ]
         }
       },
-      "observed": false
+      "observed": false,
+      "optional_response_fields": {
+        "job.merge_queue[].copies": "str"
+      }
     },
     "POST /api/master/<mid>/limits": {
       "version": 1,
@@ -1076,11 +1673,23 @@
         "when": "str"
       },
       "response": {
-        "ok": "bool",
         "job": "str",
-        "machine": "str"
+        "machine": "str",
+        "ok": "bool"
       },
-      "observed": false
+      "observed": true
+    },
+    "POST /api/model_switch": {
+      "version": 1,
+      "body": {
+        "machine": "str",
+        "sid": "str",
+        "op": "str"
+      },
+      "response": {
+        "ok": "bool"
+      },
+      "observed": true
     },
     "POST /api/new": {
       "version": 1,
@@ -1090,11 +1699,60 @@
         "prompt": "str"
       },
       "response": {
-        "ok": "bool",
         "job": "str",
-        "machine": "str"
+        "machine": "str",
+        "ok": "bool"
       },
-      "observed": false
+      "observed": true
+    },
+    "POST /api/pair": {
+      "version": 1,
+      "body": {},
+      "response": {
+        "code": "str",
+        "expires": "int",
+        "hub": "str",
+        "install": "object",
+        "note": "str",
+        "ok": "bool",
+        "pair": "str"
+      },
+      "observed": true
+    },
+    "POST /api/pair_device": {
+      "version": 1,
+      "body": {},
+      "response": {
+        "code": "str",
+        "expires": "int",
+        "link": "str",
+        "ok": "bool"
+      },
+      "observed": true
+    },
+    "POST /api/pr": {
+      "version": 1,
+      "body": {
+        "machine": "str",
+        "sid": "str",
+        "title": "str",
+        "github": "str",
+        "branch": "str",
+        "base": "str",
+        "head": "str",
+        "account": "str",
+        "from": "str"
+      },
+      "response": {
+        "branch": "str",
+        "checkout": "str",
+        "existed": "bool",
+        "ok": "bool",
+        "opened": "bool",
+        "pr": "object",
+        "sid": "str"
+      },
+      "observed": true
     },
     "POST /api/prefs": {
       "version": 1,
@@ -1147,8 +1805,11 @@
       "body": {
         "machine": "str"
       },
-      "response": null,
-      "observed": false
+      "response": {
+        "ok": "bool",
+        "opened": "bool"
+      },
+      "observed": true
     },
     "POST /api/projects": {
       "version": 1,
@@ -1172,8 +1833,37 @@
     "POST /api/push/test": {
       "version": 1,
       "body": {},
-      "response": null,
-      "observed": false
+      "response": {
+        "devices": "list",
+        "ok": "bool",
+        "why": "null"
+      },
+      "observed": true
+    },
+    "POST /api/refresh": {
+      "version": 1,
+      "body": {},
+      "response": {
+        "activity": "object",
+        "alerts": "list",
+        "budget": "object",
+        "cleanup": "object",
+        "failover": "object",
+        "features": "list",
+        "groups": "list",
+        "later": "list",
+        "machines": "list",
+        "master_jobs": "list",
+        "now": "float",
+        "optional": "object",
+        "origins": "bool",
+        "prefs": "object",
+        "projects": "list",
+        "schedules": "list",
+        "summary": "object",
+        "v": "int"
+      },
+      "observed": true
     },
     "POST /api/relaunch": {
       "version": 1,
@@ -1189,6 +1879,44 @@
         "machine": "str"
       },
       "observed": false
+    },
+    "POST /api/remote_run": {
+      "version": 1,
+      "body": {
+        "to": "str",
+        "folder": "str",
+        "command": "str",
+        "run_id": "str"
+      },
+      "response": {
+        "again": "bool",
+        "done": "bool",
+        "excluded_secrets": "list",
+        "exit_code": "null",
+        "folder": "str",
+        "ignored_files": "list",
+        "included_ignored": "list",
+        "machine": "str",
+        "ok": "bool",
+        "run_id": "str",
+        "snap_id": "null",
+        "state": "str"
+      },
+      "observed": true
+    },
+    "POST /api/remote_run/<run>/stop": {
+      "version": 1,
+      "body": {},
+      "response": {
+        "done": "bool",
+        "keep_work": "bool",
+        "machine": "str",
+        "ok": "bool",
+        "run_id": "str",
+        "snap_id": "null",
+        "state": "str"
+      },
+      "observed": true
     },
     "POST /api/route": {
       "version": 1,
@@ -1229,6 +1957,224 @@
       },
       "observed": true
     },
+    "POST /api/server/login": {
+      "version": 1,
+      "body": {
+        "on": "bool"
+      },
+      "response": {
+        "ok": "bool"
+      },
+      "observed": true
+    },
+    "POST /api/server/restart": {
+      "version": 1,
+      "body": {},
+      "response": {
+        "ok": "bool"
+      },
+      "observed": true
+    },
+    "POST /api/server/update": {
+      "version": 1,
+      "body": {
+        "version": "str",
+        "sha256": "str"
+      },
+      "response": {
+        "ok": "bool",
+        "update": "object"
+      },
+      "observed": true
+    },
+    "POST /api/setup/options/answer": {
+      "version": 1,
+      "body": {
+        "answer": "str"
+      },
+      "response": {
+        "ask": "null",
+        "new": "list",
+        "news": "object",
+        "ok": "bool",
+        "options": "list",
+        "took": "bool"
+      },
+      "observed": true
+    },
+    "POST /api/setup_fix": {
+      "version": 1,
+      "body": {
+        "machine": "str",
+        "fix": "str"
+      },
+      "response": {
+        "fixed": "list",
+        "ok": "bool"
+      },
+      "observed": true
+    },
+    "POST /api/shared_files/apply": {
+      "version": 1,
+      "body": {
+        "id": "str",
+        "source": "str",
+        "targets": [
+          "str"
+        ],
+        "source_sha256": "str",
+        "expected": {
+          "laptop": "null"
+        }
+      },
+      "response": {
+        "batch_id": "str",
+        "id": "str",
+        "offline": "list",
+        "ok": "bool",
+        "path_shown": "str",
+        "refused": "list",
+        "unchanged": "list",
+        "written": "list"
+      },
+      "observed": true
+    },
+    "POST /api/shared_files/diff": {
+      "version": 1,
+      "body": {
+        "id": "str",
+        "source": "str",
+        "targets": [
+          "str"
+        ]
+      },
+      "response": {
+        "diffs": "list",
+        "id": "str",
+        "ok": "bool",
+        "path_shown": "str",
+        "skipped_offline": "list",
+        "source": "str",
+        "source_label": "str",
+        "source_sha256": "str"
+      },
+      "observed": true
+    },
+    "POST /api/shared_files/mode": {
+      "version": 1,
+      "body": {
+        "id": "str",
+        "mode": "str",
+        "source": "str"
+      },
+      "response": {
+        "id": "str",
+        "mode": "str",
+        "ok": "bool",
+        "source": "str"
+      },
+      "observed": true
+    },
+    "POST /api/shared_files/note": {
+      "version": 1,
+      "body": {
+        "machine": "str",
+        "sid": "str",
+        "action": "str",
+        "note_id": "str",
+        "other_id": "str",
+        "revision": "str"
+      },
+      "response": {
+        "ok": "bool"
+      },
+      "observed": true
+    },
+    "POST /api/shared_files/undo": {
+      "version": 1,
+      "body": {
+        "id": "str"
+      },
+      "response": {
+        "errors": "list",
+        "id": "str",
+        "offline": "list",
+        "ok": "bool",
+        "path_shown": "str",
+        "restored": "list"
+      },
+      "observed": true
+    },
+    "POST /api/subchats": {
+      "version": 1,
+      "body": {
+        "from": {
+          "machine": "str",
+          "sid": "str"
+        },
+        "task": "str",
+        "id": "str"
+      },
+      "response": {
+        "account": "str",
+        "agent": "str",
+        "folder": "str",
+        "id": "str",
+        "job": "str",
+        "label": "str",
+        "machine": "str",
+        "name": "str",
+        "note": "str",
+        "ok": "bool",
+        "shares_folder": "bool"
+      },
+      "observed": true
+    },
+    "POST /api/subchats/<did>/tell": {
+      "version": 1,
+      "body": {
+        "from": {
+          "machine": "str",
+          "sid": "str"
+        },
+        "text": "str"
+      },
+      "response": {
+        "id": "str",
+        "ok": "bool",
+        "state": "str"
+      },
+      "observed": true
+    },
+    "POST /api/subchats/decline/clear": {
+      "version": 1,
+      "body": {
+        "machine": "str",
+        "sid": "str",
+        "id": "str"
+      },
+      "response": {
+        "already": "bool",
+        "ok": "bool"
+      },
+      "observed": true
+    },
+    "POST /api/subchats/tell_parent": {
+      "version": 1,
+      "body": {
+        "from": {
+          "machine": "str",
+          "sid": "str"
+        },
+        "text": "str"
+      },
+      "response": {
+        "note": "str",
+        "ok": "bool",
+        "state": "str"
+      },
+      "observed": true
+    },
     "POST /api/tabs": {
       "version": 1,
       "body": {
@@ -1244,6 +2190,76 @@
       },
       "observed": true
     },
+    "POST /api/term": {
+      "version": 1,
+      "body": {
+        "machine": "str",
+        "sid": "str"
+      },
+      "response": {
+        "bg": "str",
+        "label": "str",
+        "machine": "str",
+        "ok": "bool",
+        "title": "str",
+        "ws": "str"
+      },
+      "observed": true
+    },
+    "POST /api/todo/agent": {
+      "version": 1,
+      "body": {
+        "from": {
+          "machine": "str",
+          "sid": "str"
+        },
+        "do": "str"
+      },
+      "response": {
+        "items": "list",
+        "ok": "bool"
+      },
+      "observed": true
+    },
+    "POST /api/todo/send": {
+      "version": 1,
+      "body": {
+        "machine": "str",
+        "sid": "str"
+      },
+      "response": {
+        "ok": "bool",
+        "state": "str"
+      },
+      "observed": true
+    },
+    "POST /api/updates/later": {
+      "version": 1,
+      "body": {
+        "id": "str",
+        "target": "str"
+      },
+      "response": {
+        "ok": "bool"
+      },
+      "observed": true
+    },
+    "POST /api/upload": {
+      "version": 1,
+      "body": {
+        "machine": "str",
+        "name": "str",
+        "data": "str"
+      },
+      "response": {
+        "machine": "str",
+        "name": "str",
+        "ok": "bool",
+        "path": "str",
+        "size": "int"
+      },
+      "observed": true
+    },
     "POST /api/usage/refresh": {
       "version": 1,
       "body": {
@@ -1252,6 +2268,7 @@
       "response": {
         "account": "null",
         "account_support": "object",
+        "asked": "bool",
         "days": "list",
         "five": "object",
         "now": "float",
@@ -1260,10 +2277,51 @@
         "tz": "str",
         "updated": "null",
         "week": "object",
-        "weeks": "list",
-        "asked": "bool"
+        "weeks": "list"
       },
-      "observed": false
+      "observed": true
+    },
+    "POST /api/voice": {
+      "version": 1,
+      "body": {
+        "session": "str",
+        "text": "str"
+      },
+      "response": {
+        "ok": "bool",
+        "say": "str"
+      },
+      "observed": true
+    },
+    "POST /api/voice_mode": {
+      "version": 1,
+      "body": {
+        "machine": "str",
+        "sid": "str",
+        "op": "str",
+        "id": "str"
+      },
+      "response": {
+        "hidden": "bool",
+        "ok": "bool"
+      },
+      "observed": true
+    },
+    "POST /api/voice_plan": {
+      "version": 1,
+      "body": {
+        "machine": "str",
+        "sid": "str",
+        "op": "str",
+        "sdp": "str",
+        "session": "str",
+        "confirmed": "bool"
+      },
+      "response": {
+        "ok": "bool",
+        "sdp": "str"
+      },
+      "observed": true
     },
     "POST /api/wake": {
       "version": 1,
@@ -1276,6 +2334,43 @@
         "asleep": "bool"
       },
       "observed": false
+    },
+    "POST /api/widget-token": {
+      "version": 1,
+      "body": {
+        "token": "str",
+        "name": "str"
+      },
+      "response": {
+        "ok": "bool"
+      },
+      "observed": true
+    },
+    "GET /api/provider-icon": {
+      "version": 1,
+      "body": null,
+      "observed": true,
+      "response": {
+        "status": 200,
+        "content_type": "image/png",
+        "body": "bytes"
+      },
+      "query": {
+        "name": "str"
+      }
+    },
+    "POST /api/master/<mid>/answer": {
+      "version": 1,
+      "body": null,
+      "observed": true,
+      "response": {
+        "status": 409,
+        "content_type": "application/json",
+        "body": {
+          "ok": "bool",
+          "error": "str"
+        }
+      }
     }
   },
   "nested_clients": {
@@ -1325,115 +2420,18 @@
       }
     }
   },
-  "uncovered_paths": [
-    "/api/action",
-    "/api/answer",
-    "/api/app",
-    "/api/chat-evidence",
-    "/api/compact",
-    "/api/connections",
-    "/api/continue",
-    "/api/devices",
-    "/api/dispatch/<did>/pass_on",
-    "/api/dispatch/<did>/stop",
-    "/api/event",
-    "/api/failover",
-    "/api/file-check",
-    "/api/flags",
-    "/api/folder_check/<id>",
-    "/api/handoff/<id>/<sid>",
-    "/api/handover",
-    "/api/interrupt",
-    "/api/job/cancel",
-    "/api/keys/devices",
-    "/api/keys/mode",
-    "/api/keys/readiness",
-    "/api/later/<qid>",
-    "/api/library/import",
-    "/api/limit-switch",
-    "/api/live",
-    "/api/machines/<id>/caps",
-    "/api/machines/<id>/folders",
-    "/api/machines/<id>/mcp",
-    "/api/master/<mid>/answer",
-    "/api/model_switch",
-    "/api/pair",
-    "/api/pair_device",
-    "/api/pr",
-    "/api/pr/<id>/<sid>",
-    "/api/prep",
-    "/api/privacy_settings",
-    "/api/provider-icon",
-    "/api/push/test",
-    "/api/refresh",
-    "/api/remote_run",
-    "/api/remote_run/<run>",
-    "/api/remote_run/<run>/file",
-    "/api/remote_run/<run>/stop",
-    "/api/search",
-    "/api/search/index",
-    "/api/server",
-    "/api/server/login",
-    "/api/server/logs",
-    "/api/server/restart",
-    "/api/server/update",
-    "/api/setup/options/answer",
-    "/api/setup_fix",
-    "/api/shared_files/apply",
-    "/api/shared_files/diff",
-    "/api/shared_files/mode",
-    "/api/shared_files/note",
-    "/api/shared_files/undo",
-    "/api/subagents/<id>/<sid>",
-    "/api/subchats",
-    "/api/subchats/<did>/tell",
-    "/api/subchats/decline/clear",
-    "/api/subchats/tell_parent",
-    "/api/summary/<id>/<sid>",
-    "/api/term",
-    "/api/thread/<id>/<sid>",
-    "/api/todo/<id>/<sid>",
-    "/api/todo/agent",
-    "/api/todo/send",
-    "/api/updates",
-    "/api/updates/later",
-    "/api/upload",
-    "/api/voice",
-    "/api/voice_mode",
-    "/api/voice_plan",
-    "/api/widget-token"
-  ],
+  "uncovered_paths": [],
   "unverified_operations": [
-    "GET /api/changes/<id>/<sid>",
     "GET /api/changes/<id>/<sid>/file",
-    "GET /api/dispatch/<did>",
-    "GET /api/job/<id>/<job>",
-    "GET /api/library/sources",
     "GET /api/master/<mid>",
     "GET /api/projects/status",
-    "GET /api/schedules/<sch>",
     "GET /api/stream",
-    "POST /api/action",
-    "POST /api/answer",
-    "POST /api/compact",
     "POST /api/continue/preview",
-    "POST /api/dispatch",
-    "POST /api/dispatch/<did>/pass_on",
-    "POST /api/dispatch/<did>/stop",
-    "POST /api/flags",
-    "POST /api/handover",
-    "POST /api/interrupt",
     "POST /api/keys/devices",
     "POST /api/later",
-    "POST /api/library/attach",
     "POST /api/library/connect",
-    "POST /api/library/defaults",
-    "POST /api/library/delete",
-    "POST /api/library/import",
     "POST /api/library/new",
     "POST /api/library/publish",
-    "POST /api/library/rollback",
-    "POST /api/library/update",
     "POST /api/master",
     "POST /api/master/<mid>/checks",
     "POST /api/master/<mid>/limits",
@@ -1442,14 +2440,9 @@
     "POST /api/master/<mid>/resume",
     "POST /api/master/<mid>/stop",
     "POST /api/master/tool",
-    "POST /api/message",
-    "POST /api/new",
-    "POST /api/privacy_settings",
     "POST /api/projects",
     "POST /api/push/devices",
-    "POST /api/push/test",
     "POST /api/relaunch",
-    "POST /api/usage/refresh",
     "POST /api/wake"
   ],
   "compatibility_rule": "Additive only on existing routes: new fields must be optional with safe defaults; never rename, retype, or remove a field read by an older app without gating behind a capability flag in GET /api/sessions features[]. Run python3 scripts/api_spec.py --write when changing any route or top-level response field.",
@@ -1894,6 +2887,32 @@
     ]
   },
   "responses": {
+    "GET /api/server": {
+      "can_manage": "bool",
+      "commit": "str",
+      "disk": "object",
+      "downloads": "object",
+      "host": "str",
+      "hub": "object",
+      "install_line": "str",
+      "mode": "str",
+      "ok": "bool",
+      "os": "str",
+      "python": "str",
+      "started": "float",
+      "stores": "list",
+      "update": "null",
+      "version": "str",
+      "version_note": "str",
+      "why_not": "str"
+    },
+    "POST /api/server/login": {
+      "ok": "bool"
+    },
+    "GET /api/server/logs": {
+      "ok": "bool",
+      "text": "str"
+    },
     "GET /api/sessions": {
       "activity": "object",
       "alerts": "list",
@@ -2147,6 +3166,198 @@
       "chats": "list",
       "ok": "bool"
     },
+    "GET /api/app": {
+      "base": "str",
+      "feed": "object",
+      "latest": "object",
+      "ok": "bool",
+      "page": "str",
+      "set_up": "bool",
+      "source": "str"
+    },
+    "GET /api/updates": {
+      "error": "null",
+      "ok": "bool",
+      "updates": "list",
+      "waiting": "int"
+    },
+    "GET /api/connections": {
+      "active": "bool",
+      "available": "bool",
+      "method": "str",
+      "ok": "bool",
+      "source": "null",
+      "url": "null"
+    },
+    "GET /api/keys/readiness": {
+      "blockers": "list",
+      "days": "int",
+      "direct": "list",
+      "here": "bool",
+      "keys": "str",
+      "machines": "list",
+      "now": "float",
+      "ok": "bool",
+      "phones": "list",
+      "ready": "bool",
+      "switch": "bool",
+      "watching_since": "float"
+    },
+    "GET /api/keys/devices": {
+      "devices": "list",
+      "ok": "bool",
+      "roster": "null"
+    },
+    "GET /api/failover": {
+      "checkpoints": "list",
+      "enabled_machines": "object",
+      "forks": "list",
+      "ok": "bool",
+      "safe_to_repeat": "list"
+    },
+    "GET /api/search/index": {
+      "machines": "list",
+      "ok": "bool"
+    },
+    "GET /api/library/sources": {
+      "mcp": "list",
+      "ok": "bool",
+      "skills": "list"
+    },
+    "GET /api/search": {
+      "chats": "list",
+      "missing": "list",
+      "more": "bool",
+      "next": "null",
+      "ok": "bool",
+      "reading": "list",
+      "total": "int"
+    },
+    "GET /api/flags": {
+      "active": "list",
+      "complete": "bool",
+      "kind": "str",
+      "label": "str",
+      "machine": "str",
+      "ok": "bool",
+      "other": "list",
+      "running": "bool",
+      "short": "str",
+      "sid": "str",
+      "source": "null",
+      "status": "str",
+      "summary": "str",
+      "title": "str"
+    },
+    "GET /api/limit-switch": {
+      "at_limit": "bool",
+      "can_switch": "bool",
+      "candidates": "list",
+      "current_account": "str",
+      "current_agent": "str",
+      "label": "str",
+      "machine": "str",
+      "ok": "bool",
+      "sid": "str"
+    },
+    "GET /api/prep": {
+      "folder": "str",
+      "label": "str",
+      "machine": "str",
+      "missing_accounts": "list",
+      "missing_keys": "list",
+      "missing_tools": "list",
+      "needs_approval": "bool",
+      "note": "str",
+      "ok": "bool",
+      "plan_hash": "str",
+      "ready": "bool",
+      "ready_at": "null",
+      "scope": "str",
+      "setup_files": "list",
+      "skipped_commands": "list",
+      "steps": "list",
+      "supported": "bool"
+    },
+    "GET /api/folder_check/<id>": {
+      "folder": "str",
+      "ok": "bool",
+      "shown": "str",
+      "trust": "str"
+    },
+    "GET /api/pr/<id>/<sid>": {
+      "branch": "str",
+      "ok": "bool",
+      "pr": "null",
+      "repo": "bool"
+    },
+    "GET /api/changes/<id>/<sid>": {
+      "ok": "bool",
+      "repo": "bool",
+      "sid": "str"
+    },
+    "GET /api/thread/<id>/<sid>": {
+      "chats": "list",
+      "ok": "bool",
+      "thread": "str"
+    },
+    "GET /api/summary/<id>/<sid>": {
+      "answer": "str",
+      "ctx": "int",
+      "cwd": "str",
+      "first": "object",
+      "last": "float",
+      "model": "str",
+      "ok": "bool",
+      "recent": "list",
+      "sid": "str",
+      "size": "int",
+      "title": "str"
+    },
+    "GET /api/handoff/<id>/<sid>": {
+      "ok": "bool",
+      "text": "str"
+    },
+    "GET /api/subagents/<id>/<sid>": {
+      "agents": "list",
+      "counts": "object",
+      "more": "int",
+      "now": "float",
+      "ok": "bool",
+      "sid": "str"
+    },
+    "GET /api/todo/<id>/<sid>": {
+      "items": "list",
+      "ok": "bool",
+      "subs": "list",
+      "todo": "object"
+    },
+    "GET /api/machines/<id>/caps": {
+      "can": "str",
+      "error": "null",
+      "extra": "list",
+      "measured": "float",
+      "off": "list",
+      "ok": "bool",
+      "on": "bool",
+      "tools": "list"
+    },
+    "GET /api/machines/<id>/folders": {
+      "current": "str",
+      "folders": "list",
+      "ok": "bool",
+      "path": "str",
+      "set": "bool",
+      "shown": "str",
+      "suggest": "str"
+    },
+    "GET /api/machines/<id>/mcp": {
+      "agents": "list",
+      "ok": "bool",
+      "root": "str",
+      "servers": "list",
+      "styles": "list"
+    },
     "GET /api/transcript/<id>/<sid>": {
       "end": "int",
       "items": "list",
@@ -2252,6 +3463,432 @@
     },
     "POST /api/alerts": {
       "dismissed": "int",
+      "ok": "bool"
+    },
+    "POST /api/pr": {
+      "branch": "str",
+      "checkout": "str",
+      "existed": "bool",
+      "ok": "bool",
+      "opened": "bool",
+      "pr": "object",
+      "sid": "str"
+    },
+    "POST /api/subchats/decline/clear": {
+      "already": "bool",
+      "ok": "bool"
+    },
+    "POST /api/flags": {
+      "body": "object",
+      "busy": "bool",
+      "changes": "list",
+      "cmds": "list",
+      "dropped": "list",
+      "ok": "bool",
+      "relaunch": "bool",
+      "running": "bool"
+    },
+    "POST /api/answer": {
+      "ok": "bool"
+    },
+    "POST /api/interrupt": {
+      "how": "str",
+      "ok": "bool"
+    },
+    "POST /api/privacy_settings": {
+      "ok": "bool",
+      "opened": "bool"
+    },
+    "POST /api/voice": {
+      "ok": "bool",
+      "say": "str"
+    },
+    "POST /api/shared_files/mode": {
+      "id": "str",
+      "mode": "str",
+      "ok": "bool",
+      "source": "str"
+    },
+    "POST /api/shared_files/diff": {
+      "diffs": "list",
+      "id": "str",
+      "ok": "bool",
+      "path_shown": "str",
+      "skipped_offline": "list",
+      "source": "str",
+      "source_label": "str",
+      "source_sha256": "str"
+    },
+    "POST /api/pair": {
+      "code": "str",
+      "expires": "int",
+      "hub": "str",
+      "install": "object",
+      "note": "str",
+      "ok": "bool",
+      "pair": "str"
+    },
+    "POST /api/pair_device": {
+      "code": "str",
+      "expires": "int",
+      "link": "str",
+      "ok": "bool"
+    },
+    "POST /api/term": {
+      "bg": "str",
+      "label": "str",
+      "machine": "str",
+      "ok": "bool",
+      "title": "str",
+      "ws": "str"
+    },
+    "POST /api/model_switch": {
+      "ok": "bool"
+    },
+    "POST /api/chat-evidence": {
+      "ok": "bool",
+      "previews": "list"
+    },
+    "POST /api/refresh": {
+      "activity": "object",
+      "alerts": "list",
+      "budget": "object",
+      "cleanup": "object",
+      "failover": "object",
+      "features": "list",
+      "groups": "list",
+      "later": "list",
+      "machines": "list",
+      "master_jobs": "list",
+      "now": "float",
+      "optional": "object",
+      "origins": "bool",
+      "prefs": "object",
+      "projects": "list",
+      "schedules": "list",
+      "summary": "object",
+      "v": "int"
+    },
+    "POST /api/setup/options/answer": {
+      "ask": "null",
+      "new": "list",
+      "news": "object",
+      "ok": "bool",
+      "options": "list",
+      "took": "bool"
+    },
+    "POST /api/voice_mode": {
+      "hidden": "bool",
+      "ok": "bool"
+    },
+    "POST /api/updates/later": {
+      "ok": "bool"
+    },
+    "POST /api/todo/agent": {
+      "items": "list",
+      "ok": "bool"
+    },
+    "POST /api/todo/send": {
+      "ok": "bool",
+      "state": "str"
+    },
+    "POST /api/event": {
+      "ok": "bool"
+    },
+    "POST /api/continue": {
+      "agent": "str",
+      "carries": "list",
+      "choices": "list",
+      "context_limit": "int",
+      "lost": "list",
+      "messages": "int",
+      "native_file": "bool",
+      "ok": "bool",
+      "recommended": "str",
+      "to_agent": "str",
+      "tokens_guess": "int",
+      "uncommitted": "int",
+      "work": "object"
+    },
+    "POST /api/handover": {
+      "carries": "null",
+      "choices": "list",
+      "context_limit": "int",
+      "lost": "null",
+      "messages": "null",
+      "note": "null",
+      "ok": "bool",
+      "recommended": "str",
+      "tokens_guess": "null",
+      "uncommitted": "int"
+    },
+    "POST /api/usage/refresh": {
+      "account": "null",
+      "account_support": "object",
+      "asked": "bool",
+      "days": "list",
+      "five": "object",
+      "now": "float",
+      "ok": "bool",
+      "top": "object",
+      "tz": "str",
+      "updated": "null",
+      "week": "object",
+      "weeks": "list"
+    },
+    "POST /api/widget-token": {
+      "ok": "bool"
+    },
+    "POST /api/devices": {
+      "note": "str",
+      "ok": "bool",
+      "push": "bool"
+    },
+    "POST /api/new": {
+      "job": "str",
+      "machine": "str",
+      "ok": "bool"
+    },
+    "POST /api/subchats": {
+      "account": "str",
+      "agent": "str",
+      "folder": "str",
+      "id": "str",
+      "job": "str",
+      "label": "str",
+      "machine": "str",
+      "name": "str",
+      "note": "str",
+      "ok": "bool",
+      "shares_folder": "bool"
+    },
+    "POST /api/message": {
+      "job": "str",
+      "machine": "str",
+      "ok": "bool"
+    },
+    "POST /api/remote_run": {
+      "again": "bool",
+      "done": "bool",
+      "excluded_secrets": "list",
+      "exit_code": "null",
+      "folder": "str",
+      "ignored_files": "list",
+      "included_ignored": "list",
+      "machine": "str",
+      "ok": "bool",
+      "run_id": "str",
+      "snap_id": "null",
+      "state": "str"
+    },
+    "POST /api/dispatch": {
+      "account": "str",
+      "id": "str",
+      "job": "str",
+      "label": "str",
+      "machine": "str",
+      "ok": "bool"
+    },
+    "POST /api/library/import": {
+      "ok": "bool",
+      "tool": "str",
+      "version": "int"
+    },
+    "POST /api/library/defaults": {
+      "defaults": "list",
+      "ok": "bool"
+    },
+    "POST /api/library/attach": {
+      "machine": "str",
+      "ok": "bool",
+      "sid": "str",
+      "tools": "list"
+    },
+    "POST /api/library/update": {
+      "auto": "bool",
+      "description": "str",
+      "ok": "bool",
+      "tool": "str",
+      "when": "str"
+    },
+    "POST /api/library/rollback": {
+      "latest": "int",
+      "ok": "bool",
+      "tool": "str"
+    },
+    "POST /api/library/delete": {
+      "ok": "bool",
+      "tool": "str"
+    },
+    "GET /api/remote_run/<run>": {
+      "done": "bool",
+      "excluded_secrets": "list",
+      "exit_code": "null",
+      "keep_work": "bool",
+      "machine": "str",
+      "next_offset": "int",
+      "offset": "int",
+      "ok": "bool",
+      "output": "str",
+      "run_id": "str",
+      "snap_id": "null",
+      "state": "str",
+      "truncated": "bool"
+    },
+    "GET /api/remote_run/<run>/file": {
+      "b64": "str",
+      "ok": "bool",
+      "path": "str",
+      "run_id": "str",
+      "sha256": "str",
+      "size": "int"
+    },
+    "POST /api/remote_run/<run>/stop": {
+      "done": "bool",
+      "keep_work": "bool",
+      "machine": "str",
+      "ok": "bool",
+      "run_id": "str",
+      "snap_id": "null",
+      "state": "str"
+    },
+    "GET /api/file-check": {
+      "ok": "bool",
+      "shared_relay": "bool",
+      "slower": "bool"
+    },
+    "POST /api/upload": {
+      "machine": "str",
+      "name": "str",
+      "ok": "bool",
+      "path": "str",
+      "size": "int"
+    },
+    "POST /api/compact": {
+      "chats": "int",
+      "cost": "object",
+      "found": "int",
+      "label": "str",
+      "machine": "str",
+      "notes": "int",
+      "ok": "bool",
+      "sid": "str"
+    },
+    "POST /api/job/cancel": {
+      "ok": "bool"
+    },
+    "POST /api/voice_plan": {
+      "ok": "bool",
+      "sdp": "str"
+    },
+    "GET /api/dispatch/<did>": {
+      "elapsed": "int",
+      "id": "str",
+      "label": "str",
+      "machine": "str",
+      "name": "str",
+      "ok": "bool",
+      "report": "null",
+      "sid": "null",
+      "state": "str",
+      "url": "null"
+    },
+    "POST /api/dispatch/<did>/pass_on": {
+      "ok": "bool"
+    },
+    "POST /api/dispatch/<did>/stop": {
+      "id": "str",
+      "label": "str",
+      "machine": "str",
+      "note": "str",
+      "ok": "bool",
+      "state": "str",
+      "stopping": "bool"
+    },
+    "POST /api/shared_files/note": {
+      "ok": "bool"
+    },
+    "POST /api/shared_files/apply": {
+      "batch_id": "str",
+      "id": "str",
+      "offline": "list",
+      "ok": "bool",
+      "path_shown": "str",
+      "refused": "list",
+      "unchanged": "list",
+      "written": "list"
+    },
+    "POST /api/shared_files/undo": {
+      "errors": "list",
+      "id": "str",
+      "offline": "list",
+      "ok": "bool",
+      "path_shown": "str",
+      "restored": "list"
+    },
+    "GET /api/later/<qid>": {
+      "item": "object",
+      "ok": "bool"
+    },
+    "GET /api/schedules/<sch>": {
+      "ok": "bool",
+      "schedule": "object"
+    },
+    "GET /api/job/<id>/<job>": {
+      "bg_id": "null",
+      "by": "null",
+      "dropped_flags": "null",
+      "error": "null",
+      "kind": "str",
+      "label": "str",
+      "machine": "str",
+      "maybe_sent": "null",
+      "missing_tools": "null",
+      "name": "null",
+      "note": "null",
+      "ok": "bool",
+      "picked": "null",
+      "sid": "null",
+      "state": "str",
+      "step": "str",
+      "url": "null"
+    },
+    "POST /api/setup_fix": {
+      "fixed": "list",
+      "ok": "bool"
+    },
+    "POST /api/keys/mode": {
+      "keys": "str",
+      "ok": "bool",
+      "restarting": "bool"
+    },
+    "POST /api/push/test": {
+      "devices": "list",
+      "ok": "bool",
+      "why": "null"
+    },
+    "POST /api/server/restart": {
+      "ok": "bool"
+    },
+    "POST /api/server/update": {
+      "ok": "bool",
+      "update": "object"
+    },
+    "POST /api/subchats/tell_parent": {
+      "note": "str",
+      "ok": "bool",
+      "state": "str"
+    },
+    "POST /api/subchats/<did>/tell": {
+      "id": "str",
+      "ok": "bool",
+      "state": "str"
+    },
+    "POST /api/action": {
+      "ok": "bool"
+    },
+    "POST /api/live": {
+      "done": "bool",
       "ok": "bool"
     }
   },

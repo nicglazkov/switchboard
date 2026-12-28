@@ -214,6 +214,107 @@ class WatchTest(unittest.TestCase):
         self.assertEqual(events[1]['source'], 'https://github.com/example/shop/runs/2')
         self.assertIn('running', events[1]['result'])
 
+    def test_fix_outcome_follows_destination_and_new_revision_after_restart(self):
+        self.act('fix', event=self.token)
+        target = 'b' * 36
+        self.app.jobs['j'] = dict(state='done', sid=target)
+        prompt = self.app.message.call_args.args[0]['text']
+        self.assertIn('Fix: changed', prompt)
+        page = dict(ok=True, sid=target, items=[dict(k='user', text=prompt),
+                                             dict(k='text', text='Private reply.\nFix: changed')])
+        with patch.object(self.service, '_ask', return_value=page) as read:
+            self.service._read_fixes(self.url, self.watch)
+            read.assert_called_once_with('node', dict(verb='transcript', sid=target), timeout=20)
+            self.assertNotIn('outcome', self.watch['events'][self.token])
+            page['working'] = False
+            self.service._read_fixes(self.url, self.watch)
+            self.service._read_fixes(self.url, self.watch)
+            self.assertEqual(read.call_count, 2)
+        self.batch['head'] = 'c' * 40
+        self.pr['checks'] = dict(state='passed')
+        self.service._scan_watch(self.url, self.watch)
+        self.app.jobs.clear()
+        reopened = changes.Changes(self.app, self.service.path.parent, Refused)
+        view = reopened.watch_view(self.local, 'node', self.body['sid'])
+        event = next(e for e in view['watch_events'] if e['id'] == self.token)
+        self.assertIn('local change', event['result'])
+        self.assertIn('New revision cccccccc', event['result'])
+        self.assertIn('passed', event['result'])
+        self.assertNotIn('Private reply', str(reopened.watches))
+        self.app.message.assert_called_once()
+
+    def test_only_the_fix_reply_counts(self):
+        def outcome(*rows):
+            return self.service._outcomes(dict(working=False, items=list(rows)), {'fix': 'one'})
+        prompt = dict(k='user', text='fix')
+        unrelated = dict(k='user', text='something else')
+        changed = dict(k='text', text='Fix: changed')
+        self.assertEqual(outcome(prompt, unrelated, changed), {})
+        self.assertIn('error', outcome(prompt, dict(k='note', what='error'), unrelated, changed)['one'])
+        self.assertIn('interrupted', outcome(prompt, changed, dict(k='note', what='stopped'))['one'])
+        self.assertIn('could not finish', outcome(prompt, dict(k='text', text='Fix: blocked'))['one'])
+        self.assertNotIn('local change', outcome(prompt, dict(k='text', text='Fix: changed then reverted'))['one'])
+
+    def test_maybe_sent_is_not_failed(self):
+        self.act('fix', event=self.token)
+        self.app.jobs['j'] = dict(state='error', maybe_sent=True)
+        view = self.service.watch_view(self.local, 'node', self.body['sid'])
+        self.assertIn('unclear', view['watch_events'][0]['result'])
+        self.assertFalse(view['watch_events'][0]['preview'])
+
+    def test_checks_match_the_revision(self):
+        data = dict(statusCheckRollup=[], headRefOid='a' * 40)
+        with patch.object(sb, '_gh', return_value=data):
+            self.assertEqual(sb._pr_checks_of('example/shop', 4, 0, 'b' * 40)['state'], 'unknown')
+            self.assertEqual(sb._pr_checks_of('example/shop', 4, 0, 'a' * 40)['state'], 'none')
+            for broken in [None, {}, dict(name='check', status='COMPLETED'), dict(context='ci', state=[])]:
+                data['statusCheckRollup'] = [dict(context='build', state='SUCCESS'), broken]
+                self.assertEqual(sb._pr_checks_of('example/shop', 4, 0, 'a' * 40)['state'], 'unknown')
+            data.pop('statusCheckRollup')
+            self.assertEqual(sb._pr_checks_of('example/shop', 4, 0, 'a' * 40)['state'], 'unknown')
+
+    def test_watch_reopens_before_stop(self):
+        self.service.watch_store.loaded = False
+        self.service.watches = {}
+        self.act('stop')
+        self.assertFalse(self.service.watches)
+
+    def test_first_offline_view_reads_saved_watch(self):
+        self.service.pr.side_effect = Refused()
+        self.service.watch_store.loaded = False
+        self.service.watches = {}
+        self.assertTrue(self.service.get('/api/pr/node/' + self.body['sid'], {})['watching'])
+        self.service.pr.side_effect = None
+        self.service.pr.return_value = {}
+        self.service.watch_store.loaded = False
+        self.service.watches = {}
+        self.assertTrue(self.service.get('/api/pr/node/' + self.body['sid'], {})['watching'])
+
+    def test_slow_fix_lookup_cannot_overlap_the_next_watch_pass(self):
+        with patch.object(changes.threading, 'Thread') as thread:
+            self.service._poll_watches()
+            self.service.watch_next = 0
+            self.service._poll_watches()
+            thread.assert_called_once()
+            thread.call_args.kwargs['target']()
+            self.service._poll_watches()
+            self.assertEqual(thread.call_count, 2)
+
+    def test_failed_watch_start_allows_next_poll(self):
+        with patch.object(changes.threading.Thread, 'start', side_effect=RuntimeError()), self.assertRaises(RuntimeError):
+            self.service.after_poll()
+        with patch.object(changes.threading.Thread, 'start') as start:
+            self.service._poll_watches()
+            start.assert_called_once()
+
+    def test_failed_worker_start_allows_next_poll(self):
+        self.service.prs = {'key': {}}
+        self.service.due = Mock(return_value=[('key', 'node', self.body['sid'])])
+        self.service.watch_next = float('inf')
+        with patch.object(changes.threading.Thread, 'start', side_effect=RuntimeError()), self.assertRaises(RuntimeError):
+            self.service.after_poll()
+        self.assertFalse(self.service.looking)
+
     def test_restart_and_late_event(self):
         self.batch['events'] = ['review-3', 'check-2', 'comment-1']
         self.service._scan_watch(self.url, self.watch)

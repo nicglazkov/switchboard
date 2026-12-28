@@ -21,7 +21,7 @@ is closed and every device agrees on what is new. One alert for each question:
 its chat moves on, or when it is dismissed on any device, and the phones are then told to take it off their screens.
 
 Kept in alerts.json: {"asked": {chat: {...}}, "open": {chat: {...}}}. A chat is "machine/sid"."""
-import threading, time, traceback
+import hashlib, threading, time, traceback
 from collections import deque
 
 import durable
@@ -41,6 +41,11 @@ STALE_AGAIN = 3          # the computer has not been asked since the wait was lo
 SAVE_AGAIN = 60          # alerts.json could not be read or written: tried again after this long at the latest
 WORDS = 180
 NO_LINE = ('Claude is waiting for your reply.', features_mod.ASKED_TEXT)  # said when there is no line (ASK_DEFAULT in sb.py)
+
+
+def _group(machine, sid):
+    # Short enough for both push services, without putting the computer name in a hidden notification.
+    return 'chat2-' + hashlib.sha256(f'{machine}/{sid}'.encode()).hexdigest()[:32]
 
 
 def words_of(s):
@@ -109,7 +114,11 @@ class Alerts:
             self._due = due
             self._timer = threading.Timer(delay, self._run)
             self._timer.daemon = True
-            self._timer.start()
+            try:
+                self._timer.start()
+            except RuntimeError:
+                self._timer = self._due = None
+                raise
 
     def _run(self):
         with self.lock:
@@ -158,8 +167,9 @@ class Alerts:
                 for k in [k for k in self.asked if k.startswith(m['name'] + '/') and k not in here]:
                     self._moved_on(k)  # a chat Claude started is listed only while it waits at a prompt
             listed = {m['name'] for m in snap['machines']}
+            complete = not (self.app._fleet_shut or self.app.fleet.closed)
             for k, a in list(self.open.items()):
-                if k.split('/')[0] not in listed or (a['kind'] == FINISHED and now - a['at'] > FINISHED_KEEP):
+                if (complete and k.split('/')[0] not in listed) or (a['kind'] == FINISHED and now - a['at'] > FINISHED_KEEP):
                     self._close(k, now)
             self.asked = {k: w for k, w in self.asked.items() if now - w.get('seen', 0) < FORGET}
             if self.unsaved or repr((self.asked, self.open)) != before:
@@ -275,7 +285,8 @@ class Alerts:
         sid, up = s['sid'], ' '.join(str((s.get('parent') or {}).get('title') or '').split())[:60]
         if up:  # a sub-chat: which chat it belongs to
             text = f'{text} Started by {up}.'
-        return {'id': f'{kind}-{sid}-{int(now)}', 'kind': kind, 'machine': m['name'], 'where': m.get('label') or m['name'], 'sid': sid,
+        group = _group(m['name'], sid)
+        return {'id': f'{kind}-{group}-{int(now)}', 'kind': kind, 'machine': m['name'], 'where': m.get('label') or m['name'], 'sid': sid,
                 'title': ' '.join(str(s.get('title') or 'A chat').split())[:80], 'text': text, 'at': now, 'url': f'/s/{m["name"]}/{sid}'}
 
     def _tell(self, k, m, s, kind, text, now):
@@ -286,12 +297,15 @@ class Alerts:
                 act.record_alert(a)
             except Exception:
                 pass
-        self._out.append(lambda: self.app._push(a['title'], f'{a["where"]}: {a["text"]}', a['url'], kind, f'chat-{a["sid"]}'))
+        self._out.append(lambda: self.app._push(a['title'], f'{a["where"]}: {a["text"]}', a['url'], kind, _group(a["machine"], a["sid"])))
 
     def _close(self, k, now):
         a = self.open.pop(k, None)
         if a:
-            self._out.append(lambda: self.app.clear_pusher and self.app.clear_pusher(f'chat-{a["sid"]}', int(now)))
+            group = _group(a.get('machine'), a.get('sid'))
+            if not str(a.get('id')).startswith(f'{a.get("kind")}-{group}-'):
+                group = f'chat-{a.get("sid")}'  # already delivered before the upgrade
+            self._out.append(lambda: self.app.clear_pusher and self.app.clear_pusher(group, int(now)))
 
     def _flush(self):
         """What was decided goes out in the order it was decided, outside the lock: Apple can take seconds."""
@@ -338,6 +352,8 @@ class Alerts:
             self.mem.need()
             gone = [k for k, a in self.open.items() if (a['id'] == tid if isinstance(tid, str) else
                                                         a['sid'] == sid if name == '-' else k == f'{name}/{sid}')]
+            if len(gone) > 1:  # hidden link or an old alert ID shared by copies on different computers
+                return {'ok': True, 'dismissed': 0}
             if gone:
                 with self.mem.change(self._held):
                     for k in gone:

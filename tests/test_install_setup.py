@@ -201,6 +201,38 @@ class Folders(unittest.TestCase):
             for given, want in cases.items():
                 self.assertEqual(setup.full_folder(given), want, given)
 
+    def test_hidden_folder_and_drive_roots(self):
+        self.assertEqual(setup.full_folder('./.work'), '~/.work')
+        self.assertEqual(setup.full_folder('.work'), '~/.work')
+        self.assertEqual(setup._join('/', 'src'), '/src')
+        self.assertEqual(setup._join('/', ''), '/')
+        self.assertEqual(setup._join('D:/', ''), 'D:/')
+
+    def test_picker_reads_once_per_level_and_reaches_later_folders(self):
+        api = mock.Mock()
+        api.machines.return_value = [{'name': 'desk', 'root': '~/code'}]
+        kids = [{'name': str(i), 'folder': str(i)} for i in range(1, 51)]
+        api.call.side_effect = [{'folders': kids}, {'folders': []}]
+        answers = iter(['99', 'n', 'p', 'n', '50', ''])
+        out = []
+        ask = setup.Ask(inp=lambda _: next(answers), out=out.append)
+        self.assertEqual(setup.pick_folder(api, 'desk', ask), '~/code/50')
+        self.assertEqual(out.count('    50. 50'), 2)
+        self.assertEqual(api.call.call_count, 2)
+        self.assertEqual(setup.pick_folder(api, 'desk', setup.Ask(yes=True)), '~/code')
+        self.assertEqual(api.call.call_count, 2)
+
+    def test_eof_during_browsing_does_not_set_a_new_root(self):
+        for listing in ({'folders': []}, {}, {'folders': [None]}, RuntimeError('offline')):
+            api = mock.Mock()
+            api.machines.return_value = [{'name': 'work', 'label': 'Work', 'root': '~/code'}]
+            api.call.side_effect = [{'folders': [{'name': 'src', 'folder': 'src'}]}, listing, {}]
+            out = []
+            ask = setup.Ask(inp=mock.Mock(side_effect=['1', EOFError]), out=out.append)
+            setup.step_folder(api, 'work', ask)
+            self.assertEqual([call.args[0] for call in api.call.call_args_list], ['GET', 'GET'])
+            self.assertEqual(any('Could not look' in line for line in out), listing != {'folders': []})
+
     def test_join(self):
         self.assertEqual(setup._join('~', ''), '~')
         self.assertEqual(setup._join('~', 'Desktop/Claude'), '~/Desktop/Claude')
@@ -208,6 +240,24 @@ class Folders(unittest.TestCase):
 
 
 class Lines(unittest.TestCase):
+    def test_ipv6_install_lines(self):
+        for lines in (setup.link_lines('2001:db8::1', 'ABC'), setup.ssh_lines('2001:db8::1', 'example')):
+            for line in lines.values():
+                self.assertIn('http://[2001:db8::1]:8131/', line)
+                self.assertIn('server "[2001:db8::1]"', line.lower())
+
+    def test_one_code_per_invocation(self):
+        for flags in ([], ['--json']):
+            api = mock.Mock()
+            api.call.return_value = {'code': 'ABC', 'expires': 123}
+            out = io.StringIO()
+            with mock.patch.object(setup, 'Api', return_value=api), contextlib.redirect_stdout(out):
+                self.assertEqual(setup.main(['--address', '2001:db8::1', '--code'] + flags), 0)
+            api.call.assert_called_once_with('POST', '/api/pair', {})
+            self.assertIn('ABC', out.getvalue())
+            if flags:
+                self.assertEqual(json.loads(out.getvalue())['hub'], '[2001:db8::1]:8132')
+
     def test_code_lines(self):
         lines = setup.link_lines('studio.local', 'ABC234')
         self.assertEqual(lines['linux'], 'curl -fsSL http://studio.local:8131/install-agent.sh | bash -s -- --server studio.local --code ABC234')
@@ -223,6 +273,21 @@ class Lines(unittest.TestCase):
 
 
 class Asking(unittest.TestCase):
+    def test_end_of_input_does_not_issue_another_code(self):
+        api = mock.Mock()
+        api.machines.return_value = []
+        ask = setup.Ask(inp=mock.Mock(side_effect=EOFError), out=lambda _: None)
+        with mock.patch.object(setup, 'keys_only', return_value=False), mock.patch.object(setup, 'hub_up'):
+            self.assertEqual(setup.step_machines(api, 'desk', ask), [])
+        api.call.assert_not_called()
+
+    def test_end_of_input_stops_an_empty_address_prompt(self):
+        ask = setup.Ask(inp=mock.Mock(side_effect=EOFError), out=lambda _: None)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(setup, 'CFG', Path(tmp)), \
+                mock.patch.object(setup, 'candidates', return_value=[]):
+            with self.assertRaisesRegex(SystemExit, 'no address'):
+                setup.step_address(mock.Mock(), ask)
+
     def test_choose_takes_default_and_retries(self):
         out = []
         answers = iter(['9', 'x', '2'])
@@ -388,6 +453,39 @@ class Choosing(unittest.TestCase):
             rc, said = self.main(api, '--set', 'ai_ask_cards=on', '--address', 'not an address')
         self.assertEqual((rc, api.on(), used), (2, ['ai_chat_names'], ['192.0.2.7', '192.0.2.8']))
         self.assertIn('is not an address', said)
+
+    def test_lost_save_reply_does_not_report_old_settings(self):
+        api = FakeApi()
+        real = api.call
+
+        def lost(method, *args, **kwargs):
+            reply = real(method, *args, **kwargs)
+            if method == 'POST':
+                raise RuntimeError('connection lost')
+            return reply
+
+        api.call = lost
+        said = self.run_step(api, 'c', 'y', *[''] * (self.N - 1), '')
+        self.assertEqual(len(api.posts), 1)
+        self.assertIn('switchboard setup --options', said)
+        self.assertNotIn('none of these changed', said)
+        self.assertNotIn('All the optional settings are off.', said)
+
+    def test_unreadable_reply_is_a_request_error(self):
+        with mock.patch.object(setup.urllib.request, 'urlopen') as opened:
+            for reply in (b'', b'{"saved":', b'null', b'{}', b'{"options":[]}', b'{"options":[{}]}'):
+                opened.return_value.__enter__.return_value.read.return_value = reply
+                with self.assertRaises(RuntimeError):
+                    setup.Api().call('POST', '/api/setup/options', {})
+
+    def test_settings_reply_without_news_still_works(self):
+        view = options.setup_view({})
+        view.pop('new', None)
+        with mock.patch.object(setup.urllib.request, 'urlopen') as opened:
+            opened.return_value.__enter__.return_value.read.return_value = json.dumps(view).encode()
+            result = setup.Api().call('GET', '/api/setup/options')
+            self.assertEqual(result['options'], view['options'])
+            self.assertFalse(setup.say_new(result, setup.Ask()))
 
     def test_stopping_while_it_saves_does_not_say_nothing_changed(self):
         api = FakeApi()

@@ -40,6 +40,8 @@ mod switcher;
 use sheetmore::{INDENT, LABEL_W, More};
 pub use sheetquick::ASK as QUICK_ASK;
 
+type TrustTarget = (String, String, String, bool, &'static str);
+
 /// The first message box: its line height (13.5 px text at 1.5), padding, the rows it starts with, and the length at
 /// which it shows how much is in it.
 const MSG_LINE: f32 = 20.25;
@@ -269,7 +271,7 @@ pub struct NewSheet {
     check_seq: u64,
     /// The trust question over the sheet: the folder as shown, whether it was once declined, and what its own settings
     /// have to do with it (CoreError::Trust).
-    trust_ask: Option<(String, bool, Option<String>)>,
+    trust_ask: Option<(String, bool, Option<String>, TrustTarget)>,
     /// Choose... over the sheet: a Finder-like folder chooser on this machine, and whether it adds an extra folder
     /// (--add-dir) instead of picking the one to work in.
     chooser: Option<(Entity<FilesView>, bool, Subscription)>,
@@ -432,11 +434,7 @@ impl NewSheet {
         s.take_prefs(cached, cx);
         s.draft_path = draft_path;
         // Closed (or replaced by another panel) before the last change was written: write it now.
-        let rel = cx.on_release(|s: &mut NewSheet, _| {
-            if let (false, Some(p)) = (s.sending, &s.draft_path) {
-                s.draft_saved.save(p);
-            }
-        });
+        let rel = cx.on_release(|s: &mut NewSheet, cx| s.save_on_close(cx));
         s._subs.push(rel);
         if let Some(d) = draft {
             // The message always comes back; the options and the folder with it, unless another machine was asked for.
@@ -535,7 +533,10 @@ impl NewSheet {
         cx.notify();
     }
 
-    fn other_error(&self) -> Option<String> {
+    fn other_error(&self, codex: bool) -> Option<String> {
+        if codex || self.opt.other.trim().is_empty() {
+            return None;
+        }
         let (takes, aliases) = match &self.prefs {
             Some(p) => (p.takes.clone(), p.aliases.clone()),
             None => Default::default(),
@@ -625,12 +626,23 @@ impl NewSheet {
         .detach();
     }
 
+    fn save_on_close(&self, cx: &App) {
+        let Some(path) = &self.draft_path else { return };
+        if !self.sending {
+            self.draft_saved.save(path);
+            return;
+        }
+        let mut edited = self.draft(cx);
+        if edited.msg != self.draft_saved.msg && !edited.msg.trim().is_empty() {
+            edited.saved = AppState::now();
+            edited.save(path);
+        }
+    }
+
     fn drop_draft(&mut self) {
         self.draft_seq += 1;
         self.draft_saved = Draft::default();
-        if let Some(p) = &self.draft_path {
-            self.draft_saved.save(p);
-        }
+        self.draft_path = None;
     }
 
     /// Claude in Chrome on, and its machine list open (screenshot builds).
@@ -1288,7 +1300,7 @@ impl NewSheet {
             } else {
                 !self.codex_bare
                     && !matches!(self.codex_here(cx), Some(sb_core::setup::CodexThere::No(..)))
-                    && self.other_error().is_none()
+                    && (self.opt.other.is_empty() || self.other_error(self.on_codex(cx)).is_none())
                     && self.more_error(cx).is_none()
             }
     }
@@ -1301,7 +1313,7 @@ impl NewSheet {
             // (that answer is about Claude: the server asks for Antigravity and OpenCode itself)
             && !self.agy_on(cx)
         {
-            self.trust_ask = Some((c.shown.clone(), c.declined(), None));
+            self.trust_ask = self.trust_target(cx).map(|target| (c.shown.clone(), c.declined(), None, target));
             cx.notify();
             return;
         }
@@ -1313,10 +1325,18 @@ impl NewSheet {
         self.trust_ask.is_some()
     }
 
+    fn trust_target(&self, cx: &App) -> Option<TrustTarget> {
+        let (folder, create) = self.target(cx)?;
+        let agent = self.selected_agent(cx).key();
+        Some((self.app.read(cx).chat_home(), self.machine.clone(), folder, create, agent))
+    }
+
     pub fn answer_trust(&mut self, yes: bool, cx: &mut Context<Self>) {
-        self.trust_ask = None;
+        let Some((_, _, _, asked)) = self.trust_ask.take() else { return };
         cx.notify();
-        if yes {
+        if yes && self.trust_target(cx).as_ref() != Some(&asked) {
+            self.error = Some("The chat destination changed. Check the folder and start again.".into());
+        } else if yes {
             self.start_with(true, cx);
         }
     }
@@ -1327,6 +1347,7 @@ impl NewSheet {
         }
         let Some((folder, create)) = self.target(cx) else { return };
         let asked_folder = folder.clone();
+        let asked_target = self.trust_target(cx);
         self.fit_model(cx);
         let prompt = self.msg.read(cx).value().trim().to_string();
         let model = if self.locked() {
@@ -1415,6 +1436,8 @@ impl NewSheet {
             let id = sb_core::talk::new_id();
             let sent = id.clone();
             let submitted = self.draft(cx);
+            let scheduled = self.draft_saved.clone();
+            let draft_path = self.draft_path.clone();
             self.app.update(cx, |st, cx| {
                 st.settings.pending_queue = Some(id.clone());
                 let settings = st.track_settings();
@@ -1432,6 +1455,9 @@ impl NewSheet {
                             st.save_settings();
                         }
                         if result.is_ok() {
+                            if let Some(p) = &draft_path {
+                                scheduled.clear_if_current(p);
+                            }
                             st.toast("Chat scheduled", None, false, cx);
                         }
                         cx.notify();
@@ -1504,8 +1530,7 @@ impl NewSheet {
                                     return;
                                 }
                                 if let Some(p) = &s.draft_path { submitted.clear_if_current(p); }
-                                s.draft_seq += 1;
-                                s.draft_saved = Draft::default();
+                                s.drop_draft();
                                 // Codex starts its chat at the first message: until then there is no row.
                                 if quiet_codex {
                                     s.app.update(cx, |st, cx| {
@@ -1537,7 +1562,11 @@ impl NewSheet {
                                     let who = s.acp(cx).map_or("Claude", |a| a.name());
                                     s.quick_failed(format!("{who} needs your OK to work in {shown}. Check the folder before starting."), cx);
                                 }
-                                s.trust_ask = Some((shown, *declined, own.clone()));
+                                if let Some(target) = asked_target.filter(|target| s.trust_target(cx).as_ref() == Some(target)) {
+                                    s.trust_ask = Some((shown, *declined, own.clone(), target));
+                                } else {
+                                    s.error = Some("The chat destination changed. Check the folder and start again.".into());
+                                }
                             }
                             Err(e) => {
                                 // (a dropped connection too: the server may have read it before that)
@@ -1702,6 +1731,9 @@ impl NewSheet {
     /// Tools: every tool in the library as a check chip. The ones on for every new chat are checked and locked.
     fn tools_line(&self, t: &Theme, cx: &Context<Self>) -> Option<AnyElement> {
         let lib = self.app.read(cx).lib()?;
+        if !self.tools_pick && lib.has_auto() {
+            return None;
+        }
         let mut row = div().flex_1().min_w_0().flex().flex_wrap().items_center().gap(px(6.));
         if lib.tools.is_empty() {
             let open =
@@ -2214,7 +2246,7 @@ impl NewSheet {
             }),
         );
         let dirs = self.dirs_row(t, cx);
-        let err = self.other_error();
+        let err = self.other_error(false);
         let well = if t.dark { t.bg2 } else { t.bg };
         let other = div()
             .flex_1()
@@ -2254,19 +2286,15 @@ impl NewSheet {
                 self.tools_mode_line(t, cx)
                     .map(|l| div().flex().items_center().gap(px(10.)).child(label("Tools")).child(l)),
             )
-            .children(
-                self.tools_line(t, cx)
-                    .filter(|_| self.tools_pick || !self.app.read(cx).lib().is_some_and(|l| l.has_auto()))
-                    .map(|l| {
-                        let auto = self.app.read(cx).lib().is_some_and(|l| l.has_auto());
-                        div()
-                            .flex()
-                            .items_start()
-                            .gap(px(10.))
-                            .child(if auto { label("").pt(px(7.)) } else { label("Tools").pt(px(7.)) })
-                            .child(l)
-                    }),
-            )
+            .children(self.tools_line(t, cx).map(|l| {
+                let auto = self.app.read(cx).lib().is_some_and(|l| l.has_auto());
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(10.))
+                    .child(if auto { label("").pt(px(7.)) } else { label("Tools").pt(px(7.)) })
+                    .child(l)
+            }))
             .child(div().flex().items_center().gap(px(10.)).child(label("Permissions")).child(perms))
             .child(div().flex().items_center().gap(px(10.)).child(label("Effort")).child(efforts).when(locked, |d| {
                 d.child(div().text_size(px(12.)).text_color(t.faint).child(if self.mode == "max" {
@@ -2785,7 +2813,7 @@ impl NewSheet {
 
     /// The trust question, over the whole sheet.
     fn trust_overlay(&self, t: &Theme, cx: &Context<Self>) -> Option<AnyElement> {
-        let (shown, declined, own) = self.trust_ask.clone()?;
+        let (shown, declined, own, _) = self.trust_ask.clone()?;
         let w = if let Some(agent) = self.acp(cx) {
             crate::trust::acp(agent, &shown, &self.label(cx), own.as_deref())
         } else {
@@ -3411,9 +3439,7 @@ impl Render for NewSheet {
                             let provider = if self.on_codex(cx) { "codex" } else { "claude" };
                             snap.forecasts
                                 .iter()
-                                .find(|f| Some(f.account.as_str()) == id.as_deref()
-                                    && (f.provider.is_empty() || f.provider == provider) && f.group.is_empty()
-                                    && (0.0..=600.).contains(&(ref_now - f.last)) && f.reset > ref_now)
+                                .find(|f| id.as_deref().is_some_and(|a| f.applies(a, provider, true, ref_now)))
                                 .cloned()
                         };
                         forecast.map(|f| {
@@ -3730,6 +3756,85 @@ fn queue_rules_never_default_to_now() {
 #[cfg(test)]
 mod preview_tests {
     use super::*;
+
+    #[gpui::test]
+    fn trust_answer_stays_with_the_original_destination(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        let w = cx.add_window(|window, cx| NewSheet::new(app, None, window, cx));
+        w.update(cx, |s, _, cx| {
+            let target = s.trust_target(cx).unwrap();
+            s.trust_ask = Some(("Project".into(), false, None, target));
+            s.machine.push('2');
+            s.answer_trust(true, cx);
+            assert!(!s.sending && !s.trust_open());
+            assert!(s.error.as_deref().unwrap().contains("destination changed"));
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn hidden_claude_flags_do_not_block_codex(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        let w = cx.add_window(|window, cx| NewSheet::new(app, None, window, cx));
+        w.update(cx, |s, _, _| {
+            s.opt.other = "--note 'unfinished".into();
+            assert!(s.other_error(false).is_some());
+            assert!(s.other_error(true).is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn auto_skips_building_the_hidden_tool_list(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        let w = cx.add_window(|window, cx| NewSheet::new(app, None, window, cx));
+        w.update(cx, |s, _, cx| {
+            let tool = sb_core::api::ApiTool { name: "test".into(), auto: Some(true), ..Default::default() };
+            s.app.update(cx, |app, _| {
+                app.library = Some(Ok(sb_core::api::ApiLibrary { tools: vec![tool], ..Default::default() }));
+            });
+            assert!(s.tools_line(&Theme::dark(), cx).is_none());
+            s.tools_pick = true;
+            assert!(s.tools_line(&Theme::dark(), cx).is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn closing_during_a_start_keeps_the_next_message(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        let w = cx.add_window(|window, cx| NewSheet::new(app, None, window, cx));
+        let path = crate::testdir::path("pending-edit").join("draft.json");
+        w.update(cx, |s, window, cx| {
+            s.draft_path = Some(path.clone());
+            s.draft_saved = Draft { msg: "Scheduled".into(), saved: AppState::now(), ..Default::default() };
+            s.draft_saved.save(&path);
+            s.sending = true;
+            s.msg.update(cx, |m, cx| m.set_value("Next".to_string(), window, cx));
+            s.save_on_close(cx);
+            s.draft_saved.clear_if_current(&path);
+            assert_eq!(Draft::load(&path, AppState::now()).unwrap().msg, "Next");
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn finishing_a_start_leaves_a_newer_draft_alone(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        let w = cx.add_window(|window, cx| NewSheet::new(app, None, window, cx));
+        let path = crate::testdir::path("scheduled-draft").join("draft.json");
+        w.update(cx, |s, _, _| {
+            s.draft_path = Some(path.clone());
+            let old = Draft { msg: "Scheduled".into(), saved: AppState::now(), ..Default::default() };
+            let new = Draft { msg: "Next".into(), ..old.clone() };
+            new.save(&path);
+            old.clear_if_current(&path);
+            s.drop_draft();
+            assert!(s.draft_path.is_none());
+            assert_eq!(Draft::load(&path, AppState::now()).unwrap().msg, new.msg);
+        })
+        .unwrap();
+    }
 
     #[gpui::test]
     fn searching_does_not_pick_a_computer_or_change_the_other_page(cx: &mut gpui::TestAppContext) {

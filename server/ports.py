@@ -40,8 +40,9 @@ def folder(env=None):
 def good(ports):
     """Three different ports a program may open without being an administrator, and none that Switchboard has for
     something else."""
-    return (len(ports) == 3 and len(set(ports)) == 3 and not OWN & set(ports)
-            and all(isinstance(p, int) and not isinstance(p, bool) and 1024 <= p <= 65535 for p in ports))
+    return (len(ports) == 3
+            and all(isinstance(p, int) and not isinstance(p, bool) and 1024 <= p <= 65535 for p in ports)
+            and len(set(ports)) == 3 and not OWN & set(ports))
 
 
 def kept(cfg):
@@ -49,7 +50,7 @@ def kept(cfg):
     try:
         d = json.loads((Path(cfg) / FILE).read_text(encoding='utf-8'))
         ports = tuple(d.get(n) for n in NAMES)
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError, RecursionError):
         return None
     return ports if good(ports) else None
 
@@ -69,43 +70,120 @@ def save(cfg, ports):
     ports = tuple(ports)
     if not good(ports):
         raise ValueError('three different ports from 1024 to 65535')
-    cfg, old = Path(cfg), kept(cfg)
-    if ports == (old or USUAL):
-        return False
+    cfg = Path(cfg)
+    recovered = recover(cfg, rollback=ports)
+    was, _ = _current(cfg / FILE)
+    if ports == was:
+        return recovered
     cfg.mkdir(parents=True, exist_ok=True)
-    durable.put(cfg / FILE, json.dumps(dict(zip(NAMES, ports))) + '\n')
-    was = old or USUAL
-    d, status = durable.load(cfg / 'server.json', None, dict)
-    origins = d.get('origins') if d is not None and isinstance(d.get('origins'), list) else []
-    if was[0] != ports[0] and status == durable.OK:
+    data = dict(zip(NAMES, ports))
+    # Keep both sets in one atomic replacement until the addresses agree.
+    durable.put(cfg / FILE, json.dumps(dict(data, moving_from=was)) + '\n')
+    _addresses(cfg, was, ports)
+    durable.put(cfg / FILE, json.dumps(data) + '\n')
+    return True
+
+
+def _current(path):
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return USUAL, {}
+    except (ValueError, RecursionError) as e:
+        raise OSError('Could not read ports.json. Check the file before changing ports.') from e
+    ports = tuple(data.get(n) for n in NAMES) if isinstance(data, dict) else ()
+    if not good(ports):
+        raise OSError('Check the ports in ports.json.')
+    return ports, data
+
+
+def recover(cfg, rollback=None):
+    """Finish an interrupted port change at startup or before another save."""
+    import durable
+    path = Path(cfg) / FILE
+    ports, data = _current(path)
+    if 'moving_from' not in data:
+        return False
+    was = data.pop('moving_from')
+    if not isinstance(was, list) or not good(was):
+        raise OSError('Check the pending port change in ports.json.')
+    if tuple(was) == rollback:
+        return False
+    _addresses(Path(cfg), was, ports)
+    durable.put(path, json.dumps(data) + '\n')
+    return True
+
+
+def _addresses(cfg, was, ports):
+    import durable
+
+    def settings(path):
+        d, status = durable.load(path, None, dict)
+        if status == durable.BROKEN or durable.shut(path):
+            raise OSError(f'Could not read {path.name}. Check the file and try again.')
+        return d
+
+    server = cfg / 'server.json'
+    d = settings(server)
+    raw = d.get('origins') if d is not None else None
+    origins = [raw] if isinstance(raw, str) else raw if isinstance(raw, list) else []
+    if was[0] != ports[0] and origins:
         moved = [_moved(o, was[0], ports[0]) for o in origins]
         if moved != origins:
-            durable.put(cfg / 'server.json', json.dumps(dict(d, origins=list(dict.fromkeys(moved))), indent=1))
+            if all(isinstance(o, str) for o in moved):
+                moved = list(dict.fromkeys(moved))
+            durable.put(server, json.dumps(dict(d, origins=moved[0] if isinstance(raw, str) else moved), indent=1), fresh=True)
+    if was[1] != ports[1]:
+        downloads = cfg / 'downloads.json'
+        links = settings(downloads)
+        changed = {}
+        for key in ('url', 'node'):
+            url = links.get(key) if links is not None else None
+            if isinstance(url, str) and url.startswith('http://'):
+                host, sep, rest = url[7:].partition('/')
+                if _own_hub(host, was[1], [o for o in origins if isinstance(o, str) and o.lower().startswith('http://')]):
+                    changed[key] = _moved('http://' + host, was[1], ports[1]) + sep + rest
+        if changed:
+            durable.put(downloads, json.dumps(dict(links, **changed), indent=1), fresh=True)
     # (switchboard-node reads its file again by itself, also one from before ports.json)
     if was[2] != ports[2]:
         node = Path(os.environ.get('SWITCHBOARD_NODE_CONFIG') or cfg / 'node.json')
-        d, status = durable.load(node, None, dict)
-        if status == durable.OK and _own_hub(d.get('hub'), was[2], origins):
+        d = settings(node)
+        if d is not None and _own_hub(d.get('hub'), was[2], origins):
             d['hub'] = d['hub'][:-len(str(was[2]))] + str(ports[2])
             durable.put(node, json.dumps(d, indent=1), mode=0o600, fresh=True)
-    return True
 
 
 def _own_hub(hub, port, origins):
     """Whether `hub` ("127.0.0.1:8132") is the one on this computer: here, or at an address the server has."""
     if not isinstance(hub, str) or not hub.endswith(f':{port}'):
         return False
-    host = lambda url: urlsplit(url).hostname
     try:
-        return host('//' + hub) in {'127.0.0.1', '::1', 'localhost', *(host(o) for o in origins if isinstance(o, str))}
+        host = urlsplit('//' + hub).hostname
     except ValueError:
         return False
+    if not host:
+        return False
+    if host in ('127.0.0.1', '::1', 'localhost'):
+        return True
+    for o in origins:
+        try:
+            if isinstance(o, str) and urlsplit(o).hostname == host:
+                return True
+        except ValueError:
+            continue
+    return False
 
 
 def _moved(origin, was, now):
     """http://studio.local:8130 with the new port. An address behind something else (https, another port) stays."""
     end = f':{was}'
-    return origin[:-len(end)] + f':{now}' if isinstance(origin, str) and origin.startswith('http://') and origin.endswith(end) else origin
+    if not isinstance(origin, str) or not origin.lower().startswith('http://'):
+        return origin
+    base = origin.rstrip('/')
+    if base.endswith(end) and not any(c in base[7:] for c in '/?#@'):
+        return base[:-len(end)] + f':{now}' + origin[len(base):]
+    return origin
 
 
 def unix_args(ports):

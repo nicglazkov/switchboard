@@ -90,24 +90,44 @@ def _type_tag(val):
     return type(val).__name__
 
 
-def probe_live_replies():
+def probe_live_replies(http=None):
     """Run an in-process server.App with stand-ins and capture real top-level field schemas."""
     from unittest.mock import patch
+    import socket
     with tempfile.TemporaryDirectory(prefix='sb-apispec-') as tmp:
         with patch.dict(os.environ, HOME=tmp, USERPROFILE=tmp, SWITCHBOARD_HUB_URL='http://127.0.0.1:1',
-                        SWITCHBOARD_NODE_CONTROL='http://127.0.0.1:1'):
-            return _probe(Path(tmp))
+                        SWITCHBOARD_NODE_CONTROL='http://127.0.0.1:1',
+                        SWITCHBOARD_CONFIG_DIR=str(Path(tmp) / 'cfg'),
+                        SWITCHBOARD_STATE_DIR=str(Path(tmp) / 'state'),
+                        SWITCHBOARD_NODE_CONFIG=str(Path(tmp) / 'cfg' / 'node.json')):
+            with patch.object(socket.socket, 'connect', side_effect=OSError('Offline API probe')), patch.object(sys, 'path', sys.path.copy()):
+                return _probe(Path(tmp), http)
 
 
-def _probe(tmp):
+def _probe(tmp, http=None):
+    from unittest.mock import patch
+    from email.message import Message
+    from io import BytesIO
+    from types import SimpleNamespace
+    import base64, hashlib, tarfile
     sys.path.insert(0, str(SERVER_DIR))
     import fleet, server  # noqa: E402
 
     mach = [
         {'name': 'studio', 'label': 'Studio', 'target': 'me@studio'},
-        {'name': 'laptop', 'label': 'Laptop', 'target': 'me@laptop'},
+        {'name': 'laptop', 'label': 'Laptop', 'target': 'me@laptop', 'remote_run': True},
     ]
     sid = '11111111-2222-3333-4444-555555555555'
+
+    pack = BytesIO()
+    with tarfile.open(fileobj=pack, mode='w:gz') as archive:
+        for path, data in [('.claude-plugin/plugin.json', b'{"name":"example"}'), ('skills/example/SKILL.md', b'Example')]:
+            info = tarfile.TarInfo(path)
+            info.size = len(data)
+            archive.addfile(info, BytesIO(data))
+    bundle = pack.getvalue()
+    copies = {'studio': 'New notes', 'laptop': None}
+    children = []
 
     def rpc(target, req, timeout):
         name = 'studio' if 'studio' in target else 'laptop'
@@ -116,11 +136,65 @@ def _probe(tmp):
             sessions = [{
                 'sid': sid, 'name': 'Fix parser', 'folder': 'switchboard', 'project': 'switchboard',
                 'status': 'idle', 'state': 'idle', 'alive': True, 'agent': 'claude', 'account': 'default',
-                'mtime': 1700000000.0, 'active': 1700000000.0, 'ctx': 12000, 'model': 'claude-opus-4-6',
-            }] if name == 'studio' else []
-            return {'ok': True, 'sessions': sessions, 'os': 'mac', 'features': ['flags', 'places', 'shared_files', 'project_notes', 'transcript', 'answer', 'files']}
+                'kind': 'background', 'bg_id': 'b'*12, 'title': 'Fix parser', 'mtime': 1700000000.0, 'active': 1700000000.0, 'ctx': 12000, 'model': 'claude-opus-4-6',
+            }] + children if name == 'studio' else []
+            return {'ok': True, 'sessions': sessions, 'os': 'mac', 'features': ['flags', 'places', 'shared_files', 'project_notes', 'transcript', 'answer', 'files', 'compact', 'upload', 'handover', 'relaunch', 'busy', 'subagents', 'root_dirs', 'mcp', 'search', 'caps', 'prep', 'changes', 'pr', 'remote_run', 'chat_evidence', 'library']}
         if v == 'transcript':
             return build_fixtures()['transcript']
+        if v == 'library_pack':
+            return dict(ok=True, size=len(bundle), sha256=hashlib.sha256(bundle).hexdigest(), id='example')
+        if v == 'library_chunk':
+            return dict(ok=True, data=base64.b64encode(bundle[req['offset']:][:req['size']]).decode())
+        if v == 'cmd_run':
+            return dict(ok=True, run_id=req['run_id'], state='running', done=False)
+        if v == 'cmd_poll':
+            return dict(ok=True, run_id=req['run_id'], state='running', snap_id=None, keep_work=True, done=False,
+                        exit_code=None, offset=0, next_offset=0, truncated=False, output='')
+        if v == 'cmd_fetch_file':
+            return dict(ok=True, run_id=req['run_id'], path=req['path'], size=2,
+                        sha256=hashlib.sha256(b'Hi').hexdigest(), b64='SGk=')
+        if v == 'cmd_stop':
+            return dict(ok=True, run_id=req['run_id'], snap_id=None, state='stopped', done=True, keep_work=False)
+        if v == 'chat_evidence':
+            return dict(ok=True, previews=[])
+        if v == 'upload':
+            return dict(ok=True, path='uploads/example.txt', name=req['name'])
+        if v == 'thread_pieces':
+            return dict(ok=True, pieces=[dict(sid=x, tokens=100) for x in req['sids']])
+        if v == 'thread_cost':
+            return dict(ok=True, tokens=req['tokens'])
+        if v == 'summary':
+            return dict(ok=True, sid=sid, title='Fix parser', first={}, recent=[], answer='', cwd='example',
+                        model='opus', ctx=12000, size=500, last=1700000000.0)
+        if v == 'subagents':
+            return dict(ok=True, sid=sid, agents=[], counts={}, more=0, now=1700000000.0)
+        if v == 'mcp':
+            return dict(ok=True, servers=[], root='Work', agents=[], styles=[])
+        if v == 'root_dirs':
+            return dict(ok=True, path='', shown='Work', folders=[], current='Work', set=True, suggest='~')
+        if v == 'folder_check':
+            return dict(ok=True, folder='example', shown='example', trust='yes')
+        if v == 'busy':
+            return dict(ok=True, live=False, commands=[], subagents=[], pending=[], replying=False, summary='')
+        if v == 'handoff_text':
+            return dict(ok=True, text='Check the example.')
+        if v == 'interrupt':
+            return dict(ok=True, how='prompt')
+        if v == 'setup_fix':
+            return dict(ok=True, fixed=['example'])
+        if v == 'voice_plan':
+            return dict(ok=True, sdp='v=0')
+        if v == 'privacy_settings':
+            return dict(ok=True, opened=True)
+        if v == 'pr_open':
+            return dict(ok=True, sid=sid, checkout='example', folders=[], branch='work', opened=True,
+                        existed=False, pr=dict(state='open'))
+        if v == 'pr':
+            return dict(ok=True, repo=True, branch='example', pr=None)
+        if v == 'changes':
+            return dict(ok=True, sid=sid, repo=False)
+        if v == 'search':
+            return dict(ok=True, hits=[], more=False)
         if v == 'asks':
             return dict(ok=True, asks=[], past=[], sid=sid)
         if v == 'places':
@@ -132,9 +206,20 @@ def _probe(tmp):
         if v == 'caps':
             return {'ok': True, 'caps': {'os': 'mac', 'ram_gb': 64, 'ram_free_gb': 28.0, 'tools': {}, 'repos': ['switchboard']}}
         if v == 'sync_files_list':
-            return {'ok': True, 'files': [{'id': 'claude:CLAUDE.md', 'exists': True, 'text': '# Notes\n', 'size': 8, 'mtime': 1700000000.0}]}
+            text = copies[name]
+            if text is None:
+                return dict(ok=True, files=[dict(id='claude:CLAUDE.md', exists=False)])
+            return dict(ok=True, files=[dict(id='claude:CLAUDE.md', exists=True, text=text, size=len(text),
+                                             sha256=hashlib.sha256(text.encode()).hexdigest(), mtime=1700000000.0)])
+        if v == 'sync_file_write':
+            copies[name] = req['text']
+            return dict(ok=True, backup_id='example')
+        if v == 'sync_file_undo':
+            copies[name] = None
+            return dict(ok=True)
         if v == 'project_notes':
-            return {'ok': True, 'project': req.get('project', ''), 'notes': []}
+            return {'ok': True, 'project': req.get('project', ''), 'notes': [dict(agent='claude', name='MEMORY.md',
+                        text='Notes from ' + name, mtime=1700000000.0)]}
         return {'ok': True}
 
     state_dir, cfg_dir = tmp / 'state', tmp / 'cfg'
@@ -142,11 +227,161 @@ def _probe(tmp):
     cfg_dir.mkdir()
     (cfg_dir / 'caps.json').write_text(json.dumps({'studio': True, 'laptop': True}), encoding='utf-8')
     app = server.App(fleet.Fleet(mach, rpc), state_dir=state_dir, web_dir=state_dir, sleep=lambda s: None,
-                     poll_every=0, retry_waits=(0, 0), cfg_dir=cfg_dir)
+                     clock=lambda: 1700000010.0, poll_every=0, retry_waits=(0, 0), cfg_dir=cfg_dir)
     app.fleet.poll()
     app.feat.auto.refresh(app.fleet.snapshot()['machines'], wait=2)
 
+    # Exercise request validation and durable job submission, leaving the actual worker idle.
+    app._drive = lambda jid: None
+    app._poll_soon = app._refresh_soon = app.alerts.soon = lambda *a, **kw: None
+    app._look_for_builds = lambda: dict(ok=True, latest={}, base='', set_up=True, feed={}, page='', source='page')
+    app.feat.threads.observe(app.fleet.snapshot()['machines'])
+    app._live = lambda jid: None
+    app._refresh_queue = lambda: None
+    desktop = 'SwitchboardDesktop'
+    def control(method, path, *args, **kwargs):
+        if path == '/pair/new':
+            return dict(code='example', link='example', expires=1700000600)
+        if path == '/connection':
+            return dict(ok=True, method='same_network', active=True, available=True)
+        if path == '/devices':
+            return dict(ok=True, devices=[])
+        return dict(ok=True, machine='studio')
+
+    def file_request(upload=False):
+        handler = server.make_handler(app)
+        req = object.__new__(handler)
+        req._guarded = lambda action: action()
+        if not upload:
+            req.path = '/api/file-check?machine=studio&size=2'
+            return req.do_GET()
+        data = json.dumps(EXAMPLES['upload']).encode()
+        req.path = '/api/upload'
+        req.rfile = BytesIO(data)
+        req.headers = Message()
+        req.headers['Content-Length'] = str(len(data))
+        req.headers['Content-Type'] = 'application/json'
+        req.headers['X-Switchboard'] = '1'
+        return req.do_POST()
+
+    def share():
+        preview = app.post('/api/shared_files/diff', EXAMPLES['shared_files/diff'], ua=desktop)
+        expected = {r['machine']: r['target_sha256'] for r in preview['diffs']}
+        result = app.post('/api/shared_files/apply', dict(EXAMPLES['shared_files/apply'],
+                          source_sha256=preview['source_sha256'], expected=expected), ua=desktop)
+        assert result['written'] == ['laptop']
+        return result
+
+    def compact():
+        prior = 'aaaaaaaa-2222-3333-4444-555555555555'
+        app.feat.threads.observe([dict(name='studio', sessions=[dict(sid=prior, active=1700000000.0)])])
+        app.feat.threads.link('studio/' + sid, 'studio/' + prior)
+        return app.post('/api/compact', CHAT)
+
+    def cancel():
+        job = app._submit('stop', 'laptop', dict(req=dict(verb='stop', sid=sid), wait_idle=True), 'Stop')['job']
+        app._set(job, step='waiting')
+        return app.post('/api/job/cancel', dict(job=job))
+
+    def setup_fix():
+        with patch.object(app.fleet, 'poll_one', return_value=None):
+            return app.post('/api/setup_fix', EXAMPLES['setup_fix'])
+
+    def choose_note():
+        review = app.get('/api/project_notes', dict(machine=['studio'], sid=[sid], compare=['1']))
+        note, = review['notes']
+        other, = note['conflicts']
+        return app.post('/api/shared_files/note', dict(EXAMPLES['shared_files/note'], revision=review['revision'],
+                        note_id=note['note_id'], other_id=other['note_id']), ua=desktop)
+
+    def queued():
+        item = app.feat.later.add('start', 'studio', dict(req=EXAMPLES['new']), 'Example',
+                                  dict(kind='at', at=app.clock() + 3600))
+        return app.get('/api/later/' + item['later'])
+
+    def tell_parent():
+        dispatch = app.feat.dispatch
+        child = EXAMPLES['subchats/tell_parent']['from']
+        with dispatch.lock:
+            rec = dispatch.d[EXAMPLES['subchats']['id']]
+            rec.update(state='done', sid=child['sid'], machine=child['machine'], over=app.clock())
+        children.append(dict(child, kind='background', agent='claude', status='idle', title='Review',
+                             active=app.clock(), bg_id='c'*12))
+        app.fleet.poll()
+        app.feat.threads.observe(app.fleet.snapshot()['machines'])
+        with patch.object(app.feat.subs, '_schedule_up'):
+            return app.post('/api/subchats/tell_parent', EXAMPLES['subchats/tell_parent'])
+
+    def pass_on():
+        dispatch = app.feat.dispatch
+        with dispatch.lock:
+            dispatch._ask(dispatch.d['d-0123456789ab'], app.clock(), 'question', 'Which example?', 0)
+        return app.post('/api/dispatch/d-0123456789ab/pass_on', EXAMPLES['dispatch/<did>/pass_on'])
+
+    def login():
+        with patch.multiple(server.serverctl, mode=lambda: 'windows', stuck=lambda: False), \
+                patch.object(server.serverctl.winhome, 'login', return_value=True):
+            return app.post('/api/server/login', EXAMPLES['server/login'], ua=desktop)
+
+    def push():
+        sender = SimpleNamespace(sandbox=False, push=lambda *a, **kw: (200, ''))
+        with patch.object(app, 'push_test', server.Pushers(sender, app).test):
+            return app.post('/api/push/test', {})
+
+    def mode():
+        cfg = SimpleNamespace(keys='off', path=cfg_dir / 'server.json')
+        with patch.object(app, 'server_cfg', cfg):
+            return app.post('/api/keys/mode', EXAMPLES['keys/mode'])
+
+    def management(name):
+        # Only exercise the handoff to a process launcher. No child can run.
+        ctl = server.serverctl
+        (tmp / 'switchboard').touch()
+        with patch.multiple(ctl, BIN=tmp, mode=lambda: 'systemd', version=lambda: ('1.0.0', 'example'),
+                            update_keys=lambda: ['example'], hub_installed=lambda: True), \
+                patch.object(ctl.releases_mod, 'repo', return_value='example/example'), \
+                patch.object(ctl.winhome, 'installed', return_value=tmp), \
+                patch.object(ctl.winhome, 'login', return_value=True), \
+                patch.object(ctl.winhome, 'shell', return_value=['example']), \
+                patch.object(ctl, 'detach') as launch, patch('subprocess.Popen', side_effect=AssertionError):
+            result = app.post('/api/' + name, EXAMPLES[name], ua=desktop)
+            launch.assert_called_once()
+            return result
+
+    def special_replies():
+        # One binary route and one retired action have no successful JSON object.
+        handler = server.make_handler(app)
+        req = object.__new__(handler)
+        req._refused = lambda: False
+        sent = []
+        req._send = lambda code, body, *args, **kw: sent.append((code, body, args))
+        icons = state_dir / 'provider-icons'
+        icons.mkdir(exist_ok=True)
+        data = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
+        (icons / 'example.png').write_bytes(data)
+        req.path = '/api/provider-icon?name=example'
+        req.do_GET()
+        status, body, args = sent.pop()
+        if status != 200 or body != data or args[0] != 'image/png':
+            raise ValueError('Expected a PNG icon')
+        icon = dict(status=status, content_type=args[0], body='bytes')
+        with patch.dict(app.feat.master.jobs, {'m-0123456789ab': {}}):
+            req._guarded(lambda: app.post('/api/master/m-0123456789ab/answer', {}, ua=desktop))
+        status, body, _ = sent.pop()
+        if status != 409 or body.get('ok') is not False:
+            raise ValueError('Expected a referral to the worker chat')
+        return {'GET /api/provider-icon': icon,
+                'POST /api/master/<mid>/answer': dict(status=status, content_type='application/json', body=shape(body))}
+
+    def server_info():
+        with patch.multiple(server.serverctl, mode=lambda: 'checkout', version=lambda: ('1.0', 'example'),
+                            version_note=lambda: '', hub=lambda: {}, downloads=lambda keys: {}):
+            return app.get('/api/server')
+
     probes = [
+        ('GET /api/server', server_info),
+        ('POST /api/server/login', login),
+        ('GET /api/server/logs', lambda: app.get('/api/server/logs')),
         ('GET /api/sessions', lambda: app.get('/api/sessions')),
         ('GET /api/summary', lambda: app.get('/api/summary')),
         ('GET /api/machines', lambda: app.get('/api/machines')),
@@ -160,21 +395,81 @@ def _probe(tmp):
         ('GET /api/dispatch', lambda: app.get('/api/dispatch')),
         ('GET /api/browse', lambda: app.get('/api/browse')),
         ('GET /api/shared_files', lambda: app.get('/api/shared_files')),
-        ('GET /api/project_notes', lambda: app.get('/api/project_notes', {'machine': ['studio'], 'sid': [sid]})),
+        ('GET /api/project_notes', lambda: app.get('/api/project_notes', {'machine': ['studio'], 'sid': [sid], 'compare': ['1']})),
         ('POST /api/route', lambda: app.post('/api/route', {'prompt': 'Check tests', 'rules': True})),
     ]
     for name in ('accounts', 'accounts/destinations', 'usage', 'budget', 'master', 'schedules', 'activity',
-                 'cleanup', 'reaper', 'provider-icons', 'setup/options', 'push/devices', 'projects', 'library', 'chats'):
+                 'cleanup', 'reaper', 'provider-icons', 'setup/options', 'push/devices', 'projects', 'library', 'chats',
+                 'app', 'updates', 'connections', 'keys/readiness', 'keys/devices', 'failover', 'search/index'):
         probes.append(('GET /api/' + name, lambda name=name: app.get('/api/' + name)))
-    for name in ('transcript/<id>/<sid>', 'asks/<id>/<sid>', 'places/<id>', 'folders/<id>', 'files/<id>'):
+    for name, query in [('library/sources', dict(machine='studio')), ('search', dict(q='parser')), ('flags', CHAT), ('limit-switch', CHAT), ('prep', dict(machine='studio', folder='example')),
+                        ('folder_check/<id>', dict(folder='example'))]:
+        path = '/api/' + name.replace('<id>', 'studio')
+        q = {k: [v] for k, v in query.items()}
+        probes.append(('GET /api/' + name, lambda path=path, q=q: app.get(path, q)))
+    for name in ('pr/<id>/<sid>', 'changes/<id>/<sid>', 'thread/<id>/<sid>', 'summary/<id>/<sid>', 'handoff/<id>/<sid>', 'subagents/<id>/<sid>',
+                 'todo/<id>/<sid>', 'machines/<id>/caps', 'machines/<id>/folders', 'machines/<id>/mcp',
+                 'transcript/<id>/<sid>', 'asks/<id>/<sid>', 'places/<id>', 'folders/<id>', 'files/<id>'):
         path = '/api/' + name.replace('<id>', 'studio').replace('<sid>', sid)
         probes.append(('GET /api/' + name, lambda path=path: app.get(path)))
-    for name in ('groups', 'chrome', 'tabs', 'prefs', 'schedules', 'master/estimate', 'alerts'):
-        probes.append(('POST /api/' + name, lambda name=name: app.post('/api/' + name, EXAMPLES[name].copy())))
+    for name in ('groups', 'chrome', 'tabs', 'prefs', 'schedules', 'master/estimate', 'alerts',
+                 'pr', 'subchats/decline/clear', 'flags', 'answer', 'interrupt', 'privacy_settings', 'voice', 'shared_files/mode', 'shared_files/diff',
+                 'pair', 'pair_device', 'term', 'model_switch', 'chat-evidence', 'refresh', 'setup/options/answer', 'voice_mode', 'updates/later', 'todo/agent', 'todo/send', 'event', 'continue', 'handover',
+                 'usage/refresh', 'widget-token', 'devices', 'new', 'subchats', 'message', 'remote_run', 'dispatch',
+                 'library/import', 'library/defaults', 'library/attach', 'library/update', 'library/rollback', 'library/delete'):
+        probes.append(('POST /api/' + name, lambda name=name: app.post('/api/' + name, EXAMPLES[name].copy(), ua='SwitchboardDesktop')))
+    probes.extend([
+        ('GET /api/remote_run/<run>', lambda: app.get('/api/remote_run/r-0123456789ab')),
+        ('GET /api/remote_run/<run>/file', lambda: app.get('/api/remote_run/r-0123456789ab/file', dict(path=['example.txt']))),
+        ('POST /api/remote_run/<run>/stop', lambda: app.post('/api/remote_run/r-0123456789ab/stop', {})),
+        ('GET /api/file-check', file_request),
+        ('POST /api/upload', lambda: file_request(True)),
+        ('POST /api/compact', compact),
+        ('POST /api/job/cancel', cancel),
+        ('POST /api/voice_plan', lambda: app.post('/api/voice_plan', EXAMPLES['voice_plan'], ua='SwitchboardApp')),
+        ('GET /api/dispatch/<did>', lambda: app.get('/api/dispatch/d-0123456789ab')),
+        ('POST /api/dispatch/<did>/pass_on', pass_on),
+        ('POST /api/dispatch/<did>/stop', lambda: app.post('/api/dispatch/d-0123456789ab/stop', EXAMPLES['dispatch/<did>/stop'])),
+        ('POST /api/shared_files/note', choose_note),
+        ('POST /api/shared_files/apply', share),
+        ('POST /api/shared_files/undo', lambda: app.post('/api/shared_files/undo', EXAMPLES['shared_files/undo'], ua=desktop)),
+        ('GET /api/later/<qid>', queued),
+        ('GET /api/schedules/<sch>', lambda: app.get('/api/schedules/' + app.feat.later.schedules.items[0]['id'])),
+        ('GET /api/job/<id>/<job>', lambda: app.get('/api/job/server/' + next(iter(app.jobs)))),
+        ('POST /api/setup_fix', setup_fix),
+        ('POST /api/keys/mode', mode),
+        ('POST /api/push/test', push),
+        ('POST /api/server/restart', lambda: management('server/restart')),
+        ('POST /api/server/update', lambda: management('server/update')),
+        ('POST /api/subchats/tell_parent', tell_parent),
+        ('POST /api/subchats/<did>/tell', lambda: app.post('/api/subchats/d-123456789abc/tell', EXAMPLES['subchats/<did>/tell'])),
+        ('POST /api/action', lambda: app.post('/api/action', EXAMPLES['action'], ua=desktop)),
+        ('POST /api/live', lambda: app.post('/api/live', dict(EXAMPLES['live'], job=next(iter(app.jobs))))),
+    ])
+    with patch.object(server.nodes_mod, 'control_call', control), \
+            patch.object(server.nodes_mod, 'hub_call', return_value=dict(code='example', expires=1700000600)), \
+            patch.object(server.nodes_mod, 'downloads_base', return_value=None), \
+            patch.object(server.serverctl, 'logs', return_value=''):
+        out = collect(probes)
+        if http is not None:
+            http.update(special_replies())
+        return out
+
+
+def collect(probes):
     out = {}
     for label, fn in probes:
-        rep = fn()
-        assert isinstance(rep, dict), f'{label} did not return a JSON object'
+        try:
+            rep = fn()
+        except Exception as exc:
+            raise RuntimeError(f'API probe failed for {label}: {exc}') from exc
+        implicit = label in {'GET /api/sessions', 'GET /api/summary', 'GET /api/caps',
+                             'GET /api/provider-icons', 'POST /api/refresh'}
+        if not isinstance(rep, dict) or not rep or rep.get('ok', implicit) is not True or rep.get('need'):
+            raise ValueError(f'{label} did not return a successful JSON object')
+        if label in ('POST /api/new', 'POST /api/message', 'POST /api/dispatch', 'POST /api/subchats'):
+            if not isinstance(rep.get('job'), str) or not rep['job'].strip():
+                raise ValueError(f'{label} returned no job ticket')
         out[label] = {k: _type_tag(v) for k, v in sorted(rep.items())}
     return out
 
@@ -184,6 +479,38 @@ CHAT = dict(machine='studio', sid=SID)
 GOAL = dict(goal='Check the preview', folder='example', machine='studio')
 EXAMPLES = {
     'route': dict(prompt='Check tests', rules=True),
+    'pr': dict(CHAT, title='Example', github='example/repo', branch='work', base='main',
+               head='a'*40, account='example', **{'from': 'example/repo'}),
+    'subchats/decline/clear': dict(CHAT, id='example'),
+    'server/restart': {}, 'server/update': dict(version='1.0.1', sha256='b'*64),
+    'keys/mode': dict(keys='off'), 'server/login': dict(on=True),
+    'pair': {}, 'pair_device': {}, 'setup_fix': dict(machine='studio', fix='mcp-path'),
+    'term': CHAT, 'model_switch': dict(CHAT, op='dismiss'), 'chat-evidence': dict(CHAT, op='previews'),
+    'remote_run': dict(to='laptop', folder='example', command='echo example', run_id='r-0123456789ab'),
+    'remote_run/<run>/stop': {},
+    'subchats/tell_parent': {'from': dict(machine='studio', sid='bbbbbbbb-2222-3333-4444-555555555555'),
+                              'text': 'Review complete.'},
+    'subchats/<did>/tell': {'from': CHAT, 'text': 'Please check the example again.'},
+    'subchats': {'from': CHAT, 'task': 'Review the example.', 'id': 'd-123456789abc'},
+    'setup/options/answer': dict(answer='keep'),
+    'voice_plan': dict(CHAT, op='start', sdp='v=0', session='a'*32, confirmed=True),
+    'voice_mode': dict(CHAT, op='off', id='a'*32),
+    'upload': dict(machine='studio', name='example.txt', data='SGk='),
+    'job/cancel': dict(job='example'),
+    'shared_files/apply': dict(id='claude:CLAUDE.md', source='studio', targets=['laptop'],
+                               source_sha256='a'*64, expected=dict(laptop=None)),
+    'shared_files/undo': dict(id='claude:CLAUDE.md'),
+    'event': dict(event='ping', machine='studio', session_id=SID, why='stop'),
+    'todo/send': CHAT, 'todo/agent': {'from': CHAT, 'do': 'list'},
+    'updates/later': dict(id='server', target='1.0'),
+    'continue': dict(CHAT, to='laptop', folder='example', preview=True),
+    'refresh': {}, 'live': dict(job='example', token='d'*64),
+    'shared_files/note': dict(CHAT, action='choose', note_id='a'*64, other_id='b'*64, revision='0'),
+    'voice': dict(session='example-session-01', text='What needs me?'),
+    'shared_files/mode': dict(id='claude:CLAUDE.md', mode='shared', source='studio'),
+    'shared_files/diff': dict(id='claude:CLAUDE.md', source='studio', targets=['laptop']),
+    'widget-token': dict(token='a' * 64, name='Example'),
+    'devices': dict(token='b' * 64, name='Example'),
     'tabs': dict(device='work', tabs=['studio/' + SID], drafts=[]),
     'prefs': dict(show_all_chats=True),
     'alerts': CHAT,
@@ -194,7 +521,7 @@ EXAMPLES = {
     'master/<mid>/replace_master': dict(expected_job='0123456789ab', machine='studio'),
     'library/import': dict(machine='studio', kind='skill', source='example'),
     'groups': dict(op='create', name='Work'),
-    'library/publish': dict(upload='example', offset=0, data=''),
+    'library/publish': dict(upload='f'*32, offset=0, data=''),
     'library/new': dict(machine='studio', tool='example', brief='Check the preview'),
     'library/connect': dict(machine='studio', tool='example', on=True),
     'library/defaults': dict(tool='example', on=True),
@@ -265,23 +592,33 @@ def operations(routes, responses):
     for name in ('new', 'message', 'relaunch', 'library/new'):
         replies['POST /api/' + name] = dict(ok='bool', job='str', machine='str')
     replies.update(responses)
-    replies['POST /api/usage/refresh'] = dict(responses['GET /api/usage'], asked='bool')
     keys = sorted(set(replies) | {'POST /api/' + name for name in EXAMPLES})
     ops = {}
-    queries = {'changes/<id>/<sid>': dict(scope='str'),
+    queries = {'remote_run/<run>': dict(offset='int', wait_s='float'), 'remote_run/<run>/file': dict(path='str'),
+               'file-check': dict(machine='str', size='int'), 'limit-switch': dict(machine='str', sid='str'), 'flags': dict(machine='str', sid='str'), 'search': dict(q='str'), 'prep': dict(machine='str', folder='str'),
+               'folder_check/<id>': dict(folder='str'), 'machines/<id>/folders': dict(path='str'),
+               'changes/<id>/<sid>': dict(scope='str'),
                'changes/<id>/<sid>/file': dict(path='str', old='str', scope='str'),
                'library/sources': dict(machine='str'),
                'transcript/<id>/<sid>': dict(before='int', after='int', find='str', at='int'),
-               'project_notes': dict(machine='str', sid='str'), 'projects/status': dict(project='str'),
+               'project_notes': dict(machine='str', sid='str', compare='int'), 'projects/status': dict(project='str'),
                'files/<id>': dict(folder='str', name='str'), 'folders/<id>': dict(parent='str'),
                'sessions': dict(all='int', changes='int'), 'chats': dict(q='str', exclude='str'),
                'usage': dict(account='str'), 'budget': dict(account='str')}
+    optional = {
+        'GET /api/project_notes': {'notes[].conflicts': [dict(note_id='str', text='str', label='str', saved='bool')]},
+        'GET /api/schedules': {'schedules[].hold_reason': 'str'},
+        'GET /api/schedules/<sch>': {'schedule.hold_reason': 'str'},
+        'POST /api/master/<mid>/checks': {'job.merge_queue[].copies': 'str'},
+    }
     for key in keys:
         method, path = key.split()
         if path not in routes:
             raise ValueError('Contract without a route: ' + path)
         ops[key] = dict(version=1, body=shape(EXAMPLES[path[5:]]) if method == 'POST' else None,
                         response=replies.get(key), observed=key in responses)
+        if key in optional:
+            ops[key]['optional_response_fields'] = optional[key]
         if method == 'GET' and path[5:] in queries:
             ops[key]['query'] = queries[path[5:]]
     return ops
@@ -420,8 +757,12 @@ NESTED = {
 
 
 def build_schema():
-    routes, replies = extract_routes(), probe_live_replies()
+    http = {}
+    routes, replies = extract_routes(), probe_live_replies(http)
     ops = operations(routes, replies)
+    for key, response in http.items():
+        ops[key] = dict(version=1, body=None, observed=True, response=response)
+    ops['GET /api/provider-icon']['query'] = dict(name='str')
     covered = {k.split()[1] for k, v in ops.items() if v['response'] is not None}
     return {
         'schema_version': 2,

@@ -1,23 +1,122 @@
 //! Only installed, local speech engines. No temp files, shell interpolation,
 //! command-line speech, diagnostic output or network fallback.
+use super::route;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const OUTPUT_CHANGED: &str = "The audio output changed. Check your headphones and press Resume.";
+type Speaker = Arc<Mutex<Option<OwnedChild>>>;
+
+struct Playback {
+    speaker: Speaker,
+    pipe: std::process::ChildStdin,
+    #[cfg(windows)]
+    ready: std::process::ChildStdout,
+    bytes: Vec<u8>,
+    result: mpsc::Sender<String>,
+}
+
+struct Monitor {
+    requests: mpsc::Sender<Playback>,
+    changed: Arc<AtomicBool>,
+}
+
+impl Monitor {
+    fn begin() -> Self {
+        let (send, rx) = mpsc::channel::<Playback>();
+        let changed = Arc::new(AtomicBool::new(false));
+        let alarm = changed.clone();
+        std::thread::spawn(move || {
+            let mut pin = route::Pin::default();
+            pin.changed(route::current());
+            let mut active: Option<Speaker> = None;
+            let mut checked = Instant::now();
+            loop {
+                let next = if let Some(speaker) = &active {
+                    match rx.recv_timeout(Duration::from_millis(250).saturating_sub(checked.elapsed())) {
+                        Ok(next) => next,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            checked = Instant::now();
+                            let stopped = speaker.lock().unwrap().is_none();
+                            if stopped {
+                                active = None;
+                            } else if pin.changed(route::current()) {
+                                alarm.store(true, Ordering::Release);
+                                if let Some(child) = speaker.lock().unwrap().as_mut() {
+                                    let _ = child.process.kill();
+                                }
+                                return;
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    let Ok(next) = rx.recv() else { return };
+                    next
+                };
+                let Playback {
+                    speaker,
+                    mut pipe,
+                    bytes,
+                    result,
+                    #[cfg(windows)]
+                    ready,
+                } = next;
+                // Wait for synthesis setup before checking the route and releasing text.
+                #[cfg(windows)]
+                if !matches!(BufReader::new(ready).lines().next(), Some(Ok(line)) if line == "ready") {
+                    let _ = result.send("EI couldn’t speak. You can still type.".into());
+                    continue;
+                }
+                if speaker.lock().unwrap().is_none() {
+                    continue;
+                }
+                checked = Instant::now();
+                if pin.changed(route::current()) {
+                    alarm.store(true, Ordering::Release);
+                    return;
+                }
+                if speaker.lock().unwrap().is_none() {
+                    continue;
+                }
+                active = Some(speaker);
+                std::thread::spawn(move || {
+                    let ok = pipe.write_all(&bytes).is_ok();
+                    let _ = result.send(if ok {
+                        String::new()
+                    } else {
+                        "EPlayback failed. Check the speakers and try again.".into()
+                    });
+                });
+            }
+        });
+        Self { requests: send, changed }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Audio {
     child: Option<OwnedChild>,
+    speaker: Option<Speaker>,
+    monitor: Option<Monitor>,
+    #[cfg(not(windows))]
+    recorder: Option<OwnedChild>,
     result: Option<Receiver<String>>,
 }
 
-struct OwnedChild {
-    process: Child,
+pub(super) struct OwnedChild {
+    pub(super) process: Child,
     #[cfg(windows)]
     _job: std::os::windows::io::OwnedHandle,
 }
 
 #[cfg(windows)]
-fn spawn_owned(cmd: &mut Command) -> std::io::Result<OwnedChild> {
+pub(super) fn spawn_owned(cmd: &mut Command) -> std::io::Result<OwnedChild> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::System::JobObjects::*;
     // No inherited job handle. Closing our last handle terminates even a blocked recognizer.
@@ -50,7 +149,7 @@ fn spawn_owned(cmd: &mut Command) -> std::io::Result<OwnedChild> {
 }
 
 #[cfg(not(windows))]
-fn spawn_owned(cmd: &mut Command) -> std::io::Result<OwnedChild> {
+pub(super) fn spawn_owned(cmd: &mut Command) -> std::io::Result<OwnedChild> {
     #[cfg(target_os = "linux")]
     unsafe {
         use std::os::unix::process::CommandExt;
@@ -80,7 +179,9 @@ fn command(speak: bool) -> Result<Command, &'static str> {
     let script = if speak {
         r#"
         [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
         $voice = New-Object System.Speech.Synthesis.SpeechSynthesizer
+        [Console]::WriteLine('ready')
         $voice.Speak([Console]::In.ReadToEnd())
         $voice.Dispose()
         "#
@@ -91,18 +192,55 @@ fn command(speak: bool) -> Result<Command, &'static str> {
         $info = [System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers() |
             Where-Object { $_.Culture.TwoLetterISOLanguageName -eq 'en' } | Select-Object -First 1
         if (!$info) { [Console]::WriteLine('ENo English speech recognition is installed. You can still type.'); exit }
+        function Write-Words($item) {
+            $heard = $item.SourceEventArgs.Result
+            if ($heard -and $heard.Confidence -ge 0.65) { [Console]::WriteLine('R' + ($heard.Text -replace '[\r\n]+',' ')) }
+        }
+        function Write-Fault($problem) {
+            $code = if ($problem) { $problem.GetBaseException().HResult } else { 4 }
+            if ($code -eq -2147024891) {
+                [Console]::WriteLine('EAllow microphone access in Windows settings, then press Resume.')
+            } else {
+                [Console]::WriteLine("T$code")
+            }
+        }
         $ear = [System.Speech.Recognition.SpeechRecognitionEngine]::new($info)
         $ear.LoadGrammar([System.Speech.Recognition.DictationGrammar]::new())
         try {
             $ear.SetInputToDefaultAudioDevice()
-            $heard = $ear.Recognize([TimeSpan]::FromSeconds(10))
+            $null = Register-ObjectEvent $ear SpeechRecognized -SourceIdentifier words
+            $null = Register-ObjectEvent $ear RecognizeCompleted -SourceIdentifier ended
+            $ear.RecognizeAsync([System.Speech.Recognition.RecognizeMode]::Multiple)
+            $last = 0
+            $format = $ear.AudioFormat
+            [Console]::WriteLine("I$($format.SamplesPerSecond) $($format.ChannelCount) 0")
+            while ($true) {
+                $events = @(Get-Event)
+                $finished = $events | Where-Object { $_.SourceIdentifier -eq 'ended' } | Select-Object -First 1
+                if ($finished) { [Console]::WriteLine('P') }
+                foreach ($item in $events) {
+                    Remove-Event -EventIdentifier $item.EventIdentifier
+                    if ($item.SourceIdentifier -eq 'words') { Write-Words $item }
+                }
+                if ($finished) { Write-Fault $finished.SourceEventArgs.Error; break }
+                $ticks = $ear.AudioPosition.Ticks
+                if ($ticks -gt $last) {
+                    $last = $ticks
+                    [Console]::WriteLine('A')
+                }
+                if ($ear.AudioState -eq 'Speech') { [Console]::WriteLine('V') }
+                Start-Sleep -Milliseconds 100
+            }
         } catch {
-            [Console]::WriteLine('ECheck the default microphone and microphone access, then press Talk.')
-            exit
+            $problem = $_.Exception
+            [Console]::WriteLine('P')
+            foreach ($item in (Get-Event -SourceIdentifier words -ErrorAction SilentlyContinue)) {
+                Write-Words $item
+            }
+            Write-Fault $problem
         } finally {
             $ear.Dispose()
         }
-        if ($heard -and $heard.Confidence -ge 0.65) { [Console]::WriteLine('R' + $heard.Text) } else { [Console]::WriteLine('F') }
         "#
     };
     cmd.args(["-NoProfile", "-NonInteractive", "-Command"])
@@ -171,56 +309,201 @@ fn speech_uses_only_recognized_text() {
 
 #[cfg(all(test, windows))]
 #[test]
+fn windows_waits_for_the_route_check_before_reading_the_reply() {
+    let cmd = command(true).unwrap();
+    let script = cmd.get_args().last().unwrap().to_string_lossy();
+    let ready = script.find("WriteLine('ready')").unwrap();
+    assert!(script.find("SpeechSynthesizer").unwrap() < ready);
+    assert!(ready < script.find("ReadToEnd()").unwrap());
+}
+
+#[cfg(all(test, windows))]
+#[test]
 fn speech_uses_the_local_default_input_and_handles_disconnect() {
     let cmd = command(false).unwrap();
     let script = cmd.get_args().last().unwrap().to_string_lossy();
-    assert!(script.contains("SetInputToDefaultAudioDevice") && script.contains("ECheck the default microphone"));
+    assert!(script.contains("SetInputToDefaultAudioDevice") && script.contains("AudioPosition.Ticks"));
     assert!(script.find("ReadByte()").unwrap() < script.find("SetInputToDefaultAudioDevice").unwrap());
+    assert!(script.contains("RecognizeMode]::Multiple"));
+    assert!(script.contains("Remove-Event") && script.contains("RecognizeCompleted"));
+    assert!(script.contains("Start-Sleep -Milliseconds 100"));
+    assert!(script.contains("GetBaseException().HResult") && script.contains("EAllow microphone access"));
+    for fault in ["Write-Fault $finished", "Write-Fault $problem"] {
+        let before = script.split_once(fault).unwrap().0;
+        let batch = before.rsplit_once("WriteLine('P')").unwrap().1;
+        assert!(batch.contains("Write-Words $item"));
+    }
     assert!(script.contains("finally") && script.contains("Dispose()"));
 }
 
+// A recognizer may wait for a complete phrase. Keep the previous words
+// open while the person is already speaking the next one.
+#[cfg(not(windows))]
+fn active(bytes: &[u8], floor: &mut f64) -> bool {
+    let energy = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            let sample = f64::from(i16::from_le_bytes([pair[0], pair[1]])) / 32768.;
+            sample * sample
+        })
+        .sum::<f64>();
+    let level = (energy / (bytes.len() / 2).max(1) as f64).sqrt();
+    *floor += (level - *floor) * if level < *floor { 0.6 } else { 0.045 };
+    level > (1.5 * *floor).max(0.003)
+}
+
+#[cfg(all(test, not(windows)))]
+#[test]
+fn silent_buffers_do_not_extend_the_turn() {
+    let mut floor = 0.001;
+    assert!(!active(&[0; 3200], &mut floor));
+    assert!(active(&[0, 32, 0, 224], &mut floor));
+    assert!(!active(&[0; 3200], &mut floor));
+}
+
+#[cfg(not(windows))]
+fn forward_pcm(mut pcm: impl std::io::Read, mut pipe: impl Write, status: mpsc::SyncSender<String>) {
+    let mut bytes = [0; 3200];
+    let mut floor = 0.001;
+    while pcm.read_exact(&mut bytes).is_ok() && pipe.write_all(&bytes).is_ok() {
+        if status.send("A".into()).is_err() {
+            return;
+        }
+        if active(&bytes, &mut floor) && status.send("V".into()).is_err() {
+            return;
+        }
+    }
+    // Block dispatch before closing stdin. PocketSphinx may deliver its
+    // final words only when it sees EOF.
+    let _ = status.send("P".into());
+    drop(pipe);
+}
+
+#[cfg(not(windows))]
+fn read_transcript(out: impl BufRead, legacy: bool, tx: mpsc::SyncSender<String>) {
+    for line in out.lines().map_while(Result::ok) {
+        if let Some(turn) = recognition(line.trim(), legacy)
+            && tx.send(turn).is_err()
+        {
+            return;
+        }
+    }
+    // Only the transcript reader can say there are no more words. A
+    // stalled reader after recorder EOF is covered by the seal deadline.
+    if !legacy {
+        let _ = tx.send("T5".into());
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+#[test]
+fn recorder_eof_keeps_final_words_before_recovery() {
+    let (tx, rx) = mpsc::sync_channel(8);
+    let mut sent = Vec::new();
+    forward_pcm(&[0; 3200][..], &mut sent, tx.clone());
+    assert_eq!(sent.len(), 3200);
+    read_transcript(&br#"{"t":"last words"}"#[..], false, tx);
+    assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["A", "P", "Rlast words", "T5"]);
+}
+
 impl Audio {
+    pub fn begin(&mut self) {
+        self.stop();
+        self.monitor = Some(Monitor::begin());
+    }
+
+    pub fn end_monitor(&mut self) {
+        self.monitor = None;
+    }
+
     pub fn start(&mut self, say: Option<&str>) -> Result<(), &'static str> {
+        self.stop();
+        let started = self.open(say);
+        if started.is_err() {
+            self.stop();
+        }
+        started
+    }
+
+    fn open(&mut self, say: Option<&str>) -> Result<(), &'static str> {
         let mut cmd = command(say.is_some())?;
         #[cfg(not(windows))]
         let legacy = std::path::Path::new(cmd.get_program()).ends_with("pocketsphinx_continuous");
         let fail = if say.is_some() {
             "Playback failed. Check the speakers and try again."
         } else {
-            "Check the default microphone and press Talk to try again."
+            "Check the default microphone and press Resume to try again."
         };
-        self.stop();
+        #[cfg(not(windows))]
+        let capture = say.is_none() && !legacy;
+        #[cfg(windows)]
+        let capture = false;
         cmd.stderr(Stdio::null())
-            .stdin(if cfg!(windows) || say.is_some() { Stdio::piped() } else { Stdio::null() })
-            .stdout(if say.is_some() { Stdio::null() } else { Stdio::piped() });
-        let child = &mut self.child.insert(spawn_owned(&mut cmd).map_err(|_| fail)?).process;
+            .stdin(if cfg!(windows) || capture || say.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(if say.is_some() && !cfg!(windows) { Stdio::null() } else { Stdio::piped() });
+        let child = &mut self
+            .child
+            .insert(spawn_owned(&mut cmd).map_err(|e| {
+                super::health::log("spawn", &e.raw_os_error().unwrap_or_default().to_string());
+                fail
+            })?)
+            .process;
         if let Some(text) = say {
-            let mut pipe = child.stdin.take().ok_or(fail)?;
-            let bytes = text.as_bytes().to_vec();
-            let (tx, rx) = mpsc::channel();
+            let pipe = child.stdin.take().ok_or(fail)?;
+            #[cfg(windows)]
+            let ready = child.stdout.take().ok_or(fail)?;
+            let speaker = Arc::new(Mutex::new(self.child.take()));
+            self.speaker = Some(speaker.clone());
+            let (result, rx) = mpsc::channel();
             self.result = Some(rx);
-            std::thread::spawn(move || {
-                let _ = tx.send(if pipe.write_all(&bytes).is_ok() { String::new() } else { format!("E{fail}") });
-            });
+            let playback = Playback {
+                speaker,
+                pipe,
+                #[cfg(windows)]
+                ready,
+                bytes: text.as_bytes().to_vec(),
+                result,
+            };
+            self.monitor.as_ref().ok_or(fail)?.requests.send(playback).map_err(|_| OUTPUT_CHANGED)?;
         } else {
             // Only permit microphone access after job assignment. EOF before that means parent death.
             #[cfg(windows)]
             child.stdin.take().ok_or(fail)?.write_all(&[1]).map_err(|_| fail)?;
             let out = child.stdout.take().ok_or(fail)?;
-            let (tx, rx) = mpsc::channel();
+            let (tx, rx) = mpsc::sync_channel(64);
+            #[cfg(not(windows))]
+            if capture {
+                let mut recorder = sb_core::quiet::command("/usr/bin/arecord");
+                recorder
+                    .args(["-q", "-t", "raw", "-f", "S16_LE", "-c", "1", "-r", "16000"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null());
+                let mic = self.recorder.insert(spawn_owned(&mut recorder).map_err(|e| {
+                    super::health::log("recorder", &e.raw_os_error().unwrap_or_default().to_string());
+                    "Can’t open arecord. Check that ALSA tools are installed."
+                })?);
+                let pcm = mic.process.stdout.take().ok_or(fail)?;
+                let pipe = child.stdin.take().ok_or(fail)?;
+                let status = tx.clone();
+                super::health::log("default-pcm", "16000 1 0");
+                std::thread::spawn(move || forward_pcm(pcm, pipe, status));
+            } else {
+                // Older continuous reads directly from ALSA and has no PCM monitor.
+                let _ = tx.send("L".into());
+            }
             self.result = Some(rx);
+            #[cfg(not(windows))]
+            std::thread::spawn(move || read_transcript(BufReader::new(out), legacy, tx));
+            #[cfg(windows)]
             std::thread::spawn(move || {
                 for line in BufReader::new(out).lines().map_while(Result::ok) {
                     let value = line.trim();
-                    if value.is_empty() {
-                        continue;
+                    if !value.is_empty() && tx.send(value.to_owned()).is_err() {
+                        break;
                     }
-                    #[cfg(windows)]
-                    let turn = value.to_owned();
-                    #[cfg(not(windows))]
-                    let Some(turn) = recognition(value, legacy) else { continue };
-                    let _ = tx.send(turn);
-                    break;
                 }
             });
         }
@@ -228,6 +511,9 @@ impl Audio {
     }
 
     pub fn poll(&mut self) -> Option<String> {
+        if self.monitor.as_ref().is_some_and(|m| m.changed.load(Ordering::Acquire)) {
+            return Some(format!("E{OUTPUT_CHANGED}"));
+        }
         if let Some(rx) = &self.result {
             return match rx.try_recv() {
                 Ok(line) if line.is_empty() => {
@@ -236,16 +522,30 @@ impl Audio {
                 }
                 Ok(line) => Some(line),
                 Err(TryRecvError::Empty) => None,
-                Err(_) => Some("EI couldn’t hear you. Check your microphone or type instead.".into()),
+                Err(_) if self.speaker.is_some() => {
+                    Some("EPlayback stopped. Check the output and press Resume.".into())
+                }
+                Err(_) => Some("T6".into()),
             };
         }
-        let status = self.child.as_mut()?.process.try_wait().ok()??;
+        let status = self.speaker.as_ref()?.lock().unwrap().as_mut()?.process.try_wait().ok()??;
+        if !status.success() {
+            super::health::log("output-error", &status.code().unwrap_or_default().to_string());
+        }
         Some(if status.success() { "D" } else { "EI couldn’t speak. You can still type." }.into())
     }
 
     pub fn stop(&mut self) {
         self.result = None;
-        if let Some(mut child) = self.child.take() {
+        #[cfg(not(windows))]
+        if let Some(mut mic) = self.recorder.take() {
+            let _ = mic.process.kill();
+            std::thread::spawn(move || {
+                let _ = mic.process.wait();
+            });
+        }
+        let speaker = self.speaker.take().and_then(|slot| slot.lock().unwrap().take());
+        if let Some(mut child) = self.child.take().or(speaker) {
             let _ = child.process.kill();
             std::thread::spawn(move || {
                 let _ = child.process.wait();
@@ -281,10 +581,35 @@ impl Audio {
             let mut cmd = sb_core::quiet::command("/usr/bin/aplay");
             if let Ok(mut child) = spawn_owned(cmd.stdin(Stdio::piped()).stderr(Stdio::null()).stdout(Stdio::null())) {
                 if let Some(mut input) = child.process.stdin.take() {
-                    let _ = input.write_all(data);
+                    std::thread::spawn(move || {
+                        let _ = input.write_all(data);
+                    });
                 }
+                for _ in 0..60 {
+                    if matches!(child.process.try_wait(), Ok(Some(_))) {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                let _ = child.process.kill();
                 let _ = child.process.wait();
             }
         });
     }
+}
+
+#[test]
+fn output_change_survives_hush_and_beats_a_pending_completion() {
+    let (requests, _rx) = mpsc::channel();
+    let (tx, result) = mpsc::channel();
+    tx.send("D".to_owned()).unwrap();
+    let mut audio = Audio::default();
+    audio.monitor = Some(Monitor { requests, changed: Arc::new(AtomicBool::new(true)) });
+    audio.result = Some(result);
+    let expected = Some(format!("E{OUTPUT_CHANGED}"));
+    assert_eq!(audio.poll(), expected);
+    audio.hush();
+    assert_eq!(audio.poll(), expected);
+    audio.end_monitor();
+    assert_eq!(audio.poll(), None);
 }

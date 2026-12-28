@@ -157,21 +157,23 @@ impl Harbor {
         };
         // A sub-chat that needs you has a card of its own on the board too. Here it's only behind its parent.
         let below: HashSet<&String> = b.subs.values().flatten().collect();
+        let sessions: HashMap<_, _> =
+            snap.machines.iter().flat_map(|m| m.sessions.iter().map(move |s| (&s.key, (s, m)))).collect();
         let (mut towers, mut groups) = (vec![], vec![]);
         for lane in &b.lanes {
             let Some(m) = snap.machine(&lane.machine) else { continue };
             let (name, label, os) = (m.name.clone(), m.label.clone(), m.os.clone());
             towers.push(Tower { machine: name, label, os, form: m.form.clone(), on: !m.is_offline() });
-            let sessions: HashMap<&String, &Session> = m.sessions.iter().map(|s| (&s.key, s)).collect();
             for (col, cell) in Column::ALL.iter().zip(&lane.cells) {
-                for s in cell.iter().filter(|k| !below.contains(k)).filter_map(|k| sessions.get(k)) {
+                for &(s, _) in cell.iter().filter(|k| !below.contains(k)).filter_map(|k| sessions.get(k)) {
                     let mut group = vec![ship(s, m, *col, None)];
                     let mut old = HashSet::new();
-                    let parked =
-                        b.under(&s.key).iter().filter_map(|k| snap.session(k)).filter(|x| x.parked(now)).count();
+                    let mut parked = 0;
                     for k in b.under(&s.key) {
-                        let Some(x) = snap.session(k) else { continue };
-                        let Some(on) = snap.machine(&x.machine) else { continue };
+                        let Some(&(x, on)) = sessions.get(k) else { continue };
+                        if x.parked(now) {
+                            parked += 1;
+                        }
                         group.push(ship(x, on, Column::of(x.lamp(now)), Some(s)));
                         if x.stale {
                             old.insert(&x.key);
@@ -405,6 +407,8 @@ mod tests {
         (subs[40].0, subs[50].0) = (Activity::Needs, Activity::Working);
         subs[99].1 = true;
         let h = boss(&subs);
+        assert_eq!(h.ships.len(), 101);
+        assert_eq!(h.ship("studio:s099").unwrap().under.as_ref().unwrap().0, "studio:boss");
         assert_eq!(drawn(&h), ["s040", "s050"], "what matters most keeps a boat");
         let rest = h.ships[0].rest.as_ref().unwrap();
         assert_eq!((rest.name.as_str(), rest.berth), ("97 more", Berth::Home));

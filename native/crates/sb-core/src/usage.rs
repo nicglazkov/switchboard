@@ -320,7 +320,11 @@ pub struct ExtraView {
 /// None when the account reports nothing about extra usage (an older helper, or a plan without it).
 pub fn extra_view(account: Option<&ApiAccount>) -> Option<ExtraView> {
     let e = account?.extra.as_ref()?;
-    let same = |a: &ApiMoney, b: &ApiMoney| a.currency == b.currency && a.exp == b.exp;
+    let same = |a: &ApiMoney, b: &ApiMoney| {
+        let code = a.currency.as_deref().unwrap_or("").trim();
+        a.exp.unwrap_or(2.0) == b.exp.unwrap_or(2.0)
+            && code.eq_ignore_ascii_case(b.currency.as_deref().unwrap_or("").trim())
+    };
     let (used, limit) = (e.used.as_ref(), e.limit.as_ref());
     let left = match (used, limit) {
         (Some(u), Some(l)) if same(u, l) => u.minor.zip(l.minor).and_then(|(spent, cap)| {
@@ -328,8 +332,10 @@ pub fn extra_view(account: Option<&ApiAccount>) -> Option<ExtraView> {
         }),
         _ => None,
     };
-    let pct = e.pct.and_then(pct_ok).or_else(|| match (used.and_then(|u| u.minor), limit.and_then(|l| l.minor)) {
-        (Some(u), Some(l)) if l > 0.0 => pct_ok(u / l * 100.0),
+    let pct = e.pct.and_then(pct_ok).or_else(|| match (used, limit) {
+        (Some(u), Some(l)) if same(u, l) => {
+            u.minor.zip(l.minor).filter(|(_, cap)| *cap > 0.0).and_then(|(spent, cap)| pct_ok(spent / cap * 100.0))
+        }
         _ => None,
     });
     let on = e.enabled == Some(true);
@@ -895,6 +901,28 @@ mod tests {
                 ..Default::default()
             }),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn equivalent_money_units_still_report_the_spend_limit() {
+        let mut a = extra(true, 8000.0, 7500.0);
+        let limit = a.extra.as_mut().unwrap().limit.as_mut().unwrap();
+        limit.currency = Some("usd".into());
+        limit.exp = None;
+        let v = extra_view(Some(&a)).unwrap();
+        assert_eq!((v.left.as_deref(), v.pct, v.state), (Some("$0.00"), Some(100.0), "Limit reached"));
+    }
+
+    #[test]
+    fn different_money_units_cannot_trigger_a_spend_limit() {
+        for (currency, exp) in [("EUR", 2.0), ("USD", 3.0)] {
+            let mut a = extra(true, 8000.0, 7500.0);
+            let limit = a.extra.as_mut().unwrap().limit.as_mut().unwrap();
+            limit.currency = Some(currency.into());
+            limit.exp = Some(exp);
+            let v = extra_view(Some(&a)).unwrap();
+            assert_eq!((v.left, v.pct, v.state), (None, None, "On"));
         }
     }
 

@@ -504,10 +504,20 @@ impl FindBar {
             return self.read(cx);
         }
         match res {
-            Err(e) => self.reading.error = Some(e.to_string()),
+            Err(e) => {
+                if newer {
+                    // Keep the failed read for Try again, even if the older history is complete.
+                    self.reading.owed = self.reading.owed.max(1);
+                    self.reading.polled = None;
+                }
+                self.reading.error = Some(e.to_string());
+            }
             Ok(a) if a.reset && newer => self.forget(),
             Ok(a) if newer && self.reading.end.is_some_and(|end| a.end <= end) => {
-                self.reading.owed = 0;
+                // A normal empty poll can precede the transcript write. Keep the delayed check.
+                if a.again {
+                    self.reading.owed = 0;
+                }
             }
             Ok(a) => {
                 let r = &mut self.reading;
@@ -892,6 +902,33 @@ mod tests {
             b.asked(cx);
         });
         (b, s)
+    }
+
+    #[gpui::test]
+    fn a_failed_last_poll_can_be_retried_after_history_is_complete(cx: &mut TestAppContext) {
+        let (bar, source) = bar(false, "word", cx);
+        bar.update(cx, |b, cx| {
+            b.took(&source, false, None, said(0, false, &[]), cx);
+            b.reading.polled = Some(Instant::now());
+            b.took(&source, true, None, Err(sb_core::CoreError::Unreachable), cx);
+            assert!(b.reading.task.is_none() && b.reading.error.is_some());
+            b.reading.error = None;
+            b.read(cx);
+            assert!(b.reading.task.is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn an_empty_first_poll_keeps_the_delayed_check(cx: &mut TestAppContext) {
+        let (bar, source) = bar(false, "word", cx);
+        bar.update(cx, |b, cx| {
+            b.took(&source, false, None, said(0, false, &[]), cx);
+            b.wrote();
+            b.read(cx);
+            b.took(&source, true, None, said(900, false, &[]), cx);
+            assert_eq!(b.reading.owed, 1);
+            assert!(b.reading.task.is_none());
+        });
     }
 
     #[gpui::test]

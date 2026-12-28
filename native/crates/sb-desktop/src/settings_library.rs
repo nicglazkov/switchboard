@@ -1,6 +1,8 @@
 //! Settings > Library: every tool in the library as a card (what it is, the keys it needs, each machine's copy, on
 //! for every new chat, its versions), and the two ways in: Import from a machine, and New tool (a chat builds it).
 
+use std::rc::Rc;
+
 use gpui::{
     AnyElement, ClickEvent, Context, Focusable, FontWeight, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::*, px, relative,
@@ -16,6 +18,7 @@ use crate::ui;
 /// Import: the machine picked and what it offers.
 #[derive(Default)]
 pub(super) struct Import {
+    request: Rc<()>,
     pub machine: Option<String>,
     pub sources: Option<Result<ApiLibrarySources, String>>,
 }
@@ -23,8 +26,46 @@ pub(super) struct Import {
 /// New tool: the machine it is built on, and the start in flight.
 pub(super) struct NewTool {
     pub machine: String,
-    pub sending: bool,
+    sending: Option<Rc<()>>,
     pub error: Option<String>,
+}
+
+impl Import {
+    fn accepts(&self, request: &Rc<()>) -> bool {
+        Rc::ptr_eq(&self.request, request)
+    }
+}
+
+#[test]
+fn returning_to_the_same_source_ignores_its_previous_lookup() {
+    let old = Import { machine: Some("test".into()), ..Default::default() };
+    let current = Import { machine: old.machine.clone(), ..Default::default() };
+    assert!(!current.accepts(&old.request));
+    assert!(current.accepts(&current.request));
+}
+
+impl NewTool {
+    fn finish(&mut self, request: &Rc<()>, result: Result<(), String>) -> bool {
+        if !self.sending.as_ref().is_some_and(|current| Rc::ptr_eq(current, request)) {
+            return false;
+        }
+        self.sending = None;
+        self.error = result.err();
+        true
+    }
+}
+
+#[test]
+fn an_earlier_build_reply_cannot_close_or_reset_the_next_form() {
+    let old = Rc::new(());
+    let next = Rc::new(());
+    let mut form = NewTool { machine: "test".into(), sending: Some(next.clone()), error: None };
+    assert!(!form.finish(&old, Ok(())));
+    assert!(!form.finish(&old, Err("late".into())));
+    assert!(form.sending.is_some() && form.error.is_none());
+    assert!(form.finish(&next, Err("offline".into())));
+    assert!(form.sending.is_none());
+    assert_eq!(form.error.as_deref(), Some("offline"));
 }
 
 fn size_text(bytes: u64) -> String {
@@ -71,7 +112,7 @@ impl SettingsView {
         } else {
             let snap = &self.app.read(cx).snap;
             let machine = snap.machines.iter().find(|m| !m.is_offline()).map(|m| m.name.clone()).unwrap_or_default();
-            self.lib_new = Some(NewTool { machine, sending: false, error: None });
+            self.lib_new = Some(NewTool { machine, sending: None, error: None });
             self.lib_name.update(cx, |f, cx| {
                 f.set_value("", window, cx);
                 f.focus(window, cx);
@@ -83,13 +124,13 @@ impl SettingsView {
 
     /// Import: what `machine` can give (its skills and MCP servers).
     fn import_from(&mut self, machine: String, cx: &mut Context<Self>) {
-        self.lib_import = Some(Import { machine: Some(machine.clone()), sources: None });
+        let request = Rc::new(());
+        self.lib_import = Some(Import { request: request.clone(), machine: Some(machine.clone()), sources: None });
         let core = self.app.read(cx).core.clone();
         cx.spawn(async move |this, cx| {
-            let m2 = machine.clone();
-            let res = cx.background_executor().spawn(async move { core.library_sources(&m2) }).await;
+            let res = cx.background_executor().spawn(async move { core.library_sources(&machine) }).await;
             let _ = this.update(cx, |v, cx| {
-                if let Some(imp) = v.lib_import.as_mut().filter(|i| i.machine.as_deref() == Some(machine.as_str())) {
+                if let Some(imp) = v.lib_import.as_mut().filter(|i| i.accepts(&request)) {
                     imp.sources = Some(res.map_err(|e| e.to_string()));
                 }
                 cx.notify();
@@ -108,7 +149,7 @@ impl SettingsView {
         let name = self.lib_name.read(cx).value().trim().to_string();
         let brief = self.lib_brief.read(cx).value().trim().to_string();
         let Some(n) = self.lib_new.as_mut() else { return };
-        if n.sending {
+        if n.sending.is_some() {
             return;
         }
         if !valid_tool_name(&name) {
@@ -132,7 +173,8 @@ impl SettingsView {
             });
             return cx.notify();
         }
-        n.sending = true;
+        let request = Rc::new(());
+        n.sending = Some(request.clone());
         n.error = None;
         let machine = n.machine.clone();
         let me = cx.entity().downgrade();
@@ -143,14 +185,12 @@ impl SettingsView {
                 &brief,
                 move |res, cx| {
                     let _ = me.update(cx, |v, cx| {
-                        match res {
-                            Ok(()) => v.lib_new = None,
-                            Err(e) => {
-                                if let Some(n) = v.lib_new.as_mut() {
-                                    n.sending = false;
-                                    n.error = Some(e);
-                                }
-                            }
+                        let Some(n) = v.lib_new.as_mut() else { return };
+                        if !n.finish(&request, res) {
+                            return;
+                        }
+                        if n.error.is_none() {
+                            v.lib_new = None;
                         }
                         cx.notify();
                     });
@@ -1207,7 +1247,7 @@ impl SettingsView {
             .line_height(relative(1.5))
             .text_color(t.ink)
             .child(gpui_base::Textarea::new(&self.lib_brief));
-        let sending = n.sending;
+        let sending = n.sending.is_some();
         Self::panel(
             t,
             "lib-new-x",

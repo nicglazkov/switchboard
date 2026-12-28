@@ -408,7 +408,7 @@ pub async fn serve(shared: Arc<Shared>, listener: tokio::net::TcpListener) -> st
 /// What asking the running helper came to.
 enum Asked {
     Yes(Value),
-    /// It answered, and said no.
+    /// Refused, or the outcome is unknown. Never retry locally.
     No(String),
     /// Nothing listens there: no helper is running with keys on.
     Nobody,
@@ -416,9 +416,16 @@ enum Asked {
 
 async fn ask(k: &Shared, method: &str, path: &str, body: Option<Value>, secs: u64) -> Asked {
     let addr = k.ports.control.to_string();
-    match crate::http_json(&addr, method, path, body.as_ref(), Duration::from_secs(secs)).await {
+    asked(crate::request_json(&addr, method, path, body.as_ref(), Duration::from_secs(secs)).await)
+}
+
+fn asked(reply: std::io::Result<(u16, Value)>) -> Asked {
+    match reply {
         Ok((200, v)) if v["ok"] == true => Asked::Yes(v),
-        Ok((0, _)) | Err(_) => Asked::Nobody,
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => Asked::Nobody,
+        Err(_) | Ok((0, _)) => {
+            Asked::No("No clear reply from the helper. Check the result before trying again.".into())
+        }
         Ok((status, v)) => Asked::No(
             v["error"].as_str().map(str::to_string).unwrap_or_else(|| format!("The helper answered {status}.")),
         ),
@@ -441,9 +448,8 @@ fn ago(now: u64, then: u64) -> String {
     }
 }
 
-/// What `status` says when something else has the control port. `answer` is what came back from it, and `open` whether
-/// anything listens there at all.
-fn port_taken(at: SocketAddr, answer: &Result<(u16, Value), String>, open: bool) -> Option<String> {
+/// What `status` says when something else has the control port or the reply never arrived.
+fn port_taken(at: SocketAddr, answer: &std::io::Result<(u16, Value)>) -> Option<String> {
     let port = at.port();
     let other = match answer {
         Ok((_, v)) if v["ok"].is_boolean() => match v["version"].as_str() {
@@ -451,7 +457,8 @@ fn port_taken(at: SocketAddr, answer: &Result<(u16, Value), String>, open: bool)
             Some(v) => format!("switchboard-node {v}"),
             None => "an older switchboard-node".into(), // (those don't say which while keys are off)
         },
-        Err(_) if !open => return None,
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => return None,
+        Err(_) => return Some(format!("Problem: couldn't read the helper's reply on port {port}.")),
         _ => {
             return Some(format!(
                 "Problem: another program has port {port}, so the app on this computer and commands like \
@@ -471,18 +478,30 @@ fn port_taken(at: SocketAddr, answer: &Result<(u16, Value), String>, open: bool)
 /// and the port is the helper's.
 pub async fn status_lines() -> Option<Vec<String>> {
     let k = Shared::here(&crate::config_path()).ok()?;
+    status_for(&k).await
+}
+
+async fn status_for(k: &Shared) -> Option<Vec<String>> {
     let at = k.ports.control;
-    let answer = crate::http_json(&at.to_string(), "GET", "/status", None, Duration::from_secs(5)).await;
-    let open = answer.is_ok() || tokio::net::TcpStream::connect(at).await.is_ok();
-    match (keys_lines(&k).await, port_taken(at, &answer, open)) {
+    let answer = crate::request_json(&at.to_string(), "GET", "/status", None, Duration::from_secs(5)).await;
+    let taken = port_taken(at, &answer);
+    if answer.is_err() && taken.is_some() {
+        return Some(taken.into_iter().collect());
+    }
+    match (keys_lines(k, asked(answer)), taken) {
         (None, None) => None,
         (keys, taken) => Some(keys.into_iter().flatten().chain(taken).collect()),
     }
 }
 
-async fn keys_lines(k: &Shared) -> Option<Vec<String>> {
-    match ask(k, "GET", "/status", None, 5).await {
-        Asked::Yes(v) => Some(lines_of(&serde_json::from_value::<Status>(v).ok()?)),
+fn keys_lines(k: &Shared, answer: Asked) -> Option<Vec<String>> {
+    match answer {
+        Asked::Yes(v) => Some(match serde_json::from_value::<Status>(v) {
+            Ok(status) => lines_of(&status),
+            Err(_) => {
+                vec!["Problem: the helper returned an incomplete status. Check its version and try again.".into()]
+            }
+        }),
         // (a helper answers on the control port with keys off too: that is "off", not a problem)
         Asked::No(_) if k.role() == crate::keys::Role::Off => None,
         Asked::No(why) => Some(vec!["Keys: on, and not running.".into(), format!("Problem: {why}")]),
@@ -504,6 +523,7 @@ pub fn lines_of(s: &Status) -> Vec<String> {
     if s.role == "home" {
         out.push(format!("Keys: on. This is the home computer ({}).", s.id.short()));
         out.push(match s.devices {
+            0 if s.problems.iter().any(|p| p == crate::keys::PAIRED_UNREAD) => "Paired devices: unknown".to_string(),
             0 => "Paired devices: none yet. Add one with: switchboard-node code".to_string(),
             1 => "Paired devices: 1 (switchboard-node devices lists it)".to_string(),
             n => format!("Paired devices: {n} (switchboard-node devices lists them)"),
@@ -1164,20 +1184,55 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_reply_never_allows_a_second_restore() {
+        use std::io::ErrorKind::*;
+        assert!(matches!(asked(Err(ConnectionRefused.into())), Asked::Nobody));
+        for kind in [TimedOut, UnexpectedEof, ConnectionReset, PermissionDenied] {
+            assert!(matches!(asked(Err(kind.into())), Asked::No(_)));
+        }
+        assert!(matches!(asked(Ok((0, Value::Null))), Asked::No(_)));
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_status_is_not_keys_off_or_a_second_request() {
+        use crate::keys::{Places, Ports};
+        use tokio::io::AsyncWriteExt;
+        let dir = crate::testdir::path("incomplete-status");
+        let places = Places::new(&dir.join("node.json"), &dir, &|_| None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut ports = Ports::new(&|_| None).unwrap();
+        ports.control = listener.local_addr().unwrap();
+        let k = Shared::new(places, ports, None, "");
+        let answer = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            sb_link::http1::read_head(&mut stream).await.unwrap();
+            let body = json!({"ok": true, "version": crate::VERSION}).to_string();
+            let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            stream.write_all(reply.as_bytes()).await.unwrap();
+            drop(stream);
+            listener.accept().await.unwrap()
+        };
+        tokio::select! {
+            lines = status_for(&k) => assert!(lines.unwrap()[0].contains("incomplete status")),
+            _ = answer => panic!("asked for status twice"),
+        }
+    }
+
+    #[test]
     fn a_taken_port_is_said() {
         let at = "127.0.0.1:8137".parse().unwrap();
-        let ours = |v: Value| port_taken(at, &Ok((503, v)), true);
+        let ours = |v: Value| port_taken(at, &Ok((503, v)));
         assert_eq!(ours(json!({"ok": false, "kind": "off", "version": crate::VERSION})), None);
         assert_eq!(ours(json!({"ok": true, "version": crate::VERSION})), None);
-        assert_eq!(port_taken(at, &Err("nobody".into()), false), None);
+        assert_eq!(port_taken(at, &Err(std::io::ErrorKind::ConnectionRefused.into())), None);
+        let lost = port_taken(at, &Err(std::io::ErrorKind::UnexpectedEof.into())).unwrap();
+        assert!(lost.contains("couldn't read") && lost.contains("8137"));
         let old = ours(json!({"ok": false, "kind": "off"})).unwrap();
         assert!(old.starts_with("Problem: an older switchboard-node has port 8137, and this is "), "{old}");
         let old = ours(json!({"ok": true, "version": "0.9.22"})).unwrap();
         assert!(old.starts_with("Problem: switchboard-node 0.9.22 has port 8137"), "{old}");
-        for (answer, open) in
-            [(Ok((404, Value::Null)), true), (Ok((200, json!({"a": 1}))), true), (Err("no".into()), true)]
-        {
-            let l = port_taken(at, &answer, open).unwrap();
+        for answer in [Ok((404, Value::Null)), Ok((200, json!({"a": 1})))] {
+            let l = port_taken(at, &answer).unwrap();
             assert!(l.starts_with("Problem: another program has port 8137"), "{l}");
         }
     }

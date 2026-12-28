@@ -685,6 +685,8 @@ impl BoardView {
                 let hover = t.hover;
                 div()
                     .id(SharedString::from(format!("{prefix}-{p:?}")))
+                    .role(gpui::Role::Button)
+                    .aria_label(p.title().to_string())
                     .h(px(30.))
                     .px(px(8.))
                     .flex_none()

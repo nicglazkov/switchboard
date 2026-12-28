@@ -849,6 +849,12 @@ impl BoardView {
         .detach();
     }
 
+    // Back or a manual connection can retire the search while answers are still arriving.
+    fn auto_connecting(&self, cx: &gpui::App) -> bool {
+        let app = self.app.read(cx);
+        self.setup.is_none() && !app.keys.offer_join() && (self.find_view || app.core.needs_server())
+    }
+
     fn heard(&mut self, run: u64, h: Heard, cx: &mut Context<Self>) {
         match h {
             Heard::Found(a) => {
@@ -860,15 +866,18 @@ impl BoardView {
                 // Exactly one answered: connect to it, unless the setup is open (it reads the result itself), or
                 // this computer can join with a code: then the code is asked for, and what answered is listed
                 // under Advanced for whoever wants the address after all.
-                if self.setup.is_none()
-                    && !self.app.read(cx).keys.offer_join()
+                if self.auto_connecting(cx)
                     && let Some(f) = self.find.take_single()
                 {
                     self.joining = Some(f.clone());
                     // A moment on the found server, so the screen does not just flash past.
                     cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(Duration::from_millis(700)).await;
-                        let _ = this.update(cx, |v, cx| v.use_found(&f.url, cx));
+                        let _ = this.update(cx, |v, cx| {
+                            if v.auto_connecting(cx) && v.find.show() == Show::Connecting(f.clone()) {
+                                v.use_found(&f.url, cx);
+                            }
+                        });
                     })
                     .detach();
                 }
@@ -1092,6 +1101,24 @@ mod tests {
             assert!(v.find.started() && !v.find.searching());
             let names: Vec<_> = v.find.found().iter().map(|f| f.name.as_str()).collect();
             assert_eq!(names, ["studio", "tower"]);
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn returning_to_the_saved_address_ignores_a_late_search_result(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        let w = cx.add_window(|window, cx| BoardView::new(None, window, cx));
+        w.update(cx, |v, _, cx| {
+            app.read(cx).core.set_servers(vec!["http://127.0.0.1:1".into()]);
+            v.find_view = true;
+            let run = v.find.start();
+            v.find.add(run, "other", "http://other.local:8130");
+            assert!(v.auto_connecting(cx));
+            v.find_view = false;
+            v.heard(run, Heard::Done(None), cx);
+            assert!(v.joining.is_none());
+            assert!(!v.auto_connecting(cx));
         })
         .unwrap();
     }

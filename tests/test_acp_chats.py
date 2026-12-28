@@ -243,6 +243,11 @@ class RunTest(ChatBase):
         self.quiet(sid)
         pid = int((self.fake / 'server').read_text())
         self.assertTrue(self.runs(pid))
+        if WIN:
+            from tests.helpers import require_window_list, require_wmi
+            self.addCleanup(self.sb._win_started, pid, self.sb._win_started(pid))
+            require_window_list()
+            require_wmi(pid)
         self.ok('stop', sid=sid)
         until(lambda: not self.runs(pid), 'it is ended')
 
@@ -633,8 +638,20 @@ class HandTest(ChatBase):
         self.assertIs(self.sb._acp_take, real)
 
 
-WINDOW = ('import ctypes, subprocess, sys, time; '
-          'ctypes.windll.user32.CreateWindowExW(0, "STATIC", "x", 0x10CF0000, 0, 0, 200, 100, None, None, None, None); ')
+WINDOW = """
+import ctypes, subprocess, sys, time
+user = ctypes.WinDLL('user32', use_last_error=True)
+user.CreateWindowExW.restype = ctypes.c_void_p
+user.IsWindowVisible.argtypes = (ctypes.c_void_p,)
+ctypes.set_last_error(0)
+window = user.CreateWindowExW(0, "STATIC", "x", 0x10CF0000, 0, 0, 200, 100, None, None, None, None)
+if not window:
+    if ctypes.get_last_error() == 5:
+        sys.exit(73)
+    raise ctypes.WinError(ctypes.get_last_error())
+if not user.IsWindowVisible(window):
+    raise RuntimeError("the fixture window is hidden")
+"""
 KEEPER = """
 import importlib.util, json, os, subprocess, sys
 spec = importlib.util.spec_from_file_location("sb", sys.argv[1])
@@ -644,6 +661,9 @@ assert sb._win_note_all()
 agent = subprocess.Popen([sys.executable, "-c", *sys.argv[2:]], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                          creationflags=0x08000000)
 pid = int(agent.stdout.readline())
+if pid <= 0:
+    agent.wait(timeout=5)
+    sys.exit(73 if pid == -73 else 1)
 at = sb._win_started(pid)
 def show(when):
     procs, windows, job = sb._codex_ps(), sb._win_windows(), sb._win_in_job()
@@ -673,7 +693,7 @@ os._exit(0)
 QUIET = 'stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=0x08000000'
 # An agent that starts the program its argument says, waits for its first line, and says its number
 AGENT = ('import subprocess, sys, time; p = subprocess.Popen([sys.executable, "-c", sys.argv[1]], stdout=subprocess.PIPE, ' + QUIET + '); '
-         'p.stdout.readline(); print(p.pid, flush=True); time.sleep(60)')
+         'ready = p.stdout.readline(); print(p.pid if ready else -p.wait(), flush=True); time.sleep(60 if ready else 0)')
 # One whose shell started a server and is gone
 SHELL = ('import subprocess, sys; p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], stdout=subprocess.DEVNULL, ' + QUIET + '); '
          'print(p.pid)')
@@ -684,31 +704,38 @@ AGENT_ONE_CONSOLE = AGENT.replace(', creationflags=0x08000000', '').replace('sys
 SLEEP = 'print(1, flush=True); import time; time.sleep(60)'
 
 
-def no_desktop():
-    """Windows: whether this runs in session 0, as over ssh, where no program's window is ever on a screen."""
-    import ctypes
-    n = ctypes.c_ulong(1)
-    return bool(ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(n))) and n.value == 0
-
-
 @unittest.skipUnless(os.name == 'nt', 'looks at real processes of Windows')
 class WinJobTest(unittest.TestCase):
     def keeper(self, *agent, above=(), without=''):
         """A stand-in for a keeper: it starts an agent, ends it, and is gone at once. (the agent is over, its program still ran, it was
         named as still running)"""
+        from tests.helpers import require_job
+        require_job()
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.sb = fresh_sb(tmp.name)
         r = subprocess.run([*above, sys.executable, '-c', KEEPER, self.sb.__file__, *agent], capture_output=True, text=True, timeout=60,
                            env=dict(os.environ, WITHOUT=without))
         print(f'\n{self._testMethodName}\n{r.stderr}', file=sys.stderr)  # also when it passes: computers differ in this
+        if r.returncode == 73 and (above or agent[1].startswith(WINDOW)):
+            self.skipTest('Windows denied creation of the fixture window.')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.pid, at, over, ran, named = json.loads(r.stdout)
         self.addCleanup(self.sb._win_started, self.pid, at)
         return over, ran, self.pid in named
 
+    def check_ended(self, above=()):
+        from tests.helpers import require_window_list, require_wmi
+        require_window_list()
+        over, ran, named = self.keeper(AGENT, SLEEP, above=above)
+        self.assertTrue(over)
+        self.assertEqual(ran, named)
+        if ran:
+            require_wmi(self.pid)
+        self.assertFalse(ran)
+
     def test_what_hangs_under_the_agent_ends_with_it(self):
-        self.assertEqual(self.keeper(AGENT, SLEEP), (True, False, False))
+        self.check_ended()
 
     def test_without_a_list_only_the_agent_is_ended_and_the_rest_is_named(self):
         for what in ('_win_windows', 'claude_procs'):
@@ -721,11 +748,9 @@ class WinJobTest(unittest.TestCase):
 
     def test_a_window_above_the_keeper_changes_nothing(self):
         above = (sys.executable, '-c', WINDOW + 'sys.exit(subprocess.run(sys.argv[1:]).returncode)')
-        self.assertEqual(self.keeper(AGENT, SLEEP, above=above), (True, False, False))
+        self.check_ended(above)
 
     def test_a_program_with_a_window_stays(self):
-        if no_desktop():
-            self.skipTest('needs somebody signed in at the screen')
         self.assertEqual(self.keeper(AGENT, WINDOW + SLEEP), (True, True, True))
         time.sleep(1)
         self.assertTrue(self.sb._pid_alive(self.pid), 'also once the keeper is gone')

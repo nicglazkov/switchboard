@@ -101,7 +101,7 @@ impl Chat {
 
     /// Who wrote what the person did not.
     pub fn agent_name(&self) -> &'static str {
-        if self.agent.as_deref() == Some("codex") { "Codex" } else { "Claude" }
+        crate::accounts::Agent::known(self.agent.as_deref()).map_or("Unknown provider", crate::handover::provider)
     }
 
     /// The order of the list: the newest match first.
@@ -151,7 +151,11 @@ impl Hit {
     /// Where the found words are in the whole message.
     pub fn marks(&self, text: &str) -> Vec<std::ops::Range<usize>> {
         let mut out: Vec<std::ops::Range<usize>> = Vec::new();
-        for (word, _) in self.parts.iter().filter(|(w, on)| *on && !w.trim().is_empty()) {
+        let mut seen = HashSet::new();
+        for (word, on) in &self.parts {
+            if !*on || word.trim().is_empty() || !seen.insert(word) {
+                continue;
+            }
             out.extend(text.match_indices(word.as_str()).map(|(at, w)| at..at + w.len()));
         }
         out.sort_by_key(|r| (r.start, std::cmp::Reverse(r.end)));
@@ -217,7 +221,7 @@ impl Found {
         self.total = if page.missing.iter().any(|m| m.why.as_deref() == Some("off")) {
             page.total.max(self.chats.len() as u64)
         } else {
-            self.total.max(page.total)
+            self.total.max(page.total).max(self.chats.len() as u64)
         };
         self.missing.retain(|m| page.missing.iter().all(|n| n.machine != m.machine));
         self.missing.extend(page.missing);
@@ -235,8 +239,11 @@ impl Found {
         };
         let kept: Vec<Chat> = old.chats.into_iter().filter(silent).collect();
         if !kept.is_empty() {
-            self.total = self.total.max(old.total);
             self.chats.extend(kept);
+            if !self.missing.iter().any(|m| m.why.as_deref() == Some("off")) {
+                self.total = self.total.max(old.total);
+            }
+            self.total = self.total.max(self.chats.len() as u64);
             self.chats.sort_by(Chat::order);
         }
     }
@@ -462,9 +469,22 @@ mod tests {
     }
 
     #[test]
+    fn search_names_the_provider_of_the_reply() {
+        let name = |agent: &str| Chat { agent: Some(agent.into()), ..Default::default() }.agent_name();
+        assert_eq!(name("codex"), "Codex");
+        assert_eq!(name("opencode"), "OpenCode");
+        assert_eq!(name("future"), "Unknown provider");
+    }
+
+    #[test]
     fn overlapping_words_are_marked_once() {
         let h = Hit { parts: vec![("head".into(), true), ("header".into(), true)], ..Default::default() };
         assert_eq!(h.marks("a header"), vec![2..8]);
+        let repeated = Hit { parts: vec![("a".into(), true); 100], ..Default::default() };
+        let marks = repeated.marks(&"a".repeat(1000));
+        assert_eq!(marks.len(), 1000);
+        // Retaining non-overlapping ranges does not shrink the buffer. Catch collecting all 100 copies first.
+        assert!(marks.capacity() < 100_000);
     }
 
     #[test]
@@ -588,8 +608,10 @@ mod tests {
         f.reading =
             vec![Reading { machine: "tower".into(), label: "Tower".into(), partial: true, ..Default::default() }];
         let mut more = page(&[("studio", "a", 9.), ("studio", "b", 5.)], None);
+        more.total = 1;
         more.missing = missing("laptop");
         f.add(more);
+        assert_eq!(f.total, 2);
         assert_eq!((sids(&f), f.next.is_none()), (vec!["a", "b"], true));
         assert_eq!(f.gaps(), ["laptop is off.", "Tower is still reading its older chats."]);
         let mut more = page(&[], None);
@@ -652,6 +674,17 @@ mod tests {
     }
 
     #[test]
+    fn a_silent_computer_does_not_restore_the_total_of_a_disabled_one() {
+        let mut f = page(&[("s", "a", 9.), ("t", "b", 8.), ("u", "c", 7.)], None);
+        let mut new = page(&[("s", "a", 9.)], None);
+        new.missing = missing("t");
+        new.missing.push(Missing { machine: "u".into(), why: Some("off".into()), ..Default::default() });
+        f.renew(new);
+        assert_eq!(sids(&f), ["a", "b"]);
+        assert_eq!(f.total, 2);
+    }
+
+    #[test]
     fn a_computer_that_drops_out_keeps_its_chats_and_the_place_stays() {
         let mut f = page(&[("s", "a", 9.), ("t", "b", 8.), ("s", "c", 7.), ("s", "d", 6.)], None);
         let mut new = page(&[("s", "new", 10.), ("s", "a", 9.), ("s", "d", 6.)], None);
@@ -661,6 +694,10 @@ mod tests {
         assert_eq!(sids(&f), ["new", "a", "b", "d"], "c is gone, and its computer answered");
         assert_eq!(f.total, 4);
         assert_eq!([0, 1, 2, 9].map(|ix| old.place_in(ix, &f.chats)), [1, 2, 3, 4]);
+        let mut fresh = page(&[("s", "new", 10.), ("s", "a", 9.), ("s", "c", 7.), ("s", "d", 6.)], None);
+        fresh.missing = missing("t");
+        f.renew(fresh);
+        assert_eq!((f.total, f.chats.len()), (5, 5));
     }
 
     #[test]

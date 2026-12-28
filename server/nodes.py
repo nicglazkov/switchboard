@@ -8,6 +8,7 @@ The hub owns pairing and the links (native/crates/sb-hub/src/nodeapi.rs). The se
 - answers POST /api/pair (Add a machine) with a code from the hub and the command to run on the new machine.
 """
 import http.client, ipaddress, json, os, re, shlex, socket, sys, threading, time, urllib.error, urllib.request
+from itertools import count
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -46,11 +47,15 @@ def hub_call(method, path, body=None, timeout=10, hub=None):
     except urllib.error.HTTPError as e:
         try:
             v = json.loads(e.read() or b'{}')
-        except (ValueError, OSError):
+        except (ValueError, OSError, http.client.HTTPException, RecursionError):
             v = {}
         e.close()
         msg = (v.get('error') if isinstance(v, dict) else None) or f'the hub answered {e.code}'
-        midway = e.code >= 500 and 'linked to the hub right now' not in msg
+        refused = e.code == 503 and isinstance(msg, str) and (
+            msg.endswith(" isn't linked to the hub right now.")
+            or msg == "Can't tell which computers are linked to the hub right now. Nothing was sent."
+            or msg == "Your home computer can't read its list of linked computers right now.")
+        midway = e.code >= 500 and not refused
         raise (fleet_mod.MaybeDelivered if midway else OSError)(msg)
     except urllib.error.URLError as e:  # the request never left: nothing listens there
         if isinstance(e.reason, (TimeoutError, socket.timeout, BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
@@ -61,7 +66,7 @@ def hub_call(method, path, body=None, timeout=10, hub=None):
         # HTTPException: an answer cut off part way (IncompleteRead, BadStatusLine) is no OSError, so it used to get
         # past every caller that expects one, and a poll or a request ended in a traceback.
         raise fleet_mod.MaybeDelivered(f'the hub did not answer ({e or type(e).__name__})')
-    except ValueError:
+    except (ValueError, RecursionError):
         raise fleet_mod.MaybeDelivered("the hub's answer could not be read")
 
 
@@ -79,7 +84,9 @@ def transport(target, req, timeout, hub=None, sleep=time.sleep, clock=time.monot
         while True:
             left = max(1, end - clock())
             r = hub_call('POST', f'/internal/rpc/{target[len(PREFIX):]}?timeout={round(left)}', req, timeout=left + 5, hub=hub)
-            if not isinstance(r, dict) or not r.get('node_busy'):
+            if not isinstance(r, dict) or not r:
+                raise fleet_mod.MaybeDelivered("The computer's answer could not be read.")
+            if r.get('node_busy') is not True or r.get('ok') is not False:
                 return r
             wait = BUSY_WAITS[min(n, len(BUSY_WAITS) - 1)]
             if end - clock() - wait - LINE_WAIT < timeout / 2:
@@ -93,9 +100,10 @@ NOT_LINKED = 'not linked to the hub any more. Link it again from Add a computer,
 
 
 _sync_lock = threading.Lock()
+_sync_serial = count(1)
 
 
-def sync(fleet, hub=None):
+def sync(fleet, hub=None, *, poll_new=True):
     """Bring the fleet in line with the hub's paired machines: add new ones and mark the ones the hub no longer
     lists as not linked. An ssh machine always keeps its name (the hub refuses to pair it). True when something
     changed; None when the hub could not be asked, and then nothing changes.
@@ -103,22 +111,37 @@ def sync(fleet, hub=None):
     A linked machine the hub does not list is never dropped here: the hub answers with an empty list when it lost
     its own file, and dropping would throw away the machine's name, folder and place in the list. It stays, offline,
     and picks up where it was when it is linked again. Only Settings removes a machine (server.machines_post)."""
+    serial = next(_sync_serial)
+    started = time.monotonic()
     try:
         r = hub_call('GET', '/internal/nodes', timeout=3, hub=hub)
     except OSError:
-        return None
-    nodes = r.get('nodes') if isinstance(r, dict) else None
-    if not isinstance(nodes, list):
-        return None
+        r = None
+    nodes = r.get('nodes') if isinstance(r, dict) and r.get('ok', True) is True else None
     with _sync_lock:
-        return _sync_locked(fleet, nodes)
+        # The linker and poller ask in parallel. An older answer must not undo a new pairing.
+        if serial < fleet.last_sync:
+            return False if isinstance(nodes, list) else None
+        fleet.last_sync = serial
+        if not isinstance(nodes, list):
+            fleet.node_offline = {}
+            return None
+        return _sync_locked(fleet, nodes, poll_new, started)
 
 
-def _sync_locked(fleet, nodes):
-    want = {n['name']: n for n in nodes if isinstance(n, dict) and isinstance(n.get('name'), str)}
+def _sync_locked(fleet, nodes, poll_new, started):
+    want = {n['name']: n for n in nodes if isinstance(n, dict) and isinstance(n.get('name'), str)
+            and fleet_mod.NAME_RE.fullmatch(n['name'])}
     changed = False
     seen = fleet.node_links
-    fleet.links_at = time.monotonic()
+    # A partial answer cannot renew the last sighting of a link it omitted.
+    if len(want) == len(nodes) and all(isinstance(n.get('online'), bool) for n in want.values()):
+        fleet.links_at = started
+    if len(want) == len(nodes):
+        fleet.node_offline = {name: started + fleet_mod.LINK_FRESH for name, n in want.items()
+                              if n.get('online') is False}
+    else:
+        fleet.node_offline = {}
     # Machines the hub does not list are not asked (fleet._poll_one): the hub would only say "No linked machine is
     # named X.", which would replace the line below that says what to do about it.
     gone = fleet.unlinked
@@ -136,14 +159,19 @@ def _sync_locked(fleet, nodes):
                 changed |= fleet.note_paired(name, n.get('paired'), reset=name in returned)
             if text('version'):  # what its switchboard-node said when it linked, kept while it is away (updates.py)
                 fleet.__dict__.setdefault('node_versions', {})[name] = text('version')
-            if n.get('online') and seen.get(name) != n.get('since') and (fleet.machines.get(name) or {}).get('target') == m['target']:
+            if (fleet.machines.get(name) or {}).get('target') != m['target']:
+                continue
+            if n.get('online') is True and (name not in seen or seen[name] != n.get('since')):
                 seen[name] = n.get('since')
-                fleet.poll_one(name)  # just linked (or linked again): it shows now, not at the next poll
-            elif n.get('online') is False and (fleet.state.get(name) or {}).get('online') and name in seen:
+                if poll_new and n.get('since') is not None:  # older links are polled in the regular round
+                    fleet.poll_one(name)
+            elif n.get('online') is False and name in seen:
                 seen.pop(name, None)
-                fleet.store(name, {'online': False, 'slow': False, 'error': 'its link to the hub dropped'})  # offline now, not at the next poll
+                fleet.store(name, {'online': False, 'slow': False, 'error': 'its link to the hub dropped'}, link_down=True)  # offline now, not at the next poll
         except Exception:
             continue
+    if len(want) != len(nodes):
+        return changed
     for name in list(fleet.order):
         m = fleet.machines.get(name) or {}  # the poller and the linker both sync: it may be gone already
         if str(m.get('target') or '').startswith(PREFIX) and name not in want:
@@ -156,7 +184,7 @@ def _sync_locked(fleet, nodes):
                     fleet_mod.log(f'{name}: Antigravity sub-chats ask first again, because it is no longer linked')
             if name not in gone or st.get('online') is not False or st.get('error') != NOT_LINKED:
                 gone.add(name)
-                fleet.store(name, {'online': False, 'slow': False, 'error': NOT_LINKED})
+                fleet.store(name, {'online': False, 'slow': False, 'error': NOT_LINKED}, link_down=True)
     return changed
 
 
@@ -303,7 +331,7 @@ def control_call(method, path, body=None, timeout=10, control=None):
     except urllib.error.HTTPError as e:
         try:
             v = json.loads(e.read(100_000) or b'{}')
-        except (ValueError, OSError):
+        except (ValueError, OSError, http.client.HTTPException, RecursionError):
             v = {}
         e.close()
         msg = str((v.get('error') if isinstance(v, dict) else None) or f'the node answered {e.code}')[:200]
@@ -314,7 +342,7 @@ def control_call(method, path, body=None, timeout=10, control=None):
         raise OSError(f'the node is not reachable ({getattr(e, "reason", e)})')
     except (TimeoutError, socket.timeout, ConnectionError, http.client.HTTPException) as e:  # as in hub_call
         raise OSError(f'the node did not answer ({e or type(e).__name__})')
-    except ValueError:
+    except (ValueError, RecursionError):
         raise OSError("the node's answer could not be read")
     if not isinstance(v, dict):
         raise OSError("the node's answer could not be read")

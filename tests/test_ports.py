@@ -6,7 +6,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'server'))
-import keys, nodes, ports  # noqa: E402
+import durable, keys, nodes, ports  # noqa: E402
 from tests.helpers import free_port  # noqa: E402
 from tests.test_install_server import BAD_SERVER, GOOD_SERVER, HUB, LOGGED, MV, SYSTEMCTL, UNAME, Installs  # noqa: E402
 
@@ -69,7 +69,7 @@ class Which(unittest.TestCase):
         self.assertEqual(ports.read(dict(self.env, SWITCHBOARD_DOWNLOADS_PORT='9000')), (8140, 9000, 8142))
 
     def test_a_file_that_makes_no_sense_counts_as_none(self):
-        for bad in ('', 'no', '[]', '{}', '{"server": 8140}', '{"server": "8140", "downloads": 8131, "hub": 8132}',
+        for bad in ('{"server":[],"downloads":8131,"hub":8132}', '[' * 3000 + ']' * 3000, '', 'no', '[]', '{}', '{"server": 8140}', '{"server": "8140", "downloads": 8131, "hub": 8132}',
                     '{"server": 8131, "downloads": 8131, "hub": 8132}', '{"server": 80, "downloads": 8131, "hub": 8132}',
                     '{"server": true, "downloads": 8131, "hub": 8132}'):
             (self.cfg / 'ports.json').write_text(bad)
@@ -86,6 +86,91 @@ class Which(unittest.TestCase):
         self.assertFalse(ports.save(self.cfg, (8140, 8131, 8132)))
         self.assertTrue(ports.save(self.cfg, ports.USUAL))
         self.assertIn('http://192.0.2.10:8130', (self.cfg / 'server.json').read_text())
+
+    def test_port_move_does_not_replace_an_unreadable_baseline(self):
+        path = self.cfg / 'ports.json'
+        for bad in ('{', '[]', '{"server":8130,"downloads":8131,"hub":8132,"moving_from":[1]}'):
+            path.write_text(bad)
+            with self.assertRaises(OSError):
+                ports.save(self.cfg, (8140, 8141, 8142))
+            self.assertEqual(path.read_text(), bad)
+
+    def test_interrupted_port_change_recovers_at_each_write(self):
+        import durable
+        put = durable.put
+        target = (8140, 8131, 8142)
+        for stop in (2, 3, 4):
+            for action in ('startup', 'retry', 'rollback'):
+                cfg = self.cfg / (action + str(stop))
+                cfg.mkdir()
+                server = cfg / 'server.json'
+                node = cfg / 'node.json'
+                server.write_text('{"origins":["http://127.0.0.1:8130"]}')
+                node.write_text('{"hub":"127.0.0.1:8132"}')
+                calls = []
+
+                def interrupted(path, *args, **kw):
+                    calls.append(path)
+                    if len(calls) == stop:
+                        raise OSError('interrupted')
+                    return put(path, *args, **kw)
+
+                with self.subTest(action=action, stop=stop), mock.patch.dict(os.environ, SWITCHBOARD_NODE_CONFIG=str(node)):
+                    with mock.patch.object(durable, 'put', side_effect=interrupted), self.assertRaises(OSError):
+                        ports.save(cfg, target)
+                    self.assertEqual(ports.kept(cfg), target)
+                    final = ports.USUAL if action == 'rollback' else target
+                    self.assertTrue(ports.recover(cfg) if action == 'startup' else ports.save(cfg, final))
+                    self.assertFalse(ports.recover(cfg))
+                    self.assertEqual(ports.kept(cfg), final)
+                    self.assertEqual(json.loads(server.read_text())['origins'], [f'http://127.0.0.1:{final[0]}'])
+                    self.assertEqual(json.loads(node.read_text())['hub'], f'127.0.0.1:{final[2]}')
+
+    def test_moved_addresses_reach_helper_and_pairing(self):
+        base = 'http://studio.local'
+        server = self.cfg / 'server.json'
+        server.write_text(json.dumps(dict(origins=[base + ':8130/', 'https://studio.local:8130'])))
+        downloads = self.cfg / 'downloads.json'
+        downloads.write_text(json.dumps(dict(node=base + ':8131/node', url='http://other.example:8131/app')))
+        ports.save(self.cfg, (8140, 8141, 8142))
+        origins = json.loads(server.read_text())['origins']
+        self.assertEqual(origins, [base + ':8140/', 'https://studio.local:8130'])
+        self.assertEqual(nodes.fleet_mod.helper_servers(origins), origins)
+        self.assertEqual(json.loads(downloads.read_text()), dict(node=base + ':8141/node', url='http://other.example:8131/app'))
+        for path in (server, downloads):
+            self.assertEqual(path.read_bytes(), path.with_suffix('.json.bak').read_bytes())
+        with mock.patch.dict(os.environ), mock.patch.object(nodes, 'HUB_PORT', 8142), \
+                mock.patch.object(nodes, 'DOWNLOADS_PORT', 8141), \
+                mock.patch.object(nodes, 'hub_call', return_value=dict(code='K7M2QX', expires=600)):
+            os.environ.pop('SWITCHBOARD_DOWNLOADS', None)
+            got = nodes.pair('127.0.0.1:8140', cfg_dir=self.cfg, origins=origins, kit_node=self.cfg / 'node')
+        self.assertEqual(got['hub'], 'studio.local:8142')
+        for line in got['install'].values():
+            self.assertIn('studio.local:8141/node', line)
+            self.assertIn('studio.local:8142', line)
+
+    def test_interrupted_port_change_can_resume_or_roll_back(self):
+        server, node = self.cfg / 'server.json', self.cfg / 'node.json'
+        target = (8140, 8141, 8142)
+        put = durable.put
+
+        def fail(path, *args, **kw):
+            if path == node:
+                raise OSError('busy')
+            put(path, *args, **kw)
+
+        for finish in (ports.USUAL, target):
+            server.write_text(json.dumps(dict(origins='http://studio.local:8130')))
+            node.write_text(json.dumps(dict(hub='studio.local:8132')))
+            with mock.patch.dict(os.environ, SWITCHBOARD_NODE_CONFIG=str(node)):
+                with mock.patch.object(durable, 'put', side_effect=fail), self.assertRaises(OSError):
+                    ports.save(self.cfg, target)
+                self.assertEqual(ports.kept(self.cfg), target)
+                self.assertTrue(ports.save(self.cfg, finish))
+            self.assertEqual(json.loads(server.read_text())['origins'], f'http://studio.local:{finish[0]}')
+            self.assertEqual(json.loads(node.read_text())['hub'], f'studio.local:{finish[2]}')
+            self.assertEqual(ports.kept(self.cfg), finish)
+            self.assertNotIn('moving_from', json.loads((self.cfg / 'ports.json').read_text()))
 
     def test_this_computers_own_link_moves_with_the_hub(self):
         (self.cfg / 'server.json').write_text(json.dumps({'origins': ['http://192.0.2.10:8130']}))
@@ -195,12 +280,18 @@ Aktive Verbindungen
         self.assertEqual(ports._linux_inodes(said, 8130), {'4242'})
 
     def test_a_real_one(self):
+        from tests.helpers import require_process_list
         with tempfile.TemporaryDirectory() as d:
             p, port = other(self, d)
             self.assertTrue(ports.busy(port))
             name, ours = ports.who(port)
             self.assertFalse(ours)
-            self.assertIsNotNone(name)
+            with self.subTest('listener name'):
+                if os.name == 'nt' and name is None:
+                    self.assertIsNone(p.poll())
+                    self.assertIn(p.pid, ports.pids(port))
+                    require_process_list(p.pid)
+                self.assertIsNotNone(name)
             if os.name != 'nt':
                 self.assertRegex(name, r'(?i)^python[\d.]* \(app\.py\)$')
             p2, port2 = other(self, d, says='Switchboard', name='server.py')
@@ -419,6 +510,10 @@ class MovedPorts(Installs):
                 code, out = self.run_it(f'2.0.0-{system}', '--no-start', *self.to(self.new), STOP_AT=at)
                 self.assertNotEqual(code, 0, out)
                 self.assertNotEqual(self.state(units), before)
+                code, out = self.run_it(f'2.1.0-{system}', '--no-start', FAIL_AT='*.back *')
+                self.assertNotEqual(code, 0, out)
+                self.assertIn('restore the previous ports', out)
+                self.assertTrue((self.share / 'run' / 'ports-was').is_dir())
                 code, out = self.run_it(f'3.0.0-{system}', '--no-start')
                 self.assertEqual((code, self.state(units)), (0, before), out)
                 self.assertEqual(self.installed_version(), f'3.0.0-{system}')
@@ -435,6 +530,8 @@ class MovedPorts(Installs):
             code, out = self.run_it(version, '--no-service', *self.to(at), SB_TEST_OLD=old)
             self.assertEqual(code, 0, out)
             self.assertIn('The ports changed.', out)
+            self.assertIn(f'change the port to {at[0]}', out)
+            self.assertIn(f'new code and command for hub port {at[2]}', out)
             self.assertEqual((goes_on in out, 'the node is old.' in out), (not old, bool(old)), out)
 
     def test_background_processes_go_back_to_their_ports(self):

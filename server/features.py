@@ -71,12 +71,15 @@ def hub_open_known(url=None, timeout=1.5):
     The hub is the one nodes.py talks to, so a hub on SWITCHBOARD_HUB_PORT or SWITCHBOARD_HUB_URL is found too."""
     try:
         with nodes_mod.direct_open(url or nodes_mod.HUB + '/internal/open', timeout=timeout) as r:  # never a proxy
-            d = json.loads(r.read() or b'[]')
+            d = json.loads(r.read())
     except Exception:
         return None
     rows = d.get('open') if isinstance(d, dict) else d
-    return Open({(x.get('machine'), x.get('bg')) for x in (rows if isinstance(rows, list) else []) if isinstance(x, dict)},
-                d.get('up') if isinstance(d, dict) else None)
+    if isinstance(d, dict) and d.get('ok') is False or not isinstance(rows, list):
+        return None
+    if not all(isinstance(x, dict) and all(isinstance(x.get(k), str) and x[k] for k in ('machine', 'bg')) for x in rows):
+        return None
+    return Open({(x['machine'], x['bg']) for x in rows}, d.get('up') if isinstance(d, dict) else None)
 
 
 def hub_open(url=None, timeout=1.5):
@@ -268,7 +271,8 @@ class Reaper:
         hub is asked beside it: a hub that is down takes 1.5 s to say nothing (on Windows also with nothing there)."""
         t, was = self.mono(), self._open
         if t - was[0] > 10:
-            if not listing or self._open_at >= was[0]:
+            # Before the first answer both timestamps are NEVER. No reply has counted yet.
+            if not listing or (self._since is not None and self._open_at >= was[0]):
                 self._hear(t, self.opened, tell=not listing)
             else:
                 with self.probe_lock:
@@ -319,11 +323,17 @@ class Reaper:
                 self._open_at = t
         self._open = (t, set(self._out))
 
+    def _open_snapshot(self, listing=False, fresh=False):
+        self.open_now(listing)
+        # A background reply can arrive as open_now returns. Read the set and its age from the same reply.
+        with self.probe_lock:
+            known = (self._sure() or not self.has_hub()) if fresh else self._trusted()
+            return self._open[1], known
+
     def open_known(self, listing=False):
         """Has the hub said which terminals are open, now or in the last OPEN_TRUST seconds? When it has not, any
         chat may be open, and none is offered. A server installed without a hub has no terminals to ask about."""
-        self.open_now(listing)
-        return self._trusted()
+        return self._open_snapshot(listing)[1]
 
     def _trusted(self):
         return self.mono() - self._open_at < OPEN_TRUST or not self.has_hub()
@@ -331,12 +341,13 @@ class Reaper:
     def open_sure(self):
         """Did the hub just say which terminals are open? What stops a chat by itself needs that: no answer may mean
         the chat is open somewhere. A server installed without a hub has no terminals to ask about."""
-        self.open_now()
-        return self._sure() or not self.has_hub()
+        return self._open_snapshot(fresh=True)[1]
 
     def _sure(self):
         """The last question got an answer that counts (_heard)."""
-        return self._open_at >= self._open[0] and self.mono() - self._open_at <= OPEN_FRESH
+        # A forced recheck can finish on the same clock tick as the last good answer.
+        return (self._since is not None and self._open_at - self._since >= OPEN_SETTLE
+                and self._open_at == self._open[0] and self.mono() - self._open_at <= OPEN_FRESH)
 
     def config(self):
         """reaper.json, read on every run so a change needs no restart. A broken file turns suggestions off."""
@@ -399,7 +410,9 @@ class Reaper:
         d = self._drafts
         if d is None:
             d = jload(self.tabs_path, {})
-            d = self._drafts = {k: v for k, v in d.items() if isinstance(v, dict)} if isinstance(d, dict) else {}
+            d = {k: v for k, v in d.items() if isinstance(v, dict)} if isinstance(d, dict) else {}
+            if not durable.shut(self.tabs_path):
+                self._drafts = d
         return dict(d)
 
     def drafts(self):
@@ -592,7 +605,8 @@ class Reaper:
             return []
         keep = set(self.keep())
         listing = snap is not None
-        now, opened, known = self.app.clock(), self.open_now(listing), self.open_known(listing)
+        now = self.app.clock()
+        opened, known = self._open_snapshot(listing)
         try:  # "Show sessions started by Claude"; and with nothing stopping by itself they are the user's to stop
             claude = self.app.prefs().get('show_claude_procs') is True or not self.auto_wait()
         except Exception:
@@ -785,7 +799,7 @@ class Reaper:
                  if r.get('by') == 'auto' and r.get('sid') and now - (r.get('at') or 0) < sleep_mod.BACK_S}
         self.drafts()
         keep = set(self.keep())
-        if durable.broken(self.keep_path) or durable.broken(self.tabs_path):
+        if any(durable.broken(p) or durable.shut(p) for p in (self.keep_path, self.tabs_path)):
             return []  # which chats are kept, or have unsent text, is not known: nothing stops until it is saved again
 
         def pick(ms):
@@ -800,6 +814,8 @@ class Reaper:
         if not pick(self.app.fleet.snapshot()['machines']):
             return []  # the usual answer, and a cheap one
         snap = self.app.sessions(all=True)  # as the apps see them (held messages, hook pings, stars), hidden chats too
+        if durable.broken(self.app.feat.stars.path) or durable.shut(self.app.feat.stars.path):
+            return []
         rows = {}
         for m in snap['machines']:
             for r in (m.get('replaced') or []) + (m.get('sessions') or []):
@@ -832,8 +848,8 @@ class Reaper:
                 log('cleanup: ' + traceback.format_exc(limit=3))
         if not on:
             return []
-        opened = self.open_now()
-        todo = self.auto_due(cfg, now, opened)[:AUTO_BATCH] if self.open_sure() else []  # a hub that does not answer may have terminals open
+        opened, sure = self._open_snapshot(fresh=True)
+        todo = self.auto_due(cfg, now, opened)[:AUTO_BATCH] if sure else []  # a hub that does not answer may have terminals open
         if not todo:
             return []
         stopped = []
@@ -894,16 +910,16 @@ class Reaper:
         self.app.fleet.poll_one(machine)
         with self.probe_lock:
             self._open = (NEVER, self._open[1])  # a terminal opened a moment ago counts
-        opened = self.open_now()
-        due = self.auto_due(cfg, self.app.clock(), opened) if self.open_sure() else []
+        opened, sure = self._open_snapshot(fresh=True)
+        due = self.auto_due(cfg, self.app.clock(), opened) if sure else []
         return next((d for d in due if self.key(d) == key), None)
 
     def auto_procs(self, now):
         """Leftover processes Claude started itself, six hours old: stopped without a click, one machine a look.
         Never one a person started, never on a machine that does not say who started what, never one that was kept."""
-        if durable.broken(self.keep_path):
-            return
         keep = set(self.keep())
+        if durable.broken(self.keep_path) or durable.shut(self.keep_path):
+            return
         for m in self.app.fleet.snapshot()['machines']:
             if not m.get('online'):
                 continue
@@ -1643,10 +1659,10 @@ class Threads:
         return any(c['machine'] == row['machine'] and (c.get('started') or 0) > (row.get('started') or 0)
                    and lo <= (c.get('started') or 0) + OVERLAP < hi for c in self.chats.values())
 
-    def parents(self, chats=None):
+    def parents(self, chats=None, store=None):
         """{child key: (parent key, how)}."""
         chats = chats if chats is not None else self.chats
-        d = self.store()
+        d = self.store() if store is None else store
         out = {}
         apart = self.subs.links if self.subs else {}  # a sub-chat works beside its parent and is no newer part of it, or of another one
         older = lambda a, b: (chats[a].get('started') or 0) < (chats[b].get('started') or 0)
@@ -1716,15 +1732,19 @@ class Threads:
         for k, e in d['links'].items():
             if k in chats and e.get('to') in chats:
                 out[k] = (e['to'], 'linked')
-        for k in list(out):  # a loop (machines that disagree, a manual link against a heuristic one): cut it
-            seen, cur = [k], k
-            while cur in out:
-                cur = out[cur][0]
+        done = set()
+        for k in list(out):
+            path, seen, cur = [], {}, k
+            while cur in out and cur not in done:
                 if cur in seen:
-                    weak = [x for x in seen if out.get(x, ('', 'linked'))[1] != 'linked'] or seen
-                    out.pop(weak[-1], None)
+                    cycle = path[seen[cur]:]
+                    weak = [x for x in cycle if out[x][1] != 'linked']
+                    out.pop((weak or cycle)[-1])
                     break
-                seen.append(cur)
+                seen[cur] = len(path)
+                path.append(cur)
+                cur = out[cur][0]
+            done.update(path)
         return out
 
     def root_of(self, k, parents):
@@ -1899,21 +1919,20 @@ class Threads:
                  'in_thread': bool(mine) and roots.get(ck(c['machine'], c['sid'])) == mine} for c in rows[:limit]]
 
     def link(self, child, to):
-        chats = dict(self.chats)  # a poll adds chats while this reads
-        if child not in chats or to not in chats:
-            raise ValueError("Switchboard hasn't seen that chat.")
-        if child == to:
-            raise ValueError("A chat can't continue itself.")
-        parents = self.parents(chats)
-        cur = to
-        for _ in range(500):  # the older chat must not already come after this one
-            if cur == child:
-                raise ValueError('That chat already continues this one.')
-            if cur not in parents:
-                break
-            cur = parents[cur][0]
         with self.lock:
+            if child not in self.chats or to not in self.chats:
+                raise ValueError("Switchboard hasn't seen that chat.")
+            if child == to:
+                raise ValueError("A chat can't continue itself.")
             d = self.store()
+            parents = self.parents(self.chats, d)
+            cur = to
+            while True:
+                if cur == child:
+                    raise ValueError('That chat already continues this one.')
+                if cur not in parents:
+                    break
+                cur = parents[cur][0]
             d['links'][child] = {'to': to, 'at': self.app.clock()}
             d['unlinked'].pop(child, None)
             self._save_store(d)
@@ -2160,7 +2179,7 @@ def cap_setting(v):
         return {'on': True, 'off': [], 'extra': []}
     if not isinstance(v, dict):
         return {'on': False, 'off': [], 'extra': []}
-    off = [k for k in v.get('off') or [] if k in CAP_KEYS] if isinstance(v.get('off'), list) else []
+    off = [k for k in v.get('off') or [] if isinstance(k, str) and k in CAP_KEYS] if isinstance(v.get('off'), list) else []
     extra = [str(x).strip()[:EXTRA_CHARS] for x in v.get('extra') or [] if str(x).strip()] if isinstance(v.get('extra'), list) else []
     return {'on': v.get('on') is True, 'off': sorted(set(off)), 'extra': extra[:EXTRA_MAX]}
 
@@ -2228,11 +2247,14 @@ class Auto:
     def settings(self):
         """{name: {'on', 'off', 'extra'}} from caps.json. Read again when the file changes."""
         try:
-            mt = self.cfg_file.stat().st_mtime
+            st = self.cfg_file.stat()
+            mt = (st.st_mtime_ns, st.st_size, st.st_dev, st.st_ino)
         except OSError:
             return {}
         if self._cfg[0] != mt:
             d = jload(self.cfg_file, {})
+            if durable.shut(self.cfg_file):
+                return {}
             self._cfg = (mt, {k: cap_setting(v) for k, v in (d.items() if isinstance(d, dict) else ())})
         return self._cfg[1]
 
@@ -2313,8 +2335,13 @@ class Auto:
                 if n in self.busy or (not force and age < CAPS_EVERY):
                     continue
                 self.busy.add(n)
-            t = threading.Thread(target=self.fetch, args=(n,), daemon=True)
-            t.start()
+            try:
+                t = threading.Thread(target=self.fetch, args=(n,), daemon=True)
+                t.start()
+            except RuntimeError:
+                with self.lock:
+                    self.busy.discard(n)
+                raise
             ts.append(t)
         end = time.time() + (wait or 0)
         for t in ts if wait else ():
@@ -2515,16 +2542,8 @@ class Auto:
         changed = None
         if (len(copies) == len(cands) > 1 and len({p for p, _ in copies.values()}) == 1
                 and all('workspace_snap' in (by[n].get('features') or []) for n in copies)):
-            def inspect(n):
-                try:
-                    result = self.app._call(n, {'verb': 'project_status', 'folder': copies[n][1]}, timeout=3)
-                    if result.get('ok'):
-                        return dict(result, machine=n)
-                except Exception:
-                    pass
-                return {}
-            with ThreadPoolExecutor(max_workers=min(8, len(copies))) as pool:
-                changed = changed_copy(list(pool.map(inspect, copies)))
+            statuses = projects_mod.inspect_copies(self.app, [(n, path) for n, (_, path) in copies.items()], timeout=3)
+            changed = changed_copy([dict(row, machine=n) for (n, _), row in statuses.items()])
         name, rfolder, why = rules_pick(cands, prompt, folder, busy=busy, recent=recent)
         if changed:
             name, rfolder = changed, copies[changed][1]
@@ -2639,7 +2658,7 @@ class Auto:
                 cands_raw = [x[0] if isinstance(x, (tuple, list)) else x for x in self._cands(acct, agent)[0]]
                 free, _ = places.free_machines(from_chat, cands_raw, but=did) if places else ([], 'waiting')
             if not free:
-                raise self.HttpError(502, 'No computer Auto can use has a free place right now.', maybe_delivered=False)
+                raise self.HttpError(502, 'No computer Auto can use has a free place right now.')
             pick = self.route(auto.get('task') or req.get('prompt') or '', auto.get('folder') or '',
                               chrome=req.get('chrome') is True, chrome_machine=plan.get('chrome_machine'), agent=agent,
                               only=free, **({'account': acct} if acct else {}))
@@ -2650,7 +2669,7 @@ class Auto:
                     cands_raw = [x[0] if isinstance(x, (tuple, list)) else x for x in self._cands(acct, agent)[0]]
                     free2, _ = places.free_machines(from_chat, cands_raw, but=did) if places else ([], 'waiting')
                     if not free2:
-                        raise self.HttpError(502, 'No computer Auto can use has a free place right now.', maybe_delivered=False)
+                        raise self.HttpError(502, 'No computer Auto can use has a free place right now.')
                     pick = self.route(auto.get('task') or req.get('prompt') or '', auto.get('folder') or '',
                                       rules_only=True, chrome=req.get('chrome') is True,
                                       chrome_machine=plan.get('chrome_machine'), agent=agent,
@@ -3483,30 +3502,33 @@ class Dispatch:
             return  # (blocked: it was used after its report, and asked something)
         if now - last_use(row) < SENT_STOP_AFTER:
             return  # used since it reported: someone is talking to it
+        # Work can arrive after the busy check. Only ask a helper that can check again at the stop.
+        feats = m.get('features') or []
+        if 'stop_if_idle' not in feats or row.get('agent') in fleet_mod.ACP:
+            return
+        if row.get('agent') == 'codex' and (SLEEP_CHECK not in feats or m.get('os') == 'windows'):
+            return
         if self.app.guard.held(name, sid):
             return
         if self.reaper is not None:
-            if k in self.reaper.drafts() or k in self.reaper.keep() or not self.reaper.open_sure() or (name, row.get('bg_id')) in self.reaper.open_now():
+            if k in self.reaper.drafts() or k in self.reaper.keep():
+                return
+            opened, sure = self.reaper._open_snapshot(fresh=True)
+            if not sure or (name, row.get('bg_id')) in opened:
                 return  # (the hub does not say what is open: looked at again after the next poll)
         if Reaper.spoken_for(dict(row, star=bool(self.stars and self.stars.starred(name, sid)))):
             return
+        paths = ([self.stars.path] if self.stars else []) + ([self.reaper.keep_path, self.reaper.tabs_path] if self.reaper else [])
+        if any(durable.shut(p) or durable.broken(p) for p in paths):
+            return
         if now < (rec.get('stop_after') or 0) or self.app.busy(name, sid)['live']:
             return
-        req = {'verb': 'stop', 'sid': sid}
-        # (a helper never takes such a stop for a Codex chat, which has no schedules)
-        if 'stop_if_idle' in (m.get('features') or []) and row.get('agent') != 'codex':
-            req.update(if_idle=True, idle_s=SENT_STOP_AFTER)
+        req = {'verb': 'stop', 'sid': sid, 'if_idle': True, 'idle_s': SENT_STOP_AFTER}
         try:
             self.app._call(name, req, timeout=60)
         except Exception as e:
-            if req.get('if_idle'):  # something in it isn't over: looked at again later, for as long as the task is kept
-                rec['stop_after'] = now + AUTO_RETRY
-                log(f'sent task {k}: left running after its report: {str(e)[:160]}')
-                return
-            rec['stop_tries'] = (rec.get('stop_tries') or 0) + 1
-            log(f'sent task {k}: could not stop it after its report: {str(e)[:160]}')
-            if rec['stop_tries'] >= 3:
-                rec['stopped'] = 0
+            rec['stop_after'] = now + AUTO_RETRY
+            log(f'sent task {k}: left running after its report: {str(e)[:160]}')
             return
         self.app.fleet.mark_stopped(name, sid)
         rec['stopped'] = now
@@ -3956,17 +3978,24 @@ class Browse:
             self.busy.add(name)
         try:
             r = self.app._call(name, {'verb': 'browse', 'since': cur.get('since') or 0}, timeout=60)
+            if (not isinstance(r.get('all'), dict) or not isinstance(r.get('rows'), list)
+                    or not isinstance(r.get('partial', False), bool)
+                    or any(not isinstance(row, dict) or not isinstance(row.get('sid'), str) or not row['sid']
+                           for row in r['rows'])):
+                raise ValueError('The computer did not send a complete chat list.')
             with self.lock:
                 old = self.idx.get(name) or {}
                 rows = dict(old.get('rows') or {})
-                alive = dict(r.get('all') or {})
+                alive = dict(r['all'])
                 if not self.app.options().get(OWN_CODEX):  # a computer that has not heard it was turned off
-                    for row in r.get('rows') or []:
-                        if isinstance(row, dict) and own_codex(row):
+                    for row in r['rows']:
+                        if own_codex(row):
                             alive.pop(row.get('sid'), None)
-                rows = {k: v for k, v in rows.items() if k in alive}
-                for row in r.get('rows') or []:
-                    if isinstance(row, dict) and isinstance(row.get('sid'), str) and (row['sid'] in alive or not own_codex(row)):
+                            rows.pop(row.get('sid'), None)
+                if not r.get('partial'):
+                    rows = {k: v for k, v in rows.items() if k in alive}
+                for row in r['rows']:
+                    if row['sid'] in alive or not own_codex(row):
                         rows[row['sid']] = fleet_mod.clean_row(row)
                 since = max([v.get('mtime') or 0 for v in rows.values()] + [0]) if not r.get('partial') else cur.get('since') or 0
                 if any(k not in rows for k in alive):  # chats it did not list before, older than the last ask (an update
@@ -3992,7 +4021,8 @@ class Browse:
     def refresh_all(self, force=False, wait=None):
         ts = []
         with self.lock:  # a machine removed in Settings: its index goes too
-            gone = [n for n in self.idx if n not in self.app.fleet.machines] if self.mem.open() else []
+            complete = not (self.app._fleet_shut or self.app.fleet.closed)
+            gone = [n for n in self.idx if n not in self.app.fleet.machines] if self.mem.open() and complete else []
             for name in gone:
                 del self.idx[name]
             if gone or self._dirty:
@@ -4969,6 +4999,10 @@ class Features:
             if act == 'stop':
                 return self.master.stop(jid)
             if act == 'checks':
+                if body.get('action') == 'inspect_conflict':
+                    if self.app._non_person_sender(body, origin, ua):
+                        raise self.HttpError(403, 'Open the job in the app to compare the copies.')
+                    return self.master.inspect_conflict(jid, body.get('merge'))
                 return self.master.action(jid, body)
             if act == 'replace_master':
                 return self.master.replace_master(jid, body)

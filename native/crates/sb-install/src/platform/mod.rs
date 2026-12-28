@@ -100,6 +100,10 @@ pub trait Platform: Send + Sync {
     fn copy_app(&self, from: &Path, to: &Path) -> io::Result<()> {
         crate::swap::copy_tree(from, to)
     }
+    /// Removes a staged copy or the previous installation after a swap.
+    fn remove_copy(&self, app: &Path) -> io::Result<()> {
+        crate::swap::remove_tree(app)
+    }
     /// The swap's renames. Windows retries for a moment, since a copy that just quit or a virus scan of the new
     /// files can hold them briefly.
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -134,8 +138,12 @@ pub trait Platform: Send + Sync {
     fn remove_app(&self, app: &Path) -> io::Result<Applied> {
         crate::swap::remove_tree(app).map(|_| Applied::Done)
     }
+    fn remove_item(&self, file: &Path) -> io::Result<()> {
+        crate::swap::remove_tree(file)
+    }
     /// The last thing before the process exits: temp files, and on Windows the uninstaller's own exe.
     fn cleanup(&self) {}
+    fn finish_uninstall(&self) {}
     /// The install this program is part of, when it runs from inside one (the uninstaller Windows keeps in the app's
     /// folder). Uninstalling then means that copy.
     fn own_install(&self) -> Option<PathBuf> {
@@ -180,7 +188,7 @@ pub fn mac_choice_text(c: Choice) -> (String, String) {
 
 /// The app's own files in its log folder (sb-desktop/src/logs.rs and panics.rs): the log and its rotations, the
 /// crash files and panic.log, and the installer's (startup.rs). The server writes its logs to the same folder on macOS and Windows, and those stay.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(target_os = "macos")]
 pub fn app_log_files(logs: &Path) -> Vec<PathBuf> {
     let name = crate::brand::NAME;
     let mut out = vec![logs.join("panic.log"), logs.join(crate::startup::LOG), logs.join(format!("{name}.log"))];

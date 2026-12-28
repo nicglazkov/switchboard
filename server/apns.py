@@ -148,8 +148,9 @@ def phone_id(token):
 
 SENT, GONE, RETRY, FAILED = 'sent', 'gone', 'retry', 'failed'
 
-# Apple's reason for refusing a push, in words a person can act on. Anything else is shown as Apple gave it.
+# Apple's reason for refusing a push, in words a person can act on.
 REASONS = {
+    'PayloadTooLarge': 'Apple refused the notification: PayloadTooLarge.',
     'InvalidProviderToken': 'Apple refused the key. Check "key_id" and "team" in apns.json against the key file.',
     'ExpiredProviderToken': 'Apple says the sign-in token is too old. Check the clock on the home computer.',
     'BadDeviceToken': 'Apple does not know this phone for this app. Open the app on the phone so it registers again.',
@@ -167,17 +168,31 @@ def why(status, resp):
     if status == 200:
         return None
     if status == 0:
-        return "Apple's notification service could not be reached from the home computer." + (f' ({resp[:80]})' if resp else '')
-    reason = None
-    try:
-        reason = json.loads(resp).get('reason')
-    except (ValueError, AttributeError):
-        pass
+        import winhttp
+        resp = resp or ''
+        if resp.startswith('gateway not reached'):
+            return 'The notification gateway could not be reached. Check the connection.'
+        known = resp in winhttp.WORDS.values() or resp == winhttp.OLD or re.fullmatch(r'Windows error [0-9]{1,10}', resp)
+        return "Apple's notification service could not be reached from the home computer." + (f' ({resp})' if known else '')
+    reason = _known_reason(resp)
     if reason in REASONS:
         return REASONS[reason]
+    if reason:
+        return reason
     if status >= 500:
-        return "Apple's notification service has a problem right now. It will be tried again."
-    return f'Apple refused the notification: {reason or (resp[:80] if resp else status)}.'
+        return "Apple's notification service has a problem right now. Try again later."
+    return f'The notification was refused (status {status}). Check notification settings.'
+
+
+def _known_reason(resp):
+    try:
+        reason = json.loads(resp or '{}').get('reason')
+    except (ValueError, AttributeError):
+        reason = resp
+    if reason in ('gateway: too many pushes, try again in a minute',
+                  "gateway: the request's clock is more than five minutes from ours"):
+        return reason
+    return reason if isinstance(reason, str) and reason in REASONS else ''
 
 
 def cannot_send(run=subprocess.run):
@@ -220,12 +235,10 @@ class Router:
         self.apns, self.sleep = apns, sleep
         self.env, self.lock = {}, threading.Lock()  # token -> sandbox (True/False), once a push got through
 
-    def _once(self, call, sandbox):
+    @staticmethod
+    def _once(call, sandbox):
         status, resp = call(sandbox)
-        if status == 0:  # Apple was not reached (a dropped connection, a slow network): once more, a moment later
-            self.sleep(1)
-            status, resp = call(sandbox)
-        return status, resp or ''
+        return status, _known_reason(resp)
 
     def send(self, token, call, log=lambda line: None):
         """call(sandbox) -> (status, answer). SENT; GONE (forget the token); RETRY (Apple was not reached or said to
@@ -234,11 +247,11 @@ class Router:
             first = self.env.get(token, bool(self.apns.sandbox))
         status, resp = self._once(call, first)
         log(f'{phone_id(token)} -> {status} {resp[:120]}')
-        if status != 200 and 'BadDeviceToken' in resp:
+        if status == 400 and resp == 'BadDeviceToken':
             other = not first
             status, resp = self._once(call, other)
             log(f'{phone_id(token)} -> {status} {resp[:120]} ({"development" if other else "released"} builds)')
-            if 'BadDeviceToken' in resp:
+            if status == 400 and resp == 'BadDeviceToken':
                 return GONE
             first = other
         if status == 200:
@@ -247,7 +260,7 @@ class Router:
                     self.env.clear()
                 self.env[token] = first
             return SENT
-        if status == 410 or 'Unregistered' in resp:
+        if status == 410 and resp == 'Unregistered':
             return GONE
         return RETRY if status in (0, 429) or status >= 500 else FAILED
 

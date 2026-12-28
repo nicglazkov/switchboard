@@ -182,7 +182,20 @@ impl AgentsView {
             };
             let (hover, down) = (t.hover, t.press);
             let row = div().id(("ag-pc", i));
-            let row = if press { ui::focusable_flat(row, t) } else { row };
+            let row = if press {
+                let row = ui::focusable_flat(row, t).aria_label(format!("{}. {line}", m.label));
+                if pick {
+                    row.role(gpui::Role::CheckBox).aria_toggled(if self.ticks.contains(&m.name) {
+                        gpui::Toggled::True
+                    } else {
+                        gpui::Toggled::False
+                    })
+                } else {
+                    row.role(gpui::Role::Button).aria_selected(sel)
+                }
+            } else {
+                row
+            };
             rows.push(
                 row.w_full()
                     .px(px(12.))

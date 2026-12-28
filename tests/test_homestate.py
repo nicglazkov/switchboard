@@ -150,6 +150,37 @@ class PackTest(Base):
         got = json.loads((c2 / 'server.json').read_text())
         self.assertEqual(got, {'keys': 'both', 'peers': ['203.0.113.0/24'], 'allow': ['private']})
 
+    def test_recovery_copies_move_too(self):
+        c, s = self.home()
+        (c / 'server.json.bak').write_bytes((c / 'server.json').read_bytes())
+        (s / 'jobs.json.bak').write_text('{"job": {"wait_from": 123}}')
+        out, _ = self.pack(c, s)
+        c2, s2 = self.folders('new')
+        homestate.stage(c2, s2, out)
+        homestate.swap(c2, s2)
+        self.assertEqual((c2 / 'server.json.bak').read_bytes(), (c2 / 'server.json').read_bytes())
+        self.assertEqual(json.loads((s2 / 'jobs.json.bak').read_text()), {'job': {}})
+
+    def test_locked_recovery_copy_does_not_stage_old_addresses_or_waits(self):
+        from unittest import mock
+        c, s = self.home()
+        (c / 'server.json.bak').write_bytes((c / 'server.json').read_bytes())
+        (s / 'jobs.json.bak').write_text('{"job": {"wait_from": 123}}')
+        out, _ = self.pack(c, s)
+        read = Path.read_text
+        for blocked in ('server.json.bak', 'jobs.json.bak'):
+            c2, s2 = self.folders(blocked)
+
+            def locked(path, *args, **kw):
+                if path.name == blocked:
+                    raise PermissionError('busy')
+                return read(path, *args, **kw)
+
+            with self.subTest(blocked=blocked), mock.patch.object(Path, 'read_text', locked):
+                with self.assertRaises(homestate.Refused):
+                    homestate.stage(c2, s2, out)
+            self.assertFalse((c2 / 'server.json').exists())
+
     def test_one_folder_for_both(self):
         d = self.root / 'one'
         d.mkdir()
@@ -195,6 +226,52 @@ class RefuseTest(Base):
     def untouched(self, c2, s2):
         self.assertEqual(tree(c2), {'node.json': b'{"machine": "new"}'})
         self.assertEqual(tree(s2), {'threads.json': b'{"old": true}'})
+
+    def test_unknown_restore_record_cannot_count_as_completed(self):
+        out, _, c, s = self.packed()
+        homestate.stage(c, s, out)
+        note = s / homestate.STAGING / 'staged.json'
+        for text in ('{', '{}'):
+            note.write_text(text)
+            for act in (homestate.status, homestate.discard, homestate.swap):
+                with self.assertRaises(homestate.Refused):
+                    act(c, s)
+            self.assertTrue(note.exists())
+            self.assertEqual((s / 'threads.json').read_text(), '{"old": true}')
+
+    def test_shared_destination_cannot_overwrite_one_copy_with_another(self):
+        c, s = self.folders('old')
+        (c / 'notes.json').write_text('one')
+        (s / 'notes.json').write_text('two')
+        out, _ = self.pack(c, s)
+        d = self.root / 'new'
+        d.mkdir()
+        with self.assertRaises(homestate.Refused):
+            homestate.stage(d, d, out)
+        self.assertEqual(tree(d), {})
+        (s / 'notes.json').rename(s / 'threads.json')
+        out, _ = self.pack(c, s)
+        homestate.stage(d, d, out)
+        homestate.swap(d, d)
+        self.assertEqual((d / 'notes.json').read_text(), 'one')
+        self.assertEqual((d / 'threads.json').read_text(), 'two')
+
+    def test_old_stage_in_one_folder_checks_nested_collisions_before_swap(self):
+        d = self.root / 'new'
+        c, s, note = homestate._staging(d, d)
+        for folder, text in ((c, 'one'), (s, 'two')):
+            (folder / 'shared').mkdir(parents=True)
+            (folder / 'shared' / 'notes.json').write_text(text)
+        note.write_text(json.dumps({'sha256': 'a' * 64, 'files': 2, 'tops': {'c': ['shared'], 's': ['shared']}}))
+        (d / 'threads.json').write_text('current')
+        with self.assertRaises(homestate.Refused):
+            homestate.swap(d, d)
+        self.assertFalse((d / homestate.BEFORE).exists())
+        self.assertEqual((d / 'threads.json').read_text(), 'current')
+        (s / 'shared' / 'notes.json').rename(s / 'shared' / 'other.json')
+        homestate.swap(d, d)
+        self.assertEqual((d / 'shared' / 'notes.json').read_text(), 'one')
+        self.assertEqual((d / 'shared' / 'other.json').read_text(), 'two')
 
     def test_a_cut_archive_changes_nothing(self):
         out, r, c2, s2 = self.packed()
@@ -330,6 +407,10 @@ class RefuseTest(Base):
         finally:
             os.replace = real
         self.assertIsNotNone(homestate.status(c2, s2)['staged'], 'still to finish')
+        with self.assertRaises(homestate.Refused):
+            homestate.discard(c2, s2)
+        with self.assertRaises(homestate.Refused):
+            homestate.stage(c2, s2, out)
         homestate.swap(c2, s2)
         want = {k.split('/', 1)[1]: v for k, v in self.archive_files(out).items() if k.startswith('state/')}
         got = {k: v for k, v in tree(s2).items() if not k.startswith('.home-before')}
@@ -352,6 +433,29 @@ class RefuseTest(Base):
             here = {f'{k}/{name}': body for k, d in (('config', c2), ('state', s2)) for name, body in tree(d).items()}
             self.assertEqual({k: here.get(k) for k in want}, want, n)
 
+    def test_old_restore_record_checks_top_level_before_moving_the_home(self):
+        out, _, c, s = self.packed()
+        homestate.stage(c, s, out)
+        note = s / homestate.STAGING / 'staged.json'
+        data = json.loads(note.read_text())
+        del data['members']
+        note.write_text(json.dumps(data))
+        (s / homestate.STAGING / 's' / 'threads.json').unlink()
+        with self.assertRaises(homestate.Refused):
+            homestate.swap(c, s)
+        self.assertFalse((s / homestate.BEFORE).exists())
+        self.assertEqual((s / 'threads.json').read_text(), '{"old": true}')
+
+    def test_missing_nested_file_leaves_current_home_in_place(self):
+        out, _, c, s = self.packed()
+        homestate.stage(c, s, out)
+        (s / homestate.STAGING / 's' / 'library' / 'tool' / 'run.sh').unlink()
+        with self.assertRaises(homestate.Refused):
+            homestate.swap(c, s)
+        self.assertEqual((s / 'threads.json').read_text(), '{"old": true}')
+        self.assertFalse((s / homestate.BEFORE).exists())
+        homestate.discard(c, s)
+
     def test_a_swap_that_lost_a_file_does_not_say_ok(self):
         out, r, c2, s2 = self.packed()
         homestate.stage(c2, s2, out)
@@ -359,6 +463,22 @@ class RefuseTest(Base):
         with self.assertRaises(homestate.Refused) as e:
             homestate.swap(c2, s2)
         self.assertEqual(e.exception.kind, 'damaged')
+
+    def test_locked_staged_settings_or_jobs_stop_the_restore(self):
+        from unittest import mock
+        c, s = self.home()
+        (s / 'jobs.json.bak').write_text('{"job": {"wait_from": 2}}')
+        out, _ = self.pack(c, s)
+        dest = self.folders('new')
+        read = Path.read_text
+        for name in ('server.json', 'jobs.json.bak'):
+            def locked(path, *args, **kw):
+                if path.name == name and homestate.STAGING in path.parts:
+                    raise PermissionError()
+                return read(path, *args, **kw)
+            with mock.patch.object(Path, 'read_text', locked), self.assertRaises(homestate.Refused):
+                homestate.stage(*dest, out)
+            self.assertIsNone(homestate.status(*dest)['staged'])
 
     def test_failed_flush_preserves_old_marker(self):
         from unittest import mock

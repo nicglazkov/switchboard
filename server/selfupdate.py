@@ -65,7 +65,13 @@ class State:
             if was is None:
                 return  # not written over: the next step tries again
             self.unread, self.s = False, dict(was, **self.s)
-        tmp = self.f.with_suffix('.tmp')
+        tmp = self.f.with_suffix(f'.{os.getpid()}.tmp')
+        try:
+            self._write(tmp)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def _write(self, tmp):
         with open(tmp, 'w', encoding='utf-8') as f:
             f.write(json.dumps(self.s))
             f.flush()
@@ -372,12 +378,25 @@ def replaced():
     return [(p, p.with_name(p.name + '.old')) for p in (SHARE / 'python', BIN / 'switchboard-hub', SHARE / 'app')]
 
 
+def installer_recovery():
+    """Only the installer restores saved service definitions and their matching ports."""
+    unit = ('Library/LaunchAgents/com.switchboard.hub.plist.old' if sys.platform == 'darwin'
+            else '.config/systemd/user/switchboard-hub.service.old')
+    return (SHARE / 'run' / 'ports-was').is_dir() or (
+        (SHARE / 'app.old').is_dir() and (HOME / unit).is_file())
+
+
 def clear_old(running):
     """Before the installer runs: what an earlier update left behind goes, so that an app.old there afterwards is this
     update's. Unless the server that runs (version `running`) isn't the one in the folder: then app.old may be the only
     one that works, and the installer puts it back first."""
+    if installer_recovery():
+        return
     here = app_version()
-    if running and here and here != running and (SHARE / 'app.old').is_dir():
+    if (SHARE / 'app.old').is_dir() and (
+            (SHARE / 'python.old').exists() or (BIN / 'switchboard-hub.old').exists()
+            or (running and here and here != running)
+            or (not here and (SHARE / 'app.old' / 'VERSION').is_file())):
         return
     for new, old in replaced():
         if old.exists() and not new.exists():
@@ -393,21 +412,31 @@ def clear_old(running):
 def repair(log):
     """After an installer that failed or was killed: the version from before is back as a whole, and every part runs. It
     has to work on a full disk, so nothing here depends on a write."""
+    if installer_recovery():
+        log.write('Run the installer again to restore the previous services and ports.\n')
+        return False
     unfinished = (SHARE / 'app.old').is_dir()
-    node = SHARE / 'downloads' / 'node'
-    for new, old in (replaced() if unfinished else []) + [(node, node.with_name('node.old'))]:
-        if not old.exists() or new == node and node.exists():
+    downloads = [SHARE / 'downloads' / name for name in ('node', 'python')]
+    for new, old in (replaced() if unfinished else []) + [(d, d.with_name(d.name + '.old')) for d in downloads]:
+        if not old.exists() or new in downloads and new.exists():
             continue
         try:
             if new.is_dir():
                 bad = new.with_name(f'{new.name}.bad-{os.getpid()}')
                 new.rename(bad)
-                old.rename(new)
+                try:
+                    old.rename(new)
+                except OSError:
+                    bad.rename(new)
+                    raise
                 shutil.rmtree(bad, ignore_errors=True)
             else:
                 old.replace(new)
         except OSError as e:
             log.write(f'{old} could not be put back: {e}\n')
+            if new not in downloads:
+                # Leave app.old for the installer's recovery pass. Do not restart a mixed installation.
+                return False
     # Some parts may run on the new files. Then all are restarted, and after that, or when the installer put the old
     # version back itself, the ones that are down are started.
     for args in [['restart']] * unfinished + [['start', '--missing']]:
@@ -529,8 +558,10 @@ def main():
         log.write(f'failed: {e}\n')
         result = {'ok': False, 'error': installer_error(str(e))}
         if installing:  # before the installer ran, nothing was touched
-            repair(log)
-            if went_in(a.version, st.s.get('from')):
+            if repair(log) is False:
+                result['error'] = ('The previous installation could not be put back. Check storage and run the server '
+                                   'installer again on the home computer.')
+            elif went_in(a.version, st.s.get('from')):
                 log.write('the new version had answered, so the update is done\n')
                 result = {'step': 'done', 'ok': True, 'error': None}
     # The result comes last: once it's there, or the lock is gone, the next update may start. The kit goes first, which

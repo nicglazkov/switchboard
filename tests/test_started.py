@@ -428,7 +428,6 @@ class Hidden(Base):
         self.app.post('/api/prefs', {'show_all_chats': True, 'notify': {'jobs': True}})
         self.app.feat.started.d.clear()
         self.new()
-        time.sleep(0.3)  # the push would follow the record on the job's thread
         self.assertEqual(self.pushes, [], 'nor with every chat shown: chats working together send no alerts (#965)')
 
     def test_history_and_the_link_picker_leave_them_out(self):

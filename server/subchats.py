@@ -26,6 +26,7 @@ By default, Switchboard puts no extra permission limits on sub-chats:
   finish its reply, batching close events into one message, clearly marked as from the sub-chat and not from the person,
   and guarded against ping-pong loops."""
 import hashlib, json, os, re, threading, time
+from collections import Counter
 
 import chatnames
 import durable
@@ -336,7 +337,10 @@ class SubChats:
             on = [j['machine'] for _, j in left]
             if len(left) <= LOST_KEEP:
                 break
-            (a, x), (b, y) = sorted((kv for kv in left if kv[1]['machine'] == max(on, key=on.count)), key=lambda kv: kv[1]['out'])[:2]
+            machine, count = Counter(on).most_common(1)[0]
+            if count < 2:
+                break
+            (a, x), (b, y) = sorted((kv for kv in left if kv[1]['machine'] == machine), key=lambda kv: kv[1]['out'])[:2]
             closed = x.get('closed'), y.get('closed')
             both = dict(x, old=None, start={'link': {'by': 'chat'}, 'origin': {'sent': True}}, over=max(x['over'], y['over']), bg_id=None, job=None,
                         closed=None if None in closed else max(closed), heard=0)
@@ -414,8 +418,9 @@ class SubChats:
 
     def _line(self, key, parents):
         """This chat and those it carries on (Start fresh, Resume, Continue, compact), the newest first."""
-        out = []
-        while key and key not in out:
+        out, seen = [], set()
+        while key and key not in seen:
+            seen.add(key)
             out.append(key)
             up = parents.get(key)
             key = up[0] if up and up[1] in self.dispatch.LINKS else None
@@ -510,11 +515,25 @@ class SubChats:
                 f'The user switched this chat to a new {b} chat, which answers now.')
 
     # ---- the board
+    def _heads(self, rows, parents):
+        """The newest listed continuation of each chat, preferring live rows to replaced ones."""
+        heads = {}
+        # Walk the old last-wins order backwards, including ties. Once a newer row
+        # claimed an ancestor, it already claimed that ancestor's entire line.
+        ordered = sorted(rows, key=lambda k: (rows[k][2] == 'sessions', rows[k][1].get('started') or 0))
+        for head in reversed(ordered):
+            key = head
+            while key and key not in heads:
+                heads[key] = head
+                up = parents.get(key)
+                key = up[0] if up and up[1] in self.dispatch.LINKS else None
+        return heads
+
     def mark(self, machines):
         """A sub-chat's row gets `parent`, and the row of its parent `subs` (plus any pending upward updates)."""
         self.catch_up()
         with self.up_lock:
-            pending_up = [dict(x) for x in self.up_pending if x.get('job') is None]
+            pending_up = [dict(x) for x in self.up_pending if x.get('job') is None or x.get('stalled')]
         if not self.links and not pending_up:
             return
         rows = {}
@@ -529,10 +548,8 @@ class SubChats:
                         wait = self.links.get(ck(m['name'], f"bg:{s.get('bg_id')}")) if s.get('bg_id') else None
                         if wait:
                             self._link(ck(m['name'], s['sid']), wait)
-        parents, heads = self.dispatch._parents(), {}
-        for k, (m, s, part) in sorted(rows.items(), key=lambda x: (x[1][2] == 'sessions', x[1][1].get('started') or 0)):
-            for old in self._line(k, parents):
-                heads[old] = k  # the newest chat that carries `old` on is where it is now
+        parents = self.dispatch._parents()
+        heads = self._heads(rows, parents)
         chats = self.dispatch.threads.chats if self.dispatch.threads else {}
         for k, (m, s, part) in rows.items():
             link = self.of(k, parents)
@@ -639,7 +656,8 @@ class SubChats:
                 marks.setdefault(ck(by.get('machine') or c['machine'], by['sid']), []).append(k)
             if c.get('handover_of'):
                 marks.setdefault(k, []).append(ck(c['machine'], c['handover_of']))
-        for j in [*(dict(lost.get(j['id']) or {}, **j) for j in launches), *(dict(j, id=k) for k, j in lost.items() if k not in {x['id'] for x in launches})]:
+        launched = {x['id'] for x in launches}
+        for j in [*(dict(lost.get(j['id']) or {}, **j) for j in launches), *(dict(j, id=k) for k, j in lost.items() if k not in launched)]:
             j['bg_id'] = j['bg_id'] or (lost.get(j['id']) or {}).get('bg_id')  # (its computer may have told it only later)
             there = bgs.get((j['machine'], j['bg_id']), []) if j['bg_id'] else []
             for k in [*([j['new']] if j.get('new') else []), *there]:
@@ -791,7 +809,7 @@ class SubChats:
         try:
             r = self.app._call(j['machine'], {'verb': 'job', 'id': j['job'], 'drop': True}, timeout=10)
         except self.HttpError as e:
-            if 'unknown job' not in str(e):
+            if e.code != 400 or str(e) != 'unknown job':
                 return {}
             return {'closed': self.app.clock(), 'settled': not j.get('there') and now - j['out'] < LANDED_FOR}  # it is called off now (drop)
         if not r.get('finished'):  # ("took too long" isn't the end: it may start all the same)
@@ -1422,6 +1440,11 @@ class SubChats:
             raise self.HttpError(400, 'That question is not of this chat.')
         now = self.app.clock()
         with self.lock, self.asksm.change(self._asks_held):  # first of all: whatever ends the server now, the answer is kept
+            if qid in self.said:
+                return {'ok': True, 'already': True, 'note': 'Already answered.'}
+            mine = {k: h for k, h in self.held.items() if h['q']['id'] == qid and not h.get('over')}
+            if not mine:
+                raise self.HttpError(409, 'That question is no longer waiting.')
             first = next((h for h in mine.values() if h.get('kind') == 'start'), None)
             meta = {}
             if not yes and first:
@@ -1644,8 +1667,11 @@ class SubChats:
             with d.placing:
                 self._room(home, up['sid'], did, target, rec)  # (a task may have taken the last place since)
                 with d.lock:  # before its launch goes out: a server that ends in between still knows it
-                    d.d[did] = rec
-                    d._save()
+                    try:
+                        with d.mem.change(d._held):
+                            d.d[did] = rec
+                    except durable.Broken as exc:
+                        raise self.HttpError(503, "Couldn't save the sub-chat. Nothing started.") from exc
             try:
                 app._submit('start', target, plan, title, rec['job'])
             except Exception:
@@ -2101,7 +2127,6 @@ class SubChats:
         self.up_done = {k: v for k, v in self.up_done.items() if now - v < UP_KEEP}
         if len(self.up_done) > UP_DONE_MAX:
             self.up_done = dict(sorted(self.up_done.items(), key=lambda kv: -kv[1])[:UP_DONE_MAX])
-        self.up_pending = [x for x in self.up_pending if x.get('job') or x.get('paused') or x.get('stalled') or now - (x.get('at') or now) < UP_KEEP]
         self.up_hist = {k: [t for t in v if now - t < UP_WINDOW_S] for k, v in self.up_hist.items()}
         self.up_hist = {k: v for k, v in self.up_hist.items() if v}
         self.up_parent_hist = {k: [t for t in v if now - t < UP_WINDOW_S] for k, v in self.up_parent_hist.items()}
@@ -2215,9 +2240,12 @@ class SubChats:
                     changed = True
                 else:
                     kept.append(it)
+            removed = len(kept) != len(self.up_pending)
             if changed:
                 self.up_pending = kept
                 self._save_up()
+        if removed:
+            self.app.bump()
 
     def _schedule_up(self, delay):
         if delay <= 0:
@@ -2250,10 +2278,8 @@ class SubChats:
                 for s in m.get(part) or []:
                     if isinstance(s.get('sid'), str):
                         rows[ck(m['name'], s['sid'])] = (m, s, part)
-        parents, heads = self.dispatch._parents(), {}
-        for k, (m, s, part) in sorted(rows.items(), key=lambda x: (x[1][2] == 'sessions', x[1][1].get('started') or 0)):
-            for old in self._line(k, parents):
-                heads[old] = k
+        parents = self.dispatch._parents()
+        heads = self._heads(rows, parents)
         return rows, heads, parents
 
     def _resolve_parent_head(self, up, rows, parents):
@@ -2357,6 +2383,7 @@ class SubChats:
                 else:
                     self.up_recent.pop(rkey, None)
                 raise self.HttpError(503, "Switchboard couldn't save your message to disk right now. Try again in a moment.")
+        self.app.bump()
         self._schedule_up(UP_BATCH_S)
         return {'ok': True, 'state': 'queued', 'note': 'Queued for the parent chat.'}
 
@@ -2427,11 +2454,16 @@ class SubChats:
                     added = True
             if added:
                 self._save_up()
-        if added and UP_BATCH_S > 0:
-            self._schedule_up(UP_BATCH_S)
+        if added:
+            self.app.bump()
+            if UP_BATCH_S > 0:
+                self._schedule_up(UP_BATCH_S)
 
     def _reconcile_up(self):
         """Match in-flight or mid-crash upward deliveries against app.jobs, marking finished ones done once and for all."""
+        with self.up_lock:
+            if not self._up_open() or not any(x.get('mid') or x.get('job') for x in self.up_pending):
+                return
         if not self.app.jobs_open():
             return
         with self.app.jobs_lock:
@@ -2460,24 +2492,15 @@ class SubChats:
                         it['job'] = jid = found
                         it['sent_once'] = True
                         changed = True
-                    else:
-                        it['mid'] = None
-                        changed = True
-                if not jid:
+                if not jid and not mid:
                     kept.append(it)
                     continue
                 j = jobs.get(jid)
                 if j is None:
-                    # job pruned after >1h or lost after dispatch: never duplicate
-                    if it.get('sent_once') or now - (it.get('job_at') or it['at']) > 3600:
-                        self.up_done[it['eid']] = now
-                        if it.get('did'):
-                            delivered.append((it['did'], it['eid']))
+                    if not it.get('stalled'):
+                        it.update(stalled=True, hold_reason='Check the parent chat before sending again.')
                         changed = True
-                    else:
-                        it.update(job=None, mid=None)
-                        kept.append(it)
-                        changed = True
+                    kept.append(it)
                     continue
                 state = j.get('state')
                 if state not in ('done', 'error'):
@@ -2485,7 +2508,7 @@ class SubChats:
                     continue
                 if state == 'done' or j.get('unclear') or j.get('maybe_sent'):
                     if state != 'done':
-                        self.log(f"upward message {it['eid']} ended unclear ({j.get('error')}); not resending to avoid duplicates")
+                        self.log('An upward message was not confirmed. It will not be sent again.')
                     self.up_done[it['eid']] = now
                     if it.get('did'):
                         delivered.append((it['did'], it['eid']))
@@ -2505,7 +2528,7 @@ class SubChats:
                 changed = True
                 if tries >= UP_MAX_TRIES:
                     if not it.get('stalled'):
-                        self.log(f"upward message {it['eid']} failed {tries} times ({j.get('error')}); marking stalled")
+                        self.log(f'An upward message failed {tries} times and is waiting.')
                     it.update(job=None, mid=None, sent_once=False, tries=tries, stalled=True,
                               hold_reason='stalled', next_at=now + UP_STALLED_RETRY)
                 else:
@@ -2515,6 +2538,8 @@ class SubChats:
             if changed:
                 self.up_pending = kept
                 self._save_up()
+        if changed:
+            self.app.bump()
         if delivered:
             self._mark_task_delivered(delivered)
 
@@ -2622,11 +2647,15 @@ class SubChats:
             with self.up_lock:
                 if not self._up_open() or not self.up_pending:
                     return
-                pending = [dict(x) for x in self.up_pending]
+                pending = [dict(x) for x in self.up_pending if not x.get('mid') or x.get('job')]
+                if not pending:
+                    return
             # Drop stale unsent question events whose task moved past that exact question occurrence
             ask_dids = {it['did'] for it in pending if it.get('job') is None and it.get('did') and it.get('kind') in ('asked_report', 'asked_person')}
             if ask_dids:
                 with self.dispatch.lock:
+                    if not self.dispatch._open():
+                        return
                     cur_recs = {did: dict(self.dispatch.d[did]) for did in ask_dids if did in self.dispatch.d}
                 stale = set()
                 for it in pending:
@@ -2660,7 +2689,10 @@ class SubChats:
                         soonest = 2.0 if soonest is None else min(soonest, 2.0)
                     continue
                 if it.get('job'):
-                    inflight.add(head)
+                    # An expired receipt stays visible, but cannot block every later update.
+                    # Active jobs are also checked by thread in active_wakes.
+                    if not it.get('stalled'):
+                        inflight.add(head)
                 elif (it.get('next_at') or 0) <= now:
                     by_head.setdefault(head, []).append(it)
             for head, items in by_head.items():
@@ -2729,8 +2761,11 @@ class SubChats:
                 mid = 'u-' + digest([eids, max_tries])[:20]
                 eid_set = set(eids)
                 with self.up_lock:
+                    ready = {x['eid'] for x in self.up_pending if not x.get('job') and not x.get('mid')}
+                    if not eid_set <= ready:
+                        continue
                     for x in self.up_pending:
-                        if x['eid'] in eid_set and x.get('job') is None:
+                        if x['eid'] in eid_set:
                             x['mid'] = mid
                             x['job_at'] = now
                             x.pop('hold_reason', None)
@@ -2746,9 +2781,13 @@ class SubChats:
                     try:
                         r = self._deliver_to_parent(m['name'], row, text, mid)
                     except Exception as e:
-                        self.log(f'upward delivery to {head} failed: {e}')
-                        r = {'ok': False, 'error': str(e)}
-                    if isinstance(r, dict) and r.get('ok') is not False and r.get('job'):
+                        self.log(f'Upward delivery failed ({type(e).__name__}).')
+                        if not isinstance(e, self.HttpError) or getattr(e, 'maybe_delivered', False):
+                            continue  # reconcile the saved message ID before any further action
+                        r = {'ok': False}
+                    if not isinstance(r, dict) or (r.get('ok') is not False and not r.get('job')):
+                        continue
+                    if r.get('ok') is not False:
                         with self.up_lock:
                             for x in self.up_pending:
                                 if x['eid'] in eid_set and x.get('mid') == mid:

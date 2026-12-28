@@ -7,24 +7,95 @@ DESKTOP = ROOT / 'native' / 'crates' / 'sb-desktop' / 'src'
 AUDITED = tuple(sorted(path.relative_to(DESKTOP) for path in DESKTOP.rglob('*.rs')))
 
 
-def _unlabeled_calls(path, pattern):
-    """Return [(line_no, snippet)] for every matching control call lacking `.aria_label(` within its builder chain."""
-    lines = path.read_text(encoding='utf-8').splitlines()
-    missing = []
-    for i, line in enumerate(lines):
-        if not re.search(pattern, line):
+def _controls(source):
+    """Walk complete GPUI chains. A label on a child or sibling names only that control."""
+    flat = list(source)
+    stack = []
+    ends = {}
+    # Ignore parentheses and builder-looking text in strings and comments.
+    tokens = r'//[^\n]*|/\*.*?\*/|r#".*?"#|"(?:[^"\\]|\\.)*"|\x27.\x27|[()]'
+    for token in re.finditer(tokens, source, re.S):
+        start = token.start()
+        if token[0] == '(':
+            stack.append(start)
+        elif token[0] == ')' and stack:
+            ends[stack.pop()] = start
+        else:
+            flat[start:token.end()] = ' ' * len(token[0])
+    flat = ''.join(flat)
+    method = re.compile(r'\s*\.\s*(\w+)\s*\(')
+    seen = set()
+    for call in re.finditer(r'\b(?:\w+::)*\w+\s*(?=\()', flat):
+        if call.start() in seen or call.end() not in ends:
             continue
-        # Look ahead up to 10 lines within the same builder chain for .aria_label(
-        window = '\n'.join(lines[i:min(len(lines), i + 10)])
-        if '.aria_label(' not in window:
-            missing.append((i + 1, line.strip()))
-    return missing
+        end = ends[call.end()] + 1
+        methods = []
+        while True:
+            step = method.match(flat, end)
+            if not step or step.end() - 1 not in ends:
+                break
+            seen.add(step.start(1))
+            end = ends[step.end() - 1] + 1
+            methods.append((step[1], source[step.end():end - 1].strip()))
+        if methods or call[0].strip() in ('ui::icon_btn', 'ui::switch', 'InputState::new', 'TextareaState::new'):
+            yield call.start(), call[0].strip(), source[call.end() + 1:ends[call.end()]], methods
+
+
+def _ghost_has_label(args):
+    # Only the third argument names the button. Skip commas inside IDs and text.
+    depth = 0
+    start = index = 0
+    for match in re.finditer(r'"(?:[^"\\]|\\.)*"|[(){}\[\],]', args + ','):
+        token = match[0]
+        if token in '([{':
+            depth += 1
+        elif token in ')]}':
+            depth -= 1
+        elif token == ',' and not depth:
+            if index == 2:
+                label = args[start:match.start()].strip()
+                return bool(re.match(r'Some\s*\(', label) and not re.fullmatch(r'Some\(\s*"\s*"\s*\)', label))
+            index += 1
+            start = match.end()
+    return False
+
+
+def _missing_names(source):
+    for pos, name, args, methods in _controls(source):
+        fields = dict(methods)
+        label = fields.get('aria_label')
+        if label is not None:
+            if re.fullmatch(r'"\s*"', label) or not label:
+                yield pos
+            continue
+        if name in ('ui::switch', 'ui::icon_btn'):
+            yield pos
+        elif name in ('div', 'gpui::div', 'ui::focusable', 'ui::focusable_flat'):
+            if name.startswith('ui::') and not args.lstrip().startswith(('div(', 'gpui::div(')):
+                continue  # Reused row, labeled when built.
+            if 'on_click' in fields or 'on_mouse_up' in fields or re.search(
+                    r'Role::(Button|Tab|Link|Switch|CheckBox|RadioButton|ListBoxOption)\b', fields.get('role', '')):
+                yield pos
+        elif name in ('ui::line_btn', 'ui::primary_btn', 'ui::seg_btn', 'ui::ghost'):
+            # A text button has a native text child. Icon and keyboard hints alone are silent.
+            if name == 'ui::ghost' and _ghost_has_label(args):
+                continue
+            if 'on_click' in fields and not any(
+                    key == 'child' and value and not re.match(
+                        r'(?:ui::(?:icon|kbd|kbd_in|spinner)|div|svg)\s*\(|"\s*"$', value)
+                    for key, value in methods):
+                yield pos
+        elif name in ('InputState::new', 'TextareaState::new'):
+            hint = fields.get('placeholder')
+            if not hint or re.fullmatch(r'"\s*"', hint):
+                yield pos
 
 
 class DesktopA11yTest(unittest.TestCase):
     def test_shared_ui_primitives_set_roles_states_and_reduced_motion(self):
         src = (DESKTOP / 'ui.rs').read_text(encoding='utf-8')
         for fn_name, required in (
+            ('pub fn link(', ('Role::Link', 'aria_label')),
             ('pub fn dropdown(', ('aria_expanded(open)', 'aria_label')),
             ('pub fn focusable(', ('tab_index(0)', 'focus_visible')),
             ('pub fn focusable_flat(', ('tab_index(0)', 'focus_visible')),
@@ -58,12 +129,49 @@ class DesktopA11yTest(unittest.TestCase):
             for marker in markers:
                 self.assertIn(marker, section, file)
 
-    def test_every_icon_button_in_core_views_has_aria_label(self):
+    def test_install_choices_and_sub_chat_counts_are_announced(self):
+        source = (DESKTOP / 'agents_draw.rs').read_text(encoding='utf-8')
+        row = source.split('"ag-pc"', 1)[1].split('rows.push(', 1)[0]
+        self.assertIn('Role::CheckBox', row)
+        self.assertIn('.aria_toggled(if self.ticks.contains(&m.name)', row)
+        self.assertIn('.aria_selected(sel)', row)
+        self.assertIn('{line}', row)
+        source = (DESKTOP / 'sublist.rs').read_text(encoding='utf-8')
+        link = source.split('"ins-subs"', 1)[1].split('.on_click(', 1)[0]
+        self.assertIn('{summary}', link)
+        self.assertIn('ui::line(summary)', link)
+
+    def test_every_desktop_control_has_a_name(self):
         bad = []
         for name in AUDITED:
-            for ln, snip in _unlabeled_calls(DESKTOP / name, r'\bui::icon_btn\('):
-                bad.append(f'{name}:{ln}: {snip}')
-        self.assertEqual(bad, [], 'Unlabeled ui::icon_btn calls found:\n' + '\n'.join(bad))
+            source = (DESKTOP / name).read_text(encoding='utf-8')
+            for pos in _missing_names(source):
+                line = source.count('\n', 0, pos) + 1
+                bad.append(f'{name}:{line}: {source[pos:].splitlines()[0]}')
+        self.assertEqual(bad, [], 'Missing control names:\n' + '\n'.join(bad))
+
+    def test_labels_belong_to_the_control(self):
+        for source in (
+            'ui::icon_btn(t, id, "plus", 24.).child(div().aria_label("Other"))',
+            'ui::switch(t, id, true, false); div().aria_label("Next")',
+            'ui::line_btn(t, id, 30.).child(ui::icon("x", 12., ink)).on_click(close)',
+            'ui::primary_btn(t, id, 30.).aria_label(" ").on_click(send)',
+            'ui::seg_btn(t, id, on, false).on_click(select)',
+            'div().id("thing").on_click(handle) // .aria_label("Comment")',
+            'ui::focusable(div().id(id), t).role(Role::Button)',
+            'InputState::new(window, cx)',
+            'TextareaState::new(window, cx).placeholder(" ")',
+            'ui::ghost(t, ("up", i), None, Some("back")).on_click(go)',
+            'ui::ghost(t, id, Some(" "), Some("back")).on_click(go)',
+        ):
+            self.assertEqual(list(_missing_names(source)), [0], source)
+        for source in (
+            'ui::icon_btn(t, id, "x", 24.)' + '\n' * 15 + '.aria_label("Close")',
+            'ui::line_btn(t, id, 30.).child("Open").on_click(open)',
+            'ui::ghost(t, ("up", i), Some("Back, one level"), Some("back")).on_click(go)',
+            'div().id(id).aria_label(format!("Open ({title})")).on_click(open)',
+        ):
+            self.assertEqual(list(_missing_names(source)), [], source)
 
     def test_workflow_choices_are_named_focusable_and_expose_state(self):
         for name, cases in {
@@ -92,19 +200,14 @@ class DesktopA11yTest(unittest.TestCase):
         self.assertIn("ui::focusable_flat", choice[0][-60:])
         for value in ("aria_label", "Role::CheckBox", "aria_toggled", "Role::RadioButton", "aria_selected"):
             self.assertIn(value, choice[1].split(".on_click", 1)[0])
-        self.assertEqual(_unlabeled_calls(DESKTOP / "askcard.rs", r"\bbtn\(&t,"), [])
+        for _, name, args, methods in _controls(source):
+            if name == 'btn' and args.startswith('&t,'):
+                self.assertIn('aria_label', dict(methods))
 
     def test_update_chip_has_a_button_role_and_live_label(self):
         chip = (DESKTOP / 'update.rs').read_text(encoding='utf-8').split('.id("update-chip")')[1].split('.on_click')[0]
         self.assertIn('Role::Button', chip)
         self.assertIn('.aria_label(label.clone())', chip)
-
-    def test_every_switch_in_core_views_has_aria_label(self):
-        bad = []
-        for name in AUDITED:
-            for ln, snip in _unlabeled_calls(DESKTOP / name, r'\bui::switch\('):
-                bad.append(f'{name}:{ln}: {snip}')
-        self.assertEqual(bad, [], 'Unlabeled ui::switch calls found:\n' + '\n'.join(bad))
 
     def test_board_cards_settings_nav_and_needs_you_have_roles_and_labels(self):
         lanes = (DESKTOP / 'lanes.rs').read_text(encoding='utf-8')

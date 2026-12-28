@@ -84,6 +84,29 @@ class SleepTest(unittest.TestCase):
             app.post('/api/tabs', {'device': 'studio', 'tabs': [], 'drafts': []})
         return app
 
+    def test_partial_terminal_list_is_unknown(self):
+        with mock.patch.object(features.nodes_mod, 'direct_open') as fetch:
+            for raw in (b'', b'{}', b'{"ok":false,"open":[]}', b'[null]', b'[{"machine":"desk"}]'):
+                fetch.return_value.__enter__.return_value.read.return_value = raw
+                self.assertIsNone(features.hub_open_known())
+            fetch.return_value.__enter__.return_value.read.return_value = b'[]'
+            self.assertEqual(features.hub_open_known(), set())
+
+    def test_unreadable_stars_prevent_automatic_sleep(self):
+        app = self.start()
+        self.m.sessions['desk'] = [cold(1, 99)]
+        app.feat.stars.path.write_bytes(b'bad')
+        self.assertEqual(self.look(app), [])
+
+    def test_failed_draft_read_is_not_cached(self):
+        app = self.start()
+        r = app.feat.reaper
+        r._drafts = None
+        with mock.patch.object(features.durable, '_read', return_value=False):
+            r.drafts()
+        self.assertIsNone(r._drafts)
+        self.assertIn('studio', r._reports())
+
     def test_memory_decides_how_soon(self):
         rows = lambda: [cold(1, 1.3), cold(2, 4), cold(3, 9.5), cold(4, 1.1)]  # cold for 18 min, 3 h, 8.5 h, 6 min
         for mem, want, waits in (((40 * GB, 64 * GB), [3], {8 * H}), ((12 * GB, 64 * GB), [2, 3], {2 * H}),
@@ -505,6 +528,29 @@ class WakeTest(unittest.TestCase):
         self.assertIsNone(app._message_hold('desk', sid(1)))
         machine['online'] = False
         self.assertTrue(app._message_hold('desk', sid(1)))
+
+    def test_old_acp_helper_holds_a_waiting_message_until_updated(self):
+        app = self.asleep(agent=fleet.AGY)
+        machine = app.fleet.state['desk']
+        machine['features'] = [*machine['features'], 'wait_awake']
+        machine['sessions'][0]['status'] = 'idle'
+        msg = dict(machine='desk', sid=sid(1), text='Later', id='message-q', when='idle', wake=False)
+        jid = app.message(msg, None, '127.0.0.1')['job']
+        with mock.patch.object(app, '_wait_on', side_effect=StopIteration), self.assertRaises(StopIteration):
+            app._wait_idle(jid, 'desk', sid(1))
+        self.assertEqual(app.jobs[jid]['state'], 'queued')
+        self.assertIn('helper update', app.jobs[jid]['note'])
+        with mock.patch.object(server, 'RELAUNCH_WAIT', -1), self.assertRaisesRegex(server.HttpError, 'Nothing was sent'):
+            app._wait_idle(jid, 'desk', sid(1))
+        req = dict(app.jobs[jid]['plan']['req'], wait_awake=True)
+        with self.assertRaises(server.HttpError):
+            app._reach(jid, 'desk', req)
+        self.assertFalse(app.jobs[jid].get('out'))
+        self.assertEqual(self.calls('say'), [])
+        machine['features'].append('acp_wait_awake')
+        self.assertIsNone(app._message_hold('desk', sid(1)))
+        app._reach(jid, 'desk', req)
+        self.assertEqual(self.calls('say'), [req])
 
     def test_a_message_wakes_it_without_a_question(self):
         for agent, verb in ((None, 'resume'), ('codex', 'resume'), (fleet.AGY, 'say')):

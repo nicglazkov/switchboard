@@ -57,6 +57,30 @@ class Base(unittest.TestCase):
 
 
 class QuestionTest(Base):
+    def test_partial_computer_list_keeps_question(self):
+        from unittest.mock import patch
+        self.look(0, asks())
+        self.look(11, asks())
+        self.assertEqual(self.kinds(), ['ask'])
+        with patch.object(self.app, 'sessions', return_value={'machines': []}):
+            self.app._fleet_shut = True
+            self.app.alerts.check()
+            self.assertEqual(self.kinds(), [])
+            self.app._fleet_shut = False
+            self.app.alerts.check()
+            self.assertEqual(self.kinds(), ['clear'])
+
+    def test_failed_timer_start_can_be_retried(self):
+        from unittest.mock import patch
+        a = self.app.alerts
+        a.on = True
+        with patch.object(alerts.threading, 'Timer') as timer:
+            timer.return_value.start.side_effect = [RuntimeError(), None]
+            with self.assertRaises(RuntimeError):
+                a.soon(1)
+            a.soon(2)
+            self.assertEqual(timer.call_count, 2)
+
     def test_unreadable_alerts_keep_the_last_list(self):
         alerts = self.app.alerts
         alerts.open['chat'] = {'at': 1}
@@ -70,7 +94,7 @@ class QuestionTest(Base):
         self.assertEqual((self.told(), self.again), ([], 10), 'not at once: it may be answered right away')
         self.look(11, row)
         self.assertEqual(self.told(), [('ask', 'Fix the login page', f'{self.where}: Allow Bash to run the tests?',
-                                        f'/s/desk/{SID_A}', f'chat-{SID_A}')])
+                                        f'/s/desk/{SID_A}', alerts._group('desk', SID_A))])
         for _ in range(5):
             self.look(20, row)
         self.look(20, dict(row, ask={'summary': 'May it run the tests? (a better summary)'}))
@@ -284,7 +308,7 @@ class QuestionTest(Base):
         self.look(30, asks(), old, app=app)
         self.assertEqual(self.told(), [])
         self.look(30, s(status='busy'), old, app=app)
-        self.assertEqual(self.told(), [('clear', f'chat-{SID_A}')])
+        self.assertEqual(self.told(), [('clear', alerts._group('desk', SID_A))])
 
     def test_a_computer_that_is_offline_says_nothing(self):
         self.look(0, asks())
@@ -318,11 +342,11 @@ class FinishedTest(Base):
 
     def test_a_long_turn_alerts_once_and_a_short_one_never(self):
         self.turn(720)
-        self.assertEqual(self.told(), [('finished', 'Long job', f'{self.where}: Reply finished after 12 min.', f'/s/desk/{SID_A}', f'chat-{SID_A}')])
+        self.assertEqual(self.told(), [('finished', 'Long job', f'{self.where}: Reply finished after 12 min.', f'/s/desk/{SID_A}', alerts._group('desk', SID_A))])
         self.look(60, s(title='Long job'))
         self.assertEqual(self.told(), [])
         self.turn(60)
-        self.assertEqual(self.told(), [('clear', f'chat-{SID_A}')], 'it works again, so the old alert goes')
+        self.assertEqual(self.told(), [('clear', alerts._group('desk', SID_A))], 'it works again, so the old alert goes')
 
     def test_not_for_chats_other_chats_sent(self):
         self.app.set_prefs({'show_all_chats': True})
@@ -458,6 +482,32 @@ class ClearTest(Base):
             time.sleep(0.01)
         return self.told()
 
+    def test_same_second_copies_have_independent_alerts_and_clears(self):
+        a = self.app.alerts
+        for machine in ('personal', 'work'):
+            a._tell(f'{machine}/{SID_A}', {'name': machine}, asks(), alerts.ASK, 'Question', NOW)
+        a._flush()
+        first, second = [item[-1] for item in self.told()]
+        self.assertNotEqual(first, second)
+        self.assertNotIn('personal', first)
+        self.assertLessEqual(len(first), 64)
+        self.assertEqual(a.post({'machine': '-', 'sid': SID_A})['dismissed'], 0)
+        self.assertEqual(a.post({'dismiss': a.open[f'personal/{SID_A}']['id']})['dismissed'], 1)
+        self.assertEqual(self.flushed(), [('clear', first)])
+        self.assertEqual(a.listed()[0]['machine'], 'work')
+        self.assertEqual(a.post({'machine': 'work', 'sid': SID_A})['dismissed'], 1)
+        self.assertEqual(self.flushed(), [('clear', second)])
+
+    def test_pre_upgrade_alert_keeps_its_original_clear_group(self):
+        self.look(0, asks())
+        self.look(11, asks())
+        self.told()
+        a = self.app.alerts
+        old = f'ask-{SID_A}-{int(NOW + 11)}'
+        a.open[f'desk/{SID_A}']['id'] = old
+        self.assertEqual(a.post({'dismiss': old})['dismissed'], 1)
+        self.assertEqual(self.flushed(), [('clear', f'chat-{SID_A}')])
+
     def test_dismissing_anywhere_clears_it_everywhere(self):
         self.look(0, asks())
         self.look(11, asks())
@@ -468,7 +518,7 @@ class ClearTest(Base):
         v = self.app.version
         self.assertEqual(self.app.post('/api/alerts', {'dismiss': a['id']}), {'ok': True, 'dismissed': 1})
         self.assertGreater(self.app.version, v, 'open apps hear about it')
-        self.assertEqual(self.flushed(), [('clear', f'chat-{SID_A}')])
+        self.assertEqual(self.flushed(), [('clear', alerts._group('desk', SID_A))])
         self.assertEqual(self.app.post('/api/alerts', {'dismiss': a['id']}), {'ok': True, 'dismissed': 0}, 'a second device')
         self.look(20, asks())
         self.assertEqual((self.told(), self.app.sessions()['alerts']), ([], []), 'it does not come back')
@@ -480,7 +530,7 @@ class ClearTest(Base):
         self.look(11, asks())
         self.told()
         self.look(20)
-        self.assertEqual((self.told(), self.app.alerts.listed()), ([('clear', f'chat-{SID_A}')], []))
+        self.assertEqual((self.told(), self.app.alerts.listed()), ([('clear', alerts._group('desk', SID_A))], []))
 
     def test_only_phones_that_can_clear_are_told(self):
         got = []

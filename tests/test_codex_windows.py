@@ -30,6 +30,9 @@ class TerminalInput(unittest.TestCase):
 @unittest.skipUnless(sys.platform == 'win32', 'Windows pseudoconsole')
 class WindowsTerminal(unittest.TestCase):
     def test_reopen_resize_and_stop_only_one_job(self):
+        from tests.helpers import require_named_pipe, require_job
+        require_named_pipe()
+        require_job(codex=True)
         with tempfile.TemporaryDirectory() as temp:
             home = Path(temp)
             sb = fresh_sb(home)

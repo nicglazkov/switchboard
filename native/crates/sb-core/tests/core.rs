@@ -495,6 +495,10 @@ fn posts_carry_the_switchboard_headers() {
     let lvl = core.folder_level("studio", "").unwrap();
     assert_eq!(lvl.folders[0].folder, "x");
     assert_eq!(core.cached_level("studio", "").unwrap().len(), 1);
+    let start = core.cached_folders("studio");
+    assert_eq!(start.root, lvl.root);
+    assert_eq!(start.top, Some(lvl.folders));
+    assert_eq!(core.cached_folders("missing"), sb_core::FolderStart::default());
 
     let seen = seen.lock().unwrap();
     let post = seen.requests.iter().find(|r| r.0 == "POST" && r.1 == "/api/action").unwrap();
@@ -990,6 +994,21 @@ fn model_menu_from_the_catalog() {
         serde_json::from_str(r#"{"models": [{"id": "opus", "label": "Opus"}]}"#).unwrap();
     assert_eq!(actions::model_menu(Some(&old)).len(), 2);
     assert_eq!(actions::model_menu(None).len(), 5);
+}
+
+#[test]
+fn a_failed_snapshot_save_is_retried_on_the_next_refresh() {
+    let (base, _) = switchboard();
+    let dir = temp_dir("save-retry").join("cache");
+    std::fs::write(&dir, b"occupied").unwrap();
+    let core =
+        Core::new(CoreConfig { servers: vec![base], cache_dir: Some(dir.display().to_string()), user_agent: None });
+    core.refresh().unwrap();
+    assert!(core.cached_snapshot().is_none());
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    core.refresh().unwrap();
+    assert!(core.cached_snapshot().is_some());
 }
 
 #[test]

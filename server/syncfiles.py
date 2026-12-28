@@ -146,10 +146,7 @@ def _atomic_write_text(path, text):
         with os.fdopen(fd, 'wb') as f:
             f.write(text.encode('utf-8'))
             f.flush()
-            try:
-                os.fsync(f.fileno())
-            except OSError:
-                pass
+            os.fsync(f.fileno())
         os.replace(tmp, path)
     except Exception:
         try:
@@ -255,7 +252,9 @@ class SharedFiles:
         def ask(info):
             try:
                 r = self.app._call(info['name'], dict(req), timeout=15)
-                rows = r.get('files') if isinstance(r.get('files'), list) else []
+                rows = r.get('files')
+                if not isinstance(rows, list):
+                    raise ValueError('Could not check the shared files on this computer.')
                 by_id = {}
                 for row in rows:
                     if not isinstance(row, dict) or not isinstance(row.get('id'), str):
@@ -264,6 +263,8 @@ class SharedFiles:
                         path_shown, agent, group = check_file_id(row['id'])
                     except ValueError:
                         continue
+                    if row['id'] in by_id or (row.get('exists') is False and (row.get('sha256') or row.get('text') is not None)):
+                        raise ValueError('The computer returned conflicting file details. Check this file again.')
                     text = row.get('text') if isinstance(row.get('text'), str) else None
                     refused = row.get('refused') if isinstance(row.get('refused'), str) and row.get('refused') else None
                     if refused:
@@ -272,6 +273,9 @@ class SharedFiles:
                         refused = scan_secret(text)
                     if refused:
                         text = None
+                    if type(row.get('exists')) is not bool or (not meta_only and row['exists'] and not refused
+                            and (text is None or row.get('sha256') and row['sha256'] != _sha256(text))):
+                        raise ValueError('Could not confirm the file contents. Check this computer again.')
                     by_id[row['id']] = {
                         'id': row['id'],
                         'path_shown': path_shown,
@@ -284,6 +288,8 @@ class SharedFiles:
                         'text': text,
                         'refused': refused,
                     }
+                if file_id and file_id not in by_id:
+                    raise ValueError('Could not check this file. Try again in a moment.')
                 return info['name'], by_id, None
             except Exception as e:
                 msg = str(e)
@@ -345,15 +351,29 @@ class SharedFiles:
             except ValueError:
                 continue
             copies, refused_list, hashes, existing_count, checked_online = [], [], set(), 0, 0
+            incomplete = False
             for m in machines_info:
                 n, label = m['name'], m['label']
-                if not m['online'] or not m['supported'] or m['error']:
+                rows = per_machine.get(n) or {}
+                row = rows.get(fid)
+                error = m['error']
+                if not m['online'] or not m['supported']:
+                    error = error or ('Offline' if not m['online'] else 'Update needed')
+                elif error:
+                    incomplete = True
+                else:
+                    # Helpers stop discovery at 200 entries. Fixed files always have an explicit answer.
+                    omitted = row is None and (fid in FIXED_IDS or len(rows) >= 200)
+                    if omitted or (row and row['exists'] and not row['refused']
+                                   and not re.fullmatch('[0-9a-f]{64}', str(row['sha256']))):
+                        incomplete = True
+                        error = 'Could not check this file on this computer.'
+                if error:
                     copies.append({'machine': n, 'label': label, 'online': m['online'], 'supported': m['supported'],
                                    'exists': None, 'sha256': None, 'size': 0, 'mtime': None, 'refused': None,
-                                   'error': m['error'] or ('Offline' if not m['online'] else 'Update needed')})
+                                   'error': error})
                     continue
                 checked_online += 1
-                row = (per_machine.get(n) or {}).get(fid)
                 if row and row.get('exists'):
                     existing_count += 1
                     if row.get('refused'):
@@ -372,7 +392,7 @@ class SharedFiles:
                 continue
             if refused_list:
                 status = 'refused'
-            elif checked_online == 0:
+            elif incomplete or checked_online == 0:
                 status = 'unknown'
             elif existing_count == 0:
                 status = 'empty'
@@ -675,7 +695,12 @@ class SharedFiles:
             self._retire_backup(entry.get('batch_id'), machine, fid)
         return {'ok': True, 'id': fid, 'path_shown': path_shown, 'restored': restored, 'offline': offline, 'errors': errors}
 
-    def project_notes(self, query, *, annotate=True):
+    @staticmethod
+    def _project_version(group, note):
+        # Only the reviewed contents are forgotten across copies, never a later edit.
+        return _sha256(json.dumps([group, note.get('agent'), note['name'], note.get('text')]))
+
+    def project_notes(self, query, *, annotate=True, pairs=None):
         """GET /api/project_notes (#223): read-only notes kept by other computers' agents for the same project."""
         one = lambda k: (query.get(k) or [None])[0]
         machine = (one('machine') or '').strip()
@@ -733,13 +758,16 @@ class SharedFiles:
                 r = self.app._call(n, {'verb': 'project_notes', 'project': title, 'folder': local, 'exact': bool(group)}, timeout=12)
                 if group and r.get('exact') is not True:
                     return n, label, [], 'unknown verb: exact project notes'
-                rows = r.get('notes') if isinstance(r.get('notes'), list) else []
+                rows = r.get('notes')
+                if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+                    return n, label, [], 'Could not check the notes on this computer.'
                 out = []
                 for row in rows:
-                    if not isinstance(row, dict):
-                        continue
                     text = row.get('text') if isinstance(row.get('text'), str) else None
                     refused = row.get('refused') if isinstance(row.get('refused'), str) and row.get('refused') else None
+                    if not refused and (text is None or not all(isinstance(row.get(k), str) and row[k].strip()
+                                                               for k in ('agent', 'name'))):
+                        return n, label, [], 'Could not check the notes on this computer.'
                     if text is not None and not refused:
                         refused = scan_secret(text)
                     if refused:
@@ -771,16 +799,7 @@ class SharedFiles:
                             offline.append({'machine': n, 'label': label, 'reason': err})
                     else:
                         notes.extend(out)
-        if machine and one('compare') == '1':
-            # Compare only the same agent's item. Keep these texts out of saved state.
-            local = {(n['agent'], n['name']): n for n in notes if n['machine'] == machine}
-            notes = [n for n in notes if n['machine'] != machine]
-            for note in notes:
-                own = local.get((note['agent'], note['name']))
-                if own and own['text'] is not None and note['text'] is not None:
-                    if own['text'] != note['text'] or own['truncated'] or note['truncated']:
-                        note['local_text'] = own['text']
-                        note['local_truncated'] = own['truncated']
+        compare = machine and one('compare') == '1'
         # Save only explicit, reviewed versions. Keep conflicts as separate facts.
         legacy = 'name:' + project.casefold()
         scope_key = legacy
@@ -802,13 +821,48 @@ class SharedFiles:
                     old_id = _sha256(json.dumps([legacy, *parts]))
                     if old_id in removed or saved.get(old_id, {}).get('scope') == 'user':
                         removed.add(note['note_id'])
-        notes = [n for n in notes if n.get('note_id') not in saved and n.get('note_id') not in removed]
+        notes = [n for n in notes if n.get('note_id') not in saved and n.get('note_id') not in removed
+                 and self._project_version(scope_key, n) not in removed]
+        local = []
+        if compare:
+            local = [n for n in notes if n['machine'] == machine]
+            notes = [n for n in notes if n['machine'] != machine]
+            by_name = {(n['agent'], n['name']): n for n in local}
+            for note in notes:
+                own = by_name.get((note['agent'], note['name']))
+                if own and own['text'] is not None and note['text'] is not None:
+                    if own['text'] != note['text'] or own['truncated'] or note['truncated']:
+                        note['local_text'] = own['text']
+                        note['local_truncated'] = own['truncated']
         for identity, entry in saved.items():
             if entry['scope'] == 'computer' and entry['machine'] != machine:
                 continue
             if entry['scope'] != 'user' and entry['group'] != scope_key:
                 continue
             notes.append(dict(entry, note_id=identity))
+        if compare:
+            # One comparison per distinct text, including local and saved versions.
+            # Only a project copy may be replaced by a project choice.
+            choices = {}
+            for n in notes + local:
+                if (n.get('scope') not in (None, 'project') or n.get('truncated')
+                        or not all(isinstance(n.get(k), str) and n[k] for k in ('agent', 'text', 'note_id'))):
+                    continue
+                group_notes = choices.setdefault((n.get('agent'), n['name']), {})
+                if n.get('scope') or n['text'] not in group_notes:
+                    group_notes[n['text']] = n
+            for group_notes in choices.values():
+                if len(group_notes) < 2:
+                    continue
+                first, *others = group_notes.values()
+                if first in local:
+                    continue
+                first['conflicts'] = [dict(note_id=n['note_id'], text=n['text'], label=n['label'], saved=bool(n.get('scope')))
+                                      for n in others]
+                if pairs is not None:
+                    for n in others:
+                        pairs[first['note_id'], n['note_id']] = first, n
+                        pairs[n['note_id'], first['note_id']] = n, first
         # A changed source and its reviewed copy remain independently selectable.
         versions = {}
         for n in notes:
@@ -818,6 +872,10 @@ class SharedFiles:
             if annotate and len(versions.get((n['machine'], str(n.get('agent')), n['name']), ())) > 1:
                 prefix = 'Saved version' if n.get('scope') else 'Different version on computer'
                 n['title'] = prefix + ': ' + str(n.get('title') or n['name'])
+        for note in notes:
+            stamp = note.get('mtime')
+            if type(stamp) not in (float, int) or not -1e308 < stamp < 1e308:
+                note['mtime'] = None
         notes.sort(key=lambda x: (0 if x['name'].upper() == 'MEMORY.MD' else 1, -(x.get('mtime') or 0), x['label'].lower()))
         return {'ok': True, 'project': project, 'notes': notes, 'offline': offline, 'unsupported': unsupported,
                 'revision': revision, 'group': scope_key}
@@ -827,18 +885,24 @@ class SharedFiles:
         identity, action = body.get('note_id'), body.get('action')
         if not isinstance(identity, str) or not re.fullmatch('[a-f0-9]{64}', identity):
             raise self.HttpError(400, 'Open the project notes again.')
-        if action in ('project', 'user', 'computer'):
+        if action in ('project', 'user', 'computer', 'choose'):
             if not isinstance(body.get('machine'), str) or body['machine'] not in self.app.fleet.machines:
                 raise self.HttpError(400, 'Choose a listed computer.')
             query = {k: [body[k]] for k in ('machine', 'sid', 'folder', 'project') if isinstance(body.get(k), str)}
-            current = self.project_notes(query, annotate=False)
-            match = next((n for n in current['notes'] if n.get('note_id') == identity and not n.get('scope')), None)
+            if action == 'choose':
+                pairs = {}
+                current = self.project_notes(dict(query, compare=['1']), annotate=False, pairs=pairs)
+                other = body.get('other_id')
+                match, loser = pairs.get((identity, other), (None, None)) if isinstance(other, str) else (None, None)
+            else:
+                current = self.project_notes(query, annotate=False)
+                match = next((n for n in current['notes'] if n.get('note_id') == identity and not n.get('scope')), None)
             if not match:
                 raise self.HttpError(409, 'The note changed or is offline. Review it again.')
             if action == 'computer' and current['group'].startswith('folder:') and match['machine'] != body['machine']:
                 raise self.HttpError(409, 'Link the project folders first so Switchboard knows which folder to use on the source computer.')
-            entry = {k: match[k] for k in ('machine', 'label', 'agent', 'agent_label', 'name', 'title', 'text', 'mtime')}
-            entry.update(scope=action, group=current['group'], truncated=False)
+            entry = {k: match.get(k) for k in ('machine', 'label', 'agent', 'agent_label', 'name', 'title', 'text', 'mtime')}
+            entry.update(scope='project' if action == 'choose' else action, group=current['group'], truncated=False)
         elif action not in ('remove', 'remove_source'):
             raise self.HttpError(400, 'Choose where the note belongs.')
         with self.lock:
@@ -847,15 +911,31 @@ class SharedFiles:
                 raise self.HttpError(409, 'Someone changed the saved notes. Refresh and check again.')
             saved = dict(self.state.get('notes', {}))
             removed = set(self.state.get('removed', []))
+
+            def forget_version(group, note):
+                version = self._project_version(group, note)
+                removed.add(version)
+                for key, copy in list(saved.items()):
+                    if (copy['scope'] == 'project' and copy['group'] == group
+                            and self._project_version(group, copy) == version):
+                        removed.add(key)
+                        del saved[key]
+
             if action in ('remove', 'remove_source'):
                 if identity not in saved:
                     raise self.HttpError(409, 'This copy was already removed.')
-                source = saved.pop(identity)['machine']
+                forgotten = saved.pop(identity)
+                source = forgotten['machine']
+                if action == 'remove' and forgotten['scope'] == 'project':
+                    forget_version(forgotten['group'], forgotten)
                 removed.add(identity)
                 if action == 'remove_source':
                     removed.update(k for k, n in saved.items() if n['machine'] == source)
                     saved = {k: n for k, n in saved.items() if n['machine'] != source}
             else:
+                if action == 'choose':
+                    removed.add(other)
+                    forget_version(current['group'], loser)
                 saved[identity] = entry
             # One authority, no peer writes or offline replay. Forget private text in the backup too.
             with self.mem.change(lambda: self.state, fresh=True):

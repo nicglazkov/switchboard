@@ -57,7 +57,8 @@ class ScanTest(Base):
         self.assertEqual(self.scan()[0], 1)
 
     def test_a_link_to_a_private_place(self):
-        (self.repo / 'x').symlink_to('/srv/zanzibar')
+        from tests.helpers import fixture_symlink
+        fixture_symlink(self.tmp / 'zanzibar', self.repo / 'x')
         self.assertEqual(self.scan()[0], 1)
 
     def test_a_skipped_folder_is_listed_and_checked_with_strict(self):
@@ -126,10 +127,17 @@ class ExportTest(Base):
                            env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'))
         return r.returncode, r.stdout + r.stderr
 
+    def export_ok(self):
+        code, out = self.export()
+        if code and 'PermissionError:' in out and ('in write_file' in out or 'in mkdtemp' in out):
+            from tests.helpers import require_child_temp
+            require_child_temp(dict(os.environ, PYTHONDONTWRITEBYTECODE='1'))
+        self.assertEqual(code, 0, out)
+        return out
+
     def test_it_copies_the_commit_and_says_which(self):
         self.write('docs/a.md', 'half finished\n')
-        code, out = self.export()
-        self.assertEqual(code, 0, out)
+        out = self.export_ok()
         self.assertIn('copying commit ' + self.git('rev-parse', '--short', 'HEAD').strip(), out)
         self.assertIn('left out', out)
         self.assertEqual((self.dest / 'docs/a.md').read_text(), 'committed\n')
@@ -139,12 +147,11 @@ class ExportTest(Base):
         self.write('docs/.gitignore', 'mine.txt\n')
         self.write('docs/old.md')
         self.commit()
-        self.assertEqual(self.export()[0], 0)
+        self.export_ok()
         self.write('docs/mine.txt', 'keep', root=self.dest)
         self.git('rm', '-q', 'docs/old.md')
         self.commit()
-        code, out = self.export()
-        self.assertEqual(code, 0, out)
+        self.export_ok()
         self.assertFalse((self.dest / 'docs/old.md').exists())
         self.assertTrue((self.dest / 'docs/mine.txt').exists())
 

@@ -189,10 +189,18 @@ pub struct Flags {
 impl Flags {
     /// How many launch flags it runs with, counting the model (always set), as the board's flag button shows it.
     pub fn count(&self) -> usize {
-        1 + [self.effort.is_some(), self.chrome, self.fast, self.perm.is_some(), self.agent.is_some(), self.remote]
-            .iter()
-            .filter(|b| **b)
-            .count()
+        1 + [
+            self.effort.is_some(),
+            self.chrome,
+            self.fast,
+            self.perm.is_some(),
+            self.agent.is_some(),
+            self.remote,
+            self.computer,
+        ]
+        .iter()
+        .filter(|b| **b)
+        .count()
     }
 
     pub fn from_api(f: Option<&ApiFlags>) -> Flags {
@@ -2392,14 +2400,23 @@ impl Snapshot {
     /// The chat a saved key leads to now: itself while it is on the board, else the newer chat that replaced it
     /// (after /clear, Start fresh, Continue, ...), else the board chat of the same thread.
     pub fn latest_key(&self, key: &str) -> String {
-        let mut k = key.to_string();
-        for _ in 0..12 {
+        if self.session(key).is_some() {
+            return key.to_string();
+        }
+        if let Some(mut k) = self.replaced_row(key).and_then(Replaced::newer_key) {
             if self.session(&k).is_some() {
                 return k;
             }
-            match self.replaced_row(&k).and_then(|r| r.newer_key()) {
-                Some(n) if n != k => k = n,
-                _ => break,
+            // Index longer chains once. Removing visited links also stops cycles.
+            let mut links: std::collections::HashMap<_, _> =
+                self.machines.iter().flat_map(|m| &m.replaced).rev().map(|r| (r.key.as_str(), r)).collect();
+            let live: std::collections::HashSet<_> =
+                self.machines.iter().flat_map(|m| &m.sessions).map(|s| s.key.as_str()).collect();
+            while let Some(next) = links.remove(k.as_str()).and_then(Replaced::newer_key) {
+                if live.contains(next.as_str()) {
+                    return next;
+                }
+                k = next;
             }
         }
         let sid = key.split_once(':').map(|(_, s)| s).unwrap_or(key);
@@ -2547,6 +2564,24 @@ mod tests {
         assert_eq!((s.folder.as_str(), s.folder_addr.as_str()), ("Claude", ""));
         let s = at("switchboard/.claude/worktrees/x");
         assert_eq!(s.project, "switchboard", "Claude folder addresses as before");
+    }
+
+    #[test]
+    fn computer_use_counts_as_a_launch_flag() {
+        let flags = Flags { computer: true, ..Default::default() };
+        assert_eq!(flags.count(), 2);
+    }
+
+    #[test]
+    fn a_saved_tab_follows_long_chains_and_stops_on_cycles() {
+        let links: Vec<_> = (0..20)
+            .map(|i| serde_json::json!({"sid": format!("s{i}"), "by": {"machine":"desk","sid": format!("s{}", i + 1)}}))
+            .collect();
+        let raw = serde_json::json!({"machines":[{"name":"desk","sessions":[{"sid":"s20"}],"replaced":links}]});
+        let mut snap = normalize(&serde_json::from_value(raw).unwrap(), NOW);
+        assert_eq!(snap.latest_key("desk:s0"), "desk:s20");
+        snap.machines[0].replaced.iter_mut().find(|r| r.sid == "s19").unwrap().by_sid = Some("s1".into());
+        assert_eq!(snap.latest_key("desk:s0"), "desk:s0");
     }
 
     #[test]

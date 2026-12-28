@@ -2,12 +2,13 @@
 Anthropic-compatible API, set up the way Silk Compute's own Claude Code page does it, with its key read from the
 keychain by apiKeyHelper at call time and never written anywhere else, its balance as its usage, and no Claude plan
 limits mistaken for it. Every API call here goes to a stand-in (a stub, or a local server), never the real one."""
-import io, json, os, socket, subprocess, sys, time, unittest, urllib.error, urllib.request
+import io, json, os, subprocess, sys, unittest, urllib.error, urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 from tests.test_accounts import AccountsBase, Machines, MACH, T0
 from tests.test_rpc import NOW
+from tests.helpers import free_port, until
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
 import budget, fleet, models, server  # noqa: E402
 
@@ -384,26 +385,26 @@ class LiveStandinTest(SilkBase):
 
     def setUp(self):
         super().setUp()
-        with socket.socket() as s:
-            s.bind(('127.0.0.1', 0))
-            self.port = s.getsockname()[1]
+        self.port = free_port(lease=self.addCleanup)
         self.reqlog = self.tmp / 'standin.log'
         self.proc = subprocess.Popen([sys.executable, '-I', str(STANDIN), str(self.port), KEY, str(self.reqlog)],
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for _ in range(100):
-            try:
-                urllib.request.urlopen(f'http://127.0.0.1:{self.port}/models', timeout=1)
-            except urllib.error.HTTPError as e:  # the 401 for no key: it is up
-                e.close()
-                break
-            except OSError:
-                time.sleep(0.05)
-        self.sb.endpoint_get = self.real_get  # the module's own: real HTTP
+        self.addCleanup(self.proc.wait)
+        self.addCleanup(self.proc.kill)
 
-    def tearDown(self):
-        self.proc.kill()
-        self.proc.wait()
-        super().tearDown()
+        def listening():
+            self.assertIsNone(self.proc.poll(), 'Silk stand-in exited before listening')
+            try:
+                with urllib.request.urlopen(f'http://127.0.0.1:{self.port}/models', timeout=1):
+                    self.fail('Silk stand-in accepted a request without a key')
+            except urllib.error.HTTPError as e:
+                e.close()
+                self.assertEqual(e.code, 401)
+                return True
+            except OSError:
+                return False
+        until(listening, 'Silk stand-in listening')
+        self.sb.endpoint_get = self.real_get  # the module's own: real HTTP
 
     def test_status_models_and_balance_over_http(self):
         self.add_silk(endpoint={'base_url': f'http://127.0.0.1:{self.port}'})

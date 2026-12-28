@@ -1233,13 +1233,33 @@ class ChatsTest(CodexBase):
         self.addCleanup(os.close, a)
         self.addCleanup(os.close, b)
         ended = threading.Event()
-        t = threading.Thread(target=self.sb.codex_watch_up, args=(run, ended, b))
-        t.start()
-        time.sleep(0.4)
-        self.assertNotIn('up', self.sb.codex_run_get(run))
-        tty.setraw(b)
-        t.join(5)
-        ended.set()
+        inspected = threading.Event()
+        import termios
+        read = termios.tcgetattr
+        canonical = 0
+
+        def inspect(fd):
+            nonlocal canonical
+            mode = read(fd)
+            if fd == b and mode[3] & termios.ICANON:
+                canonical += 1
+                # The next poll proves the watcher processed the first read.
+                if canonical == 2:
+                    inspected.set()
+            return mode
+
+        with mock.patch.object(termios, 'tcgetattr', inspect):
+            t = threading.Thread(target=self.sb.codex_watch_up, args=(run, ended, b))
+            t.start()
+            try:
+                self.assertTrue(inspected.wait(10))
+                self.assertNotIn('up', self.sb.codex_run_get(run))
+                tty.setraw(b)
+                t.join(10)
+                self.assertFalse(t.is_alive())
+            finally:
+                ended.set()
+                t.join(10)
         self.assertTrue(self.sb.codex_run_get(run)['up'])
 
     def test_the_run_wrapper_brings_the_key_from_the_keychain(self):

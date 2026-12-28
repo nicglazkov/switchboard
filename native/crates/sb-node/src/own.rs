@@ -55,6 +55,7 @@ use sb_link::roster::{Envelope, Roster, RosterError};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -118,6 +119,7 @@ pub struct Surface {
     /// Set once, on the home computer.
     holds: std::sync::OnceLock<Arc<dyn Holds>>,
     board: tokio::sync::Mutex<Option<(Instant, Value)>>,
+    board_changed: AtomicBool,
     pings: Mutex<HashMap<String, Value>>,
     /// The terminals of this computer's chats: a hub of its own, with one machine and a ticket key made for this
     /// run. None on the home computer.
@@ -191,6 +193,7 @@ impl Surface {
             moves: std::sync::OnceLock::new(),
             holds: std::sync::OnceLock::new(),
             board: tokio::sync::Mutex::new(None),
+            board_changed: AtomicBool::new(false),
             pings: Mutex::default(),
             hub,
         })
@@ -263,7 +266,7 @@ impl Surface {
         {
             let mut pings = self.pings.lock().unwrap_or_else(|e| e.into_inner());
             pings.retain(|_, p| now - p["at"].as_f64().unwrap_or(0.0) < PING_KEPT);
-            if pings.len() >= 500 {
+            if pings.len() >= 500 && !pings.contains_key(sid) {
                 return;
             }
             let mut kept = pings.get(sid).and_then(Value::as_object).cloned().unwrap_or_default();
@@ -273,9 +276,7 @@ impl Surface {
         }
         if why != "status" {
             // the chat changed: the next look asks the helper script again
-            if let Ok(mut b) = self.board.try_lock() {
-                *b = None;
-            }
+            self.forget_board();
         }
     }
 
@@ -283,6 +284,9 @@ impl Surface {
     /// has none.
     pub async fn board(&self) -> Result<Value, String> {
         let mut slot = self.board.lock().await;
+        if self.board_changed.swap(false, Ordering::AcqRel) {
+            *slot = None;
+        }
         if let Some((at, v)) = &*slot
             && at.elapsed() < BOARD_FOR
         {
@@ -305,8 +309,9 @@ impl Surface {
         Ok(v)
     }
 
-    async fn forget_board(&self) {
-        *self.board.lock().await = None;
+    fn forget_board(&self) {
+        // A refresh that is still waiting for the script may have missed this change.
+        self.board_changed.store(true, Ordering::Release);
     }
 
     /// One connection to this surface from this computer itself, with no network in between: the other end of
@@ -534,7 +539,7 @@ async fn action(
     };
     log(format!("own: {} ({}) asked to {verb} the chat {sid}", caller.name, caller.id.short()));
     let r = crate::link::rpc(&s.cfg(), &json!({"verb": verb, "sid": sid}), 60).await;
-    s.forget_board().await;
+    s.forget_board();
     yes(r)
 }
 
@@ -896,7 +901,7 @@ esac
 
         // a script that does not answer is said so, and nothing here is anything else
         std::fs::write(lab.dir.join("sb.sh.board"), "no json here").unwrap();
-        lab.surface.forget_board().await;
+        lab.surface.forget_board();
         let (status, v) = lab.ask("GET", "/own/v1/board", None).await;
         assert_eq!((status, v["ok"].as_bool(), v["kind"].as_str()), (502, Some(false), Some("failed")), "{v}");
         for path in ["/own/v1/nothing", "/api/sessions", "/own/v1/board/x", "/"] {
@@ -905,6 +910,33 @@ esac
         }
         let (status, _) = lab.ask("POST", "/own/v1/board", Some(json!({}))).await;
         assert_eq!(status, 405);
+    }
+
+    #[tokio::test]
+    async fn a_stop_during_a_board_refresh_reaches_the_next_look() {
+        let lab = lab("refresh", false);
+        let mut slot = lab.surface.board.lock().await;
+        lab.surface.ping(&json!({"session_id": "term-chat", "why": "stop"}));
+        *slot = Some((Instant::now(), json!({"ok": true})));
+        drop(slot);
+        lab.surface.board().await.unwrap();
+        assert_eq!(lab.seen()[0]["pings"]["term-chat"]["status"], "idle");
+    }
+
+    #[test]
+    fn a_full_ping_list_still_takes_updates_for_existing_chats() {
+        let lab = lab("full", false);
+        {
+            let mut pings = lab.surface.pings.lock().unwrap();
+            for n in 0..500 {
+                pings.insert(n.to_string(), json!({"at": now_f64(), "status": "busy"}));
+            }
+        }
+        lab.surface.ping(&json!({"session_id": "0", "why": "stop"}));
+        lab.surface.ping(&json!({"session_id": "new", "why": "prompt"}));
+        let pings = lab.surface.pings.lock().unwrap();
+        assert_eq!(pings["0"]["status"], "idle");
+        assert_eq!(pings.len(), 500);
     }
 
     #[tokio::test]

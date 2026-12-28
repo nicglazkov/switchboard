@@ -28,6 +28,9 @@ def _git(cwd, *args):
     )
     r = subprocess.run(['git', *args], cwd=str(cwd), env=e, capture_output=True, text=True)
     if r.returncode != 0:
+        if args[0] in ('push', 'clone'):
+            from tests.helpers import check_shell_denial
+            check_shell_denial(r, 'the Git shell')
         raise RuntimeError(f'git {args} failed ({r.returncode}): {r.stderr}')
     return r.stdout
 
@@ -116,6 +119,7 @@ class ContinueWithWorkTests(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix='sb-cont-test-')).resolve()
         self._old_sb_home = sb.SB_HOME
         self._old_env = {k: os.environ.get(k) for k in ('HOME', 'SWITCHBOARD_HUB_URL', 'SWITCHBOARD_NODE_CONTROL')}
+        self.addCleanup(self._restore_environment)
         os.environ['SWITCHBOARD_HUB_URL'] = 'http://127.0.0.1:1'
         os.environ['SWITCHBOARD_NODE_CONTROL'] = '127.0.0.1:1'
 
@@ -154,7 +158,7 @@ class ContinueWithWorkTests(unittest.TestCase):
         _git(self.other, 'add', '.')
         _git(self.other, 'commit', '-m', 'other')
 
-    def tearDown(self):
+    def _restore_environment(self):
         sb.SB_HOME = self._old_sb_home
         for k, v in self._old_env.items():
             if v is None:

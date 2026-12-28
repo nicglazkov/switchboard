@@ -387,17 +387,25 @@ pub fn rolled_back_words(version: &str) -> String {
 fn can_replace(app: &Path) -> Result<(), String> {
     let folder = app.parent().ok_or("No folder above the app")?;
     let probe = folder.join(format!(".Switchboard-check-{}", std::process::id()));
-    match std::fs::File::create(&probe) {
-        Ok(_) => {
-            let _ = std::fs::remove_file(&probe);
-            Ok(())
+    for attempt in 0..4 {
+        let path = if attempt == 0 { probe.clone() } else { probe.with_extension(attempt.to_string()) };
+        match std::fs::File::create_new(&path) {
+            Ok(file) => {
+                drop(file);
+                let _ = std::fs::remove_file(path);
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "Switchboard can't write to {} ({}). Move it to a folder you can change or download the latest release.",
+                    folder.display(),
+                    e.kind()
+                ));
+            }
         }
-        Err(e) => Err(format!(
-            "Switchboard can't write to {} ({}). Move it to a folder you can change or download the latest release.",
-            folder.display(),
-            e.kind()
-        )),
     }
+    Err("Switchboard couldn't check the update folder. Try again after reopening the app.".into())
 }
 
 /// Unpacks the checked download next to the app it replaces (the same folder, so the swap is a rename), and runs
@@ -406,9 +414,24 @@ fn stage(file: &Path, _dir: &Path, o: &Offer, guard: Arc<std::fs::File>) -> Resu
     let target = this_app()?;
     let folder = target.parent().ok_or("No folder above the app")?.to_path_buf();
     let unpack = folder.join(STAGING);
-    remove_staging(&unpack);
-    std::fs::create_dir(&unpack).map_err(|e| format!("Could not create an update folder. {e}"))?;
-    std::fs::write(unpack.join(".owner"), OWNER).map_err(|e| format!("Could not mark the update folder. {e}"))?;
+    let new = in_staging(&unpack, || unpack_update(file, &unpack, &o.version))?;
+    Ok(Staged { _guard: guard, new, target, offer: o.clone(), scratch: vec![unpack, file.to_path_buf()] })
+}
+
+fn in_staging(unpack: &Path, prepare: impl FnOnce() -> Result<PathBuf, String>) -> Result<PathBuf, String> {
+    remove_staging(unpack);
+    std::fs::create_dir(unpack).map_err(|e| format!("Could not create an update folder. {e}"))?;
+    let mark = unpack.join(".owner");
+    if let Err(e) = std::fs::write(&mark, OWNER) {
+        // A partial marker would block every later attempt, even after space is freed.
+        let _ = std::fs::remove_file(mark);
+        let _ = std::fs::remove_dir(unpack);
+        return Err(format!("Could not mark the update folder. {e}"));
+    }
+    prepare().inspect_err(|_| remove_staging(unpack))
+}
+
+fn unpack_update(file: &Path, unpack: &Path, version: &str) -> Result<PathBuf, String> {
     let run = |cmd: &str, args: &[&str]| {
         run(cmd, args).map_err(|e| format!("Couldn't unpack the update. {e} Download it again."))
     };
@@ -436,18 +459,11 @@ fn stage(file: &Path, _dir: &Path, o: &Offer, guard: Arc<std::fs::File>) -> Resu
             (new.clone(), new)
         }
     };
-    let fail = |m: String| {
-        up::remove_any(&unpack);
-        if up::kind() == up::Kind::Bin {
-            up::remove_any(&new);
-        }
-        m
-    };
     if !bin.is_file() {
-        return Err(fail("The downloaded file doesn't contain Switchboard. Download the release again.".into()));
+        return Err("The downloaded file doesn't contain Switchboard. Download the release again.".into());
     }
-    starts(&bin, &o.version).map_err(fail)?;
-    Ok(Staged { _guard: guard, new, target, offer: o.clone(), scratch: vec![unpack, file.to_path_buf()] })
+    starts(&bin, version)?;
+    Ok(new)
 }
 
 /// Runs `bin --version` and expects "Switchboard <version>" back within a few seconds.
@@ -1041,6 +1057,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(can_replace(&dir.join("Switchboard.app")), Ok(()));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "the probe file is gone");
+        let prior = dir.join(format!(".Switchboard-check-{}", std::process::id()));
+        std::fs::write(&prior, b"keep").unwrap();
+        assert_eq!(can_replace(&dir.join("Switchboard.app")), Ok(()));
+        assert_eq!(std::fs::read(&prior).unwrap(), b"keep");
         let e = can_replace(&dir.join("gone").join("Switchboard.app")).unwrap_err();
         assert!(e.starts_with("Switchboard can't write to "), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1060,6 +1080,21 @@ mod tests {
         std::fs::write(dir.join("other"), b"mine").unwrap();
         assert_eq!(known_bytes(Some(dir.clone()), &["cache", "missing"]), Some(3));
         assert_eq!(known_bytes(Some(dir.clone()), &["."]), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_extraction_frees_space_for_a_retry() {
+        let dir = crate::testdir::path("sb-upd-retry");
+        let unpack = dir.join(STAGING);
+        std::fs::create_dir_all(&dir).unwrap();
+        let failed = in_staging(&unpack, || {
+            std::fs::write(unpack.join("payload"), b"partial").unwrap();
+            Err("out of space".into())
+        });
+        assert!(failed.is_err() && !unpack.exists());
+        assert!(in_staging(&unpack, || Ok(unpack.clone())).is_ok());
+        assert!(unpack.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 

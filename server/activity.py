@@ -253,6 +253,11 @@ class Activity:
         return f'sent:{did}:{rec["state"]}:{int(rec.get("done_at") or 0)}'
 
     def record_sent(self, did, rec):
+        entry = self._sent_entry(rec)
+        if entry:
+            return self._record_many([entry], self._sent_key(did, rec))
+
+    def _sent_entry(self, rec):
         if not isinstance(rec, dict):
             return None
         state = rec.get('state')
@@ -272,7 +277,7 @@ class Activity:
         entry = self._entry('sent', title, text, machine=machine, sid=sid, tone=tone, at=rec.get('done_at'))
         # The chat that sent it gets the answer. It is here to look up, and only a failure counts as news.
         entry['read'] = state != 'failed'
-        return self._record_many([entry], self._sent_key(did, rec))
+        return entry
 
     def record_budget_stop(self, account, text, stopped, failed, at=None):
         title = 'Hard limit hit' if not account or account == 'default' else f'Hard limit hit ({account})'
@@ -291,20 +296,26 @@ class Activity:
 
     def observe_sent(self, recs):
         now = self.app.clock()
-        rows = list((recs or {}).items())
-        # Dispatch retains at most 300 finished tasks. Other activity must not
-        # evict their keys while the same tasks are still observed every poll.
-        current = [self._sent_key(did, r) for did, r in rows if isinstance(r, dict)
-                   and r.get('state') in ('done', 'failed', 'stopped')]
+        rows = [(self._sent_key(did, r), r) for did, r in list((recs or {}).items())
+                if isinstance(r, dict) and r.get('state') in ('done', 'failed', 'stopped')]
         with self.lock:
-            self.current_sent = set(current[-DEDUP_MAX:])
-        for did, rec in rows:
-            if not isinstance(rec, dict) or rec.get('state') not in ('done', 'failed', 'stopped'):
-                continue
-            done_at = rec.get('done_at') or 0
-            if done_at and now - done_at > self.keep_days * 86400:
-                continue
-            self.record_sent(did, rec)
+            if not self.mem.open():
+                return
+            self.current_sent = {key for key, _ in rows[-DEDUP_MAX:]}
+            cutoff = now - self.keep_days * 86400
+            entries = []
+            for key, rec in rows:
+                if self.seen.get(key, float('-inf')) >= cutoff or (rec.get('done_at') or now) < cutoff:
+                    continue
+                entries.append(self._sent_entry(rec))
+                self.seen[key] = now
+            if entries:
+                self.items[0:0] = reversed(entries)
+                self._prune(now)
+            if entries or self.mem.dirty:
+                self._save()
+        if entries and hasattr(self.app, 'bump'):
+            self.app.bump()
 
     def observe(self, machines):
         """Quietly notice plan-limit stops reported by helpers and prune expired entries."""

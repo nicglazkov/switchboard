@@ -4,6 +4,7 @@ import datetime, json, os, sys, unittest
 from pathlib import Path
 from tempfile import mkdtemp
 from tests.test_rpc import RpcBase
+from tests.helpers import ObservedLock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
 import fleet, server  # noqa: E402
 
@@ -386,7 +387,7 @@ class TopTest(ServerBase):
 
     def test_two_machines_answering_at_once_are_both_kept(self):
         # The first writer is held up (a slow disk) while the second answers: the file still ends with both.
-        import threading, time
+        import threading
         from unittest import mock
         real, first, n = fleet.durable.put, threading.Event(), [0]
 
@@ -394,17 +395,20 @@ class TopTest(ServerBase):
             n[0] += 1
             if n[0] == 1:
                 first.set()
-                time.sleep(0.3)
+                saving.wait_for_contention()
             return real(path, data, **kw)
         self.m.spend = {'studio': answer([(SID_A, 600)]), 'laptop': answer([(SID_C, 200)])}
         self.poll(2)  # the week is known and both were asked
         f = self.app.fleet
-        with mock.patch.object(fleet.durable, 'put', slow):
+        saving = ObservedLock(f._spend_saving)
+        with mock.patch.object(fleet.durable, 'put', slow), mock.patch.object(f, '_spend_saving', saving):
             a = threading.Thread(target=f._spend_got, args=('studio', answer([(SID_A, 601)]), self.clock[0]))
             a.start()
             self.assertTrue(first.wait(5))
             f._spend_got('laptop', answer([(SID_C, 201)]), self.clock[0])
-            a.join()
+            a.join(15)
+            self.assertFalse(a.is_alive())
+            self.assertEqual(saving.blocked, 1)
         kept = json.loads(f.spend_mem.path.read_text())
         self.assertEqual({k: v['total'] for k, v in kept.items()}, {k: v['total'] for k, v in f.spend.items()})
         self.assertEqual(sorted(kept), ['laptop', 'studio'])

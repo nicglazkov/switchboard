@@ -341,7 +341,7 @@ fn day_heading_tz<Z: TimeZone>(epoch: f64, now: f64, tz: &Z) -> String {
     let (t, n) = (at(epoch, tz).date_naive(), at(now, tz).date_naive());
     match (n - t).num_days() {
         0 => "Today".into(),
-        1 => "Yesterday".into(),
+        1 if t.year() == n.year() => "Yesterday".into(),
         _ => {
             let d = at(epoch, tz);
             let mut s = format!(
@@ -350,7 +350,7 @@ fn day_heading_tz<Z: TimeZone>(epoch: f64, now: f64, tz: &Z) -> String {
                 MONTHS_LONG[d.month0() as usize],
                 d.day()
             );
-            if d.year() != at(now, tz).year() {
+            if t.year() != n.year() {
                 s.push_str(&format!(", {}", d.year()));
             }
             s
@@ -358,7 +358,16 @@ fn day_heading_tz<Z: TimeZone>(epoch: f64, now: f64, tz: &Z) -> String {
     }
 }
 
-/// "Oct 9", local time ("" for no time). History rows and their summary.
+/// History details can be opened without their day heading.
+pub fn history_ago(epoch: f64, now: f64) -> String {
+    if epoch > 0.0 && at(epoch, &Local).year() != at(now, &Local).year() {
+        format!("on {}", date_year(epoch))
+    } else {
+        ago(epoch, now)
+    }
+}
+
+/// "Oct 9", local time ("" for no time).
 pub fn md(epoch: f64) -> String {
     if epoch <= 0.0 {
         return String::new();
@@ -451,6 +460,16 @@ mod tests {
         assert_eq!(last_seg("C:\\Users\\you\\My Code\\"), "My Code");
         assert_eq!(last_seg("app\\src"), "src");
         assert_eq!(last_seg("plain"), "plain");
+    }
+
+    #[test]
+    fn history_year_depends_on_the_local_calendar() {
+        let midnight = 1_767_225_600.0; // 2026-01-01 UTC
+        assert_eq!(day_heading_at_offset(midnight - 60., midnight, 0), "Wednesday, December 31, 2025");
+        assert_eq!(day_heading_at_offset(midnight - 60., midnight, -3600), "Today");
+        assert_eq!(day_heading_at_offset(midnight - 3660., midnight - 3600., 3600), "Wednesday, December 31, 2025");
+        assert_eq!(history_ago(midnight - 86400., midnight + 86400.), format!("on {}", date_year(midnight - 86400.)));
+        assert_eq!(history_ago(midnight + 86400., midnight + 86460.), "1m ago");
     }
 
     #[test]

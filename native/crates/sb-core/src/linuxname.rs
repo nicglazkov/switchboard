@@ -22,7 +22,33 @@ pub fn is_program(p: &Path) -> bool {
 
 /// The desktop app, whatever the file is called.
 pub fn is_app(p: &Path) -> bool {
-    p.is_file() && is_program(p) && std::fs::read(p).is_ok_and(|b| b.windows(MARK.len()).any(|w| w == MARK))
+    if !p.is_file() {
+        return false;
+    }
+    std::fs::File::open(p).is_ok_and(has_app_mark)
+}
+
+fn has_app_mark(mut file: impl Read) -> bool {
+    let mut buf = vec![0; 64 * 1024];
+    if file.read_exact(&mut buf[..4]).is_err() || &buf[..4] != b"\x7fELF" {
+        return false;
+    }
+    let mut kept = 4;
+    loop {
+        let n = match file.read(&mut buf[kept..]) {
+            Ok(0) => return false,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        };
+        let end = kept + n;
+        if buf[..end].windows(MARK.len()).any(|w| w == MARK) {
+            return true;
+        }
+        // A mark can straddle two reads.
+        kept = end.min(MARK.len() - 1);
+        buf.copy_within(end - kept..end, 0);
+    }
 }
 
 /// Where an update that was staged for `staged` goes now. The app may have moved to its own name since, by itself or by
@@ -123,6 +149,27 @@ mod tests {
 
     fn start(home: &Path, exe: &Path) -> Option<PathBuf> {
         settle(home, exe, &std::fs::metadata(exe).unwrap())
+    }
+
+    #[test]
+    fn finding_the_app_does_not_read_the_whole_program() {
+        let mut bytes = b"\x7fELF".to_vec();
+        bytes.extend_from_slice(MARK);
+        bytes.resize(256 * 1024, 0);
+        let mut input = std::io::Cursor::new(bytes);
+        assert!(has_app_mark(&mut input));
+        assert!(input.position() <= 64 * 1024);
+    }
+
+    #[test]
+    fn the_app_mark_can_cross_a_read_boundary() {
+        let (home, old, _) = at("boundary");
+        let mut data = b"\x7fELF".to_vec();
+        data.resize(64 * 1024 - 5, 0);
+        data.extend_from_slice(MARK);
+        std::fs::write(&old, data).unwrap();
+        assert!(is_app(&old));
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

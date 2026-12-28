@@ -338,7 +338,9 @@ impl Shared {
             if first {
                 v.push(Out::Open);
             }
-            v.push(Out::Bytes(b.clone()));
+            if !v.behind.load(Ordering::Relaxed) {
+                v.push(Out::Bytes(b.clone()));
+            }
         }
     }
 
@@ -410,14 +412,18 @@ impl Shared {
     /// The screen again for this viewer (`redraw`), queued behind what it has not read yet.
     pub fn redraw(&self, id: u64) {
         let mut st = lock(&self.st);
-        if !st.opened {
+        let Some(i) = st.viewers.iter().position(|v| v.id == id) else { return };
+        if !st.opened || st.viewers[i].behind.load(Ordering::Relaxed) {
             return;
         }
         let size = st.size;
+        let sent = st.viewers[i].sent_history;
         let snap = snapshot_for(&mut st, id);
-        if let Some(v) = st.viewers.iter_mut().find(|v| v.id == id) {
-            v.push(Out::Size(size.0, size.1));
-            v.push(Out::Snapshot(snap));
+        let v = &mut st.viewers[i];
+        v.push(Out::Size(size.0, size.1));
+        v.push(Out::Snapshot(snap));
+        if v.behind.load(Ordering::Relaxed) {
+            v.sent_history = sent;
         }
     }
 
@@ -629,6 +635,23 @@ mod tests {
         assert!(text.contains(&format!("line {} ", lines - 1)), "{text}");
         sh.output(b"live".to_vec());
         assert_eq!(kinds(&drain(&mut a)), "bytes:live");
+    }
+
+    #[test]
+    fn a_redraw_that_does_not_fit_keeps_history_for_catch_up() {
+        let (sh, _rx, _io) = lab();
+        let mut a = sh.join(hello(80, 24));
+        sh.output(b"first line\r\n".repeat(40));
+        for i in 0..VIEWER_BACKLOG - 5 {
+            sh.want(a.id, 81 + (i % 2) as u16, 24);
+        }
+        sh.redraw(a.id);
+        assert!(a.behind.load(Ordering::Relaxed));
+        sh.redraw(a.id);
+        assert!(!lock(&sh.st).viewers[0].sent_history);
+        assert_eq!(drain(&mut a).len(), VIEWER_BACKLOG);
+        assert_eq!(kinds(&sh.catch_up(a.id)), "size:81x24 owner:true snapshot");
+        assert!(lock(&sh.st).viewers[0].sent_history);
     }
 
     #[test]

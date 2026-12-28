@@ -4,7 +4,7 @@ A launcher has the privacy grants of whatever started it. One started from a con
 ~/Desktop failed every chat there with Claude Code's own "Can't read the current directory (EPERM)". Now it looks
 first, puts the job back for a launcher that can read the folder, and leaves; the helper the node runs starts the
 next one. Everything here is faked: folders are temp folders, and "cannot read" is a set of paths."""
-import json, os, time, unittest
+import json, os, threading, time, unittest
 from pathlib import Path
 from unittest import mock
 from tests import test_jobs
@@ -206,7 +206,7 @@ class HeldMessageTest(SightBase):
 
 
 class DaemonTest(SightBase):
-    def daemon(self, drain, ticks=1):
+    def daemon(self, drain, ticks=1, worker=None):
         """Run the resident launcher with `drain` as its queue run; it ends by itself or after `ticks` idle seconds."""
         me = self.tmp / 'sb_copy.py'
         me.write_text('x')
@@ -216,7 +216,7 @@ class DaemonTest(SightBase):
             slept.append(1)
             if len(slept) >= ticks:
                 os.utime(me, (1, 1))
-        with mock.patch.object(self.sb, 'launch_queue', drain), mock.patch.object(self.sb, 'ask_worker', lambda stop: None):
+        with mock.patch.object(self.sb, 'launch_queue', drain), mock.patch.object(self.sb, 'ask_worker', worker or mock.Mock()):
             self.assertEqual(self.sb.launcher_daemon(me=me, sleep=sleep), 0)
         return slept
 
@@ -238,6 +238,42 @@ class DaemonTest(SightBase):
                 mock.patch.object(self.sb.time, 'monotonic', lambda: clock[0]):
             self.daemon(drain, ticks=5)
         self.assertEqual(beats, [os.getpid()] * 3)
+
+    def test_claimed_question_keeps_launcher_alive_until_answered(self):
+        sb = self.sb
+        question = sb._asks_dir() / '012345abcdef.json'
+        sb._jput(question, {'prompt': 'p', 'system': 's', 'created': time.time()})
+        started, finish, answered = threading.Event(), threading.Event(), threading.Event()
+        clock, drains = [0.], []
+        run_worker = sb.ask_worker
+
+        def ask(prompt, system):
+            started.set()
+            finish.wait(5)
+            return 'ok'
+
+        def worker(stop, **kwargs):
+            def wait(delay):
+                if finish.is_set() and not kwargs.get('busy'):
+                    answered.set()
+                return stop.wait(0.01)
+            run_worker(stop, ask=ask, wait=wait, **kwargs)
+
+        def drain():
+            self.assertTrue(started.wait(3))
+            self.assertFalse(question.exists())
+            drains.append(True)
+            if len(drains) == 2:
+                finish.set()
+                self.assertTrue(answered.wait(3))
+            clock[0] += sb.LAUNCHER_IDLE_S + 1
+
+        try:
+            with mock.patch.object(sb.time, 'monotonic', lambda: clock[0]):
+                self.daemon(drain, ticks=4, worker=worker)
+        finally:
+            finish.set()
+        self.assertEqual(len(drains), 2)
 
     def test_without_an_idle_restart_do_not_retire_the_launcher(self):
         original = self.sb.launcher_daemon

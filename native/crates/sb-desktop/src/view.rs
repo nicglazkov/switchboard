@@ -666,15 +666,7 @@ impl BoardView {
                 }
                 let a = app.read(cx);
                 let now = AppState::now();
-                let sub_notify = a.sub_notify_on();
-                let count = a
-                    .snap
-                    .sessions()
-                    .into_iter()
-                    .filter(|s| {
-                        !s.stale && !a.is_hidden(&s.key) && s.needs_you(now) && (sub_notify || s.parent.is_none())
-                    })
-                    .count();
+                let count = crate::status_item::waiting(a, now).count();
                 let title =
                     if count > 0 { format!("({count}) Needs you · Switchboard") } else { "Switchboard".into() };
                 crate::status_item::show(a.settings.background_alerts.then_some(count));
@@ -2150,18 +2142,35 @@ impl BoardView {
             (s.settings.tabs.clone(), s.settings.tab)
         };
         if keys.is_empty() {
+            // Saving was deferred even if there was nothing to restore.
+            self.remember_tabs(cx);
             return;
         }
         // Without live data yet (the server slow or away), a chat the saved snapshot does not know may still be
         // there: it stays in the saved list and opens once the server answers.
         let live = self.app.read(cx).live;
         self.restoring = true;
+        // The server may have taken seconds to answer. Keep the tab or sheet opened in the meantime.
+        let untouched = self.tabs.is_empty()
+            && self.overlay.is_none()
+            && self.setup.is_none()
+            && self.main == Main::Board
+            && self.float.is_none()
+            && self.sel.is_none()
+            && self.menu.is_none()
+            && self.confirm.is_none()
+            && self.group_edit.is_none()
+            && self.chat_edit.is_none()
+            && !self.plan_open
+            && !self.add_open
+            && !self.voice.read(cx).open
+            && !self.field_focus;
         let mut show = 0;
         let mut seen = std::collections::HashSet::new();
         for (i, key) in keys.iter().enumerate() {
             // a chat cleared or started fresh since: its tab reopens on the newer part, once
             let key = &self.app.read(cx).snap.latest_key(key);
-            if !seen.insert(key.clone()) {
+            if !seen.insert(key.clone()) || self.tab_for(key, cx).is_some() {
                 continue;
             }
             let known = self.app.read(cx).snap.session(key).map(|s| (s.alive, tab_stays(s)));
@@ -2172,15 +2181,15 @@ impl BoardView {
                 }
                 Reopen::Skip => continue,
                 Reopen::Open => {
-                    self.open_terminal(key.clone(), false, cx);
+                    let tab = cx.new(|cx| TermTab::new(Start::Chat(key.clone()), cx));
                     if !live {
                         // the server has not said so yet: it keeps trying while the server is away, and is looked at
                         // again once the server answers
                         self.restore_check.push(key.clone());
-                        if let Some(tab) = self.tabs.last() {
-                            tab.update(cx, |t, _| t.keep_trying());
-                        }
+                        tab.update(cx, |t, _| t.keep_trying());
                     }
+                    self.watch_tab(&tab, cx);
+                    self.tabs.push(tab);
                 }
                 Reopen::Stopped => {
                     let tab = cx.new(|cx| TermTab::new(Start::Stopped(key.clone()), cx));
@@ -2191,7 +2200,8 @@ impl BoardView {
                         tab.update(cx, |t, _| t.await_check());
                         self.restore_check.push(key.clone());
                     }
-                    self.add_tab(tab, cx);
+                    self.watch_tab(&tab, cx);
+                    self.tabs.push(tab);
                 }
             }
             if i + 1 == at {
@@ -2205,7 +2215,13 @@ impl BoardView {
             if live { "with the server's list" } else { "from the saved snapshot" },
             self.restore_left.len()
         );
-        self.set_tab(show, cx);
+        if untouched {
+            self.set_tab(show, cx);
+        } else {
+            self.hide_others(cx);
+            self.remember_tabs(cx);
+            cx.notify();
+        }
     }
 
     /// The saved tabs that waited for the server open now, after the others, as on a launch with live data (a chat
@@ -2243,15 +2259,17 @@ impl BoardView {
             let tab = self.tabs.remove(i);
             tab.update(cx, |t, _| t.detach());
             self.unwatch_tab(&tab);
+            if self.tab == i + 1 {
+                self.focus_tab = true;
+            }
             if self.tab > i {
                 self.tab -= 1;
             }
             self.tab = self.tab.min(self.tabs.len());
-            self.focus_tab = true;
         }
         for key in std::mem::take(&mut self.restore_left) {
             let key = self.app.read(cx).snap.latest_key(&key);
-            if self.tabs.iter().any(|t| t.read(cx).key.as_deref() == Some(key.as_str())) {
+            if self.tab_for(&key, cx).is_some() {
                 continue;
             }
             let (alive, star) =
@@ -4831,6 +4849,8 @@ impl BoardView {
                 };
                 let card = div()
                     .id(SharedString::from(format!("job-{}", j.id)))
+                    .role(gpui::Role::Button)
+                    .aria_label(j.headline())
                     .w(px(CORNER_W))
                     .relative()
                     .rounded(px(ui::R_CARD))
@@ -5192,6 +5212,8 @@ impl BoardView {
                 };
                 let card = div()
                     .id(SharedString::from(format!("toast-{}", to.id)))
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("Dismiss {}", to.title))
                     .relative()
                     .w(px(CORNER_W))
                     .pl(px(12.))
@@ -5619,6 +5641,74 @@ mod tests {
         assert_eq!(two.body, "cargo and vim are still running in terminals. Quitting ends them.");
         let four = quit_confirm(&["cargo".into(), "vim".into(), "top".into(), "ssh".into()]).unwrap();
         assert_eq!(four.body, "cargo, vim and 2 more are still running in terminals. Quitting ends them.");
+    }
+
+    #[gpui::test]
+    fn delayed_restore_keeps_the_tab_opened_while_waiting(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        let w = cx.add_window(|window, cx| super::BoardView::new(None, window, cx));
+        w.update(cx, |v, _, cx| {
+            v.restore_due = true;
+            v.open_job_terminal("job".into(), "studio".into(), "Studio".into(), "New".into(), cx);
+            app.update(cx, |s, _| {
+                s.settings.tabs = vec!["studio:unknown".into()];
+                s.live = false;
+            });
+            v.restore_due = false;
+            v.focus_tab = false;
+            v.restore_tabs(cx);
+            assert_eq!(v.tab, 1);
+            assert!(!v.focus_tab);
+            assert_eq!(v.restore_left, vec!["studio:unknown"]);
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn restoring_a_known_chat_keeps_board_voice_and_does_not_duplicate_the_tab(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        let w = cx.add_window(|window, cx| super::BoardView::new(None, window, cx));
+        w.update(cx, |v, _, cx| {
+            let raw = r#"{"machines":[{"name":"m","sessions":[{"sid":"a","status":"stopped","star":true}]}]}"#;
+            app.update(cx, |s, _| {
+                s.snap = sb_core::model::normalize(&serde_json::from_str(raw).unwrap(), super::AppState::now());
+                s.settings.tabs = vec!["m:a".into()];
+                s.settings.tab = 1;
+                s.live = false;
+            });
+            v.restore_due = false;
+            v.voice.update(cx, |voice, _| voice.open = true);
+            v.restore_tabs(cx);
+            assert!(v.voice.read(cx).open);
+            assert_eq!(v.tab, 0);
+            v.restore_tabs(cx);
+            assert_eq!(v.tabs.len(), 1);
+            // Removing a stale tab in the background must leave the keyboard alone.
+            app.update(cx, |s, _| s.snap = sb_core::Snapshot::empty());
+            v.focus_tab = false;
+            v.restore_late(cx);
+            assert!(v.tabs.is_empty());
+            assert!(!v.focus_tab);
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn first_tab_opened_before_restore_is_saved(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        let w = cx.add_window(|window, cx| super::BoardView::new(None, window, cx));
+        w.update(cx, |v, _, cx| {
+            v.restore_due = true;
+            v.open_job_terminal("job".into(), "studio".into(), "Studio".into(), "New".into(), cx);
+            v.tabs[0].update(cx, |t, _| t.key = Some("studio:new".into()));
+            v.remember_tabs(cx);
+            assert!(app.read(cx).settings.tabs.is_empty());
+            v.restore_due = false;
+            v.restore_tabs(cx);
+            assert_eq!(app.read(cx).settings.tabs, vec!["studio:new"]);
+            assert_eq!(app.read(cx).settings.tab, 1);
+        })
+        .unwrap();
     }
 
     #[test]

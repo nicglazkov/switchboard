@@ -25,11 +25,13 @@ The destination opens a separate working copy and starts a chat. The original st
 - Choose one computer to let that copy push or deploy. Files on both computers stay on disk.
 - On desktop **Keep both** gives that permission to the new copy. On iPhone leave **Keep both chats** on and pick which computer may push.
 
-Automatic continuation also requires that the chat was marked safe to repeat. This is a separate server permission. The desktop and iPhone controls described here let you start a copy by hand. The server waits at least three minutes after losing contact and tries once per saved copy. Turning on checkpoints alone does not mark chats safe.
+Automatic continuation also requires that the chat was marked safe to repeat. This is a separate server permission. The desktop and iPhone controls described here let you start a copy by hand. The server waits at least three minutes after losing contact and tries once per saved copy. For a linked computer, the hub must also have recently reported it offline. Losing contact with the hub alone won't start another copy. Turning on checkpoints alone does not mark chats safe.
 
 ## Read notes from other copies
 
 Open chat details on desktop and look for **Notes on other computers**. Refresh to ask the other helpers for notes they have for this project. The server returns the notes to the app for reading. This does not write them into the current agent’s memory.
+
+If two notes disagree, compare them side by side. Choose **Keep this** on desktop or **Keep this version** on iPhone. Switchboard saves that version for the project and forgets the other copy here. Both original files stay as they were.
 
 ## Run one command elsewhere
 

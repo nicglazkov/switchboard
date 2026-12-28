@@ -70,6 +70,7 @@ struct Press {
     now: bool,
     next_only: bool,
     sending: bool,
+    recovering: bool,
     error: Option<String>,
     /// The folder another agent was never let into, to ask about, and what its own settings have to do with it.
     trust: Option<(String, Option<String>)>,
@@ -85,6 +86,7 @@ impl Press {
             now: false,
             next_only: false,
             sending: false,
+            recovering: false,
             error: None,
             trust: None,
             other: None,
@@ -111,6 +113,14 @@ impl Press {
             self.submitted = Some((body, std::time::Instant::now()));
         }
         true
+    }
+
+    fn recovered(&mut self, id: &str, result: Result<(), CoreError>) {
+        if self.recovering && self.once == id {
+            self.recovering = false;
+            self.sending = false;
+            self.error = result.err().map(|e| e.to_string());
+        }
     }
 
     fn timing(&self) -> &'static str {
@@ -914,8 +924,16 @@ impl ModelSwitch {
         cx.notify();
     }
 
+    fn asks(&self, cx: &App, now: f64) -> bool {
+        self.session(cx).is_some_and(|s| s.lamp(now) == sb_core::model::Lamp::Wait && !s.starts_only)
+    }
+
     fn send_hand(&mut self, trust: bool, now: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.press.sending || self.lists_it(cx).is_err() {
+            return;
+        }
+        // The keyboard shortcut uses the same rule as the button.
+        if self.asks(cx, AppState::now()) {
             return;
         }
         // chosen with this press. "Yes, go on" is still the same one.
@@ -1203,6 +1221,28 @@ impl ModelSwitch {
         }
     }
 
+    fn recover(&mut self, machine: String, sid: String, op: &'static str, cx: &mut Context<Self>) {
+        if self.press.sending {
+            return;
+        }
+        let core = self.app.read(cx).core.clone();
+        let id = self.press.once.clone();
+        self.press.sending = true;
+        self.press.recovering = true;
+        self.press.error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result =
+                cx.background_executor().spawn(async move { core.model_switch_action(&machine, &sid, op) }).await;
+            let _ = this.update(cx, |v, cx| {
+                v.press.recovered(&id, result);
+                v.app.update(cx, |a, cx| a.refresh_in(std::time::Duration::from_millis(200), cx));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     // ---------- drawing ----------
 
     /// Where this chat belongs or came from: what to say, and the chat to go to when it's still in the list.
@@ -1365,28 +1405,7 @@ impl ModelSwitch {
                                 .text_size(px(12.))
                                 .child("Finish switch")
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    let core = this.app.read(cx).core.clone();
-                                    let (m, sid) = (m1.clone(), sid1.clone());
-                                    this.press.sending = true;
-                                    this.press.error = None;
-                                    cx.spawn(async move |this, cx| {
-                                        let res = cx
-                                            .background_executor()
-                                            .spawn(async move { core.model_switch_action(&m, &sid, "finish") })
-                                            .await;
-                                        let _ = this.update(cx, |v, cx| {
-                                            v.press.sending = false;
-                                            if let Err(e) = res {
-                                                v.press.error = Some(e.to_string());
-                                            } else {
-                                                v.app.update(cx, |a, cx| {
-                                                    a.refresh_in(std::time::Duration::from_millis(200), cx)
-                                                });
-                                            }
-                                            cx.notify();
-                                        });
-                                    })
-                                    .detach();
+                                    this.recover(m1.clone(), sid1.clone(), "finish", cx);
                                 })),
                         )
                         .child(
@@ -1394,20 +1413,7 @@ impl ModelSwitch {
                                 .h(px(26.))
                                 .text_size(px(12.))
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    let core = this.app.read(cx).core.clone();
-                                    let (m, sid) = (m2.clone(), sid2.clone());
-                                    cx.spawn(async move |this, cx| {
-                                        let _ = cx
-                                            .background_executor()
-                                            .spawn(async move { core.model_switch_action(&m, &sid, "dismiss") })
-                                            .await;
-                                        let _ = this.update(cx, |v, cx| {
-                                            v.app.update(cx, |a, cx| {
-                                                a.refresh_in(std::time::Duration::from_millis(200), cx)
-                                            });
-                                        });
-                                    })
-                                    .detach();
+                                    this.recover(m2.clone(), sid2.clone(), "dismiss", cx);
                                 })),
                         ),
                 );
@@ -1524,10 +1530,13 @@ impl ModelSwitch {
             if let Some(d) = self.only_default(t, &g, Some(rows.len()), cx) {
                 rows.push(d.pl(px(31.)).pr(px(8.)).py(px(3.)).into_any_element());
             }
-            let next = g.next(s).filter(|m| g.same && !m.efforts.is_empty()).map(|m| m.id.clone());
+            // Every button shares one provider list, including the models hidden under More.
+            let g = std::rc::Rc::new(g);
+            let selected = g.next(s).filter(|_| g.same);
+            let next = selected.filter(|m| !m.efforts.is_empty()).map(|m| &m.id);
             let open = self.more.contains(&g.agent);
             for (i, m) in g.models.iter().enumerate().filter(|(_, m)| open || !m.more) {
-                let on = g.is_on(m, s);
+                let on = if g.agent.is_acp() { selected.is_some_and(|n| n.id == m.id) } else { g.is_on(m, s) };
                 // (picked, and nothing was written to it since)
                 let soon = on && !handover::is_running(m, &s.model);
                 let id = SharedString::from(format!("ms-{}-{i}", g.agent.key()));
@@ -1536,13 +1545,13 @@ impl ModelSwitch {
                     true => format!("{}, {name}. Current model", m.name),
                     false => format!("{}, {name}. {word}", m.name),
                 });
-                let (g2, m2) = (g.clone(), m.clone());
+                let g2 = g.clone();
                 let row = if self.press.sending && !on {
                     row.opacity(ui::OFF)
                 } else {
-                    ui::focusable_flat(row, t)
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.pick(&g2, &m2, window, cx)))
+                    ui::focusable_flat(row, t).cursor_pointer().on_click(
+                        cx.listener(move |this, _: &ClickEvent, window, cx| this.pick(&g2, &g2.models[i], window, cx)),
+                    )
                 };
                 let at = self.stop_in(rows.len(), cx);
                 if on {
@@ -1550,7 +1559,7 @@ impl ModelSwitch {
                 }
                 let card = SharedString::from(format!("{id}-card"));
                 rows.push(with_card_at(row, card, &m.name, runs.clone(), m.about.as_ref(), Some(at)));
-                if next.as_ref() == Some(&m.id) {
+                if next == Some(&m.id) {
                     let (n, cur) = (rows.len(), s.flags.effort.as_deref().unwrap_or_default());
                     let stop = || Some(self.stop_in(n, cx));
                     let off = self.press.sending;
@@ -2145,7 +2154,7 @@ impl ModelSwitch {
         let (s, now) = (self.session(cx), AppState::now());
         let working = s.is_some_and(|s| s.working(now));
         // (what the server asks about another chat is no question of this one)
-        let asks = s.is_some_and(|s| s.lamp(now) == sb_core::model::Lamp::Wait && !s.starts_only);
+        let asks = self.asks(cx, now);
         let unlisted = self.lists_it(cx).err();
         // the button stays in sight, however long the note is
         let foot = match &self.step {
@@ -2327,7 +2336,13 @@ impl Render for ModelSwitch {
         let name = handover::model_name(s, &runs, &app.accounts());
         let tip = format!("Runs on {}. Change the model or agent, or start a sub-chat", runs.name());
         let busy = self.key.as_ref().is_some_and(|k| app.busy.contains(&format!("{k}:relaunch")));
-        if self.open && self.press.sending && matches!(self.step, Step::List) && !busy && self.waiting_job.is_none() {
+        if self.open
+            && self.press.sending
+            && !self.press.recovering
+            && matches!(self.step, Step::List)
+            && !busy
+            && self.waiting_job.is_none()
+        {
             // The job is done. A refusal leaves the panel open with the reason.
             (self.open, self.press.sending) = (false, false);
         }
@@ -2457,6 +2472,41 @@ fn keeps(g: &Group) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn interrupted_switch_replies_stay_on_their_own_page(cx: &mut gpui::TestAppContext) {
+        let w = open(serde_json::json!({}), cx);
+        w.update(cx, |s, window, cx| {
+            let id = s.press.once.clone();
+            s.press.sending = true;
+            s.press.recovering = true;
+            let _ = s.render(window, cx);
+            assert!(s.open && s.press.sending);
+            s.press.recovered(&id, Err(refused()));
+            assert_eq!(s.press.error.as_deref(), Some("No."));
+            assert!(!s.press.sending);
+            s.start_sub(window, cx);
+            s.press.sending = true;
+            s.press.recovered(&id, Err(refused()));
+            assert!(s.press.sending && s.press.error.is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_long_model_list_builds_every_row(cx: &mut gpui::TestAppContext) {
+        let w = open(serde_json::json!({}), cx);
+        w.update(cx, |s, _, cx| {
+            with_agy(s, cx);
+            let count = s.list(&Theme::dark(), cx).1.len();
+            let rows: Vec<_> = (0..500).map(|i| serde_json::json!({"id": format!("gemini-{i}")})).collect();
+            let models = serde_json::json!({"agent": "antigravity", "models": rows});
+            s.got_list((Agent::Antigravity, String::new()), Some(serde_json::from_value(models).unwrap()));
+            s.more.insert(Agent::Antigravity);
+            assert_eq!(s.list(&Theme::dark(), cx).1.len(), count - 2 + 500);
+        })
+        .unwrap();
+    }
 
     #[test]
     fn a_model_receipt_only_belongs_to_one_selection() {
@@ -3082,6 +3132,22 @@ mod tests {
                 a.snap.features.clear();
             });
             assert!(!s.takes_subs(cx), "an older server would start a plain chat");
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn handover_shortcut_waits_for_the_current_question(cx: &mut gpui::TestAppContext) {
+        let w = open(serde_json::json!({}), cx);
+        w.update(cx, |s, window, cx| {
+            to_codex(s, window, cx);
+            s.app.update(cx, |a, _| {
+                let chat = a.snap.machines[0].sessions.iter_mut().find(|s| s.sid == "a1").unwrap();
+                chat.activity = sb_core::model::Activity::Needs;
+                chat.starts_only = false;
+            });
+            s.send_hand(false, false, window, cx);
+            assert!(!s.press.sending && s.press.submitted.is_none());
         })
         .unwrap();
     }

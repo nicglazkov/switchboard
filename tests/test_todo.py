@@ -300,9 +300,58 @@ class Lists(Base):
         self.app.feat.todo.job_done('j1', {'state': 'done'})
         self.assertIn('Number 9', self.attached('And'))
 
+    def test_reopen_lists_before_reporting_empty(self):
+        self.add()
+        td = self.app.feat.todo
+        for read in (self.items, lambda: td.all()['chats']):
+            td.mem.loaded = False
+            td.lists = {}
+            self.assertTrue(read())
+
+    def test_board_and_message_recover_without_opening_checklist(self):
+        item = self.add(blocks=True)
+        td = self.app.feat.todo
+        td.mem.loaded = False
+        td.lists = {}
+        self.assertEqual(self.listed()['todo']['blocking'], 1)
+        self.me('done', item)
+        td.mem.loaded = False
+        td.lists = {}
+        self.assertIn('checklist', self.attached('Next'))
+
+    def test_send_reopens_before_claiming_nothing_waits(self):
+        self.me('done', self.add())
+        td = self.app.feat.todo
+        td.mem.loaded = False
+        td.lists = {}
+        with mock.patch.object(self.app, 'message', return_value={'job': 'j1'}) as send:
+            self.assertEqual(td.send({'machine': 'desk', 'sid': FROM}, 'desktop', None)['job'], 'j1')
+            send.assert_called_once()
+
+    def test_checklist_delivery_after_restart(self):
+        self.me('done', self.add())
+        self.assertIn('checklist', self.attached('First'))
+        self.now += todo.PUSH_AGAIN + 1
+        td = self.app.feat.todo
+        td.tick()
+        self.assertEqual('Next', self.attached('Next'))
+        td.job_done('j1', {'state': 'error', 'maybe_sent': True})
+        self.assertEqual('Next', self.attached('Next'))
+        self.assertFalse(self.items()[0]['sent'])
+        self.app.jobs['j1'] = {'state': 'done'}
+        td.tick()
+        self.assertTrue(self.items()[0]['sent'])
+        self.assertEqual('Next', self.attached('Next'))
+
+    def test_failed_checklist_reservation_keeps_answer(self):
+        self.me('done', self.add())
+        with mock.patch.object(self.app.feat.todo.mem, 'save', side_effect=OSError()):
+            self.no(503, self.attached, 'First')
+        self.assertIn('checklist', self.attached('Next'))
+
     def test_a_message_that_failed_leaves_it_for_the_next(self):
         self.me('done', self.add())
-        self.f.fate['job'] = {'state': 'error', 'error': 'No.'}
+        self.f.fate['job'] = {'state': 'error', 'error': 'No.', 'unstarted': True}
         self.app.post('/api/todo/send', {'machine': 'desk', 'sid': FROM})
         until(lambda: any(j.get('state') == 'error' for j in self.app.jobs.values()), 'it failed')
         until(lambda: self.listed().get('todo', {}).get('unsent') == 1, 'still to be told')

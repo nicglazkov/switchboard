@@ -235,6 +235,23 @@ class Answers(GatewayCase):
         self.assertEqual(self.send()[0], apns.GONE)
         self.assertEqual([s['body']['env'] for s in FakeGateway.seen], ['sandbox', 'production'])
 
+    def test_lost_reply_is_not_sent_twice(self):
+        calls = []
+        def lost(sb):
+            calls.append(sb)
+            return 0, 'reply lost'
+        self.assertEqual(self.router().send(TOKEN, lost), apns.RETRY)
+        self.assertEqual(len(calls), 1)
+
+    def test_gateway_error_keeps_phone_and_omits_private_text(self):
+        FakeGateway.code, FakeGateway.answer = 410, {'error': 'Unregistered ' + TOKEN}
+        got, lines = self.send()
+        self.assertEqual(got, apns.FAILED)
+        self.assertNotIn(TOKEN, ''.join(lines))
+        FakeGateway.code, FakeGateway.answer = 503, {'error': 'BadDeviceToken'}
+        self.assertEqual(self.send()[0], apns.RETRY)
+        self.assertEqual(len(FakeGateway.seen), 2)
+
     def test_the_gateway_says_slow_down(self):
         FakeGateway.code, FakeGateway.answer = 429, {'error': 'too many pushes, try again in a minute'}
         got, lines = self.send()

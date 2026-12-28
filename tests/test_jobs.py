@@ -205,6 +205,8 @@ class HomeFolderTest(JobBase):
         super().tearDown()
 
     def test_fresh_from_home_continues_in_a_trusted_folder_with_the_same_memory(self):
+        from tests.helpers import require_junction
+        require_junction(self.mem.parent)
         (self.home / 'Desktop' / 'Claude').mkdir(parents=True)  # a Claude folder on the Desktop is used when there is one
         jid = self.job({'verb': 'fresh', 'sid': SID_A})
         self.drain()
@@ -225,6 +227,8 @@ class HomeFolderTest(JobBase):
         return d, self.cdir / 'projects' / self.sb.re.sub(r'[^A-Za-z0-9]', '-', str(self.home.resolve() / 'Claude')) / 'memory'
 
     def test_an_empty_memory_folder_makes_room_for_the_link(self):
+        from tests.helpers import require_junction
+        require_junction(self.mem.parent)
         _, link = self.work_memory()  # Claude Code made it, in a chat that had started without the memory
         link.mkdir(parents=True)
         self.job({'verb': 'fresh', 'sid': SID_A})
@@ -289,6 +293,8 @@ class HomeFolderTest(JobBase):
         self.assertIn('Start fresh', r['error'])
 
     def test_a_failed_start_fresh_keeps_the_held_message(self):
+        (self.mem / 'MEMORY.md').unlink()
+        self.mem.rmdir()  # no memory to share, so a failed launch can be tested without junctions
         self.sb.held_set(SID_A, 'send the essay', NOW)
         self.job({'verb': 'fresh', 'sid': SID_A})
         self.drain(runner=self.runner(rc=1, out='claude exited badly'))

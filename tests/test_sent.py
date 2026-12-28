@@ -36,6 +36,8 @@ class Rows(Box):
             return {'ok': False, 'error': self.no_stop}
         r = super().__call__(target, req, timeout)
         if req['verb'] == 'list':
+            if 'features' not in self.extra:
+                r['features'].extend(['stop_if_idle', 'sleep_check'])
             name = 'desk' if target == 'me@x' else 'tower'
             r['sessions'] = r['sessions'] + [dict(row) for m, row in self.more if m == name]
         return r
@@ -181,6 +183,18 @@ class Sent(SentBase):
         self.assertEqual((got['state'], got['report']), ('done', self.f.report))
         self.assertEqual(self.row()['sent']['read_at'], self.now[0])
         self.assertEqual(len(self.f.verbs('report')), 1)
+
+    def test_unreadable_stars_hold_report_cleanup(self):
+        app = self.make()
+        did = self.send()['id']
+        self.f.row.update(status='idle', ctx=21000)
+        self.poll(30)
+        app.feat.dispatch.after_poll()
+        self.assertEqual(self.task(did)['state'], 'done')
+        app.feat.stars.path.write_bytes(b'bad')
+        self.poll(features.SENT_STOP_AFTER + 1)
+        app.feat.dispatch.after_poll()
+        self.assertFalse(self.f.verbs('stop'))
 
     def test_a_report_taken_back_is_followed_by_the_real_one(self):  # (#938)
         for status in ('busy', 'waiting'):
@@ -421,15 +435,40 @@ class Sent(SentBase):
         self.assertEqual(len(self.f.verbs('stop')), 2, 'asked again later, however often it said no')
         self.assertEqual(self.task(r['id'])['stopped'], self.now[0])
 
-    def test_a_codex_task_is_stopped_the_plain_way(self):
-        # The helper never takes an if_idle stop for Codex, and Codex chats have no schedules.
-        app = self.make()
-        self.f.extra = {'features': ['stop_if_idle']}
-        self.finish()
-        self.f.row.update(agent='codex')
-        app.fleet.poll()
-        app.feat.dispatch.after_poll()
-        self.assertNotIn('if_idle', self.f.verbs('stop')[0][1])
+    def test_report_cleanup_waits_for_conditional_stop_support(self):
+        for agent, old in (('claude', []), ('codex', ['stop_if_idle'])):
+            with self.subTest(agent=agent):
+                app = self.make()
+                r = self.finish()
+                self.f.row.update(agent=agent)
+                self.f.extra = {'features': old}
+                self.poll()
+                app.feat.dispatch.after_poll()
+                self.assertFalse(self.f.verbs('stop'))
+                self.assertNotIn('stopped', self.task(r['id']))
+
+                self.f.extra = {'features': ['stop_if_idle', 'sleep_check']}
+                self.f.no_stop = 'The chat received another message.'
+                self.poll()
+                app.feat.dispatch.after_poll()
+                (_, req), = self.f.verbs('stop')
+                self.assertEqual((req['if_idle'], req['idle_s']), (True, features.SENT_STOP_AFTER))
+                self.assertNotIn('stopped', self.task(r['id']))
+                self.f.no_stop = None
+                self.poll(features.AUTO_RETRY)
+                app.feat.dispatch.after_poll()
+                self.assertEqual(self.task(r['id'])['stopped'], self.now[0])
+
+    def test_cleanup_does_not_repeatedly_ask_unsupported_helpers_to_stop(self):
+        for agent, platform in (('codex', 'windows'), (fleet.AGY, 'linux')):
+            with self.subTest(agent=agent):
+                app = self.make()
+                self.finish()
+                self.f.extra = {'os': platform}
+                self.f.row.update(agent=agent)
+                self.poll()
+                app.feat.dispatch.after_poll()
+                self.assertFalse(self.f.verbs('stop'))
 
     def test_a_quiet_hour_writes_nothing(self):
         app = self.make()
@@ -539,6 +578,12 @@ class Restart(SentBase):
                               retry_waits=(0, 0), cfg_dir=Path(mkdtemp()), clock=lambda: self.now[0])
         self.app._refresh_soon = lambda *a, **k: None
         self.app.fleet.poll()
+        if away:
+            self.retrying = threading.Event()
+            resume = threading.Event()
+            self.addCleanup(resume.set)
+            self.app.sleep = lambda _: (self.retrying.set(), resume.wait(30))
+            self.resume = resume
         self.app.carry_on()  # as main does once it is up
         return r
 
@@ -622,9 +667,10 @@ class Restart(SentBase):
         r = self.cut('start', ['start_id'], knows=False, later=86400)  # it has thrown its old jobs away by now
         self.assertIn('Ask the user', self.ends(r, 'failed')['error'])
         r = self.cut('start', ['start_id'], later=5, away=True)
-        time.sleep(0.1)
+        self.assertTrue(self.retrying.wait(10))
         self.assertEqual(self.task(r['id'])['state'], 'starting')
         self.now[0] += server.WATCH_FOR + 1
+        self.resume.set()
         self.assertIn('Ask the user', self.ends(r, 'failed')['error'])
 
     def test_a_restart_before_the_start_went_out(self):

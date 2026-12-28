@@ -729,7 +729,7 @@ async fn run(
 }
 
 fn is_pong(m: &Message) -> bool {
-    matches!(m, Message::Text(t) if t.len() < 40 && t.contains("\"pong\""))
+    matches!(m, Message::Text(t) if serde_json::from_str::<Control>(t.as_str()).is_ok_and(|c| c.kind == "pong"))
 }
 
 /// Hands the UI an event, or keeps it in `held` (after what already waits there) when the UI has no room for it yet.
@@ -763,6 +763,13 @@ mod tests {
 
     fn connect(url: String, user_agent: String) -> Conn {
         super::connect(url, user_agent, false)
+    }
+
+    #[test]
+    fn only_a_pong_acknowledges_a_paste() {
+        assert!(is_pong(&Message::text(r#"{"type": "pong"}"#)));
+        assert!(!is_pong(&Message::text(r#"{"type":"error","error":"pong"}"#)));
+        assert!(!is_pong(&Message::text(r#"{"type":"pong""#)));
     }
 
     #[test]

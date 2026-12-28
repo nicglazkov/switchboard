@@ -13,9 +13,13 @@ Second opinion uses Claude Code with all tools turned off, so it is only offered
 3. Choose **Cancel** to edit the summary. Choose **Start review** to send the displayed message to Claude Code using the displayed account's plan.
 4. Choose **Check again** for the answer. Reopen this page in the original chat to find the review later. A clean result means the reviewer reported no problem in the summary. A failed or uncertain review does not mean the change is safe.
 
+Open a saved review to read the conversation. You can return to the original chat or ask the reviewer another question. Preview shows the earlier exchange and your new question together. Check the words before sending. Each reply stays with its question on the computer running the chat, so you can reopen it on either device after a restart.
+
+Follow-ups need an updated helper, the same account and the same project revision. If the code changed, start a new review. The reviewer sees only the text in the preview and has no project tools.
+
 Several chats can share a checkout. Switchboard does not send the checkout, a diff or a private transcript.
 Your typed summary goes through your home computer to the helper for preview. The helper removes lines that look like credentials or hidden paths. It cannot recognize every secret. Check every word before sending.
-The reviewer gets a single turn without project tools. Findings stay in the review. A file link opens nearby lines from a matching committed revision when available. Nothing is applied to the project or typed into the original chat.
+Each question starts a separate run without project tools. Findings stay in the review. A file link opens nearby lines from a matching committed revision when available. Nothing is applied to the project or typed into the original chat.
 
 ## Compare two pictures
 

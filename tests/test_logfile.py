@@ -162,6 +162,12 @@ class SwitchTest(Folder):
 class PipeTest(Folder):
     """How each part's output reaches its log on Windows."""
 
+    def test_unterminated_output_cannot_grow_forever(self):
+        with mock.patch.object(os, 'read', side_effect=[b'x' * 100] * 10 + [b'']):
+            logfile.pipe(self.log, 0, 100)
+        self.assertTrue(logfile.old(self.log, 1).exists())
+        self.assertLessEqual(self.log.stat().st_size, 200)
+
     def test_the_output_of_a_running_program_is_split_between_lines(self):
         r, w = os.pipe()
         t = threading.Thread(target=logfile.pipe, args=(self.log, r, 300))

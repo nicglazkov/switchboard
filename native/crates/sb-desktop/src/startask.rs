@@ -53,10 +53,12 @@ impl AppState {
     /// After a new list or an answer: an answered question that is gone is forgotten, as the same one may be asked again
     /// later. When other questions are open than before, one may have taken another's place under the pointer.
     pub fn settle_starts(&mut self) {
-        let ids = |v: Vec<&StartAsk>| v.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
-        let listed = ids(self.snap.sessions().iter().flat_map(|s| &s.starts).collect());
-        self.start_sent.retain(|k, how| listed.contains(k) || *how == Sent::Going);
-        let mut open = ids(self.snap.sessions().iter().flat_map(|s| self.open_starts(s)).collect());
+        let mut open: Vec<_> =
+            self.snap.machines.iter().flat_map(|m| &m.sessions).flat_map(|s| &s.starts).map(|a| a.id.clone()).collect();
+        self.start_sent.retain(|k, how| open.contains(k) || *how == Sent::Going);
+        open.retain(|k| self.start_sent.get(k) != Some(&Sent::Done));
+        self.start_shut.retain(|k| open.contains(k));
+        self.start_all.retain(|k| open.contains(k));
         open.sort();
         self.start_quiet.see(open);
     }
@@ -351,6 +353,22 @@ mod tests {
             s.snap = board(&["q-1", "q-2"]);
             s.settle_starts();
             assert_eq!(s.open_starts(s.snap.session("studio:a").unwrap()).len(), 2);
+        });
+    }
+
+    #[gpui::test]
+    fn only_current_questions_keep_their_folds(cx: &mut TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        app.update(cx, |s, _| {
+            s.snap = board(&["q-1", "q-2"]);
+            s.start_shut.insert("q-1".into());
+            s.start_all.insert("q-2".into());
+            s.settle_starts();
+            assert!(s.start_shut.contains("q-1") && s.start_all.contains("q-2"));
+            s.start_sent.insert("q-1".into(), Sent::Done);
+            s.snap = board(&["q-1"]);
+            s.settle_starts();
+            assert!(s.start_shut.is_empty() && s.start_all.is_empty());
         });
     }
 

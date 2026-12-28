@@ -23,8 +23,8 @@ pub const RENDEZVOUS_MEM_KIB: u32 = 64 * 1024;
 pub const RENDEZVOUS_PASSES: u32 = 3;
 pub const SECRET_LEN: usize = 16;
 pub const LINK_PREFIX: &str = "switchboard://pair/1?";
-/// Longest link read. A link with the longest name and relay allowed is shorter.
-pub const LINK_MAX: usize = 1024;
+/// Percent encoding can triple each byte of a relay and each of four bytes per name character.
+pub const LINK_MAX: usize = LINK_PREFIX.len() + 11 + 2 * (KEY_LEN + SECRET_LEN) + 3 * (RELAY_MAX + 4 * NAME_MAX);
 pub const NAME_MAX: usize = 64;
 pub const RELAY_MAX: usize = 200;
 /// Longest typed text looked at as a code.
@@ -465,6 +465,14 @@ mod tests {
         assert_eq!(fresh.name, "ab");
         assert_ne!(fresh.secret, PairLink::new(home(), None, "").secret);
         assert_eq!(PairLink::parse(&fresh.to_string()), Ok(fresh));
+    }
+
+    #[test]
+    fn a_long_escaped_name_and_relay_fit_in_a_link() {
+        let relay = format!("https://relay.example/{}", "/".repeat(RELAY_MAX - "https://relay.example/".len()));
+        let link = PairLink::new(home(), Some(relay), &"🌍".repeat(NAME_MAX));
+        let pasted = sb_core::keys::read_input(&link.to_string()).unwrap();
+        assert_eq!(PairLink::parse(&pasted), Ok(link));
     }
 
     #[test]

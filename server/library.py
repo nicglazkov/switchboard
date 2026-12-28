@@ -83,7 +83,7 @@ def _read_meta(tf, m):
         raise ValueError(f'{m.name} is too big.')
     try:
         d = json.loads(tf.extractfile(m).read().decode('utf-8'))
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, RecursionError):
         raise ValueError(f'{m.name} isn\'t valid JSON.')
     if not isinstance(d, dict):
         raise ValueError(f'{m.name} must be a JSON object.')
@@ -319,9 +319,14 @@ class Library:
             raise self._err(400, str(e))
         sha = hashlib.sha256(blob).hexdigest()
         with self.lock:
+            self.mem.need()
             t = self.d['tools'].get(tool) or {'description': '', 'versions': []}
             cur = next((x for x in t['versions'] if x.get('v') == t.get('latest')), None)
             if cur and cur.get('sha256') == sha:
+                bundle = self._bundle(tool, cur['v'])
+                if not bundle.is_file() or bundle.read_bytes() != blob:
+                    bundle.parent.mkdir(parents=True, exist_ok=True)
+                    durable.put(bundle, blob)
                 return {'ok': True, 'tool': tool, 'version': cur['v'], 'same': True}
             v = max([x.get('v') or 0 for x in t['versions']] + [0]) + 1
             p = self._bundle(tool, v)
@@ -371,6 +376,7 @@ class Library:
         with self.lock:
             t = self.d['tools'].get(tool)
             v = t and t.get('latest')
+            expected = next((x.get('sha256') for x in t['versions'] if x.get('v') == v), None) if t else None
         if not v:
             raise self._err(404, f"There's no tool {tool} in the library.")
         try:
@@ -379,6 +385,8 @@ class Library:
             log(f'library: {tool} v{v} cannot be read: {e}')
             raise self._err(500, "That tool's files are missing on the server. Publish it again.")
         sha, step = hashlib.sha256(data).hexdigest(), self._step(name)
+        if sha != expected:
+            raise self._err(500, "That tool's files have changed. Publish it again.")
         with self.lock:
             lk = self.push_locks.setdefault((name, tool), threading.RLock())
         try:
@@ -822,14 +830,26 @@ class Library:
         return {'ok': True, 'defaults': out}
 
     def rollback(self, body):
-        tool, v = self.known(body.get('tool')), body.get('version')
         with self.lock:
+            tool, v = self.known(body.get('tool')), body.get('version')
             t = self.d['tools'][tool]
-            if not isinstance(v, int) or isinstance(v, bool) or not any(x.get('v') == v for x in t['versions']) \
-                    or not self._bundle(tool, v).is_file():
+            latest = t.get('latest')
+            version = next((x for x in t['versions'] if x.get('v') == v), None)
+            if type(v) is not int or not version or not self._bundle(tool, v).is_file():
                 raise self._err(400, f'{tool} has no version {v}.')
+        try:
+            blob = self._bundle(tool, v).read_bytes()
+            if hashlib.sha256(blob).hexdigest() != version.get('sha256'):
+                raise ValueError
+            info = check_bundle(blob, tool)
+        except (OSError, ValueError):
+            raise self._err(409, 'That version could not be read. Publish it again.')
+        with self.lock:
+            if self.d['tools'].get(tool) is not t or t.get('latest') != latest:
+                raise self._err(409, 'The tool changed. Refresh the library.')
             with self._change():
-                t['latest'] = v
+                t.update(latest=v, kinds=info['kinds'], mode=info['mode'], secrets=info['secrets'],
+                         skill_secrets=info['skill_secrets'])
         log(f'library: {tool} rolled back to v{v}')
         self._push_all(tool)
         self.app.bump()

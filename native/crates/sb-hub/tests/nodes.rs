@@ -109,6 +109,21 @@ impl Lab {
         node_at(self.addr, token).await
     }
 
+    async fn wait_for_link(&self, online: bool) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let (_, v) = self.http("GET", "/internal/nodes", "").await;
+                let node = &v["nodes"][0];
+                if node["online"] == online && (!online || node["version"] == "9.9.9") {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the hub did not see the link change");
+    }
+
     async fn term(&self, bg: &str) -> Ws {
         term_at(self.addr, &self.key, bg).await
     }
@@ -157,6 +172,27 @@ fn http_status(e: tungstenite::Error) -> u16 {
         tungstenite::Error::Http(r) => r.status().as_u16(),
         e => panic!("not an HTTP refusal: {e}"),
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_list_recovers_without_pairing_again() {
+    let lab = lab_with(|c| std::fs::create_dir(&c.nodes_path).unwrap()).await;
+    let (_, v) = lab.http("POST", "/internal/pair", "").await;
+    let req = json!({"code": v["code"], "name": "lab"}).to_string();
+    assert_eq!(lab.http("POST", "/pair", &req).await.0, 503);
+    assert_eq!(lab.http("GET", "/internal/nodes", "").await.0, 503);
+    let (status, body) = lab.http("POST", "/internal/rpc/lab", "{}").await;
+    assert_eq!(status, 503);
+    assert!(body["error"].as_str().unwrap().contains("linked to the hub right now"));
+    assert_eq!(http_status(lab.node("original").await.unwrap_err()), 503);
+
+    let path = lab.dir.join("nodes.json");
+    let list = json!({"nodes": [{"name": "lab", "token": sb_hub::nodes::hash("original")}]});
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(path, list.to_string()).unwrap();
+    assert_eq!(lab.http("POST", "/pair", &req).await.0, 409);
+    assert_eq!(lab.http("GET", "/internal/nodes", "").await.1["nodes"][0]["name"], "lab");
+    let _node = lab.node("original").await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -233,7 +269,7 @@ async fn a_linked_machine_in_the_servers_list_pairs_again_under_its_name() {
     std::fs::write(
         lab.dir.join("machines.json"),
         r#"{"machines":[{"name":"desk","label":"Desk","target":"me@desk","os":"mac"},
-            {"name":"tower","label":"Tower","target":"node:tower","os":"windows"}]}"#,
+            {"name":"tower","label":"Tower","target":"node:tower","os":"windows"}],"origins":["http://10.0.0.5:8130"]}"#,
     )
     .unwrap();
 
@@ -246,6 +282,11 @@ async fn a_linked_machine_in_the_servers_list_pairs_again_under_its_name() {
     // unlinked (its token file was lost, say): the row stays in the server's list, and a new code links it again
     let (st, _) = lab.http("POST", "/internal/unpair/tower", "").await;
     assert_eq!(st, 200);
+    let t = ticket::mint(&lab.key, "tower", "c03ef0d9", server::unix_now(), ticket::TTL);
+    let mut term = open_with(&lab, &t).await;
+    let (texts, _, close) = viewer(&mut term, |_, _| false).await;
+    assert_eq!(close, Some(1011));
+    assert_eq!(texts[0]["error"], "Tower isn't linked to the hub right now.");
     let (st, v) = pair(json!({"name": "tower"})).await;
     assert_eq!(st, 200, "{v}");
     assert_eq!(v["machine"], "tower");
@@ -260,7 +301,7 @@ async fn rpcs_and_terminals_over_the_link() {
     let lab = lab().await;
     let token = lab.pair("lab").await;
     let mut node = lab.node(&token).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    lab.wait_for_link(true).await;
     let (_, v) = lab.http("GET", "/internal/nodes", "").await;
     assert_eq!(v["nodes"][0]["online"], true);
     assert_eq!(v["nodes"][0]["version"], "9.9.9");
@@ -327,7 +368,7 @@ async fn rpcs_and_terminals_over_the_link() {
     assert!(note.starts_with("Couldn't reach Lab box"), "{note}");
 
     // no link: terminals and RPCs say so plainly
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    lab.wait_for_link(false).await;
     let mut term = lab.term("c03ef0d9").await;
     let (texts, _, close) = viewer(&mut term, |_, _| false).await;
     assert_eq!(close, Some(1011));
@@ -339,7 +380,7 @@ async fn rpc_timeout_replaced_and_unpaired_links() {
     let lab = lab().await;
     let token = lab.pair("lab").await;
     let mut first = lab.node(&token).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    lab.wait_for_link(true).await;
 
     // a node that never answers
     let (st, v) = lab.http("POST", "/internal/rpc/lab?timeout=1", r#"{"verb":"list"}"#).await;
@@ -409,7 +450,7 @@ async fn the_tunnel_listener_has_no_internal_routes() {
     let lab = lab().await;
     let token = lab.pair("lab").await;
     let mut node = lab.node(&token).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    lab.wait_for_link(true).await;
     let json = "Content-Type: application/json\r\n";
     // each asked the way the server on this computer asks, which the main listener answers
     let asks = [
@@ -470,7 +511,7 @@ async fn a_computer_pairs_links_and_shows_a_terminal_through_the_tunnel_listener
     assert_eq!(st, 200, "{v}");
     let token = v["token"].as_str().unwrap().to_string();
     let mut node = node_at(lab.tunnel, &token).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    lab.wait_for_link(true).await;
     // one hub behind both listeners: the server sees the link, and its RPC goes down it
     let (_, v) = lab.http("GET", "/internal/nodes", "").await;
     assert_eq!(v["nodes"][0]["online"], true);
@@ -498,11 +539,6 @@ async fn a_computer_pairs_links_and_shows_a_terminal_through_the_tunnel_listener
     let mut bad = tokio_tungstenite::connect_async(req).await.unwrap().0;
     let (_, _, close) = viewer(&mut bad, |_, _| false).await;
     assert_eq!(close, Some(sb_hub::proto::CLOSE_ORIGIN));
-}
-
-/// A port nothing listens on right now.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
 /// The hub program itself, started with `home` as the user's folder. Stopped when dropped.
@@ -551,6 +587,17 @@ impl Program {
         self.log.lock().unwrap().clone()
     }
 
+    // Ask the OS for a port at bind time, without giving another test a chance to take it.
+    async fn port(&self, marker: &str) -> u16 {
+        self.wait_for(marker).await;
+        let log = self.said();
+        let line = log.lines().find(|line| line.contains(marker)).unwrap();
+        let (_, tail) = line.rsplit_once(" on 127.0.0.1:").unwrap();
+        let port: u16 = tail.split(',').next().unwrap().trim().parse().unwrap();
+        assert_ne!(port, 0, "{line}");
+        port
+    }
+
     /// Waits until the log has `text`. Panics with the log when it never does.
     async fn wait_for(&self, text: &str) {
         for _ in 0..100 {
@@ -589,12 +636,12 @@ fn home_with(server_json: Option<&str>) -> PathBuf {
 async fn with_keys_only_the_hub_program_listens_on_this_computer_alone() {
     // asked for every address, as a service file from before keys does: `only` in server.json wins
     let home = home_with(Some(r#"{"bind": ["0.0.0.0"], "hosts": [], "origins": [], "peers": [], "keys": "only"}"#));
-    let (port, tunnel) = (free_port(), free_port());
-    let hub = Program::start(&home, &format!("0.0.0.0:{port}"), tunnel);
-    hub.wait_for(&format!("tunnel connections on 127.0.0.1:{tunnel}")).await;
+    let hub = Program::start(&home, "0.0.0.0:0", 0);
+    let port = hub.port(", keys only, up to ").await;
+    let tunnel = hub.port("tunnel connections on ").await;
     let said = hub.said();
     assert!(said.contains(&format!(" on 127.0.0.1:{port}, keys only")), "{said}");
-    assert!(said.contains(&format!("listens on 127.0.0.1:{port} and not on 0.0.0.0:{port}")), "{said}");
+    assert!(said.contains("listens on 127.0.0.1:0 and not on 0.0.0.0:0"), "{said}");
     let (main, tun): (std::net::SocketAddr, std::net::SocketAddr) =
         (([127, 0, 0, 1], port).into(), ([127, 0, 0, 1], tunnel).into());
     assert_eq!(http(main, "GET", "/internal/open", "").await.0, 200, "the server on this computer still asks");
@@ -611,9 +658,8 @@ async fn with_keys_only_the_hub_program_listens_on_this_computer_alone() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_damaged_server_json_keeps_the_hub_program_on_this_computer() {
     let home = home_with(Some("\0\0\0\0\0\0\0\0"));
-    let (port, tunnel) = (free_port(), free_port());
-    let hub = Program::start(&home, &format!("0.0.0.0:{port}"), tunnel);
-    hub.wait_for(&format!(" on 127.0.0.1:{port}, keys only")).await;
+    let hub = Program::start(&home, "0.0.0.0:0", 0);
+    let port = hub.port(", keys only, up to ").await;
     let said = hub.said();
     assert!(said.contains("server.json could not be read and has no good copy"), "{said}");
     assert!(said.contains("answers this computer only"), "{said}");
@@ -633,11 +679,10 @@ async fn without_a_keys_entry_the_hub_program_opens_no_tunnel_port() {
     // tunnel listener with keys off, binding fails against `hold` and logs "cannot listen ... for tunnel connections".
     for server_json in [None, Some(r#"{"bind": ["0.0.0.0"], "hosts": ["studio"], "origins": [], "peers": []}"#)] {
         let home = home_with(server_json);
-        let port = free_port();
         let hold = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let tunnel = hold.local_addr().unwrap().port();
-        let hub = Program::start(&home, &format!("127.0.0.1:{port}"), tunnel);
-        hub.wait_for(&format!(" on 127.0.0.1:{port}, up to 16 terminals")).await;
+        let hub = Program::start(&home, "127.0.0.1:0", tunnel);
+        let port = hub.port(", up to 16 terminals").await;
         let main: std::net::SocketAddr = ([127, 0, 0, 1], port).into();
         assert_eq!(http(main, "GET", "/healthz", "").await.0, 200);
         assert_eq!(http(main, "GET", "/internal/open", "").await.0, 200);
@@ -651,10 +696,9 @@ async fn without_a_keys_entry_the_hub_program_opens_no_tunnel_port() {
     // Sanity check: with keys on and the tunnel port held, the hub logs the bind failure for the tunnel listener.
     let home =
         home_with(Some(r#"{"bind": ["0.0.0.0"], "hosts": ["studio"], "origins": [], "peers": [], "keys": "both"}"#));
-    let port = free_port();
     let hold = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let tunnel = hold.local_addr().unwrap().port();
-    let hub = Program::start(&home, &format!("127.0.0.1:{port}"), tunnel);
+    let hub = Program::start(&home, "127.0.0.1:0", tunnel);
     hub.wait_for(&format!("cannot listen on 127.0.0.1:{tunnel} for tunnel connections")).await;
     drop(hub);
     drop(hold);
@@ -679,7 +723,7 @@ async fn a_terminal_link_is_not_used_up_while_the_machine_is_not_linked() {
     assert!(texts[0]["error"].as_str().unwrap().contains("isn't linked to the hub right now"), "{texts:?}");
     // it links a moment later: the same link opens the terminal
     let mut node = lab.node(&token).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    lab.wait_for_link(true).await;
     let mut term = open_with(&lab, &t).await;
     let Got::Msg(ToNode::TermOpen { ch, .. }) = from_hub(&mut node).await else { panic!("expected term.open") };
     node.send(Message::Binary(link_proto::frame(ch, b"here\r\n").into())).await.unwrap();
@@ -696,7 +740,7 @@ async fn a_node_that_stopped_reading_is_unlinked() {
     let lab = lab_with(|c| c.link_patience = Duration::from_millis(500)).await;
     let token = lab.pair("lab").await;
     let mut node = lab.node(&token).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    lab.wait_for_link(true).await;
     let mut term = lab.term("c03ef0d9").await;
     let Got::Msg(ToNode::TermOpen { ch, .. }) = from_hub(&mut node).await else { panic!("expected term.open") };
     node.send(Message::Binary(link_proto::frame(ch, b"up\r\n").into())).await.unwrap();
@@ -729,7 +773,7 @@ async fn a_big_paste_does_not_lose_sizes_requests_or_new_terminals() {
     let lab = lab_with(|c| c.link_patience = Duration::from_secs(30)).await;
     let token = lab.pair("lab").await;
     let mut node = lab.node(&token).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    lab.wait_for_link(true).await;
     let mut chans = vec![];
     let mut terms = vec![];
     for bg in ["c03ef0d9", "c03ef0da"] {
@@ -791,7 +835,7 @@ async fn a_send_that_waits_on_a_slow_node_does_not_hold_up_what_the_node_says() 
     let lab = lab_with(|c| c.link_patience = Duration::from_secs(30)).await;
     let token = lab.pair("lab").await;
     let mut node = lab.node(&token).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    lab.wait_for_link(true).await;
     let mut term = lab.term("c03ef0d9").await;
     let Got::Msg(ToNode::TermOpen { ch, .. }) = from_hub(&mut node).await else { panic!("expected term.open") };
     node.send(Message::Binary(link_proto::frame(ch, b"up\r\n").into())).await.unwrap();

@@ -117,6 +117,7 @@ if [ "$VENDOR" = 1 ]; then
   if ! python3 -m pip download -q --no-deps --only-binary=:all: --platform any --python-version 3.9 -d "$WHEELS" \
       zeroconf==0.39.4 ifaddr==0.2.0 async-timeout==5.0.1 >/dev/null 2>&1; then
     echo "pack-server-kit.sh: could not download python-zeroconf (offline?); the kit is made without server/vendor" >&2
+    rm -rf "$WHEELS"
     WHEELS=""
   fi
 fi
@@ -145,7 +146,7 @@ if binaries:
             files.append(p); kept.append(n)
 if sources:
     try:
-        tracked = subprocess.run(['git', '-C', repo, 'ls-files', '-z', 'native'], capture_output=True, check=True).stdout
+        tracked = subprocess.run(['git', '-C', repo, 'ls-files', '-z', 'native', 'branding.toml'], capture_output=True, check=True).stdout
     except (OSError, subprocess.CalledProcessError):
         sys.exit('pack-server-kit.sh: the Rust sources are read from git; this is not a git checkout (try --no-sources)')
     # In the private repository: a kit is public, so what the public copy leaves out (scripts/public/paths.txt) stays out.

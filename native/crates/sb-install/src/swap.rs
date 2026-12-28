@@ -208,11 +208,39 @@ pub fn remove_tree(p: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn plain_dir(dir: &Path) -> io::Result<bool> {
+    let meta = match dir.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        result => result?,
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(io::Error::other("This folder is a link."));
+        }
+    }
+    if !meta.is_dir() {
+        return Err(io::Error::other("Expected a folder."));
+    }
+    Ok(true)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn installed_file(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| {
+        n.eq_ignore_ascii_case(crate::platform::windows::exe_name().as_str())
+            || n.eq_ignore_ascii_case("THIRD-PARTY-NOTICES.txt")
+    })
+}
+
 /// What is left of the app's folder after `remove_app_folder`.
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug)]
 pub enum Left {
     Nothing,
+    Kept(Vec<PathBuf>),
     /// The folder itself, empty, and why it can't go.
     Folder(io::Error),
     /// The uninstaller, alone in the folder: it couldn't be put aside.
@@ -229,21 +257,33 @@ pub fn remove_app_folder(
     aside: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<Left> {
     let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+    if !plain_dir(app)? {
+        return Ok(Left::Nothing);
+    }
     let entries = match std::fs::read_dir(app) {
         Err(e) if gone(&e) => return Ok(Left::Nothing),
         r => r?,
     };
     let mut own = None;
-    for e in entries {
-        let e = e?;
-        if e.file_name().to_string_lossy().eq_ignore_ascii_case(uninstaller) {
-            own = Some(e.path());
+    let mut kept = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if !entry.file_type()?.is_file() {
+            kept.push(path);
+        } else if entry.file_name().eq_ignore_ascii_case(uninstaller) {
+            own = Some(path);
+        } else if installed_file(&path) {
+            std::fs::remove_file(path)?;
         } else {
-            remove_tree(&e.path())?;
+            kept.push(path);
         }
     }
     if own.is_some_and(|p| aside(&p).is_err()) {
         return Ok(Left::Uninstaller);
+    }
+    if !kept.is_empty() {
+        return Ok(Left::Kept(kept));
     }
     match std::fs::remove_dir(app) {
         Err(e) if !gone(&e) => Ok(Left::Folder(e)),
@@ -283,11 +323,28 @@ mod tests {
     fn app_folder(tag: &str) -> (PathBuf, PathBuf) {
         let root = crate::testdir::path(&format!("sb-swap-{tag}"));
         let app = root.join("Switchboard");
-        std::fs::create_dir_all(app.join("licenses")).unwrap();
-        for f in ["Switchboard.exe", OWN, "licenses/a.txt"] {
+        std::fs::create_dir_all(&app).unwrap();
+        for f in ["Switchboard.exe", OWN, "THIRD-PARTY-NOTICES.txt"] {
             std::fs::write(app.join(f), "x").unwrap();
         }
         (root, app)
+    }
+
+    #[test]
+    fn windows_removal_reports_and_preserves_unknown_files_and_folders() {
+        let (root, app) = app_folder("kept");
+        let extra = app.join("notes.txt");
+        let nested = app.join("work");
+        std::fs::write(&extra, "mine").unwrap();
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("active"), "running").unwrap();
+        let result = remove_app_folder(&app, OWN, |p| std::fs::remove_file(p)).unwrap();
+        let Left::Kept(kept) = result else { panic!("missing retained files") };
+        assert!(kept.contains(&extra) && kept.contains(&nested));
+        assert_eq!(std::fs::read_to_string(extra).unwrap(), "mine");
+        assert_eq!(std::fs::read_to_string(nested.join("active")).unwrap(), "running");
+        assert!(!app.join("Switchboard.exe").exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -320,12 +377,12 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let (root, app) = app_folder("stuck");
         let lock = |p: &Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
-        lock(&app.join("licenses"), 0o555);
-        if std::fs::write(app.join("licenses/b"), "x").is_ok() {
+        lock(&app, 0o555);
+        if std::fs::write(app.join("b"), "x").is_ok() {
             return; // running as root: nothing is locked
         }
         let no = remove_app_folder(&app, OWN, |_| panic!("moved too early"));
-        lock(&app.join("licenses"), 0o755);
+        lock(&app, 0o755);
         assert!(no.is_err(), "{no:?}");
         assert!(app.join(OWN).exists(), "Settings can still start it");
 

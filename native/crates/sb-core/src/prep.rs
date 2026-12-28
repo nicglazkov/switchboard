@@ -126,7 +126,9 @@ pub struct PrepRunResult {
 impl PrepPlan {
     /// True only when there are reviewed project-scoped steps to run on this computer and it is not already ready.
     pub fn can_approve(&self) -> bool {
-        self.supported
+        self.ok
+            && self.supported
+            && self.scope == "project"
             && !self.ready
             && self.needs_approval
             && (!self.steps.is_empty() || self.needs_copy_from.is_some())
@@ -193,6 +195,16 @@ mod tests {
         assert!(req.approved);
         assert_eq!(req.plan_hash, "a".repeat(64));
         assert_eq!(req.approved_commands, vec![vec!["npm".to_string(), "ci".to_string()]]);
+    }
+
+    #[test]
+    fn failed_or_unscoped_plans_cannot_be_approved() {
+        let mut p = sample_plan(false, true);
+        p.ok = false;
+        assert!(p.approval_request().is_none());
+        p.ok = true;
+        p.scope.clear();
+        assert!(p.approval_request().is_none());
     }
 
     #[test]

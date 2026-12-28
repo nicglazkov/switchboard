@@ -1284,7 +1284,7 @@ fn build_rows(src: &Sources, now: f64, reading: bool) -> Vec<(Account, Option<St
         rows = rest;
     }
     let split = reading && rows.iter().filter(|(r, _)| r.id == DEFAULT_ID).count() > 1;
-    let sessions: Vec<&Session> = src.machines.iter().flat_map(|m| m.sessions.iter()).collect();
+    let sessions: Vec<&Session> = src.machines.iter().flat_map(|m| m.sessions.iter()).filter(|s| !s.is_acp()).collect();
     let mut out: Vec<_> = rows
         .into_iter()
         // (one of a provider this app doesn't know isn't Claude's, so it isn't listed)
@@ -2371,6 +2371,16 @@ mod tests {
         assert_eq!(tone(80.0), Tone::Warn);
         assert_eq!(tone(99.4), Tone::Warn);
         assert_eq!(tone(100.0), Tone::Bad);
+    }
+
+    #[test]
+    fn acp_activity_does_not_count_again_on_a_named_account() {
+        let raw = json!({"machines":[{"name":"desk","accounts":[{"id":"opencode","agent":"claude"}],
+            "sessions":[{"sid":"a","kind":"background","activity":"working","agent":"opencode","account":"opencode"},
+                        {"sid":"b","kind":"background","activity":"working","agent":"claude","account":"opencode"}]}]});
+        let snap = crate::model::normalize(&serde_json::from_value(raw).unwrap(), NOW);
+        let rows = build_from(&snap.machines, None);
+        assert_eq!(rows.iter().find(|a| a.id == "opencode").unwrap().running, 1);
     }
 
     #[test]

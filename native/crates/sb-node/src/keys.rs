@@ -342,6 +342,8 @@ fn other_home(old: &HomeConfig) -> Refusal {
     )
 }
 
+pub(crate) const PAIRED_UNREAD: &str = "The list of paired devices can't be read, so every device is refused.";
+
 const LOCAL_NETWORK: &str = "This Mac isn't letting switchboard-node use the local network. Turn it on in System \
                              Settings, Privacy & Security, Local Network.";
 
@@ -408,13 +410,15 @@ impl Lineage {
 
 impl Counters {
     /// What a version before `lines` noted, as one of them.
-    fn upgrade(&mut self, paired: &Paired) {
-        if let (Some(seen), Some(at)) = (self.adopted.take(), self.restored)
+    fn upgrade(&mut self, paired: &Paired) -> Result<(), String> {
+        if let (Some(seen), Some(at)) = (self.adopted, self.restored)
             && self.lines.is_empty()
         {
-            let known = paired.list().iter().filter(|d| d.paired <= at).map(|d| (d.id, d.paired)).collect();
+            let known = paired.read_list()?.iter().filter(|d| d.paired <= at).map(|d| (d.id, d.paired)).collect();
             self.lines.push(Lineage { seen, known });
         }
+        self.adopted = None;
+        Ok(())
     }
 
     fn claim(&self) -> Claim {
@@ -551,6 +555,8 @@ struct HomeSide {
     witness: Arc<Others>,
     /// Wakes the periodic publish loop early when a connected peer's address is not yet on the list.
     publish_wake: tokio::sync::Notify,
+    #[cfg(test)]
+    first_walk_done: AtomicBool,
 }
 
 /// How long a home computer keeps its key lock, links and codes when its endpoint restart fails momentarily
@@ -1343,10 +1349,10 @@ impl Shared {
         }
     }
 
-    fn key(&self) -> Result<DeviceKey, String> {
+    fn key(&self) -> Result<(DeviceKey, Found), String> {
         match DeviceKey::load_or_create(&self.places.key) {
             Ok((key, found)) => {
-                match found {
+                match &found {
                     Found::Made => log(format!("keys: made this computer's key ({})", key.id().short())),
                     Found::Recovered { kept } => log(format!(
                         "keys: this computer's key could not be read: its copy is in use, and the file as it was \
@@ -1354,7 +1360,7 @@ impl Shared {
                     )),
                     Found::Loaded => {}
                 }
-                Ok(key)
+                Ok((key, found))
             }
             Err(e) => Err(format!("this computer's key can't be read or made at {} ({e})", self.places.key.display())),
         }
@@ -1415,7 +1421,7 @@ impl Shared {
         {
             return Err(format!("the relay address {r} isn't one (it should look like https://relay.example.com)"));
         }
-        let key = self.key()?;
+        let (key, _) = self.key()?;
         let id = key.id();
         let bound = |e: std::io::Error| format!("the endpoint couldn't start ({e})");
         match role {
@@ -1474,6 +1480,8 @@ impl Shared {
                         Arc::new(Others::new(ep.clone(), held.clone(), take, Arc::new(|_| {})))
                     },
                     publish_wake: tokio::sync::Notify::new(),
+                    #[cfg(test)]
+                    first_walk_done: AtomicBool::new(false),
                 };
                 let machine = self.config().map(|c| c.machine).unwrap_or_default();
                 let lists = Arc::new(HomeLists(held.clone(), Arc::downgrade(self)));
@@ -1537,6 +1545,8 @@ impl Shared {
                         me.walk(&r).await;
                         // (signs again only when something changed, or the last one is six hours old)
                         me.publish(&r).await;
+                        #[cfg(test)]
+                        r.home.as_ref().unwrap().first_walk_done.store(true, Ordering::Release);
                         let wait = if !heard && round <= 12 { 5 } else { 60 };
                         tokio::select! {
                             _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
@@ -2233,7 +2243,8 @@ impl Shared {
                 own: Some(true),
                 addrs: rt.ep.addrs().into_iter().filter(here).take(roster::MAX_ADDRS).collect(),
             }];
-            for d in home.paired.list() {
+            let Ok(paired) = home.paired.read_list() else { return };
+            for d in paired {
                 // (what was known and cannot be asked just now is kept: a computer that is off has a version too)
                 let known = last.as_ref().and_then(|l| l.device(&d.id));
                 let node = d.machine.as_deref().and_then(|m| nodes.iter().find(|n| n["name"] == m));
@@ -2537,19 +2548,18 @@ impl Shared {
     /// computer removed in between is still seen as paired this time.)
     pub async fn walk(&self, rt: &Runtime) {
         let Some(home) = &rt.home else { return };
-        let paired = home.paired.list();
+        let Ok(paired) = home.paired.read_list() else { return };
+        let removing = home.paired.removing();
         let Ok((200, v)) = self.hub("GET", "/internal/nodes", None, 20).await else { return };
         for n in v["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
             let (Some(name), true) = (n["name"].as_str(), n["online"].as_bool().unwrap_or(false)) else { continue };
             let version = n["version"].as_str().unwrap_or("").to_string();
             if paired.iter().any(|d| d.machine.as_deref() == Some(name))
+                || removing.iter().any(|r| r.machine == name)
                 || home.paired.removing().iter().any(|r| r.machine == name)
-                || home
-                    .asked
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(name)
-                    .is_some_and(|a| a.version == version && a.again.is_none_or(|t| std::time::Instant::now() < t))
+                || home.asked.lock().unwrap_or_else(|e| e.into_inner()).get(name).is_some_and(|a| {
+                    a.state != "paired" && a.version == version && a.again.is_none_or(|t| std::time::Instant::now() < t)
+                })
             {
                 continue;
             }
@@ -2575,7 +2585,7 @@ impl Shared {
                         paired: unix_now(),
                         via: Via::Upgrade,
                     };
-                    match home.paired.add(device) {
+                    match home.paired.add_from_walk(device) {
                         Ok(()) => {
                             log(format!("keys: {name} switched to keys ({})", id.short()));
                             ("paired", None, false)
@@ -2643,7 +2653,7 @@ impl Shared {
         if self.held_elsewhere() {
             return refuse("key_in_use", "Another switchboard-node on this computer is using its key.");
         }
-        let key = match self.key() {
+        let (key, _) = match self.key() {
             Ok(k) => k,
             Err(e) => return refuse("files", &sentence(&e)),
         };
@@ -2658,6 +2668,19 @@ impl Shared {
     }
 
     // ---- any other computer: joining -------------------------------------------------------------------------
+
+    // A broken connection can lose the welcome after home has added this device.
+    fn pairing_declined(error: &PairError) -> bool {
+        matches!(
+            error,
+            PairError::WrongCode
+                | PairError::Gone
+                | PairError::Busy
+                | PairError::Refused(_)
+                | PairError::OtherHome
+                | PairError::Version(_)
+        )
+    }
 
     /// Pairs this computer with a home computer, from a short code or a link, and writes what it learned to
     /// node.json. `addrs` are addresses to try for home when the link names no relay.
@@ -2684,9 +2707,9 @@ impl Shared {
         {
             return Err(other_home(&old));
         }
-        let had_key = self.places.key.exists();
-        let r = self.join_with(input, name, addrs, replace).await;
-        if r.is_err() && !had_key {
+        let mut discard_key = false;
+        let r = self.join_with(input, name, addrs, replace, &mut discard_key).await;
+        if r.is_err() && discard_key {
             // a key made only for a pairing that did not happen is nobody's: the next try makes another
             let name = self.places.key.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let _ = std::fs::remove_file(&self.places.key);
@@ -2702,6 +2725,7 @@ impl Shared {
         name: Option<String>,
         addrs: Vec<SocketAddr>,
         replace: bool,
+        discard_key: &mut bool,
     ) -> Result<Welcome, Refusal> {
         let no = |kind: &'static str, text: &str| Err(Refusal::new(kind, text));
         if self.mode() != Mode::Off {
@@ -2725,7 +2749,8 @@ impl Shared {
         }
         // (a computer that stood down as the home computer still holds that key: it never pairs with it)
         self.drop_home_key();
-        let key = self.key().map_err(|e| Refusal::new("key", e))?;
+        let (key, found) = self.key().map_err(|e| Refusal::new("key", e))?;
+        *discard_key = found == Found::Made;
         // (a computer that was paired before knows its home's relay: pairing again by code goes through that)
         let own = self.relay_for(Some(&cfg), cfg.home.as_ref()).0;
         let (peer, secret) = match input {
@@ -2777,7 +2802,9 @@ impl Shared {
             })?;
             let channel = out.channel;
             let binding = Binding { host: out.host.0, joiner: out.joiner.0, channel: &channel };
-            let r = pairing::join(&mut out.stream, &secret, &binding, &about).await.map_err(|e| match (&e, &old) {
+            let result = pairing::join(&mut out.stream, &secret, &binding, &about).await;
+            *discard_key &= result.as_ref().is_err_and(Self::pairing_declined);
+            let r = result.map_err(|e| match (&e, &old) {
                 (PairError::OtherHome, Some(old)) => other_home(old),
                 _ => Refusal::new(e.kind(), e.message()),
             });
@@ -3016,9 +3043,9 @@ impl Shared {
         let mut devices = 0;
         let mut updates = vec![];
         if let Some(h) = &rt.home {
-            devices = h.paired.list().len();
-            if h.paired.unread() {
-                problems.push("The list of paired devices can't be read, so every device is refused.".into());
+            match h.paired.read_list() {
+                Ok(list) => devices = list.len(),
+                Err(_) => problems.push(PAIRED_UNREAD.into()),
             }
             problems.extend(self.other_claim(&rt).map(|_| home::CLAIMED.to_string()));
             problems.extend(self.to_check().then(|| home::CHECK.to_string()));

@@ -204,6 +204,7 @@ pub struct ChatPage {
     agent_panel: Option<AgentPanel>,
     agent_request: u64,
     names: Option<(String, Vec<String>)>,
+    listing: bool,
     reading: bool,
     reading_older: bool,
     transcript_generation: u64,
@@ -291,6 +292,7 @@ impl ChatPage {
             agent_panel: None,
             agent_request: 0,
             names: None,
+            listing: false,
             reading: false,
             reading_older: false,
             transcript_generation: 0,
@@ -1253,7 +1255,8 @@ impl ChatPage {
     fn text_box(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<TextareaState> {
         let win = window.window_handle().window_id();
         if self.input.as_ref().is_none_or(|(w, _, _)| *w != win) {
-            let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8).submit_on_enter(true));
+            let input = cx
+                .new(|cx| TextareaState::new(window, cx).placeholder("Message").auto_grow(1, 8).submit_on_enter(true));
             self.hint = None;
             let sub = cx.subscribe(&input, |this, input, ev: &InputEvent, cx| match ev {
                 InputEvent::Change => {
@@ -1513,7 +1516,8 @@ impl ChatPage {
                     .when_some(*out, |d, o| {
                         let label = if *has_diff { "Copy diff" } else { "Copy output" };
                         let d = d.child(copy_part(t, n, "output", label, o));
-                        if *has_diff {
+                        // Search offsets are relative to the whole output, including its line breaks.
+                        if *has_diff && !self.finding.marks.contains_key(&(part + OUT)) {
                             let mut diff_box = div().min_w_0().flex().flex_col();
                             for dl in o.lines() {
                                 let col = if dl.starts_with("+ ") || dl.starts_with("+\t") {
@@ -1954,10 +1958,17 @@ impl ChatPage {
     fn list_names(&mut self, cx: &mut Context<Self>) {
         let Some(folder) = self.session(cx).filter(|_| self.here(cx)).map(|s| s.folder_addr.clone()) else { return };
         let (core, machine) = (self.core.clone(), self.machine.clone());
+        if self.listing {
+            return;
+        }
+        self.listing = true;
+        cx.notify();
         let path = folder.clone();
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(async move { core.files(&machine, &path, None) }).await;
             let _ = this.update(cx, |p, cx| {
+                p.listing = false;
+                cx.notify();
                 if !p.here(cx) || !p.session(cx).is_some_and(|s| s.folder_addr == folder) {
                     return;
                 }
@@ -1969,7 +1980,6 @@ impl ChatPage {
                     Ok(_) => p.error = Some("The helper can't read this folder.".into()),
                     Err(e) => p.error = Some(e.to_string()),
                 }
-                cx.notify();
             });
         })
         .detach();
@@ -2079,7 +2089,9 @@ impl ChatPage {
             && !self.typed.ends_with(char::is_whitespace);
         let choices = suggestions(&self.typed, names.map_or(&[][..], |(_, n)| n.as_slice()), self.whose(cx));
         if at_file {
-            let title = if names.is_none() {
+            let title = if self.listing {
+                "Listing files…"
+            } else if names.is_none() {
                 "List files"
             } else if choices.is_empty() {
                 "No match. Refresh files"
@@ -2539,6 +2551,17 @@ mod tests {
     }
 
     #[gpui::test]
+    fn file_listing_shows_progress_until_the_request_finishes(cx: &mut TestAppContext) {
+        let p = page(true, "idle", cx);
+        p.update(cx, |p, cx| {
+            p.list_names(cx);
+            assert!(p.listing);
+        });
+        cx.run_until_parked();
+        p.read_with(cx, |p, _| assert!(!p.listing));
+    }
+
+    #[gpui::test]
     fn a_hidden_page_has_no_timer(cx: &mut TestAppContext) {
         page(true, "idle", cx).update(cx, |p, _| {
             assert!(p._tick.is_some());
@@ -2689,7 +2712,7 @@ mod tests {
                     serde_json::json!([
                         {"k": "user", "text": "Look for the Needle, please", "o": 500},
                         {"k": "tool", "id": "t1", "verb": "Ran", "arg": "ls", "cmd": "ls", "o": 600},
-                        {"k": "result", "id": "t1", "out": "a\nneedle.txt", "o": 700},
+                        {"k": "result", "id": "t1", "out": "a\nneedle.txt", "add": 1, "o": 700},
                     ]),
                 ),
             );
@@ -2719,6 +2742,11 @@ mod tests {
             assert_eq!(p.finding.marks[&(PARTS + OUT)], [(2, 7, true)]);
             assert_eq!(p.finding.marks[&TEXT], [(13, 18, false)]);
             assert_eq!(p.typed, "", "nothing went into the box");
+        });
+        p.update(cx, |p, cx| {
+            p.finding.at.take();
+            let _ = p.message_row(2, &Theme::get(cx), cx);
+            assert_eq!(p.finding.at.take().map(|(_, at)| at), Some(2), "the diff marks the match");
         });
         // closed and opened again, the bar still knows which part of the chat is on the page
         bar.read_with(cx, |b, _| assert_eq!(b.found.shown_from, Some(500)));

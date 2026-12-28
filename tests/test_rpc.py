@@ -99,15 +99,20 @@ class StartIdTest(RpcBase):
     def test_codex_checks_it_too(self):
         ran = []
         self.assertEqual(self.ask()['error'], 'unknown job')
-        with self.assertRaisesRegex(self.sb.RpcError, 'called off'):
+        with mock.patch.object(self.sb, 'codex_exe', return_value='codex.exe'), \
+                self.assertRaisesRegex(self.sb.RpcError, 'called off'):
             self.sb.codex_launch({'account': 'x', 'cwd': str(self.root)}, NOW, lambda *a, **k: ran.append(a), 0, '0123456789ab')
         self.assertEqual(ran, [])
 
 
 class SafePathTest(RpcBase):
     def test_refuses_escapes(self):
-        os.symlink('/etc', self.root / 'link')
-        for bad in ['..', '../x', '/etc', 'C:\\Windows', 'C:/Windows', '~/x', 'proj/../../x', 'link', 'link/passwd', 'a\x00b', '', 'x' * 65]:
+        from tests.helpers import fixture_symlink
+        paths = []
+        with self.subTest(link='outside root'):
+            fixture_symlink(self.tmp, self.root / 'link', target_is_directory=True)
+            paths = ['link', 'link/passwd']
+        for bad in ['..', '../x', '/etc', 'C:\\Windows', 'C:/Windows', '~/x', 'proj/../../x', 'a\x00b', '', 'x' * 65] + paths:
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     self.sb.safe_path(self.root, bad)
@@ -305,13 +310,16 @@ class MkdirTest(RpcBase):
             self.assertFalse(self.sb.rpc({'verb': 'folders', 'parent': bad}, NOW, agents=[])['ok'], bad)
 
     def test_files_browses_inside_the_root_only(self):
+        from tests.helpers import fixture_symlink
         (self.root / 'proj' / 'src').mkdir(parents=True)
         (self.root / 'proj' / '.git').mkdir()
         (self.root / 'proj' / 'README.md').write_text('hello')
         (self.root / 'proj' / 'blob.bin').write_bytes(b'\x00\x01')
         (self.root / 'proj' / '.env').write_text('KEY=1')
         (self.root / 'proj' / 'server.pem').write_text('-----BEGIN')
-        (self.root / 'proj' / 'out.txt').symlink_to('/etc/hosts')
+        (self.tmp / 'outside.txt').touch()
+        with self.subTest(link='outside file'):
+            fixture_symlink(self.tmp / 'outside.txt', self.root / 'proj' / 'out.txt')
         r = self.sb.rpc({'verb': 'files', 'folder': 'proj'}, NOW, agents=[])
         self.assertEqual([d['name'] for d in r['dirs']], ['src'])
         self.assertEqual([(f['name'], f['open']) for f in r['files']], [('blob.bin', True), ('README.md', True), ('server.pem', False)])

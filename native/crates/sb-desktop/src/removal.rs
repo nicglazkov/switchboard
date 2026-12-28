@@ -12,6 +12,7 @@ use uninstall::{Layout, Plan, What};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Review {
     pub files: Plan,
+    pub inventory: crate::removal_inventory::Inventory,
     identity: (u64, u64),
     executable: (u64, u64),
 }
@@ -94,19 +95,10 @@ pub fn review() -> Result<Review, String> {
             "Open the installed copy of Switchboard to remove it."
         }
     })?;
-    let mut unknown = false;
-    for p in l.login_item.iter().chain(&l.shortcuts).chain(&l.data).chain(&l.caches).chain(&l.node) {
-        if p.try_exists().is_err() {
-            unknown = true;
-        }
-    }
-    if unknown {
-        return Err("I couldn’t check all the files. Nothing changed.".into());
-    }
     if fs::symlink_metadata(&l.app).map_or(true, |m| !verify_app_target(&m, cfg!(target_os = "macos"))) {
         return Err("Open the installed copy of Switchboard to remove it.".into());
     }
-    let plan = selected(&l, Path::exists);
+    let plan = selected(&l, |p| !matches!(p.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound));
     let changed = "The app changed. Open the installed copy again.";
     let executable = identity(&exe).map_err(|_| changed)?;
     #[cfg(target_os = "linux")]
@@ -116,14 +108,22 @@ pub fn review() -> Result<Review, String> {
             return Err(changed.into());
         }
     }
-    Ok(Review { files: plan, identity: identity(&l.app).map_err(|_| changed)?, executable })
+    let mut inventory = crate::removal_inventory::Inventory::local(&home);
+    inventory.desktop();
+    Ok(Review { inventory, files: plan, identity: identity(&l.app).map_err(|_| changed)?, executable })
+}
+
+fn same_removal(before: &Review, current: &Review) -> bool {
+    before.identity == current.identity
+        && before.executable == current.executable
+        && before.files.remove == current.files.remove
 }
 
 pub fn run(plan: Review) -> Result<(), String> {
     if cfg!(test) {
         return Err("Removal needs a test launcher.".into());
     }
-    if review()? != plan {
+    if !same_removal(&plan, &review()?) {
         return Err("The list changed. Review it again.".into());
     }
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("No home folder.")?);
@@ -232,7 +232,14 @@ fn only_the_reviewed_app_moves_even_with_matching_markers() {
     };
     let owner = dir.metadata().unwrap().uid();
     let id = identity(&app).unwrap();
-    let review = Review { files: selected(&layout, Path::exists), identity: id, executable: id };
+    let review =
+        Review { inventory: Default::default(), files: selected(&layout, Path::exists), identity: id, executable: id };
+    let mut updated = review.clone();
+    updated.inventory.lines.push("another log".into());
+    updated.files.keep.clear();
+    assert!(same_removal(&review, &updated));
+    updated.executable.1 ^= 1;
+    assert!(!same_removal(&review, &updated));
     assert!(same_volume(1, 2).is_err());
     let link = dir.join("redirect");
     std::os::unix::fs::symlink(&dir, &link).unwrap();

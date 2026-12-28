@@ -152,6 +152,42 @@ class AutoServer(unittest.TestCase):
             time.sleep(0.01)
         self.fail(f'job stuck: {self.app.jobs[jid]}')
 
+    def test_auto_losing_its_place_is_a_definite_refusal(self):
+        app = self.make()
+        plan = dict(req=dict(verb='start'), auto=dict(dispatch='d-test'))
+        with mock.patch.object(app, '_set'), mock.patch.object(app.feat.later, 'places', return_value=None):
+            with self.assertRaises(server.HttpError) as failure:
+                app.feat.auto.resolve_job('job', dict(plan=plan))
+        self.assertEqual(failure.exception.code, 502)
+        self.assertFalse(failure.exception.maybe_delivered)
+
+    def test_refresh_can_retry_if_thread_start_fails(self):
+        from unittest.mock import patch
+        auto = self.make().feat.auto
+        with patch.object(features.threading.Thread, 'start', side_effect=RuntimeError()), self.assertRaises(RuntimeError):
+            auto.refresh([dict(name='desk', online=True)], force=True)
+        self.assertNotIn('desk', auto.busy)
+
+    def test_replaced_capabilities_preserve_exclusions_at_same_timestamp(self):
+        auto = self.make().feat.auto
+        self.assertIn('desk', auto.enabled())
+        path = auto.cfg_file
+        st = path.stat()
+        replacement = path.with_suffix('.new')
+        replacement.write_text(json.dumps({'desk': False, 'tower': True}))
+        os.utime(replacement, ns=(st.st_atime_ns, st.st_mtime_ns))
+        replacement.replace(path)
+        self.assertEqual(auto.enabled(), {'tower': True})
+
+    def test_locked_capabilities_do_not_enable_a_computer(self):
+        from unittest.mock import patch
+        auto = self.make().feat.auto
+        auto._cfg = (None, {})
+        with patch.object(features.durable, 'shut', return_value=True):
+            self.assertFalse(auto.enabled())
+        self.assertTrue(auto.enabled()['desk'])
+        self.assertEqual(features.cap_setting({'off': [[], 'cuda']})['off'], ['cuda'])
+
     def test_unknown_sign_in_stays_a_choice_and_a_known_missing_one_does_not(self):
         auto = self.make().feat.auto
         self.assertTrue(auto._agent_ok({'accounts': [{'id': 'default'}]}))
@@ -168,6 +204,21 @@ class AutoServer(unittest.TestCase):
         pick = app.feat.auto.route('notes', rules_only=True, chrome=True, chrome_machine='desk')
         self.assertEqual(pick['machine'], 'tower')
         self.assertTrue(any(r['machine'] == 'desk' and 'off' in r['why'] for r in pick['alternatives']))
+
+    def test_auto_compares_only_statuses_for_the_requested_copy(self):
+        app = self.make()
+        projects = app.feat.projects
+        projects.seen = {m: {'folders': [{'folder': 'app', 'key': 'r:example', 'git': True}]} for m in ('desk', 'tower')}
+        projects._map = None
+        snap = {'machines': [dict(name=n, features=['workspace_snap']) for n, _, _ in Rules.C]}
+        folder = 'other'
+        def status(name, req, timeout):
+            return dict(ok=True, known=True, git=True, dirty=name == 'desk', commit='c', folder=folder)
+        auto = app.feat.auto
+        with mock.patch.object(auto, '_cands', return_value=(Rules.C, snap)), mock.patch.object(app, '_call', side_effect=status):
+            self.assertNotIn('local edits', auto.route('notes', 'app', rules_only=True)['why'])
+            folder = 'app'
+            self.assertIn('local edits', auto.route('notes', 'app', rules_only=True)['why'])
 
     def test_project_rule_constrains_auto_without_changing_the_account(self):
         app = self.make()
@@ -385,9 +436,9 @@ class CapsProbe(unittest.TestCase):
         self.sb = fresh_sb(self.tmp)
 
     def test_shape_and_speed_here(self):
-        t0 = time.time()
+        t0 = time.monotonic()
         c = self.sb.probe_caps(self.tmp)
-        self.assertLess(time.time() - t0, 4.0)
+        self.assertLess(time.monotonic() - t0, 4.0)
         for k in ('os', 'arch', 'cpu', 'cores', 'ram_gb', 'ram_free_gb', 'disk_free_gb', 'gpu', 'tools', 'repos'):
             self.assertIn(k, c)
         self.assertEqual(set(c['tools']), {'xcode', 'ios_sim', 'iphone', 'android_sdk', 'adb_devices', 'emulator', 'java', 'rust', 'node',

@@ -589,7 +589,21 @@ impl Kit {
     }
 
     pub(super) fn arriving(&self) -> bool {
-        self.file(ARRIVE_JOURNAL).exists()
+        self.file(ARRIVE_JOURNAL).try_exists().unwrap_or(true)
+    }
+
+    fn arrival(&self) -> Result<Option<ArriveJournal>, Refusal> {
+        // The file itself keeps this computer from starting as home, even when damaged.
+        match std::fs::read(self.file(ARRIVE_JOURNAL)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Ok(raw) => match serde_json::from_slice::<ArriveJournal>(&raw) {
+                Ok(j) if j.v == 1 && matches!(j.state.as_str(), "committing" | "keyed") => Ok(Some(j)),
+                _ => Err(Refusal::new("damaged", "Check the home takeover record and the helper version.")),
+            },
+            Err(e) => {
+                Err(Refusal::new("unreadable", format!("The record of taking over as home can't be read ({e}).")))
+            }
+        }
     }
 
     /// Whether this computer took over a moment ago, asked once.
@@ -1252,7 +1266,7 @@ impl own::Moves for Taker {
         Box::pin(async move {
             let s = self.shared.upgrade().ok_or_else(gone)?;
             let can = s.kit.can_host();
-            let st = if can { s.kit.mover.status(&s.kit.folders).await.unwrap_or_default() } else { Staged::default() };
+            let st = if can { s.kit.mover.status(&s.kit.folders).await.map_err(conflict)? } else { Staged::default() };
             let state = match st.staged.is_some() {
                 _ if s.has_taken_over(&self.home, "") => "committed",
                 true => "staged",
@@ -1395,7 +1409,7 @@ impl Shared {
     /// Whether this computer has the home's key as its own, or is on its way there: a move can't be undone here then.
     fn has_taken_over(&self, home: &DeviceId, move_id: &str) -> bool {
         let t = self.kit.taking();
-        self.kit.file(ARRIVE_JOURNAL).exists()
+        self.kit.arriving()
             || (t.state == "committed" && !move_id.is_empty() && t.move_id == move_id)
             || read_key(&self.places.key).is_some_and(|k| k.id() == *home)
     }
@@ -1426,7 +1440,7 @@ impl Shared {
         }
         let _one = self.kit.one.try_lock().map_err(|_| Refusal::new("busy", "This computer is busy with it."))?;
         let _files = self.kit.changing(TURN).await?;
-        if self.kit.file(ARRIVE_JOURNAL).exists() {
+        if self.kit.arriving() {
             return Err(Refusal::new("committed", "This computer has taken over already."));
         }
         let before = self.kit.taking();
@@ -1545,19 +1559,20 @@ impl Shared {
     /// Finishes taking over, if this computer was stopped half way through it. Called with `busy` and `changing` held.
     pub(super) async fn settle_locked(&self) -> Result<bool, Refusal> {
         let path = self.kit.file(ARRIVE_JOURNAL);
-        let Some(mut j) = load::<ArriveJournal>(&path) else { return Ok(false) };
+        let Some(mut j) = self.kit.arrival()? else { return Ok(false) };
         let config = &self.kit.folders.config;
         let arriving = self.kit.file(ARRIVING_KEY);
         if j.state == "committing" {
             let Some(key) = read_key(&arriving) else {
+                if arriving.try_exists().unwrap_or(true) {
+                    return Err(Refusal::new("unreadable", "The arriving home key can't be read. Try again later."));
+                }
                 // stopped before the key was on disk: nothing was changed, and the home computer still holds it
                 let _ = std::fs::remove_file(&path);
                 return Ok(false);
             };
             if key.id() != j.home {
-                scrub(config, ARRIVING_KEY);
-                let _ = std::fs::remove_file(&path);
-                return Ok(false);
+                return Err(Refusal::new("damaged", "The arriving key does not match the home takeover record."));
             }
             if self.kit.mover.status(&self.kit.folders).await?.staged.is_some() {
                 // the lists held here are shown to the home computer that comes in their place (`ask_witnesses`)
@@ -1624,13 +1639,18 @@ impl Shared {
         let store = Store::new(&self.places.roster_state).private().bak(Bak::Fresh);
         let mut c = store.load_json::<Counters>().0.unwrap_or_default();
         let held = RosterCache::load(&self.places.roster, j.home).stamp();
-        c.upgrade(&paired);
+        c.upgrade(&paired).map_err(|why| Refusal::new("unreadable", why))?;
         c.restore = c.claim().restore;
         if let Some(at) = j.restored {
             // what is taken from the others from now on (`adopt`): what happened to that home after the backup
             let Claim { restore, epoch, turn } = c.claim();
             let seen = held.unwrap_or(roster::Stamp { restore, epoch, turn, seq: c.seq, at: 0 });
-            let known = paired.list().iter().map(|d| (d.id, d.paired)).collect();
+            let known = paired
+                .read_list()
+                .map_err(|why| Refusal::new("unreadable", why))?
+                .iter()
+                .map(|d| (d.id, d.paired))
+                .collect();
             c.lines.retain(|l| l.seen.restore != seen.restore);
             c.lines.push(Lineage { seen, known });
             let over = c.lines.len().saturating_sub(LINES_MAX);
@@ -1762,7 +1782,7 @@ impl Shared {
         if theirs.same_home(&mine) {
             return Ok(()); // (a list this home signed itself)
         }
-        c.upgrade(&home.paired);
+        c.upgrade(&home.paired).map_err(|_| RosterError::NotSaved)?;
         // (a restore that is still to come was noted with a wrong clock: then nobody is added)
         let days = |t: u64| t.saturating_sub(3600)..t.saturating_add(roster::HONOURED);
         let recent = c.restored.is_some_and(|t| days(t).contains(&self.clock.now()));
@@ -1879,7 +1899,7 @@ impl Shared {
              takes what it says",
             theirs.body.seq
         ));
-        for d in home.paired.list() {
+        for d in home.paired.read_list().map_err(std::io::Error::other)? {
             if theirs.device(&d.id).is_some() {
                 continue;
             }
@@ -1933,7 +1953,7 @@ impl Shared {
                 ));
             }
         }
-        let now = home.paired.list();
+        let now = home.paired.read_list().map_err(std::io::Error::other)?;
         line.known.retain(|k| now.iter().any(|d| (d.id, d.paired) == *k));
         done
     }
@@ -2230,7 +2250,7 @@ impl Shared {
                 return Err(Refusal::new("save", "The list's numbers can't be read right now. Try again in a moment."));
             }
             let (mut c, mine, now) = (c.unwrap_or_default(), self.claim_now(&rt), self.clock.now());
-            c.upgrade(&home.paired);
+            c.upgrade(&home.paired).map_err(|why| Refusal::new("unreadable", why))?;
             // (no restore is later than either)
             let known = theirs.restore.max(mine.restore).map_or(0, |r| r.at.saturating_add(1));
             c.restore = Some(Restore { at: now.max(known), id: roster::random_id() });
@@ -3215,12 +3235,14 @@ impl Shared {
     /// What seals this home computer's backups, and the recovery code when this call made it.
     async fn sealer(&self) -> Result<(Sealer, Option<RecoveryCode>), Refusal> {
         let path = self.kit.file(BACKUP_KEY);
-        if let Some(f) = load::<BackupKeyFile>(&path)
-            && let Some(s) = Sealer::from_stored(&f.salt, &f.key)
-        {
+        let (stored, status) = Store::new(&path).private().load_json::<BackupKeyFile>();
+        if let Some(s) = stored.and_then(|f| Sealer::from_stored(&f.salt, &f.key)) {
             // (a code an earlier backup made and nobody was there to read)
             let code = self.kit.new_code.lock().unwrap_or_else(|e| e.into_inner()).clone();
             return Ok((s, code));
+        }
+        if status != sb_core::durable::Status::Absent {
+            return Err(Refusal::new("unreadable", "The backup key can't be read. Check backup.key and try again."));
         }
         let code = RecoveryCode::generate();
         let c = code.clone();
@@ -3408,7 +3430,7 @@ impl Shared {
         let above = [
             left.as_ref().map_or(0, |j| j.epoch.saturating_add(1)),
             note.as_ref().filter(|n| n.home == home.to_string()).map_or(0, |n| n.epoch.saturating_add(1)),
-            load::<ArriveJournal>(&self.kit.file(ARRIVE_JOURNAL)).filter(|a| a.home == home).map_or(0, |a| a.epoch),
+            self.kit.arrival()?.filter(|a| a.home == home).map_or(0, |a| a.epoch),
         ];
         let above = above.into_iter().max().unwrap_or(0);
         if self.kit.mover.status(&self.kit.folders).await?.held {
@@ -3537,7 +3559,7 @@ impl Shared {
             "claimed": rt.as_ref().and_then(|r| self.other_claim(r))
                 .map(|c| json!({"restored": c.restore.map(|r| r.at), "line": CLAIMED})),
             "move": journal.map(|j| json!({"state": j.state, "to": j.target.name, "started": j.started, "retire": j.retire})),
-            "arriving": self.kit.file(ARRIVE_JOURNAL).exists(),
+            "arriving": self.kit.arriving(),
             "check": (role == "home" && self.to_check()).then(|| json!({"line": CHECK})),
             "backup": {
                 "code_made": self.kit.file(BACKUP_KEY).exists(),

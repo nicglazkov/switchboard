@@ -527,6 +527,10 @@ impl Live {
 
     /// Leaves out the ships that have sailed off for good.
     fn forget(&mut self) {
+        // Traffic only removes ships between updates. Most frames have no departures.
+        if self.traffic.ids().count() == self.ships.len() {
+            return;
+        }
         let there: Vec<u32> = self.traffic.ids().collect();
         self.ships.retain(|q| there.contains(&q.id));
     }
@@ -978,6 +982,16 @@ mod tests {
         l.apply(&h, false);
         assert_eq!((l.isles.len(), l.ships.len()), (0, 0));
         assert!(rest(&mut l).is_some());
+    }
+
+    #[test]
+    fn replacing_one_ship_at_rest_forgets_only_the_departure() {
+        let mut l = Live::default();
+        l.apply(&harbor(&[("a", "studio", Doing::Idle), ("b", "studio", Doing::Idle)]), true);
+        l.apply(&harbor(&[("b", "studio", Doing::Idle), ("c", "studio", Doing::Idle)]), true);
+        assert_eq!(l.ships.iter().map(|s| s.chat.as_str()).collect::<Vec<_>>(), ["b", "c"]);
+        l.step(1. / 60.);
+        assert_eq!(l.afloat().len(), 2);
     }
 
     #[test]

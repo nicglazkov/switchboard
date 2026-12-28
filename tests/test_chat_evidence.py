@@ -48,6 +48,18 @@ class Evidence(ChangesBase):
         rows = self.op('checks')['checks']
         self.assertEqual(rows, ['whitespace · failed', 'tracked-clean · failed', 'staged-clean · not checked'])
 
+    def test_only_git_line_ending_notices_are_ignored(self):
+        git = mock.Mock(subs=False, cut=False)
+        warning = "warning: in the working copy of 'a.txt', LF will be replaced by CRLF the next time Git touches it"
+        with mock.patch.object(self.sb, '_change_open', return_value=(git, self.top, None)), \
+                mock.patch.object(self.sb, 'plain_json', return_value={str(self.top): ['whitespace']}):
+            full = warning.ljust(self.sb.GIT_STDERR_CAP, '\n')
+            for message, result in [(full, 'not checked'), (warning, 'failed'), (warning + '\nfatal: cannot read', 'not checked'),
+                                    ('error: a file will be replaced by another', 'not checked')]:
+                git.run.return_value = (2, b'', message)
+                rows = self.sb._folder_checks({}, self.top)['checks']
+                self.assertEqual(rows[0], 'whitespace · ' + result)
+
     def test_empty_review_and_ambiguous_answer(self):
         with mock.patch.object(self.sb, 'codex_find', return_value={'cwd': str(self.top)}):
             self.op('preview', summary='password=private', ok=False)
@@ -85,6 +97,37 @@ class Evidence(ChangesBase):
             self.run_review.assert_called_once()
             self.assertEqual(self.op('status')['reviews'][0]['state'], 'clean')
             self.assertEqual(self.op('status', sid=SID2)['reviews'], [])
+
+    def test_review_thread_reopens_and_checks_parent_before_start(self):
+        with mock.patch.object(self.sb, 'codex_find', return_value={'cwd': str(self.top)}):
+            first = self.op('preview', summary='Check the button')['ticket']
+            self.op('start', ticket=first, summary='Check the button')
+            follow = dict(ref=first, summary='Why?\npassword=hidden')
+            self.op('preview', ok=False, **follow)
+            self.sb._idea_worker(SID, first)
+            self.op('preview', account='other', ok=False, **follow)
+            self.op('preview', sid=SID2, ok=False, **follow)
+            draft = self.op('preview', **follow)
+            self.assertEqual(draft['preview']['parent'], first)
+            prompt = draft['preview']['prompt']
+            self.assertIn('Check the button', prompt)
+            self.assertIn('Checked the summary.', prompt)
+            self.assertNotIn('hidden', prompt)
+            second = draft['ticket']
+            self.op('start', ticket=second, summary=follow['summary'], ok=False)
+            for _ in range(2):
+                self.op('start', ticket=second, **follow)
+            self.sb._idea_worker(SID, second)
+            self.assertEqual(self.run_review.call_args.args[-1], prompt)
+            self.assertEqual(self.launch.call_count, 2)
+            saved = self.op('status')
+            self.assertTrue(saved['followups'])
+            rows = {r['ticket']: r for r in saved['reviews']}
+            self.assertEqual(rows[second]['parent'], first)
+            self.assertEqual(rows[second]['question'], 'Why?\n[removed]')
+            self.assertIn('Check the button', rows[first]['prompt'])
+            self.put('a.txt', 'edited')
+            self.op('preview', ok=False, **follow)
 
     def test_other_direction_failure_and_unavailable(self):
         with mock.patch.object(self.sb, 'codex_find', return_value={'cwd': str(self.top)}):
@@ -134,6 +177,14 @@ class Evidence(ChangesBase):
         for name in ['view.png', '.hidden.png', 'other.txt']:
             (self.top / name).write_bytes(control(2, True))
         (self.top / 'folder.png').mkdir()
+        # Windows directory listings have a zero link count even for an ordinary file.
+        entry = mock.Mock(path=str(self.top / 'view.png'))
+        entry.name = 'view.png'
+        entry.stat.return_value = mock.Mock(st_nlink=0, st_size=100)
+        with mock.patch.object(self.sb, '_change_open', return_value=(True, self.top, None)), \
+                mock.patch.object(self.sb.os, 'scandir') as listing:
+            listing.return_value.__enter__.return_value = [entry]
+            self.assertEqual(self.sb._idea_chat(dict(sid=SID, op='previews'), self.top)['previews'], ['view.png'])
         self.assertEqual(self.op('previews')['previews'], ['view.png'])
         self.assertNotIn('before', self.op('status'))
 

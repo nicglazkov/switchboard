@@ -52,7 +52,7 @@ class UpdateGuardTest(unittest.TestCase):
         bin_.mkdir(exist_ok=True)
         (bin_ / 'switchboard').write_text('#!/bin/sh\n')
         (bin_ / 'switchboard-hub').write_text('')
-        return mock.patch.multiple(serverctl, BIN=bin_, mode=mock.Mock(return_value='systemd'),
+        return mock.patch.multiple(serverctl, sys=mock.Mock(platform='linux', executable=sys.executable), BIN=bin_, mode=mock.Mock(return_value='systemd'),
                                    update_keys=mock.Mock(return_value=['K' * 43 + '=']),
                                    version=mock.Mock(return_value=version), detach=mock.Mock())
 

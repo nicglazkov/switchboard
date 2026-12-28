@@ -267,13 +267,36 @@ def _staging(config, state):
 def _note(config, state):
     try:
         d = json.loads(_staging(config, state)[2].read_text(encoding='utf-8'))
-        return d if isinstance(d, dict) and d.get('sha256') else None
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return None
+    except (OSError, ValueError, RecursionError):
+        raise Refused('unreadable', 'Could not read the home restore record. Check storage before continuing.')
+    if (not isinstance(d, dict) or not isinstance(d.get('sha256'), str) or len(d['sha256']) != 64
+            or any(c not in '0123456789abcdef' for c in d['sha256'])
+            or type(d.get('files')) is not int or d['files'] < 0
+            or not isinstance(d.get('tops'), dict)
+            or not all(isinstance(d['tops'].get(k), list) for k in ('c', 's'))
+            or any(type(d.get(k, False)) is not bool for k in ('swapping', 'cleared'))
+            or (d.get('cleared') and not d.get('swapping'))
+            or ('members' in d and (not isinstance(d['members'], list) or len(d['members']) != d.get('files')
+                                    or not all(isinstance(m, str) for m in d['members'])))):
+        raise Refused('damaged', 'The home restore record is damaged. Keep the backup and check storage.')
+    for names in (d['tops']['c'], d['tops']['s']):
+        if any(not isinstance(name, str) or '/' in name or '\x00' in name for name in names):
+            raise Refused('damaged', 'The home restore file list is damaged. Check the backup.')
+        for name in names:
+            _member_parts('state/' + name)
+    return d
 
 
 def discard(config, state):
     """Removes what is staged. Nothing a program reads is touched."""
+    if (_note(config, state) or {}).get('swapping'):
+        raise Refused('busy', 'Finish restoring the home computer before discarding or replacing this copy.')
+    return _clear_stage(config, state)
+
+
+def _clear_stage(config, state):
     for folder in (config, state):
         _remove(Path(folder) / STAGING, folder)
     return {'ok': True}
@@ -352,7 +375,7 @@ def stage(config, state, archive, expect=None):
                     if m.name in got:
                         raise damaged('it names a file twice')
                     key = 'c' if kind == 'config' or same else 's'
-                    dest = (c_dir if kind == 'config' else s_dir).joinpath(*parts)
+                    dest = (c_dir if key == 'c' else s_dir).joinpath(*parts)
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     h, n, src = hashlib.sha256(), 0, t.extractfile(m)
                     fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -364,8 +387,7 @@ def stage(config, state, archive, expect=None):
                         f.flush()
                         os.fsync(f.fileno())
                     got[m.name] = [n, h.hexdigest()]
-                    tops['c' if kind == 'config' else 's'].add(parts[0])
-                    del key
+                    tops[key].add(parts[0])
         except Refused:
             raise
         except (tarfile.TarError, EOFError, OSError, ValueError, UnicodeError, AttributeError) as e:
@@ -378,11 +400,12 @@ def stage(config, state, archive, expect=None):
             raise damaged('its list of files cannot be read')
         if want != got:
             raise damaged('a file in it is not what its list says')
-        _addresses(c_dir / 'server.json', config / 'server.json')
-        for d in (c_dir, s_dir):  # one folder can be both
-            _waits(d / 'jobs.json')
+        for suffix in ('', '.bak'):
+            _addresses(c_dir / ('server.json' + suffix), config / 'server.json')
+            for d in (c_dir, s_dir):
+                _waits(d / ('jobs.json' + suffix))
         done = {'sha256': digest, 'bytes': size, 'files': len(got), 'at': int(time.time()),
-                'tops': {k: sorted(v) for k, v in tops.items()}}
+                'tops': {k: sorted(v) for k, v in tops.items()}, 'members': list(got)}
         _put_json(note, done)
     except BaseException:
         try:
@@ -404,6 +427,7 @@ def _put_json(path, data, indent=None):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(name, path)
+        _on_disk(path.parent)
     finally:
         Path(name).unlink(missing_ok=True)
 
@@ -428,8 +452,10 @@ def _addresses(staged, here):
     the ones its own server.json names, or none (the server works them out at its next start)."""
     try:
         d = json.loads(staged.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
+    except (FileNotFoundError, RecursionError, ValueError):
         return
+    except OSError:
+        raise Refused('unread', 'Could not check the restored server addresses. Try again in a moment.')
     if not isinstance(d, dict):
         return
     for k in ADDRESSES:
@@ -454,8 +480,10 @@ def _waits(staged):
     try:
         d = json.loads(staged.read_text(encoding='utf-8'))
         waits = [j for j in d.values() if isinstance(j, dict) and 'wait_from' in j]
-    except (OSError, ValueError, AttributeError):
+    except (FileNotFoundError, RecursionError, ValueError, AttributeError):
         return
+    except OSError:
+        raise Refused('unread', 'Could not check waiting actions in the backup. Try again in a moment.')
     for j in waits:
         del j['wait_from']
     if waits:
@@ -508,8 +536,36 @@ def _move_staged(src, dst):
         os.replace(src, dst)
 
 
+def _check_disjoint(src, dst):
+    try:
+        dst.lstat()
+    except FileNotFoundError:
+        return
+    if src.is_symlink() or dst.is_symlink() or not (src.is_dir() and dst.is_dir()):
+        raise Refused('damaged', 'Two restored files would share a name. Restore to separate settings and state folders.')
+    for child in src.iterdir():
+        _check_disjoint(child, dst / child.name)
+
+
 def _swap_locked(config, state, n):
     c_dir, s_dir, note = _staging(config, state)
+    same = config.resolve() == state.resolve()
+    for key, staged, target in (('c', c_dir, config), ('s', s_dir, state)):
+        for name in n['tops'][key]:
+            if not (staged / name).exists() and not (n.get('cleared') and (target / name).exists()):
+                raise Refused('damaged', 'A folder or file is missing from the home restore. Check the backup.')
+    if same and 'members' not in n:
+        # Older versions staged the two trees separately even for a single destination.
+        for name in n['tops']['s']:
+            if (s_dir / name).exists():
+                _check_disjoint(s_dir / name, c_dir / name)
+                if n.get('cleared'):
+                    _check_disjoint(s_dir / name, state / name)
+    for member in n.get('members', ()):  # older records name only the top level
+        kind, parts = _member_parts(member)
+        staged, target = (c_dir, config) if kind == 'config' or same else (s_dir, state)
+        if not staged.joinpath(*parts).is_file() and not (n.get('cleared') and target.joinpath(*parts).is_file()):
+            raise Refused('damaged', 'A file is missing from the home restore. Check the backup before continuing.')
     if not n.get('swapping'):
         for folder in (config, state):
             _remove(folder / BEFORE, folder)
@@ -537,7 +593,7 @@ def _swap_locked(config, state, n):
         if lost:
             raise Refused('damaged', f'A file of the home computer is missing here ({lost[0]}).')
         _on_disk(folder)
-    discard(config, state)
+    _clear_stage(config, state)
     return {'ok': True, 'moved': moved, 'sha256': n['sha256']}
 
 

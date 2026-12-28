@@ -80,7 +80,12 @@ impl Render for Installer {
             Screen::Options => self.options(&t, cx),
             Screen::Working => self.working(&t, cx),
             Screen::Done => self.done(&t, cx),
-            Screen::Uninstall => self.uninstall(&t, cx),
+            Screen::Uninstall => div()
+                .id("uninstall-review")
+                .size_full()
+                .overflow_y_scroll()
+                .child(self.uninstall(&t, cx))
+                .into_any_element(),
             Screen::Error(e) => self.error(&t, &e),
         };
         let footer = self.footer(&t, cx);
@@ -1024,10 +1029,11 @@ impl Installer {
             .into_any_element()
     }
 
-    fn uninstall(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn uninstall(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let version = self.installed.as_ref().and_then(|(_, _, v)| v.clone());
         let place = self.installed.as_ref().map(|(d, _, _)| d.label.clone()).unwrap_or_default();
-        let plan = self.shown_plan().unwrap_or_default();
+        let preview_changed = self.preview_changed;
+        let plan = self.shown_plan();
         let list = |head: &str, ic: &str, color: Hsla, items: Vec<&'static str>| {
             card(t)
                 .flex_1()
@@ -1063,7 +1069,11 @@ impl Installer {
             ))
             .child(sub(
                 t,
-                format!("Remove {NAME} from {place}. Your chats and servers stay in place."),
+                if preview_changed {
+                    format!("The list changed. Check what will be removed from {place} before you uninstall.")
+                } else {
+                    format!("Remove {NAME} from {place}. Your chats and servers stay in place. If this is your home computer, move the server before disconnecting it so other devices stay connected.")
+                },
             ))
             .child(
                 div()
@@ -1073,6 +1083,9 @@ impl Installer {
                     .child(list("Will be removed", "x", t.bad, removed))
                     .child(list("Will be kept", "lock", t.warm, kept)),
             )
+            .children(plan.keep.iter().filter(|item| item.what == crate::uninstall::What::Other).map(|item| {
+                div().text_size(px(13.)).text_color(t.dim).child(format!("Keep {}", item.path.display()))
+            }))
             .child(
                 card(t).mt(px(12.)).overflow_hidden().child(
                     setting(
@@ -1086,6 +1099,7 @@ impl Installer {
                     )
                     .on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
                         v.remove_data = !v.remove_data;
+                        v.preview_changed = false;
                         cx.notify();
                     })),
                 ),

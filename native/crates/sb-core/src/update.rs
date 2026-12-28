@@ -603,16 +603,29 @@ pub fn healthy_drops_old(p: Option<&Pending>, running: Option<&str>) -> bool {
     p.is_some_and(|p| running == Some(p.to_build.as_str()))
 }
 
+// Denied access and other inconclusive probes must not trigger rollback.
+#[cfg(any(unix, windows, test))]
+fn may_be_running(error: Option<i32>, missing: i32) -> bool {
+    error != Some(missing)
+}
+
 /// Whether process `pid` is running now. A number the system gave to some other program since (after a restart,
 /// say) also counts, so this errs towards not rolling back.
 pub fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
     #[cfg(unix)]
     {
         unsafe extern "C" {
             fn kill(pid: i32, sig: i32) -> i32;
         }
-        // SAFETY: signal 0 sends nothing; it only asks whether the process is there and ours.
-        i32::try_from(pid).is_ok_and(|p| p > 0 && unsafe { kill(p, 0) } == 0)
+        const ESRCH: i32 = 3;
+        i32::try_from(pid).is_ok_and(|p| {
+            // SAFETY: signal 0 sends nothing and the PID is positive.
+            p > 0
+                && (unsafe { kill(p, 0) } == 0 || may_be_running(std::io::Error::last_os_error().raw_os_error(), ESRCH))
+        })
     }
     #[cfg(windows)]
     {
@@ -623,14 +636,15 @@ pub fn pid_alive(pid: u32) -> bool {
             fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
         }
         const SYNCHRONIZE: u32 = 0x0010_0000;
-        const WAIT_TIMEOUT: u32 = 0x102;
+        const ERROR_INVALID_PARAMETER: i32 = 87;
+        const WAIT_OBJECT_0: u32 = 0;
         // SAFETY: the handle is checked, used for one wait of no time, and closed.
         unsafe {
             let h = OpenProcess(SYNCHRONIZE, 0, pid);
             if h.is_null() {
-                return false;
+                return may_be_running(std::io::Error::last_os_error().raw_os_error(), ERROR_INVALID_PARAMETER);
             }
-            let running = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+            let running = WaitForSingleObject(h, 0) != WAIT_OBJECT_0;
             CloseHandle(h);
             running
         }
@@ -682,7 +696,8 @@ pub fn save_state(path: &Path, s: &UpdState) -> std::io::Result<()> {
             _ => Ok(()),
         };
     }
-    crate::cache::write_atomic(path, &serde_json::to_vec_pretty(s).unwrap_or_default())
+    let bytes = serde_json::to_vec_pretty(s).map_err(std::io::Error::other)?;
+    crate::cache::write_atomic(path, &bytes)
 }
 
 // ---- The swap. Only the app itself, a copy of the old one beside it and update.json are touched: never the
@@ -835,7 +850,9 @@ pub fn swap_in(kind: Kind, new: &Path, target: &Path, state: &Path, o: &Offer, f
     let mut st = load_state(state);
     st.pending = Some(p.clone());
     if let Err(e) = save_state(state, &st) {
-        let _ = put_back(kind, &p);
+        if let Err(why) = put_back(kind, &p) {
+            return Err(format!("Couldn't save the update record. {e} {why}"));
+        }
         return Err(format!("Couldn't save the update record. The update was reversed. {e}"));
     }
     Ok(())
@@ -897,23 +914,24 @@ fn at_launch_as(
 ) -> Option<PathBuf> {
     let mut st = load_state(state);
     let p = st.pending.clone()?;
-    match on_launch(Some(&p), running, p.old.exists(), p.trial_pid.is_some_and(alive)) {
+    let running = running?;
+    let old_exists = p.old.try_exists().ok()?;
+    match on_launch(Some(&p), Some(running), old_exists, p.trial_pid.is_some_and(alive)) {
         Launch::Nothing => {}
         Launch::Trial => st.pending = Some(Pending { starts: p.starts + 1, trial_pid: Some(me), ..p }),
         Launch::Second => return None,
         Launch::RollBack => {
-            st.pending = None;
-            match put_back(kind, &p) {
-                Ok(()) => {
-                    log::warn!("update: {} did not start cleanly, so {} is back", p.to_version, p.from_version);
-                    st.bad_build = Some(p.to_build.clone());
-                    st.bad_version = Some(p.to_version.clone()).filter(|v| !v.is_empty());
-                    st.bad_told = false;
-                    let _ = save_state(state, &st);
-                    return Some(p.target);
-                }
-                Err(e) => log::error!("update: {e}"),
+            if let Err(e) = put_back(kind, &p) {
+                log::error!("update: {e}");
+                return None;
             }
+            st.pending = None;
+            log::warn!("update: {} did not start cleanly, so {} is back", p.to_version, p.from_version);
+            st.bad_build = Some(p.to_build.clone());
+            st.bad_version = Some(p.to_version.clone()).filter(|v| !v.is_empty());
+            st.bad_told = false;
+            let _ = save_state(state, &st);
+            return Some(p.target);
         }
         Launch::Forget => st.pending = None,
         Launch::DropOld => {
@@ -1209,6 +1227,15 @@ mod tests {
         let down = ApiApp { error: Some("GitHub didn't answer (timed out).".into()), ..Default::default() };
         let e = offer(&down, &k.verifying_key(), "mac", "20261012090000", None).unwrap_err();
         assert_eq!(e.to_string(), "GitHub didn't answer (timed out).");
+    }
+
+    #[test]
+    fn an_unreadable_trial_process_does_not_trigger_rollback() {
+        assert!(may_be_running(Some(5), 87));
+        assert!(may_be_running(Some(1), 3));
+        assert!(may_be_running(None, 3));
+        assert!(!may_be_running(Some(87), 87));
+        assert!(!may_be_running(Some(3), 3));
     }
 
     #[test]
@@ -1560,11 +1587,26 @@ mod tests {
         assert_eq!(at_launch_as(kind, &state, to, 500, &|_| false), None);
         let noted = load_state(&state);
         assert_eq!(noted.pending.as_ref().map(|p| (p.starts, p.trial_pid)), Some((1, Some(500))));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let mut invalid = noted.clone();
+            invalid.pending.as_mut().unwrap().target = root.join(std::ffi::OsStr::from_bytes(b"app-\xff"));
+            assert!(save_state(&state, &invalid).is_err());
+            assert_eq!(load_state(&state), noted);
+        }
         assert_eq!(at_launch_as(kind, &state, to, 501, &|pid| pid == 500), None);
+        assert_eq!(at_launch_as(kind, &state, None, 501, &|_| false), None);
         assert_eq!(load_state(&state), noted, "nothing is touched");
         assert_eq!(says(kind, &target), "new");
         assert!(old_path(kind, &target).exists(), "the old build is still kept until one reports healthy");
         // 500 died without reporting healthy: the next start puts the old build back.
+        std::fs::remove_file(&target).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        assert_eq!(at_launch_as(kind, &state, to, 502, &|_| false), None);
+        assert_eq!(load_state(&state), noted, "a failed restore can be retried");
+        std::fs::remove_dir(&target).unwrap();
+        app_at(kind, &target, "new");
         assert_eq!(at_launch_as(kind, &state, to, 502, &|_| false), Some(target.clone()));
         assert_eq!(says(kind, &target), "old");
         assert_eq!(load_state(&state).bad_build.as_deref(), to);
@@ -1660,6 +1702,25 @@ mod tests {
             assert!(root.read_dir().unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".prev")));
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_reversal_never_claims_the_old_build_is_back() {
+        let root = tmp("swap-no-restore");
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("Switchboard.exe");
+        let new = root.join("Switchboard.new");
+        // The old entry can be renamed but its backing file is gone when restoration checks it.
+        std::os::unix::fs::symlink(root.join("gone"), &target).unwrap();
+        app_at(Kind::Exe, &new, "new");
+        std::fs::write(root.join("conf"), "").unwrap();
+        let offer = offer_for(b"x", String::new());
+        let err = swap_in(Kind::Exe, &new, &target, &root.join("conf/update.json"), &offer, "1").unwrap_err();
+        assert_eq!(says(Kind::Exe, &target), "new");
+        assert!(err.contains("previous version is missing"), "{err}");
+        assert!(!err.contains("was reversed"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

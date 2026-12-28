@@ -1,5 +1,5 @@
 """Talks to the machines: one forced-command SSH call per request, JSON in and out."""
-import hashlib, json, os, re, subprocess, threading, time, traceback
+import hashlib, json, os, re, subprocess, sys, threading, time, traceback
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time as dtime, timedelta, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -300,7 +300,7 @@ CACHES = ('warm', 'cold', 'unknown')
 
 
 def _num(x):
-    return float(x) if isinstance(x, (int, float)) and not isinstance(x, bool) and x > 0 else None
+    return float(x) if _isnum(x) and x > 0 else None
 
 
 ROW_TIMES = ('mtime', 'active', 'last', 'last_ts', 'child_ts', 'started', 'archived', 'turn_started')
@@ -597,6 +597,8 @@ class Fleet:
         self.history = None  # a WeekHistory, attached by the server: the week's samples for the iPhone widgets
         self._histories = {}  # another Claude Code account's WeekHistory, made beside the default one (history_for)
         self.node_links = {}  # linked machine -> when the hub says its current link came up (nodes.sync)
+        self.last_sync = 0  # serial of the latest processed hub request, including failures
+        self.node_offline = {}  # machine -> expiry of the hub's explicit offline report
         self.links_at = float('-inf')  # when the hub last said who is linked
         self.unlinked = set()  # linked machines the hub no longer lists (nodes.sync): not asked until it does again
         self._account_busy = threading.Lock()  # one Refresh of the account's usage report at a time
@@ -985,7 +987,7 @@ class Fleet:
         if status in (durable.RECOVERED, durable.BROKEN) and not self.spend:
             log('spend.json could not be read: ' + ('its last good copy is in use' if d is not None else 'the computers are asked again'))
         got = {n: clean_spend(r) for n, r in (d or {}).items() if n in self.machines}
-        self.spend = {n: r for n, r in got.items() if r and 'total' in r}
+        self.spend = {n: r for n, r in got.items() if r and 'total' in r and 'since' in r}
 
     def _spend_ask(self, name):
         """The week's start on this machine's clock when it is its turn to say what its chats used, else None: every
@@ -1019,7 +1021,7 @@ class Fleet:
             old = self.spend.get(name)
             self.spend[name] = new
             same = old and {k: v for k, v in old.items() if k != 'at'} == {k: v for k, v in new.items() if k != 'at'}
-            keep = not same and self.spend_mem is not None
+            keep = self.spend_mem is not None and (not same or self.spend_mem.dirty)
         if keep:
             # Machines answer side by side. Each writer takes its copy only once it is its turn, or an older copy
             # written last would drop the machine that answered in between.
@@ -1175,7 +1177,7 @@ class Fleet:
             had = (self.state.get(name) or {}).get('boot')
         return had if isinstance(had, (int, float)) and abs(had - boot) < 120 else boot
 
-    def store(self, name, upd, poll_row=None):
+    def store(self, name, upd, poll_row=None, *, link_down=False):
         """Keep what a machine said; tell the server when it differs from last time (not just its timestamps)."""
         said = {k: v for k, v in upd.items() if k not in ('updated', 'asked', 'as_of', 'skew')}
         with self.lock:
@@ -1209,6 +1211,8 @@ class Fleet:
                         for aid, value in after.items()}
             if 'online' in upd and upd['online'] != old.get('online'):
                 self.account_epochs[name] = self.account_epochs.get(name, 0) + 1
+            if link_down:  # retire polls started on the previous link, even before its first reply
+                self.state[name] = dict(old)
             self.state[name].update(upd)
             for row in (self.state[name].get('sessions') or []) + (self.state[name].get('replaced') or []):
                 self._overlay(name, row, self.clock())  # a list that shows the stop ends its hold, also when nobody looks
@@ -1842,7 +1846,7 @@ def _cold(sessions):
 
 
 def _isnum(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and abs(v) != float('inf')
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and abs(v) <= sys.float_info.max
 
 
 def clean_accounts(rows):
@@ -2168,6 +2172,8 @@ def sane_limits(lim, now):
     out = dict(lim)
     for pct, reset, span in (('five_hour', 'five_hour_reset', FIVE_HOURS), ('seven_day', 'seven_day_reset', WEEK)):
         v, r = lim.get(pct), lim.get(reset)
+        if r is not None and not _isnum(r):
+            out[reset] = None
         if v is None:
             continue
         if not _isnum(v) or not 0 <= v <= PCT_MOST or (_isnum(r) and r > now + span + RESET_SLACK):
@@ -2515,8 +2521,12 @@ class WeekHistory:
     def _week(d):
         """(reset, samples) from the file's JSON, or None when it holds something else."""
         try:
-            return float(d['reset']), sorted([float(t), float(p)] for t, p in d['samples'])
-        except (ValueError, TypeError, KeyError):
+            reset = float(d['reset'])
+            samples = sorted([float(t), float(p)] for t, p in d['samples'])
+            if _isnum(reset) and all(_isnum(t) and _isnum(p) for t, p in samples):
+                return reset, samples
+            return None
+        except (ValueError, TypeError, KeyError, OverflowError):
             return None
 
     def record(self, pct, reset, now, said=None):

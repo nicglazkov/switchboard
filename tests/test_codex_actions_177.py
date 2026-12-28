@@ -76,7 +76,7 @@ class CodexActions177Tests(unittest.TestCase):
 
         with mock.patch.object(sb, 'codex_files', return_value={SID1: {'path': self.tp, 'home': str(self.tmp), 'size': self.tp.stat().st_size}}), \
              mock.patch.object(sb, 'any_account', return_value={'id': 'codex-work', 'agent': 'codex'}), \
-             mock.patch.object(sb, 'codex_exe', return_value='/usr/bin/codex'), \
+             mock.patch.object(sb, 'codex_exe', return_value='codex.exe'), \
              mock.patch.object(sb, 'codex_tmux', return_value='/usr/bin/tmux'), \
              mock.patch.object(sb, 'codex_launch', side_effect=fake_launch), \
              mock.patch.object(sb, 'codex_stop_run', side_effect=lambda run, _r: stopped.append(run) or True), \
@@ -128,7 +128,7 @@ class CodexActions177Tests(unittest.TestCase):
         with mock.patch.object(sb, 'codex_find', return_value=self.rec), \
              mock.patch.object(sb, 'codex_files', return_value={SID1: {'path': self.tp, 'home': str(self.tmp), 'size': self.tp.stat().st_size}}), \
              mock.patch.object(sb, 'any_account', return_value={'id': 'codex-work', 'agent': 'codex'}), \
-             mock.patch.object(sb, 'codex_exe', return_value='/usr/bin/codex'), \
+             mock.patch.object(sb, 'codex_exe', return_value='codex.exe'), \
              mock.patch.object(sb, 'codex_tmux', return_value='/usr/bin/tmux'), \
              mock.patch.object(sb, 'codex_launch', side_effect=lambda rec, *_a, **_kw: launched.append(rec) or {'ok': True, 'job': 'abcdef012345'}):
             piece = sb.thread_piece(SID1)
@@ -166,7 +166,7 @@ class CodexActions177Tests(unittest.TestCase):
 
         # Running chat must check sign-in BEFORE calling codex_stop_run
         with mock.patch.object(sb, 'any_account', return_value={'id': 'codex-work', 'agent': 'codex'}), \
-             mock.patch.object(sb, 'codex_exe', return_value='/usr/bin/codex'), \
+             mock.patch.object(sb, 'codex_exe', return_value='codex.exe'), \
              mock.patch.object(sb, 'codex_tmux', return_value='/usr/bin/tmux'), \
              mock.patch.object(sb, 'need_signed_in', side_effect=sb.RpcError('signed out')), \
              mock.patch.object(sb, 'codex_stop_run', side_effect=lambda run, _r: stopped.append(run) or True):

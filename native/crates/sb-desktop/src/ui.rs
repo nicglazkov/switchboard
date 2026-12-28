@@ -843,14 +843,17 @@ pub fn install_guide() -> String {
 /// A text link in the accent color ("Install guide", "Open Settings").
 pub fn link(t: &Theme, id: impl Into<gpui::ElementId>, text: impl Into<SharedString>) -> gpui::Stateful<Div> {
     let (hover, press) = (t.hover, t.press);
+    let text: SharedString = text.into();
     focusable(div().id(id.into()), t)
+        .role(gpui::Role::Link)
+        .aria_label(text.to_string())
         .flex_none()
         .rounded(px(R_MIN))
         .cursor_pointer()
         .text_color(t.accent)
         .hover(move |s| s.bg(hover))
         .active(move |s| s.bg(press))
-        .child(text.into())
+        .child(text)
 }
 
 /// One settings row, the same in every window: a label (and a note under it) on the left, its control on the

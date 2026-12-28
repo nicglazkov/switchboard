@@ -6,6 +6,7 @@
 //! terminal. The parsers and the decisions are plain functions with tests; only the `detect_*` and `find_*`
 //! functions look at the machine.
 
+pub mod rollback;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -113,7 +114,7 @@ pub fn mac_power(pmset: &str, model: &str) -> Power {
     if model.to_ascii_lowercase().contains(LAPTOP_MODEL) {
         return Power::Laptop(format!("It is a {}.", model.trim()));
     }
-    if pmset.trim().is_empty() && model.trim().is_empty() { Power::Unknown } else { Power::Desktop }
+    if pmset.trim().is_empty() { Power::Unknown } else { Power::Desktop }
 }
 
 /// One entry of /sys/class/power_supply: its folder name, `type` and `scope`.
@@ -1107,6 +1108,7 @@ mod tests {
         assert_eq!(mac_power(UPS, "Macmini9,1"), Power::Desktop, "a UPS is not a built-in battery");
         assert!(matches!(mac_power(MINI, "MacBookPro18,3"), Power::Laptop(ref w) if w.contains("MacBookPro18,3")));
         assert_eq!(mac_power("", ""), Power::Unknown);
+        assert_eq!(mac_power("", "Mac14,2"), Power::Unknown);
     }
 
     #[test]

@@ -158,8 +158,15 @@ class TempRootTest(unittest.TestCase):
         env['TMPDIR'] = env['TEMP'] = env['TMP'] = parent = tempfile.mkdtemp()
         code = ('import os, sys; sys.path.insert(0, sys.argv[1]); import temproot; r = os.environ[temproot.KEY]; '
                 'print(r); print(open(os.path.join(r, temproot.OWNER)).read() == str(os.getpid()))')
-        out = subprocess.run([sys.executable, '-c', code, str(Path(__file__).resolve().parent)], env=env, capture_output=True,
-                             text=True, timeout=60).stdout.split()
+        child = subprocess.run([sys.executable, '-c', code, str(Path(__file__).resolve().parent)], env=env,
+                               capture_output=True, text=True, timeout=60)
+        missing_owner = temproot.OWNER in child.stderr and 'FileNotFoundError:' in child.stderr
+        denied = 'PermissionError:' in child.stderr and (temproot.OWNER in child.stderr or 'in mkdtemp' in child.stderr)
+        if child.returncode and (missing_owner or denied):
+            from tests.helpers import require_child_temp
+            require_child_temp(env, owner=True)
+        self.assertEqual(child.returncode, 0, child.stderr)
+        out = child.stdout.splitlines()
         self.assertEqual(out[1], 'True')
         self.assertEqual(os.path.dirname(out[0]), os.path.realpath(parent))
         self.assertFalse(os.path.exists(out[0]), 'removed when the run ended')

@@ -269,6 +269,43 @@ class CleanupTest(unittest.TestCase):
         self.assertEqual(len(r.decisions()), 2)
         self.assertIsNone(features.hub_open_known('http://127.0.0.1:9/internal/open', timeout=0.5))
 
+    def test_first_chat_list_does_not_wait_for_a_hub(self):
+        app = self.make()
+        self.m.sessions['desk'] = [bg(1, 'idle', 99)]
+        app.fleet.poll()
+        later, asked = [], []
+        r = app.feat.reaper = features.Reaper(app, self.cfg / 'reaper.json',
+                                               opened=lambda: asked.append(1), has_hub=lambda: True)
+        r.spawn = later.append
+        for _ in range(2):
+            card = app.sessions()['cleanup']
+            self.assertEqual((card['items'], card['note']), ([], features.OPEN_UNKNOWN))
+        self.assertEqual((asked, len(later)), ([], 1))
+        later.pop()()
+        self.assertEqual(asked, [1])
+        self.assertFalse(r.open_known(listing=True))
+
+    def test_a_hub_reply_during_cleanup_cannot_make_an_old_empty_list_count(self):
+        app = self.make()
+        self.m.sessions['desk'] = [bg(1, 'idle', 99), bg(2, 'idle', 99)]
+        app.fleet.poll()
+        r = app.feat.reaper = features.Reaper(app, self.cfg / 'reaper.json',
+                                               opened=lambda: hub({('desk', sid(1)[:8])}), has_hub=lambda: True)
+        r.mono = lambda: NOW
+        r._heard(NOW - features.OPEN_SETTLE, hub())
+        later = []
+        r.spawn = later.append
+        read = r.open_now
+
+        def reply_before_return(listing=False):
+            old = read(listing)
+            if later:
+                later.pop()()
+            return old
+
+        r.open_now = reply_before_return
+        self.assertEqual([d['sid'] for d in app.sessions()['cleanup']['items']], [sid(2)])
+
     def test_a_chat_list_does_not_wait_again_for_a_hub_that_did_not_answer(self):
         # On Windows a port nobody listens on takes 1.5 s to say so, and a hub that hangs does everywhere.
         app = self.make()
@@ -576,6 +613,22 @@ class AutoStopTest(unittest.TestCase):
             self.assertEqual(self.look(app, 20), [], up)
             self.assertEqual(self.look(app, 45), [sid(1)], 'and then it does')
             self.m.calls.clear()
+
+    def test_an_uncertain_recheck_on_the_same_clock_tick_prevents_an_automatic_stop(self):
+        for answer in (None, hub(up=1)):
+            with self.subTest(answer=answer):
+                app = self.auto()
+                self.m.sessions['desk'] = [cold(1, 99)]
+                r, asked = app.feat.reaper, []
+                r.mono, r.has_hub = lambda: NOW, lambda: True
+
+                def reply():
+                    asked.append(1)
+                    return hub() if len(asked) == 1 else answer
+
+                r.opened = reply
+                self.assertEqual(self.look(app), [])
+                self.assertEqual(len(asked), 2)
 
     def test_off_or_an_older_helper_or_a_silent_hub_stops_nothing(self):
         for kw in ({'prefs': {'auto_stop_h': 0}}, {'features': ('busy',)}, {'cfg': {'enabled': False}}):

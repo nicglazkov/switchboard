@@ -29,6 +29,9 @@ def _git(cwd, *args, env=None):
         e.update(env)
     r = subprocess.run(['git', *args], cwd=str(cwd), env=e, capture_output=True, text=True)
     if r.returncode != 0:
+        if args[0] in ('push', 'clone'):
+            from tests.helpers import check_shell_denial
+            check_shell_denial(r, 'the Git shell')
         raise RuntimeError(f'git {args} failed ({r.returncode}): {r.stderr}')
     return r.stdout
 
@@ -113,13 +116,34 @@ class WorkspaceSnapshotTests(unittest.TestCase):
     def _rpc(self, verb, **req):
         return sb.rpc({'verb': verb, **req}, 0)
 
-    @unittest.skipIf(os.name == 'nt', 'requires directory symlinks')
+    def test_windows_edit_keeps_the_index_executable_bit(self):
+        path = self.tmp / 'run.cmd'
+        path.write_bytes(b'edited')
+        git = sb._Git.__new__(sb._Git)
+        git.own, git.env, git.cut = self.tmp, {}, False
+        git.run = mock.Mock()
+        with mock.patch.object(sb, 'IS_WIN', True):
+            for mode, length, disk_mode in [('100755', 40, 0o644), ('100644', 64, 0o755)]:
+                git.run.return_value = (0, mode.encode() + b' ' + b'a' * length + b' 0\trun.cmd\0', '')
+                git._index(keep_modes=True)
+                with mock.patch.object(sb.os, 'lstat', return_value=SimpleNamespace(
+                        st_mode=stat.S_IFREG | disk_mode, st_size=6)):
+                    result = sb._ws_file_mode_and_bytes(self.tmp, path.name, 100, git)
+                self.assertEqual(result, (mode, b'edited', False, None))
+            for meta in (b'', b'100755 bad 0', b'100755 ' + b'a' * 40 + b' 1', b'120000 ' + b'a' * 40 + b' 0'):
+                git.run.return_value = (0, meta + b'\trun.cmd\0', '')
+                git._index(keep_modes=True)
+                with self.assertRaises(sb.RpcError):
+                    sb._ws_file_mode_and_bytes(self.tmp, path.name, 100, git)
+            self.assertEqual(sb._ws_file_mode_and_bytes(self.tmp, path.name, 100)[1], b'edited')
+
     def test_drop_leaves_replaced_folder_alone(self):
+        from tests.helpers import fixture_symlink
         root = sb._snap_root()
         root.mkdir(parents=True, exist_ok=True)
         target = self.claude_dir / 'keep'
         target.mkdir()
-        (root / 's-123456789abc').symlink_to(target, target_is_directory=True)
+        fixture_symlink(target, root / 's-123456789abc', target_is_directory=True)
         self.assertFalse(self._rpc('ws_drop', snap_id='s-123456789abc')['ok'])
         self.assertTrue(target.is_dir())
 
@@ -185,6 +209,7 @@ class WorkspaceSnapshotTests(unittest.TestCase):
         self.assertEqual(res['need'], 'replan')
 
     def test_full_roundtrip_preserves_source_and_dest_and_incremental_bundle(self):
+        from tests.helpers import fixture_symlink
         src, dst, _ = self._make_pair('roundtrip')
 
         # Add a local unpushed commit on src
@@ -216,7 +241,10 @@ class WorkspaceSnapshotTests(unittest.TestCase):
         script = src / 'run.sh'
         script.write_text('#!/bin/sh\necho hi\n', encoding='utf-8')
         os.chmod(script, 0o755)
-        os.symlink('README.md', src / 'readme_link.md')
+        linked = False
+        with self.subTest(link='README.md'):
+            fixture_symlink('README.md', src / 'readme_link.md')
+            linked = True
 
         # Dirty destination checkout with unrelated user work that must stay untouched
         (dst / 'keep.txt').write_text('studio local edits\n', encoding='utf-8')
@@ -267,9 +295,11 @@ class WorkspaceSnapshotTests(unittest.TestCase):
         self.assertEqual((wt / 'keep.txt').read_text(encoding='utf-8'), 'unstaged edit\n')
         self.assertEqual((wt / 'notes.md').read_text(encoding='utf-8'), 'brand new file\n')
         self.assertEqual((wt / 'crlf.txt').read_bytes(), b'a\r\nb\r\nc\r\n')
-        self.assertTrue(os.lstat(wt / 'run.sh').st_mode & 0o111)
-        self.assertTrue(os.path.islink(wt / 'readme_link.md'))
-        self.assertEqual(os.readlink(wt / 'readme_link.md'), 'README.md')
+        if os.name != 'nt':  # Windows has no executable mode bit
+            self.assertTrue(os.lstat(wt / 'run.sh').st_mode & 0o111)
+        if linked:
+            self.assertTrue(os.path.islink(wt / 'readme_link.md'))
+            self.assertEqual(os.readlink(wt / 'readme_link.md'), 'README.md')
 
         st_lines = _git(wt, 'status', '--porcelain').splitlines()
         self.assertIn('M  README.md', st_lines)
@@ -467,22 +497,30 @@ class WorkspaceSnapshotTests(unittest.TestCase):
         self.assertIn('partial clone', r['error'].lower())
 
     def test_refuses_outside_symlink_and_windows_and_case_paths(self):
+        from tests.helpers import fixture_symlink
         src, _, _ = self._make_pair('paths')
         outside = self.tmp / 'outside.txt'
         outside.write_text('secret outside\n', encoding='utf-8')
-        os.symlink(str(outside), src / 'escape_link')
+        fixture_symlink(str(outside), src / 'escape_link')
         r = self._rpc('ws_snapshot', folder='paths-src')
         self.assertFalse(r['ok'])
         self.assertIn('outside the project', r['error'].lower())
         (src / 'escape_link').unlink()
 
-        # Windows reserved name when targeting Windows
-        (src / 'CON.txt').write_text('hi\n', encoding='utf-8')
-        r = self._rpc('ws_snapshot', folder='paths-src', target_os='windows')
+    def test_snapshot_rejects_a_reserved_windows_name(self):
+        src, _, _ = self._make_pair('paths')
+        if os.name == 'nt':
+            # Supply the name at the Git listing boundary without opening a Windows device.
+            with mock.patch.object(sb, '_git_new', return_value=['CON.txt']):
+                r = self._rpc('ws_snapshot', folder='paths-src', target_os='windows')
+        else:
+            (src / 'CON.txt').write_text('hi\n', encoding='utf-8')
+            r = self._rpc('ws_snapshot', folder='paths-src', target_os='windows')
         self.assertFalse(r['ok'])
         self.assertIn('reserved windows name', r['error'].lower())
-        (src / 'CON.txt').unlink()
 
+    def test_windows_reserved_names_and_case_collisions(self):
+        self.assertIn('reserved Windows name', sb._ws_path_issues(['CON.txt'], target_os='windows'))
         # Case-only collision check
         issue = sb._ws_path_issues(['Foo.txt', 'foo.txt'], target_os='macos')
         self.assertIsNotNone(issue)
@@ -651,6 +689,7 @@ class WorkspaceSnapshotTests(unittest.TestCase):
         self.assertFalse(marker.exists(), 'repo filter command must never execute')
 
     def test_staged_secret_deleted_or_edited_and_secret_symlink_never_leak(self):
+        from tests.helpers import fixture_symlink
         src, dst, _ = self._make_pair('sec-edge')
         # 1. Stage a secret file then overwrite it with benign text on disk (secret still sits in staged blob)
         pem_hdr = '-----BEGIN ' + 'PRIVATE KEY-----\n'
@@ -665,15 +704,17 @@ class WorkspaceSnapshotTests(unittest.TestCase):
         (src / 'deleted_key.txt').unlink()
         # 3. Untracked symlink pointing to .env inside the repo
         (src / '.env').write_text('FOO=bar\n', encoding='utf-8')
-        if os.name != 'nt':
-            os.symlink('.env', src / 'env_alias.txt')
+        linked = False
+        with self.subTest(link='secret alias'):
+            fixture_symlink('.env', src / 'env_alias.txt')
+            linked = True
 
         have = self._rpc('ws_have', folder='sec-edge-dst')
         snap = self._rpc('ws_snapshot', folder='sec-edge-src', have=have['have'])
         self.assertTrue(snap['ok'], snap)
         self.assertIn('cfg.txt', snap['excluded_secrets'])
         self.assertIn('deleted_key.txt', snap['excluded_secrets'])
-        if os.name != 'nt':
+        if linked:
             self.assertIn('env_alias.txt', snap['excluded_secrets'])
 
         app = self._rpc(
@@ -686,8 +727,9 @@ class WorkspaceSnapshotTests(unittest.TestCase):
         wt = Path(app['path'])
         staged_names = _git(wt, 'ls-files').splitlines()
         self.assertNotIn('deleted_key.txt', staged_names)
+        if linked:
+            self.assertFalse(os.path.lexists(wt / 'env_alias.txt'))
         if os.name != 'nt':
-            self.assertFalse((wt / 'env_alias.txt').exists())
             self.assertEqual((self.sb_home / 'worktrees' / 'snap').stat().st_mode & 0o077, 0)
             self.assertEqual((self.sb_home / 'worktrees' / 'meta' / f"{snap['snap_id']}.json").stat().st_mode & 0o077, 0)
 

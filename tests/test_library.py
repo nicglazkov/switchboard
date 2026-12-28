@@ -97,6 +97,11 @@ class BundleTest(unittest.TestCase):
         self.assertEqual(a, s)
         return a
 
+    def test_nested_plugin_metadata_is_a_bad_bundle(self):
+        data = tgz([{'name': '.claude-plugin/plugin.json', 'data': b'[' * 5000 + b']' * 5000}, SKILL])
+        with self.assertRaises(ValueError):
+            library.check_bundle(data)
+
     def test_a_plain_bundle_is_read(self):
         info = self.both(tgz([plugin_json(), SKILL, {'name': '.mcp.json', 'data': b'{"mcpServers": {"x": {"command": "y"}}}'}]))
         self.assertEqual((info['name'], info['kinds'], info['skills'], info['servers']), ('demo', ['skill', 'mcp'], ['hello'], ['x']))
@@ -868,6 +873,43 @@ class ServerLibraryTest(unittest.TestCase):
                 return j
             time.sleep(0.01)
         self.fail(f'job stuck: {self.app.jobs[jid]}')
+
+    def test_rollback_does_not_overwrite_a_concurrent_publish(self):
+        self.publish(make_plugin(self.tmp / 'a', 'demo'), 'demo')
+        self.publish(make_plugin(self.tmp / 'b', 'demo', skill=False), 'demo')
+        third = make_plugin(self.tmp / 'c', 'demo', mcp=False)
+        check = library.check_bundle
+
+        def publish_during_check(blob, tool):
+            with mock.patch.object(library, 'check_bundle', check):
+                self.publish(third, tool)
+            return check(blob, tool)
+
+        with mock.patch.object(library, 'check_bundle', publish_during_check):
+            with self.assertRaises(server.HttpError) as refusal:
+                self.lib.rollback({'tool': 'demo', 'version': 1})
+        self.assertEqual(refusal.exception.code, 409)
+        self.assertEqual(self.lib.view()['tools'][0]['latest'], 3)
+
+    def test_rollback_restores_secret_requirements(self):
+        self.publish(make_plugin(self.tmp / 'a', 'demo', secrets=['API_KEY']), 'demo')
+        self.publish(make_plugin(self.tmp / 'b', 'demo'), 'demo')
+        self.lib.rollback({'tool': 'demo', 'version': 1})
+        tool = self.lib.view()['tools'][0]
+        self.assertTrue(tool['skill_secrets'])
+        self.assertEqual(tool['secrets'][0]['name'], 'API_KEY')
+
+    def test_damaged_bundle_needs_republish(self):
+        p = make_plugin(self.tmp / 'p', 'demo')
+        self.publish(p, 'demo')
+        bundle = self.lib._bundle('demo', 1)
+        saved = bundle.read_bytes()
+        bundle.write_bytes(b'broken')
+        with self.assertRaises(server.HttpError):
+            self.lib.push('lap', 'demo')
+        self.assertFalse(self.f.verbs('lap', 'library_put'))
+        self.assertTrue(self.publish(p, 'demo')['same'])
+        self.assertEqual(bundle.read_bytes(), saved)
 
     def test_publish_store_connect_publish_again_and_rollback(self):
         p = make_plugin(self.tmp / 'p', 'demo', secrets=['API_KEY'])

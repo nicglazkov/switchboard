@@ -268,6 +268,9 @@ fn boot(proc: &Path) -> String {
 /// are removed.
 pub fn steps_left(proc: &Path, dir: &Path) -> Vec<Left> {
     let now = boot(proc);
+    if now == "-" {
+        return vec![];
+    }
     let mut out = vec![];
     for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = f.file_name();
@@ -277,16 +280,28 @@ pub fn steps_left(proc: &Path, dir: &Path) -> Vec<Left> {
         }
         let Ok(text) = std::fs::read_to_string(f.path()) else { continue };
         let w: Vec<&str> = text.split_whitespace().collect();
-        let same = |pid: &str, at: &str| pid.parse().ok().and_then(|p| started(proc, p)).as_deref() == Some(at);
+        let same = |pid: &str, at: &str| {
+            let id = pid.parse().ok()?;
+            match started(proc, id) {
+                Some(start) => Some(start == at),
+                None if matches!(proc.join(id.to_string()).try_exists(), Ok(false)) => Some(false),
+                None => None,
+            }
+        };
         if let [pid, at, by, by_at, boot] = w[..]
             && pid == number
             && boot == now
-            && same(pid, at)
         {
-            if !same(by, by_at) {
-                out.push(Left { pid: pid.parse().unwrap_or_default(), started: at.into() });
+            match same(pid, at) {
+                None => continue,
+                Some(true) => {
+                    if same(by, by_at) == Some(false) {
+                        out.push(Left { pid: pid.parse().unwrap_or_default(), started: at.into() });
+                    }
+                    continue;
+                }
+                Some(false) => {}
             }
-            continue;
         }
         let _ = std::fs::remove_file(f.path());
     }
@@ -469,6 +484,14 @@ mod tests {
         assert_eq!(files(), 0, "it ended the usual way");
         std::mem::forget(Step::write(&proc, &dir, 10, Some(20)));
         assert_eq!((steps_left(&proc, &dir), files()), (vec![], 1), "the run that started it is still there");
+        for pid in [10, 20] {
+            std::fs::write(proc.join(pid.to_string()).join("stat"), "incomplete").unwrap();
+            assert_eq!((steps_left(&proc, &dir), files()), (vec![], 1), "unknown process {pid}");
+            put(pid, pid * 10);
+        }
+        boot("");
+        assert_eq!((steps_left(&proc, &dir), files()), (vec![], 1), "unknown boot");
+        boot("one");
         std::fs::remove_dir_all(proc.join("10")).unwrap();
         assert_eq!(steps_left(&proc, &dir), [Left { pid: 20, started: "200".into() }]);
         put(10, 999); // the number of that run, used again

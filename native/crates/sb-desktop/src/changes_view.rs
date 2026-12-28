@@ -511,6 +511,7 @@ impl View {
                 d = d.child(match url {
                     Some(u) => ui::focusable_flat(item, t)
                         .role(Role::Link)
+                        .aria_label(text.clone())
                         .rounded(px(ui::R_MIN))
                         .cursor_pointer()
                         .child(dot)

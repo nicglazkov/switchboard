@@ -116,6 +116,10 @@ impl FolderCache {
     pub fn take(&mut self, machine: &str, parent: Option<&str>, reply: &ApiFolders, now: f64) {
         let m = self.machines.entry(machine.to_string()).or_default();
         if let Some(r) = &reply.root {
+            if m.root.as_ref().is_some_and(|old| old != r) {
+                m.tree.clear();
+                m.recent.clear();
+            }
             m.root = Some(r.clone());
         }
         m.fetched_at = now;
@@ -176,6 +180,24 @@ pub fn save_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_root_drops_the_previous_tree_and_recents() {
+        let mut cache = FolderCache::default();
+        let mut reply: ApiFolders =
+            serde_json::from_str(r#"{"root":"first","folders":[{"folder":"old","recent":1}]}"#).unwrap();
+        cache.take("desk", None, &reply, 1.);
+        reply.parent = Some(String::new());
+        cache.take("desk", Some(""), &reply, 2.);
+        assert_eq!(cache.machine("desk").unwrap().recent.len(), 1);
+        reply.root = Some("second".into());
+        reply.parent = Some("work".into());
+        reply.folders.clear();
+        cache.take("desk", Some("work"), &reply, 3.);
+        assert!(cache.machine("desk").unwrap().recent.is_empty());
+        assert!(cache.level("desk", "").is_none());
+        assert!(cache.level("desk", "work").unwrap().is_empty());
+    }
 
     #[test]
     fn a_settings_file_of_zeros_is_not_saved_over_with_the_default() {

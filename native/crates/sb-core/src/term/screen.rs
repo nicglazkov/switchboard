@@ -583,7 +583,12 @@ impl<T: EventListener> Screen<T> {
         let mut out = snapshot(&mut self.term, history, &self.sync);
         // an open synchronized update already holds the unfinished sequence at its end
         if self.sync.is_empty() {
-            out.extend_from_slice(self.tail.open());
+            if self.sync_deadline().is_some() {
+                // The stream stopped just after the opening marker.
+                out.extend_from_slice(b"\x1b[?2026h");
+            } else {
+                out.extend_from_slice(self.tail.open());
+            }
         }
         out
     }
@@ -757,6 +762,17 @@ mod tests {
         s.feed(b"\x1b[?1049lback");
         assert_eq!(dump(&copy.term, 10), dump(&s.term, 10));
         assert_eq!(state(&copy.term), state(&s.term));
+    }
+
+    #[test]
+    fn a_snapshot_after_the_sync_marker_waits_for_the_end() {
+        let mut s = screen(40, 4, b"before\x1b[?2026h");
+        let mut copy = screen(40, 4, &s.snapshot(0));
+        assert!(copy.sync_deadline().is_some());
+        copy.feed(b"hidden");
+        assert_eq!(dump(&copy.term, 0), dump(&s.term, 0));
+        copy.feed(b"\x1b[?2026l");
+        assert!(dump(&copy.term, 0)[0].contains("beforehidden"));
     }
 
     #[test]

@@ -91,7 +91,9 @@ class Replay(unittest.TestCase):
         self.assertEqual(activities, set(DEFS['Chat']['properties']['activity']['enum']))
 
     def test_latency_exercise_delivers_the_same_edits(self):
-        if not (Path(__file__).resolve().parents[1] / 'scripts/checks/board_latency.py').is_file():
+        try:
+            (Path(__file__).resolve().parents[1] / 'scripts/checks/board_latency.py').stat()
+        except FileNotFoundError:
             self.skipTest('The latency exercise is not included in this export')
         from scripts.checks.board_latency import measure
         for changes in (False, True):

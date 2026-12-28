@@ -96,7 +96,7 @@ class ManageTest(unittest.TestCase):
         bin_.mkdir()
         (bin_ / 'switchboard').write_text('#!/bin/sh\n')
         (bin_ / 'switchboard-hub').write_text('')
-        return mock.patch.multiple(serverctl, BIN=bin_, mode=mock.Mock(return_value='systemd'),
+        return mock.patch.multiple(serverctl, sys=mock.Mock(platform='linux', executable=sys.executable), BIN=bin_, mode=mock.Mock(return_value='systemd'),
                                    update_keys=mock.Mock(return_value=[KEY]),
                                    version=mock.Mock(return_value=('0.8.10', 'abc')))
 
@@ -291,6 +291,20 @@ NOT_THERE = 'the updater refuses on Windows before it does anything (not_ours, w
 
 class SelfUpdateTest(unittest.TestCase):
     URL = 'https://example.invalid/latest.json'
+
+    def test_update_temp_is_private_and_cleaned_after_failure(self):
+        with TemporaryDirectory() as folder:
+            d = Path(folder)
+            other = d / 'state.tmp'
+            other.write_text('other')
+            with mock.patch.object(os, 'fsync', side_effect=OSError()), self.assertRaises(OSError):
+                selfupdate.State(d).put(step='start')
+            self.assertEqual(other.read_text(), 'other')
+            self.assertEqual(list(d.iterdir()), [other])
+
+    def test_unexpected_health_reply(self):
+        with mock.patch.object(serverctl, '_probe', return_value=b'[]'):
+            self.assertFalse(serverctl.hub()['running'])
 
     def update(self, d, body, sha, manifest=None, sig=None, key=KEY, args=()):
         """One run with the release `manifest` and `sig` (made and signed here by default); returns (state, the installer)."""
@@ -557,6 +571,82 @@ class FailedUpdateTest(scripts.Scripts):
                     did = self.update(platform, installer=installer)[2]
                     verb = 'restart' if platform == 'linux' else 'start'
                     self.assertEqual([x for x in did if not x.startswith('stop')], [f'{verb} {n}' for n in names])
+
+    def test_interrupted_download_swaps_restore_only_missing_downloads(self):
+        self.lay_out('linux')
+        downloads = self.share / 'downloads'
+        for name in ('node', 'node.old', 'python.old'):
+            (downloads / name).mkdir(parents=True)
+            (downloads / name / 'build').write_text(name)
+        with mock.patch.object(selfupdate, 'SHARE', self.share), mock.patch.object(selfupdate, 'BIN', self.bin), \
+                mock.patch.object(selfupdate.subprocess, 'run'):
+            selfupdate.repair(io.StringIO())
+        self.assertEqual((downloads / 'node' / 'build').read_text(), 'node')
+        self.assertEqual((downloads / 'python' / 'build').read_text(), 'python.old')
+
+    def test_locked_rollback_keeps_both_installations_until_retry(self):
+        self.lay_out('linux')
+        app, python = self.share / 'app', self.share / 'python'
+        (app / 'VERSION').write_text('1.0.0')
+        self.swap()
+        (app / 'VERSION').write_text('2.0.0')
+        for name in ('python', 'python.old'):
+            (self.share / name).mkdir()
+            (self.share / name / 'build').write_text(name)
+        rename = Path.rename
+        def locked(path, dest):
+            if path.name == 'python.old':
+                raise PermissionError()
+            return rename(path, dest)
+        with mock.patch.object(selfupdate, 'SHARE', self.share), mock.patch.object(selfupdate, 'BIN', self.bin), \
+                mock.patch.object(selfupdate.subprocess, 'run') as run:
+            with mock.patch.object(Path, 'rename', locked):
+                self.assertIs(selfupdate.repair(io.StringIO()), False)
+            run.assert_not_called()
+            self.assertEqual((python / 'build').read_text(), 'python')
+            self.assertEqual((app / 'VERSION').read_text(), '2.0.0')
+            self.assertTrue((self.share / 'app.old').exists())
+            selfupdate.repair(io.StringIO())
+            self.assertEqual((python / 'build').read_text(), 'python.old')
+            self.assertEqual((app / 'VERSION').read_text(), '1.0.0')
+            self.assertFalse((self.share / 'app.old').exists())
+            self.assertTrue(run.called)
+
+    def test_matching_version_does_not_discard_a_pending_hub_restore(self):
+        self.lay_out('linux')
+        self.swap()
+        (self.share / 'app' / 'VERSION').write_text('2.0.0')
+        (self.bin / 'switchboard-hub.old').write_text('previous')
+        (self.bin / 'switchboard-hub').write_text('current')
+        with mock.patch.multiple(selfupdate, HOME=self.home, SHARE=self.share, BIN=self.bin):
+            selfupdate.clear_old('2.0.0')
+        self.assertTrue((self.share / 'app.old').is_dir())
+        self.assertEqual((self.bin / 'switchboard-hub.old').read_text(), 'previous')
+
+    def test_pending_service_restore_is_left_for_the_installer(self):
+        for backup in ('run/ports-was', '.config/systemd/user/switchboard-hub.service.old'):
+            with self.subTest(backup):
+                self.lay_out('linux')
+                self.swap()
+                if backup.startswith('run/'):
+                    (self.share / backup).mkdir(parents=True, exist_ok=True)
+                else:
+                    (self.home / backup).touch()
+                with mock.patch.multiple(selfupdate, HOME=self.home, SHARE=self.share, BIN=self.bin), \
+                        mock.patch.object(selfupdate.sys, 'platform', 'linux'), \
+                        mock.patch.object(selfupdate.subprocess, 'run') as run:
+                    selfupdate.clear_old('1.0.0')
+                    self.assertIs(selfupdate.repair(io.StringIO()), False)
+                run.assert_not_called()
+                self.assertTrue((self.share / 'app.old').is_dir())
+
+    def test_unreadable_new_version_preserves_previous_server_for_installer(self):
+        self.lay_out('linux')
+        (self.share / 'app' / 'VERSION').write_text('1.0.0')
+        self.swap()
+        with mock.patch.object(selfupdate, 'SHARE', self.share), mock.patch.object(selfupdate, 'BIN', self.bin):
+            selfupdate.clear_old('1.0.0')
+        self.assertEqual((self.share / 'app.old' / 'VERSION').read_text(), '1.0.0')
 
     def test_an_old_app_folder_left_by_an_earlier_update_restarts_nothing(self):
         for platform in self.SYSTEMS:

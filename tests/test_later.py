@@ -28,6 +28,17 @@ class Later(unittest.TestCase):
         self.f.down.add('desk')
         self.app = self.boot()
 
+    def test_incomplete_fleet_does_not_fail_waiting_start(self):
+        lid = self.new()['later']
+        with mock.patch.object(self.app.fleet, 'machines', {}):
+            for shut, closed in ((True, False), (False, True)):
+                self.app._fleet_shut, self.app.fleet.closed = shut, closed
+                self.app.feat.later.tick()
+                self.assertEqual(self.item(lid)['state'], 'waiting')
+            self.app.fleet.closed = False
+            self.app.feat.later.tick()
+            self.assertEqual(self.item(lid)['state'], 'failed')
+
     def boot(self):
         app = server.App(fleet.Fleet(MACH, self.f), state_dir=self.state, web_dir=self.state, sleep=lambda s: None, poll_every=0,
                          retry_waits=(0, 0), cfg_dir=self.cfg, pusher=lambda *a: self.pushes.append(a), clock=lambda: self.now[0])

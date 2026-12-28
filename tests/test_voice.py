@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
-from voice import Voice, spoken_reply  # noqa: E402
+from voice import SPOKEN, Voice, aloud, answered, spoken_reply  # noqa: E402
 
 
 class Conversation(unittest.TestCase):
@@ -55,6 +55,20 @@ class Conversation(unittest.TestCase):
         self.assertIn("couldn't check", self.say("Who needs me?")['say'])
         self.rows.append(dict(sid='a', title='Work', activity='held'))
         self.assertIn('Work', self.say("Who needs me?")['say'])
+
+    def test_slow_computer_cannot_confirm_no_work(self):
+        self.fleet.snapshot = lambda: dict(machines=[dict(name='desk', online=True, slow=True, sessions=[])])
+        for phrase in ('What is working?', 'Who needs me?'):
+            self.assertIn("couldn't check", self.board(phrase)['say'])
+
+    def test_unavailable_agent_inventory_is_not_an_empty_board(self):
+        machine = dict(name='desk', online=True, sessions=[])
+        self.fleet.snapshot = lambda: dict(machines=[machine])
+        for phrase in ('What is working?', 'Who needs me?'):
+            machine['agents_ok'] = False
+            self.assertIn("couldn't check", self.board(phrase)['say'])
+            del machine['agents_ok']
+            self.assertNotIn("couldn't check", self.board(phrase)['say'])
 
     def test_original_message_after_unicode_title(self):
         self.rows[0]['title'] = 'İdea'
@@ -235,11 +249,156 @@ class Conversation(unittest.TestCase):
         self.assertFalse(self.sent)
 
     def test_board_another_sentence_is_not_consent(self):
-        for words in ('and another thing', 'Tell Launch to stop talking about it'):
-            offer = self.board('Tell Launch to check the build')
-            self.assertTrue(self.board(words, offer['ticket'])['keep'])
-            self.board('yes', offer['ticket'])
+        offer = self.board('Tell Launch to check the build')
+        self.assertTrue(self.board('Tell Launch to stop talking about it', offer['ticket'])['keep'])
+        self.board('yes', offer['ticket'])
+        offer = self.board('Tell Launch to check the build')
+        more = self.board('and the tests on Windows', offer['ticket'])
+        self.assertIn('Added that. Send this message in Launch', more['say'])
+        self.board('yes', offer['ticket'])
         self.assertFalse(self.sent)
+        self.board('yes', more['ticket'])
+        self.assertEqual(self.sent[0]['text'], 'check the build\nand the tests on Windows')
+
+    def test_a_person_does_not_have_to_say_the_word_yes(self):
+        for text in ('Yes.', 'Sure.', 'Uh, sure', 'absolutely sure', 'Yeah, go ahead.', 'yep', 'Okay', 'Of course!', 'why not',
+                     'I guess so', 'sounds good to me', 'Sure, start it.', 'yes please', 'that’s fine', 'no problem', 'go for it, thanks', 'sure thing', 'not a problem',
+                     'uh huh', 'Mhm.'):
+            self.assertEqual(answered(text), ('yes', ''), text)
+        for text in ('No.', 'Nope', 'no thanks', 'not now', 'absolutely not', 'please don’t', 'Yeah, no.', 'sure, not now',
+                     'never mind', 'don’t do that', 'definitely not', 'no no no',
+                     'do it later', 'I don’t think so', 'I’d say no', 'yes, I do not'):
+            self.assertEqual(answered(text), ('no', ''), text)
+        for text in ('Maybe.', 'hmm', 'I’m not sure', 'I don’t know', 'what?', 'yes, but wait', 'say that again', 'sure, maybe', 'let me think'):
+            self.assertEqual(answered(text)[0], 'unsure', text)
+        for text in ('great question about cars', 'purple', 'right after lunch', 'show me the price',
+                     'do that tomorrow', 'yes, if the tests pass', 'okay, only on Windows'):
+            self.assertIsNone(answered(text)[0], text)
+        self.assertEqual(answered('Yes, and check the price'), ('yes', 'check the price'))
+        self.assertEqual(answered('No, I want the other one'), ('no', 'I want the other one'))
+
+    def test_qualified_assent_never_starts_work(self):
+        self.feat.auto = SimpleNamespace(route=lambda text, **kw: dict(machine='desk', folder='src'))
+        for assent in ('yes', 'sure', 'okay', 'absolutely', 'go ahead', 'yeah'):
+            for tail in ('but hold it', 'or', 'but', 'I changed my mind', 'in ten minutes', 'I am unsure',
+                         'are you sure', 'but first ask me', 'I said cancel', 'that was a mistake',
+                         'I meant no', 'why would you', 'just kidding', 'I object', 'when I get there',
+                         'with reservations', 'on second thought', 'on the unavailable computer',
+                         'do we need to do that?', 'should we start a new chat?', 'can I do it?',
+                         'I will do it', 'do you want to?', 'and what would you do?', 'and how can I stop?'):
+                text = assent + ', ' + tail
+                offer = self.board('Explain the build')
+                self.board(text, offer['ticket'])
+                self.assertFalse(self.sent, text)
+        for text in ('Please do', 'go right ahead', 'you got it', 'yes indeed', 'uh-huh', 'mm-hmm'):
+            self.assertEqual(answered(text), ('yes', ''), text)
+        self.assertEqual(answered('Yes and also check what it looks like'), ('yes', 'check what it looks like'))
+
+    def test_everyday_agreement_starts_at_once(self):
+        for text in ('Sure, go ahead and start it', 'Yes, you can', 'Yes, that would be great', 'Yeah, I want to', 'I said yes', 'I said sure',
+                     'Yeah, that sounds good to me', 'Yes, please start a new chat', 'Sure, that works', 'Yes, I would like that',
+                     'Sure, you can go ahead and start it', 'Yes, I would like to start it', 'Yes, you can do that'):
+            self.assertEqual(answered(text), ('yes', ''), text)
+        self.assertEqual(answered('Yes, check the price too'), ('yes', 'check the price too'))
+        self.assertEqual(answered('Yes, check the price')[0], 'unsure')
+        for text in ('Yes, you can’t', 'Sure, that would be a mistake', 'I said no', 'Yes, I would like to think', 'I said maybe'):
+            self.assertNotEqual(answered(text)[0], 'yes', text)
+
+    def test_ordinary_sentences_are_read_aloud(self):
+        for line in ('Let me check that for you.', 'Python is a language.', 'Return it within thirty days.', 'It costs $40 today.',
+                     'Call them tomorrow; it is free.', 'Pin the note to the board.'):
+            self.assertEqual(aloud(line), (line, False))
+            self.assertEqual(spoken_reply(line), '$' not in line and ';' not in line, line)
+
+    def test_mentions_do_not_partly_change_the_destination(self):
+        self.fleet.snapshot = lambda: dict(machines=[dict(name='desk', online=True, sessions=[]),
+                                                     dict(name='lap', label='Laptop', online=True, sessions=[])])
+        self.feat.auto = SimpleNamespace(route=lambda text, **kw: dict(machine='desk', folder='src'))
+        offer = self.board('Explain the build')
+        self.board('Sure and compare it with Codex on the laptop', offer['ticket'])
+        self.assertEqual(self.sent[0]['machine'], 'desk')
+        self.assertNotIn('agent', self.sent[0])
+        self.assertIn('compare it with Codex on the laptop', self.sent[0]['prompt'])
+
+    def test_board_plain_answers_start_cancel_or_ask_again(self):
+        self.feat.auto = SimpleNamespace(route=lambda text, **kw: dict(machine='desk', folder='src'))
+        ask = lambda: self.board('Uh, tell me about how tides work.')
+        offer = ask()
+        self.assertEqual([c['say'] for c in offer['choices']], ['yes', 'no'])
+        self.board('Sure.', offer['ticket'])
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.board('nah, not now', ask()['ticket'])['say'], 'Cancelled.')
+        again = self.board('maybe', ask()['ticket'])
+        self.assertNotIn('keep', again)
+        self.assertIn('Start a new chat', again['say'])
+        self.assertNotRegex(again['say'].lower(), r'\b(?:yes|no)\b')
+        self.assertEqual(len(self.sent), 1)
+        self.now += 120  # time to think
+        self.board('ok go ahead', again['ticket'])
+        self.assertEqual(len(self.sent), 2)
+        self.board('yes, and what it costs to run', ask()['ticket'])
+        self.assertIn('tides work.\nwhat it costs to run', self.sent[2]['prompt'])
+        self.assertIsNone(self.board('sure', 'gone').get('ticket'))
+        self.assertEqual(len(self.sent), 3)
+
+    def test_board_another_computer_or_agent_in_the_answer(self):
+        self.fleet.snapshot = lambda: dict(machines=[dict(name='desk', label='Studio', online=True, sessions=[]),
+                                                     dict(name='lap', label='Laptop', online=True, sessions=[])])
+        self.feat.auto = SimpleNamespace(route=lambda text, **kw: dict(machine='desk', label='Studio', folder='src'))
+        ask = lambda: self.board('Explain how a compiler works')['ticket']
+        for words in ('not the laptop', 'no, not on the laptop', 'don’t use Codex', 'yes on, second thought'):
+            again = self.board(words, ask())
+            self.assertIn('Studio', again['say'])
+            self.assertNotIn('Codex', again['say'])
+            self.assertFalse(self.sent)
+        moved = self.board('no, use the laptop', ask())
+        self.assertIn('main folder on Laptop', moved['say'])
+        self.assertFalse(self.sent)
+        self.board('perfect', moved['ticket'])
+        self.assertEqual((self.sent[0]['machine'], self.sent[0]['prompt']), ('lap', 'Explain how a compiler works' + SPOKEN))
+        self.board('yes, with Codex on the laptop', ask())
+        self.assertEqual((self.sent[1]['machine'], self.sent[1]['agent']), ('lap', 'codex'))
+        self.board('sure and compare it to my laptop', ask())  # said about the request, not as a choice
+        self.assertIn('compare it to my laptop', self.sent[2]['prompt'])
+
+    def test_board_choosing_a_chat_never_drops_the_request(self):
+        self.feat.auto = SimpleNamespace(route=lambda text, **kw: dict(machine='desk', folder='src'))
+        offer = self.board('Ask Lunch to fix the build')
+        again = self.board('uh the green one', offer['ticket'])
+        self.assertNotIn('keep', again)
+        self.assertIn('Launch on desk', self.board('use launch please', again['ticket'])['say'])
+        offer = self.board('Ask Lunch to fix the build')
+        self.assertIn('Start a new chat', self.board('new chat', offer['ticket'])['say'])
+        self.assertFalse(self.sent)
+
+    def test_board_hands_over_to_a_new_chat_while_it_works(self):
+        self.post = lambda *args, **kw: dict(ok=True, job='test')
+        self.job = lambda *args: dict(machine='desk', state='done', sid='new')
+        w = self.board('sure', self.board('Go check on the CI for Atlas')['ticket'])['ticket']
+        self.assertTrue(self.board('', w)['watch'])
+        self.rows.append(dict(title='Build', sid='new', last_ts=100, status='busy'))
+        self.assertTrue(self.say('', op='board', ticket=w, live=True)['watch'])
+        self.now += 3
+        self.assertTrue(self.board('', w)['watch'])  # an older app waits for the whole answer
+        self.assertEqual(self.say('', op='board', ticket=w, live=True)['focus'], dict(machine='desk', sid='new'))
+
+    def test_both_readers_skip_private_text_and_code(self):
+        for line in ('Do not read aloud.', 'Confidential.', 'Don’t read aloud.'):
+            self.assertFalse(spoken_reply(line))
+            self.assertEqual(aloud(line + ' The next sentence is private.'), ('', True))
+        for line in ('My PIN is 4567.', 'API_KEY is short.', 'sk-example123.', 'Send to a' + '@example.invalid.',
+                     'const foo = 1.', 'The value is some_variable.', 'Call 555 123 4567.', 'Use /private/file.',
+                     'The passcode is 4567.', 'PIN 1234.', 'PIN: 4567.', 'Your login code is 123456.',
+                     'Key: abc123.', 'Git status.', 'Echo hello.', 'Python demo.py.', 'Use "./demo.py".',
+                     'Open src/main.py.', r'Open "C:\demo\notes".'):
+            self.assertFalse(spoken_reply(line), line)
+            self.assertEqual(aloud('Done. ' + line + ' More follows.'), ('Done. More follows.', True), line)
+
+    def test_a_longer_answer_is_said_without_code_or_keys(self):
+        text = 'You have a **Model 20**. It holds six liters.\n\n```\nrun me\n```\n- a list\nThe password is hunter. Fill it daily.'
+        self.assertEqual(aloud(text), ('You have a Model 20. It holds six liters. Fill it daily.', True))
+        self.assertEqual(aloud('```\ncode\n```'), ('', True))
+        self.assertTrue(aloud('Many words here. ' * 60)[1])
 
     def test_board_tap_only_survives_rerouting_and_choices_need_a_tap(self):
         t = self.board('Open Launch')['ticket']
@@ -248,6 +407,80 @@ class Conversation(unittest.TestCase):
         self.q.update(kind='question', title='Claude has a question', line='Which theme?', choices=['answer'],
                       detail=[], questions=[dict(question='Which theme?', options=[dict(label='Light'), dict(label='Dark')])])
         self.assertNotIn('ticket', self.board('Answer Colors with option one'))
+        self.assertFalse(self.sent)
+
+    def test_running_is_a_question_even_inside_a_confirmation_or_watch(self):
+        self.rows[0]['status'] = 'busy'
+        for phrase in ('What is running?', 'What’s running?', 'Which chats are running?'):
+            report = self.board(phrase)
+            self.assertIn('Launch', report['say'])
+            self.assertIn("couldn't check", report['say'])
+            self.assertNotIn('ticket', report)
+        offer = self.board('Tell Launch to check the build')
+        again = self.board('What is running?', offer['ticket'])
+        self.assertIn(offer['say'], again['say'])
+        self.board('yes', offer['ticket'])
+        self.assertFalse(self.sent)
+        watch = self.board('yes', again['ticket'])
+        for phrase in ('What is running?', 'What did it say?'):
+            self.assertEqual(self.board(phrase, watch['ticket'])['ticket'], watch['ticket'])
+        self.assertIn('may still be running', self.board('Never mind.', watch['ticket'])['say'])
+        self.assertEqual([m['text'] for m in self.sent], ['check the build'])
+
+    def test_status_and_repeat_preserve_destination_choices(self):
+        offer = self.board('Tell Missing to check all tests')
+        for phrase in ('What is running?', 'Say that again'):
+            old = offer
+            offer = self.board(phrase, old['ticket'])
+            self.assertEqual(offer['choices'], old['choices'])
+            self.assertIn('Which chat', offer['say'])
+            self.assertNotIn('ticket', self.board('yes', old['ticket']))
+        confirm = self.board('Launch', offer['ticket'])
+        self.assertFalse(self.sent)
+        self.board('yes', confirm['ticket'])
+        self.assertEqual([m['text'] for m in self.sent], ['check all tests'])
+
+    def test_cancel_during_status_cannot_revive_the_offer(self):
+        offer = self.board('Tell Launch to check the build')
+
+        def snapshot():
+            self.board('never mind', offer['ticket'])
+            return dict(machines=[])
+
+        self.fleet.snapshot = snapshot
+        self.assertNotIn('ticket', self.board('What is running?', offer['ticket']))
+        self.board('yes', offer['ticket'])
+        self.assertFalse(self.sent)
+
+    def test_replay_checks_the_chat_again(self):
+        watch = self.board('yes', self.board('Tell Launch to run tests')['ticket'])
+        self.rows[0]['last_ts'] = 100
+        result = self.board('', watch['ticket'])
+        self.assertIn('Tests passed', result['say'])
+        self.rows[0]['sid'] = 'replacement'
+        stale = self.board('Say that again', result['ticket'])
+        self.assertNotIn('Tests passed', stale['say'])
+        self.assertNotIn('ticket', stale)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_new_chat_topic_is_not_a_destination_even_after_a_correction(self):
+        self.feat.auto = SimpleNamespace(route=lambda text, **kw: dict(machine='desk', folder='src'))
+        topic = 'Check red, actually blue. ' + 'Keep the original. ' * 40 + 'Look in Launch.'
+        offer = self.board('Please start a chat about ' + topic)
+        self.assertIn('Start a new chat', offer['say'])
+        self.assertFalse(self.sent)
+        self.board('yes', offer['ticket'])
+        self.assertEqual([m['prompt'] for m in self.sent], [topic + SPOKEN])
+
+    def test_other_one_and_repeat_do_not_become_messages(self):
+        for phrase in ('Tell the other one to stop', 'What did it say?', 'Never mind.'):
+            self.assertNotIn('ticket', self.board(phrase))
+        self.assertIn('open', self.board('Tell the other one to stop')['say'])
+        offer = self.board('Tell Launch to check the build')
+        again = self.board('What did it say?', offer['ticket'])
+        self.assertEqual(again['say'], offer['say'])
+        self.board('never mind', again['ticket'])
+        self.board('yes', again['ticket'])
         self.assertFalse(self.sent)
 
     def test_board_twenty_spoken_requests(self):
@@ -335,7 +568,7 @@ class Conversation(unittest.TestCase):
         t = self.board('Explain how a compiler works')['ticket']
         self.board('yes', t)
         self.board('yes', t)
-        self.assertEqual(self.sent, [dict(machine='other', folder='src', prompt='Explain how a compiler works')])
+        self.assertEqual(self.sent, [dict(machine='other', folder='src', prompt='Explain how a compiler works' + SPOKEN)])
 
     def test_board_uncertain_job_keeps_the_request(self):
         self.post = lambda *args, **kwargs: dict(ok=True, job='test')
@@ -357,7 +590,8 @@ class Conversation(unittest.TestCase):
         rows.append(dict(k='note', what='turn'))
         self.assertIn('Check the chat', self.board('', w)['say'])
         for text, expected in [('Tests passed. Deploy is pending.', 'Deploy is pending.'),
-                               ('One. Two. Three.', 'in the chat'),
+                               ('One. Two. Three.', 'One. Two. Three.'),
+                               ('```\\ncode\\n```', 'in the chat'),
                                ('Tests passed. Password secret.', 'in the chat')]:
             t = self.board('Go check on the CI for Atlas')['ticket']
             w = self.board('yes', t)['ticket']
@@ -384,7 +618,10 @@ class Conversation(unittest.TestCase):
         self.assertIn('Tests passed', result['say'])
         self.assertNotIn('ticket', self.board('', w))
         self.message = lambda data, *args: self.sent.append(data) or dict(ok=True)
-        self.board('Run lint too', result['ticket'])
+        repeated = self.board('What did it say?', result['ticket'])
+        self.assertEqual(repeated['say'], result['say'])
+        self.assertFalse(self.sent)
+        self.board('Run lint too', repeated['ticket'])
         self.assertEqual([x['sid'] for x in self.sent], ['new'])
 
     def test_board_last_form_is_scoped_to_unnamed_work_and_rechecked(self):
@@ -403,7 +640,7 @@ class Conversation(unittest.TestCase):
         t = self.say(request, op='board', defaults=defaults)['ticket']
         self.board('yes', t)
         self.assertEqual(self.sent, [dict(machine='desk', folder='src', agent='codex',
-                                          model='chosen', account='work', prompt=request)])
+                                          model='chosen', account='work', prompt=request + SPOKEN)])
 
     def test_board_handoff_is_only_after_yes_and_lock_blocks_approval(self):
         proposal = self.board('Open Launch')

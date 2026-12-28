@@ -135,10 +135,10 @@ pub fn fresh_n(tag: Option<&str>) -> u32 {
         return 3;
     }
     if let Some(n) = l.strip_prefix("fresh ").and_then(|n| n.parse::<u32>().ok()) {
-        return n + 2;
+        return n.saturating_add(2);
     }
     if let Some(n) = l.strip_prefix("part ").and_then(|n| n.parse::<u32>().ok()) {
-        return n + 1;
+        return n.saturating_add(1);
     }
     2
 }
@@ -390,6 +390,8 @@ mod tests {
         assert_eq!(fresh_n(Some("fresh 2")), 4);
         assert_eq!(fresh_n(Some("part 3")), 4);
         assert_eq!(fresh_n(Some("copy")), 2);
+        assert_eq!(fresh_n(Some("part 4294967295")), u32::MAX);
+        assert_eq!(fresh_n(Some("fresh 4294967294")), u32::MAX);
         assert_eq!(fresh("Topic", 2), "Topic (part 2)");
         assert_eq!(fresh("Topic", 4), "Topic (part 4)");
         assert_eq!(resumed("Topic"), "Topic (copy)");

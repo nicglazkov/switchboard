@@ -121,6 +121,9 @@ class CarryOn:
             if j.get('kind') in ('relaunch', 'resume') and not j['plan']['req'].get('fork') and isinstance(j.get('sid'), str) \
                     and j['sid'] != chat['sid']:
                 return {'sid': j['sid']}  # restarted with other settings: it still stands at the limit
+        state = self.app.fleet.state.get(name) or {}
+        if not state.get('online') or state.get('slow') or state.get('agents_ok') is False:
+            return None
         s, by = self.row(name, chat['sid'])
         if s is None and by is not None:
             new = by.get('sid') if by.get('machine') in (None, name) else None
@@ -128,8 +131,7 @@ class CarryOn:
             hit = t and self._stands(name, t, it)
             return {'sid': new, 'hit': hit} if hit else 'gone'
         if s is None:
-            up = (self.app.fleet.state.get(name) or {}).get('online')
-            return "Its chat isn't on the list anymore." if up and now > it['when']['at'] + GONE_AFTER and now > it['created'] + GONE_AFTER else None
+            return "Its chat isn't on the list anymore." if now > it['when']['at'] + GONE_AFTER and now > it['created'] + GONE_AFTER else None
         hit = self._stands(name, s, it)
         if not hit:
             return 'gone'
@@ -163,7 +165,7 @@ class CarryOn:
                     (j.get('state') not in ('done', 'error') or j.get('state') == 'done' and (j.get('finished') or 0) >= (st.get('updated') or 0)):
                 return 'Waiting for what this chat is doing now.'
         s, _ = self.row(name, chat['sid'])
-        if s is None or st.get('agents_ok') is False:
+        if s is None or st.get('slow') or st.get('agents_ok') is False:
             return f'Waiting for {label} to list this chat.'
         latest = self._plan_stop(name, s)
         if latest and latest['at'] > now:

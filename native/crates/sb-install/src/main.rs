@@ -46,7 +46,15 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--quiet" | "-q" => a.quiet = true,
             "--uninstall" => a.uninstall = true,
             "--app" => a.opts.app = Some(path("--app")?),
-            "--dest" => a.opts.dest = Some(path("--dest")?),
+            "--dest" => {
+                // The Windows uninstaller changes its working folder before removing the app.
+                let dest = path("--dest")?;
+                a.opts.dest = Some(if dest.is_absolute() {
+                    dest
+                } else {
+                    std::path::absolute(&dest).map_err(|e| format!("Couldn't resolve the installation folder. {e}"))?
+                });
+            }
             "--open-at-login" => a.opts.choices.open_at_login = true,
             "--add-to-dock" => a.opts.choices.add_to_dock = true,
             "--desktop-shortcut" => a.opts.choices.desktop_shortcut = true,
@@ -187,11 +195,17 @@ mod tests {
     fn flags() {
         let a = p("--quiet --dest /tmp/apps --app /Volumes/S/Switchboard.app --open-at-login --force-quit").unwrap();
         assert!(a.quiet && a.opts.force_quit && a.opts.choices.open_at_login && !a.opts.choices.add_to_dock);
-        assert_eq!(a.opts.dest, Some(PathBuf::from("/tmp/apps")));
+        assert_eq!(a.opts.dest, Some(std::path::absolute("/tmp/apps").unwrap()));
         assert!(p("--dest").is_err());
         assert!(p("--bogus").unwrap_err().contains("--bogus"));
         assert!(p("-psn_0_12345").is_ok());
         assert!(p("--desktop-shortcut").unwrap().opts.choices.desktop_shortcut);
+    }
+
+    #[test]
+    fn relative_destination_is_resolved_before_uninstall() {
+        let a = p("--uninstall --dest apps").unwrap();
+        assert_eq!(a.opts.dest.unwrap(), std::env::current_dir().unwrap().join("apps"));
     }
 
     #[test]

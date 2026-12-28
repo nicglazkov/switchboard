@@ -21,6 +21,7 @@ pub struct PrepModal {
     folder: String,
     project: Option<String>,
     loading: bool,
+    load_id: u64,
     running: bool,
     plan: Option<PrepPlan>,
     run_result: Option<PrepRunResult>,
@@ -43,6 +44,7 @@ impl PrepModal {
             folder,
             project,
             loading: false,
+            load_id: 0,
             running: false,
             plan: None,
             run_result: None,
@@ -75,15 +77,14 @@ impl PrepModal {
         let m = self.machine.clone();
         let f = self.folder.clone();
         let p = self.project.clone();
-        let want_m = m.clone();
-        let want_f = f.clone();
+        self.load_id += 1;
+        let id = self.load_id;
         cx.spawn(async move |this, cx| {
             let res = cx.background_executor().spawn(async move { core.prep_plan(&m, &f, p.as_deref()) }).await;
             let _ = this.update(cx, |me, cx| {
-                if me.machine != want_m || me.folder != want_f {
+                if !me.finish_load(id) {
                     return;
                 }
-                me.loading = false;
                 match res {
                     Ok(plan) => {
                         me.plan = Some(plan);
@@ -95,6 +96,15 @@ impl PrepModal {
             });
         })
         .detach();
+    }
+
+    // Switching away and back can leave two replies for the same folder in flight.
+    fn finish_load(&mut self, id: u64) -> bool {
+        if self.load_id != id || !self.loading {
+            return false;
+        }
+        self.loading = false;
+        true
     }
 
     fn approve_and_run(&mut self, cx: &mut Context<Self>) {
@@ -326,6 +336,23 @@ impl PrepModal {
         );
         body.child(actions).into_any_element()
     }
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn returning_to_a_copy_ignores_its_first_plan(cx: &mut gpui::TestAppContext) {
+    let app = cx.update(crate::state::init_for_test);
+    let w = cx.add_window(|_, cx| PrepModal::new(app.clone(), "first".into(), "work".into(), None, cx));
+    w.update(cx, |me, _, cx| {
+        let first = me.load_id;
+        me.select_copy("other".into(), "work".into(), cx);
+        me.select_copy("first".into(), "work".into(), cx);
+        assert!(!me.finish_load(first));
+        assert!(me.loading);
+        assert!(me.finish_load(me.load_id));
+        assert!(!me.finish_load(first));
+    })
+    .unwrap();
 }
 
 fn prep_state(running: bool, copy: bool, error: bool, ready: bool, attempted: bool) -> &'static str {

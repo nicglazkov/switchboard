@@ -79,7 +79,7 @@ class GitCalls(unittest.TestCase):
         self.assertEqual(users(tree, '_git_exe'), {'_change_open', '_ws_open', '_git_run', 'ws_apply'})
         self.assertEqual(users(tree, '_git_run'), {
             '_wt_default_base', '_wt_status_info', '_wt_commit', 'wt_create', 'wt_base',
-            'wt_merge', 'wt_remove', 'wt_bundle', 'wt_fetch',
+            'wt_merge', 'wt_remove', 'wt_bundle', 'wt_fetch', '_wt_conflict_copies',
         })
         self.assertEqual(users(tree, '_Git'), {'_change_open', '_ws_open', '_git_run', 'ws_apply', '_tidy_snapshots'})
         self.assertEqual(users(tree, '_tidy_snapshots'), {'ws_apply'})

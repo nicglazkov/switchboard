@@ -26,6 +26,7 @@ MAX_SCHEDULES = 100
 HISTORY_MAX = 50
 AHEAD = 366 * 86400
 MISS_GRACE = 120  # seconds past next_at before a run counts as missed
+WAIT_BUDGET = "Waiting until Switchboard can check the account's hard limit."
 TIME_RE = re.compile(r'^([01]\d|2[0-3]):([0-5]\d)$')
 DATE_RE = re.compile(r'^(\d{4})-(\d{2})-(\d{2})$')
 DAY_NAMES = ('Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun')
@@ -182,7 +183,10 @@ def parse_rule(spec, default_tz, now, bad):
                 d = date(int(dm.group(1)), int(dm.group(2)), int(dm.group(3)))
             except ValueError:
                 raise bad('That date does not exist.')
-            at = wall_to_ts(d, hm[0], hm[1], zone)
+            try:
+                at = wall_to_ts(d, hm[0], hm[1], zone)
+            except (ValueError, OverflowError, OSError):
+                raise bad('Pick a time within a year.')
         else:
             raise bad('Pick a date and time to run.')
         if at <= now:
@@ -238,8 +242,10 @@ def parse_rule(spec, default_tz, now, bad):
             if isinstance(anchor, str) and DATE_RE.fullmatch(anchor.strip()):
                 y, mo, da = (int(x) for x in anchor.strip().split('-'))
                 try:
-                    out['anchor'] = date(y, mo, da).isoformat()
-                except ValueError:
+                    start = date(y, mo, da)
+                    wall_to_ts(start, hm[0], hm[1], zone)
+                    out['anchor'] = start.isoformat()
+                except (ValueError, OverflowError, OSError):
                     raise bad('Pick a valid start date (YYYY-MM-DD).')
             else:
                 out['anchor'] = datetime.fromtimestamp(now, zone).date().isoformat()
@@ -309,7 +315,7 @@ def next_run(rule, after_ts):
             unit, count = ev['unit'], ev['count']
             if unit in ('minutes', 'hours'):
                 step = count * (60 if unit == 'minutes' else 3600)
-                anchor = float(rule.get('anchor_ts') or after_ts)
+                anchor = float(rule['anchor_ts']) if num(rule.get('anchor_ts')) else after_ts
                 if anchor > after_ts:
                     return anchor
                 n = int((after_ts - anchor) // step) + 1
@@ -321,12 +327,16 @@ def next_run(rule, after_ts):
             anchor_s = rule.get('anchor')
             dm = DATE_RE.fullmatch(anchor_s) if isinstance(anchor_s, str) else None
             anchor_day = date(int(dm.group(1)), int(dm.group(2)), int(dm.group(3))) if dm else start_day
+            start_day = max(start_day, anchor_day)
             diff = (start_day - anchor_day).days
             rem = diff % count
             first = start_day if rem == 0 else start_day + timedelta(days=count - rem)
             for k in range(0, 4):
-                d = first + timedelta(days=k * count)
-                ts = wall_to_ts(d, hm[0], hm[1], zone)
+                try:
+                    d = first + timedelta(days=k * count)
+                    ts = wall_to_ts(d, hm[0], hm[1], zone)
+                except (OverflowError, ValueError, OSError):
+                    return None
                 if ts > after_ts:
                     return ts
             return None
@@ -352,8 +362,8 @@ def next_run(rule, after_ts):
                 c = parse_cron(rule['cron'])
             except ValueError:
                 return None
-            # Search up to 370 days ahead in local calendar days.
-            for offset in range(0, 370):
+            # Leap days can be eight years apart across a century.
+            for offset in range(8 * 366 + 1):
                 d = start_day + timedelta(days=offset)
                 if d.month not in c['mon']:
                     continue
@@ -495,17 +505,24 @@ class Schedules:
         if req.get('agent') and req.get('agent') != 'claude':
             return None  # budget hard limit is per Claude account
         try:
-            st = self.app.feat.budget_for(self._account_of(sc)).status(now)
-            if st and st.get('blocking'):
+            budget = self.app.feat.budget_for(self._account_of(sc))
+            st = budget.status(now)
+            if durable.broken(budget.path) or durable.unopened(budget.path):
+                return WAIT_BUDGET
+            if st.get('blocking'):
                 return st.get('block') or 'Blocked by your usage hard limit.'
         except Exception:
-            pass
+            return WAIT_BUDGET
         return None
 
     def _is_running(self, sc):
         """True if this schedule's last run is still queued, starting, or actively working/waiting."""
+        return self._run_status(sc)[0]
+
+    def _run_status(self, sc):
+        """Whether to prevent overlap, plus an explanation if we cannot verify the previous run."""
         if sc['id'] in self.submitting:
-            return True
+            return True, None
         lid = sc.get('active_later')
         chat = sc.get('active_chat')
         if lid:
@@ -514,17 +531,31 @@ class Schedules:
                 # Later can save the start just before a restart interrupts its callback.
                 if it and it['state'] == 'started' and it.get('machine') and it.get('sid'):
                     chat = {'machine': it['machine'], 'sid': it['sid']}
+                elif it and it['state'] in ('waiting', 'starting'):
+                    return True, None
                 elif not it or it['state'] not in ('failed', 'cancelled'):
-                    return True
-        if isinstance(chat, dict) and chat.get('machine') and chat.get('sid'):
+                    return True, "Can't confirm the last start. Check Starts later and Chats before starting again."
+        if chat is not None:
+            if not isinstance(chat, dict) or not all(isinstance(chat.get(k), str) and chat[k].strip()
+                                                     for k in ('machine', 'sid')):
+                return True, "Can't identify the last run. Check Chats before starting again."
             st = self.app.fleet.state.get(chat['machine']) or {}
-            if not st.get('online') or st.get('slow') or st.get('error'):
-                return True
+            label = self.app._label(chat['machine'])
+            if not st.get('online') or st.get('agents_ok') is False or st.get('slow') or st.get('error'):
+                return True, f"Can't check the last run on {label}. Check the connection to that computer."
             for s in st.get('sessions') or []:
                 if isinstance(s, dict) and s.get('sid') == chat['sid']:
-                    return s.get('state') == 'running' or s.get('status') not in ('idle', 'stopped', 'done', 'sleeping')
-            return True
-        return False
+                    if s.get('state') == 'running' or s.get('status') in ('busy', 'waiting'):
+                        return True, None
+                    # A helper may report idle while the transcript still shows an open turn or question.
+                    if s.get('status') == 'idle' and (s.get('state') == 'blocked' or s.get('turn_open') is True
+                                                       or s.get('ask') or s.get('asks') or s.get('waiting')):
+                        return True, None
+                    if s.get('status') in ('idle', 'stopped', 'done', 'sleeping'):
+                        return False, None
+                    break
+            return True, f"Can't confirm the last run ended. Check Chats on {label}. New runs will wait."
+        return False, None
 
     def _record(self, sc, entry):
         hist = sc.setdefault('history', [])
@@ -710,8 +741,9 @@ class Schedules:
         now = self.app.clock()
         with self.lock:
             sc = self._get(sid)
-            if self._is_running(sc):
-                raise self.HttpError(409, 'The previous run may still be going. Check its chat before starting another run.')
+            running, reason = self._run_status(sc)
+            if running:
+                raise self.HttpError(409, reason or 'The previous run may still be going. Check its chat before starting another run.')
             block = self._budget_block(sc, now)
             if block:
                 raise self.HttpError(409, block)
@@ -784,9 +816,9 @@ class Schedules:
         if not active:
             return
         with self.later.lock:
-            started = [dict(it) for it in self.later.items if it['id'] in active and it['state'] == 'started']
-        for it in started:
-            if it.get('sid'):
+            ended = [dict(it) for it in self.later.items if it['id'] in active and it['state'] in ('started', 'failed', 'cancelled')]
+        for it in ended:
+            if it['state'] != 'started' or it.get('sid'):
                 self.on_later_done(it)
                 continue
             jid = it.get('job')
@@ -806,7 +838,10 @@ class Schedules:
         launches, changed = [], False
         try:
             self._recover_started()
-            changed = self._collect_due(self.app.clock(), launches)
+            notices = []
+            changed = self._collect_due(self.app.clock(), launches, notices)
+            for title, reason, key in notices:
+                self.app.feat.activity.record('failed', title, reason, dedup=key)
         finally:
             # A later schedule can fail after we reserved an earlier one.
             for launch in launches:
@@ -817,7 +852,7 @@ class Schedules:
             if changed or launches:
                 self.app.bump()
 
-    def _collect_due(self, now, launches):
+    def _collect_due(self, now, launches, notices):
         changed = False
         with self.lock:
             for sc in self.items:
@@ -827,9 +862,13 @@ class Schedules:
                 if not num(nxt) or now < nxt:
                     continue
                 # 1. Never two at once.
-                if self._is_running(sc):
+                running, reason = self._run_status(sc)
+                if running:
+                    if reason:
+                        name = sc.get('name') or describe_rule(sc['rule'])
+                        notices.append((f"Skipped scheduled work: {name}", reason, f"schedule:{sc['id']}:{sc.get('last_run')}"))
                     self._record(sc, {'id': 'r-' + uuid.uuid4().hex[:10], 'at': now, 'scheduled_for': nxt,
-                                      'state': 'skipped', 'reason': 'The previous run may still be going. Check its chat.'})
+                                      'state': 'skipped', 'reason': reason or 'The previous run may still be going. Check its chat.'})
                     sc['next_at'] = next_run(sc['rule'], now)
                     if sc['rule']['kind'] == 'once':
                         sc['enabled'] = False
@@ -848,6 +887,8 @@ class Schedules:
                 # 3. Budget check: never launch over a hard limit.
                 block = self._budget_block(sc, now)
                 if block:
+                    if block == WAIT_BUDGET and sc.get('missed') == 'skip':
+                        continue  # retry during the ordinary grace period before counting this run as missed
                     if sc.get('blocked_at') != nxt:
                         self._record(sc, {'id': 'r-' + uuid.uuid4().hex[:10], 'at': now, 'scheduled_for': nxt,
                                           'state': 'blocked', 'reason': block})
@@ -872,7 +913,23 @@ class Schedules:
                     log('could not save schedules.json: ' + traceback.format_exc(limit=1))
         return changed
 
-    def on_later_done(self, it):
+    def reserve_retry(self, it):
+        """Caller holds both locks. A failed queue save leaves a link to a terminal item, which is safe."""
+        self.need()
+        sc = next((x for x in self.items if x['id'] == it['schedule']['id']), None)
+        if sc is None or sc.get('active_later') == it['id']:
+            return
+        running, reason = self._run_status(sc)
+        if running:
+            raise self.HttpError(409, reason or 'Another run of this schedule may still be going. Check its chat first.')
+
+        def reserve():
+            sc.pop('active_chat', None)
+            sc['active_later'] = it['id']
+
+        self._change(reserve)
+
+    def on_later_done(self, it, clearing=False):
         """Called by Later when a scheduled queue item finishes (started, failed, unclear, cancelled)."""
         meta = it.get('schedule')
         if not isinstance(meta, dict):
@@ -881,8 +938,12 @@ class Schedules:
         now = self.app.clock()
         with self.lock:
             sc = next((x for x in self.items if x['id'] == sch_id), None)
-            if not sc:
+            if not sc or (clearing and sc.get('active_later') != it.get('id')):
                 return
+            with self.later.lock:
+                current = next((x for x in self.later.items if x['id'] == it.get('id')), None)
+                if current and current['state'] != it['state']:
+                    return  # an earlier attempt finished just before a retry
             if sc.get('active_later') == it.get('id'):
                 if it['state'] in ('failed', 'cancelled'):
                     sc.pop('active_later', None)
@@ -913,6 +974,7 @@ class Schedules:
     def view(self, sc, full=False):
         req = sc['plan']['req']
         prompt = str(req.get('prompt') or '')
+        running, reason = self._run_status(sc)
         out = {
             'id': sc['id'],
             'name': sc.get('name') or '',
@@ -930,9 +992,11 @@ class Schedules:
             'enabled': bool(sc.get('enabled')),
             'next_at': sc.get('next_at'),
             'last_run': sc.get('last_run'),
-            'running': self._is_running(sc),
+            'running': running,
             'history': list(reversed((sc.get('history') or [])[-15:])),
         }
+        if reason:
+            out['hold_reason'] = reason
         if sc.get('blocked_at') and sc.get('blocked_at') == sc.get('next_at'):
             out['blocked'] = True
         return out

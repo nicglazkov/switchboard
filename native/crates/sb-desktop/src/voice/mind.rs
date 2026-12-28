@@ -27,10 +27,30 @@ pub fn safe(s: &str) -> bool {
 }
 
 fn delay(s: &str, duration: f64) -> f64 {
-    let tail = normalized(s);
+    let tail = normalized(&tail(s, 120));
     let last = tail.split_whitespace().next_back().unwrap_or("");
     let complete = s.ends_with(['.', '!', '?', '。', '？', '！']);
-    if s.ends_with(',')
+    if tail == "well"
+        || [
+            "let me think",
+            "i'm thinking",
+            "i think",
+            "i was thinking",
+            "what i mean is",
+            "give me a second",
+            "i guess",
+            "i need",
+            "i want",
+            "i wonder",
+            "maybe",
+            "actually",
+            "hmm",
+        ]
+        .iter()
+        .any(|phrase| tail == *phrase || tail.ends_with(&format!(" {phrase}")))
+        || s.ends_with([',', '…'])
+        || s.ends_with("...")
+        || (!complete && matches!(last, "like" | "that") && tail != "cancel that")
         || matches!(
             last,
             "and"
@@ -41,6 +61,17 @@ fn delay(s: &str, duration: f64) -> f64 {
                 | "or"
                 | "but"
                 | "then"
+                | "the"
+                | "a"
+                | "an"
+                | "to"
+                | "if"
+                | "when"
+                | "for"
+                | "with"
+                | "my"
+                | "your"
+                | "about"
                 | "one"
                 | "two"
                 | "three"
@@ -53,7 +84,7 @@ fn delay(s: &str, duration: f64) -> f64 {
         3.5
     } else if duration >= 60. {
         2.5
-    } else if complete {
+    } else if complete || stops_work(&tail) || tail == "hold on" {
         0.8
     } else {
         1.6
@@ -73,6 +104,7 @@ pub struct Mind {
     pub echo: String,
     pub until: f64,
     ignored: String,
+    ignored_noise: bool,
     committed: String,
     began: f64,
     changed: f64,
@@ -85,44 +117,127 @@ pub fn tail(s: &str, n: usize) -> String {
 }
 
 impl Mind {
+    pub fn interrupted(&mut self, played: &str, progress: bool) {
+        if !progress {
+            self.cut = Some(tail(&format!("{}{}", self.heard, played), 2000));
+        } else if !self.heard.is_empty() {
+            self.cut = Some(tail(&self.heard, 2000));
+        }
+    }
+
     pub fn activity(&mut self, now: f64) {
         if !self.words.is_empty() {
             self.changed = self.changed.max(now);
         }
     }
 
+    pub fn cut_between_sentences(&mut self) {
+        if self.cut.is_none() && !self.heard.is_empty() {
+            self.cut = Some(tail(self.heard.trim_end(), 2000));
+        }
+    }
+
+    pub fn recognize_in_reply(
+        &mut self,
+        input: &str,
+        now: f64,
+        speaking: &str,
+        played: Option<&str>,
+        continuing: bool,
+    ) -> bool {
+        if speaking.is_empty() {
+            let gap = continuing && self.words.is_empty() && !self.suppressed && !self.heard.is_empty();
+            let accepted = self.recognize(input, now, None);
+            if accepted && gap {
+                self.cut_between_sentences();
+            }
+            return accepted;
+        }
+        // The marker arrives at the start of a word. Its sound can already be in the mic,
+        // but only the completed prefix belongs in the interruption record.
+        let Some(prefix) = played else { return self.recognize(input, now, Some("")) };
+        let current = speaking.strip_prefix(prefix).unwrap_or_default().trim_start();
+        let word: String = current.chars().take(48).take_while(|c| !c.is_whitespace()).collect();
+        self.recognize(input, now, Some(&format!("{} {word}", tail(prefix, 120))))
+    }
+
     pub fn recognize(&mut self, input: &str, now: f64, playback: Option<&str>) -> bool {
+        self.recognize_turn(input, now, playback, false)
+    }
+
+    pub fn recognize_turn(&mut self, input: &str, now: f64, playback: Option<&str>, answering: bool) -> bool {
         if self.muted {
             return false;
         }
         let mut text = input.trim().to_owned();
         let phrase = normalized(&text);
-        if phrase.is_empty() || (self.words.is_empty() && matches!(phrase.as_str(), "mm hm" | "mm hmm" | "mhm")) {
+        if phrase.is_empty() {
             return false;
         }
-        if playback.is_some() || now < self.until {
+        let answer = answering
+            && playback.is_none()
+            && matches!(phrase.as_str(), "mmhm" | "mmhmm" | "mm hm" | "mm hmm" | "mhm" | "uh huh");
+        if self.words.is_empty()
+            && !answer
+            && text.len() <= 24
+            && (matches!(
+                phrase.as_str(),
+                "mm" | "mmm"
+                    | "mmh"
+                    | "mmhm"
+                    | "mmhmm"
+                    | "mm hm"
+                    | "mm hmm"
+                    | "mhm"
+                    | "uh huh"
+                    | "uh huhh"
+                    | "mm hum"
+                    | "mmhmmm"
+                    | "m hmm"
+                    | "hm"
+                    | "hmm"
+            ) || matches!(
+                text.to_ascii_lowercase().as_str(),
+                "[cough]" | "[coughing]" | "[noise]" | "[music]" | "(cough)" | "(coughing)" | "[clears throat]"
+            ))
+        {
+            self.ignored = phrase;
+            self.ignored_noise = true;
+            return false;
+        }
+        let command = stops_work(&phrase) || phrase == "hold on";
+        if !command && (playback.is_some() || now < self.until) {
             let recent = if now < self.until { self.echo.as_str() } else { "" };
             let sample = normalized(&format!("{} {}", recent, tail(playback.unwrap_or_default(), 120)));
-            if matches!(phrase.as_str(), "mm hm" | "mm hmm" | "mhm" | "yeah" | "right" | "okay")
-                || format!(" {sample} ").contains(&format!(" {phrase} "))
-            {
+            // A quick answer after the reader finishes is speech unless the reader actually said it.
+            let assent = matches!(phrase.as_str(), "mm hm" | "mm hmm" | "mhm" | "yeah" | "right" | "okay");
+            if (playback.is_some() && assent) || format!(" {sample} ").contains(&format!(" {phrase} ")) {
                 self.ignored = phrase;
+                self.ignored_noise = assent;
                 return false;
             }
         }
-        if !self.ignored.is_empty() {
+        if !command && !self.ignored.is_empty() {
             if phrase == self.ignored {
                 return false;
             }
             if phrase.starts_with(&format!("{} ", self.ignored)) {
-                text =
-                    text.split_whitespace().skip(self.ignored.split_whitespace().count()).collect::<Vec<_>>().join(" ");
-                let rest = normalized(&text);
-                if rest.is_empty()
-                    || playback.is_some_and(|p| format!(" {} ", normalized(p)).contains(&format!(" {rest} ")))
-                {
-                    self.ignored = phrase;
-                    return false;
+                let rest = phrase.strip_prefix(&self.ignored).unwrap_or_default().trim();
+                if self.ignored_noise || (!stops_work(rest) && rest != "hold on") {
+                    let mut inside = false;
+                    let skip = self.ignored.split_whitespace().count();
+                    let start = text
+                        .char_indices()
+                        .filter_map(|(i, c)| {
+                            let word = c.is_alphanumeric() || matches!(c, '\'' | '’');
+                            let begins = !inside && word;
+                            inside = word;
+                            begins.then_some(i)
+                        })
+                        .nth(skip);
+                    if let Some(i) = start {
+                        text = text[i..].to_owned();
+                    }
                 }
             }
         }
@@ -139,13 +254,13 @@ impl Mind {
             self.changed = now;
             self.words = words;
         }
-        let key = normalized(&self.words);
+        let key = normalized(&self.words.chars().take(96).collect::<String>());
         self.locked |= ["take your time", "wait until i'm done", "let me talk", "wait until i ask"]
             .iter()
             .any(|s| key.starts_with(*s));
-        self.release = self.locked
-            && key != "wait until i'm done"
-            && (key == "i'm done" || key.ends_with(" i'm done") || key.ends_with("okay go ahead"));
+        let key = normalized(&tail(&self.words, 100));
+        let ends = |phrase: &str| key == phrase || key.strip_suffix(phrase).is_some_and(|s| s.ends_with(' '));
+        self.release = self.locked && !ends("wait until i'm done") && (ends("i'm done") || ends("okay go ahead"));
         true
     }
 
@@ -172,7 +287,9 @@ impl Mind {
             } else if let Some(at) = self.manual_end {
                 now - at.max(self.changed) >= 0.4
             } else {
-                now - self.changed >= delay(&self.words, now - self.began)
+                let pause = delay(&self.words, now - self.began);
+                let story = self.changed - self.began >= 12. || self.words.len() >= 180;
+                now - self.changed >= if story { pause.max(3.1) } else { pause }
             }
     }
 
@@ -232,6 +349,7 @@ pub struct Feed {
     pub after: Option<u64>,
     pub expect: Option<String>,
     pub working: bool,
+    pub idle: bool,
     seen: HashMap<(u64, String), String>,
     pending: Option<String>,
     mentioned: bool,
@@ -245,6 +363,7 @@ impl Feed {
             self.pending = None;
         }
         self.after = Some(page.end);
+        self.idle = page.working == Some(false);
         self.working = page.working.unwrap_or(self.working);
         let mut out = Vec::new();
         for (idx, item) in page.items.into_iter().enumerate() {
@@ -426,7 +545,10 @@ mod tests {
     fn pauses_follow_the_words_and_long_turns() {
         for (text, seconds, expected) in [
             ("Ready?", 0., 0.8),
-            ("Maybe", 8., 1.6),
+            ("Maybe", 8., 3.5),
+            ("Hold on", 1., 0.8),
+            ("Cancel that", 1., 0.8),
+            ("I want", 1., 3.5),
             ("so", 0., 3.5),
             ("First", 0., 3.5),
             ("Item 3", 0., 3.5),
@@ -490,14 +612,139 @@ mod tests {
     fn only_a_standalone_stop_cancels_work() {
         let mut m = Mind::default();
         assert!(!m.recognize("Mm-hm", 1., None));
-        assert!(!m.recognize("Stop", 2., Some("Stop here")));
-        assert!(m.words.is_empty());
+        assert!(m.recognize("Stop", 2., Some("Stop here")));
+        assert!(stops_work(&normalized(&m.words)));
         for phrase in ["Stop.", "STOP WORKING", "Cancel that"] {
             assert!(stops_work(&normalized(phrase)));
         }
         for phrase in ["Hold on", "Stop after this file", "Do not stop"] {
             assert!(!stops_work(&normalized(phrase)));
         }
+    }
+
+    #[test]
+    fn current_word_is_echo_only_after_the_marker_and_is_not_in_the_cut() {
+        let mut m = Mind::default();
+        let line = "Working on it.";
+        assert!(!m.recognize_in_reply("Working", 1., line, Some(""), true));
+        assert!(!m.recognize_in_reply("Working on", 1.1, line, Some("Working "), true));
+        assert!(m.recognize_in_reply("it", 1.2, line, Some("Working "), true));
+        m.interrupted("Working ", false);
+        assert_eq!(m.cut.as_deref(), Some("Working "));
+        m.clear();
+        assert!(m.recognize_in_reply("Working", 2., line, None, true));
+    }
+
+    #[test]
+    fn an_interruption_between_sentences_includes_only_the_completed_reply() {
+        let mut m = Mind { heard: "First. ".into(), ..Default::default() };
+        assert!(!m.recognize_in_reply("Mm", 1., "", None, true));
+        assert!(m.cut.is_none());
+        assert!(m.recognize_in_reply("Which one?", 2., "", None, true));
+        let draft = Draft::new("work:chat", &new_id(), &m, 2);
+        assert_eq!(draft.prep["heard"], "First.");
+        assert_eq!(draft.prep["cut"], true);
+        let mut done = Mind { heard: "First. ".into(), ..Default::default() };
+        assert!(done.recognize_in_reply("Which one?", 3., "", None, false));
+        assert!(done.cut.is_none());
+    }
+
+    #[test]
+    fn a_quick_answer_after_playback_is_kept_unless_it_is_echo() {
+        for answer in ["Yeah", "Right", "Okay"] {
+            let mut m = Mind { echo: "Would you like more?".into(), until: 3., ..Default::default() };
+            assert!(m.recognize(answer, 2.5, None));
+            assert_eq!(m.words, answer);
+            m.clear();
+            m.echo = answer.into();
+            assert!(!m.recognize(answer, 2.6, None));
+        }
+    }
+
+    #[test]
+    fn short_assent_only_after_a_question() {
+        for sound in ["Mm-hmm", "Mhm", "Uh huh"] {
+            let mut m = Mind::default();
+            assert!(!m.recognize(sound, 1., None));
+            let mut m = Mind::default();
+            assert!(m.recognize_turn(sound, 2., None, true));
+            assert_eq!(m.words, sound);
+            m.clear();
+            m.muted = true;
+            assert!(!m.recognize_turn(sound, 3., None, true));
+        }
+    }
+
+    #[test]
+    fn noise_does_not_cut_speech_or_hide_a_later_command() {
+        for sound in ["[cough]", "Mm", "Mm-hmm", "Mmhmm", "Uh huh"] {
+            let mut m = Mind::default();
+            assert!(!m.recognize(sound, 1., Some("Working on it.")));
+            assert!(!m.suppressed);
+            assert!(m.recognize(&format!("{sound} hold on"), 1.2, Some("Working on it.")));
+            assert_eq!(m.words, "hold on");
+        }
+    }
+
+    #[test]
+    fn echo_never_turns_a_negative_into_a_command() {
+        let mut m = Mind::default();
+        assert!(!m.recognize("don't", 1., Some("don't")));
+        assert!(m.recognize("don't stop", 2., Some("don't")));
+        assert_eq!(m.words, "don't stop");
+    }
+
+    #[test]
+    fn closing_between_sentences_keeps_an_earlier_interruption() {
+        let mut m = Mind::default();
+        m.cut_between_sentences();
+        assert!(m.cut.is_none());
+        m.heard = "First. ".into();
+        m.cut_between_sentences();
+        m.heard.push_str("Later. ");
+        m.cut_between_sentences();
+        assert_eq!(m.cut.as_deref(), Some("First."));
+    }
+
+    #[test]
+    fn progress_and_unplayed_words_are_not_heard() {
+        let mut m = Mind { heard: "First. ".into(), ..Default::default() };
+        m.interrupted("Still", true);
+        assert_eq!(m.cut.as_deref(), Some("First. "));
+        m.interrupted("Second", false);
+        assert_eq!(m.cut.as_deref(), Some("First. Second"));
+    }
+
+    #[test]
+    fn absence_of_work_status_is_not_idle() {
+        let mut feed = Feed::default();
+        feed.read(page(json!([]), false), false);
+        assert!(feed.idle);
+        let mut unknown = page(json!([]), false);
+        unknown.working = None;
+        feed.read(unknown, false);
+        assert!(!feed.idle);
+    }
+
+    #[test]
+    fn repeating_the_hold_request_does_not_finish_a_story() {
+        let mut m = Mind::default();
+        m.recognize("Take your time", 1., None);
+        m.seal();
+        m.recognize("First point. Please wait until I’m done.", 2., None);
+        assert!(!m.due(30.));
+        m.seal();
+        m.recognize("Now I’m done.", 31., None);
+        assert!(m.due(32.));
+    }
+
+    #[test]
+    fn a_breath_in_a_story_does_not_send_it() {
+        let mut m = Mind::default();
+        m.recognize("First", 1., None);
+        m.recognize("First part.", 14., None);
+        assert!(!m.due(17.));
+        assert!(m.due(17.2));
     }
 
     #[test]

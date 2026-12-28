@@ -131,10 +131,8 @@ class LinksOutTest(Base):
     def link(self, rel):
         p = self.root / rel
         p.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            p.symlink_to(net_path(self.away), target_is_directory=True)
-        except OSError:
-            self.skipTest('no right to make links here')
+        from tests.helpers import fixture_symlink
+        fixture_symlink(net_path(self.away), p, target_is_directory=True)
         self.links.append(str(p))
 
     @contextlib.contextmanager
@@ -248,6 +246,7 @@ class LinksOutTest(Base):
                 self.check(name, lambda: call(self.sb, self.repo))
 
     def test_a_skills_folder_that_leads_out_of_the_project_is_not_listed(self):
+        from tests.helpers import fixture_symlink
         out = self.home / 'Documents'
         (out / 's').mkdir(parents=True)
         (out / 's' / 'SKILL.md').write_text('---\nname: priv\n---\n')
@@ -255,8 +254,9 @@ class LinksOutTest(Base):
         (self.repo / '.git').mkdir()
         for n in ('.claude', '.agents'):
             (self.repo / n).mkdir()
-            (self.repo / n / 'skills').symlink_to(out, target_is_directory=True)
-        (self.repo / '.claude' / 'settings.json').symlink_to(out / 'settings.json')
+            fixture_symlink(out, self.repo / n / 'skills', target_is_directory=True)
+        with self.subTest(link='settings'):
+            fixture_symlink(out / 'settings.json', self.repo / '.claude' / 'settings.json')
         opened, real = [], {n: getattr(os, n) for n in ('open', 'scandir', 'listdir')}
 
         def note(n):
@@ -336,12 +336,10 @@ class LinksOutTest(Base):
         (self.root / 'real' / '.git' / 'HEAD').write_text('ref: refs/heads/main\n')
         other = self.home / 'other'
         (other / '.git').mkdir(parents=True)
-        try:
-            (self.root / 'mine').symlink_to(other, target_is_directory=True)
-            (self.root / 'wt').mkdir()
-            (self.root / 'wt' / '.git').symlink_to(self.root / 'real' / '.git', target_is_directory=True)
-        except OSError:
-            self.skipTest('no right to make links here')
+        from tests.helpers import fixture_symlink
+        fixture_symlink(other, self.root / 'mine', target_is_directory=True)
+        (self.root / 'wt').mkdir()
+        fixture_symlink(self.root / 'real' / '.git', self.root / 'wt' / '.git', target_is_directory=True)
         self.assertIn('mine', [x['folder'] for x in self.sb.list_folders(0)])
         self.assertIn('mine', self.sb._repos(self.root, 30))
         self.assertEqual(self.sb._git_branch(str(self.root / 'wt')), 'main')

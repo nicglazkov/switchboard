@@ -151,6 +151,8 @@ class MasterJobs(checks.Checks):
         self.file = app.state_dir / 'master_jobs.json'
         self.lock = threading.RLock()
         self.operations = {}
+        self.stop_pending = set()
+        self.stop_active = set()
         self.poll_lock = threading.Lock()
         self.jobs = {}
         self.mem = durable.Memory(self.file, self._take, indent=None)
@@ -626,6 +628,9 @@ class MasterJobs(checks.Checks):
         j = self.jobs[jid]
         m = j['master']
         if j['state'] != 'running':
+            with self.lock:
+                m.update(status='dead')
+                self._save()
             raise self.HttpError(409, 'The job is no longer running.')
         try:
             _, sid = self._launch_chat(m['job'], m['machine'], m['agent'], j['folder'], prompt,
@@ -752,17 +757,36 @@ class MasterJobs(checks.Checks):
             j = self._need_job(jid)
             if 'expected_limits' in body and body['expected_limits'] != j.get('limits'):
                 raise self.HttpError(409, 'The limits changed. Reload the job and try again.')
-            j['limits'] = limits
-            j['limit_hit'] = None
-            j['updated'] = self.app.clock()
-            self._save()
+            self._record(j, limits=limits, limit_hit=None, updated=self.app.clock())
             out = self._detail(j)
         self.app.bump()
         return {'ok': True, 'job': out}
 
-    @serialized
     def stop(self, jid):
-        """POST /api/master/<id>/stop: stops ALL workers, cancels queued work, stops master, retains worktrees."""
+        """Close admission immediately. Only the gate owner can safely settle a launch already underway."""
+        with self.lock:
+            j = self._need_job(jid)
+            gate = self.operations.setdefault(jid, threading.RLock())
+            if not gate.acquire(blocking=False):
+                if j['state'] != 'stopped' and jid not in self.stop_active and jid not in self.stop_pending:
+                    j.update(state='stopping', updated=self.app.clock())
+                    self.stop_pending.add(jid)
+                    self._event(j, 'stop_requested', 'Stop requested during another operation. If the server restarts, retry Stop.')
+                    try:
+                        self._save()
+                    except self.HttpError:
+                        self._event(j, 'stop_unsaved', 'Stop is queued but could not be saved. Check storage and retry Stop.')
+                return {'ok': True, 'job': self._detail(j)}
+            self.stop_active.add(jid)
+        try:
+            return self._finish_stop(jid)
+        finally:
+            with self.lock:
+                self.stop_active.discard(jid)
+                gate.release()
+
+    def _finish_stop(self, jid):
+        """Stop workers and master, cancel queued work and retain worktrees. Caller owns the job gate."""
         with self.lock:
             j = self._need_job(jid)
             if any(e.get('state') == 'uncertain' for e in j.get('merge_queue', [])):
@@ -776,11 +800,16 @@ class MasterJobs(checks.Checks):
             workers = list((j.get('workers') or {}).items())
             master = dict(j.get('master') or {})
             base_branch = j.get('base_branch')
+            self.stop_pending.discard(jid)
             # Cancel queued merge entries
             for mq in j.get('merge_queue') or []:
                 if mq.get('state') == 'queued':
                     mq['state'] = 'cancelled'
-            self._save()
+            try:
+                self._save()
+            except self.HttpError:
+                # Keep trying to stop known chats. Later saves still report any persistent failure.
+                self.log('Could not save the stop request. Continuing to stop chats.')
 
         pending = []
         for c in self._reviews(j):
@@ -818,7 +847,13 @@ class MasterJobs(checks.Checks):
             verified = self.app._call(j['machine'], dict(verb='wt_merge', verify_only=True,
                 repo=j['repo'], folder=j['folder'], job_id=jid, branch=entry['branch'],
                 base_branch=entry['base_branch'], head=entry.get('head'), base_head=entry.get('base_head')))
-            if not verified.get('already_merged'):
+            if verified.get('conflict') is True and verified.get('merged') is False:
+                with self.lock:
+                    entry.update(state='conflict', files=verified.get('files') or [], finished_at=self.app.clock(),
+                                 error='Both commits are intact. Compare the conflicting copies.')
+                    self._save()
+                continue
+            if verified.get('already_merged') is not True or verified.get('merged') is not True:
                 raise self.HttpError(409, 'Chats stopped. Check the unconfirmed merge on the integration computer.')
             with self.lock:
                 entry.update(state='merged', sha=verified['sha'], finished_at=self.app.clock(), error=None)
@@ -1057,6 +1092,11 @@ class MasterJobs(checks.Checks):
             w['assigned_task'] = prompt
             if (j.get('final') or {}).get('status') == 'checking':
                 raise self.HttpError(409, 'Wait for the final review before adding work.')
+            # Keep the job, previous worker and task together until the reservation is saved.
+            touched = [j] + ([j['workers'][replaces]] if replaces else [])
+            if task_id:
+                touched.extend(t for t in j.get('tasks') or [] if t.get('id') == task_id)
+            before = [(row, dict(row)) for row in touched]
             checks.archive_pictures(j)
             j.pop('final', None)
             j['workers'][wid] = w
@@ -1072,7 +1112,15 @@ class MasterJobs(checks.Checks):
                         t['branch'] = branch
                         if t.get('status') in (None, 'todo', 'pending'):
                             t['status'] = 'in_progress'
-            self._save()
+            try:
+                self._save()
+            except self.HttpError:
+                del j['workers'][wid]
+                for row, saved in before:
+                    row.clear()
+                    row.update(saved)
+                self._rebuild_index()
+                raise
 
         if queue_why:
             self.app.bump()
@@ -1109,6 +1157,8 @@ class MasterJobs(checks.Checks):
             with self.lock:
                 cur = j['workers'][wid]
                 cur.update(worktree=wt_spec, worktree_path=wt.get('path'), repo=wt['repo'], base_branch=base_branch)
+                if j['state'] != 'running':
+                    raise self.HttpError(409, 'The job stopped before the worker could start.')
                 if wt.get('needs_approval') is not False:
                     self._save()
                     raise self.HttpError(409, 'This worker folder needs approval. No chat started. Review the saved folder.')
@@ -1367,6 +1417,8 @@ class MasterJobs(checks.Checks):
         with self.lock:
             j = self._need_job(jid)
             w = self._need_worker(j, wid)
+            if j['state'] != 'running':
+                raise self.HttpError(409, 'The job is not running.')
             head, base_head = body.get('head'), body.get('base_head')
             if not all(isinstance(x, str) and re.fullmatch('[0-9a-f]{40}|[0-9a-f]{64}', x) for x in (head, base_head)):
                 raise self.HttpError(409, 'Review the worker and integration commits and supply both full commit IDs.')
@@ -1443,20 +1495,21 @@ class MasterJobs(checks.Checks):
                     raise self.HttpError(409, 'Check these commits before merging.')
                 if not entry.get('head') or not entry.get('base_head') or j.get('check_cmd'):
                     raise self.HttpError(409, 'Review this older merge manually.')
-                status = self.app._call(w['machine'], {'verb': 'wt_status', 'worktree': w['worktree']})
-                if (status.get('dirty') is not False or status.get('branch') != w['branch']
-                        or status.get('head') != entry['head'] or status.get('repo') != w.get('repo')):
-                    raise self.HttpError(409, 'The worker changed or has unsaved work. Review it again.')
-                if entry['machine'] != int_machine:
-                    bun = self.app._call(entry['machine'], {
-                        'verb': 'wt_bundle', 'folder': entry['repo_folder'], 'branch': entry['branch'],
-                        **({'base_branch': entry['base_branch']} if entry.get('base_branch') else {}),
-                    }, timeout=120)
-                    if bun.get('head') != entry['head']:
-                        raise self.HttpError(409, 'The remote commit changed. Review it again.')
-                    self.app._call(int_machine, {
-                        'verb': 'wt_fetch', 'repo': j['repo'], 'head': entry['head'], 'folder': int_folder, 'branch': entry['branch'], 'data': bun['data'],
-                    }, timeout=120)
+                if not entry.get('verify_only'):
+                    status = self.app._call(w['machine'], {'verb': 'wt_status', 'worktree': w['worktree']})
+                    if (status.get('dirty') is not False or status.get('branch') != w['branch']
+                            or status.get('head') != entry['head'] or status.get('repo') != w.get('repo')):
+                        raise self.HttpError(409, 'The worker changed or has unsaved work. Review it again.')
+                    if entry['machine'] != int_machine:
+                        bun = self.app._call(entry['machine'], {
+                            'verb': 'wt_bundle', 'folder': entry['repo_folder'], 'branch': entry['branch'],
+                            **({'base_branch': entry['base_branch']} if entry.get('base_branch') else {}),
+                        }, timeout=120)
+                        if bun.get('head') != entry['head']:
+                            raise self.HttpError(409, 'The remote commit changed. Review it again.')
+                        self.app._call(int_machine, {
+                            'verb': 'wt_fetch', 'repo': j['repo'], 'head': entry['head'], 'folder': int_folder, 'branch': entry['branch'], 'data': bun['data'],
+                        }, timeout=120)
                 with self.lock:
                     if j['state'] != 'running' or j['workers'][wid]['state'] != 'merging':
                         nxt['state'] = 'queued' if j['state'] == 'paused' and j['workers'][wid]['state'] == 'merging' else 'cancelled'
@@ -1469,6 +1522,9 @@ class MasterJobs(checks.Checks):
                     **({'base_branch': entry['base_branch']} if entry.get('base_branch') else {}),
                     **({'check_cmd': j['check_cmd']} if j.get('check_cmd') else {}),
                 }, timeout=360)
+                if not ((res.get('merged') is True and not res.get('conflict') and res.get('sha'))
+                        or (res.get('merged') is False and res.get('conflict') is True)):
+                    raise self.HttpError(409, 'Could not confirm the merge. Check the integration branch.')
             except Exception as e:
                 err_msg = str(e)[:400]
             now = self.app.clock()
@@ -1514,7 +1570,7 @@ class MasterJobs(checks.Checks):
                     self._event(j, f'merge_{kind}', f"Worker {wid} needs review ({kind}): {why}", wid=wid)
                 j['updated'] = now
                 self._save()
-            if cur_entry and cur_entry['state'] == 'conflict' and cur_w and j['state'] == 'running':
+            if cur_entry and cur_entry['state'] == 'conflict' and not entry.get('verify_only') and cur_w and j['state'] == 'running':
                 files = json.dumps(cur_entry['files'])
                 try:
                     self._tool_message(jid, {
@@ -1769,11 +1825,15 @@ class MasterJobs(checks.Checks):
                     if changed:
                         self._save()
                     return
-                queued['machine'] = picked
-                queued['state'] = 'starting'
-                queued['note'] = None
                 wid = queued['id']
-                self._save()
+                before = dict(queued)
+                queued.update(machine=picked, state='starting', note=None)
+                try:
+                    self._save()
+                except self.HttpError:
+                    queued.clear()
+                    queued.update(before)
+                    raise
             try:
                 self._start_worker_now(jid, wid)
             except Exception:
@@ -1811,7 +1871,7 @@ class MasterJobs(checks.Checks):
             seq, master = j.get('pending_event'), dict(j['master'])
             if not seq or j['state'] != 'running' or master.get('status') != 'idle':
                 return
-        body = dict(machine=master['machine'], sid=master['sid'], when='idle',
+        body = dict(machine=master['machine'], sid=master['sid'], when='idle', wake=False,
                     id=f"event-{j['id']}-{seq}",
                     text="A worker finished or asked a question. Read workers(do='list'). "
                          "Use escalate for questions that need the person.")
@@ -1827,6 +1887,12 @@ class MasterJobs(checks.Checks):
 
     @serialized
     def _poll_job(self, jid, snap_by_name, usage=None):
+        with self.lock:
+            pending = jid in self.stop_pending
+        if pending:
+            # Consume only a queued request. An attempted Stop with a lost reply needs a manual retry.
+            self.stop(jid)
+            return
         with self.lock:
             j = self.jobs[jid]
             if j['state'] in ENDED_JOB or j['state'] == 'stopping':
@@ -1884,6 +1950,31 @@ class MasterJobs(checks.Checks):
             self._drain_queued(jid)
             self._drain_merges(jid)
             return j['state'] == 'running' and self._has_checks(j)
+
+    def inspect_conflict(self, jid, merge_id):
+        with self.lock:
+            j = self._need_job(jid)
+            entry = next((e for e in j.get('merge_queue', []) if e.get('id') == merge_id and merge_id
+                          and e['state'] in ('uncertain', 'conflict')), None)
+            if not entry or not entry.get('head') or not entry.get('base_head'):
+                raise self.HttpError(409, 'Reload the job and check both commits.')
+            machine = j['machine']
+            if 'master_pinned' not in (self.app.fleet.state.get(machine, {}).get('features') or []):
+                raise self.HttpError(409, 'Reconnect and update the integration computer to compare copies.')
+            req = dict(verb='wt_merge', verify_only=True, inspect_conflict=True, job_id=jid,
+                       repo=j['repo'], folder=j['folder'], branch=entry['branch'], base_branch=entry['base_branch'],
+                       head=entry['head'], base_head=entry['base_head'])
+        result = self.app._call(machine, req, timeout=60)
+        if result.get('already_merged') is True:
+            copies = 'The integration branch already contains this worker commit.'
+        elif result.get('conflict') is True and isinstance(result.get('copies'), str) and result['copies']:
+            copies = result['copies']
+        else:
+            raise self.HttpError(409, 'Could not compare the copies. Check both commits on the integration computer.')
+        with self.lock:
+            detail = self._detail(self._need_job(jid))
+            detail['merge_queue'] = [dict(e, copies=copies) if e is entry else e for e in detail['merge_queue']]
+            return {'ok': True, 'job': detail}
 
     @serialized
     def action(self, jid, body):

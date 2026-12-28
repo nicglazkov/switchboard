@@ -87,6 +87,8 @@ impl BoardView {
                         let (hover, press) = (t.hover, t.press);
                         div()
                             .id("hdr-logo")
+                            .role(gpui::Role::Button)
+                            .aria_label("Settings")
                             .flex_none()
                             .h(px(30.))
                             .ml(px(-6.))
@@ -231,6 +233,8 @@ impl BoardView {
             let hover = t.hover;
             div()
                 .id(id)
+                .role(gpui::Role::Button)
+                .aria_label(title)
                 .h(px(30.))
                 .px(px(8.))
                 .flex()
@@ -337,6 +341,9 @@ impl BoardView {
         };
         let mut strip = div().flex().items_center().gap(px(2.)).min_w_0().overflow_hidden().child(
             tab(&t, "tab-board", board_on)
+                .role(gpui::Role::Tab)
+                .aria_label(view.clone())
+                .aria_selected(board_on)
                 .flex_none()
                 .pr(px(10.))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -367,6 +374,9 @@ impl BoardView {
         if self.solo.is_none() {
             strip = strip.child(
                 tab(&t, "tab-history", hist_on)
+                    .role(gpui::Role::Tab)
+                    .aria_label("History")
+                    .aria_selected(hist_on)
                     .flex_none()
                     .pr(px(10.))
                     .when_some(c.app.away_reason(), |d, why| d.opacity(ui::OFF).tooltip(ui::tip_text(why)))
@@ -558,6 +568,9 @@ impl BoardView {
             terms = terms.child(
                 // A tab being renamed is full width, for the name field.
                 term_tab(&t, ("tab", i), on, if editing { TAB_W } else { tab_w })
+                    .role(gpui::Role::Tab)
+                    .aria_label(tb.title.clone())
+                    .aria_selected(on)
                     .on_hover(cx.listener(move |this, h: &bool, _, cx| {
                         let next = if *h {
                             Some(i)
@@ -645,6 +658,8 @@ impl BoardView {
                         d.child(
                             div()
                                 .id(("tab-star-on", i))
+                                .role(gpui::Role::Button)
+                                .aria_label(format!("Unstar {}", tb.title))
                                 .flex_none()
                                 .ml(px(-2.))
                                 .when(can_star, |d| {
@@ -689,6 +704,8 @@ impl BoardView {
                         d.child(
                             div()
                                 .id(("tab-star", i))
+                                .role(gpui::Role::Button)
+                                .aria_label(format!("Star {}", tb.title))
                                 .flex_none()
                                 .size(px(18.))
                                 .flex()
@@ -707,6 +724,8 @@ impl BoardView {
                     .child(
                         div()
                             .id(("tab-x", i))
+                            .role(gpui::Role::Button)
+                            .aria_label(format!("Close tab {}", tb.title))
                             .flex_none()
                             .size(px(18.))
                             .flex()
@@ -795,6 +814,8 @@ impl BoardView {
         let (hover, press) = (t.hover, t.press);
         div()
             .id("tab-all")
+            .role(gpui::Role::Button)
+            .aria_label("All tabs")
             .flex_none()
             .ml(px(4.))
             .h(px(28.))
@@ -892,6 +913,9 @@ impl BoardView {
             list = list.child(
                 div()
                     .id(("all-tab", i))
+                    .role(gpui::Role::Tab)
+                    .aria_label(tb.title.clone())
+                    .aria_selected(on)
                     .relative()
                     .flex_none()
                     .h(px(34.))
@@ -1098,6 +1122,8 @@ impl BoardView {
         let (hover, press) = (t.hover, t.press);
         div()
             .id(if dir < 0 { "tab-left" } else { "tab-right" })
+            .role(gpui::Role::Button)
+            .aria_label(if dir < 0 { "Scroll tabs left" } else { "Scroll tabs right" })
             .flex_none()
             .size(px(24.))
             .when(dir < 0, |d| d.mr(px(2.)))

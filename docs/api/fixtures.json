@@ -203,6 +203,186 @@
       "prompt": "Check tests",
       "rules": true
     },
+    "pr": {
+      "machine": "studio",
+      "sid": "11111111-2222-3333-4444-555555555555",
+      "title": "Example",
+      "github": "example/repo",
+      "branch": "work",
+      "base": "main",
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "account": "example",
+      "from": "example/repo"
+    },
+    "subchats/decline/clear": {
+      "machine": "studio",
+      "sid": "11111111-2222-3333-4444-555555555555",
+      "id": "example"
+    },
+    "server/restart": {},
+    "server/update": {
+      "version": "1.0.1",
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "keys/mode": {
+      "keys": "off"
+    },
+    "server/login": {
+      "on": true
+    },
+    "pair": {},
+    "pair_device": {},
+    "setup_fix": {
+      "machine": "studio",
+      "fix": "mcp-path"
+    },
+    "term": {
+      "machine": "studio",
+      "sid": "11111111-2222-3333-4444-555555555555"
+    },
+    "model_switch": {
+      "machine": "studio",
+      "sid": "11111111-2222-3333-4444-555555555555",
+      "op": "dismiss"
+    },
+    "chat-evidence": {
+      "machine": "studio",
+      "sid": "11111111-2222-3333-4444-555555555555",
+      "op": "previews"
+    },
+    "remote_run": {
+      "to": "laptop",
+      "folder": "example",
+      "command": "echo example",
+      "run_id": "r-0123456789ab"
+    },
+    "remote_run/<run>/stop": {},
+    "subchats/tell_parent": {
+      "from": {
+        "machine": "studio",
+        "sid": "bbbbbbbb-2222-3333-4444-555555555555"
+      },
+      "text": "Review complete."
+    },
+    "subchats/<did>/tell": {
+      "from": {
+        "machine": "studio",
+        "sid": "11111111-2222-3333-4444-555555555555"
+      },
+      "text": "Please check the example again."
+    },
+    "subchats": {
+      "from": {
+        "machine": "studio",
+        "sid": "11111111-2222-3333-4444-555555555555"
+      },
+      "task": "Review the example.",
+      "id": "d-123456789abc"
+    },
+    "setup/options/answer": {
+      "answer": "keep"
+    },
+    "voice_plan": {
+      "machine": "studio",
+      "sid": "11111111-2222-3333-4444-555555555555",
+      "op": "start",
+      "sdp": "v=0",
+      "session": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "confirmed": true
+    },
+    "voice_mode": {
+      "machine": "studio",
+      "sid": "11111111-2222-3333-4444-555555555555",
+      "op": "off",
+      "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "upload": {
+      "machine": "studio",
+      "name": "example.txt",
+      "data": "SGk="
+    },
+    "job/cancel": {
+      "job": "example"
+    },
+    "shared_files/apply": {
+      "id": "claude:CLAUDE.md",
+      "source": "studio",
+      "targets": [
+        "laptop"
+      ],
+      "source_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "expected": {
+        "laptop": null
+      }
+    },
+    "shared_files/undo": {
+      "id": "claude:CLAUDE.md"
+    },
+    "event": {
+      "event": "ping",
+      "machine": "studio",
+      "session_id": "11111111-2222-3333-4444-555555555555",
+      "why": "stop"
+    },
+    "todo/send": {
+      "machine": "studio",
+      "sid": "11111111-2222-3333-4444-555555555555"
+    },
+    "todo/agent": {
+      "from": {
+        "machine": "studio",
+        "sid": "11111111-2222-3333-4444-555555555555"
+      },
+      "do": "list"
+    },
+    "updates/later": {
+      "id": "server",
+      "target": "1.0"
+    },
+    "continue": {
+      "machine": "studio",
+      "sid": "11111111-2222-3333-4444-555555555555",
+      "to": "laptop",
+      "folder": "example",
+      "preview": true
+    },
+    "refresh": {},
+    "live": {
+      "job": "example",
+      "token": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    },
+    "shared_files/note": {
+      "machine": "studio",
+      "sid": "11111111-2222-3333-4444-555555555555",
+      "action": "choose",
+      "note_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "other_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "revision": "0"
+    },
+    "voice": {
+      "session": "example-session-01",
+      "text": "What needs me?"
+    },
+    "shared_files/mode": {
+      "id": "claude:CLAUDE.md",
+      "mode": "shared",
+      "source": "studio"
+    },
+    "shared_files/diff": {
+      "id": "claude:CLAUDE.md",
+      "source": "studio",
+      "targets": [
+        "laptop"
+      ]
+    },
+    "widget-token": {
+      "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "Example"
+    },
+    "devices": {
+      "token": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "name": "Example"
+    },
     "tabs": {
       "device": "work",
       "tabs": [
@@ -260,7 +440,7 @@
       "name": "Work"
     },
     "library/publish": {
-      "upload": "example",
+      "upload": "ffffffffffffffffffffffffffffffff",
       "offset": 0,
       "data": ""
     },

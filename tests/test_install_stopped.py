@@ -1,7 +1,7 @@
 """install-server.sh stopped at any step by Ctrl-C (INT), TERM or a closed terminal window (HUP), which reach the whole
 process group, as they do from a terminal (#538). Afterwards one complete version is there, its parts run, and the exit
 code and the text are true. Made-up home folders and stand-ins for systemd and launchd, as in test_update_killed."""
-import concurrent.futures, os, shutil, signal, subprocess, sys, time, unittest
+import concurrent.futures, json, os, shutil, signal, subprocess, sys, time, unittest
 from tests import test_install_server as scripts
 from tests import test_update_killed as killed
 from tests.helpers import free_port
@@ -202,7 +202,9 @@ class StoppedInstallTest(scripts.Installs):
         for d in (run, units, cfg):
             d.mkdir(parents=True)
         (cfg / 'node.json').write_text('{"hub": "https://other.example:8132"}')  # pre-existing link stays
-        (cfg / 'server.json').write_text('{"kept": true}')  # pre-existing settings stay
+        original = {'kept': True, 'origins': ['http://127.0.0.1:8130']}
+        (cfg / 'server.json').write_text(json.dumps(original))
+        (cfg / 'downloads.json').write_text('{"node":"http://127.0.0.1:8131/node"}')
         for n in names:
             (run / n).write_text('down\n')
         # (of its own: two installs that look at one port at the same moment take each other for a program that has it, on a Mac)
@@ -240,8 +242,10 @@ class StoppedInstallTest(scripts.Installs):
             running = up()
             if left or running:
                 wrong.append(f'after stop: {left} left, {running} run, {out[-500:]}')
-            if (cfg / 'node.json').read_text() != '{"hub": "https://other.example:8132"}' or (cfg / 'server.json').read_text() != '{"kept": true}':
+            if (cfg / 'node.json').read_text() != '{"hub": "https://other.example:8132"}' or json.loads((cfg / 'server.json').read_text()) != original:
                 wrong.append('pre-existing config was changed or removed')
+            if json.loads((cfg / 'downloads.json').read_text()) != {'node': 'http://127.0.0.1:8131/node'}:
+                wrong.append('pre-existing downloads address was changed')
             if after == 'again':
                 code, out = runs(*install, STOP_AT='')
                 if code or (share / 'app/VERSION').read_text().split()[0] != NEW or len(up()) < 3:

@@ -139,6 +139,23 @@ impl Want {
         serde_json::json!({"model": self.model, "effort": self.effort, "perm": self.perm, "chrome": self.chrome, "computer": self.computer, "other": self.other.trim(), "flags": flags})
     }
 
+    fn toggle_active(&mut self, name: &str, value: Option<&str>) {
+        let kept = self.keeps(name, value);
+        match name {
+            "--chrome" => self.chrome = !kept,
+            "--computer-use" => self.computer = !kept,
+            "--fast-mode" => self.fast = !kept,
+            "--output-style" => self.style = if kept { String::new() } else { value.unwrap_or_default().into() },
+            "--agent" => self.agent = if kept { String::new() } else { value.unwrap_or_default().into() },
+            "--add-dir" => {
+                let dir = value.unwrap_or_default();
+                if kept { self.dirs.retain(|d| d != dir) } else { self.dirs.push(dir.into()) }
+            }
+            _ if kept => self.extra.retain(|f| !(f[0] == name && f.get(1).map(String::as_str) == value)),
+            _ => self.extra.push(std::iter::once(name.to_string()).chain(value.map(str::to_string)).collect()),
+        }
+    }
+
     /// Is this "Active now" row still in what the user wants?
     pub fn keeps(&self, name: &str, value: Option<&str>) -> bool {
         match name {
@@ -748,30 +765,7 @@ impl BoardView {
                         ui::icon_btn(&t, SharedString::from(format!("fl-rm-{i}")), if kept { "x" } else { "undo" }, 26.)
                             .aria_label(format!("{} {}", if kept { "Remove" } else { "Restore" }, x.label))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                let (name, val) = (name.clone(), val.clone());
-                                this.flags_pick(
-                                    move |w| {
-                                        let kept = w.keeps(&name, val.as_deref());
-                                        match name.as_str() {
-                                            "--chrome" => w.chrome = !kept,
-                                            "--computer-use" => w.computer = !kept,
-                                            "--add-dir" => {
-                                                let v = val.clone().unwrap_or_default();
-                                                if kept { w.dirs.retain(|d| *d != v) } else { w.dirs.push(v) }
-                                            }
-                                            _ => {
-                                                if kept {
-                                                    w.extra.retain(|f| !(f[0] == name && f.get(1) == val.as_ref()))
-                                                } else {
-                                                    w.extra.push(
-                                                        std::iter::once(name.clone()).chain(val.clone()).collect(),
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    },
-                                    cx,
-                                )
+                                this.flags_pick(|w| w.toggle_active(&name, val.as_deref()), cx)
                             }))
                             .into_any_element()
                     }),
@@ -1339,6 +1333,8 @@ fn plural(n: usize, one: &str) -> String {
 fn chip(t: &Theme, id: impl Into<gpui::ElementId>, on: bool, label: &str) -> gpui::Stateful<gpui::Div> {
     let (hover, press) = (t.hover, t.press);
     ui::focusable(div().id(id.into()), t)
+        .role(gpui::Role::Button)
+        .aria_label(label.to_string())
         .flex_none()
         .h(px(28.))
         .px(px(10.))
@@ -1506,6 +1502,18 @@ mod tests {
         assert!(w.keeps("--output-style", Some("Concise")) && !w.keeps("--output-style", Some("Learning")));
         let flags = w.body()["flags"].clone();
         assert_eq!(flags, serde_json::json!([["--fast-mode"], ["--output-style", "Concise"], ["--agent", "reviewer"]]));
+    }
+
+    #[test]
+    fn active_rows_remove_and_restore_their_own_controls() {
+        for x in [item("--fast-mode", None), item("--output-style", Some("Concise")), item("--agent", Some("review"))] {
+            let original = Want::of(&ApiFlagsView { active: vec![x.clone()], ..Default::default() });
+            let mut want = original.clone();
+            want.toggle_active(&x.name, x.value.as_deref());
+            assert_eq!(want.body()["flags"], serde_json::json!([]));
+            want.toggle_active(&x.name, x.value.as_deref());
+            assert_eq!(want, original);
+        }
     }
 
     #[test]

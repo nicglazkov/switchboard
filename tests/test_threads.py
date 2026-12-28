@@ -331,6 +331,42 @@ class ThreadsTest(unittest.TestCase):
         self.assertEqual([(x['machine'], x['sid'], x['history_count']) for x in r['rows']], [('desk', sid(2), 1)])
         self.assertEqual([h['sid'] for h in r['rows'][0]['history']], [sid(1)], 'only what came before it')
 
+    def test_long_chain_cannot_link_back(self):
+        t = self.make().feat.threads
+        t.chats = {str(i): dict(machine='desk', sid=str(i)) for i in range(601)}
+        t._save_store(dict(links={str(i): dict(to=str(i-1)) for i in range(1, 601)}))
+        with self.assertRaisesRegex(ValueError, 'already continues'):
+            t.link('0', '600')
+
+    def test_link_cannot_check_a_locked_file_then_edit_a_different_read(self):
+        t = self.make().feat.threads
+        t.chats = {k: dict(machine='desk', sid=k) for k in 'ab'}
+        t.link('b', 'a')
+        features.durable._bak(t.path).write_bytes(b'{}')
+        original = features.durable._read
+        failed = False
+
+        def locked_once(path, waits):
+            nonlocal failed
+            if path == t.path and not failed:
+                failed = True
+                return False  # durable._read exhausted its retries
+            return original(path, waits)
+
+        with mock.patch.object(features.durable, '_read', locked_once), self.assertRaises(OSError):
+            t.link('a', 'b')
+        self.assertEqual(set(t.store()['links']), {'b'})
+
+    def test_loop_keeps_an_incoming_link(self):
+        from unittest.mock import patch
+        t = self.make().feat.threads
+        chats = {k: dict(machine='desk', sid=k) for k in 'abc'}
+        data = dict(auto={'a': dict(to='b')}, links={'b': dict(to='c'), 'c': dict(to='b')}, unlinked={})
+        with patch.object(t, 'store', return_value=data):
+            result = t.parents(chats)
+        self.assertEqual(result['a'][0], 'b')
+        self.assertEqual(len(result), 2)
+
     def test_loops_are_cut(self):
         app = self.make()
         self.m.replaced['desk'] = [dict(chat(1, 'X', 50, 40), how='fresh', by={'machine': 'desk', 'sid': sid(2)}),
@@ -430,6 +466,27 @@ class QuietSaves(unittest.TestCase):
             return {'ok': True, 'rows': rows, 'all': {r['sid']: r['mtime'] for r in self.held}, 'partial': self.partial}
         app._call = call
         return app.feat.browse
+
+    def test_incomplete_inventory_keeps_the_index(self):
+        from unittest.mock import patch
+        b = self.browse()
+        self.assertTrue(b.refresh('desk'))
+        self.partial, self.held = True, []
+        self.assertTrue(b.refresh('desk', force=True))
+        self.assertIn(sid(1), b.idx['desk']['rows'])
+        with patch.object(b.app, '_call', return_value={'ok': True}):
+            self.assertFalse(b.refresh('desk', force=True))
+        for invalid in (dict(rows=[None]), dict(rows=[{}]), dict(rows=[{'sid': ''}]), dict(partial=[])):
+            with patch.object(b.app, '_call', return_value={'ok': True, 'all': {}, 'rows': [], **invalid}):
+                self.assertFalse(b.refresh('desk', force=True))
+                self.assertIn(sid(1), b.idx['desk']['rows'])
+        b.app._fleet_shut = True
+        with patch.object(b.app.fleet, 'machines', {}), patch.object(b.app.fleet, 'snapshot', return_value={'machines': []}):
+            b.refresh_all()
+        self.assertIn(sid(1), b.idx['desk']['rows'])
+        self.partial = False
+        self.assertTrue(b.refresh('desk', force=True))
+        self.assertFalse(b.idx['desk']['rows'])
 
     def test_an_hour_with_no_news_saves_nothing(self):
         b = self.browse()

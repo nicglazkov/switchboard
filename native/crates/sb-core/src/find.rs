@@ -537,6 +537,7 @@ impl Found {
         let mut left: Vec<&Around> = near.iter().collect();
         let mut past = Vec::new();
         let mut looked = 0;
+        let mut overflow = false;
         'all: for (s, p) in self.past.iter().enumerate().rev() {
             for (n, m) in p.hits.at.iter().enumerate().rev() {
                 if let Some(from) = self.shown_from
@@ -553,15 +554,15 @@ impl Found {
                         continue;
                     }
                 }
-                past.push(Hit::Past { slab: s, n });
                 if past.len() == MOST {
+                    overflow = true;
                     break 'all;
                 }
+                past.push(Hit::Past { slab: s, n });
             }
         }
-        self.more = past.len() == MOST
-            || self.past.iter().any(|p| p.hits.more)
-            || self.here.as_ref().is_some_and(|(_, h)| h.more);
+        self.more =
+            overflow || self.past.iter().any(|p| p.hits.more) || self.here.as_ref().is_some_and(|(_, h)| h.more);
         self.hits.extend(past.into_iter().rev());
         let here = self.here.as_ref().map_or(0, |(_, h)| h.at.len());
         self.hits.extend((0..here).map(Hit::Here));
@@ -857,6 +858,18 @@ mod tests {
     fn put(f: &mut Found, here: Hay, q: &str) {
         let hits = all(&here, q, true);
         f.here = Some((Arc::new(here), Arc::new(hits)));
+    }
+
+    #[test]
+    fn exactly_the_limit_in_the_transcript_is_a_complete_count() {
+        let old = said(serde_json::json!([{"k":"text", "o":2, "text":"x".repeat(MOST)}]));
+        let mut f = found(Hay::default(), vec![old], "x");
+        assert_eq!((f.past_count(), f.more), (MOST, false));
+        let older = said(serde_json::json!([{"k":"text", "o":1, "text":"x"}]));
+        f.past.insert(0, Past { hits: Arc::new(all(&older.hay, "x", true)), slab: Arc::new(older) });
+        f.line_up(false);
+        assert_eq!((f.past_count(), f.more), (MOST, true));
+        assert_eq!(f.block(f.hits[0]).unwrap().0.at, 2);
     }
 
     #[test]

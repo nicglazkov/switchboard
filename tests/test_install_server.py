@@ -225,27 +225,30 @@ class StartupWait(unittest.TestCase):
 
     def test_last_interval_counts_before_rollback(self):
         # Exercise the installer's actual wait with a fake clock and no listener.
+        from tests.helpers import run_installer_bash
         script = (INSTALL / 'install-server.sh').read_text(encoding='utf-8')
         start = script.index('wait_for_answer() {')
         wait = script[start:script.index('\n}', start) + 2]
-        result = subprocess.run(['bash', '-c', wait + '''
+        result = run_installer_bash(wait + '''
 ANSWER_WAIT=3
 calls=0
 answers() { SECONDS=$((SECONDS + 2)); calls=$((calls + 1)); return 1; }
 sleep() { :; }
 wait_for_answer
 echo "$? $calls"
-'''], text=True, capture_output=True, check=True)
+''', text=True, capture_output=True)
+        result.check_returncode()
         self.assertEqual(result.stdout.strip(), '1 2', result.stderr)
         for ready, code, elapsed in [(0, 0, 0), (1, 0, 1), (2, 1, 1)]:
-            result = subprocess.run(['bash', '-c', wait + '''
+            result = run_installer_bash(wait + '''
 ANSWER_WAIT=1
 now=0
 answers() { [ "$now" -ge "$ready" ]; }
 sleep() { now=$((now + $1)); }
 wait_for_answer
 echo "$? $now"
-'''], env=dict(os.environ, ready=str(ready)), text=True, capture_output=True, check=True)
+''', env=dict(os.environ, ready=str(ready)), text=True, capture_output=True)
+            result.check_returncode()
             self.assertEqual(result.stdout.strip(), f'{code} {elapsed}', result.stderr)
 
 
@@ -566,6 +569,112 @@ while not pathlib.Path({str(flag_go)!r}).exists() and time.time() < end:
 
 
 class ServerUpdate(Installs):
+    def test_failed_hub_restore_keeps_previous_app_until_retry(self):
+        old = self.share / 'app.old'
+        (old / 'server').mkdir(parents=True)
+        (old / 'VERSION').write_text('0.9.0')
+        self.bin.mkdir(parents=True, exist_ok=True)
+        saved = self.bin / 'switchboard-hub.old'
+        saved.write_text('previous hub')
+        self.shim('mv', MV)
+        self.env['FAIL_AT'] = '*switchboard-hub.old *switchboard-hub'
+        code, out = self.install('1.0.0', '--no-start', '--no-hub')
+        self.assertNotEqual(code, 0, out)
+        self.assertIn('could not be put back as a whole', out)
+        self.assertEqual((old / 'VERSION').read_text(), '0.9.0')
+        self.assertEqual(saved.read_text(), 'previous hub')
+
+    def test_retry_with_no_python_payload_restores_interrupted_downloads(self):
+        saved = self.share / 'downloads/python.old'
+        saved.mkdir(parents=True)
+        (saved / 'SHA256SUMS').write_text('old')
+        code, out = self.install('1.0.0', '--no-hub', '--no-start')
+        self.assertEqual(code, 0, out)
+        self.assertEqual((self.share / 'downloads/python/SHA256SUMS').read_text(), 'old')
+
+    def test_cancel_before_downloads_keeps_existing_staging(self):
+        existing = self.share / 'downloads/python.new'
+        existing.mkdir(parents=True)
+        (existing / 'notes').write_text('keep')
+        cache = self.home / 'Library/Caches/com.apple.python' / str(self.home).lstrip('/') / '.claude/switchboard'
+        cache.mkdir(parents=True)
+        (cache / 'existing').write_text('keep')
+        helper = self.home / '.local/bin/switchboard-node'
+        helper.parent.mkdir(parents=True, exist_ok=True)
+        helper.write_text('#!/bin/sh\nrm -f "$0"\n')
+        helper.chmod(0o755)
+        dangling = self.share / 'env'
+        dangling.symlink_to(self.share / 'missing')
+        linked = """mkdir -p "$HOME/.config/switchboard"
+echo '{"hub":"http://127.0.0.1:1"}' > "$HOME/.config/switchboard/node.json"
+kill -TERM $PPID"""
+        self.shim('mv', MV.replace('kill -TERM $PPID', linked))
+        self.env['STOP_AT'] = '*app.new *app'
+        code, out = self.install('1.0.0', '--no-hub', '--no-start')
+        self.assertEqual(code, 143, out)
+        self.assertEqual((existing / 'notes').read_text(), 'keep')
+        self.assertTrue(dangling.is_symlink())
+        self.assertEqual((cache / 'existing').read_text(), 'keep')
+        self.assertTrue(helper.exists())
+
+    def test_env_staging_link_cannot_truncate_settings(self):
+        self.share.mkdir(parents=True)
+        env = self.share / 'env'
+        env.write_text('export MY_OPTION=yes\n')
+        (self.share / 'env.new').symlink_to(env)
+        code, out = self.install('1.0.0', '--no-hub', '--no-start')
+        self.assertNotEqual(code, 0, out)
+        self.assertEqual(env.read_text(), 'export MY_OPTION=yes\n')
+        self.assertTrue((self.share / 'env.new').is_symlink())
+
+
+    def test_env_read_failure_keeps_existing_settings(self):
+        self.share.mkdir(parents=True)
+        env = self.share / 'env'
+        env.write_text('export SWITCHBOARD_HUB_LISTEN=127.0.0.1:8132\n')
+        self.shim('grep', """#!/bin/sh
+case "$*" in *"SWITCHBOARD_TZ="*) exit 2 ;; esac
+exec /usr/bin/grep "$@"
+""")
+        code, out = self.install('1.0.0', '--no-hub', '--no-start')
+        self.assertNotEqual(code, 0, out)
+        self.assertIn('could not copy', out)
+        self.assertEqual(env.read_text(), 'export SWITCHBOARD_HUB_LISTEN=127.0.0.1:8132\n')
+
+    def test_failed_download_swap_restores_previous_files(self):
+        live = self.share / 'downloads/node'
+        live.mkdir(parents=True)
+        (live / 'sb.py').write_text('old')
+        self.shim('mv', MV)
+        self.env['FAIL_AT'] = '*downloads/node.new *downloads/node'
+        code, out = self.install('1.0.0', '--no-hub', '--no-start')
+        self.assertNotEqual(code, 0, out)
+        self.assertEqual((live / 'sb.py').read_text(), 'old')
+
+    def test_interrupted_download_swap_restores_previous_files(self):
+        live = self.share / 'downloads/node'
+        live.mkdir(parents=True)
+        (live / 'sb.py').write_text('old')
+        self.shim('mv', MV)
+        self.env['STOP_AT'] = '*downloads/node *downloads/node.old'
+        code, out = self.install('1.0.0', '--no-hub', '--no-start')
+        self.assertNotEqual(code, 0, out)
+        self.assertEqual((live / 'sb.py').read_text(), 'old')
+
+    def test_failed_checksum_keeps_previous_python_downloads(self):
+        live = self.share / 'downloads/python'
+        live.mkdir(parents=True)
+        (live / 'SHA256SUMS').write_text('old')
+        kit = self.kit('1.0.0')
+        archives = kit.parents[2] / 'python'
+        archives.mkdir()
+        (archives / 'python-other.tar.gz').write_bytes(b'new')
+        self.shim('sha256sum', '#!/bin/sh\nexit 1\n')
+        code, out = self.run_script(kit, '--no-service', '--no-hub', '--no-start', '--yes')
+        self.assertNotEqual(code, 0, out)
+        self.assertEqual((live / 'SHA256SUMS').read_text(), 'old')
+
+
     def test_downloads_discard_a_killed_copy_before_hashing(self):
         stage = self.share / 'downloads/node.new'
         stage.mkdir(parents=True)
@@ -1626,6 +1735,12 @@ class Checksums(Scripts):
         code, out, there = self.agent(None)
         self.assertEqual((code, there), (0, True), out)
         self.assertIn('(no SHA256SUMS on the server; not checked)', out)
+
+    def test_download_is_announced_before_curl_runs(self):
+        self.shim('curl', '#!/bin/sh\necho fetching\nexit 1\n')
+        code, out = self.run_script(INSTALL / 'get-server.sh', '--kit', 'https://example.invalid/kit', '--plain')
+        self.assertEqual(code, 1, out)
+        self.assertLess(out.index('Downloading the server kit'), out.index('fetching'))
 
     def test_an_empty_sha256_next_to_a_kit_is_a_failed_check(self):
         kit = self.tmp / 'kit.tar.gz'

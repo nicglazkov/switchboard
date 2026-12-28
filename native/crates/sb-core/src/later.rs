@@ -300,6 +300,8 @@ pub struct Schedule {
     pub enabled: bool,
     #[serde(default)]
     pub running: bool,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub hold_reason: Option<String>,
     #[serde(default)]
     pub blocked: bool,
     #[serde(default, deserialize_with = "lenient_opt")]
@@ -608,13 +610,15 @@ mod tests {
             "schedules": [{
                 "id": "sch-1", "name": "", "prompt": "Check tests\nMore details", "machine": "studio",
                 "label": "Studio", "folder": "app", "summary": "Daily at 09:00", "missed": "run",
-                "enabled": true, "history": [{"id": "r-1", "state": "started", "late": true, "sid": "abc"}]
+                "enabled": true, "running": true, "hold_reason": "Check Chats.",
+                "history": [{"id": "r-1", "state": "started", "late": true, "sid": "abc"}]
             }]
         }))
         .unwrap();
         assert_eq!(got.schedules.len(), 1);
         let s = &got.schedules[0];
         assert_eq!(s.title(), "Check tests");
+        assert_eq!(s.hold_reason.as_deref(), Some("Check Chats."));
         assert_eq!(s.missed_label(), "Run late if missed");
         assert_eq!(s.history[0].says(), "Started late");
         assert_eq!(s.history[0].key("studio").as_deref(), Some("studio:abc"));

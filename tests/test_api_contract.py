@@ -52,6 +52,41 @@ class ApiContractTest(unittest.TestCase):
         self.assertTrue(all(o['version'] >= 1 for o in ops.values()))
         self.assertEqual(self.fixtures, api_spec.build_fixtures())
 
+    def test_probes_cover_common_actions_and_nonstandard_replies(self):
+        ops = self.saved['operations']
+        self.assertEqual(self.saved['uncovered_paths'], [])
+        for name, field in [('new', 'job'), ('message', 'job'), ('action', 'ok'), ('upload', 'path'),
+                            ('subchats', 'id'), ('voice_plan', 'sdp'), ('remote_run', 'run_id'),
+                            ('shared_files/note', 'ok'), ('shared_files/undo', 'restored')]:
+            observed = ops['POST /api/' + name]
+            self.assertTrue(observed['observed'], name)
+            self.assertIn(field, observed['response'], name)
+        self.assertEqual(ops['GET /api/provider-icon']['response']['content_type'], 'image/png')
+        self.assertEqual(ops['POST /api/master/<mid>/answer']['response']['status'], 409)
+        self.assertIn('notes[].conflicts', ops['GET /api/project_notes']['optional_response_fields'])
+        self.assertIn('schedule.hold_reason', ops['GET /api/schedules/<sch>']['optional_response_fields'])
+
+    def test_failed_or_incomplete_calls_do_not_document_success(self):
+        for response in (None, {}, {'ok': False}, {'need': 'busy'}, {'job': 'example'},
+                         {'ok': True}, {'ok': True, 'job': ' '}, {'ok': True, 'job': 1}):
+            with self.assertRaises(ValueError):
+                api_spec.collect([('POST /api/message', lambda: response)])
+
+    def test_probes_ignore_external_config_paths(self):
+        import os
+        from unittest.mock import patch
+
+        def inspect(tmp, http):
+            for key in ('SWITCHBOARD_CONFIG_DIR', 'SWITCHBOARD_STATE_DIR', 'SWITCHBOARD_NODE_CONFIG'):
+                self.assertIn(tmp, Path(os.environ[key]).parents)
+            sys.path.insert(0, str(tmp))
+
+        original = sys.path.copy()
+        with patch.dict(os.environ, SWITCHBOARD_NODE_CONFIG='outside'), patch.object(api_spec, '_probe', inspect):
+            api_spec.probe_live_replies()
+            self.assertEqual(os.environ['SWITCHBOARD_NODE_CONFIG'], 'outside')
+            self.assertEqual(sys.path, original)
+
     def test_wrong_nested_list_element_cannot_hide_behind_another_struct(self):
         from unittest.mock import patch
         original = Path.read_text

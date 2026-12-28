@@ -88,8 +88,10 @@ class ForCodexTest(Base):
         self.assertNotIn('OUTSIDE', t)
 
     def test_what_codex_reads_anyway_is_left_out(self):
+        from tests.helpers import fixture_symlink
         (self.repo / 'AGENTS.md').write_text('Shared rules.')
-        os.symlink(self.repo / 'AGENTS.md', self.repo / 'CLAUDE.md')  # one file for both
+        with self.subTest(link='shared rules'):
+            fixture_symlink(self.repo / 'AGENTS.md', self.repo / 'CLAUDE.md')  # one file for both
         (self.sub / 'AGENTS.md').write_text('SUB agents')
         (self.sub / 'CLAUDE.md').write_text('@AGENTS.md\n')  # Claude Code importing the AGENTS file
         self.assertIsNone(self.for_codex())
@@ -145,17 +147,17 @@ class ForCodexTest(Base):
             for cwd in (got, got / 'src'):
                 self.assertNotIn('how deploys go', self.for_codex(cwd) or '', say)
         (got / '.git').unlink()
-        try:
-            (got / '.git').symlink_to(wt / '.git')  # the real worktree's own file, through a link
-        except OSError:
-            return  # Windows, without the right to make links
-        self.assertNotIn('how deploys go', self.for_codex(got) or '')
+        from tests.helpers import fixture_symlink
+        with self.subTest(link='real worktree'):
+            fixture_symlink(wt / '.git', got / '.git')
+            self.assertNotIn('how deploys go', self.for_codex(got) or '')
 
     def test_a_link_to_itself_takes_nothing_else_away(self):
+        from tests.helpers import fixture_symlink
         (self.repo / 'CLAUDE.md').write_text('REPO rule, and @loop.md')
-        (self.repo / 'loop.md').symlink_to('loop.md')
+        fixture_symlink('loop.md', self.repo / 'loop.md')
         shutil.rmtree(self.repo / '.git')
-        (self.repo / 'l').symlink_to('l')
+        fixture_symlink('l', self.repo / 'l')
         (self.repo / '.git').write_text('gitdir: l/.git/worktrees/w\n')
         self.assertIn('REPO rule', self.for_codex(self.repo))
         (self.repo / 'AGENTS.md').write_text('AGENTS rule')
@@ -197,6 +199,7 @@ class ForCodexTest(Base):
         return net_path(p)
 
     def test_a_projects_links_to_the_network_are_not_followed(self):
+        from tests.helpers import fixture_symlink
         away = self.home / 'away'
         if not os.path.isdir(self.net(self.home)):
             self.skipTest('this computer shares nothing with itself')
@@ -210,8 +213,8 @@ class ForCodexTest(Base):
         for link, to in ((self.repo / 'CLAUDE.local.md', 'x.md'), (self.repo / 'imp.md', 'x.md'), (self.repo / 'dir', ''),
                          (d / 'CLAUDE.md', 'x.md'), (d / 'rules' / 'r.md', 'x.md'), (d / 'rules' / 'sub', ''),
                          (d / 'skills' / 'far', 'skills/far'), (self.repo / 'AGENTS.md', 'x.md'), (self.repo / '.agents', '')):
-            link.symlink_to(self.net(away / to))
-        (self.repo / 'hop').symlink_to('dir')  # a local link that leads to one
+            fixture_symlink(self.net(away / to), link, target_is_directory=to != 'x.md')
+        fixture_symlink('dir', self.repo / 'hop', target_is_directory=True)  # a local link that leads to one
         (self.sub / 'CLAUDE.md').write_text('SUB rule @../hop/x.md')
         t = self.for_codex()
         self.assertIn('REPO rule', t)
@@ -220,27 +223,28 @@ class ForCodexTest(Base):
         for w in ('@imp.md', '@dir/x.md', '@../hop/x.md', 'CLAUDE.local.md', '.claude/CLAUDE.md', 'rules/r.md'):
             self.assertIn(w, t[t.index('Left out'):].split('## ')[0].replace('\\', '/'))
         (self.repo / '.git').rmdir()
-        (self.repo / '.git').symlink_to(self.net(away))
+        fixture_symlink(self.net(away), self.repo / '.git', target_is_directory=True)
         (away / 'HEAD').write_text('ref: refs/heads/FAR')
         self.assertIsNone(self.sb._git_branch(str(self.repo)))
         (self.repo / '.git').unlink()
         (self.repo / '.git').write_text('gitdir: m\n')  # a folder of its own, with a HEAD that leads away
         (self.repo / 'm').mkdir()
-        (self.repo / 'm' / 'HEAD').symlink_to(self.net(away / 'HEAD'))
+        fixture_symlink(self.net(away / 'HEAD'), self.repo / 'm' / 'HEAD')
         self.assertIsNone(self.sb._git_branch(str(self.repo)))
 
     def test_links_the_person_made_still_work(self):
+        from tests.helpers import fixture_symlink
         away = self.home / 'away'
         if not os.path.isdir(self.net(self.home)):
             self.skipTest('this computer shares nothing with itself')
         skill(away / 'mine', 'mine', 'MY skill')
         (away / 'c.md').write_text('MY rules')
         (self.cdir / 'skills').mkdir()
-        (self.cdir / 'CLAUDE.md').symlink_to(self.net(away / 'c.md'))
-        (self.cdir / 'skills' / 'mine').symlink_to(self.net(away / 'mine'))
+        fixture_symlink(self.net(away / 'c.md'), self.cdir / 'CLAUDE.md')
+        fixture_symlink(self.net(away / 'mine'), self.cdir / 'skills' / 'mine', target_is_directory=True)
         (self.repo / 'docs').mkdir()
         (self.repo / 'docs' / 'a.md').write_text('LOCAL link')
-        (self.repo / 'CLAUDE.md').symlink_to(Path('docs', 'a.md'))  # (Windows follows no link that is written with /)
+        fixture_symlink(Path('docs', 'a.md'), self.repo / 'CLAUDE.md')  # (Windows follows no link that is written with /)
         t = self.for_codex()
         for want in ('MY rules', 'MY skill', 'LOCAL link'):
             self.assertIn(want, t)
@@ -321,22 +325,21 @@ class ForCodexTest(Base):
         self.assertNotIn('not-there.md', out[out.index('Left out'):].split('## ')[0])
 
     def test_links_are_followed_first(self):
-        if os.name == 'nt':
-            self.skipTest('symlinks')
+        from tests.helpers import fixture_symlink
         self.private()
         (self.repo / 'CLAUDE.md').write_text('Mine. @link.md @dir/other.md')
-        os.symlink(self.home / '.aws' / 'credentials', self.repo / 'link.md')
-        os.symlink(self.home / 'code', self.repo / 'dir')
-        os.symlink(self.home / '.aws' / 'credentials', self.sub / 'CLAUDE.md')
+        fixture_symlink(self.home / '.aws' / 'credentials', self.repo / 'link.md')
+        fixture_symlink(self.home / 'code', self.repo / 'dir', target_is_directory=True)
+        fixture_symlink(self.home / '.aws' / 'credentials', self.sub / 'CLAUDE.md')
         (self.repo / '.claude' / 'rules').mkdir(parents=True)
-        os.symlink(self.home / 'code' / 'other.md', self.repo / '.claude' / 'rules' / 'r.md')
+        fixture_symlink(self.home / 'code' / 'other.md', self.repo / '.claude' / 'rules' / 'r.md')
         (self.repo / '.claude' / 'rules' / 'ok.md').write_text('Rule. @~/.aws/credentials')
         out = self.for_codex()
         self.assertNotIn('MADE-UP-KEY', out)
         self.assertIn('Rule.', out)
         for w in ('@link.md', '@dir/other.md', 'web/CLAUDE.md', '.claude/rules/r.md', '@~/.aws/credentials'):
-            self.assertIn(w, out[out.index('Left out'):])
-        os.symlink(self.home / 'code' / 'other.md', self.sub / 'AGENTS.md')
+            self.assertIn(w, out[out.index('Left out'):].replace('\\', '/'))
+        fixture_symlink(self.home / 'code' / 'other.md', self.sub / 'AGENTS.md')
         self.assertNotIn('MADE-UP-KEY', self.for_claude() or '')
         self.assertIn('AGENTS.md', self.for_claude())
 
@@ -391,11 +394,12 @@ class ForCodexTest(Base):
         self.assertIn('OTHER notes', out)
 
     def test_a_rules_folder_that_leads_outside_is_not_walked(self):
+        from tests.helpers import fixture_symlink
         big = self.home / 'code' / 'big'
         big.mkdir()
         (big / 'x.md').write_text('OUTSIDE')
         (self.repo / '.claude').mkdir()
-        (self.repo / '.claude' / 'rules').symlink_to(big)
+        fixture_symlink(big, self.repo / '.claude' / 'rules', target_is_directory=True)
         seen, real = [], os.scandir
         with mock.patch.object(os, 'scandir', lambda p='.': seen.append(os.path.realpath(p)) or real(p)):
             out = self.for_codex()
@@ -466,10 +470,9 @@ class ForCodexTest(Base):
         self.assertIn('@~/code/other.md', out[out.index('Left out'):])
 
     def test_only_something_left_out_is_still_said(self):
-        if os.name == 'nt':
-            self.skipTest('symlinks')
+        from tests.helpers import fixture_symlink
         self.private()
-        os.symlink(self.home / '.aws' / 'credentials', self.repo / 'CLAUDE.md')
+        fixture_symlink(self.home / '.aws' / 'credentials', self.repo / 'CLAUDE.md')
         self.assertIn('Left out', self.for_codex())
 
     def test_codex_hook_answers_session_start(self):
@@ -509,9 +512,11 @@ class ForClaudeTest(Base):
         self.assertEqual(self.files(), before)
 
     def test_what_claude_reads_anyway_is_left_out(self):
+        from tests.helpers import fixture_symlink
         (self.cdir / 'CLAUDE.md').write_text('same everywhere')
         (self.home / '.codex').mkdir()
-        os.symlink(self.cdir / 'CLAUDE.md', self.home / '.codex' / 'AGENTS.md')
+        with self.subTest(link='shared rules'):
+            fixture_symlink(self.cdir / 'CLAUDE.md', self.home / '.codex' / 'AGENTS.md')
         (self.repo / 'AGENTS.md').write_text('Shared')
         (self.repo / 'CLAUDE.md').write_text('See @AGENTS.md for the rules.')
         (self.sub / 'AGENTS.md').write_text('Same text')

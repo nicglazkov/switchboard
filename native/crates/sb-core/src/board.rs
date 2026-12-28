@@ -733,6 +733,11 @@ impl ProjectBoard {
 /// Chats on different computers that belong to the same project appear in one project lane.
 pub fn build_by_project(snap: &Snapshot, now: f64, hidden: &HashSet<String>) -> ProjectBoard {
     let base = build(snap, now, hidden, None);
+    // Look up each chat once instead of scanning a computer's chats again for every sort comparison.
+    // Snapshot::session takes the first (newest) row if a computer lists a chat twice.
+    let chats: HashMap<_, _> =
+        snap.machines.iter().flat_map(|m| &m.sessions).rev().map(|s| (s.key.as_str(), s)).collect();
+    let session = |key: &str| chats.get(key).copied();
     let mut proj_by_id: HashMap<&str, &crate::api::ApiProjectSummary> = HashMap::new();
     for p in &snap.projects {
         if !p.id.is_empty() {
@@ -757,11 +762,11 @@ pub fn build_by_project(snap: &Snapshot, now: f64, hidden: &HashSet<String>) -> 
         for (col_idx, keys) in lane.cells.iter().chain(std::iter::once(&lane.sent)).enumerate() {
             let lim = if col_idx == Column::Quiet.index() { lane.quiet_shown.min(keys.len()) } else { keys.len() };
             for k in keys.iter().take(lim) {
-                let Some(chat) = snap.session(k) else { continue };
+                let Some(chat) = session(k) else { continue };
                 if dark(snap, &lane.machine) && roots.get(k.as_str()).is_some_and(|p| more.contains_key(*p)) {
                     continue; // already counted in the parent's remaining questions
                 }
-                let s = roots.get(k.as_str()).and_then(|root| snap.session(root)).unwrap_or(chat);
+                let s = roots.get(k.as_str()).and_then(|root| session(root)).unwrap_or(chat);
                 let (pid, pname, pfolder) = if let Some(id) = s.project_id.as_deref() {
                     let meta = proj_by_id.get(id).copied();
                     let name = meta.map(|m| m.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| {
@@ -816,18 +821,18 @@ pub fn build_by_project(snap: &Snapshot, now: f64, hidden: &HashSet<String>) -> 
         .map(|mut a| {
             for cell in &mut a.cells {
                 cell.sort_by(|x, y| {
-                    let ax = snap.session(x).map_or(0.0, |s| s.active);
-                    let ay = snap.session(y).map_or(0.0, |s| s.active);
+                    let ax = session(x).map_or(0.0, |s| s.active);
+                    let ay = session(y).map_or(0.0, |s| s.active);
                     ay.total_cmp(&ax).then_with(|| x.cmp(y))
                 });
             }
-            let sess_refs: Vec<&Session> = a.sessions.iter().filter_map(|k| snap.session(k)).collect();
+            let sess_refs: Vec<&Session> = a.sessions.iter().filter_map(|k| session(k)).collect();
             let t = tally(sess_refs, now);
             let machine_labels: Vec<String> =
                 a.machines.iter().map(|m| snap.label_of(m).unwrap_or_else(|| m.clone())).collect();
             let only_on = if multi && machine_labels.len() == 1 { machine_labels.first().cloned() } else { None };
             let quiet_shown = a.cells[Column::Quiet.index()].len();
-            a.sent.sort_by_key(|k| !snap.session(k).is_some_and(|s| working(s, now)));
+            a.sent.sort_by_key(|k| !session(k).is_some_and(|s| working(s, now)));
             let lane = ProjectLane {
                 sent: a.sent,
                 more: a.sessions.iter().filter_map(|k| more.get(k).map(|n| (k.clone(), *n))).collect(),
@@ -1449,6 +1454,27 @@ mod tests {
         assert_eq!(pb_single.lanes[0].only_on, None);
         assert_eq!(pb_single.lanes[0].name, "No project");
         assert!(pb_single.lanes[0].folder.is_empty());
+    }
+
+    #[test]
+    fn project_order_uses_the_whole_key_when_copies_have_the_same_sid() {
+        let s = snap(&[
+            ("studio", "a", "working", 30., None),
+            ("laptop", "a", "working", 10., None),
+            ("studio", "b", "working", 20., None),
+        ]);
+        let pb = build_by_project(&s, NOW, &HashSet::new());
+        assert_eq!(pb.lanes[0].cells[Column::Run.index()], ["laptop:a", "studio:b", "studio:a"]);
+        assert_eq!(pb.lanes[0].tally.run, 3);
+    }
+
+    #[test]
+    fn project_index_agrees_with_the_board_when_a_chat_is_listed_twice() {
+        let mut s = snap(&[("studio", "a", "working", 30., None), ("studio", "a", "working", 10., None)]);
+        s.machines[0].sessions[0].project_id = Some("current".into());
+        s.machines[0].sessions[1].project_id = Some("previous".into());
+        let pb = build_by_project(&s, NOW, &HashSet::new());
+        assert_eq!(pb.lanes[0].id, "current");
     }
 
     #[test]

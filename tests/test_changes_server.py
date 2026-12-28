@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import mkdtemp
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
 import changes, fleet, server  # noqa: E402
+from tests.helpers import until
 from tests.test_server import MACH, sess  # noqa: E402
 
 A, B, C = (x * 8 + '-1111-2222-3333-444444444444' for x in 'abc')
@@ -18,6 +19,7 @@ PR = {'number': 7, 'url': URL, 'title': 'Cart', 'state': 'open', 'draft': False,
 class Computer:
     def __init__(self):
         self.calls, self.hold, self.inside, self.most = [], None, 0, 0
+        self.entered, self.lock = threading.Event(), threading.Lock()
         self.features = ['changes']
         self.pr = {'ok': True, 'sid': A, 'repo': True, 'checkout': ID, 'branch': GIT['branch'], 'gh': 'ok', 'pr': PR, 'folders': [SHOP]}
         self.opened = {'ok': True, 'opened': True, 'checkout': ID, 'branch': GIT['branch'], 'pr': PR, 'folders': [SHOP]}
@@ -29,11 +31,15 @@ class Computer:
         if req['verb'] == 'list':
             return {'ok': True, 'sessions': self.rows if target == 'me@x' else [], 'features': self.features, 'agents_ok': True}
         self.calls.append(req)
-        self.inside += 1
-        self.most = max(self.most, self.inside)
+        with self.lock:
+            self.inside += 1
+            self.most = max(self.most, self.inside)
         if self.hold:
-            self.hold.wait(5)
-        self.inside -= 1
+            self.entered.set()
+            if not self.hold.wait(30):
+                raise AssertionError("Request was never released")
+        with self.lock:
+            self.inside -= 1
         if req['verb'] == 'pr':
             return self.pr
         if req['verb'] == 'pr_again':
@@ -158,13 +164,19 @@ class ServerChangesTest(unittest.TestCase):
         ts = [threading.Thread(target=lambda: got.append(self.req(f'/api/changes/desk/{A}')[0])) for _ in range(4)]
         for t in ts:
             t.start()
-        time.sleep(0.6)
-        t0 = time.monotonic()
-        self.row()  # the board does not wait for any of them
-        self.assertLess(time.monotonic() - t0, 3)  # they are held for 5
-        self.t.hold.set()
-        for t in ts:
-            t.join()
+        rows = []
+        board = threading.Thread(target=lambda: rows.append(self.row()))
+        try:
+            until(lambda: got.count(503) == 2 and self.t.inside == 2, 'two refused and two active requests', secs=10)
+            board.start()
+            board.join(3)
+            self.assertTrue(rows, 'the board waited for held requests')
+        finally:
+            self.t.hold.set()
+            if board.ident is not None:
+                board.join(10)
+            for t in ts:
+                t.join(10)
         self.assertEqual((sorted(got), self.t.most), ([200, 200, 503, 503], 2))
 
     def test_the_same_pull_request_is_not_opened_twice_at_once(self):
@@ -172,10 +184,12 @@ class ServerChangesTest(unittest.TestCase):
         body, got = dict(SEEN, machine='desk', sid=A, title='Cart'), []
         t = threading.Thread(target=lambda: got.append(self.req('/api/pr', body)[0]))
         t.start()
-        time.sleep(0.3)
-        self.assertEqual(self.req('/api/pr', dict(body, sid=B))[0], 409)  # the same checkout
-        self.t.hold.set()
-        t.join()
+        try:
+            self.assertTrue(self.t.entered.wait(10))
+            self.assertEqual(self.req('/api/pr', dict(body, sid=B))[0], 409)  # the same checkout
+        finally:
+            self.t.hold.set()
+            t.join(10)
         self.assertEqual(got, [200])
 
 

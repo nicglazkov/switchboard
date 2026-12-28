@@ -1,5 +1,6 @@
 """Offline tests for the release proof. These never invoke Docker."""
 import argparse
+import os
 import importlib.util
 from pathlib import Path
 import tempfile
@@ -23,8 +24,12 @@ class Evidence(unittest.TestCase):
             first = proof.record(f)
             f.write_bytes(b'two')
             second = proof.record(f)
-            f.chmod(0o700)
-            third = proof.record(f)
+            # The read-only bit also changes the reported mode on Windows.
+            f.chmod(0o400 if os.name == 'nt' else 0o700)
+            try:
+                third = proof.record(f)
+            finally:
+                f.chmod(0o600)
             self.assertNotEqual(first['sha256'], second['sha256'])
             self.assertNotEqual(second['mode'], third['mode'])
             a = {'files': {'content': first, 'mode': second, 'missing': first}}

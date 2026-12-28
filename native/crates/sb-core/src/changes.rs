@@ -570,6 +570,35 @@ mod tests {
     }
 
     #[test]
+    fn forecasts_stay_with_their_provider_and_pool() {
+        let sample = |account: &str, provider: &str, group: &str| crate::api::Forecast {
+            account: account.into(),
+            provider: provider.into(),
+            group: group.into(),
+            window: "week".into(),
+            last: 1000.,
+            reset: 1800.,
+            ..Default::default()
+        };
+        let rows = [
+            sample("a", "codex", "Models"),
+            sample("a", "codex", "Other"),
+            sample("a", "claude", ""),
+            sample("a", "", ""),
+            sample("b", "codex", "Models"),
+        ];
+        let pools: Vec<_> =
+            rows.iter().filter(|f| f.applies("a", "codex", false, 1000.)).map(|f| f.group.as_str()).collect();
+        assert_eq!(pools, vec!["Models", "Other"]);
+        assert!(!rows[0].applies("a", "codex", true, 1000.));
+        assert!(rows[2].applies("a", "claude", true, 1000.));
+        assert!(!rows[2].applies("a", "claude", true, 1601.));
+        let old = sample("default", "", "");
+        assert!(old.applies("default", "claude", true, 1000.));
+        assert!(!old.applies("default", "codex", true, 1000.));
+    }
+
+    #[test]
     fn review_and_forecast_keep_server_identities() {
         let summary: crate::api::ApiSummary = serde_json::from_value(serde_json::json!({
             "forecasts":[{"account":"a","provider":"codex","group":"Models","window":"five","first":10,"last":1000,"at":1500,"reset":1800,"reached":false}],

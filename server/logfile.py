@@ -256,7 +256,7 @@ def pipe(path, src, limit=None):
                     size = f.seek(0, 2)
                 f.write(line + nl)
                 size += len(line) + len(nl)
-                if size > limit and nl and time.monotonic() >= wait:
+                if size > limit and (nl or size >= 2 * limit) and time.monotonic() >= wait:
                     f.close()
                     f = None
                     wait = time.monotonic() + EVERY  # one that can't be switched is not tried again at every line

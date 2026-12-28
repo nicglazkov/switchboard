@@ -323,6 +323,32 @@ class CarryOnTest(Base):
             self.poll()
         self.assertEqual(sorted(r['sid'] for r in self.f.resumed()), [sid(n) for n in range(1, 7)])
 
+    def test_failed_inventory_does_not_discard_a_continuation(self):
+        self.f.add(SID)
+        self.app.fleet.poll()
+        self.click()
+        st = self.app.fleet.state['desk']
+        st.update(agents_ok=False, sessions=[])
+        self.now[0] += 2 * 86400
+        self.app.feat.later.tick()
+        self.assertEqual(self.items()[0]['state'], 'waiting')
+        self.assertEqual(self.f.resumed(), [])
+
+    def test_stale_inventory_waits_for_a_successful_poll(self):
+        self.f.add(SID)
+        self.app.fleet.poll()
+        self.click()
+        self.now[0] += 2 * 86400
+        st = self.app.fleet.state['desk']
+        st['slow'] = True
+        self.app.feat.later.tick()
+        self.assertEqual(self.items()[0]['state'], 'waiting')
+        st['sessions'] = []
+        self.app.feat.later.tick()
+        self.assertEqual(self.items()[0]['state'], 'waiting')
+        self.poll()
+        self.assertEqual(self.settle()[0]['state'], 'started')
+
     def test_another_account_or_a_chat_that_is_gone_ends_it_with_the_reason(self):
         self.f.add(SID)
         self.f.add(sid(2))

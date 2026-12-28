@@ -6,6 +6,7 @@ Never runs git on the server: all git operations stay inside agent/sb.py's on-de
 import math
 import os
 import re
+import sys
 import threading
 import time
 from pathlib import Path
@@ -166,10 +167,10 @@ class Workspace:
     def _target_os(self, machine):
         st = (self.app.fleet.state.get(machine) or {}) if hasattr(self.app, 'fleet') else {}
         plat = (st.get('platform') or st.get('os') or '').lower()
-        if 'win' in plat:
-            return 'windows'
         if 'darwin' in plat or 'mac' in plat:
             return 'macos'
+        if 'win' in plat:
+            return 'windows'
         if 'linux' in plat:
             return 'linux'
         return None
@@ -426,6 +427,10 @@ class Workspace:
                 blocked = fo.push_blocked_reason(src, sid=body.get('sid'), folder=body.get('src_folder'))
             if blocked:
                 raise self.HttpError(409, blocked, {'need': 'resolve_failover'})
+        timeout = body.get('timeout_s')
+        if timeout is not None:
+            if type(timeout) not in (float, int) or not 0 < timeout <= sys.float_info.max:
+                raise self.HttpError(400, 'timeout_s must be a positive number')
         work = None
         run_folder = folder
         if carry_work:
@@ -443,11 +448,8 @@ class Workspace:
             'verb': 'cmd_run', 'run_id': run_id, 'folder': run_folder,
             'command': command, 'snap_id': work['snap_id'] if work else None,
         }
-        if isinstance(body.get('timeout_s'), (int, float)) and not isinstance(body.get('timeout_s'), bool):
-            t_val = float(body['timeout_s'])
-            if not math.isfinite(t_val) or t_val <= 0:
-                raise self.HttpError(400, 'timeout_s must be a positive number')
-            cmd_req['timeout_s'] = body['timeout_s']
+        if timeout is not None:
+            cmd_req['timeout_s'] = timeout
         rec = {
             'run_id': run_id, 'dst': dst, 'folder': run_folder,
             'snap_id': work['snap_id'] if work else None,

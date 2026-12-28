@@ -104,7 +104,7 @@ pub struct Options {
     pub board_for: Duration,
     /// The clocks of the connections carried to home and to a terminal.
     pub pipe: PipeOptions,
-    /// Connections carried at once, both ports together; more wait to be accepted.
+    /// Connections carried at once, both ports together. Extra connections wait their turn.
     pub max_streams: usize,
     /// While away, every computer is asked this often even when no program is looking, so `away` has
     /// something to say. None: only when a program asks.
@@ -352,7 +352,6 @@ impl StandIn {
     /// connections it was carrying end with home, or with away.
     pub async fn serve(self: Arc<Self>, listener: TcpListener, target: Target) {
         loop {
-            let Ok(place) = self.room.clone().acquire_owned().await else { return };
             let tcp = match listener.accept().await {
                 Ok((tcp, _)) => tcp,
                 Err(_) => {
@@ -360,6 +359,8 @@ impl StandIn {
                     continue;
                 }
             };
+            // An idle listener must leave the shared slots for the other port.
+            let Ok(place) = self.room.clone().acquire_owned().await else { return };
             let _ = tcp.set_nodelay(true);
             let me = self.clone();
             tokio::spawn(async move {
@@ -603,8 +604,9 @@ impl StandIn {
     fn summary_of(&self, m: &Merged) -> Value {
         let (mut sessions, mut running, mut cold, mut online) = (0u64, 0u64, 0u64, 0u64);
         let mut list = vec![];
-        for row in self.machines_of(m) {
-            let up = row["online"] == true;
+        for machine in &m.rows {
+            let row = machine.board.as_ref().unwrap_or(&Value::Null);
+            let up = machine.board.is_ok();
             online += u64::from(up);
             let (mut r, mut c) = (0u64, 0u64);
             for s in row["sessions"].as_array().into_iter().flatten().filter(|s| s["stale"] != true) {
@@ -616,7 +618,7 @@ impl StandIn {
             running += r;
             cold += c;
             list.push(json!({
-                "name": row["name"], "label": row["label"], "online": up, "os": row["os"], "icon": row["icon"],
+                "name": machine.machine, "label": machine.device.name, "online": up, "os": row["os"], "icon": row["icon"],
                 "running": r, "cold": c,
             }));
         }
@@ -638,7 +640,7 @@ impl StandIn {
     }
 
     /// The computer a request is for: the one it names, or the one whose board shows the chat.
-    async fn owner(&self, body: &Value) -> Result<RosterDevice, (u16, Value)> {
+    async fn owner(&self, body: &Value, ask: &Value) -> Result<RosterDevice, (u16, Value)> {
         let m = self.merged(false).await;
         let gone = || (404, refusal("not_here", "That chat isn't on the list anymore."));
         let row = match body["machine"].as_str() {
@@ -648,8 +650,8 @@ impl StandIn {
                 let mut chats =
                     chats.flat_map(|k| r.board.as_ref().ok().and_then(|b| b[k].as_array()).into_iter().flatten());
                 chats.any(|c| {
-                    (body["sid"].is_string() && c["sid"] == body["sid"])
-                        || (body["bg"].is_string() && c["bg_id"] == body["bg"])
+                    (ask["sid"].is_string() && c["sid"] == ask["sid"])
+                        || (ask["bg"].is_string() && c["bg_id"] == ask["bg"])
                 })
             }),
         };
@@ -694,7 +696,7 @@ impl StandIn {
             (None, Some(sid)) if valid_sid(sid) => json!({"sid": sid}),
             _ => return (400, refusal("bad_request", "That isn't a session id.")),
         };
-        let device = match self.owner(body).await {
+        let device = match self.owner(body, &ask).await {
             Ok(d) => d,
             Err(no) => return no,
         };
@@ -724,11 +726,12 @@ impl StandIn {
         let Some(sid) = body["sid"].as_str().filter(|s| valid_sid(s)) else {
             return (400, refusal("bad_request", "That isn't a session id."));
         };
-        let device = match self.owner(body).await {
+        let ask = json!({"verb": verb, "sid": sid});
+        let device = match self.owner(body, &ask).await {
             Ok(d) => d,
             Err(no) => return no,
         };
-        let answer = self.ask_own(&device, "/own/v1/action", &json!({"verb": verb, "sid": sid})).await;
+        let answer = self.ask_own(&device, "/own/v1/action", &ask).await;
         // the chat changed: the next look asks again
         *self.merged.lock().await = None;
         answer

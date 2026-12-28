@@ -77,6 +77,7 @@ $HubExe = Join-Path $Base 'switchboard-hub.exe'
 $Tasks = @('SwitchboardServer', 'SwitchboardHub', 'SwitchboardDownloads')
 # A server installed with -NoTasks keeps its ports and folders in env.txt: running this again without them must not
 # move it to the usual ones. A setting that is already in the environment wins (as in switchboard.ps1).
+$AskedNoTasks = $NoTasks
 $EnvFile = Join-Path $Base 'env.txt'
 $ByHandHere = Test-Path (Join-Path $Base 'by-hand.txt')
 if ($Logon -and ($NoLogon -or $NoTasks)) { throw 'Choose one startup method.' }
@@ -89,28 +90,36 @@ if (-not $Uninstall -and -not $Logon -and -not $NoTasks) {
         }
     }
 }
-$NotedPort = if ($ByHandHere -and (Test-Path $EnvFile)) { Get-Content $EnvFile | ForEach-Object { if ($_ -match '^\s*SWITCHBOARD_PORT=(\d+)') { $Matches[1] } } | Select-Object -First 1 }
-if (($NoTasks -or ($Uninstall -and $ByHandHere)) -and (Test-Path $EnvFile)) {
-    foreach ($l in Get-Content $EnvFile) {
-        if ($l -match '^\s*(SWITCHBOARD_[A-Z0-9_]+)=(.*)$' -and -not (Test-Path "Env:$($Matches[1])")) { Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2].Trim() }
+# Run in this scope so a recovery can read the restored settings before restarting.
+$ReadInstalledPorts = {
+    $Imported = @()
+    $NotedPort = if ($ByHandHere -and (Test-Path $EnvFile)) { Get-Content $EnvFile | ForEach-Object { if ($_ -match '^\s*SWITCHBOARD_PORT=(\d+)') { $Matches[1] } } | Select-Object -First 1 }
+    if (($NoTasks -or ($Uninstall -and $ByHandHere)) -and (Test-Path $EnvFile)) {
+        foreach ($l in Get-Content $EnvFile) {
+            if ($l -match '^\s*(SWITCHBOARD_[A-Z0-9_]+)=(.*)$' -and -not (Test-Path "Env:$($Matches[1])")) {
+                $Imported += $Matches[1]
+                Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2].Trim()
+            }
+        }
     }
+    # The ports: from the environment, else from ports.json (server\ports.py writes it when another program had one of the
+    # usual ones), else the usual ones. A server in a folder of its own has them in env.txt.
+    $PortsFile = Join-Path $(if ($env:SWITCHBOARD_CONFIG_DIR) { $env:SWITCHBOARD_CONFIG_DIR } else { Join-Path $(if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }) '.config\switchboard' }) 'ports.json'
+    $KeptPorts = if (-not $env:SWITCHBOARD_BASE) { try { Get-Content -Raw -LiteralPath $PortsFile -ErrorAction Stop | ConvertFrom-Json } catch { $null } }
+    function PortOf([string]$set, [string]$name, [string]$usual) {
+        if ($set) { return $set }
+        if ($KeptPorts -and "$($KeptPorts.$name)" -match '^\d+$') { return "$($KeptPorts.$name)" }
+        return $usual
+    }
+    $Port = PortOf $env:SWITCHBOARD_PORT 'server' '8130'
+    # The ports whose dns-sd is this server's. When a port is noted in env.txt, only that one counts; when nothing says
+    # which port a server in its own folder has, none is: the usual port is the one of the real server then.
+    $OurPorts = if ($NotedPort) { @($NotedPort) } elseif ($env:SWITCHBOARD_PORT) { @($env:SWITCHBOARD_PORT) } else { @() }
+    if (-not $OurPorts -and -not $env:SWITCHBOARD_BASE -and (-not $ByHandHere -or (Test-Path $EnvFile))) { $OurPorts = @($Port) }
+    $DlPort = PortOf $env:SWITCHBOARD_DOWNLOADS_PORT 'downloads' '8131'
+    $HubPort = PortOf $env:SWITCHBOARD_HUB_PORT 'hub' '8132'
 }
-# The ports: from the environment, else from ports.json (server\ports.py writes it when another program had one of the
-# usual ones), else the usual ones. A server in a folder of its own has them in env.txt.
-$PortsFile = Join-Path $(if ($env:SWITCHBOARD_CONFIG_DIR) { $env:SWITCHBOARD_CONFIG_DIR } else { Join-Path $(if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }) '.config\switchboard' }) 'ports.json'
-$KeptPorts = if (-not $env:SWITCHBOARD_BASE) { try { Get-Content -Raw -LiteralPath $PortsFile -ErrorAction Stop | ConvertFrom-Json } catch { $null } }
-function PortOf([string]$set, [string]$name, [string]$usual) {
-    if ($set) { return $set }
-    if ($KeptPorts -and "$($KeptPorts.$name)" -match '^\d+$') { return "$($KeptPorts.$name)" }
-    return $usual
-}
-$Port = PortOf $env:SWITCHBOARD_PORT 'server' '8130'
-# The ports whose dns-sd is this server's. When a port is noted in env.txt, only that one counts; when nothing says
-# which port a server in its own folder has, none is: the usual port is the one of the real server then.
-$OurPorts = if ($NotedPort) { @($NotedPort) } elseif ($env:SWITCHBOARD_PORT) { @($env:SWITCHBOARD_PORT) } else { @() }
-if (-not $OurPorts -and -not $env:SWITCHBOARD_BASE -and (-not $ByHandHere -or (Test-Path $EnvFile))) { $OurPorts = @($Port) }
-$DlPort = PortOf $env:SWITCHBOARD_DOWNLOADS_PORT 'downloads' '8131'
-$HubPort = PortOf $env:SWITCHBOARD_HUB_PORT 'hub' '8132'
+. $ReadInstalledPorts
 # The version in a server's folder ('' when it does not say), and whether a server answers here within some seconds.
 function VersionOf([string]$dir) {
     $l = Get-Content -LiteralPath (Join-Path $dir 'VERSION') -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -126,7 +135,8 @@ $Wait = if ($env:SWITCHBOARD_INSTALL_WAIT) { [int]$env:SWITCHBOARD_INSTALL_WAIT 
 # Runs switchboard.ps1 and returns what it printed, a line each; $script:Rc is how it ended.
 function Ctl-Out([string[]]$a) {
     $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-    try { $out = @(& powershell -NoProfile -ExecutionPolicy Bypass -File $Ctl @a 2>&1 | ForEach-Object { "$_" }); $script:Rc = $LASTEXITCODE } catch { $out = @("$_"); $script:Rc = 1 }
+    $controller = if ($a[0] -eq 'stop') { Join-Path $Here 'switchboard.ps1' } else { $Ctl }
+    try { $out = @(& powershell -NoProfile -ExecutionPolicy Bypass -File $controller @a 2>&1 | ForEach-Object { "$_" }); $script:Rc = $LASTEXITCODE } catch { $out = @("$_"); $script:Rc = 1 }
     $ErrorActionPreference = $old
     return $out
 }
@@ -156,7 +166,7 @@ function StopServer {
         } catch { $srvProcs = @() }
     }
     if (Test-Path $Ctl) {
-        # Older controllers prefer the shell port. Give them only this installation's port while stopping.
+        # Use the installer kit's controller and this installation's port while stopping.
         $savedPort = $env:SWITCHBOARD_PORT
         try {
             if ($NotedPort) { $env:SWITCHBOARD_PORT = $NotedPort }
@@ -311,6 +321,22 @@ function PutBack {
             if ($back) { MoveTo $was $cur }
         } catch { $all = $false; Say "$n could not be put back ($($_.Exception.Message))" }
     }
+    # A killed update can leave ports.json and the saved addresses on the new
+    # ports, even though the old scripts now name the previous ports again.
+    $restore = $had | Where-Object { $_ -like '*ports=*' } | Select-Object -First 1
+    if ($all -and $restore) {
+        $script:PortsBack = $false
+        try {
+            if ($env:SWITCHBOARD_BASE -or $restore -notmatch '^\*ports=(\d+,\d+,\d+)\|(.*)$' -or $Matches[2] -ne $PortsFile) {
+                throw 'Check ports.json and run the installer with the same settings as before.'
+            }
+            $previous = $Matches[1]
+            $exe = Get-Content -LiteralPath (Join-Path $Base 'python.txt') -ErrorAction Stop | Select-Object -First 1
+            & $exe -B (Join-Path $Repo 'server\ports.py') save $previous | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Check ports.json before continuing.' }
+            $script:PortsBack = $true
+        } catch { Say "Could not restore the previous ports. $($_.Exception.Message)"; return $false }
+    }
     if ($all) { Remove-Item -LiteralPath $HadList -Force }
     if ($all) { Remove-Item -LiteralPath $Old, $Bad -Recurse -Force -ErrorAction SilentlyContinue }
     return $all
@@ -321,7 +347,16 @@ if (Test-Path -LiteralPath $HadList) {
     Say 'The last update stopped before it finished. The server from before it is put back first.'
     $Again = @(Get-Content -LiteralPath $HadList) -contains '*running'
     StopServer
-    if (-not (PutBack)) { Die $StillOld }
+    $PortsBack = $true
+    if (-not (PutBack)) {
+        if (-not $PortsBack) { Die 'Check ports.json and run the installer again to finish restoring the previous addresses.' }
+        Die $StillOld
+    }
+    # Re-read settings restored by PutBack. Explicit shell overrides still win.
+    foreach ($n in $Imported) { Remove-Item -Path "Env:$n" -ErrorAction SilentlyContinue }
+    $ByHandHere = Test-Path (Join-Path $Base 'by-hand.txt')
+    $NoTasks = $AskedNoTasks -or ($ByHandHere -and -not $Logon -and -not $NoLogon)
+    . $ReadInstalledPorts
     if ($Again) { Ctl-Out @('start') | Out-Null }
 }
 
@@ -471,7 +506,8 @@ if ($env:SWITCHBOARD_PORT -or ($NewPorts -and $env:SWITCHBOARD_BASE)) { $env:SWI
 if ($env:SWITCHBOARD_DOWNLOADS_PORT -or ($NewPorts -and $env:SWITCHBOARD_BASE)) { $env:SWITCHBOARD_DOWNLOADS_PORT = $DlPort }
 if ($env:SWITCHBOARD_HUB_PORT -or ($NewPorts -and $env:SWITCHBOARD_BASE)) { $env:SWITCHBOARD_HUB_PORT = $HubPort }
 $PortsBefore = if ($KeptPorts) { "$($KeptPorts.server),$($KeptPorts.downloads),$($KeptPorts.hub)" } else { '8130,8131,8132' }
-$PortsKept = $false
+PortsPy @('check', $NowPorts) | Out-Null
+$MovePorts = -not $env:SWITCHBOARD_BASE -and ($NowPorts -ne $PortsBefore -or ($KeptPorts -and $KeptPorts.PSObject.Properties['moving_from'])) -and $script:Rc -eq 0
 
 # ---------------------------------------------------------------- the server
 Step 'Putting the server in place'
@@ -601,12 +637,18 @@ try {
     if (Test-Path -LiteralPath $Old) { Remove-Item -LiteralPath $Old -Recurse -Force }
     New-Item -ItemType Directory -Force $Old | Out-Null
     # From here to the end, what fails goes to the finally below. Nothing in here may end the script itself.
-    if ($HadOld) { Set-Content -LiteralPath $HadList -Encoding unicode -Value (@($Items | Where-Object { Test-Path -LiteralPath (Join-Path $Base $_) }) + @(if ($WasUp) { '*running' })) }
+    if ($HadOld) {
+        # A partial list would make PutBack remove parts that were here all along.
+        $had = @($Items | Where-Object { Test-Path -LiteralPath (Join-Path $Base $_) }) + @(if ($WasUp) { '*running' })
+        if ($MovePorts) { $had += "*ports=$PortsBefore|$PortsFile" }
+        try {
+            Set-Content -LiteralPath "$HadList.new" -Encoding unicode -Value $had
+            [IO.File]::Move("$HadList.new", $HadList)
+        } finally { Remove-Item -LiteralPath "$HadList.new" -Force -ErrorAction SilentlyContinue }
+    }
     StopServer
     # (ports in the environment that the file can't keep stay there alone)
-    PortsPy @('check', $NowPorts) | Out-Null
-    if (-not $env:SWITCHBOARD_BASE -and $NowPorts -ne $PortsBefore -and $script:Rc -eq 0) {
-        $PortsKept = $true
+    if ($MovePorts) {
         PortsPy @('save', $NowPorts) | Out-Null
         if ($script:Rc -ne 0) { throw 'the ports could not be written to ports.json' }
     }
@@ -687,6 +729,8 @@ try {
         }
         if ($Gone.Count) { Say 'Switchboard no longer starts when you sign in.' }
     }
+    # Retire the recovery list before deleting any part of the previous install.
+    if ($HadOld) { Remove-Item -LiteralPath $HadList -Force -ErrorAction Stop }
     $Done = $true
 } catch { $Why = $_.Exception.Message } finally {
     # (in finally, so that Ctrl+C puts the old server back too)
@@ -695,7 +739,7 @@ try {
         if (Test-Path -LiteralPath $HadList) {
             if ($NewPorts) { $OurPorts = @($OurPorts) + $Port }  # (the new one may have announced itself already)
             StopServer
-            if ($PortsKept) { PortsPy @('save', $PortsBefore) | Out-Null }
+            $PortsBack = $true
             $Port = $WasPort
             foreach ($n in $WasEnv.Keys) {
                 if ($WasEnv[$n]) { Set-Item -Path "Env:$n" -Value $WasEnv[$n] } else { Remove-Item -Path "Env:$n" -ErrorAction SilentlyContinue }
@@ -704,10 +748,11 @@ try {
             $back = PutBack
             $NoLogon = $PrevNoLogon
             foreach ($t in $Gone) { try { LogonTask $t } catch { $Why += ". Also, $($_.Exception.Message)" } }
-            if ($WasUp -or -not $NoStart) { Ctl-Out @('start') | Out-Null; $up = Answers $Wait } else { $up = $false }
+            if ($back -and ($WasUp -or -not $NoStart)) { Ctl-Out @('start') | Out-Null; $up = Answers $Wait } else { $up = $false }
             $v = VersionOf $App
             $name = if ($v) { "Switchboard $v" } else { 'It' }
-            if (-not $back) { $Why += ". $StillOld" }
+            if (-not $PortsBack) { $Why += ". Check ports.json. Run the installer again with -Ports $PortsBefore to restore the previous addresses." }
+            elseif (-not $back) { $Why += ". $StillOld" }
             elseif ($up) { $Why += ". The server that was here before was put back. $name is running now." }
             elseif ($WasUp -or -not $NoStart) { $Why += ". The server that was here before was put back, but it does not answer. See: powershell -File `"$Ctl`" logs" }
             else { $Why += '. The server that was here before was put back.' }
@@ -721,9 +766,6 @@ if (-not $HasHub -and -not $NoTasks) {
     if (HasTask 'SwitchboardHub') { Say 'The logon task SwitchboardHub could not be removed, and it has nothing to start any more. Remove it in Task Scheduler.' }
 }
 if ($HubLeaves) { Say 'The hub that was here is stopped and removed (-NoHub). Computers that were linked with a code can be added again over ssh.' }
-# The new server has answered (or was not to be started): what it replaced goes. The list first, so that a run cut
-# short in the middle of this never takes half an old server for one to go back to.
-Remove-Item -LiteralPath $HadList -Force -ErrorAction SilentlyContinue
 Remove-Item -Recurse -Force $Old, $Bad, $New, (Join-Path $Base 'app.old'), "$HubExe.old", "$OwnPy.old" -ErrorAction SilentlyContinue
 
 if ($NoStart) {
@@ -738,7 +780,13 @@ if ($v) { Say "Switchboard $v is running now." }
 if ($NewPorts) {
     Say "Ports $Port, $DlPort and $HubPort, for the server, the downloads and the hub"
     if ($HereBefore) {
-        Say "The ports changed. Phones, apps and computers that use this computer's address have to be connected again, at the new one."
+        Say 'The ports changed.'
+        if ($Port -ne ($WasPorts -split ',')[0]) {
+            Say "If you entered an address in the app, open Settings, Server. Keep the same home address and change the port to $Port."
+        }
+        if ($HubPort -ne ($WasPorts -split ',')[2]) {
+            Say "For computers linked by address, open Add a computer and use a new code and command for hub port $HubPort."
+        }
         # (an update leaves the switchboard-node that is here as it is, and the status above says when it is too old for this)
         $KeysPy = Join-Path $App 'server\keys.py'
         $on = (Quietly { & $Py $KeysPy mode 2>$null } | Select-Object -First 1) -in 'both', 'only'

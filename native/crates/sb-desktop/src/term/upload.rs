@@ -145,6 +145,15 @@ pub(crate) fn reply_step(phase: &Phase, reconnecting: bool, resumed: bool, ticks
     }
 }
 
+async fn send_batch(paths: Vec<PathBuf>, mut send: impl AsyncFnMut(PathBuf, u32) -> Option<u32>) {
+    // One reconnect wait for the drop. After that, each file still uploads and shows its path.
+    let mut left = super::OPEN_WAIT_TICKS;
+    for path in paths {
+        let Some(remaining) = send(path, left).await else { break };
+        left = remaining;
+    }
+}
+
 impl TermTab {
     /// Files dropped on the terminal or picked with Attach.
     pub fn send_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -161,20 +170,25 @@ impl TermTab {
         let destination = (self.machine.clone(), self.key.clone());
         // Read one at a time in the background, so the files still go in the order they were dropped.
         cx.spawn(async move |this, cx| {
-            for p in paths {
+            send_batch(paths, async |p, left| {
+                this.upgrade()?;
                 let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
                 let read = cx.background_executor().spawn(async move { read_file(&p) }).await;
                 let sent = this.update(cx, |t, cx| match read {
                     Ok(_) if !t.upload_target(&destination.0, destination.1.as_deref(), cx) => {
                         t.up_fail(name, "The chat changed. Attach the file again.".into(), cx);
+                        gpui::Task::ready(left)
                     }
-                    Ok(bytes) => t.send_bytes(name, bytes, cx),
-                    Err(why) => t.up_fail(name, why, cx),
+                    Ok(bytes) => t.upload(name, bytes, left, cx),
+                    Err(why) => {
+                        t.up_fail(name, why, cx);
+                        gpui::Task::ready(left)
+                    }
                 });
-                if sent.is_err() {
-                    return;
-                }
-            }
+                let transfer = sent.ok()?;
+                Some(transfer.await)
+            })
+            .await;
         })
         .detach();
     }
@@ -307,11 +321,17 @@ impl TermTab {
 
     /// Sends one file to the chat's machine, then pastes its path there into the chat.
     pub fn send_bytes(&mut self, name: String, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        self.upload(name, bytes, super::OPEN_WAIT_TICKS, cx).detach();
+    }
+
+    fn upload(&mut self, name: String, bytes: Vec<u8>, mut left: u32, cx: &mut Context<Self>) -> gpui::Task<u32> {
         if !self.same_home(cx) {
-            return self.up_fail(name, "The home changed. Reopen the chat and attach the file again.".into(), cx);
+            self.up_fail(name, "The home changed. Reopen the chat and attach the file again.".into(), cx);
+            return gpui::Task::ready(left);
         }
         if bytes.is_empty() {
-            return self.up_fail(name, "This file is empty. Choose a file with content.".into(), cx);
+            self.up_fail(name, "This file is empty. Choose a file with content.".into(), cx);
+            return gpui::Task::ready(left);
         }
         self.up_seq += 1;
         let id = self.up_seq;
@@ -341,15 +361,17 @@ impl TermTab {
             }
         })
         .detach();
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let s2 = sent.clone();
             let res = cx.background_executor().spawn(async move { core.upload(&machine, &name, &bytes, &s2) }).await;
             // Sent while the link was away: its path goes in once the link is back, behind what was typed.
-            for _ in 0..super::OPEN_WAIT_TICKS {
+            while left > 0 {
                 if res.is_err() || !matches!(this.update(cx, |t, _| t.path_step()), Ok(ReplyStep::Wait)) {
                     break;
                 }
                 cx.background_executor().timer(Duration::from_millis(500)).await;
+                left -= 1;
             }
             let _ = this.update(cx, |t, cx| {
                 let paste = match &res {
@@ -376,9 +398,8 @@ impl TermTab {
                 .detach();
                 cx.notify();
             });
+            left
         })
-        .detach();
-        cx.notify();
     }
 
     /// "Reply: <suggested reply>" from the details sheet: once the tab is attached, the reply goes in the same way a
@@ -632,6 +653,24 @@ impl TermTab {
 #[cfg(test)]
 mod quote_tests {
     use super::{MAX, done_line, quote, read_file};
+
+    #[test]
+    fn a_batch_waits_for_each_transfer_and_stops_when_the_tab_closes() {
+        let mut events = Vec::new();
+        smol::block_on(super::send_batch(vec!["a".into(), "b".into(), "c".into()], async |path, left| {
+            events.push(format!("start {}", path.display()));
+            smol::future::yield_now().await;
+            events.push(format!("end {}", path.display()));
+            if path == std::path::Path::new("a") {
+                assert_eq!(left, super::super::OPEN_WAIT_TICKS);
+                Some(0)
+            } else {
+                assert_eq!(left, 0, "the second upload must not start another reconnect wait");
+                None
+            }
+        }));
+        assert_eq!(events, ["start a", "end a", "start b", "end b"]);
+    }
 
     #[test]
     fn plain_paths_stay_and_others_are_quoted() {

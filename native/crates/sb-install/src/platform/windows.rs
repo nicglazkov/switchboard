@@ -233,13 +233,14 @@ pub fn inside(path: &Path, dir: &Path) -> bool {
 /// The command a finished uninstaller leaves behind to delete its own exe (and the folder it sits in) once it has
 /// exited: cmd waits two seconds with ping, then deletes. It runs with CREATE_NO_WINDOW, so no console shows.
 #[cfg(any(windows, test))]
-const DELETE_ARGS: &str = r#"/d /v:off /c ping -n 3 127.0.0.1 >nul & rmdir /s /q "%SB_UNINSTALL_DIR%""#;
+const DELETE_ARGS: &str = r#"/d /v:off /c ping -n 3 127.0.0.1 >nul & if not exist "%SB_UNINSTALL_EXE%\*" del /q "%SB_UNINSTALL_EXE%" & rmdir "%SB_UNINSTALL_DIR%""#;
 
 #[cfg(any(windows, test))]
 fn self_delete_command(folder: &Path) -> std::process::Command {
     // cmd expands %names% even in quotes. Expand a single variable once, keeping the path literal.
     let mut cmd = sb_core::quiet::command("cmd.exe");
     cmd.env("SB_UNINSTALL_DIR", folder);
+    cmd.env("SB_UNINSTALL_EXE", folder.join(uninstaller_name()));
     cmd
 }
 
@@ -281,6 +282,25 @@ fn reserve_temp(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Move the running uninstaller to a private folder, trying the install volume if TEMP is elsewhere.
+#[cfg(any(windows, test))]
+fn move_uninstaller(own: &Path, temp: &Path) -> std::io::Result<PathBuf> {
+    let move_to = |parent: &Path| {
+        let away = parent.join(format!("sb-uninstall-{}", std::process::id()));
+        reserve_temp(&away)?;
+        if let Err(e) = std::fs::rename(own, away.join(uninstaller_name())) {
+            let _ = std::fs::remove_file(away.join(TEMP_OWNER));
+            let _ = std::fs::remove_dir(&away);
+            return Err(e);
+        }
+        Ok(away)
+    };
+    move_to(temp).or_else(|e| match own.parent().and_then(Path::parent) {
+        Some(parent) => move_to(parent),
+        None => Err(e),
+    })
+}
+
 /// Removes leftover `sb-setup-<pid>` and `sb-uninstall-<pid>` folders in `temp` whose installer process is gone.
 /// Leaves `my_pid`, live PIDs and unrelated folders alone.
 pub fn clean_stale_setup_dirs(temp: &Path, my_pid: u32, alive: impl Fn(u32) -> bool) {
@@ -299,9 +319,103 @@ pub fn clean_stale_setup_dirs(temp: &Path, my_pid: u32, alive: impl Fn(u32) -> b
             && entry.file_type().is_ok_and(|t| t.is_dir())
             && std::fs::read_to_string(entry.path().join(TEMP_OWNER)).is_ok_and(|s| s == NAME)
         {
-            let _ = crate::swap::remove_tree(&entry.path());
+            if name.starts_with("sb-uninstall-") {
+                let _ = remove_file(&entry.path().join(uninstaller_name()));
+                let _ = remove_file(&entry.path().join(TEMP_OWNER));
+                let _ = std::fs::remove_dir(entry.path());
+            } else {
+                let _ = crate::swap::remove_tree(&entry.path());
+            }
         }
     }
+}
+
+fn remove_empty(dir: &Path) {
+    if matches!(crate::swap::plain_dir(dir), Ok(true)) {
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
+fn same_location(location: Option<&str>, app: &Path) -> bool {
+    location.is_some_and(|value| app.to_str().is_some_and(|s| s.eq_ignore_ascii_case(value)))
+}
+
+fn remove_file(path: &Path) -> std::io::Result<()> {
+    let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    if !crate::swap::plain_dir(parent)? {
+        return Ok(());
+    }
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(meta) if meta.is_file() => std::fs::remove_file(path),
+        Ok(_) => Err(std::io::Error::other("This is no longer a regular file.")),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn remove_copy(dir: &Path) -> std::io::Result<()> {
+    use crate::swap::{Left, remove_app_folder};
+    match remove_app_folder(dir, &uninstaller_name(), |p| std::fs::remove_file(p))? {
+        Left::Nothing => Ok(()),
+        Left::Folder(e) => Err(e),
+        Left::Uninstaller => Err(std::io::Error::other("Couldn't remove the old uninstaller.")),
+        Left::Kept(_) => Err(std::io::Error::other(format!(
+            "Move the remaining files in {} to a safe place and try again.",
+            dir.display()
+        ))),
+    }
+}
+
+fn files(layout: &mut crate::uninstall::Layout, p: &Places) {
+    use crate::uninstall::{Item, What};
+    let mut keep = Vec::new();
+    for dir in [&layout.app, &p.cache, &p.settings, &p.logs] {
+        match crate::swap::plain_dir(dir) {
+            Ok(false) => continue,
+            Err(_) => {
+                keep.push(dir.clone());
+                continue;
+            }
+            Ok(true) => {}
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            keep.push(dir.clone());
+            continue;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                keep.push(dir.clone());
+                continue;
+            };
+            let path = entry.path();
+            let name = entry.file_name();
+            let n = name.to_str().unwrap_or("");
+            if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                keep.push(path);
+            } else if dir == &layout.app {
+                if !crate::swap::installed_file(&path) && !name.eq_ignore_ascii_case(uninstaller_name().as_str()) {
+                    keep.push(path);
+                }
+            } else if dir == &p.cache
+                && matches!(n, "sessions.json" | "sessions.json.bak" | "folders.json" | "folders.json.bak")
+            {
+                layout.caches.push(path);
+            } else if dir == &p.settings
+                && matches!(n, "settings.json" | "settings.json.bak" | "update.json" | "update.json.bak")
+            {
+                layout.data.push(path);
+            } else if dir == &p.logs && (n == format!("{NAME}.log") || (1..=5).any(|i| n == format!("{NAME}.log.{i}")))
+            {
+                layout.caches.push(path);
+            } else if dir != &p.settings || n != crate::record::FILE {
+                keep.push(path);
+            }
+        }
+    }
+    keep.sort();
+    keep.dedup();
+    layout.entries.extend(keep.into_iter().map(|path| Item { what: What::Other, path }));
 }
 
 #[cfg(windows)]
@@ -332,7 +446,9 @@ mod real {
 
     impl Windows {
         pub fn new(places: Places) -> Windows {
-            Self::clean_stale();
+            if !places.test {
+                Self::clean_stale();
+            }
             Windows { places, unpacked: Mutex::new(None), self_delete: Mutex::new(None) }
         }
 
@@ -394,7 +510,9 @@ mod real {
             if !crate::pack::attached(&exe).map_err(|e| e.to_string())?.is_some() {
                 return Err(missing());
             }
-            Self::clean_stale();
+            if !self.places.test {
+                Self::clean_stale();
+            }
             let root = std::env::temp_dir().join(format!("sb-setup-{}", std::process::id()));
             super::reserve_temp(&root).map_err(|e| format!("Couldn't create a temporary setup folder. {e}"))?;
             let dir = root.join(NAME);
@@ -447,6 +565,10 @@ mod real {
             }
         }
 
+        fn remove_copy(&self, app: &Path) -> io::Result<()> {
+            super::remove_copy(app)
+        }
+
         fn verify_app(&self, app: &Path) -> io::Result<()> {
             // Never run here: a copy that reads back as a Windows program with a version is good enough, and
             // starting it could open its window.
@@ -480,6 +602,9 @@ mod real {
             if on {
                 key.create(&self.places.run_key).and_then(|k| k.set_string(NAME, run_value(app))).map_err(reg_err)?;
             } else if let Ok(k) = key.options().read().write().open(&self.places.run_key) {
+                if k.get_string(NAME).ok().as_deref() != Some(run_value(app).as_str()) {
+                    return Ok(Applied::Skipped("The login item changed. Check Startup apps in Windows.".into()));
+                }
                 gone(k.remove_value(NAME))?;
             }
             Ok(Applied::Done)
@@ -528,10 +653,17 @@ mod real {
             Ok(format!("{}, HKCU\\{}", self.places.start_shortcut().display(), self.places.uninstall_key))
         }
 
-        fn unregister(&self, _app: &Path) -> io::Result<Applied> {
-            gone(windows_registry::CURRENT_USER.remove_tree(&self.places.uninstall_key))?;
+        fn unregister(&self, app: &Path) -> io::Result<Applied> {
+            let registration = windows_registry::CURRENT_USER.open(&self.places.uninstall_key);
+            if let Ok(key) = registration {
+                if !super::same_location(key.get_string("InstallLocation").ok().as_deref(), app) {
+                    return Ok(Applied::Skipped("The registration may belong to another copy.".into()));
+                }
+                drop(key);
+                gone(windows_registry::CURRENT_USER.remove_tree(&self.places.uninstall_key))?;
+            }
             let command = format!(r"{}\shell\open\command", self.places.protocol_key);
-            let ours = format!(r#""{}" "%1""#, _app.join(exe_name()).display());
+            let ours = format!(r#""{}" "%1""#, app.join(exe_name()).display());
             if windows_registry::CURRENT_USER.open(&command).and_then(|key| key.get_string("")).ok() == Some(ours) {
                 gone(windows_registry::CURRENT_USER.remove_tree(&self.places.protocol_key))?;
             }
@@ -546,16 +678,11 @@ mod real {
             let me = std::env::current_exe()?;
             let aside = |own: &Path| {
                 if !inside(&me, app) {
-                    return crate::swap::remove_tree(own);
+                    return std::fs::remove_file(own);
                 }
                 // A running exe can be renamed but not deleted: move it out, and delete it once it has quit.
-                let away = std::env::temp_dir().join(format!("sb-uninstall-{}", std::process::id()));
-                super::reserve_temp(&away)?;
-                if let Err(e) = std::fs::rename(own, away.join(uninstaller_name())) {
-                    let _ = std::fs::remove_file(away.join(super::TEMP_OWNER));
-                    let _ = std::fs::remove_dir(&away);
-                    return Err(e);
-                }
+                let away = super::move_uninstaller(own, &std::env::temp_dir())?;
+                let _ = std::fs::remove_file(away.join(super::TEMP_OWNER)); // (the clean-up at the end takes the program and an empty folder)
                 if let Ok(mut s) = self.self_delete.lock() {
                     *s = Some(away);
                 }
@@ -563,29 +690,37 @@ mod real {
             };
             Ok(match crate::swap::remove_app_folder(app, &uninstaller_name(), aside)? {
                 Left::Nothing => Applied::Done,
-                Left::Uninstaller => {
-                    // The temp folder is on another drive: the folder goes with the exe in it once this has quit.
-                    if let Ok(mut s) = self.self_delete.lock() {
-                        *s = Some(app.to_path_buf());
-                    }
-                    Applied::Done
-                }
+                Left::Kept(paths) => Applied::Skipped(format!(
+                    "Kept {}",
+                    paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+                )),
+                Left::Uninstaller => Applied::Skipped(format!(
+                    "{NAME} is gone. Close this window, then delete the remaining uninstaller in {}.",
+                    app.display()
+                )),
                 Left::Folder(e) => Applied::Skipped(format!(
-                    "{NAME} is gone. Its empty folder is still at {}. {e} Close anything using that folder, then delete it.",
+                    "{NAME} is gone. Its folder is still at {}. {e} Check what is inside before removing it.",
                     app.display()
                 )),
             })
         }
 
+        fn remove_item(&self, file: &Path) -> io::Result<()> {
+            super::remove_file(file)
+        }
+
+        fn finish_uninstall(&self) {
+            for dir in [&self.places.logs, &self.places.cache, &self.places.settings] {
+                super::remove_empty(dir);
+            }
+            if let Some(parent) = self.places.logs.parent() {
+                super::remove_empty(parent);
+            }
+        }
+
         fn cleanup(&self) {
             if let Some(dir) = self.unpacked.lock().ok().and_then(|mut u| u.take()) {
                 let _ = crate::swap::remove_tree(dir.parent().unwrap_or(&dir));
-            }
-            // The logs folder and %LOCALAPPDATA%\Switchboard once they are empty (remove_dir only takes an empty folder;
-            // the server, when it runs here, keeps its own files there).
-            let _ = std::fs::remove_dir(&self.places.logs);
-            if let Some(parent) = self.places.logs.parent() {
-                let _ = std::fs::remove_dir(parent);
             }
             if let Some(dir) = self.self_delete.lock().ok().and_then(|mut s| s.take()) {
                 sys::delete_after_exit(&dir);
@@ -604,6 +739,9 @@ mod real {
         }
 
         fn settings_dir(&self) -> Option<PathBuf> {
+            if crate::swap::plain_dir(&self.places.settings).is_err() {
+                return None;
+            }
             Some(self.places.settings.clone())
         }
 
@@ -618,15 +756,15 @@ mod real {
                     entries.push(Item { what: What::Registry, path: format!(r"HKCU\{key}").into() });
                 }
             }
-            Layout {
+            let mut layout = Layout {
                 app: app.to_path_buf(),
                 shortcuts: std::iter::once(p.start_shortcut()).chain(p.desktop_shortcut()).collect(),
                 entries,
-                caches: std::iter::once(p.cache.clone()).chain(super::super::app_log_files(&p.logs)).collect(),
-                data: vec![p.settings.clone()],
                 node: Some(p.node.clone()),
                 ..Default::default()
-            }
+            };
+            super::files(&mut layout, p);
+            layout
         }
     }
 }
@@ -880,6 +1018,71 @@ mod sys {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn cancelled_setup_keeps_empty_settings() {
+        use super::super::Platform;
+        let root = crate::testdir::path("sb-install-cancel");
+        let places = Places::sandbox(&root, r"Software\SwitchboardTest-cancel").unwrap();
+        std::fs::create_dir_all(&places.settings).unwrap();
+        let windows = Windows::new(places.clone());
+        windows.cleanup();
+        assert!(places.settings.is_dir());
+        windows.finish_uninstall();
+        assert!(!places.settings.exists());
+    }
+
+    #[test]
+    fn update_cleanup_keeps_other_files_like_uninstall() {
+        let root = crate::testdir::path("sb-install-update");
+        let dir = root.join(".Switchboard.old");
+        std::fs::create_dir_all(dir.join("notes")).unwrap();
+        std::fs::write(dir.join("notes/personal"), "mine").unwrap();
+        std::fs::write(dir.join(exe_name()), "old").unwrap();
+        std::fs::write(dir.join(uninstaller_name()), "old").unwrap();
+        assert!(remove_copy(&dir).is_err());
+        assert_eq!(std::fs::read(dir.join("notes/personal")).unwrap(), b"mine");
+        assert!(!dir.join(exe_name()).exists());
+        assert!(!dir.join(uninstaller_name()).exists());
+        std::fs::rename(dir.join("notes"), root.join("notes")).unwrap();
+        remove_copy(&dir).unwrap();
+        assert!(!dir.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn registration_must_match_the_copy_being_removed() {
+        let app = Path::new("Programs/Switchboard");
+        assert!(same_location(Some("Programs/switchboard"), app));
+        assert!(!same_location(Some("Other/Switchboard"), app));
+        assert!(!same_location(None, app));
+    }
+
+    #[test]
+    fn full_removal_lists_other_files_and_never_recurses_into_them() {
+        use crate::uninstall::{Layout, What, plan};
+        let root = crate::testdir::path("sb-install-review");
+        let p = Places::sandbox(&root, r"Software\SwitchboardTest-files").unwrap();
+        let mut layout = Layout { app: p.programs.join(NAME), ..Default::default() };
+        for dir in [&layout.app, &p.settings, &p.cache, &p.logs] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("personal.txt"), "mine").unwrap();
+        }
+        let settings = p.settings.join("settings.json");
+        std::fs::write(&settings, "{}").unwrap();
+        std::fs::write(p.cache.join("sessions.json"), "{}").unwrap();
+        files(&mut layout, &p);
+        let reviewed = plan(&layout, true, Path::exists);
+        assert_eq!(reviewed.keep.len(), 4);
+        assert!(reviewed.keep.iter().all(|item| item.what == What::Other && item.path.ends_with("personal.txt")));
+        assert_eq!(reviewed.remove.len(), 3);
+        std::fs::remove_file(&settings).unwrap();
+        std::fs::create_dir(&settings).unwrap();
+        std::fs::write(settings.join("changed"), "mine").unwrap();
+        assert!(remove_file(&settings).is_err());
+        assert!(settings.join("changed").is_file());
+    }
+
     #[test]
     fn sandbox_puts_everything_under_its_root() {
         let root = if cfg!(windows) { PathBuf::from(r"C:\t\sb") } else { PathBuf::from("/t/sb") };
@@ -986,10 +1189,43 @@ mod tests {
     }
 
     #[test]
+    fn failed_moves_leave_the_uninstaller_and_existing_folder_alone() {
+        let root = crate::testdir::path("sb-install-collision");
+        let app = root.join(NAME);
+        std::fs::create_dir_all(&app).unwrap();
+        let own = app.join(uninstaller_name());
+        std::fs::write(&own, "original").unwrap();
+        let taken = root.join(format!("sb-uninstall-{}", std::process::id()));
+        std::fs::create_dir(&taken).unwrap();
+        std::fs::write(taken.join(uninstaller_name()), "other").unwrap();
+        assert!(move_uninstaller(&own, &root.join("missing")).is_err());
+        assert_eq!(std::fs::read_to_string(own).unwrap(), "original");
+        assert_eq!(std::fs::read_to_string(taken.join(uninstaller_name())).unwrap(), "other");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn delayed_cleanup_leaves_a_new_install_alone_when_temp_is_unavailable() {
+        let root = crate::testdir::path("sb-install-reinstall");
+        let app = root.join(NAME);
+        std::fs::create_dir_all(&app).unwrap();
+        let own = app.join(uninstaller_name());
+        std::fs::write(&own, "old").unwrap();
+        let away = move_uninstaller(&own, &root.join("missing")).unwrap();
+        assert_eq!(away.parent(), Some(root.as_path()));
+        assert!(away.join(uninstaller_name()).is_file());
+        std::fs::write(&own, "new").unwrap();
+        crate::swap::remove_tree(&away).unwrap();
+        assert_eq!(std::fs::read_to_string(&own).unwrap(), "new");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn self_delete_waits_then_removes_only_its_folder() {
         let folder = Path::new(r"C:\Temp %USER% !work!\sb-uninstall-42");
         let c = self_delete_command(folder);
-        assert!(DELETE_ARGS.starts_with("/d /v:off /c ping -n 3 127.0.0.1 >nul & rmdir /s /q "));
+        assert!(!DELETE_ARGS.contains("/s "));
+        assert!(DELETE_ARGS.contains(r#"del /q "%SB_UNINSTALL_EXE%""#));
         assert!(DELETE_ARGS.ends_with(r#""%SB_UNINSTALL_DIR%""#));
         assert!(c.get_envs().any(|(k, v)| k == "SB_UNINSTALL_DIR" && v == Some(folder.as_os_str())));
     }
@@ -1010,6 +1246,10 @@ mod tests {
             reserve_temp(&d.join(name)).unwrap();
             std::fs::write(d.join(name).join("x"), "data").unwrap();
         }
+        reserve_temp(&d.join("sb-uninstall-113")).unwrap();
+        for name in ["sb-uninstall-112", "sb-uninstall-113"] {
+            std::fs::write(d.join(name).join(uninstaller_name()), "app").unwrap();
+        }
         let other = d.join("sb-setup-444");
         std::fs::create_dir(&other).unwrap();
         std::fs::write(other.join("mine"), "data").unwrap();
@@ -1017,7 +1257,9 @@ mod tests {
         clean_stale_setup_dirs(&d, 333, |pid| pid == 222);
         assert!(other.join("mine").exists());
         assert!(!d.join("sb-setup-111").exists(), "dead setup dir goes");
-        assert!(!d.join("sb-uninstall-112").exists(), "dead uninstall dir goes");
+        assert!(d.join("sb-uninstall-112/x").is_file());
+        assert!(!d.join("sb-uninstall-112").join(uninstaller_name()).exists());
+        assert!(!d.join("sb-uninstall-113").exists());
         assert!(d.join("sb-setup-222").exists(), "live setup dir stays");
         assert!(d.join("sb-setup-333").exists(), "own setup dir stays");
         assert!(d.join("sb-setup-notes").exists(), "non-pid folder stays");

@@ -12,9 +12,11 @@ Choose the icon on a chat card to change it. The server shares the choice with o
 
 ## Talk to Switchboard
 
-Choose **Voice** on the board. Use **Talk** or press F6. You can change the shortcut to F7 or F8 in the panel. Try “Which chats need me?” or ask to start a chat. If two names match, add the computer name.
+Choose **Talk** on the board. Try “Which chats need me?” or “What’s running?” Say “Open Work” to talk to a chat named Work. Inside a chat, use **Voice** or press F6. You can choose F7 or F8 in the panel.
 
-Listen to the proposed action before saying yes. Say “cancel” to drop it. The microphone pauses during playback. **Pause** stops listening. **Close voice** ends the conversation with Switchboard. Submitted work continues. Check the chat before repeating a request after a connection loss.
+Listen to Switchboard’s question, then say “Sure” or “Not now,” or choose **Yes** or **No**. Answer agent questions and approve actions in the chat. See [What you can ask by voice](voice-routes.md).
+
+**Mute** stops listening. **Close voice** ends the conversation. Work you already sent continues. Check the chat before repeating a request after a connection loss.
 
 The desktop uses local speech software. The words go to the home computer. A message you confirm can reach the chat's provider. Switchboard does not send microphone audio to the server or require a separate voice API key.
 
@@ -24,11 +26,11 @@ The desktop uses local speech software. The words go to the home computer. A mes
 | Windows | An installed English recognizer and a Windows speech voice |
 | Linux | PocketSphinx for listening and eSpeak NG or eSpeak for playback |
 
-If a speech engine is missing, type in the chat. On iPhone use the voice button in a chat for spoken turns with that chat.
+If a speech engine is missing, type in the chat. On iPhone, tap **Talk** in Chats to talk to Switchboard. To [talk to one chat](voice-routes.md), open it and tap the voice button.
 
 ## Menu bar and alerts
 
-Turn on **Keep alerts on when I close the window** in **Settings > Notifications**. Closing the window now minimizes the app. Quit ends background alerts. The Mac menu bar or system tray can show how many chats need you. Click the count to open the only chat that needs you. If several need you, choose one in For you. Only the count goes to the status item. Linux needs an AppIndicator library and desktop support.
+Turn on **Keep alerts on when I close the window** in **Settings > Notifications**. Closing the window now minimizes the app. Quit ends background alerts. The Mac menu bar or system tray can show how many chats need you. Click the count to open a waiting chat. Click again to go to the next one. If the chat runs in another terminal, the board shows its details. Only the count goes to the status item. Linux needs an AppIndicator library and desktop support.
 
 ## Seasons and reading
 
@@ -38,7 +40,7 @@ Use **Text size** for the interface and **Terminal > Text size** for terminal le
 
 ## Local terminal input
 
-On Windows, Ctrl+C goes through the same ConPTY input pipe as a paste. When a program stops reading, the interrupt waits behind the blocked write. ConPTY does not expose a separate foreground process group interrupt or an input flush like a Unix terminal. Close the local terminal tab to end the shell and cancel pending input. Closing a tab can lose unsaved work.
+On Windows, if a local program stops reading a paste, Ctrl+C cuts off the remaining text and asks Windows to interrupt the program. Text it already read may still take effect. Closing the tab cancels pending input and ends the shell. Unsaved work may be lost.
 
 ## File names in Changes
 

@@ -679,7 +679,7 @@ impl Traffic {
                     q.came = Some(trip);
                 }
             }
-            self.ships.retain(|q| !q.gone || q.trip.is_some() || q.place != At::Sea);
+            self.ships.retain(|q| !q.gone || q.trip.is_some() || (q.place != At::Sea && !self.off[q.computer]));
             self.plan();
         }
         self.now = to;
@@ -894,6 +894,18 @@ mod tests {
             });
             assert!(opens, "{c}: {from:?} to {to:?}");
         }
+    }
+
+    #[test]
+    fn a_closed_chat_does_not_stay_after_landing_on_an_offline_computer() {
+        let mut t = Traffic::new(1);
+        t.set(&[(1, 0, Does::Done)], &[false]);
+        t.step(TICK);
+        let end = t.ships[0].trip.as_ref().unwrap().ends();
+        t.set(&[], &[true]);
+        assert!(t.ids().any(|id| id == 1));
+        t.step(end);
+        assert!(t.ids().next().is_none());
     }
 
     #[test]

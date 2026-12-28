@@ -1,5 +1,8 @@
 //! One conversation per app. Only this window owns the microphone.
+mod health;
 mod mind;
+#[cfg(any(test, not(target_os = "macos")))]
+mod route;
 use mind::{Draft, Feed, Mind, normalized, safe, tail};
 use sb_core::{
     Core,
@@ -76,6 +79,16 @@ fn cancelled_playback_never_reports_success() {
     assert!(!cancel.contains(r#"finish:@"D"#));
 }
 
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn microphone_readiness_requires_audio_and_stale_callbacks_are_ignored() {
+    let source = include_str!("speech.m");
+    assert!(source.contains("bufferSize:1024 format:nil"));
+    assert!(source.contains("turn == current && source == capture && !engine.running"));
+    assert!(source.contains("if (source.received)") && !source.contains(r#"emit:@"L""#));
+    assert!(source.contains("(route >> 32) == (currentRoute >> 32)"));
+}
+
 const START: &[u8] = include_bytes!("start.wav");
 const END: &[u8] = include_bytes!("end.wav");
 const HEARD: &[u8] = include_bytes!("heard.wav");
@@ -85,7 +98,7 @@ const MUTE: &[u8] = include_bytes!("muted.wav");
 const UNMUTE: &[u8] = include_bytes!("unmuted.wav");
 const PROBLEM: &[u8] = include_bytes!("problem.wav");
 
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct Recovery {
     pending: Option<Draft>,
     words: String,
@@ -95,11 +108,98 @@ struct Recovery {
     more: bool,
 }
 
+// A pause or Close does not release a physical key. Ignore repeats until
+// the matching key-up, including repeats that arrive on the Resume screen.
+#[derive(Default)]
+struct VoiceKey(Option<&'static str>);
+
+impl VoiceKey {
+    fn press(&mut self, key: &'static str) -> bool {
+        self.0.replace(key) != Some(key)
+    }
+
+    fn release(&mut self, key: &str) -> bool {
+        if self.0 != Some(key) {
+            return false;
+        }
+        self.0 = None;
+        true
+    }
+}
+
+#[test]
+fn a_held_shortcut_needs_its_own_key_up_to_resume() {
+    let mut key = VoiceKey::default();
+    assert!(key.press("f7"));
+    assert!(!key.release("f8"));
+    assert!(!key.press("f7"));
+    assert!(key.release("f7"));
+    assert!(key.press("f7"));
+}
+
+// The microphone owner can change windows. A failed final write must outlive that window,
+// including an empty snapshot that retires a turn already delivered or discarded.
+static UNSAVED: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, Recovery>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+impl Recovery {
+    fn load(store: &Store) -> Self {
+        let held = UNSAVED.lock().unwrap_or_else(|e| e.into_inner()).get(store.path()).cloned();
+        held.unwrap_or_else(|| store.load_json::<Self>().0.unwrap_or_default())
+    }
+
+    fn commit(self, store: &Store) -> bool {
+        let saved = store.put_json(&self, false).is_ok();
+        let mut held = UNSAVED.lock().unwrap_or_else(|e| e.into_inner());
+        if saved {
+            held.remove(store.path());
+        } else {
+            held.insert(store.path().to_owned(), self);
+        }
+        saved
+    }
+
+    fn in_memory(store: &Store) -> bool {
+        UNSAVED.lock().unwrap_or_else(|e| e.into_inner()).contains_key(store.path())
+    }
+}
+
+#[test]
+fn failed_voice_saves_keep_the_latest_turn_and_retire_stale_receipts() {
+    let dir = crate::testdir::path("voice-failed-save");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("voice.json");
+    let store = Store::new(&file).private();
+    let mut draft = Draft::new("desk:chat", "lease", &Mind::default(), 20);
+    draft.wire = Some("First".into());
+    draft.uncertain = true;
+    let body = draft.body();
+    let saved = Recovery { pending: Some(draft), words: "Next sentence".into(), ..Recovery::default() };
+    std::fs::create_dir(&file).unwrap();
+    assert!(!saved.commit(&store));
+    let recovered = Recovery::load(&store);
+    assert_eq!(recovered.words, "Next sentence");
+    assert_eq!(recovered.pending.as_ref().unwrap().body(), body);
+    std::fs::remove_dir(&file).unwrap();
+    assert!(recovered.commit(&store));
+    assert!(!Recovery::in_memory(&store));
+    std::fs::rename(&file, dir.join("old")).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    assert!(!Recovery::default().commit(&store));
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(dir.join("old"), &file).unwrap();
+    let empty = Recovery::load(&store);
+    assert!(empty.pending.is_none() && empty.words.is_empty());
+    assert!(empty.commit(&store));
+    assert!(!Recovery::in_memory(&store));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 pub struct Voice {
     app: Entity<AppState>,
     pub target: RefCell<Option<String>>,
     audio: Audio,
-    key_down: bool,
+    key_down: VoiceKey,
     board_retry: bool,
     pub open: bool,
     epoch: u64,
@@ -115,14 +215,21 @@ struct Call {
     lease: String,
     store: Store,
     clock: Instant,
+    last_tick: std::time::SystemTime,
     mind: Mind,
     feed: Feed,
-    queue: VecDeque<String>,
+    queue: VecDeque<(String, bool)>, // words, whether this is a chat reply
+    last_reply: String,
     speaking: String,
     played: String,
     output_started: bool,
     previous: String,
     progress: bool,
+    input: health::Input,
+    monitored: bool,
+    idle_since: Option<f64>,
+    work_since: Option<f64>,
+    saw_work: bool,
     mic: bool,
     ready: bool,
     started: bool,
@@ -138,6 +245,7 @@ struct Call {
     failed: bool,
     wake: bool,
     polling: bool,
+    disconnected: bool,
     poll_at: f64,
     lease_at: f64,
     pulse: f64,
@@ -153,14 +261,343 @@ struct Call {
     watching: bool,
     heard_prompt: bool,
     prompt_ticket: Option<String>,
+    /// The open question and what a click can answer: the button's words and what it says.
+    ask: String,
+    choices: Vec<(String, String)>,
     proposal: Option<String>,
+}
+
+fn start_armed(manual: bool, held: bool, still_down: bool) -> bool {
+    !manual || !cfg!(target_os = "macos") || !held || still_down
+}
+
+#[test]
+fn a_shortcut_released_while_loading_respects_press_each_turn() {
+    assert!(start_armed(false, true, false));
+    assert!(start_armed(true, true, true));
+    assert!(start_armed(true, false, false));
+    assert_eq!(start_armed(true, true, false), !cfg!(target_os = "macos"));
+}
+
+// A process final is one phrase. More finals can already be in the pipe.
+fn finish_phrase(mind: &mut Mind, manual_end: bool, time: f64, armed: &mut bool) {
+    mind.seal();
+    if manual_end {
+        *armed = false;
+        mind.released(time);
+    }
+}
+
+#[test]
+fn manual_phrases_stay_together_until_input_drains() {
+    let mut mind = Mind::default();
+    let mut armed = true;
+    for (time, text) in [(0., "hmm"), (1., "please check"), (1.1, "both folders")] {
+        let accepted = mind.recognize(text, time, None);
+        finish_phrase(&mut mind, accepted, time, &mut armed);
+        assert_eq!(armed, time == 0.);
+    }
+    assert_eq!(mind.words, "please check both folders");
+    assert!(!mind.due(1.45));
+    assert!(mind.due(1.6));
+    mind.hold();
+    assert!(!mind.due(10.));
+}
+
+fn board_reply(answer: &serde_json::Value) -> bool {
+    let Some(line) = answer["say"].as_str() else { return false };
+    let confirm = answer["confirm"] == true;
+    let watching = answer["watch"] == true;
+    answer["ok"] == true
+        && (!line.trim().is_empty() || (watching && !confirm))
+        && (!watching && !confirm || answer["ticket"].as_str().is_some_and(|id| !id.trim().is_empty()))
+}
+
+fn continuing_watch(watching: bool, ticket: Option<&str>, reply: &serde_json::Value) -> bool {
+    watching && ticket.is_some() && reply["watch"] == true && reply["ticket"].as_str() == ticket
+}
+
+#[test]
+fn a_status_question_keeps_the_request_being_watched() {
+    let reply = json!({"watch":true,"ticket":"job","say":"Still working."});
+    assert!(continuing_watch(true, Some("job"), &reply));
+    assert!(!continuing_watch(false, Some("job"), &reply));
+    assert!(!continuing_watch(true, Some("old"), &reply));
+    assert!(!continuing_watch(true, Some("job"), &json!({"ticket":"job","confirm":true})));
+}
+
+fn board_review(reply: &serde_json::Value, watching: bool, words: &str) -> bool {
+    reply["keep"] == true
+        && (watching
+            || words.chars().count() > 200
+            || reply["say"].as_str().is_some_and(|line| {
+                ["could not confirm", "already used", "may have arrived"].iter().any(|part| line.contains(*part))
+            }))
+}
+
+#[test]
+fn board_keeps_listening_for_short_corrections_but_stops_on_uncertainty() {
+    let keep = |line: &str| json!({"keep":true, "say":line});
+    let line = keep("Try a shorter request.");
+    assert!(!board_review(&line, false, &"é".repeat(150)));
+    assert!(board_review(&line, false, &"x".repeat(201)));
+    assert!(board_review(&line, true, "short"));
+    assert!(board_review(&keep("I could not confirm what happened."), false, "short"));
+    assert!(board_review(&keep("That request expired or was already used."), false, "yes"));
+}
+
+#[test]
+fn a_board_ack_alone_cannot_retire_saved_words() {
+    assert!(!board_reply(&json!({"ok":true})));
+    assert!(!board_reply(&json!({"ok":true,"say":""})));
+    assert!(!board_reply(&json!({"ok":true,"say":"Ready?","confirm":true})));
+    assert!(!board_reply(&json!({"ok":true,"say":" ","confirm":true,"ticket":"next"})));
+    assert!(!board_reply(&json!({"ok":true,"say":"Ready?","confirm":true,"ticket":" "})));
+    assert!(board_reply(&json!({"ok":true,"say":"","watch":true,"ticket":"next"})));
+    assert!(board_reply(&json!({"ok":true,"say":"All done."})));
+}
+
+fn board_request(proposal: Option<&str>, words: &str, choices: &[(String, String)]) -> String {
+    let Some(original) = proposal else { return words.to_owned() };
+    if choices.iter().any(|(_, say)| say == words) {
+        return original.to_owned();
+    }
+    let phrase = normalized(words);
+    match phrase.strip_prefix("please ").unwrap_or(&phrase) {
+        "what is running"
+        | "what's running"
+        | "who is running"
+        | "who's running"
+        | "which chats are running"
+        | "what is working"
+        | "what's working"
+        | "who is working"
+        | "who's working"
+        | "which chats are busy"
+        | "which chats are working"
+        | "what did it say"
+        | "what did they say"
+        | "say that again"
+        | "repeat that"
+        | "yes"
+        | "sure"
+        | "okay"
+        | "absolutely"
+        | "maybe"
+        | "no"
+        | "nah"
+        | "mhm"
+        | "mm hm"
+        | "mm hmm"
+        | "uh huh" => original.to_owned(),
+        _ => format!("{original} {words}"),
+    }
+}
+
+fn interrupt_proposal(mind: &mut Mind, proposal: &mut Option<String>) {
+    if mind.words.is_empty() {
+        mind.words = proposal.take().unwrap_or_default();
+    }
+    mind.seal();
+    mind.hold();
+    mind.muted = true;
+}
+
+#[test]
+fn interrupting_a_prompt_keeps_words_already_heard() {
+    for correction in ["", "Use the laptop"] {
+        let mut mind = Mind::default();
+        mind.words = correction.into();
+        let mut proposal = Some("Check the build".to_owned());
+        interrupt_proposal(&mut mind, &mut proposal);
+        assert!(mind.muted && mind.locked && !mind.due(30.));
+        if correction.is_empty() {
+            assert_eq!(mind.words, "Check the build");
+            assert!(proposal.is_none());
+        } else {
+            assert_eq!(mind.words, correction);
+            assert_eq!(proposal.as_deref(), Some("Check the build"));
+        }
+    }
+}
+
+fn hold_for_review(mind: &mut Mind, finish_requested: &mut bool) {
+    *finish_requested = false;
+    if !mind.words.is_empty() {
+        mind.hold();
+    }
+}
+
+fn review_note(mind: &Mind) -> &'static str {
+    if mind.words.is_empty() { "" } else { "Check your words before sending." }
+}
+
+fn can_finish(mind: &Mind, blocked: bool, board: bool) -> bool {
+    !blocked || (!board && mind::stops_work(&normalized(&mind.words)))
+}
+
+#[test]
+fn a_question_or_disconnect_keeps_the_mic_setting_and_holds_revisions() {
+    for muted in [false, true] {
+        let mut mind = Mind::default();
+        mind.recognize("Wait until I'm done. First part. I'm done.", 1., None);
+        mind.muted = muted;
+        let mut finish = true;
+        hold_for_review(&mut mind, &mut finish);
+        assert!(!finish && mind.locked && mind.muted == muted);
+        mind.muted = false;
+        assert!(!mind.due(30.));
+        mind.seal();
+        mind.recognize("Second part. I'm done.", 31., None);
+        hold_for_review(&mut mind, &mut finish);
+        assert!(!mind.due(60.) && mind.words.contains("Second part"));
+    }
+}
+
+#[test]
+fn only_stop_can_pass_a_missing_feed_or_outstanding_chat_receipt() {
+    let mut mind = Mind::default();
+    mind.recognize("Stop", 1., None);
+    assert!(can_finish(&mind, true, false));
+    mind.recognize("Stop by the store", 2., None);
+    assert!(!can_finish(&mind, true, false));
+    for (words, stop) in
+        [("Stop", true), ("Stop working", true), ("Cancel that", true), ("Don't stop", false), ("Next question", false)]
+    {
+        mind.words = words.into();
+        assert_eq!(can_finish(&mind, true, false), stop);
+        assert!(!can_finish(&mind, true, true));
+        assert!(can_finish(&mind, false, false));
+    }
+}
+
+fn choice_ready(mind: &Mind, active: bool, ticket: Option<&str>, shown: &str) -> bool {
+    !active && mind.words.is_empty() && ticket == Some(shown) && !shown.is_empty()
+}
+
+#[test]
+fn a_click_cannot_replace_speech_or_answer_a_new_question() {
+    let mut mind = Mind::default();
+    mind.muted = true;
+    assert!(choice_ready(&mind, false, Some("one"), "one"));
+    assert!(!choice_ready(&mind, true, Some("one"), "one"));
+    assert!(!choice_ready(&mind, false, Some("two"), "one"));
+    mind.words = "on the laptop".into();
+    assert!(!choice_ready(&mind, false, Some("one"), "one"));
+    assert_eq!(board_request(Some("Build"), &mind.words, &[]), "Build on the laptop");
+    let choices = vec![("New chat".into(), "new chat".into())];
+    for answer in ["maybe", "Mm-hmm", "new chat", "yes", "What’s running?", "Say that again"] {
+        assert_eq!(board_request(Some("Build"), answer, &choices), "Build");
+    }
+    assert_eq!(board_request(None, "new chat", &choices), "new chat");
+}
+
+fn board_choices(answer: &serde_json::Value) -> Vec<(String, String)> {
+    if answer["confirm"] != true {
+        return Vec::new();
+    }
+    let choice = |c: &serde_json::Value| Some((c["label"].as_str()?.to_owned(), c["say"].as_str()?.to_owned()));
+    answer["choices"].as_array().map(|all| all.iter().filter_map(choice).collect()).unwrap_or_default()
+}
+
+#[test]
+fn only_an_open_question_has_buttons() {
+    let mut answer = json!({"ok":true,"say":"Start it?","ticket":"t","confirm":true,
+                            "choices":[{"label":"Yes, start it","say":"yes"},{"label":"No","say":"no"},{"label":3}]});
+    let both = vec![("Yes, start it".to_owned(), "yes".to_owned()), ("No".to_owned(), "no".to_owned())];
+    assert_eq!(board_choices(&answer), both);
+    answer["confirm"] = json!(false);
+    assert!(board_choices(&answer).is_empty());
+}
+
+fn delivery_job(answer: &serde_json::Value) -> Option<&str> {
+    answer["job"].as_str().filter(|job| !job.trim().is_empty() && answer["ok"] != false)
+}
+
+// Failure to read a receipt is not a delivery failure. Keep the job for Resume.
+fn delivery_receipt(reply: Result<sb_core::api::ApiJob, sb_core::CoreError>) -> Result<Option<Outcome>, ()> {
+    match reply {
+        Ok(job) if job.ok == Some(false) => Err(()),
+        Ok(job) if matches!(job.state.as_deref(), Some("queued" | "running")) => Ok(None),
+        Ok(job) if job.state.as_deref() == Some("error") && job.maybe_sent != Some(false) => Ok(Some(Outcome::Unsure)),
+        Ok(job) => job_outcome(&job).map(Some).ok_or(()),
+        Err(sb_core::CoreError::Timeout | sb_core::CoreError::Unreachable) => Ok(None),
+        Err(sb_core::CoreError::Server { status: 400 | 404, .. }) => Ok(Some(Outcome::Unsure)),
+        Err(_) => Err(()),
+    }
+}
+
+#[test]
+fn only_a_known_voice_job_can_settle_a_send() {
+    use sb_core::api::ApiJob;
+    assert_eq!(delivery_job(&json!({"ok":true})), None);
+    assert_eq!(delivery_job(&json!({"ok":true,"job":" "})), None);
+    assert_eq!(delivery_job(&json!({"job":"abc"})), Some("abc"));
+    assert_eq!(delivery_receipt(Err(sb_core::CoreError::Timeout)), Ok(None));
+    assert_eq!(delivery_receipt(Err(sb_core::CoreError::Unreachable)), Ok(None));
+    assert_eq!(delivery_receipt(Ok(ApiJob::default())), Err(()));
+    let job = |state: &str| ApiJob { state: Some(state.into()), ..Default::default() };
+    assert_eq!(delivery_receipt(Ok(job("running"))), Ok(None));
+    assert_eq!(delivery_receipt(Ok(job("done"))), Ok(Some(Outcome::Done)));
+    assert_eq!(delivery_receipt(Ok(job("error"))), Ok(Some(Outcome::Unsure)));
+    let refused = ApiJob { maybe_sent: Some(false), ..job("error") };
+    assert!(matches!(delivery_receipt(Ok(refused)), Ok(Some(Outcome::Refused(_)))));
 }
 
 fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
+fn board_phrase(text: &str) -> String {
+    text.trim().trim_end_matches(['?', '.', '!']).to_lowercase().replace('’', "'")
+}
+
+fn local_board_reply<'a>(text: &str, last: &'a str) -> Option<&'a str> {
+    match board_phrase(text).as_str() {
+        "never mind" | "nevermind" | "forget it" | "forget that" => Some("Nothing new sent."),
+        "what did it say" | "what did they say" | "say that again" | "repeat that" => {
+            Some(if last.is_empty() { "I haven’t read a reply in this chat yet." } else { last })
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn board_controls_do_not_become_messages_after_opening_a_chat() {
+    assert_eq!(local_board_reply("What did it say?", "Done."), Some("Done."));
+    assert_ne!(local_board_reply("Repeat that", ""), Some("Done."));
+    assert!(local_board_reply("Never mind.", "").is_some());
+    assert!(local_board_reply("Never mind the color, fix the layout.", "").is_none());
+    assert!(local_board_reply("Say that again in Spanish", "").is_none());
+    assert!(board_command("What’s running?"));
+    assert!(board_command("Please start a new chat about tests."));
+    assert!(!board_command("Start a chat. About another issue."));
+    assert!(!board_command("“Start a chat about tests”"));
+    assert!(!board_command("Explain what is running."));
+}
+
 fn board_command(text: &str) -> bool {
+    let literal = board_phrase(text);
+    let request = literal.strip_prefix("please ").unwrap_or(&literal);
+    if matches!(
+        request,
+        "what is running"
+            | "what's running"
+            | "who is running"
+            | "who's running"
+            | "which chats are running"
+            | "what is working"
+            | "what's working"
+            | "who is working"
+            | "who's working"
+            | "which chats are busy"
+            | "which chats are working"
+    ) || ["start a chat about ", "start a new chat about ", "start another chat about ", "start chat about "]
+        .iter()
+        .any(|prefix| request.starts_with(*prefix))
+    {
+        return true;
+    }
     let s = normalized(text);
     if ["tell me ", "tell us ", "ask me ", "ask us ", "answer me "].iter().any(|p| s.starts_with(*p)) {
         return false;
@@ -173,9 +610,7 @@ fn board_command(text: &str) -> bool {
             | "end voice"
             | "what needs me"
             | "who needs me"
-            | "what is working"
             | "which chats need me"
-            | "which chats are working"
     ) || [
         "open ",
         "talk to ",
@@ -252,8 +687,13 @@ impl Call {
         (&self.base, &key).hash(&mut hash);
         let store =
             Store::new(std::path::PathBuf::from(dir).join(format!("voice-{:016x}.json", hash.finish()))).private();
-        let (saved, _) = store.load_json::<Recovery>();
-        if store.broken() || saved.is_some_and(|r| !r.words.is_empty() || r.pending.is_some() || r.proposal.is_some()) {
+        let saved = Recovery::load(&store);
+        if store.broken()
+            || Recovery::in_memory(&store)
+            || !saved.words.is_empty()
+            || saved.pending.is_some()
+            || saved.proposal.is_some()
+        {
             return false;
         }
         let mut data = self.snapshot();
@@ -269,6 +709,7 @@ impl Call {
         self.heard_prompt = false;
         self.chime = None;
         self.previous.clear();
+        self.last_reply.clear();
         self.progress_at = self.clock.elapsed().as_secs_f64() + 12.;
         self.hidden = true;
         self.key = key;
@@ -277,6 +718,10 @@ impl Call {
         self.store = store;
         self.polling = false;
         self.poll_at = 0.;
+        self.idle_since = None;
+        self.work_since = None;
+        self.saw_work = false;
+        self.disconnected = false;
         self.feed = Feed::default();
         self.queue.clear();
         change_focus(&mut self.mind, !self.key.is_empty());
@@ -305,7 +750,7 @@ impl Call {
         if self.dirty && time - self.saved_at >= 0.5 {
             let store = self.store.clone();
             let data = self.snapshot();
-            self.checkpoint = Some(std::thread::spawn(move || store.put_json(&data, false).is_ok()));
+            self.checkpoint = Some(std::thread::spawn(move || data.commit(&store)));
             self.saved_at = time;
             self.dirty = false;
         }
@@ -317,7 +762,7 @@ impl Call {
         if let Some(write) = self.checkpoint.take() {
             let _ = write.join();
         }
-        self.dirty = self.store.put_json(&self.snapshot(), false).is_err();
+        self.dirty = !self.snapshot().commit(&self.store);
         self.saved_at = self.clock.elapsed().as_secs_f64();
         !self.dirty
     }
@@ -335,15 +780,16 @@ impl Call {
     }
 
     fn cut(&mut self, audio: &mut Audio) {
+        if self.speaking.is_empty() && !self.queue.is_empty() {
+            self.mind.cut_between_sentences();
+        }
         self.queue.clear();
         self.chime = None;
         if self.speaking.is_empty() {
             return;
         }
         audio.hush();
-        if !self.progress {
-            self.mind.cut = Some(tail(&format!("{}{}", self.mind.heard, self.played), 2000));
-        }
+        self.mind.interrupted(&self.played, self.progress);
         self.mind.echo = tail(&self.played, 120);
         self.mind.until = self.clock.elapsed().as_secs_f64() + 0.65;
         self.speaking.clear();
@@ -360,41 +806,109 @@ impl Call {
         {
             return Ok(());
         }
+        let time = self.clock.elapsed().as_secs_f64();
+        if time < self.input.retry_at {
+            return Ok(());
+        }
+        health::log("opening-default-input", "");
+        self.input.open(time);
+        self.monitored = true;
         audio.start(None)?;
         self.mic = true;
-        self.ready = !cfg!(target_os = "macos");
-        if self.ready && !self.started {
-            audio.cue(START);
-            self.started = true;
-        }
+        self.ready = false;
         Ok(())
     }
 
+    fn recover_input(&mut self, audio: &mut Audio, time: f64) -> bool {
+        self.stop_mic(audio);
+        self.finish_requested = false;
+        // Missing audio could change the meaning of a partial command.
+        if !self.mind.words.is_empty() {
+            self.mind.hold();
+            self.dirty = true;
+        }
+        self.input.retry(time)
+    }
+
     fn recognize(&mut self, text: &str, time: f64) -> bool {
-        // Unplayed words in a long reply cannot be speaker echo.
-        let playing = (!self.speaking.is_empty()).then_some(self.played.as_str());
-        self.mind.recognize(text, time, playing)
+        if self.key.is_empty()
+            && self.heard_prompt
+            && !self.choices.is_empty()
+            && self.speaking.is_empty()
+            && self.queue.is_empty()
+        {
+            return self.mind.recognize_turn(text, time, None, true);
+        }
+        self.mind.recognize_in_reply(
+            text,
+            time,
+            &self.speaking,
+            self.output_started.then_some(self.played.as_str()),
+            !self.queue.is_empty() || self.feed.working,
+        )
+    }
+
+    fn finished_speaking(&mut self, audio: &mut Audio, time: f64) {
+        if !cfg!(target_os = "macos") {
+            audio.stop();
+        }
+        self.mind.echo = tail(&self.speaking, 120);
+        self.mind.until = time + 0.65;
+        if !self.progress {
+            self.mind.heard = tail(&format!("{}{} ", self.mind.heard, self.speaking), 2000);
+            self.mind.waiting = false;
+            self.chime = Some(time + 0.6);
+            self.progress_at = time + 12.;
+        }
+        if self.key.is_empty() && !self.speaking.is_empty() {
+            self.heard_prompt = self.ticket.is_some() && self.prompt_ticket.take() == self.ticket;
+        }
+        self.previous = std::mem::take(&mut self.speaking);
+        self.played.clear();
+    }
+
+    fn drain_input(&mut self, audio: &mut Audio) -> bool {
+        // Save already delivered revisions between ticks, without dispatching a command.
+        if self.mic || !self.speaking.is_empty() {
+            let time = self.clock.elapsed().as_secs_f64();
+            for _ in 0..256 {
+                let Some(event) = audio.poll() else { return true };
+                if event == "V" {
+                    self.active_until = time + 0.3;
+                    self.mind.activity(time);
+                } else if event == "B" {
+                    self.mind.seal();
+                } else if let Some(text) = event.strip_prefix('R') {
+                    if self.recognize(text, time) {
+                        self.dirty = true;
+                    }
+                    if !cfg!(target_os = "macos") {
+                        self.mind.seal();
+                    }
+                } else if let Some(prefix) = event.strip_prefix('H') {
+                    self.output_started = true;
+                    self.played = prefix.into();
+                } else if event == "D" {
+                    self.finished_speaking(audio, time);
+                } else if event.starts_with(['E', 'T']) {
+                    self.finish_requested = false;
+                    self.mind.hold();
+                    return false;
+                } else if event == "F" {
+                    return false;
+                }
+            }
+            return false;
+        }
+        true
     }
 
     fn end_audio(&mut self, audio: &mut Audio) {
-        // Save already delivered revisions between ticks, without dispatching a command.
-        if self.mic {
-            let time = self.clock.elapsed().as_secs_f64();
-            for _ in 0..256 {
-                let Some(event) = audio.poll() else { break };
-                if event == "B" {
-                    self.mind.seal();
-                } else if let Some(text) = event.strip_prefix('R') {
-                    self.recognize(text, time);
-                    if !cfg!(target_os = "macos") {
-                        break;
-                    }
-                } else if event.starts_with('E') || event == "F" {
-                    break;
-                }
-            }
-        }
+        self.drain_input(audio);
+        self.cut(audio);
         audio.stop();
+        #[cfg(not(target_os = "macos"))]
+        audio.end_monitor();
     }
 
     fn stop_mic(&mut self, audio: &mut Audio) {
@@ -430,7 +944,7 @@ impl Voice {
             app,
             target: RefCell::default(),
             audio: Audio::default(),
-            key_down: false,
+            key_down: VoiceKey::default(),
             board_retry: false,
             open: false,
             epoch: 0,
@@ -444,81 +958,97 @@ impl Voice {
     }
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
-        self.key_down = false;
         self.board_retry = false;
         self.epoch += 1;
         if let Some(c) = &mut self.call {
             c.end_audio(&mut self.audio);
+            health::log("closed", "");
             self.audio.cue(END);
+            let store = c.store.clone();
             self.call = None;
+            if Recovery::in_memory(&store) {
+                let app = self.app.clone();
+                cx.defer(move |cx| {
+                    app.update(cx, |s, cx| {
+                        s.toast(
+                            "Voice couldn’t save to disk",
+                            Some("Reopen voice before quitting Switchboard.".into()),
+                            true,
+                            cx,
+                        )
+                    });
+                });
+            }
         }
         self.open = false;
         cx.notify();
     }
 
     fn pause(&mut self, why: &str, cx: &mut Context<Self>) {
-        let board = self.board_retry;
-        self.close(cx);
-        self.board_retry = board;
-        self.open = true;
+        health::log("paused", "");
+        self.epoch += 1;
         self.note = why.into();
+        if let Some(mut call) = self.call.take() {
+            call.end_audio(&mut self.audio);
+            self.audio.cue(PROBLEM);
+            let store = call.store.clone();
+            drop(call);
+            if Recovery::in_memory(&store) {
+                self.note.push_str(" Voice changes are only in memory. Resume before quitting Switchboard.");
+            }
+        }
+        cx.notify();
+        self.open = true;
     }
 
     pub fn press(&mut self, cx: &mut Context<Self>) {
-        if !std::mem::replace(&mut self.key_down, true) {
+        if self.key_down.press(shortcut(self.app.read(cx).settings.voice_key.as_deref()).1) {
             self.toggle(cx);
         }
     }
 
     pub fn release(&mut self, key: &str) {
-        if matches!(key, "f6" | "f7" | "f8") {
-            if !std::mem::take(&mut self.key_down) {
-                return;
-            }
-            if let Some(c) = &mut self.call
-                && c.manual
-                && cfg!(target_os = "macos")
-            {
-                c.armed = false;
-                c.mind.released(c.clock.elapsed().as_secs_f64());
-                if c.ready && c.sealing.is_none() {
-                    self.audio.seal();
-                    c.sealing = Some(c.clock.elapsed().as_secs_f64());
-                } else if !c.ready {
-                    c.stop_mic(&mut self.audio);
-                }
+        if self.key_down.release(key)
+            && let Some(c) = &mut self.call
+            && c.manual
+            && cfg!(target_os = "macos")
+        {
+            c.armed = false;
+            c.mind.released(c.clock.elapsed().as_secs_f64());
+            if c.ready && c.sealing.is_none() {
+                self.audio.seal();
+                c.sealing = Some(c.clock.elapsed().as_secs_f64());
+            } else if !c.ready {
+                c.drain_input(&mut self.audio);
+                c.stop_mic(&mut self.audio);
             }
         }
     }
 
     pub fn board(&mut self, cx: &mut Context<Self>) {
-        if self.call.is_none() {
+        if self.call.is_none() && !(self.open && self.note == "Opening voice…") {
             self.load_voice(String::new(), cx);
         }
     }
 
     pub fn toggle(&mut self, cx: &mut Context<Self>) {
         if let Some(c) = &mut self.call {
-            if c.question {
-                return;
-            }
             if !c.speaking.is_empty() {
+                c.drain_input(&mut self.audio);
                 if c.key.is_empty() && !c.heard_prompt && !c.watching {
                     // An interrupted prompt cannot authorize a later yes.
                     c.ticket = None;
                     c.prompt_ticket = None;
-                    if let Some(words) = c.proposal.take() {
-                        c.mind.words = words;
-                        c.mind.seal();
-                        c.mind.hold();
-                        c.mind.muted = true;
+                    if c.proposal.is_some() {
+                        c.stop_mic(&mut self.audio);
+                        interrupt_proposal(&mut c.mind, &mut c.proposal);
                         self.note = "Check your words before asking again.".into();
                     }
                     c.save();
                 }
                 c.cut(&mut self.audio);
                 c.armed = !c.mind.muted;
-            } else if c.manual && !c.armed {
+            } else if c.manual && !c.armed && !c.mind.muted {
                 c.armed = true;
                 c.mind.muted = false;
             } else {
@@ -526,6 +1056,9 @@ impl Voice {
                 return;
             }
             cx.notify();
+            return;
+        }
+        if self.open && self.note == "Opening voice…" {
             return;
         }
         self.open = true;
@@ -552,16 +1085,16 @@ impl Voice {
         let app = self.app.read(cx);
         let core = app.core.clone();
         let Some(base) = core.server() else {
-            self.note = "Reconnect to home, then choose Talk.".into();
+            self.note = "Reconnect to home, then press Resume.".into();
             return;
         };
         let Some(dir) = core.cache_dir() else {
-            self.note = "No local storage for unsent words. Check storage.".into();
+            self.note = "Can’t save unsent words. Check disk space and folder access.".into();
             return;
         };
         static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let Some(turn) = Turn::claim(&BUSY) else {
-            self.note = "Voice is in use in another window.".into();
+            self.note = "Close voice in the other window first.".into();
             return;
         };
         use std::hash::{Hash, Hasher};
@@ -571,14 +1104,14 @@ impl Voice {
             Store::new(std::path::PathBuf::from(dir).join(format!("voice-{:016x}.json", hash.finish()))).private();
         self.epoch += 1;
         let epoch = self.epoch;
-        let held = self.key_down;
+        let held = self.key_down.0.is_some();
         self.note = "Opening voice…".into();
         cx.spawn(async move |this, cx| {
             let (store, saved) = cx
                 .background_executor()
                 .spawn(async move {
-                    let (saved, _) = store.load_json::<Recovery>();
-                    (store, saved.unwrap_or_default())
+                    let saved = Recovery::load(&store);
+                    (store, saved)
                 })
                 .await;
             let _ = this.update(cx, |v, cx| {
@@ -618,7 +1151,7 @@ impl Voice {
             return;
         }
         if saved.pending.as_ref().is_some_and(|d| !d.belongs_to(&key)) {
-            self.note = "The saved message belongs to another chat.".into();
+            self.note = "The saved message belongs to another chat. Open that chat to review it.".into();
             return;
         }
         let mut mind = Mind::default();
@@ -643,14 +1176,21 @@ impl Voice {
             lease: new_id(),
             store,
             clock: Instant::now(),
+            last_tick: std::time::SystemTime::now(),
             mind,
             feed: Feed::default(),
             queue: VecDeque::new(),
+            last_reply: String::new(),
             speaking: String::new(),
             played: String::new(),
             output_started: false,
             previous: String::new(),
             progress: false,
+            input: health::Input::default(),
+            monitored: true,
+            idle_since: None,
+            work_since: None,
+            saw_work: false,
             mic: false,
             ready: false,
             started: false,
@@ -659,13 +1199,14 @@ impl Voice {
             spoken_at: 0.,
             sealing: None,
             finish_requested: false,
-            manual: !board && app.settings.voice_press,
-            armed: board || !app.settings.voice_press || !cfg!(target_os = "macos") || !held || self.key_down,
+            manual: app.settings.voice_press,
+            armed: start_armed(app.settings.voice_press, held, self.key_down.0.is_some()),
             failed: saved.pending.is_some(),
             pending: saved.pending,
             sending: false,
             wake: false,
             polling: false,
+            disconnected: false,
             poll_at: 0.,
             lease_at: 0.,
             pulse: 2.,
@@ -681,8 +1222,11 @@ impl Voice {
             watching: false,
             heard_prompt: false,
             prompt_ticket: None,
+            ask: String::new(),
+            choices: Vec::new(),
             proposal,
         });
+        self.audio.begin();
         self.epoch += 1;
         let epoch = self.epoch;
         cx.spawn(async move |this, cx| {
@@ -707,6 +1251,9 @@ impl Voice {
 
     fn mute(&mut self, cx: &mut Context<Self>) {
         let Some(c) = &mut self.call else { return };
+        if !c.mind.muted && c.mic {
+            c.drain_input(&mut self.audio);
+        }
         c.mind.muted = !c.mind.muted;
         if c.mind.muted {
             if c.sending && c.pending.as_ref().is_some_and(|d| d.wire.is_none()) {
@@ -720,7 +1267,7 @@ impl Voice {
             self.audio.cue(MUTE);
         } else {
             c.armed = true;
-            if !c.failed {
+            if !c.failed && !c.question && !c.disconnected {
                 self.note.clear();
             }
             self.audio.cue(UNMUTE);
@@ -744,6 +1291,10 @@ impl Voice {
         }
         let c = self.call.as_mut().unwrap();
         let time = c.clock.elapsed().as_secs_f64();
+        if health::interrupted(&mut c.last_tick, std::time::SystemTime::now()) {
+            self.pause("Voice paused. Check your speakers or headphones and choose Resume.", cx);
+            return;
+        }
         let board = c.key.is_empty();
         let s = self.app.read(cx).snap.session(&c.key);
         let question = s.is_some_and(|s| {
@@ -761,19 +1312,21 @@ impl Voice {
             c.question = question;
             if question {
                 c.finish_requested = false;
+                c.drain_input(&mut self.audio);
                 if c.sending && c.pending.as_ref().is_some_and(|d| d.wire.is_none()) {
                     c.failed = true;
                 }
                 c.cut(&mut self.audio);
-                c.stop_mic(&mut self.audio);
-                c.mind.muted = true;
                 c.mind.hold();
-                self.note = "Answer in the chat, then unmute.".into();
+                self.note = "Answer in the chat. I’ll keep your words here.".into();
                 self.audio.cue(PROBLEM);
             } else {
+                c.drain_input(&mut self.audio);
+                c.stop_mic(&mut self.audio);
+                c.mind.hold();
                 c.mind.suppressed = false;
                 c.mind.waiting = false;
-                self.note = "Unmute to keep talking.".into();
+                self.note = review_note(&c.mind).into();
             }
             cx.notify();
         }
@@ -782,14 +1335,38 @@ impl Voice {
             c.lease_at = time + 45.;
         }
         let mut redraw = false;
+        let mut fault = false;
+        let mut drained = false;
         for _ in 0..32 {
-            let Some(event) = self.audio.poll() else { break };
-            redraw |= event != "V";
+            let Some(event) = self.audio.poll() else {
+                drained = true;
+                break;
+            };
+            if let Some(format) = event.strip_prefix('I') {
+                health::log("input-hz-channels-kind", format);
+                continue;
+            }
+            if let Some(code) = event.strip_prefix('T') {
+                health::log("input-error", code);
+                fault = true;
+                break;
+            }
+            redraw |= event != "V" && event != "A";
             if let Some(why) = event.strip_prefix('E') {
+                health::log("audio-unavailable", "");
                 self.pause(why, cx);
                 return;
             }
-            if event == "L" {
+            if event == "L" || event == "A" {
+                c.monitored = event != "L";
+                if c.monitored {
+                    c.input.buffer(time);
+                }
+                if c.ready {
+                    continue;
+                }
+                redraw = true;
+                health::log(if c.monitored { "input-running" } else { "legacy-default-input" }, "");
                 if !c.started {
                     self.audio.cue(START);
                     c.started = true;
@@ -817,16 +1394,14 @@ impl Voice {
             } else if event == "F" {
                 c.stop_mic(&mut self.audio);
             } else if let Some(text) = event.strip_prefix('R') {
-                if c.recognize(text, time) {
+                let accepted = c.recognize(text, time);
+                if accepted {
                     c.cut(&mut self.audio);
                     c.dirty = true;
                 }
                 if !cfg!(target_os = "macos") {
-                    c.stop_mic(&mut self.audio);
-                    c.armed = false;
-                    if c.manual {
-                        c.mind.released(time);
-                    }
+                    let manual_end = accepted && c.manual && c.sealing.is_none();
+                    finish_phrase(&mut c.mind, manual_end, time, &mut c.armed);
                 }
             } else if let Some(prefix) = event.strip_prefix('H') {
                 c.output_started = true;
@@ -835,27 +1410,45 @@ impl Voice {
                     c.mind.waiting = false;
                 }
             } else if event == "D" {
-                if !cfg!(target_os = "macos") {
-                    self.audio.stop();
-                }
-                c.mind.echo = tail(&c.speaking, 120);
-                c.mind.until = time + 0.65;
-                if !c.progress {
-                    c.mind.heard = tail(&format!("{}{} ", c.mind.heard, c.speaking), 2000);
-                    c.mind.waiting = false;
-                    c.chime = Some(time + 0.6);
-                    c.progress_at = time + 12.;
-                }
-                if board && !c.speaking.is_empty() {
-                    c.heard_prompt = c.ticket.is_some() && c.prompt_ticket.take() == c.ticket;
-                }
-                c.previous = std::mem::take(&mut c.speaking);
-                c.played.clear();
+                c.finished_speaking(&mut self.audio, time);
             }
+        }
+        // Process recognizers may queue several final phrases followed by a fault.
+        // Never kill the reader at the first phrase or at a tick's event limit.
+        if !cfg!(target_os = "macos") && c.mic && !fault && !drained {
+            if redraw {
+                cx.notify();
+            }
+            return;
+        }
+        if c.mic && c.sealing.is_none() && c.monitored && c.input.stalled(time) {
+            health::log("no-input", "");
+            fault = true;
+        }
+        if fault {
+            if !c.mic || !c.recover_input(&mut self.audio, time) {
+                self.pause("Can’t hear the microphone. Check access and the default input, then press Resume.", cx);
+                return;
+            }
+            if !c.mind.words.is_empty() {
+                self.note = "Audio stopped briefly. Check your words before sending.".into();
+            }
+            redraw = true;
+        } else if !cfg!(target_os = "macos")
+            && c.mic
+            && c.sealing.is_none()
+            && (c.finish_requested || (c.manual && !c.armed))
+        {
+            c.stop_mic(&mut self.audio);
         }
         #[cfg(target_os = "macos")]
         if !c.speaking.is_empty() && time >= c.active_until {
             self.audio.duck(false);
+        }
+        let feed_blocked = c.disconnected || c.feed.after.is_none();
+        let wait_for_feed = !can_finish(&c.mind, feed_blocked, board);
+        if question || (c.disconnected && wait_for_feed) {
+            hold_for_review(&mut c.mind, &mut c.finish_requested);
         }
         if !c.checkpoint(time) {
             self.pause("Can’t save your words. Check local storage.", cx);
@@ -870,6 +1463,7 @@ impl Voice {
         }
         if c.sealing.is_some_and(|at| time - at > 3.) {
             c.finish_requested = false;
+            c.drain_input(&mut self.audio);
             c.stop_mic(&mut self.audio);
             c.mind.muted = true;
             c.mind.hold();
@@ -882,16 +1476,24 @@ impl Voice {
             }
             return;
         }
-        if c.feed.after.is_some() && !question {
+        if question || wait_for_feed {
+            if !c.mic && c.sealing.is_none() {
+                if let Err(why) = c.listen(&mut self.audio) {
+                    self.pause(why, cx);
+                    return;
+                }
+                redraw |= c.mic;
+            }
+        } else {
             if c.finish_requested && !c.mic {
                 c.finish_requested = false;
                 self.submit(cx);
                 return;
             }
             if time >= c.active_until
-                && c.pending.is_none()
+                && can_finish(&c.mind, c.pending.is_some(), board)
                 && c.mind.due(time)
-                && (!c.manual || !self.key_down)
+                && (!c.manual || self.key_down.0.is_none())
                 && c.sealing.is_none()
             {
                 if c.mic && cfg!(target_os = "macos") {
@@ -909,8 +1511,47 @@ impl Voice {
                 }
                 redraw |= c.mic;
             }
-            if time >= c.active_until && c.mind.words.is_empty() && c.speaking.is_empty() && !c.mind.suppressed {
-                if let Some(line) = c.queue.pop_front() {
+            if working {
+                c.saw_work = true;
+            }
+            if c.mind.waiting
+                && c.saw_work
+                && !working
+                && c.feed.idle
+                && !c.sending
+                && c.pending.is_none()
+                && c.queue.is_empty()
+                && c.speaking.is_empty()
+                && c.mind.words.is_empty()
+            {
+                if time - *c.idle_since.get_or_insert(time) >= 2. {
+                    c.mind.waiting = false;
+                    c.chime = Some(time);
+                    redraw = true;
+                }
+            } else {
+                c.idle_since = None;
+            }
+            if !working && !c.mind.waiting {
+                c.work_since = None;
+            } else if c.work_since.is_none() {
+                c.work_since = Some(time);
+                c.progress_at = time + 12.;
+                c.pulse = time + 1.5;
+            }
+            if !c.failed
+                && time >= c.active_until
+                && c.mind.words.is_empty()
+                && c.speaking.is_empty()
+                && !c.mind.suppressed
+                && c.sealing.is_none()
+                && (!c.mic || c.ready)
+                && time >= c.input.retry_at
+            {
+                if let Some((line, reply)) = c.queue.pop_front() {
+                    if reply && self.board_retry {
+                        c.last_reply.clone_from(&line);
+                    }
                     if board && !c.watching {
                         c.prompt_ticket.clone_from(&c.ticket);
                     }
@@ -919,13 +1560,20 @@ impl Voice {
                 } else if working && time >= c.progress_at {
                     c.progress_at = time + 30.;
                     c.progress = true;
-                    c.speaking = "Still working.".into();
-                } else if c.mind.waiting && time >= c.pulse {
-                    c.pulse = time + 2.5;
+                    c.pulse = time + 2.;
+                    if c.previous == "Still working." {
+                        self.audio.cue(WORK);
+                    } else {
+                        c.speaking = "Still working.".into();
+                    }
+                } else if (working || c.mind.waiting) && time >= c.pulse && (!working || c.progress_at - time > 1.) {
+                    c.pulse = time + health::pulse(time - c.work_since.unwrap_or(time));
                     self.audio.cue(WORK);
-                } else if !working && c.chime.is_some_and(|at| time >= at) {
+                } else if !working && !c.mind.waiting && c.chime.is_some_and(|at| time >= at) {
                     c.chime = None;
-                    self.audio.cue(YOURS);
+                    if !c.mind.muted && !c.manual {
+                        self.audio.cue(YOURS);
+                    }
                 }
                 if !c.speaking.is_empty() {
                     if !cfg!(target_os = "macos") {
@@ -974,12 +1622,9 @@ impl Voice {
                 .spawn(async move {
                     let (m, s) = key.split_once(':').unwrap_or_default();
                     let page = core.spoken_feed(&base, m, s, after);
-                    let receipt = job.and_then(|j| {
-                        let outcome = match core.spoken_job(&base, &j) {
-                            Ok(reply) => job_outcome(&reply),
-                            Err(_) => Some(Outcome::Unsure),
-                        };
-                        outcome.map(|o| (j, o))
+                    let receipt = job.map(|j| {
+                        let outcome = delivery_receipt(core.spoken_job(&base, &j));
+                        (j, outcome)
                     });
                     (page, receipt)
                 })
@@ -993,10 +1638,72 @@ impl Voice {
                     return;
                 }
                 c.polling = false;
+                let discard = c.mind.suppressed || c.question || c.failed;
+                // Identical text can come from another client. Only a receipt settles a send.
+                if let Some((job, result)) = receipt
+                    && c.pending.as_ref().and_then(|d| d.job.as_ref()) == Some(&job)
+                {
+                    let Ok(result) = result else {
+                        v.pause("Couldn’t check delivery. Press Resume to check again.", cx);
+                        return;
+                    };
+                    if let Some(result) = result {
+                        match result {
+                            Outcome::Done => {
+                                c.pending = None;
+                                c.failed = false;
+                            }
+                            Outcome::Refused(why) => {
+                                c.failed = true;
+                                v.note = format!("{why} Your words are saved. Check the chat.");
+                            }
+                            Outcome::Unsure => {
+                                c.failed = true;
+                                v.note = "It may have arrived. Check the chat.".into();
+                            }
+                        }
+                        if c.failed {
+                            c.mind.waiting = false;
+                            c.drain_input(&mut v.audio);
+                            c.cut(&mut v.audio);
+                            c.stop_mic(&mut v.audio);
+                            c.mind.muted = true;
+                            if !c.mind.words.is_empty() {
+                                c.mind.hold();
+                            }
+                            c.pending.as_mut().unwrap().job = None;
+                        }
+                        c.save();
+                    }
+                }
                 let Ok(page) = page else {
-                    v.pause("Can’t read the chat. Reconnect and choose Talk.", cx);
+                    if !c.disconnected {
+                        v.audio.cue(PROBLEM);
+                        c.disconnected = true;
+                        if c.sending && c.pending.as_ref().is_some_and(|d| d.wire.is_none()) {
+                            c.failed = true;
+                        }
+                        c.drain_input(&mut v.audio);
+                        if !can_finish(&c.mind, true, false) {
+                            hold_for_review(&mut c.mind, &mut c.finish_requested);
+                        }
+                        v.note = "Can’t read the chat. Reconnecting.".into();
+                        cx.notify();
+                    }
+                    c.poll_at = c.clock.elapsed().as_secs_f64() + 1.2;
                     return;
                 };
+                if c.disconnected {
+                    c.drain_input(&mut v.audio);
+                    c.stop_mic(&mut v.audio);
+                    if !can_finish(&c.mind, true, false) {
+                        hold_for_review(&mut c.mind, &mut c.finish_requested);
+                    }
+                    c.disconnected = false;
+                    if !c.question && !c.failed {
+                        v.note = review_note(&c.mind).into();
+                    }
+                }
                 c.poll_at = c.clock.elapsed().as_secs_f64()
                     + if page.newer == Some(true) {
                         0.
@@ -1005,39 +1712,9 @@ impl Voice {
                     } else {
                         1.2
                     };
-                let discard = c.mind.suppressed || c.question || c.failed;
-                let lines = c.feed.read(page, discard);
+                let lines = c.feed.read(page, discard || c.failed);
                 if !lines.is_empty() {
-                    c.queue.extend(lines);
-                }
-                // Identical text can come from another client. Only a receipt settles a send.
-                if let Some((job, result)) = receipt
-                    && c.pending.as_ref().and_then(|d| d.job.as_ref()) == Some(&job)
-                {
-                    match result {
-                        Outcome::Done => {
-                            c.pending = None;
-                            c.failed = false;
-                        }
-                        Outcome::Refused(why) => {
-                            c.failed = true;
-                            v.note = format!("{why} Your words are saved. Check the chat.");
-                        }
-                        Outcome::Unsure => {
-                            c.failed = true;
-                            v.note = "It may have arrived. Check the chat.".into();
-                        }
-                    }
-                    if c.failed {
-                        c.mind.waiting = false;
-                        c.stop_mic(&mut v.audio);
-                        c.mind.muted = true;
-                        if !c.mind.words.is_empty() {
-                            c.mind.hold();
-                        }
-                        c.pending.as_mut().unwrap().job = None;
-                    }
-                    c.save();
+                    c.queue.extend(lines.into_iter().map(|line| (line, true)));
                 }
                 cx.notify();
             });
@@ -1057,15 +1734,24 @@ impl Voice {
             cx.notify();
             return;
         }
-        if !poll && !c.save() {
-            self.pause("Couldn’t save your words. Check storage.", cx);
-            return;
-        }
         let defaults = self.app.read(cx).settings.last_chat.as_ref().map(|(machine, folder, agent, account, model, _)| {
             json!({"machine":machine,"folder":folder,"agent":agent,"account":account,"model":model})
         });
         let body = json!({"op":"board","session":c.board_id,"defaults":defaults,"ticket":c.ticket,
                           "heard":c.heard_prompt,"text":if poll { "" } else { c.mind.words.as_str() }});
+        // Send the answer, but recover the actual request if the call ends before the reply.
+        if !poll {
+            if !c.watching
+                && let Some(original) = c.proposal.take()
+            {
+                c.mind.words = board_request(Some(&original), &c.mind.words, &c.choices);
+                c.mind.seal();
+            }
+            if !c.save() {
+                self.pause("Couldn’t save your words. Check storage.", cx);
+                return;
+            }
+        }
         let (core, base, epoch) = (c.core.clone(), c.base.clone(), self.epoch);
         c.polling = poll;
         c.sending = !poll;
@@ -1091,30 +1777,38 @@ impl Voice {
                     v.pause(why, cx);
                     return;
                 };
+                if !board_reply(&r) {
+                    v.pause("Couldn’t confirm the reply. Check the board before trying again.", cx);
+                    return;
+                }
                 if r["end"] == true {
                     c.proposal = None;
                     c.mind.clear();
                     v.close(cx);
                     return;
                 }
-                if r["keep"] == true {
+                if board_review(&r, poll || c.watching, &c.mind.words) {
                     v.pause(r["say"].as_str().unwrap_or("Check your saved words."), cx);
                     return;
                 }
                 c.heard_prompt = false;
                 c.prompt_ticket = None;
+                let same_watch = continuing_watch(c.watching, c.ticket.as_deref(), &r);
                 c.ticket = r["ticket"].as_str().map(str::to_owned);
-                let was_watching = c.watching;
+                c.choices = board_choices(&r);
+                c.ask = if c.choices.is_empty() { String::new() } else { r["say"].as_str().unwrap_or("").to_owned() };
                 c.watching = r["watch"] == true;
                 if poll && !c.watching {
                     c.proposal = None;
                     c.save();
                 }
                 if !poll {
-                    if !c.watching && r["confirm"] != true {
-                        c.proposal = None;
-                    } else if was_watching || c.proposal.is_none() {
-                        c.proposal = Some(c.mind.words.clone());
+                    if !same_watch {
+                        c.proposal = if c.watching || r["confirm"] == true || r["keep"] == true {
+                            Some(c.mind.words.clone())
+                        } else {
+                            None
+                        };
                     }
                     c.mind.clear();
                     c.mind.suppressed = false;
@@ -1135,7 +1829,7 @@ impl Voice {
                 }
                 if let Some(line) = r["say"].as_str().filter(|line| !line.is_empty()) {
                     if c.mind.words.is_empty() {
-                        c.queue.push_back(line.to_owned());
+                        c.queue.push_back((line.to_owned(), poll && r["follow"] == true));
                     } else {
                         c.previous = line.to_owned();
                     }
@@ -1147,12 +1841,71 @@ impl Voice {
         .detach();
     }
 
+    /// A click answers the open question, also while it's being read out.
+    fn choose(&mut self, say: &str, shown: &str, cx: &mut Context<Self>) {
+        if !self.valid(cx) {
+            return;
+        }
+        let Some(c) = &mut self.call else { return };
+        if c.ticket.is_none() || c.sending || c.polling || !c.choices.iter().any(|(_, s)| s == say) {
+            return;
+        }
+        if !c.drain_input(&mut self.audio) {
+            cx.notify();
+            return;
+        }
+        let busy = c.sealing.is_some() || c.finish_requested || c.active_until > c.clock.elapsed().as_secs_f64();
+        if !choice_ready(&c.mind, busy, c.ticket.as_deref(), shown) {
+            cx.notify();
+            return;
+        }
+        self.audio.hush();
+        c.speaking.clear();
+        c.played.clear();
+        c.output_started = false;
+        c.chime = None;
+        c.queue.clear();
+        c.stop_mic(&mut self.audio);
+        c.armed = false;
+        change_focus(&mut c.mind, false);
+        c.finish_requested = false;
+        c.heard_prompt = true;
+        c.prompt_ticket = None;
+        c.mind.clear();
+        c.mind.words = say.to_owned();
+        self.board_turn(false, cx);
+    }
+
+    fn send_now(&mut self, cx: &mut Context<Self>) {
+        if !cfg!(target_os = "macos")
+            && let Some(c) = &mut self.call
+            && c.mic
+            && !c.question
+            && !c.disconnected
+            && !c.sending
+            && c.pending.is_none()
+            && c.sealing.is_none()
+        {
+            c.finish_requested = true;
+            return;
+        }
+        self.submit(cx);
+    }
+
     fn submit(&mut self, cx: &mut Context<Self>) {
         if !self.valid(cx) {
             return;
         }
         let c = self.call.as_mut().unwrap();
-        if c.pending.is_some() || c.question || c.mind.words.is_empty() {
+        let blocked = c.pending.is_some() || c.disconnected || c.feed.after.is_none();
+        if c.question
+            || c.mind.words.is_empty()
+            || (c.key.is_empty() && (c.sending || c.polling))
+            || !can_finish(&c.mind, blocked, c.key.is_empty())
+        {
+            return;
+        }
+        if !cfg!(target_os = "macos") && c.sealing.is_some() {
             return;
         }
         if cfg!(target_os = "macos") && c.mic && c.ready {
@@ -1165,6 +1918,17 @@ impl Voice {
         }
         c.stop_mic(&mut self.audio);
         c.armed = false;
+        if self.board_retry
+            && !c.key.is_empty()
+            && let Some(line) = local_board_reply(&c.mind.words, &c.last_reply)
+        {
+            c.queue.push_back((line.to_owned(), false));
+            c.mind.clear();
+            c.mind.suppressed = false;
+            c.save();
+            cx.notify();
+            return;
+        }
         if self.board_retry && !c.key.is_empty() && board_command(&c.mind.words) && !c.move_to(String::new()) {
             self.pause("Check saved words before changing chats.", cx);
             return;
@@ -1176,12 +1940,19 @@ impl Voice {
         match normalized(&c.mind.words).as_str() {
             "hold on" | "i'm done" | "okay go ahead" => {
                 c.mind.clear();
+                c.mind.suppressed = false;
+                self.audio.cue(YOURS);
                 c.save();
                 cx.notify();
                 return;
             }
             phrase if mind::stops_work(phrase) => {
+                if c.sending && c.pending.as_ref().is_some_and(|d| d.wire.is_none()) {
+                    c.failed = true;
+                }
                 c.mind.clear();
+                c.mind.cut = None;
+                c.mind.more = false;
                 c.save();
                 let core = c.core.clone();
                 let key = c.key.clone();
@@ -1236,7 +2007,9 @@ impl Voice {
             return;
         }
         let s = self.app.read(cx).snap.session(&c.key).unwrap();
-        let blocked = self.app.read(cx).error.is_some()
+        let blocked = c.disconnected
+            || c.question
+            || self.app.read(cx).error.is_some()
             || self.app.read(cx).snap.machine(&s.machine).is_none_or(|m| m.is_offline())
             || s.waiting
             || s.ask.is_some()
@@ -1248,7 +2021,7 @@ impl Voice {
         c.wake = !blocked && asleep && !confirmed && !d.uncertain;
         if blocked || c.wake || !d.fresh(now()) || c.feed.after.is_none() {
             self.note = if blocked {
-                "Check the connection, questions and holds in the chat first."
+                "Check the chat for a lost connection, an open question or a hold."
             } else if c.wake {
                 "Wake this chat and send the saved words?"
             } else if c.feed.after.is_none() {
@@ -1257,6 +2030,8 @@ impl Voice {
                 "This retry expired. Check the chat before sending another message."
             }
             .into();
+            c.drain_input(&mut self.audio);
+            c.cut(&mut self.audio);
             c.stop_mic(&mut self.audio);
             c.mind.muted = true;
             if !c.mind.words.is_empty() {
@@ -1276,6 +2051,9 @@ impl Voice {
         if sending {
             d.uncertain = true;
             c.feed.expect.clone_from(&d.wire);
+            c.saw_work = false;
+            c.idle_since = None;
+            c.work_since = None;
             c.mind.waiting = true;
             c.mind.suppressed = !c.mind.words.is_empty();
             c.mind.heard.clear();
@@ -1285,8 +2063,12 @@ impl Voice {
         }
         if !c.save() {
             c.failed = true;
-            c.mind.muted = true;
+            c.mind.waiting = false;
+            c.drain_input(&mut self.audio);
+            c.cut(&mut self.audio);
             c.stop_mic(&mut self.audio);
+            c.mind.hold();
+            c.mind.muted = true;
             self.note = "Can’t save your words. Check local storage, then retry.".into();
             cx.notify();
             return;
@@ -1319,13 +2101,8 @@ impl Voice {
                             v.deliver(confirmed, cx);
                             return;
                         }
-                    } else {
-                        let job = answer["job"].as_str().filter(|j| !j.is_empty());
-                        if let Some(job) = job {
-                            c.pending.as_mut().unwrap().job = Some(job.into());
-                        } else {
-                            c.pending = None;
-                        }
+                    } else if let Some(job) = delivery_job(answer) {
+                        c.pending.as_mut().unwrap().job = Some(job.into());
                         c.poll_at = 0.;
                         c.save();
                         v.audio.cue(HEARD);
@@ -1335,6 +2112,8 @@ impl Voice {
                 }
                 c.failed = true;
                 c.mind.waiting = false;
+                c.drain_input(&mut v.audio);
+                c.cut(&mut v.audio);
                 c.stop_mic(&mut v.audio);
                 c.mind.muted = true;
                 if !c.mind.words.is_empty() {
@@ -1342,7 +2121,7 @@ impl Voice {
                 }
                 v.audio.cue(PROBLEM);
                 v.note = if sending {
-                    "It may have arrived. Check the chat before retrying with the same ID."
+                    "Your message may have arrived. Check the chat before choosing Retry."
                 } else {
                     "Couldn’t prepare your message. Check the connection and retry."
                 }
@@ -1392,10 +2171,12 @@ impl Render for Voice {
             .text_color(t.ink2)
             .text_size(px(13.))
             .line_height(relative(1.4));
-        let mut action: &'static str = "Talk";
+        let mut action: &'static str = if self.note.is_empty() { "Talk" } else { "Resume" };
         if let Some(c) = &self.call {
             let status = if c.question {
                 "Needs you"
+            } else if c.disconnected {
+                "Reconnecting"
             } else if !c.speaking.is_empty() {
                 "Speaking"
             } else if c.failed {
@@ -1406,8 +2187,12 @@ impl Render for Voice {
                 "Waiting for a reply"
             } else if c.mind.muted {
                 "Muted"
+            } else if c.ready && !c.monitored {
+                "Waiting for words"
             } else if c.ready {
                 "Listening"
+            } else if c.input.retry_at > c.clock.elapsed().as_secs_f64() {
+                "Reconnecting"
             } else if c.manual && !c.armed {
                 "Your turn"
             } else {
@@ -1436,7 +2221,13 @@ impl Render for Voice {
                             .text_size(px(18.))
                             .child(status),
                     )
-                    .child(if c.ready { "Mic on" } else { "Mic off" }),
+                    .child(if c.ready && c.monitored {
+                        "Mic on"
+                    } else if c.mic {
+                        "Mic requested"
+                    } else {
+                        "Mic off"
+                    }),
             );
             if c.key.is_empty() {
                 panel = panel.child(ui::wrap("Talking from the board"));
@@ -1459,12 +2250,31 @@ impl Render for Voice {
             if let Some(cut) = &c.mind.cut {
                 panel = panel.child(ui::wrap(format!("You heard: {}", tail(cut, 160))));
             }
+            if !c.monitored && c.mic {
+                panel =
+                    panel.child(ui::wrap("Can’t check the microphone. If no words appear, choose Mute, then Unmute."));
+            }
             if !c.hidden {
-                panel = panel.child(ui::wrap("This helper can’t request short spoken replies."));
+                panel = panel.child(ui::wrap("Short spoken replies may be unavailable. Check for helper updates."));
             }
         }
         if !self.note.is_empty() {
             panel = panel.child(ui::wrap(self.note.clone()).text_color(t.need));
+        }
+        if let Some(c) = self.call.as_ref().filter(|c| c.ticket.is_some() && !c.sending && !c.choices.is_empty()) {
+            let mut row = div().flex().flex_wrap().gap(px(6.));
+            for (i, (label, say)) in c.choices.iter().enumerate() {
+                let say = say.clone();
+                let shown = c.ticket.clone().unwrap_or_default();
+                row = row.child(
+                    ui::line_btn(&t, ("voice-choice", i), 32.)
+                        .role(gpui::Role::Button)
+                        .aria_label(label.clone())
+                        .child(label.clone())
+                        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| s.choose(&say, &shown, cx))),
+                );
+            }
+            panel = panel.child(ui::wrap(c.ask.clone()).text_color(t.ink)).child(row);
         }
         let mut buttons = div().flex().flex_wrap().gap(px(6.));
         macro_rules! button {
@@ -1479,7 +2289,7 @@ impl Render for Voice {
                 );
             }};
         }
-        if self.call.as_ref().is_none_or(|c| !c.question) {
+        if self.note != "Opening voice…" {
             button!("voice-talk", action, |s, _: &ClickEvent, _, cx| s.toggle(cx));
         }
         button!("voice-close", "Close voice", |s, _: &ClickEvent, _, cx| s.close(cx));
@@ -1507,7 +2317,7 @@ impl Render for Voice {
                     if wake { "Wake and send" } else { "Retry" },
                     move |s, _: &ClickEvent, _, cx| s.deliver(wake, cx)
                 );
-                button!("voice-discard", "Discard saved turn", |s, _: &ClickEvent, _, cx| {
+                button!("voice-discard", "Discard saved message", |s, _: &ClickEvent, _, cx| {
                     if let Some(c) = &mut s.call
                         && !c.sending
                         && c.failed
@@ -1522,29 +2332,33 @@ impl Render for Voice {
                     }
                 });
             }
-            button!(
-                "voice-hold",
-                if c.mind.locked && !c.mind.words.is_empty() && c.pending.is_none() {
-                    "Finish and send"
-                } else if c.mind.locked {
-                    "Resume pauses"
-                } else {
-                    "Take your time"
-                },
-                |s, _: &ClickEvent, _, cx| {
-                    if let Some(c) = &mut s.call {
-                        if c.mind.locked && !c.mind.words.is_empty() && c.pending.is_none() {
-                            s.submit(cx);
-                        } else {
-                            c.mind.locked = !c.mind.locked;
-                            cx.notify();
+            let blocked = c.pending.is_some() || c.disconnected || c.feed.after.is_none();
+            let available = !c.question && !c.sending && can_finish(&c.mind, blocked, c.key.is_empty());
+            if available {
+                button!(
+                    "voice-hold",
+                    if c.mind.locked && !c.mind.words.is_empty() {
+                        "Finish and send"
+                    } else if c.mind.locked {
+                        "Back to normal"
+                    } else {
+                        "Take your time"
+                    },
+                    |s, _: &ClickEvent, _, cx| {
+                        if let Some(c) = &mut s.call {
+                            if c.mind.locked && !c.mind.words.is_empty() {
+                                s.send_now(cx);
+                            } else {
+                                c.mind.locked = !c.mind.locked;
+                                cx.notify();
+                            }
                         }
                     }
-                }
-            );
-            if !c.mind.words.is_empty() && c.pending.is_none() && !c.sending {
-                if !c.mind.locked {
-                    button!("voice-send", "Send now", |s, _: &ClickEvent, _, cx| s.submit(cx));
+                );
+            }
+            if !c.mind.words.is_empty() && !c.sending {
+                if available && !c.mind.locked {
+                    button!("voice-send", "Send now", |s, _: &ClickEvent, _, cx| s.send_now(cx));
                 }
                 button!("voice-clear", "Clear words", |s, _: &ClickEvent, _, cx| {
                     if let Some(c) = &mut s.call {
@@ -1578,6 +2392,7 @@ impl Render for Voice {
                         c.armed = false;
                         if manual {
                             c.finish_requested = false;
+                            c.drain_input(&mut s.audio);
                             c.stop_mic(&mut s.audio);
                             if !c.mind.words.is_empty() {
                                 c.mind.hold();
@@ -1605,13 +2420,15 @@ impl Render for Voice {
                 },
             )));
         }
-        panel = panel.child(choices).child(ui::wrap(
-            "Say “wait until I ask” to keep talking. Say “I’m done” to send. Click in the chat to answer questions.",
-        ));
+        let tip = if self.call.as_ref().is_some_and(|c| c.key.is_empty()) {
+            "Ask “What needs me?” When Switchboard asks a question, speak or choose an answer."
+        } else {
+            "Choose Take your time for longer pauses. Say “I’m done” to send. Answer agent questions in the chat."
+        };
+        panel = panel.child(choices).child(ui::wrap(tip));
         #[cfg(target_os = "linux")]
         if !std::path::Path::new("/usr/bin/aplay").is_file() {
-            panel = panel
-                .child(ui::wrap("No aplay here. Listen for replies and watch the microphone light for your turn."));
+            panel = panel.child(ui::wrap("Install aplay for sound cues. Until then, watch the microphone light."));
         }
         if !cfg!(target_os = "macos") {
             panel = panel.child(ui::wrap("The microphone turns off during playback. Press the shortcut to interrupt. Sounds need a system audio player."));

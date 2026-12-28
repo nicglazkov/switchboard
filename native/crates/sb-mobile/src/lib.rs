@@ -526,16 +526,17 @@ impl HomeLink {
     ) -> Result<HomeInfo, LinkError> {
         let tidy = words::input(input)?;
         let input = PairInput::parse(&tidy).map_err(|e| LinkError::Input { text: e.to_string() })?;
-        let home = self.rt().block_on(async {
+        let result = self.rt().block_on(async {
             let _turn = self.turn.lock().await;
             self.halt().await; // one endpoint with this key at a time
-            self.join(input, name, addrs.clone(), choice).await
-        })?;
+            let home = self.join(input, name, addrs.clone(), choice).await?;
+            if !addrs.is_empty() {
+                store::save(&self.dir, &home.id, &addrs);
+            }
+            Ok(home)
+        });
         self.tell();
-        if !addrs.is_empty() {
-            store::save(&self.dir, &home.id, &addrs);
-        }
-        Ok(home)
+        result
     }
 
     fn selected_relay(&self, home: Option<&str>) -> Option<String> {

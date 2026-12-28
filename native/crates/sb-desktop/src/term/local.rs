@@ -12,7 +12,6 @@ use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
-#[cfg(unix)]
 use std::time::Instant;
 
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -27,6 +26,11 @@ pub struct Pty {
 }
 
 impl Pty {
+    #[cfg(windows)]
+    pub(super) fn take_interrupt_notice(&self) -> Option<FromHub> {
+        self.keys.lock().interrupt_notice.take()
+    }
+
     pub(super) fn paste(&self, tx: &smol::channel::Sender<ToHub>, bytes: Vec<u8>) -> bool {
         self.keys.paste(tx, bytes)
     }
@@ -68,7 +72,6 @@ fn name_of(pid: u32) -> Option<String> {
 /// Input goes to the terminal in pieces of this much, so little is left to go in after a Close or a Ctrl+C.
 const PIECE: usize = 512;
 /// Input that has gone in after this long wasn't stuck: Ctrl+C then follows it as a key.
-#[cfg(unix)]
 const GOES_IN: Duration = Duration::from_millis(20);
 /// How long Ctrl+C waits to go in as a key before the program is interrupted directly.
 #[cfg(unix)]
@@ -91,6 +94,8 @@ struct Keys {
 #[derive(Default)]
 struct KeysState {
     waiting: VecDeque<(Vec<u8>, bool)>,
+    #[cfg(any(windows, test))]
+    interrupt_notice: Option<FromHub>,
     pastes: usize,
     /// A write is under way, and may be stuck.
     writing: bool,
@@ -113,6 +118,19 @@ impl Keys {
         }
         g.pastes += 1;
         true
+    }
+
+    // A full output queue already guarantees another batch. Keep the notice for
+    // that batch without blocking Close, and prefer a failure over a later cutoff.
+    #[cfg(any(windows, test))]
+    fn report_interrupt(&self, tell: &smol::channel::Sender<FromHub>, ok: bool) {
+        let mut state = self.lock();
+        let notice = if ok { FromHub::CutOff } else { FromHub::InputFailed };
+        if let Err(smol::channel::TrySendError::Full(event)) = tell.try_send(notice)
+            && (!ok || state.interrupt_notice.is_none())
+        {
+            state.interrupt_notice = Some(event);
+        }
     }
 
     fn push(&self, b: Vec<u8>) {
@@ -138,7 +156,6 @@ impl Keys {
     }
 
     /// Waits until everything has gone in. False: it has not after `limit`.
-    #[cfg(unix)]
     fn sent(&self, limit: Duration) -> bool {
         let end = Instant::now() + limit;
         let mut g = self.lock();
@@ -150,6 +167,23 @@ impl Keys {
             g = self.changed.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
         }
         true
+    }
+
+    // Check cancellation before each retry, even after a short or interrupted write.
+    #[cfg(any(test, windows))]
+    fn write_piece(&self, to: &mut impl Write, mut piece: &[u8], began: u64) -> bool {
+        while !piece.is_empty() {
+            if self.lock().called_off != began {
+                return false;
+            }
+            match to.write(piece) {
+                Ok(0) => return false,
+                Ok(n) => piece = &piece[n..],
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+            }
+        }
+        to.flush().is_ok()
     }
 
     /// The writer's thread, until `over`. It keeps hold of `to` until then: letting go of a terminal types an end of
@@ -172,7 +206,10 @@ impl Keys {
                 }
                 drop(g);
                 // (it fails once the shell is gone, which the tab hears about by itself)
+                #[cfg(not(windows))]
                 let ok = to.write_all(piece).and_then(|_| to.flush()).is_ok();
+                #[cfg(windows)]
+                let ok = self.write_piece(to, piece, began);
                 g = self.lock();
                 if !ok {
                     // Never block Close on the tab reading its notifications.
@@ -349,7 +386,7 @@ pub fn spawn(p: &Profile, cols: u16, rows: u16) -> std::io::Result<(Conn, Pty)> 
     let for_tab = keys.clone();
     let k = keys.clone();
     let report = out_tx.clone();
-    std::thread::Builder::new().name("local-write".into()).spawn(move || {
+    let _writer_thread = std::thread::Builder::new().name("local-write".into()).spawn(move || {
         k.write_to(&mut writer, || {
             let _ = report.send_blocking(FromHub::InputFailed);
         });
@@ -361,6 +398,13 @@ pub fn spawn(p: &Profile, cols: u16, rows: u16) -> std::io::Result<(Conn, Pty)> 
         while let Ok(msg) = in_rx.recv_blocking() {
             match msg {
                 ToHub::Input(b) if b == [CTRL_C] => {
+                    #[cfg(windows)]
+                    if !keys.sent(GOES_IN) {
+                        cancel_pipe(&keys, &_writer_thread);
+                        let ok = finish_interrupt(&keys, &_writer_thread, interrupt_console(&k, pid));
+                        keys.report_interrupt(&tell, ok);
+                        continue;
+                    }
                     if ctrl_c(&keys, &m) {
                         // (it only fails once the tab is gone)
                         let _ = tell.send_blocking(FromHub::CutOff);
@@ -377,6 +421,8 @@ pub fn spawn(p: &Profile, cols: u16, rows: u16) -> std::io::Result<(Conn, Pty)> 
                 ToHub::Close | ToHub::Cut => break,
             }
         }
+        #[cfg(windows)]
+        cancel_pipe(&keys, &_writer_thread);
         close(&keys, &m, &k, pid);
     })?;
 
@@ -552,4 +598,188 @@ mod tests {
         assert_eq!(to.1.len(), 2 * PIECE + 4);
         assert!(to.1.ends_with(b"next"));
     }
+}
+
+/// Cancel the synchronous WriteFile on our dedicated writer. It can still be between
+/// releasing the queue lock and entering the kernel, so check again for a short time.
+#[cfg(windows)]
+fn cancel_pipe(keys: &Keys, writer: &std::thread::JoinHandle<()>) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::IO::CancelSynchronousIo;
+    keys.call_off();
+    let end = Instant::now() + Duration::from_millis(100);
+    while keys.lock().writing && Instant::now() < end {
+        // SAFETY: the join handle owns the writer thread handle throughout.
+        unsafe { CancelSynchronousIo(writer.as_raw_handle()) };
+        if keys.sent(Duration::from_millis(5)) {
+            break;
+        }
+    }
+}
+
+// A console attachment applies to the entire process. Use a short-lived copy of
+// this executable so other tabs and the desktop's own console stay untouched.
+#[cfg(windows)]
+fn interrupt_console(killer: &Killer, pid: Option<u32>) -> Option<bool> {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
+    let (Ok(shell), Some(pid), Ok(exe)) = (killer.lock(), pid, std::env::current_exe()) else { return Some(false) };
+    if shell.is_none() {
+        return Some(false);
+    }
+    let Ok(mut helper) = std::process::Command::new(exe)
+        .arg("--interrupt-local-console")
+        .stdin(std::process::Stdio::piped())
+        .creation_flags(DETACHED_PROCESS)
+        .spawn()
+    else {
+        return Some(false);
+    };
+    if !helper.stdin.take().is_some_and(|mut input| input.write_all(&pid.to_le_bytes()).is_ok()) {
+        let _ = helper.kill();
+        return Some(false);
+    }
+    let end = Instant::now() + Duration::from_millis(500);
+    loop {
+        match helper.try_wait() {
+            Ok(Some(status)) => {
+                return match status.code() {
+                    Some(0) => Some(true),
+                    Some(1) => Some(false),
+                    _ => None,
+                };
+            }
+            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = helper.kill();
+                return None;
+            }
+        }
+    }
+}
+
+// Only a definite refusal can fall back to a key. Never leave that key queued indefinitely.
+#[cfg(windows)]
+fn finish_interrupt(keys: &Keys, writer: &std::thread::JoinHandle<()>, result: Option<bool>) -> bool {
+    if result != Some(false) {
+        return result == Some(true);
+    }
+    keys.push(vec![CTRL_C]);
+    if keys.sent(Duration::from_millis(100)) {
+        return true;
+    }
+    cancel_pipe(keys, writer);
+    false
+}
+
+#[cfg(windows)]
+fn same_desktop(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+    let mut shell = 0;
+    let mut helper = 0;
+    // SAFETY: valid entry size, one snapshot held until the last query.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snap, &mut entry);
+        while more != 0 {
+            if entry.th32ProcessID == pid {
+                shell = entry.th32ParentProcessID;
+            } else if entry.th32ProcessID == std::process::id() {
+                helper = entry.th32ParentProcessID;
+            }
+            more = Process32NextW(snap, &mut entry);
+        }
+        CloseHandle(snap);
+    }
+    shell != 0 && helper == shell
+}
+
+#[cfg(windows)]
+pub(crate) fn interrupt_helper() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Console::*;
+    let mut args = std::env::args_os().skip(1);
+    if !args.next().is_some_and(|a| a == "--interrupt-local-console") {
+        return;
+    }
+    let mut bytes = [0; 4];
+    if args.next().is_some() || std::io::stdin().read_exact(&mut bytes).is_err() {
+        std::process::exit(1);
+    }
+    let pid = u32::from_le_bytes(bytes);
+    if pid == 0 || pid == u32::MAX || !same_desktop(pid) {
+        std::process::exit(1);
+    }
+    // SAFETY: attach in this process alone. Only send to the attached console,
+    // with this helper ignoring its own interrupt. The file owns its handle.
+    unsafe {
+        if AttachConsole(pid) == 0 || SetConsoleCtrlHandler(None, 1) == 0 {
+            std::process::exit(1);
+        }
+        if let Ok(input) = std::fs::OpenOptions::new().read(true).write(true).open("CONIN$") {
+            FlushConsoleInputBuffer(input.as_raw_handle());
+        }
+        std::process::exit(if GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) != 0 { 0 } else { 1 });
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn cancelling_a_blocked_windows_paste_releases_the_writer_without_a_reader() {
+    let (_reader, mut pipe) = std::io::pipe().unwrap();
+    let keys = Arc::new(Keys::default());
+    let k = keys.clone();
+    let writer = std::thread::spawn(move || k.write_to(&mut pipe, || panic!("unexpected input failure")));
+    keys.push(vec![b'x'; 8 * 1024 * 1024]);
+    let end = Instant::now() + Duration::from_secs(3);
+    while !keys.lock().writing {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    keys.push(b"queued".to_vec());
+    assert!(!keys.sent(GOES_IN));
+    cancel_pipe(&keys, &writer);
+    assert!(keys.sent(Duration::from_millis(500)));
+    assert!(!finish_interrupt(&keys, &writer, None));
+    assert!(keys.lock().waiting.is_empty());
+    keys.over();
+    writer.join().unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn a_cancelled_windows_piece_is_not_retried_after_interrupted() {
+    struct Blocked<'a>(&'a Keys);
+    impl Write for Blocked<'_> {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            assert_eq!(self.0.lock().called_off, 0);
+            self.0.call_off();
+            Err(std::io::ErrorKind::Interrupted.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            panic!("cancelled")
+        }
+    }
+    let keys = Keys::default();
+    assert!(!keys.write_piece(&mut Blocked(&keys), b"paste", 0));
+}
+
+#[test]
+fn full_output_queue_keeps_a_windows_interrupt_failure_without_blocking_close() {
+    let keys = Keys::default();
+    let (tx, rx) = smol::channel::bounded(1);
+    assert!(tx.try_send(FromHub::Data(vec![1])).is_ok());
+    keys.report_interrupt(&tx, false);
+    keys.report_interrupt(&tx, true);
+    assert!(matches!(rx.try_recv(), Ok(FromHub::Data(_))));
+    assert!(matches!(keys.lock().interrupt_notice.take(), Some(FromHub::InputFailed)));
+    keys.report_interrupt(&tx, true);
+    assert!(matches!(rx.try_recv(), Ok(FromHub::CutOff)));
+    assert!(keys.lock().interrupt_notice.is_none());
 }

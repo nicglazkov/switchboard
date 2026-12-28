@@ -56,6 +56,11 @@ pub(super) struct Pane {
 }
 
 impl Pane {
+    fn finish_send(&mut self, section: super::Section) -> bool {
+        self.sending = false;
+        section == super::Section::Server
+    }
+
     fn cancel_load(&mut self) {
         self.load_ticket = self.load_ticket.wrapping_add(1);
         self.loading = false;
@@ -228,7 +233,9 @@ impl SettingsView {
         cx.spawn(async move |this, cx| {
             let res = cx.background_executor().spawn(async move { core.server_update(&o.version, &o.sha256) }).await;
             let _ = this.update(cx, |v, cx| {
-                v.srv.sending = false;
+                if !v.srv.finish_send(v.section) {
+                    return;
+                }
                 match res {
                     Ok(()) => v.server_watch(Kind::Update, false, cx),
                     Err(e) => v.srv.error = Some(e.to_string()),
@@ -250,7 +257,9 @@ impl SettingsView {
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(async move { core.server_login(on) }).await;
             let _ = this.update(cx, |v, cx| {
-                v.srv.sending = false;
+                if !v.srv.finish_send(v.section) {
+                    return;
+                }
                 if let Err(e) = result {
                     v.srv.error = Some(e.to_string());
                 }
@@ -284,7 +293,9 @@ impl SettingsView {
         cx.spawn(async move |this, cx| {
             let res = cx.background_executor().spawn(async move { core.server_restart() }).await;
             let _ = this.update(cx, |v, cx| {
-                v.srv.sending = false;
+                if !v.srv.finish_send(v.section) {
+                    return;
+                }
                 match res {
                     Ok(()) => v.server_watch(Kind::Restart, false, cx),
                     Err(e) => v.srv.error = Some(e.to_string()),
@@ -1059,6 +1070,16 @@ fn server_details(i: &ApiServer, addr: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leaving_server_settings_during_a_send_skips_follow_up_requests() {
+        let mut pane = Pane { sending: true, ..Default::default() };
+        assert!(!pane.finish_send(super::super::Section::Appearance));
+        assert!(!pane.sending);
+        pane.sending = true;
+        assert!(pane.finish_send(super::super::Section::Server));
+        assert!(!pane.sending);
+    }
 
     #[test]
     fn a_closed_page_cannot_restart_its_watch_or_clear_a_new_load() {

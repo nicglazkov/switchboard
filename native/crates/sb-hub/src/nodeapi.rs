@@ -31,6 +31,7 @@ const PING_EVERY: Duration = Duration::from_secs(20);
 const RPC_TIMEOUT: u64 = 40;
 /// How the server's machine list writes a linked machine's target (`server/nodes.py`, `PREFIX`).
 const NODE_TARGET: &str = "node:";
+const UNREAD: &str = "Your home computer can't read its list of linked computers right now.";
 const RPC_TIMEOUT_MAX: u64 = 300;
 
 /// What another computer may ask: its link, and pairing with a code. The tunnel listener has these and no more
@@ -84,6 +85,9 @@ async fn pair(State(hub): State<Arc<Hub>>, ConnectInfo(peer): ConnectInfo<Socket
     let Ok(req) = serde_json::from_str::<PairReq>(&body) else {
         return err(400, "Send {\"code\", \"name\"} as JSON.");
     };
+    if hub.nodes.unread() {
+        return err(503, UNREAD);
+    }
     // A name an ssh machine already has stays that machine's. The server's list also holds every linked machine
     // (target `node:<name>`), and keeps one that was unlinked so that it has its place when it is linked again:
     // those rows are not owners of the name. Whether a linked machine may be paired again is decided just below.
@@ -140,6 +144,9 @@ async fn internal_nodes(State(hub): State<Arc<Hub>>, ConnectInfo(peer): ConnectI
     if let Some(r) = not_local(&peer) {
         return r;
     }
+    if hub.nodes.unread() {
+        return err(503, UNREAD);
+    }
     let nodes: Vec<Value> = hub
         .nodes
         .list()
@@ -173,8 +180,11 @@ async fn internal_rpc(
     if let Some(r) = not_local(&peer) {
         return r;
     }
-    let Some(node) = hub.nodes.get(&machine) else {
-        return err(404, format!("No linked computer is named {machine}."));
+    let node = match hub.nodes.lookup(&machine) {
+        Ok(Some(node)) => node,
+        Ok(None) => return err(404, format!("No linked computer is named {machine}.")),
+        // Older servers recognize this phrase as a refusal before dispatch (server/nodes.py).
+        Err(_) => return err(503, "Can't tell which computers are linked to the hub right now. Nothing was sent."),
     };
     let Ok(req) = serde_json::from_str::<Value>(&body) else {
         return err(400, "The request isn't JSON.");
@@ -206,11 +216,10 @@ async fn node(ws: WebSocketUpgrade, State(hub): State<Arc<Hub>>, headers: Header
     if headers.contains_key(header::ORIGIN) {
         return err(403, "Pages can't link computers.");
     }
+    if hub.nodes.unread() {
+        return err(503, UNREAD);
+    }
     let Some(n) = hub.nodes.find(bearer(&headers)) else {
-        if hub.nodes.unread() {
-            // not a 401: a node told its token is unknown stops trying until it is paired again
-            return err(503, "Your home computer can't read its list of linked computers right now.");
-        }
         return err(401, "This computer isn't linked to the hub. Pair it again with a new code.");
     };
     ws.max_message_size(4 << 20).max_frame_size(4 << 20).on_upgrade(move |socket| serve_link(hub, socket, n.name))

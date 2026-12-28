@@ -64,6 +64,14 @@ pub struct TabInfo {
     pub group: Option<usize>,
 }
 
+impl TabInfo {
+    fn from_chat(star: bool, thread: Option<&str>, sid: &str, groups: &[Group]) -> Self {
+        let thread = thread.unwrap_or(sid).to_owned();
+        let group = if star { None } else { groups.iter().position(|g| g.members.contains(&thread)) };
+        Self { star, thread: Some(thread), group }
+    }
+}
+
 /// One place in the tab row: a group's chip, or a terminal tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {
@@ -268,12 +276,10 @@ impl BoardView {
             .tabs
             .iter()
             .map(|tb| {
-                let Some(s) = tb.read(cx).key.clone().and_then(|k| app.snap.session(&k).cloned()) else {
+                let Some(s) = tb.read(cx).key.as_deref().and_then(|k| app.snap.session(k)) else {
                     return TabInfo::default();
                 };
-                let thread = s.thread.clone().unwrap_or_else(|| s.sid.clone());
-                let group = if s.star { None } else { groups.iter().position(|g| g.members.contains(&thread)) };
-                TabInfo { star: s.star, thread: Some(thread), group }
+                TabInfo::from_chat(s.star, s.thread.as_deref(), &s.sid, &groups)
             })
             .collect();
         (infos, groups)
@@ -627,6 +633,8 @@ impl BoardView {
         };
         let mut chip = div()
             .id(("group-chip", gi))
+            .role(gpui::Role::Button)
+            .aria_label(format!("{} tab group {}", g.color.title(), g.name))
             .flex_none()
             .relative()
             .h(px(30.))
@@ -755,6 +763,8 @@ impl BoardView {
             let hover = t.hover;
             div()
                 .id(id)
+                .role(gpui::Role::Button)
+                .aria_label(title.to_string())
                 .min_h(px(32.))
                 .px(px(10.))
                 .flex()
@@ -781,6 +791,9 @@ impl BoardView {
                 d.child(
                     div()
                         .id(("grp-color", k))
+                        .role(gpui::Role::RadioButton)
+                        .aria_label(col.title())
+                        .aria_selected(on)
                         .flex_none()
                         .size(px(22.))
                         .flex()
@@ -932,6 +945,8 @@ impl BoardView {
             list = list.child(
                 div()
                     .id(("tm-group", k))
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("Add tab to {name}"))
                     .h(px(32.))
                     .px(px(10.))
                     .flex()
@@ -970,6 +985,16 @@ mod tests {
 
     fn info(star: bool, thread: &str, group: Option<usize>) -> TabInfo {
         TabInfo { star, thread: Some(thread.into()), group }
+    }
+
+    #[test]
+    fn tab_membership_uses_the_thread_or_original_chat_id_and_excludes_stars() {
+        let groups = [g("a", &["original"])];
+        let tab = |star, thread| TabInfo::from_chat(star, thread, "original", &groups);
+        assert_eq!(tab(false, None).group, Some(0));
+        assert_eq!(tab(false, Some("other")).group, None);
+        assert_eq!(tab(true, None).group, None);
+        assert_eq!(TabInfo::from_chat(false, Some("original"), "continued", &groups).group, Some(0));
     }
 
     #[test]

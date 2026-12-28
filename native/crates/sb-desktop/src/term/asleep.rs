@@ -408,8 +408,11 @@ impl TermTab {
         if let Some((p, _)) = was.page {
             let from = p.read(cx).chat();
             self.app.update(cx, |a, cx| a.typed_carry(&from, &chat, cx));
-            // (what a card showed is in the box since)
-            self.hand = None;
+            // Showing the page again doesn't settle a paste the hub never confirmed.
+            let app = self.app.read(cx);
+            let _ = self.hand.take_if(|h| {
+                h.chat != chat || h.at == HandAt::Waits || app.settings.chat_views.contains(&chat) || app.in_chat(&chat)
+            });
             self.wrote_gone(&Wrote::Box(chat.clone()));
         }
         let app = self.app.read(cx);
@@ -2171,6 +2174,26 @@ mod tests {
         assert_eq!((shown.len(), shown[0].1), (1, "The connection dropped while sending your text."));
         tab.update(cx, |t, cx| t.close_card(shown[0].0, cx));
         assert_eq!(kept(&app, "studio:a", cx), None);
+    }
+
+    #[gpui::test]
+    fn showing_the_sleeping_page_does_not_repeat_an_unconfirmed_paste(cx: &mut TestAppContext) {
+        let (tab, _, cx) = asleep_tab("claude", cx);
+        page_of(&tab, cx).update(cx, |p, cx| p.add_text("go on", cx));
+        let rx = attach(&tab, cx);
+        prompt(&tab, cx);
+        wait(REVIVE_SETTLE * 2, cx);
+        assert_eq!(sent(&rx), "\x1b[200~go on\x1b[201~");
+        tab.update(cx, |t, cx| {
+            t.asleep.asking = true;
+            t.ask_asleep(cx);
+            let _ = t.asleep_page(cx);
+        });
+        let rx = attach(&tab, cx);
+        prompt(&tab, cx);
+        wait(REVIVE_SETTLE * 2, cx);
+        assert_eq!(sent(&rx), "");
+        assert_eq!(cards(&tab, cx)[0].1, "The connection dropped while sending your text.");
     }
 
     #[gpui::test]

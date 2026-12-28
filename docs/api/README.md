@@ -34,3 +34,23 @@ The fixtures include request samples, worker states, delivery outcomes and a tra
 - An account usage report can include `usage_id`. Clients compare the 32 hexadecimal characters only within the same provider. Continue using the machine and account ID for commands.
 - A watch event can include `source`, a GitHub link. After a fix request, `result` can include the latest check state and revision. A passing check alone does not establish that the requested change was made.
 - The evidence operation `previews` returns `previews`, a list of up to 100 eligible PNG names in the project root. It reads no image contents. The manual file name field still works with older helpers.
+
+## Second opinion
+
+On `POST /api/chat-evidence`, a `status` reply with `followups: true` supports linked turns. For both `preview` and `start`, pass the previous review ticket in `ref` and the question in `summary`. Use the new preview ticket for `start`. Check that the preview returns the requested `parent` before sending. Leave out `ref` for a new conversation.
+
+Follow-up records carry `parent` and `question`. Preview includes the entire proposed prompt. Status returns only the new question in that turn's prompt. Follow parent tickets within the same computer and chat to read earlier turns. Missing capability means that the client can still open saved reviews and start independent reviews.
+
+## Reading the probes
+
+An observed reply comes from an in-process request with a temporary home and simulated computers. The probes use stand-ins for the hub, notification delivery and process launches. A job ticket shows submission only. The probes never run the requested work. The upload example uses the phone JSON body. The PNG icon and the retired master answer action use HTTP response descriptions in `operations`. The latter returns 409 and directs the person to the worker chat.
+
+`uncovered_paths` counts paths with no described response. `unverified_operations` counts individual methods without an in-process example, even when another method uses the same path. `optional_response_fields` lists selected nested fields that can be absent on older versions.
+
+- Use `compare=1` for project note comparisons. To choose a copy, send `action=choose`, the winning `note_id`, the losing `other_id`, the current revision and the original machine and chat or folder to `/api/shared_files/note`. Refresh after a conflict.
+- A schedule can include `hold_reason` when its last run cannot be verified. Keep the overlap check in place.
+- On the master checks route, send `action=inspect_conflict` and the merge ID as `merge`. The matching merge entry can include `copies` for this reply only.
+
+## Voice interruption context
+
+For a single-chat `POST /api/voice_mode` turn with `op: "next"`, send `cut: true` and the confirmed end of the spoken reply in `heard`. An empty string means no complete words were confirmed. Omit both fields for an uninterrupted turn. Where the reader reports audio frames without word markers, optional `played_ms` gives nonnegative whole milliseconds played into the interrupted segment after the confirmed text. It excludes time on pause. A missing value means there is no such timing measurement. Older clients can still send just the words. The helper associates this context with the next matching message. No microphone audio is included.

@@ -101,6 +101,9 @@ class LimitSwitch:
         mine = s.get('account') or ACCOUNT_DEFAULT
         stop = self.app.feat.later.carry.stop_of(name, s, now) if hasattr(self.app, 'feat') and hasattr(self.app.feat, 'later') else None
 
+        # Codex sign-ins are local. A matching id elsewhere can even belong to another provider.
+        claude = [dict(peer, accounts=[a for a in peer.get('accounts') or []
+                                        if isinstance(a, dict) and a.get('agent') != 'codex']) for peer in snap]
         candidates = []
         seen = set()
         for a in m.get('accounts') or []:
@@ -114,7 +117,7 @@ class LimitSwitch:
             if key in seen:
                 continue
             seen.add(key)
-            candidates.append(self._candidate_row(snap, m, a, was, now))
+            candidates.append(self._candidate_row([m] if agent == 'codex' else claude, m, a, was, now))
 
         prefs = self.app.prefs() if hasattr(self.app, 'prefs') else {}
         for agent in fleet_mod.ACP:

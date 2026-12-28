@@ -97,6 +97,17 @@ class InstallTest(unittest.TestCase):
         self.assertIn('"/Users/Example User/.local/share/switchboard/python/bin/python3" ', cmd)
         self.assertTrue(self.sb._sb_hook(cmd))
 
+    def test_a_windows_python_with_a_space_starts_in_powershell_too(self):
+        with mock.patch.object(self.sb, 'IS_WIN', True):
+            exe, f = 'C:/Users/Example User/python/python.exe', 'C:\\Users\\Example User\\sb.py'
+            want = 'C:/"Users/Example User/python/python.exe" '
+            for path in (exe, exe.replace('/', '\\')):
+                self.assertTrue(self.sb._hook_cmd(path, f, 'hook').startswith(want + '-c "import sys'))
+                self.assertEqual(self.sb._cmd(path, f, 'statusline'), want + '"C:/Users/Example User/sb.py" statusline')
+            self.assertTrue(self.sb._sb_hook(self.sb._hook_cmd(exe, f, 'hook')))
+            self.assertTrue(self.sb._hook_cmd(exe, f, 'codex-hook').startswith(f'"{exe}" -c "import sys'))
+            self.assertEqual(self.sb._cmd('python', 'C:/sb.py', 'hook'), 'python C:/sb.py hook')
+
     def test_a_hook_whose_file_is_gone_lets_the_message_through(self):
         d, chat = Path(self.tmp) / 'a folder', Path(self.tmp) / 'chat'
         d.mkdir(), chat.mkdir()
@@ -104,23 +115,28 @@ class InstallTest(unittest.TestCase):
             (chat / f'{name}.py').write_text('raise SystemExit(9)\n')
         f = d / 'sb.py'
         exe = Path(sys.executable).as_posix()
-        shells = [lambda c: {'args': c, 'shell': True}]
+        shells = [lambda c, **kw: subprocess.run(c, shell=True, **kw)]
         if os.name == 'nt':  # Claude Code takes Git Bash or PowerShell there, and Codex cmd
-            shells += [lambda c, s=s: {'args': [s, a, c]} for s, a in ((shutil.which('powershell'), '-Command'), (shutil.which('bash', path='C:/Program Files/Git/bin'), '-c')) if s]
+            if shutil.which('powershell'):
+                shells.append(lambda c, **kw: subprocess.run(['powershell', '-Command', c], **kw))
+            from tests.helpers import run_installer_bash
+            shells.append(run_installer_bash)
         for win in (False, True) if os.name != 'nt' else (True,):
             with mock.patch.object(self.sb, 'IS_WIN', win):
                 cmds = {v: self.sb._hook_cmd(exe, str(f), v) for v in ('hook', 'hook-ask', 'codex-hook')}
-            for shell in shells:
-                for verb, cmd in cmds.items():
-                    if ' ' in exe and shell is not shells[0]:
-                        continue
-                    run = lambda: subprocess.run(**shell(cmd), cwd=chat, input='said', capture_output=True, text=True, timeout=60)  # noqa: E731
-                    f.unlink(missing_ok=True)
-                    r = run()
-                    self.assertEqual((r.returncode, r.stdout, r.stderr), (0, '', ''), cmd)
-                    f.write_text('import json, os, sys\nif __name__ == "__main__":\n    print(sys.argv[1:], os.path.basename(__file__), sys.stdin.read())\n    sys.exit(3)\n')
-                    r = run()
-                    self.assertEqual((r.stdout.strip(), r.returncode if shell is shells[0] else 3), (f"['{verb}'] sb.py said", 3), (cmd, r.stderr))
+            for index, shell in enumerate(shells):
+                with self.subTest(shell=index, windows=win):
+                    for verb, cmd in cmds.items():
+                        if verb == 'codex-hook' and index and os.name == 'nt':
+                            continue  # Codex uses cmd
+                        def run():
+                            return shell(cmd, cwd=chat, input='said', capture_output=True, text=True, timeout=60)
+                        f.unlink(missing_ok=True)
+                        r = run()
+                        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, '', ''), cmd)
+                        f.write_text('import json, os, sys\nif __name__ == "__main__":\n    print(sys.argv[1:], os.path.basename(__file__), sys.stdin.read())\n    sys.exit(3)\n')
+                        r = run()
+                        self.assertEqual((r.stdout.strip(), r.returncode if shell is shells[0] else 3), (f"['{verb}'] sb.py said", 3), (cmd, r.stderr))
 
     def test_an_update_writes_the_new_hooks_once_and_uninstall_knows_both(self):
         self.sb.install(home=self.home)
@@ -437,12 +453,13 @@ class ClaudeFilesTest(unittest.TestCase):
         self.assertEqual(self.mode(self.home / '.claude.json'), 0o600, 'a file Switchboard makes is the user\'s alone')
 
     def test_a_symlinked_file_stays_a_symlink(self):
+        from tests.helpers import fixture_symlink
         dot = self.tmp / 'dotfiles'
         dot.mkdir()
         (dot / 'settings.json').write_text(json.dumps({'model': 'opus'}))
-        self.os.symlink(dot / 'settings.json', self.settings)
+        fixture_symlink(dot / 'settings.json', self.settings)
         (dot / 'claude.json').write_text('{}')
-        self.os.symlink(dot / 'claude.json', self.cj)
+        fixture_symlink(dot / 'claude.json', self.cj)
         self.sb.install(home=self.home)
         self.sb.pretrust(self.proj)
         self.assertTrue(self.settings.is_symlink())

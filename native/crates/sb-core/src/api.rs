@@ -1718,7 +1718,7 @@ pub struct ApiAskOption {
 pub struct ApiAskQuestion {
     #[serde(default, deserialize_with = "lenient_opt")]
     pub q: Option<String>,
-    #[serde(default, deserialize_with = "lenient_strings")]
+    #[serde(default, deserialize_with = "question_options")]
     pub options: Vec<String>,
     #[serde(default, deserialize_with = "lenient_opt")]
     pub multi: Option<bool>,
@@ -1727,6 +1727,15 @@ pub struct ApiAskQuestion {
     /// An option's index or its label (null: none).
     #[serde(default)]
     pub recommended: Option<serde_json::Value>,
+}
+
+// Keep positions until the question's numeric recommendation has been matched.
+fn question_options<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(match v {
+        serde_json::Value::Array(items) => items.into_iter().map(|x| x.as_str().unwrap_or_default().into()).collect(),
+        _ => Vec::new(),
+    })
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -2181,9 +2190,9 @@ pub struct ApiBy {
 /// GET /api/summary, and the `summary` inside /api/sessions.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ApiSummary {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_vec")]
     pub matching: Vec<Vec<PermissionReview>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_vec")]
     pub forecasts: Vec<Forecast>,
     #[serde(default)]
     pub five_hour: Option<f64>,
@@ -3157,6 +3166,25 @@ mod board_tests {
     use super::*;
 
     #[test]
+    fn odd_summary_rows_do_not_hide_the_server_or_the_board() {
+        let raw = r#"{"machines":[{"name":"desk"}],"summary":{
+            "sessions":0,"running":0,"cold":0,"online":1,"machines":1,
+            "matching":[
+                [{"machine":"desk","sid":"a","id":"skip","title":"","command":"","folder":"","review":""},
+                 {"id":"partial"}],
+                [{"machine":"desk","sid":"b","id":"keep","title":"","command":"","folder":"","review":""}]
+            ],
+            "forecasts":[{},{"account":"default","window":"week","first":1,"last":2,"at":3,"reset":4,"reached":false}]
+        }}"#;
+        let s: ApiSessions = serde_json::from_str(raw).unwrap();
+        assert!(s.summary.looks_real());
+        assert_eq!(s.machines.len(), 1);
+        assert_eq!(s.summary.matching.len(), 1);
+        assert_eq!(s.summary.matching[0][0].id, "keep");
+        assert_eq!(s.summary.forecasts.len(), 1);
+    }
+
+    #[test]
     fn one_unreadable_chat_does_not_sink_the_board() {
         let raw = r#"{"machines":[
             {"name":"studio","sessions":[{"sid":"a","title":"Fine"},{"sid":"b","mtime":"soon"},{"title":"no sid"}]},
@@ -3651,6 +3679,24 @@ pub struct Forecast {
     pub at: f64,
     pub reset: f64,
     pub reached: bool,
+}
+
+impl Forecast {
+    /// Usage lists every pool. After reset can target only the account-wide plan.
+    pub fn applies(&self, account: &str, provider: &str, account_only: bool, now: f64) -> bool {
+        let source = match self.provider.as_str() {
+            "" if self.group.is_empty() && self.account == "default" => "claude",
+            "" if self.group.is_empty() && self.account == "codex-default" => "codex",
+            "" => return false,
+            known => known,
+        };
+        self.account == account
+            && source == provider
+            && (!account_only || self.group.is_empty())
+            && matches!(self.window.as_str(), "five" | "week")
+            && (0.0..=600.).contains(&(now - self.last))
+            && self.reset > now
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]

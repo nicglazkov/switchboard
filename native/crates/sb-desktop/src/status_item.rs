@@ -6,6 +6,7 @@ static CLICK: AtomicBool = AtomicBool::new(false);
 
 pub fn install(app: gpui::Entity<crate::AppState>, links: std::sync::mpsc::Receiver<String>, cx: &mut App) {
     cx.spawn(async move |cx| {
+        let mut previous = None;
         loop {
             cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
             cx.update(|cx| {
@@ -19,20 +20,8 @@ pub fn install(app: gpui::Entity<crate::AppState>, links: std::sync::mpsc::Recei
                     cx.activate(true);
                     let a = app.read(cx);
                     let now = crate::AppState::now();
-                    let keys = a
-                        .snap
-                        .sessions()
-                        .into_iter()
-                        .filter(|s| {
-                            a.live
-                                && !s.stale
-                                && !a.is_hidden(&s.key)
-                                && s.needs_you(now)
-                                && (a.sub_notify_on() || s.parent.is_none())
-                        })
-                        .map(|s| s.key.clone());
-                    let (first, several) = tray_target(keys);
-                    if let Some(key) = first.filter(|_| !several) {
+                    previous = tray_target(waiting(a, now), previous.as_deref());
+                    if let Some(key) = previous.clone() {
                         return crate::open_alert(&app, key, cx);
                     }
                     for w in cx.windows() {
@@ -41,9 +30,7 @@ pub fn install(app: gpui::Entity<crate::AppState>, links: std::sync::mpsc::Recei
                             if v.solo.is_none() {
                                 window.activate_window();
                                 v.set_tab(0, cx);
-                                if several {
-                                    v.foryou.update(cx, |panel, cx| panel.open_soon(cx));
-                                }
+                                v.view_board(cx);
                             }
                         });
                     }
@@ -360,15 +347,38 @@ mod platform {
     }
 }
 
-fn tray_target(mut keys: impl Iterator<Item = String>) -> (Option<String>, bool) {
-    (keys.next(), keys.next().is_some())
+pub(crate) fn waiting(a: &crate::AppState, now: f64) -> impl Iterator<Item = &str> {
+    let subs = a.sub_notify_on();
+    a.snap
+        .machines
+        .iter()
+        .flat_map(|m| &m.sessions)
+        .filter(move |s| a.live && !s.stale && !a.is_hidden(&s.key) && s.needs_you(now) && (subs || s.parent.is_none()))
+        .map(|s| s.key.as_str())
+}
+
+// Step through the current count, including questions that have no checklist entry.
+fn tray_target<'a>(mut keys: impl Iterator<Item = &'a str>, previous: Option<&str>) -> Option<String> {
+    let first = keys.next()?;
+    let mut last = first;
+    for key in keys {
+        if Some(last) == previous {
+            return Some(key.to_owned());
+        }
+        last = key;
+    }
+    Some(first.to_owned())
 }
 
 #[test]
-fn tray_chooses_only_a_single_chat() {
-    assert_eq!(tray_target(std::iter::empty()), (None, false));
-    assert_eq!(tray_target(["one".into()].into_iter()), (Some("one".into()), false));
-    assert!(tray_target(["one".into(), "two".into()].into_iter()).1);
+fn tray_cycles_waiting_chats_and_skips_answered_ones() {
+    let chats = ["one", "two", "three"];
+    assert_eq!(tray_target(std::iter::empty(), Some("one")), None);
+    assert_eq!(tray_target(["one"].into_iter(), Some("one")).as_deref(), Some("one"));
+    assert_eq!(tray_target(chats.into_iter(), None).as_deref(), Some("one"));
+    assert_eq!(tray_target(chats.into_iter(), Some("two")).as_deref(), Some("three"));
+    assert_eq!(tray_target(chats.into_iter(), Some("three")).as_deref(), Some("one"));
+    assert_eq!(tray_target(chats.into_iter(), Some("gone")).as_deref(), Some("one"));
 }
 
 fn next_link(links: &std::sync::mpsc::Receiver<String>, live: bool) -> Option<String> {

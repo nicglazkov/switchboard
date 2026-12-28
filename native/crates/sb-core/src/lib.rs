@@ -181,24 +181,18 @@ impl Core {
     }
 
     fn snapshot(&self, raw: &api::ApiSessions, bytes: &[u8], base: String) -> Snapshot {
+        let Some(dir) = &self.dir else { return model::normalize(raw, fmt::now_epoch()) };
+        // A manual refresh and the live stream can both be ready to save the same board.
+        let mut saved = self.saved.lock().unwrap_or_else(|e| e.into_inner());
         let now = fmt::now_epoch();
-        if let Some(dir) = &self.dir
-            && self.save_due(now, &base)
-        {
+        if saved.as_ref().is_none_or(|(at, b)| b != &base || now - *at >= SAVE_EVERY || now < *at) {
             match cache::save_sessions(dir, bytes, now, &base) {
-                Ok(()) => *self.saved.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, base)),
+                Ok(()) => *saved = Some((now, base)),
                 Err(e) => log::warn!("could not save the snapshot: {e}"),
             }
         }
+        drop(saved);
         model::normalize(raw, now)
-    }
-
-    /// Whether a refresh at `now` from `base` should save: the first, a new server, or `SAVE_EVERY` since the last.
-    fn save_due(&self, now: f64, base: &str) -> bool {
-        match &*self.saved.lock().unwrap_or_else(|e| e.into_inner()) {
-            Some((at, b)) => b != base || now - at >= SAVE_EVERY || now < *at,
-            None => true,
-        }
     }
 
     /// The server in use ("http://192.0.2.10:8130"), once one has answered.
@@ -275,6 +269,14 @@ impl Core {
         self.client.rename_phone_at(base, id, name)
     }
 
+    pub fn setup_devices_at(&self, base: &str) -> Result<Vec<crate::keys::Device>, CoreError> {
+        self.client.setup_devices_at(base)
+    }
+
+    pub fn remove_device_at(&self, base: &str, id: &str) -> Result<(), CoreError> {
+        self.client.remove_device_at(base, id)
+    }
+
     pub fn keys_remove_device(&self, id: &str) -> Result<(), CoreError> {
         self.client.keys_remove_device(id)
     }
@@ -301,7 +303,8 @@ impl Core {
 
     /// What the folder picker can show at once for `machine`, from the cache.
     pub fn cached_folders(&self, machine: &str) -> FolderStart {
-        let f = self.folders.lock().map(|f| f.machine(machine).cloned()).ok().flatten().unwrap_or_default();
+        let folders = self.folders.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(f) = folders.machine(machine) else { return FolderStart::default() };
         FolderStart { root: f.root.clone(), recent: f.recent.clone(), top: f.tree.get("").cloned() }
     }
 
@@ -314,8 +317,8 @@ impl Core {
         let r = self.client.folders(machine, Some(parent))?;
         self.remember(machine, Some(parent), &r);
         let folders =
-            if r.parent.is_some() { r.folders.clone() } else { self.cached_level(machine, parent).unwrap_or_default() };
-        Ok(FolderLevel { root: r.root.clone(), folders })
+            if r.parent.is_some() { r.folders } else { self.cached_level(machine, parent).unwrap_or_default() };
+        Ok(FolderLevel { root: r.root, folders })
     }
 
     /// The flat list with recents; updates the cached recents and root.

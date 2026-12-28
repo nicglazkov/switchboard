@@ -49,6 +49,18 @@ class ActivityTest(unittest.TestCase):
         self.app = FakeApp(self.td.name)
         self.act = activity_mod.Activity(self.app, HttpError)
 
+    def test_one_save_for_a_poll_and_no_repeat_work(self):
+        from unittest.mock import patch
+        rows = {str(i): dict(state='done', done_at=self.app.now, sid=str(i), machine='studio')
+                for i in range(300)}
+        with patch.object(self.act.mem, 'save', wraps=self.act.mem.save) as save:
+            self.act.observe_sent(rows)
+            with patch.object(self.act, '_entry', side_effect=AssertionError('duplicate activity')):
+                self.act.observe_sent(rows)
+            save.assert_called_once()
+        self.assertEqual(self.app.bumps, 1)
+        self.assertEqual([x['sid'] for x in self.act.view()['items']], [str(i) for i in range(299, 99, -1)])
+
     def test_board_and_full_list_agree_past_forty_entries(self):
         for i in range(45):
             self.act.record('done', str(i), at=self.app.now + i)

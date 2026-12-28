@@ -570,7 +570,8 @@ class UpdateStateTest(unittest.TestCase):
     def test_the_first_line_of_an_update_is_written_the_same_way(self):
         from tests.test_durable import Order
         state = Path(mkdtemp())
-        with mock.patch.object(serverctl, 'why_not', lambda *a: None), mock.patch.object(serverctl, 'detach', lambda *a, **k: None), \
+        with mock.patch.object(serverctl, 'sys', mock.Mock(platform='linux', executable=sys.executable)), \
+                mock.patch.object(serverctl, 'why_not', lambda *a: None), mock.patch.object(serverctl, 'detach', lambda *a, **k: None), \
                 mock.patch.object(serverctl, 'version', lambda: ('0.8.1', '')), \
                 mock.patch.object(serverctl, 'update_keys', lambda: ['K' * 43 + '=']), \
                 mock.patch.object(serverctl.releases_mod, 'repo', lambda: 'owner/name'), Order() as seen:

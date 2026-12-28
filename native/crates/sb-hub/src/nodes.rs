@@ -182,7 +182,14 @@ impl Nodes {
     }
 
     pub fn get(&self, name: &str) -> Option<Node> {
-        self.list().into_iter().find(|n| n.name == name)
+        self.lookup(name).ok().flatten()
+    }
+
+    /// A single RPC needs only its target, and must distinguish a missing target from an unreadable list.
+    pub(crate) fn lookup(&self, name: &str) -> Result<Option<Node>, String> {
+        let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
+        self.readable(&mut list)?;
+        Ok(list.iter().find(|n| n.name == name).cloned())
     }
 
     /// The node a token belongs to.
@@ -229,7 +236,7 @@ impl Nodes {
         now: u64,
     ) -> Result<(Node, String), PairError> {
         let code = normalize_code(code);
-        {
+        let expires = {
             let mut c = self.codes.lock().unwrap_or_else(|e| e.into_inner());
             if now >= c.window + MISS_WINDOW {
                 c.window = now;
@@ -244,15 +251,16 @@ impl Nodes {
             }
             // the code first: without one, nobody learns which names are taken (and every try counts)
             c.live.retain(|_, exp| *exp > now);
-            if !c.live.contains_key(&code) {
+            let Some(&expires) = c.live.get(&code) else {
                 c.misses += 1;
                 return Err(PairError::BadCode);
-            }
+            };
             if let Some(l) = taken {
                 return Err(PairError::Taken(l.to_string()));
             }
             c.live.remove(&code);
-        }
+            expires
+        };
         let token = hex(&random(32));
         let clean = |s: &str, max: usize| {
             s.chars().filter(|c| !c.is_control()).take(max).collect::<String>().trim().to_string()
@@ -272,7 +280,7 @@ impl Nodes {
             Ok(next) => next,
             Err(e) => {
                 // the code was not used up: it works again once the file does
-                self.codes.lock().unwrap_or_else(|e| e.into_inner()).live.insert(code, now + CODE_TTL);
+                self.codes.lock().unwrap_or_else(|e| e.into_inner()).live.insert(code, expires);
                 return Err(e);
             }
         };
@@ -449,6 +457,8 @@ mod tests {
         assert_eq!(exp, 1000 + CODE_TTL);
         let (node, token) = n.pair(&code.to_lowercase(), "lab", "Lab box", "linux", None, 1010).unwrap();
         assert_eq!(node.label(), "Lab box");
+        assert_eq!(n.lookup("lab").unwrap().as_ref(), Some(&node));
+        assert_eq!(n.lookup("missing").unwrap(), None);
         assert_eq!(token.len(), 64);
         assert_ne!(node.token, token, "only the hash is kept");
         assert_eq!(n.find(&token).map(|x| x.name), Some("lab".into()));
@@ -476,6 +486,18 @@ mod tests {
         assert_eq!(n.find(&token2), None);
         assert!(!n.remove("lab").unwrap());
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn a_failed_save_does_not_extend_a_code() {
+        let p = tmp("failed-save");
+        let n = Nodes::load(&p);
+        let (code, expires) = n.mint(100);
+        std::fs::create_dir_all(&p).unwrap();
+        assert!(matches!(n.pair(&code, "lab", "", "", None, expires - 1), Err(PairError::Store(_))));
+        std::fs::remove_dir(&p).unwrap();
+        assert_eq!(n.pair(&code, "lab", "", "", None, expires), Err(PairError::BadCode));
+        assert!(n.list().is_empty());
     }
 
     #[test]

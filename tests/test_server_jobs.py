@@ -38,6 +38,23 @@ class Machine:
         return {'ok': True}
 
 
+def unwatched_fresh(app, **extra):
+    """Let the job run only after the client has closed."""
+    closed, drive = threading.Event(), app._drive
+
+    def after_close(jid):
+        if closed.wait(30):
+            drive(jid)
+    try:
+        with mock.patch.object(app, '_drive', after_close):
+            result = app.post('/api/action', dict(machine='desk', verb='fresh', sid=SID, **extra), 'Mozilla/5.0 SwitchboardApp/1')
+            with app.jobs_lock:
+                app.jobs[result['job']]['watched'] = 0
+            return result
+    finally:
+        closed.set()
+
+
 class ServerJobTest(unittest.TestCase):
     def make(self, m=None, state=None):
         self.m = m or Machine()
@@ -75,10 +92,9 @@ class ServerJobTest(unittest.TestCase):
 
     def test_start_fresh_answers_at_once_and_finishes_without_the_app(self):
         app = self.make()
-        r = app.post('/api/action', {'machine': 'desk', 'verb': 'fresh', 'sid': SID}, 'Mozilla/5.0 SwitchboardApp/1')
+        r = unwatched_fresh(app)
         self.assertTrue(r['job'].startswith('s-'))
         self.assertEqual(r['machine'], 'server')
-        app.jobs[r['job']]['watched'] = 0  # the app was closed right after the tap
         j = self.wait(app, r['job'])
         self.assertEqual(j['state'], 'done')
         until(lambda: self.pushes, 'the notification')
@@ -92,9 +108,8 @@ class ServerJobTest(unittest.TestCase):
     def test_no_push_while_the_app_is_watching(self):
         app = self.make()
         r = app.post('/api/action', {'machine': 'desk', 'verb': 'fresh', 'sid': SID})
-        while app.jobs[r['job']]['state'] not in ('done', 'error'):
-            app.job('server', r['job'])
-            time.sleep(0.005)
+        until(lambda: app.job('server', r['job'])['state'] in ('done', 'error'), 'the watched job')
+        self.wait(app, r['job'])
         self.assertEqual(self.pushes, [])
         self.assertEqual(app.job('server', r['job'])['name'], 'tA (fresh)')
 
@@ -110,8 +125,7 @@ class ServerJobTest(unittest.TestCase):
     def test_machine_down_for_good_fails_with_a_push(self):
         app = self.make()
         self.m.down = 99
-        r = app.post('/api/action', {'machine': 'desk', 'verb': 'fresh', 'sid': SID, 'when': 'now'})
-        app.jobs[r['job']]['watched'] = 0
+        r = unwatched_fresh(app, when='now')
         j = self.wait(app, r['job'])
         self.assertEqual(j['state'], 'error')
         self.assertIn('not reachable', j['error'])
@@ -306,6 +320,126 @@ class NeverTwiceTest(unittest.TestCase):
         self.assertIn('did not answer in 40 s', j['error'])
         self.assertIn('It may have gone through anyway: check the list before trying again.', j['error'])
 
+    def test_move_status_thread_failure_keeps_uncertain_job(self):
+        app = self.make()
+        plan = dict(src='desk', dst='other', sid=SID)
+        old = dict(kind='continue', state='error', unclear=True, want='ab'*6, out=1, plan=plan, machine='other')
+        app.jobs['move'] = dict(old)
+        with mock.patch.object(server.threading.Thread, 'start', side_effect=RuntimeError()):
+            self.assertEqual(app._submit('continue', 'other', plan, 'Move')['job'], 'move')
+        self.assertEqual(app.jobs['move'], old)
+
+    def test_late_rename_ack_keeps_new_name(self):
+        app = self.make()
+        key = 'desk/' + SID
+        app.set_name(key, 'Lights')
+        forget = app.forget_names
+        def race(*args):
+            app.set_name(key, 'New title')
+            forget(*args)
+        with mock.patch.object(app, 'forget_names', side_effect=race) as ack:
+            app.sessions()
+            ack.assert_called_once()
+        self.assertEqual(app.names()[key], 'New title')
+
+    def test_timer_start_failure_allows_next_update(self):
+        app = self.make()
+        app.widget_pusher = mock.Mock()
+        with mock.patch.object(app, 'summary', side_effect=[{}, {'running': 1}, {'running': 1}]), mock.patch.object(server.threading, 'Timer') as timer:
+            timer.return_value.start.side_effect = [RuntimeError(), None, RuntimeError(), None]
+            app._poll_soon('desk', 0)
+            app._poll_soon('desk', 0)
+            for _ in range(3):
+                app._widget_check()
+            self.assertEqual(timer.call_count, 4)
+
+    def test_bad_optional_settings_keep_the_board_readable(self):
+        app = self.make()
+        app._save_json('prefs.json', {'migrations': 1, 'notify_chosen': [[]], 'appearance': {'term': {'scheme': []}}})
+        self.assertEqual(app.prefs()['appearance']['term']['scheme'], 'converge-dark')
+        app.set_prefs({'notify': {'jobs': True}})
+
+    def test_short_request_and_conflicting_lengths_are_rejected(self):
+        from email.message import Message
+        from io import BytesIO
+        handler = server.make_handler(self.make())
+        request = object.__new__(handler)
+        request.rfile = BytesIO(b'{}')
+        with self.assertRaises(server.HttpError):
+            request._body(3)
+        for values in (['2', '3'], ['1' * 5000]):
+            request.headers = Message()
+            for value in values:
+                request.headers['Content-Length'] = value
+            with self.assertRaises(server.HttpError) as failure:
+                request._length()
+            self.assertEqual(failure.exception.code, 400)
+
+    def test_unconfirmed_say_keeps_the_message_id(self):
+        app = self.make()
+        plan = dict(req=dict(verb='say', sid=SID), said=[dict(id='same', text='hello')])
+        j = app.jobs['old'] = dict(kind='message', state='error', machine='desk', plan=plan)
+        for field in ('unclear', 'maybe_sent'):
+            j[field] = True
+            self.assertEqual(app._sent_before('desk', SID, 'same', 'hello')['job'], 'old')
+            del j[field]
+        self.assertIsNone(app._sent_before('desk', SID, 'same', 'hello'))
+
+    def test_missing_launch_ticket_is_not_completion_or_a_retry(self):
+        app = self.make()
+        call = app.fleet.call
+
+        def no_ticket(name, req, *args, **kwargs):
+            if req['verb'] == 'start':
+                return {'ok': True}
+            return call(name, req, *args, **kwargs)
+
+        with mock.patch.object(app.fleet, 'call', side_effect=no_ticket) as calls:
+            reply = app.post('/api/new', {'machine': 'desk', 'folder': '', 'prompt': 'hi'})
+            job = self.wait(app, reply['job'])
+            self.assertEqual(job['state'], 'error')
+            self.assertTrue(job['unclear'])
+            self.assertEqual(sum(c.args[1]['verb'] == 'start' for c in calls.call_args_list), 1)
+
+    def test_only_queued_actions_need_a_ticket(self):
+        app = self.make()
+        with mock.patch.object(app, '_set', return_value=True), mock.patch.object(app, '_call', return_value={'ok': True}):
+            for verb in ('stop', 'say'):
+                self.assertEqual(app._reach('old', 'desk', {'verb': verb}), {'ok': True})
+            app.fleet.state['desk']['features'] = ['start_id']
+            self.assertTrue(app._reach('old', 'desk', {'verb': 'import_chat', 'stage': 'chunk'})['ok'])
+            for verb in ('resume', 'fresh', 'handoff', 'compact', 'say', 'import_chat'):
+                with self.assertRaises(server.HttpError) as err:
+                    app._reach('old', 'desk', {'verb': verb})
+                self.assertTrue(err.exception.maybe_delivered)
+
+    def test_missing_result_is_uncertain(self):
+        app = self.make()
+        for result in ({}, {'ok': 'no'}):
+            with mock.patch.object(app.fleet, 'call', return_value=result), self.assertRaises(server.HttpError) as err:
+                app._call('desk', dict(verb='start'))
+            self.assertTrue(err.exception.maybe_delivered)
+
+    def test_transport_text_cannot_confirm_a_missing_job(self):
+        app = self.make()
+        with mock.patch.object(app, '_call', side_effect=server.HttpError(502, 'link: unknown job')), \
+                mock.patch.object(server, 'WATCH_FOR', -1), mock.patch.object(app, '_set') as save:
+            with self.assertRaises(server.HttpError) as failure:
+                app._landed('test', {'machine': 'desk', 'want': 'a' * 12, 'out': app.clock()})
+            self.assertTrue(failure.exception.maybe_delivered)
+            save.assert_not_called()
+
+    def test_repeat_timeout_is_uncertain(self):
+        app = self.make()
+        rid = 'a' * 32
+        def first():
+            with mock.patch.object(server, 'ONCE_WAIT', 0):
+                with self.assertRaises(server.HttpError) as failure:
+                    app.once(rid, lambda: self.fail('repeated'), '/api/new', {})
+                self.assertTrue(failure.exception.maybe_delivered)
+            return {'ok': True}
+        app.once(rid, first, '/api/new', {})
+
     def test_a_new_chat_is_asked_for_once(self):
         app = self.make(Lost({'start'}))
         self.failed(app, app.post('/api/new', {'machine': 'desk', 'folder': '', 'prompt': 'hi'}), 'start')
@@ -383,6 +517,19 @@ class BusyUnknownTest(unittest.TestCase):
 
     def order(self):
         return [c['verb'] for c in self.m.calls if c['verb'] in ('busy', 'stop')]
+
+    def test_omitted_chat_still_checks_for_work(self):
+        app = self.make(Working(['live', 'idle']))
+        app.fleet.state['desk']['sessions'] = []
+        with mock.patch.object(app.fleet, 'poll_one'):
+            result = app._submit('stop', 'desk', {'req': {'verb': 'stop', 'sid': SID}, 'wait_idle': True}, 'Stop')
+            self.assertEqual(self.wait(app, result['job'])['state'], 'done')
+        self.assertEqual(self.order(), ['busy', 'busy', 'stop'])
+
+    def test_a_closed_chat_that_is_not_listed_is_not_running(self):
+        app = self.make(Working([{'ok': False, 'error': 'unknown verb'}], features=()))
+        app.fleet.state['desk']['sessions'] = []
+        self.assertFalse(app.busy('desk', SID)['live'], 'its computer answered: Stop and moves ask nothing')
 
     def test_a_failed_check_keeps_waiting(self):
         for hiccup in (self.DROP, OSError('ssh: connect to host x port 22: No route to host'), {'ok': True}, {'ok': True, 'live': 'yes'}):
@@ -1207,8 +1354,7 @@ class RecoverTest(unittest.TestCase):
     def test_a_launch_that_could_not_be_checked_says_so(self):
         app = self.make()
         self.m.result = dict(self.UNCHECKED)
-        r = app.post('/api/action', {'machine': 'desk', 'verb': 'fresh', 'sid': SID}, 'Mozilla/5.0 SwitchboardApp/1')
-        app.jobs[r['job']]['watched'] = 0
+        r = unwatched_fresh(app)
         self.wait(app, r['job'])
         self.assertIn("couldn't check", app.jobs[r['job']]['note'])
         (title, body, _), = self.pushes

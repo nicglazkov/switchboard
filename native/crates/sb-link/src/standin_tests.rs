@@ -235,8 +235,7 @@ async fn until(what: &str, mut f: impl FnMut() -> bool) {
 }
 
 async fn go_away(lab: &Lab, s: &StandIn) {
-    // (home was reached first, long enough to be seen)
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    until("home was seen", || s.last_seen.load(Ordering::Relaxed) != 0).await;
     lab.up.store(false, Ordering::Relaxed);
     until("away", || s.away_since().is_some()).await;
 }
@@ -358,6 +357,10 @@ async fn away_the_board_is_what_the_other_computers_say_and_who_is_missing_has_a
     assert_eq!(
         sm["machine_list"][1],
         json!({"name": "laptop", "label": "Laptop", "online": true, "os": "macos", "icon": null, "running": 1, "cold": 1})
+    );
+    assert_eq!(
+        sm["machine_list"][3],
+        json!({"name": "mini", "label": "Mini", "online": false, "os": null, "icon": null, "running": 0, "cold": 0})
     );
     assert_eq!(sm["away"]["line"], away["line"]);
     assert!(sm["five_hour"].is_null());
@@ -534,25 +537,40 @@ async fn away_a_hooks_word_is_answered_at_once_whatever_the_other_computers_do()
     let (lab, s) = lab();
     lab.slow.lock().unwrap().insert("tower".into(), Duration::from_millis(1500));
     go_away(&lab, &s).await;
+    tokio::time::pause();
     // somebody is looking at the board, and one computer is slow to show its own
     let looking = tokio::spawn({
         let s = s.clone();
         async move { api(&s, "GET", "/api/sessions", None).await }
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    until("asked tower", || lab.asked.lock().unwrap().iter().any(|a| a.0 == "tower")).await;
     let ping = json!({"event": "ping", "machine": "laptop", "session_id": "lap-1", "why": "stop"});
-    let mut slowest = Duration::ZERO;
     for _ in 0..20 {
-        let began = Instant::now();
-        let (status, v) = api(&s, "POST", "/api/event", Some(ping.clone())).await;
-        slowest = slowest.max(began.elapsed());
+        let request = api(&s, "POST", "/api/event", Some(ping.clone()));
+        let (status, v) =
+            tokio::time::timeout(Duration::from_millis(100), request).await.expect("the hook waited on the board");
         assert_eq!((status, v), (200, json!({"ok": true})));
     }
-    assert!(slowest < Duration::from_millis(100), "a hook waited {slowest:?}");
     assert!(!looking.is_finished(), "the board was still being asked for");
     assert_eq!(lab.events.lock().unwrap().len(), 20);
     assert_eq!(lab.events.lock().unwrap()[0], ping);
     assert_eq!(looking.await.unwrap().0, 200);
+}
+
+#[tokio::test]
+async fn the_owner_is_chosen_by_the_id_that_will_be_sent() {
+    let (lab, s) = lab();
+    go_away(&lab, &s).await;
+    let term = json!({"sid": "lap-1", "bg": "c03ef0d9"});
+    assert_eq!(s.term("localhost", &term).await.1["machine"], "tower");
+    {
+        let mut boards = lab.computers.lock().unwrap();
+        let laptop = boards.get_mut("laptop").unwrap().as_mut().unwrap();
+        laptop["sessions"][0]["bg_id"] = json!("other");
+    }
+    s.merged(true).await;
+    let action = json!({"verb": "stop", "sid": "tow-1", "bg": "other"});
+    assert_eq!(s.action(&action).await.1["by"], "tower");
 }
 
 #[tokio::test]
@@ -632,7 +650,7 @@ async fn away_a_terminal_and_an_action_go_to_the_computer_the_chat_is_on() {
 
 #[tokio::test]
 async fn just_after_home_went_away_nobody_answering_is_not_believed_yet() {
-    let (lab, s) = lab_settling(Duration::from_millis(1500));
+    let (lab, s) = lab_settling(Duration::from_secs(60));
     for name in ["laptop", "tower"] {
         lab.computers.lock().unwrap().insert(name.into(), Err(io::ErrorKind::TimedOut));
     }
@@ -651,7 +669,7 @@ async fn just_after_home_went_away_nobody_answering_is_not_believed_yet() {
     assert_eq!(v["away"]["line"], "Home is away. No other computer can be reached.");
     // still nobody once that time is over: then it is said
     *lab.computers.lock().unwrap() = unreachable;
-    tokio::time::sleep(Duration::from_millis(1600)).await;
+    *s.away_at.lock().unwrap() = Some(Instant::now() - s.opts.settle);
     let (_, v) = api(&s, "POST", "/api/refresh", Some(json!({}))).await;
     assert_eq!(v["away"]["line"], "Home is away. No other computer can be reached.");
 }
@@ -689,4 +707,18 @@ fn lists_of_names() {
     assert_eq!(names(&["A"]), "A");
     assert_eq!(names(&["A", "B"]), "A and B");
     assert_eq!(names(&["A", "B", "C"]), "A, B and C");
+}
+
+#[tokio::test]
+async fn an_idle_port_leaves_the_last_stream_free() {
+    let (lab, _) = lab();
+    let s = StandIn::new(lab, Options { max_streams: 1, ..Options::default() });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let serving = s.clone().serve(listener, Target::Hub);
+    tokio::pin!(serving);
+    tokio::select! {
+        biased;
+        _ = &mut serving => panic!("listener stopped"),
+        _ = std::future::ready(()) => assert_eq!(s.room.available_permits(), 1),
+    }
 }

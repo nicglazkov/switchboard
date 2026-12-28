@@ -167,6 +167,37 @@ class PutTest(StoreBase):
             durable.put(p, '{"one": {}}', fresh=True)
         self.assertEqual((read(p), bak.exists()), ({'one': {}}, False), 'what was taken out is in neither')
 
+    def test_locked_stale_backup_blocks_removal_before_the_main_write(self):
+        both = {'one': {}, 'two': {}}
+        p, bak = self.make('devices.json', both, both), self.d / 'devices.json.bak'
+        swap, unlink = os.replace, os.unlink
+
+        def locked(src, dst):
+            if bak in (src, dst):
+                raise PermissionError
+            swap(src, dst)
+
+        def held(path):
+            if path == bak:
+                raise PermissionError
+            unlink(path)
+
+        with mock.patch.object(os, 'replace', locked), mock.patch.object(os, 'unlink', held):
+            with self.assertRaises(OSError):
+                durable.put(p, '{"one": {}}', fresh=True)
+        self.assertEqual((read(p), read(bak)), (both, both))
+        durable.put(p, '{"one": {}}', fresh=True)
+        p.write_bytes(b'')
+        self.assertEqual(durable.load(p, {}), ({'one': {}}, durable.RECOVERED))
+
+    def test_failed_fresh_copy_never_retires_the_only_good_file(self):
+        before = {'one': {}, 'two': {}}
+        p, bak = self.make('devices.json', {}, before), self.d / 'devices.json.bak'
+        p.unlink()
+        with shut(bak), self.assertRaises(OSError):
+            durable.put(p, '{"one": {}}', fresh=True)
+        self.assertEqual(read(bak), before)
+
     def test_a_memory_says_when_it_is_not_sure(self):
         p, held = self.make('m.json', {'v': 1}, {'v': 1}), {}
 
@@ -187,6 +218,20 @@ class PutTest(StoreBase):
             with self.assertRaises(OSError):
                 keys_mod.set_mode(p, 'only')
             self.assertEqual(durable.load(p, {}, dict)[0], {'keys': 'off'})
+
+    def test_copy_survives_two_failed_restores(self):
+        p = self.make('a.json', {}, {'saved': 1})
+        p.write_bytes(b'')
+        with mock.patch.object(durable, 'put', side_effect=OSError):
+            for _ in range(2):
+                self.assertEqual(durable.load(p, {}), ({'saved': 1}, durable.RECOVERED))
+        self.assertEqual(durable.load(p, {})[0], {'saved': 1})
+        self.assertEqual(read(p), {'saved': 1})
+
+    def test_deeply_nested_store_uses_good_copy(self):
+        p = self.make('a.json', {}, {'saved': 1})
+        p.write_bytes(b'{"oops":' + b'[' * 10000 + b']' * 10000 + b'}')
+        self.assertEqual(durable.load(p, {}), ({'saved': 1}, durable.RECOVERED))
 
     def test_a_kill_never_takes_the_last_good_copy(self):
         """The file is damaged and was put aside, so its copy is all there is."""
@@ -559,7 +604,8 @@ class AppStoresTest(StoreBase):
             f.threads._dirty = True
             f.threads.observe([])
             f.auto.fetch('desk')
-            f.browse.refresh('desk')
+            with mock.patch.object(app, '_call', return_value={'ok': True, 'all': {'n': 1}, 'rows': [{'sid': 'n', 'mtime': 1}]}):
+                f.browse.refresh('desk')
             f.projects.fetch('desk')
             f.library.refresh('desk')
             f.changes.clock = app.clock

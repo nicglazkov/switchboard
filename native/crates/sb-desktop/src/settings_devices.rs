@@ -173,8 +173,19 @@ struct Add {
     offer: PairOffer,
     qr: Option<crate::qr::Qr>,
     /// The devices there were when the code was made: one that is not among them is the one that joined.
-    known: Vec<String>,
+    known: Option<Vec<String>>,
     paired: Option<String>,
+}
+
+impl Add {
+    fn waiting(&self, now: f64) -> bool {
+        self.paired.is_none() && keys::offer_left(&self.offer, now) > 0.
+    }
+
+    fn joined<'a>(&self, list: &'a [Device]) -> Option<&'a Device> {
+        let device = keys::newly_paired(self.known.as_deref()?, list)?;
+        (device.paired <= self.offer.expires).then_some(device)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -249,7 +260,7 @@ impl SettingsView {
                         return false;
                     }
                     // While a code waits, the countdown reads the list itself, and more often.
-                    let waiting = v.dev.add.as_ref().is_some_and(|a| a.paired.is_none());
+                    let waiting = v.dev.add.as_ref().is_some_and(|a| a.waiting(AppState::now()));
                     if !waiting && v.dev.confirm.is_none() {
                         v.devices_load(cx);
                         v.app.update(cx, |s, cx| s.load_keys(cx));
@@ -274,6 +285,7 @@ impl SettingsView {
     pub(super) fn devices_close(&mut self) {
         self.dev.stay_confirm = None;
         self.dev.watch += 1;
+        self.dev.asking = false;
         self.dev.page_watch += 1;
         self.dev.add = None;
         self.dev.folder_wait.forget();
@@ -374,7 +386,7 @@ impl SettingsView {
     fn devices_took(&mut self, res: Result<Vec<Device>, String>, cx: &mut Context<Self>) {
         if let (Ok(list), Some(add)) = (&res, self.dev.add.as_mut())
             && add.paired.is_none()
-            && let Some(d) = keys::newly_paired(&add.known, list)
+            && let Some(d) = add.joined(list)
         {
             add.paired = Some(d.name.clone());
             // The report under the list counts this device from now on.
@@ -408,6 +420,7 @@ impl SettingsView {
         self.dev.add_err = None;
         self.dev.add = None;
         self.dev.watch += 1;
+        let ticket = self.dev.watch;
         cx.notify();
         let core = self.app.read(cx).core.clone();
         cx.spawn(async move |this, cx| {
@@ -420,15 +433,13 @@ impl SettingsView {
                 })
                 .await;
             let _ = this.update(cx, |v, cx| {
+                if ticket != v.dev.watch {
+                    return;
+                }
                 v.dev.asking = false;
                 match offer {
                     Ok(offer) => {
-                        let ids = |l: &[Device]| l.iter().map(|d| d.id.clone()).collect::<Vec<_>>();
-                        let known = match (&known, &v.dev.devices) {
-                            (Ok(l), _) => ids(l),
-                            (Err(_), Some(Ok(l))) => ids(l),
-                            _ => Vec::new(),
-                        };
+                        let known = known.ok().map(|l| l.iter().map(|d| d.id.clone()).collect());
                         let qr = crate::qr::Qr::of(&offer.link);
                         v.dev.add = Some(Add { offer, qr, known, paired: None });
                         v.dev.copied = None;
@@ -1866,6 +1877,54 @@ impl SettingsView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn opening_a_computer_stops_connection_polls(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::state::init_for_test);
+        let w = cx.add_window(|window, cx| SettingsView::new(super::super::Section::Connections, window, cx));
+        w.update(cx, |v, _, cx| {
+            let before = v.dev.page_watch;
+            v.open_machine("studio".into(), cx);
+            assert_ne!(v.dev.page_watch, before);
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn leaving_devices_drops_a_late_pairing_reply(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::state::init_for_test);
+        let w = cx.add_window(|window, cx| SettingsView::new(super::super::Section::Devices, window, cx));
+        w.update(cx, |v, _, cx| {
+            v.devices_add(cx);
+            assert!(v.dev.asking);
+            v.devices_close();
+            assert!(!v.dev.asking);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        w.update(cx, |v, _, _| assert!(v.dev.add.is_none() && v.dev.add_err.is_none())).unwrap();
+    }
+
+    #[test]
+    fn a_failed_lookup_is_not_an_empty_device_list() {
+        let offer = PairOffer { expires: 10., ..Default::default() };
+        let mut add = Add { offer, qr: None, known: None, paired: None };
+        let list = [Device { id: "one".into(), paired: 8., ..Default::default() }];
+        assert!(add.joined(&list).is_none());
+        add.known = Some(Vec::new());
+        assert!(add.joined(&list).is_some());
+    }
+
+    #[test]
+    fn an_expired_offer_yields_to_normal_refreshes() {
+        let offer = PairOffer { expires: 10., ..Default::default() };
+        let add = Add { offer, qr: None, known: Some(Vec::new()), paired: None };
+        assert!(add.waiting(9.));
+        assert!(!add.waiting(10.));
+        let device = |paired| Device { id: "one".into(), paired, ..Default::default() };
+        assert!(add.joined(&[device(9.9)]).is_some());
+        assert!(add.joined(&[device(11.)]).is_none());
+    }
 
     #[test]
     fn a_matching_machine_name_alone_cannot_authorize_a_rename() {

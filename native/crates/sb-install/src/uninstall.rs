@@ -38,6 +38,7 @@ pub enum What {
     Data,
     /// switchboard-node: its program, what starts it at login, and its token for the server.
     Node,
+    Other,
 }
 
 impl What {
@@ -50,6 +51,7 @@ impl What {
             What::Registry => "Settings > Apps entry",
             What::Caches => "Cached files, logs and window positions",
             What::Data => "Settings and saved layout",
+            What::Other => "Other files",
             What::Node => "This computer's connection to the home computer",
         }
     }
@@ -82,7 +84,8 @@ pub fn plan(layout: &Layout, remove_data: bool, exists: impl Fn(&Path) -> bool) 
     for s in layout.shortcuts.iter().filter(|s| exists(s)) {
         p.remove.push(Item { what: What::Shortcuts, path: s.clone() });
     }
-    p.remove.extend(layout.entries.iter().filter(|i| i.what != What::LoginItem).cloned());
+    p.remove.extend(layout.entries.iter().filter(|i| !matches!(i.what, What::LoginItem | What::Other)).cloned());
+    p.keep.extend(layout.entries.iter().filter(|i| i.what == What::Other).cloned());
     let mut add = |what: What, path: &PathBuf, remove: bool| {
         if exists(path) {
             let item = Item { what, path: path.clone() };

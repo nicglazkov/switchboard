@@ -146,6 +146,14 @@ class FailoverTests(unittest.TestCase):
         self.assertTrue(r['enabled'])
         self.assertTrue(self.fo.summary()['enabled_machines']['laptop'])
 
+    def test_failed_checkpoint_index_keeps_only_original_payload(self):
+        from unittest.mock import patch
+        self.fo.checkpoint('laptop', SID1, explicit=True)
+        before = set(self.fo.ckpt_dir.glob('*.json'))
+        with patch.object(self.fo.mem, 'save', side_effect=OSError()), self.assertRaises(failover_mod.durable.Broken):
+            self.fo.checkpoint('laptop', SID1, explicit=True)
+        self.assertEqual(set(self.fo.ckpt_dir.glob('*.json')), before)
+
     def test_never_checkpoints_mid_step(self):
         # Busy status
         self.state['laptop']['sessions'][0]['status'] = 'busy'
@@ -282,6 +290,25 @@ class FailoverTests(unittest.TestCase):
         self.fo.after_poll()
         self.fo.after_poll()
         self.assertEqual(sum(r['verb'] == 'ws_snapshot' for _, r in self.calls), 2)
+
+    def test_automatic_copy_needs_a_fresh_offline_report_for_a_linked_machine(self):
+        self.machines['laptop']['target'] = 'node:laptop'
+        self.fo.post({'op': 'setting', 'machine': 'laptop', 'enabled': True}, origin='web')
+        self.fo.after_poll()
+        self.fo.mark_safe({'machine': 'laptop', 'sid': SID1, 'safe': True})
+        for status, report in ((None, {}), (False, {}), (False, {'laptop': 0})):
+            self.state['laptop']['online'] = status
+            self.app.fleet.node_offline = report
+            self.fo.away['laptop'] = self.app.clock() - failover_mod.ASLEEP_AFTER
+            self.fo.after_poll()
+            self.assertNotIn('laptop', self.fo.away)
+            self.assertFalse(any(req['verb'] == 'ws_apply' for _, req in self.calls))
+
+        self.app.fleet.node_offline = {'laptop': float('inf')}
+        self.fo.after_poll()
+        self.fo.away['laptop'] -= failover_mod.ASLEEP_AFTER
+        self.fo.after_poll()
+        self.assertEqual(sum(req['verb'] == 'start' for _, req in self.calls), 1)
 
     def test_auto_carry_on_requires_both_setting_and_safe_to_repeat(self):
         # Take checkpoint while online & idle

@@ -468,6 +468,20 @@ class UntoldTest(Home):
         with mock.patch.object(leftovers.shutil, 'which', return_value=None), mock.patch.object(leftovers, 'TMUX_PLACES', (str(exe.parent),)):
             self.assertEqual(leftovers.codex_chats(leftovers.Places('linux', self.home, {})), (1, ''))
 
+    def test_keep_concurrent_edits_and_unowned_temp(self):
+        self.put('.ssh/authorized_keys', text=MINE + LINE)
+        places = leftovers.Places('linux', self.home, {})
+        found = leftovers.authorized(places)
+        f = self.home / '.ssh' / 'authorized_keys'
+        tmp = f.with_name(f'authorized_keys.{os.getpid()}.tmp')
+        tmp.write_text('other')
+        self.assertFalse(leftovers.drop_authorized(places, found))
+        self.assertEqual(tmp.read_text(), 'other')
+        tmp.unlink()
+        f.write_text(MINE + LINE + '# new')
+        self.assertFalse(leftovers.drop_authorized(places, found))
+        self.assertTrue(f.read_text().endswith('# new'))
+
     def test_a_linked_or_unreadable_authorized_keys_is_named(self):
         self.laid_out()
         self.put('dotfiles/keys', text=MINE + LINE)

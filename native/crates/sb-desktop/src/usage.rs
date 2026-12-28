@@ -37,7 +37,9 @@ impl BoardView {
                 list = list.child(div().flex_none().h(px(1.)).my(px(4.)).ml(px(64.)).mr(px(8.)).bg(t.line));
             }
             let multiple = accts.iter().filter(|x| x.agent == a.agent).count() > 1;
-            let Some(source) = groups.iter().flat_map(|g| &g.members).find(|x| ac::usage_key(x) == a.id) else {
+            let Some(source) =
+                groups.iter().flat_map(|g| &g.members).find(|x| x.agent == a.agent && ac::usage_key(x) == a.id)
+            else {
                 continue;
             };
             list = list.child(self.usage_row(c, a, source, tagged && i == 0, multiple, i));
@@ -193,13 +195,8 @@ impl BoardView {
         let is_acp = a.agent.is_acp();
         let mut lines = div().flex_1().min_w_0().flex().flex_col().gap(px(4.)).text_size(px(12.)).text_color(t.ink2);
         let ref_now = c.app.snap.server_now.unwrap_or(now);
-        for f in c.app.snap.forecasts.iter().filter(|f| {
-            f.account == source.id
-                && (f.provider.is_empty() || f.provider == source.agent.key())
-                && (0.0..=600.).contains(&(ref_now - f.last))
-                && f.reset > ref_now
-        }) {
-            lines = lines.child(ui::wrap(forecast_line(f)));
+        for f in c.app.snap.forecasts.iter().filter(|f| f.applies(&source.id, source.agent.key(), false, ref_now)) {
+            lines = lines.child(ui::wrap(format!("{}, {}", source.agent.name(), forecast_line(f))));
         }
         let mut heading = div()
             .flex()

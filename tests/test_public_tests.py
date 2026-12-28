@@ -25,6 +25,19 @@ raise SystemExit(bool(bad))
 '''
 
 
+class PublicRunner(unittest.TestCase):
+    def test_only_an_uncaught_module_skip_counts(self):
+        import runpy
+        skip = runpy.run_path(str(ROOT / 'scripts/test-python.py'))['skipped_on_load']
+        trace = 'Traceback (most recent call last):\n  File "test.py", line 1\n'
+        self.assertTrue(skip(1, trace + 'unittest.case.SkipTest: private source absent\r\n'))
+        self.assertTrue(skip(1, trace + 'unittest.case.SkipTest\n'))
+        self.assertFalse(skip(1, trace + 'unittest.case.SkipTestError: failed\n'))
+        self.assertFalse(skip(1, trace + 'ImportError: missing dependency\n'))
+        self.assertFalse(skip(1, 'Ran 1 test\n' + trace + 'unittest.case.SkipTest\n'))
+        self.assertFalse(skip(124, trace + 'unittest.case.SkipTest\n'))
+
+
 @unittest.skipUnless(PATHS.exists(), 'this is the public copy')
 class PublicTests(unittest.TestCase):
     def test_every_test_file_loads_in_the_public_copy(self):
@@ -43,6 +56,7 @@ class PublicTests(unittest.TestCase):
                         if among(path, keep) and not among(path, drop):
                             (Path(tmp) / path).parent.mkdir(parents=True, exist_ok=True)
                             shutil.copy(src, Path(tmp) / path)
+            self.assertFalse((Path(tmp) / 'tests/test_ios_transfer_views.py').exists())
             shutil.copy(ROOT / 'branding.toml', tmp)
             env = dict(os.environ, PYTHONPATH=tmp, PYTHONDONTWRITEBYTECODE='1', HOME=tmp,
                        SWITCHBOARD_HUB_URL='http://127.0.0.1:1', SWITCHBOARD_NODE_CONTROL='127.0.0.1:1')

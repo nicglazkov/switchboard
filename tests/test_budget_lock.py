@@ -3,12 +3,13 @@
 Each read the file, changed its own part and wrote the whole file back, with nothing between the read and the write
 to make the other wait: two devices changing the budget, or a lift while the hard limit was being checked, lost one
 of the two."""
-import threading, time, unittest
+import threading, unittest
+from tests.helpers import ObservedLock
 from tests.test_budget import Base, NOW, at
 
 
 class Slow:
-    """Makes the first reader wait, with what it read in its hand, until a second one has had time to come and go."""
+    """Makes the first reader wait, with what it read in its hand, until the second writer tries to enter."""
 
     def __init__(self, read):
         self.read, self.first, self.held, self.lock = read, True, threading.Event(), threading.Lock()
@@ -19,13 +20,17 @@ class Slow:
             first, self.first = self.first, False
         if first:
             self.held.set()
-            time.sleep(0.3)
+            self.writer.wait_for_contention()
         return d
 
 
 class BudgetLockTest(Base):
     def both(self, a, b, slow):
         errs = []
+        lock = self.b.lock
+
+        slow.writer = self.b.lock = ObservedLock(lock)
+        self.addCleanup(setattr, self.b, 'lock', lock)
 
         def run(fn):
             try:
@@ -39,6 +44,7 @@ class BudgetLockTest(Base):
         tb.start()
         ta.join(10)
         tb.join(10)
+        self.assertFalse(ta.is_alive() or tb.is_alive())
         self.assertEqual(errs, [])
 
     def test_two_devices_changing_the_budget_both_keep_their_change(self):

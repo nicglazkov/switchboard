@@ -159,6 +159,27 @@ class Base(unittest.TestCase):
 
 
 class StartTest(Base):
+    def test_failed_reservation_prevents_subchat_start(self):
+        dispatch = self.make().feat.dispatch
+        with mock.patch.object(dispatch.mem, 'save', side_effect=OSError()):
+            self.no(503, self.start)
+        self.assertFalse(dispatch.d)
+        self.assertFalse(self.starts())
+
+    def test_distinct_computers_keep_separate_launches(self):
+        self.make()
+        subs = self.app.feat.subs
+        subs.lost = {m: dict(machine=m, out=1, over=2) for m in ('desk', 'tower')}
+        with mock.patch.object(subchats, 'LOST_KEEP', 1):
+            subs._save_lost()
+        self.assertEqual(set(subs.lost), {'desk', 'tower'})
+
+    def test_lost_job_requires_a_definite_answer(self):
+        self.make()
+        subs = self.app.feat.subs
+        with mock.patch.object(self.app, '_call', side_effect=server.HttpError(502, 'link: unknown job')):
+            self.assertEqual(subs._ask_one(dict(machine='desk', job='job', out=1), 2), {})
+
     def test_a_chat_starts_one_and_both_rows_say_so(self):
         self.make()
         r = self.start(name='Second look')
@@ -1515,6 +1536,31 @@ class TellTest(Base):
         same = {'flags': {'approval': 'on-request', 'sandbox': 'workspace-write'}, 'now': {'approval': 'on-request', 'sandbox': 'workspace-write'}}
         self.assertEqual(self.wider(ws, ws, 'codex', same)[1]['state'], 'working')
 
+    def test_only_a_person_answers_a_held_request(self):
+        self.wider({}, {'launch': {'flags': [['--permission-mode', 'plan']]}, 'now': {'perm': 'plan'}}, 'codex',
+                   {'flags': {'approval': 'never', 'sandbox': 'danger-full-access'}})
+        qid = self.asks()[0]['id']
+        body = dict(machine='desk', sid=FROM, id=qid, choice='answer', answers=[dict(pick=[0])])
+        self.no(403, self.app.post, '/api/answer', body)
+        self.no(403, self.app.post, '/api/answer', dict(body, by='chat'), APP)
+        self.assertEqual(self.asks()[0]['id'], qid)
+
+    def test_first_saved_answer_stands(self):
+        self.wider({}, {'launch': {'flags': [['--permission-mode', 'plan']]}, 'now': {'perm': 'plan'}}, 'codex',
+                   {'flags': {'approval': 'never', 'sandbox': 'danger-full-access'}})
+        subs = self.app.feat.subs
+        qid = self.asks()[0]['id']
+        body = dict(machine='desk', sid=FROM, id=qid, choice='answer')
+        theirs = subs._theirs
+        def decline(*args):
+            with mock.patch.object(subs, '_theirs', theirs):
+                subs.answer(dict(body, answers=[dict(pick=[1])]))
+            return theirs(*args)
+        with mock.patch.object(subs, '_theirs', side_effect=decline):
+            self.assertTrue(subs.answer(dict(body, answers=[dict(pick=[0])]))['already'])
+        self.assertFalse(subs.said[qid]['yes'])
+        self.assertFalse(self.sent())
+
     def test_a_yes_counts_for_what_the_card_said(self):
         did, _ = self.wider({}, {'launch': {'flags': [['--permission-mode', 'plan']]}, 'now': {'perm': 'plan'}}, 'codex',
                             {'flags': {'approval': 'never', 'sandbox': 'danger-full-access'}})
@@ -2489,11 +2535,13 @@ class HelperTest(unittest.TestCase):
             self.assertEqual(len(r()['rules']), 2)
 
     def test_inside_is_what_the_folder_really_is(self):
+        from tests.helpers import fixture_symlink
         with tempfile.TemporaryDirectory() as d:
             top = Path(d).resolve()
             (top / 'repo/docs').mkdir(parents=True)
             (top / 'other').mkdir()
-            os.symlink(top / 'other', top / 'repo/link')
+            with self.subTest(link='outside repo'):
+                fixture_symlink(top / 'other', top / 'repo/link', target_is_directory=True)
             with mock.patch.dict(os.environ, {'SB_ROOT': str(top), 'SB_USER_HOME': str(top), 'SB_CLAUDE_DIR': str(top / '.claude')}), \
                     mock.patch.object(self.sb, 'managed_places', lambda: []):
                 inside = lambda f: self.sb.chat_rules({'agent': 'claude', 'cwd': str(top / 'repo'), 'look': f})['inside']

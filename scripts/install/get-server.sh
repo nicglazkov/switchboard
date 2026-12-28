@@ -77,6 +77,7 @@ main() {
     say "Server kit from $kit"
   else
     case "$kit" in http://*|https://*) ;; *) die "--kit is neither a file here nor an http(s) address: $kit" ;; esac
+    printf 'Downloading the server kit...\n'
     fetch "$kit" "$file" || die "could not download the server kit from $kit"
     [ -n "$sum" ] || { fetch "$kit.sha256" "$tmp/kit.sha256" 2>/dev/null && listed=1 && sum=$(cut -d ' ' -f 1 <"$tmp/kit.sha256"); } || true
     say "Downloaded the server kit ($(($(wc -c <"$file") / 1024)) KB) from ${kit%/*}"

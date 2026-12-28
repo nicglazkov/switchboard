@@ -106,6 +106,12 @@ class EasyBuildTest(unittest.TestCase):
             self.assertIn(f'SB_MAC_EASY={"0" if text else "1"} ', self.send('mac-shots.sh', text))
         self.assertIn('SB_MAC_EASY=0', self.send('build-dmg.sh', 'SB_MAC_EASY=0\n'))
 
+    def test_failed_dmg_python_fetch_removes_staging(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            calls = self.send('build-dmg.sh', '', SB_KIT_PYTHON='1', TMPDIR=scratch)
+            self.assertIn('fetch failed', calls)
+            self.assertEqual(list(Path(scratch).iterdir()), [])
+
     def send(self, script, hosts, **env):
         """What the script asks the build Mac to run, with ssh, scp and rsync stood in for."""
         with tempfile.TemporaryDirectory() as d:
@@ -114,6 +120,10 @@ class EasyBuildTest(unittest.TestCase):
             for name in ('ssh', 'scp', 'rsync'):
                 (bin / name).write_text('#!/bin/sh\necho "$*" >> "$D/said"\n')
                 (bin / name).chmod(0o755)
+            if env.get('SB_KIT_PYTHON') == '1':
+                fetch = Path(d) / 'scripts/install/fetch-python.sh'
+                fetch.parent.mkdir(parents=True)
+                fetch.write_text('touch "$1/partial"\necho "fetch failed" >> "$D/said"\nexit 1\n')
             shutil.copytree(SCRIPTS, Path(d) / 'native/scripts')
             shutil.copy(ROOT / 'native/Cargo.toml', Path(d) / 'native')
             (Path(d) / 'hosts.env').write_text('SB_MAC_BUILD_HOST=you@192.0.2.11\n' + hosts)

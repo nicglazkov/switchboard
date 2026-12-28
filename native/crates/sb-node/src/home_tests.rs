@@ -20,6 +20,7 @@ fn digest(bytes: &[u8]) -> String {
 #[derive(Default)]
 struct FakeMover {
     held: AtomicBool,
+    status_fails: bool,
 }
 
 fn damaged() -> Refusal {
@@ -94,6 +95,9 @@ impl StateMover for FakeMover {
 
     fn status<'a>(&'a self, f: &'a Folders) -> Fut<'a, Result<Staged, Refusal>> {
         Box::pin(async move {
+            if self.status_fails {
+                return Err(damaged());
+            }
             Ok(Staged {
                 staged: std::fs::read_to_string(f.state.join(".home-staging/note")).ok(),
                 held: self.held.load(Ordering::SeqCst),
@@ -2568,4 +2572,63 @@ async fn a_stalled_move_releases_the_archive_and_lock() {
     assert!(error.text.contains("stalled"));
     assert!(!t.td.join("home-incoming/state.tar").exists());
     assert!(t.tower.kit.one.try_lock().is_ok());
+}
+
+#[tokio::test]
+async fn a_failed_status_check_does_not_report_an_idle_destination() {
+    let dir = scratch("status");
+    let folders = Folders { config: dir.clone(), state: dir.clone() };
+    let mover = FakeMover { status_fails: true, ..FakeMover::default() };
+    let kit = Kit::with(folders, Arc::new(mover), Arc::new(FakeParts::default()));
+    let shared = computer(&dir, free_port().await, free_port().await).await.with_kit(kit);
+    let taker = home::Taker { shared: Arc::downgrade(&shared), home: DeviceKey::generate().id() };
+    assert_eq!(own::Moves::status(&taker).await.unwrap_err().1, "damaged");
+    shared.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_unreadable_arrival_record_or_key_keeps_the_takeover_pending() {
+    let dir = scratch("arrival");
+    let (shared, _) = able(&dir, free_port().await, free_port().await, free_port().await).await;
+    let path = dir.join("home-arrive.json");
+    std::fs::write(&path, b"{").unwrap();
+    assert_eq!(shared.settle_locked().await.unwrap_err().kind, "damaged");
+    assert!(shared.kit.arriving());
+
+    let record = json!({"v": 1, "state": "committing", "home": DeviceKey::generate().id(), "epoch": 2});
+    for (field, value) in [("state", json!("unknown")), ("v", json!(2))] {
+        let mut newer = record.clone();
+        newer[field] = value;
+        std::fs::write(&path, newer.to_string()).unwrap();
+        assert_eq!(shared.settle_locked().await.unwrap_err().kind, "damaged");
+        assert!(shared.kit.arriving());
+    }
+    std::fs::write(&path, record.to_string()).unwrap();
+    let key = dir.join("device.key.home");
+    let other = DeviceKey::generate();
+    std::fs::write(&key, other.secret_bytes()).unwrap();
+    assert_eq!(shared.settle_locked().await.unwrap_err().kind, "damaged");
+    assert_eq!(std::fs::read(&key).unwrap().as_slice(), other.secret_bytes().as_slice());
+    assert!(shared.kit.arriving());
+    std::fs::write(&key, b"short").unwrap();
+    assert_eq!(shared.settle_locked().await.unwrap_err().kind, "unreadable");
+    assert!(shared.kit.arriving());
+    std::fs::remove_file(key).unwrap();
+    assert!(!shared.settle_locked().await.unwrap());
+    assert!(!shared.kit.arriving());
+    shared.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_damaged_backup_key_is_not_replaced_with_a_new_code() {
+    let t = three().await;
+    let path = t.hd.join("backup.key");
+    let damaged = json!({"v": 1, "salt": "short", "key": "short"}).to_string();
+    std::fs::write(&path, &damaged).unwrap();
+    assert_eq!(t.home.home_backup(None).await.unwrap_err().kind, "unreadable");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), damaged);
+    assert_eq!(t.home.home_status()["backup"]["code_waits"], false);
+    for k in [&t.home, &t.tower, &t.laptop] {
+        k.shutdown().await;
+    }
 }

@@ -304,7 +304,7 @@ class ProjectPrepTests(unittest.TestCase):
         )
         # Safe project-local python command that touches a file inside the project folder
         (d / '.devcontainer' / 'devcontainer.json').write_text(
-            '{"postCreateCommand": ["python3", "prep_helper.py"]}\n',
+            json.dumps({'postCreateCommand': [sys.executable, 'prep_helper.py']}),
             encoding='utf-8',
         )
 
@@ -361,7 +361,7 @@ class ProjectPrepTests(unittest.TestCase):
         d = self._proj('srv-proj')
         (d / '.devcontainer').mkdir()
         (d / '.devcontainer' / 'devcontainer.json').write_text(
-            '{"postCreateCommand": ["python3", "-c", "open(\'done.flag\', \'w\').write(\'1\')"]}\n',
+            json.dumps({'postCreateCommand': [sys.executable, '-c', "open('done.flag', 'w').write('1')"]}),
             encoding='utf-8',
         )
         machines = {

@@ -635,6 +635,12 @@ fn post_failed(e: &ureq::Error) -> CoreError {
     failed(e)
 }
 
+// Once response headers arrived, even a network error while reading the body is too late to retry.
+fn reply_failed(e: &ureq::Error) -> CoreError {
+    MAYBE_SENT.with(|m| m.set(true));
+    failed(e)
+}
+
 fn agent(timeout: Duration, user_agent: &str) -> ureq::Agent {
     let cfg = ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
@@ -806,7 +812,7 @@ impl Client {
         }
         let mut r = r.send_json(body).map_err(|e| post_failed(&e))?;
         let status = r.status().as_u16();
-        let out = r.body_mut().read_to_vec().map_err(|e| post_failed(&e))?;
+        let out = r.body_mut().read_to_vec().map_err(|e| reply_failed(&e))?;
         Ok((status, out))
     }
 
@@ -939,8 +945,7 @@ impl Client {
         };
         self.with_base(|base| {
             let raw = self.post_json(base, "/api/action", &body)?;
-            let r: ApiKeep = serde_json::from_slice(&raw).unwrap_or_default();
-            Ok(r.keep.unwrap_or(on))
+            saved_flag(&raw, |r| r.keep)
         })
     }
 
@@ -977,8 +982,7 @@ impl Client {
         };
         self.with_base(|base| {
             let raw = self.post_json(base, "/api/action", &body)?;
-            let r: ApiKeep = serde_json::from_slice(&raw).unwrap_or_default();
-            Ok(r.star.unwrap_or(on.unwrap_or(true)))
+            saved_flag(&raw, |r| r.star)
         })
     }
 
@@ -1196,7 +1200,7 @@ impl Client {
                 .send(ureq::SendBody::from_reader(&mut reader))
                 .map_err(|e| post_failed(&e))?;
             let status = r.status().as_u16();
-            let out = r.body_mut().read_to_vec().map_err(|e| post_failed(&e))?;
+            let out = r.body_mut().read_to_vec().map_err(|e| reply_failed(&e))?;
             check(status, &out)?;
             let u: crate::api::ApiUpload =
                 serde_json::from_slice(&out).map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))?;
@@ -1629,6 +1633,20 @@ impl Client {
         self.post_json(base, "/api/keys/devices", &body).map(|_| ())
     }
 
+    pub fn setup_devices_at(&self, base: &str) -> Result<Vec<crate::keys::Device>, CoreError> {
+        let raw = self.get_bytes(base, "/api/keys/devices")?;
+        let v: serde_json::Value =
+            serde_json::from_slice(&raw).map_err(|_| CoreError::Bad("Check paired devices again.".into()))?;
+        crate::keys::read_devices(&v)
+            .filter(|rows| v["devices"].as_array().is_some_and(|a| a.len() == rows.len()))
+            .ok_or_else(|| CoreError::Bad("Check paired devices again.".into()))
+    }
+
+    pub fn remove_device_at(&self, base: &str, id: &str) -> Result<(), CoreError> {
+        let body = serde_json::json!({"remove": id});
+        self.post_json(base, "/api/keys/devices", &body).map(|_| ())
+    }
+
     pub fn keys_remove_device(&self, id: &str) -> Result<(), CoreError> {
         let body = serde_json::json!({ "remove": id });
         self.with_base(|base| self.post_json(base, "/api/keys/devices", &body).map(|_| ()))
@@ -1838,7 +1856,7 @@ impl Client {
     }
 
     /// A POST that may take minutes (the library packs a tool on one machine or pushes it to others before it
-    /// answers), on the long-lived agent. Only for requests that are safe to send twice.
+    /// answers), on the long-lived agent.
     fn post_long(&self, base: &str, path: &str, body: &serde_json::Value) -> Result<Vec<u8>, CoreError> {
         let mut r = self
             .stream_agent
@@ -1846,9 +1864,9 @@ impl Client {
             .header("X-Switchboard", "1")
             .header("Content-Type", "application/json")
             .send_json(body)
-            .map_err(|e| failed(&e))?;
+            .map_err(|e| post_failed(&e))?;
         let status = r.status().as_u16();
-        let out = r.body_mut().read_to_vec().map_err(|e| failed(&e))?;
+        let out = r.body_mut().read_to_vec().map_err(|e| reply_failed(&e))?;
         check(status, &out)?;
         Ok(out)
     }
@@ -2512,6 +2530,14 @@ fn switch_receipt(raw: &[u8]) -> Result<ApiPostReply, CoreError> {
     Ok(reply)
 }
 
+fn saved_flag(raw: &[u8], value: impl FnOnce(ApiKeep) -> Option<bool>) -> Result<bool, CoreError> {
+    serde_json::from_slice::<ApiKeep>(raw)
+        .ok()
+        .filter(|r| r.ok != Some(false))
+        .and_then(value)
+        .ok_or_else(|| CoreError::Bad("Save unconfirmed. Check the chat before trying again.".into()))
+}
+
 fn action_note(raw: &[u8]) -> Option<String> {
     let v: serde_json::Value = serde_json::from_slice(raw).ok()?;
     v["note"].as_str().map(str::trim).filter(|n| !n.is_empty()).map(str::to_string)
@@ -2523,16 +2549,33 @@ fn parse_reply(raw: &[u8]) -> Result<ApiPostReply, CoreError> {
 
 /// Turns a non-2xx status or `{ok: false}` into the server's own message.
 fn check(status: u16, body: &[u8]) -> Result<(), CoreError> {
-    if let Some(e) = busy_of(body).or_else(|| trust_of(body)).or_else(|| other_chat_of(body)) {
+    // Most replies are successful. Skip their payload instead of building the whole board for each check.
+    #[derive(serde::Deserialize)]
+    struct Status {
+        ok: Option<bool>,
+        #[serde(default, deserialize_with = "crate::api::lenient_opt")]
+        need: Option<String>,
+        #[serde(default, deserialize_with = "crate::api::lenient_opt")]
+        error: Option<String>,
+    }
+    let reply = serde_json::from_slice::<Status>(body).ok();
+    let question = match reply.as_ref().and_then(|r| r.need.as_deref()) {
+        Some("busy") => busy_of(body),
+        Some("trust") => trust_of(body),
+        Some("other_chat") => other_chat_of(body),
+        _ => None,
+    };
+    if let Some(e) = question {
         return Err(e);
     }
-    let reply: Option<ApiPostReply> = serde_json::from_slice(body).ok();
-    let failed = !(200..300).contains(&status) || reply.as_ref().and_then(|r| r.ok) == Some(false);
-    if failed {
+    if !(200..300).contains(&status) || reply.as_ref().and_then(|r| r.ok) == Some(false) {
         let message = reply.and_then(|r| r.error).unwrap_or_else(|| {
             format!("The request failed with status {status}. Check your connection and try again.")
         });
         return Err(CoreError::Server { status, message });
+    }
+    if reply.is_none() {
+        return Err(CoreError::Bad("Could not read the reply. Check what changed before trying again.".into()));
     }
     Ok(())
 }
@@ -2658,6 +2701,23 @@ fn pref_val_eq(got: &serde_json::Value, want: &serde_json::Value) -> bool {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn a_saved_flag_requires_the_returned_value() {
+        assert!(saved_flag(br#"{"ok":true}"#, |r| r.keep).is_err());
+        assert!(saved_flag(br#"{"keep":true}"#, |r| r.star).is_err());
+        assert_eq!(saved_flag(br#"{"star":false}"#, |r| r.star), Ok(false));
+    }
+
+    #[test]
+    fn an_unreadable_reply_or_an_unrelated_job_object_cannot_hide_a_failure() {
+        assert!(matches!(check(200, b"broken"), Err(CoreError::Bad(_))));
+        assert_eq!(
+            check(200, br#"{"ok":false,"job":{},"error":"Save failed."}"#),
+            Err(CoreError::Server { status: 200, message: "Save failed.".into() })
+        );
+        assert!(check(200, br#"{"machines":[],"job":{}}"#).is_ok());
+    }
 
     #[test]
     fn successful_rename_keeps_the_helper_update_note() {
@@ -2985,6 +3045,26 @@ mod tests {
         assert_eq!(n.load(Ordering::SeqCst), 1, "one new chat, not two");
         assert_eq!(client.summary().err(), Some(CoreError::Unreachable));
         assert_eq!(n.load(Ordering::SeqCst), 3, "a GET is still asked again");
+    }
+
+    #[test]
+    fn a_lost_library_reply_does_not_repeat_the_change() {
+        let (base, n) = hangs_up();
+        let body = serde_json::json!({"tool": "example", "version": 2});
+        assert_eq!(client_at(&base).library_post("rollback", &body), Err(CoreError::Unreachable));
+        assert_eq!(n.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_network_error_reading_a_post_reply_is_too_late_to_retry() {
+        let client = client_at("unused");
+        let calls = AtomicUsize::new(0);
+        let result = client.with_base::<()>(|_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(reply_failed(&ureq::Error::Io(std::io::ErrorKind::NetworkUnreachable.into())))
+        });
+        assert_eq!(result, Err(CoreError::Unreachable));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

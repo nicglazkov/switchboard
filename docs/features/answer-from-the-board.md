@@ -11,8 +11,14 @@ description: Answer a waiting Claude Code chat from its card on the Switchboard 
 
 This page shows how to reply to a Claude Code chat that is waiting for you, without going to the computer it
 runs on. The board is the app's main view of every chat. A waiting chat's card sits in the **Needs you** column
-and shows what Claude asked, as a choice, a short form, a checklist or a box to type in. Switchboard types your
-answer into the chat's own terminal for you.
+and shows what Claude asked, as a choice, a short form, a checklist or a box to type in. If the chat shows a request
+with buttons, answer it there. On desktop, choose the chat's computer in **Settings > Computers** and
+turn on **Answer Claude Code questions** under **Agents** to get these requests. This needs Claude Code
+2.1.358 or later. Anyone with access to your Switchboard can answer.
+
+You can also answer a request in the chat on iPhone or Android. Check which chats your answer covers
+before you send it. For an ordinary reply from a desktop board card, Switchboard types your answer
+into the chat's terminal. The steps below show that route.
 
 ## How it works
 
@@ -116,7 +122,8 @@ what was typed. The chat then moves from **Needs you** to **Working**.
 ### Answer a permission question
 
 When Claude Code pauses to ask permission for a tool, the chat moves to **Needs you** like any waiting chat.
-The permission question is Claude Code's own menu, not a message, so answer it in the chat's terminal:
+If the chat shows the permission request, check the action and choose an answer there.
+If it only shows a waiting message, use the terminal.
 
 1. Double-click the card to open the chat's terminal.
 2. Choose an option in Claude Code's prompt.
@@ -173,7 +180,7 @@ See [Settings](../settings.md).
 
 ## Limitations
 
-- Switchboard sends an answer by opening the chat's terminal and typing into it. If the terminal can't open,
+- For an ordinary reply from a board card, Switchboard sends the answer by opening the chat's terminal and typing into it. If the terminal can't open,
   nothing is sent.
 - On a card, the summary takes two lines and an option's label takes one. The details show all of it.
 - A choice shows up to 4 options and 6 assumptions, a form up to 5 questions with up to 5 choices each, and a

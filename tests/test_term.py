@@ -1,6 +1,7 @@
-import base64, hashlib, hmac, json, os, stat, sys, threading, time, unittest, urllib.request, urllib.error
+import base64, hashlib, hmac, json, os, stat, sys, threading, unittest, urllib.request, urllib.error
 from pathlib import Path
 from tempfile import mkdtemp
+from tests.helpers import ObservedLock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
 import fleet, server, term  # noqa: E402
 
@@ -52,6 +53,38 @@ class TicketTest(unittest.TestCase):
 
     def ticket(self, body, host='10.0.0.5:8130'):
         return self.terms.ticket(body, host, server.SID_RE)
+
+    def test_key_failure_never_publishes_partial_bytes_or_leaves_temps(self):
+        from unittest.mock import patch
+        key = self.dir / 'term.key'
+        for problem in (patch.object(os, 'write', return_value=1), patch.object(os, 'fsync', side_effect=OSError)):
+            with problem, self.assertRaises(OSError):
+                term.load_or_create_key(key)
+            self.assertFalse(key.exists())
+            self.assertEqual(list(self.dir.glob('.term.key.*.tmp')), [])
+
+    def test_concurrent_repair_uses_the_finished_key(self):
+        from unittest.mock import patch
+        key = self.dir / 'term.key'
+        key.write_bytes(b'')
+        other = b'x' * term.KEY_LEN
+
+        def repaired(path):
+            path.write_bytes(other)
+            return None
+
+        with patch.object(term.durable, 'aside', side_effect=repaired), patch.object(os, 'link') as link:
+            self.assertEqual(term.load_or_create_key(key), other)
+            link.assert_not_called()
+
+    def test_locked_bad_key_does_not_retry_creation(self):
+        from unittest.mock import patch
+        key = self.dir / 'term.key'
+        key.write_bytes(b'')
+        with patch.object(term.durable, 'aside', return_value=None), patch.object(os, 'link') as link:
+            with self.assertRaises(OSError):
+                term.load_or_create_key(key)
+            link.assert_not_called()
 
     def test_a_running_background_chat_gets_a_ticket(self):
         r = self.ticket({'machine': 'desk', 'sid': SID['a']})
@@ -159,20 +192,28 @@ class TicketTest(unittest.TestCase):
 
     def test_looks_at_the_same_moment_are_shared(self):
         call, asks, go = self.t.__call__, [], threading.Event()
+        entered = threading.Event()
 
         def held(target, req, timeout):
             asks.append(target)
-            go.wait(10)
+            entered.set()
+            go.wait(30)
             return call(target, req, timeout)
         self.fleet.transport = held
+        lock = self.fleet._looks['desk'] = ObservedLock(threading.Lock())
         ts = [threading.Thread(target=self.fleet.look, args=('desk',)) for _ in range(6)]
         ts[0].start()
-        while not asks:
-            time.sleep(0.01)
-        [t.start() for t in ts[1:]]
-        time.sleep(0.3)  # (they wait for the one on its way)
-        go.set()
-        [t.join(10) for t in ts]
+        try:
+            self.assertTrue(entered.wait(10))
+            for t in ts[1:]:
+                t.start()
+            lock.wait_for_contention(5)  # all five have recorded their arrival time
+        finally:
+            go.set()
+            for t in ts:
+                if t.ident is not None:
+                    t.join(10)
+        self.assertFalse(any(t.is_alive() for t in ts))
         self.assertEqual(asks, ['me@x'] * 2, 'the one on its way, and one for all who came after it began')
         self.fleet.look('desk')
         self.assertEqual(len(asks), 3, 'a later one asks again')

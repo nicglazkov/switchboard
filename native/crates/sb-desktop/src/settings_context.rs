@@ -43,8 +43,8 @@ fn saved(p: &ApiPrefs) -> Option<Choice> {
     }
 }
 
-/// Shows the choice here at once and sends it after a moment; a newer choice replaces one still waiting.
-fn save(app: &mut AppState, choice: Choice, cx: &mut Context<AppState>) {
+/// The slider holds the preview itself. Keep shared preferences at the last confirmed value.
+fn remember(app: &mut AppState, choice: Choice) {
     if let Some(p) = app.prefs.as_mut() {
         p.set_option(SWITCH, choice != Choice::Default);
         if let Some(c) = p.compact.as_mut() {
@@ -54,25 +54,41 @@ fn save(app: &mut AppState, choice: Choice, cx: &mut Context<AppState>) {
             }
         }
     }
+}
+
+/// Keep a delayed save with the home where the choice was made.
+fn save(app: &mut AppState, choice: Choice, cx: &mut Context<AppState>) {
+    let home = app.page_core.clone();
+    let epoch = app.prefs_epoch;
     let mine = NEWEST.fetch_add(1, Ordering::SeqCst) + 1;
     WAITING.fetch_add(1, Ordering::SeqCst);
     let body = choice.body();
     cx.spawn(async move |this, cx| {
         cx.background_executor().timer(SEND_AFTER).await;
         let sent = this.update(cx, |s, cx| {
+            if epoch != s.prefs_epoch {
+                WAITING.fetch_sub(1, Ordering::SeqCst);
+                cx.notify();
+                return;
+            }
             s.call(
                 cx,
-                move |core| {
+                move |_| {
                     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
                     if NEWEST.load(Ordering::SeqCst) != mine {
                         return Ok(false); // a newer choice is on its way: this one is never sent
                     }
-                    core.set_prefs(&body).map(|_| true)
+                    home.set_prefs(&body).map(|_| true)
                 },
-                |st, res, cx| {
+                move |st, res, cx| {
                     WAITING.fetch_sub(1, Ordering::SeqCst);
+                    if epoch != st.prefs_epoch {
+                        cx.notify();
+                        return;
+                    }
                     match res {
                         Ok(true) => {
+                            remember(st, choice);
                             st.toast("Saved", None, false, cx);
                             st.load_prefs(|_, _| {}, cx);
                             st.refresh_in(Duration::from_millis(200), cx);
@@ -396,4 +412,27 @@ impl Render for ContextPage {
             follows,
         ))
     }
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn a_failed_save_and_reload_leave_the_last_confirmed_context(cx: &mut gpui::TestAppContext) {
+    let app = cx.update(crate::state::init_for_test);
+    app.update(cx, |s, cx| {
+        s.chat_routes(vec!["http://127.0.0.1:1".into()]);
+        s.prefs = Some(ApiPrefs {
+            compact: Some(sb_core::api::ApiCompactAt { on: true, at: 300_000, ..Default::default() }),
+            ..Default::default()
+        });
+        save(s, Choice::At(500_000), cx);
+        assert_eq!(s.prefs.as_ref().and_then(saved), Some(Choice::At(300_000)));
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(SEND_AFTER + Duration::from_secs(1));
+    cx.run_until_parked();
+    app.update(cx, |s, _| {
+        assert_eq!(s.prefs.as_ref().and_then(saved), Some(Choice::At(300_000)));
+        remember(s, Choice::At(500_000));
+        assert_eq!(s.prefs.as_ref().and_then(saved), Some(Choice::At(500_000)));
+    });
 }

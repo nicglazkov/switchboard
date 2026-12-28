@@ -25,6 +25,13 @@ def run(name, limit):
     return name, code, out.decode('utf-8', 'replace'), time.monotonic() - began
 
 
+def skipped_on_load(code, out):
+    """A module can raise SkipTest before unittest creates a result."""
+    return (code == 1 and not re.search(r'^Ran \d+ test', out, re.M)
+            and 'Traceback (most recent call last):' in out
+            and re.search(r'\nunittest\.case\.SkipTest(?:: [^\n]*)?\s*\Z', out) is not None)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('-j', type=int, default=min(4, os.cpu_count() or 1), help='files at a time')
@@ -43,10 +50,9 @@ def main():
             ran += int(m[1]) if m else 0
             m = re.search(r'skipped=(\d+)', out)
             skipped += int(m[1]) if m else 0
-            # 5: everything in it is skipped here. A file can also skip itself while it loads.
-            itself = code == 1 and not re.search(r'^Ran \d+ test', out, re.M) and re.search(r'\nunittest\.case\.SkipTest(?:: [^\n]*)?\s*\Z', out)
-            skipped += bool(itself)
-            if code and not itself and not (code == 5 and 'Ran 0 tests' in out):
+            if skipped_on_load(code, out):
+                skipped += 1
+            elif code and not (code == 5 and 'Ran 0 tests' in out):
                 bad.append(name)
                 print(f'=== {name} failed ({code})\n{out[-6000:]}', flush=True)
     print('slowest: ' + ', '.join(f'{n} {s:.0f} s' for s, n in sorted(took, reverse=True)[:5]))

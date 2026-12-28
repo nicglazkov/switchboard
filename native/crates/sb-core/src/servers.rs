@@ -69,6 +69,21 @@ impl Saved {
         self.servers.iter().position(|u| key(u) == k)
     }
 
+    /// Offer a replacement only for one unambiguous address that the person can review.
+    pub fn port_change(&self, typed: &str) -> Option<(String, String)> {
+        let next = normalize_base(typed)?;
+        if self.find(&next).is_some() {
+            return None;
+        }
+        let host = next.rsplit_once(':')?.0;
+        let mut matches = self
+            .servers
+            .iter()
+            .filter(|url| key(url).rsplit_once(':').is_some_and(|(name, _)| host.eq_ignore_ascii_case(name)));
+        let old = matches.next()?.clone();
+        matches.next().is_none().then_some((old, next))
+    }
+
     pub fn note(&self, url: &str) -> Option<&Note> {
         self.server_notes.get(self.servers.get(self.find(url)?)?)
     }
@@ -236,7 +251,7 @@ impl Saved {
     /// answered last (`last`, from the snapshot cache, at `at`) and the addresses that answer carried, so the app
     /// connects at once, at home or away. Does nothing when a list is already saved.
     pub fn migrate(&mut self, last: Option<&str>, at: f64, listed: &[ApiAddress], now: f64) -> bool {
-        if !self.servers.is_empty() {
+        if !self.servers.is_empty() || !self.server_hidden.is_empty() {
             return false;
         }
         if let Some(url) = last.and_then(normalize_base) {
@@ -249,7 +264,7 @@ impl Saved {
 
     /// `migrate` from the snapshot cache in `dir` (the file every build since the first one writes).
     pub fn migrate_from_cache(&mut self, dir: &std::path::Path, now: f64) -> bool {
-        if !self.servers.is_empty() {
+        if !self.servers.is_empty() || !self.server_hidden.is_empty() {
             return false;
         }
         let Some((last, at, listed)) = crate::cache::last_seen(dir) else { return false };
@@ -322,6 +337,18 @@ mod tests {
             s.add_typed(u);
         }
         s
+    }
+
+    #[test]
+    fn port_change_only_offers_one_matching_address() {
+        let old = "http://studio.local:8130";
+        let next = "http://studio.local:8140";
+        let saved = typed(&[old, "http://other.local:8130"]);
+        assert_eq!(saved.port_change("studio.local:8140"), Some((old.into(), next.into())));
+        assert_eq!(saved.port_change("studio.local"), None);
+        assert_eq!(saved.port_change("different.local:8140"), None);
+        assert_eq!(typed(&[old, next]).port_change("studio.local:8150"), None);
+        assert_eq!(saved.servers[0], old);
     }
 
     #[test]
@@ -484,6 +511,15 @@ mod tests {
         assert_eq!(s.servers[0], "http://100.64.0.10:8130");
         assert!(!s.is_learned("http://100.64.0.10:8130"));
         assert_eq!(s.servers.len(), 4);
+    }
+
+    #[test]
+    fn removing_the_last_server_does_not_trigger_upgrade_migration() {
+        let url = "http://192.0.2.10:8130";
+        let mut s = typed(&[url]);
+        assert!(s.remove(url));
+        assert!(!s.migrate(Some(url), 500.0, &home(), 1000.0));
+        assert!(s.servers.is_empty());
     }
 
     #[test]

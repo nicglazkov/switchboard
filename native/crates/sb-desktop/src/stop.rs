@@ -86,6 +86,8 @@ impl BoardView {
                 let frac0 = (1. - gone / ARM_SECS).clamp(0., 1.) as f32;
                 div()
                     .id(el)
+                    .role(gpui::Role::Button)
+                    .aria_label("Confirm stop")
                     .flex_none()
                     .relative()
                     .h(px(28.))

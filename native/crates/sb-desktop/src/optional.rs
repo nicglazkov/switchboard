@@ -123,7 +123,7 @@ impl AppState {
         self.optional.busy = true;
         self.call(
             cx,
-            move |_| save(&core).and_then(|_| core.options()),
+            move |_| save(&core).map(|_| core.options()),
             move |st, res, cx| {
                 if !Arc::ptr_eq(&st.optional.card, &shown) {
                     return;
@@ -131,9 +131,18 @@ impl AppState {
                 st.optional.busy = false;
                 match res {
                     Ok(got) => {
-                        st.optional.rows = rows(&got, &st.optional.rows);
                         st.optional.card = Arc::new(());
-                        st.optional.got = Some(got);
+                        match got {
+                            Ok(got) => {
+                                st.optional.rows = rows(&got, &st.optional.rows);
+                                st.optional.got = Some(got);
+                            }
+                            Err(e) => {
+                                log::info!("refresh after saving optional settings: {e}");
+                                st.optional.got = None;
+                                st.optional.of = None;
+                            }
+                        }
                         if settles {
                             st.optional.opened = false;
                             st.settings.optional_closed = false;
@@ -141,7 +150,7 @@ impl AppState {
                         }
                         st.load_prefs(|_, _| {}, cx); // Settings shows the same switches
                     }
-                    Err(e) => st.toast("Your answer wasn't saved", Some(e.to_string()), true, cx),
+                    Err(e) => st.toast("Couldn't confirm your answer", Some(e.to_string()), true, cx),
                 }
                 cx.notify();
             },
@@ -318,6 +327,21 @@ impl BoardView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn a_saved_answer_stands_if_the_follow_up_read_fails(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        app.update(cx, |a, cx| {
+            a.optional.got = Some(ApiSetupOptions { news: Some(Default::default()), ..Default::default() });
+            a.optional.opened = true;
+            a.save_optional(|_| Ok(()), true, cx);
+        });
+        cx.run_until_parked();
+        app.read_with(cx, |a, _| {
+            assert!(!a.optional_waits() && !a.optional.busy && !a.optional.opened);
+            assert!(!a.toasts.iter().any(|t| t.title.contains("answer")));
+        });
+    }
 
     #[gpui::test]
     fn another_home_cannot_answer_or_dismiss_the_previous_notice(cx: &mut gpui::TestAppContext) {

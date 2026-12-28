@@ -22,6 +22,7 @@ pub struct LimitSwitch {
     pub open: bool,
     key: Option<String>,
     candidates: Vec<Candidate>,
+    candidates_checked: Option<bool>,
     selected: Option<usize>,
     mode: Option<String>,
     preview: Option<Result<Preview, String>>,
@@ -47,6 +48,7 @@ impl LimitSwitch {
             open: false,
             key: None,
             candidates: Vec::new(),
+            candidates_checked: None,
             selected: None,
             mode: None,
             preview: None,
@@ -92,6 +94,7 @@ impl LimitSwitch {
             (cands, st.core.clone(), m, sid)
         };
         self.candidates = cands;
+        self.candidates_checked = (machine.is_empty() || sid.is_empty()).then_some(false);
         self.mode = None;
         self.focus.focus(window, cx);
         cx.notify();
@@ -105,6 +108,8 @@ impl LimitSwitch {
                     if !this.open || this.look_seq != seq {
                         return;
                     }
+                    this.candidates_checked = Some(res.is_ok());
+                    cx.notify();
                     if let Ok(opts) = res {
                         this.apply_refreshed_candidates(opts.candidates);
                         #[cfg(feature = "shots")]
@@ -114,7 +119,6 @@ impl LimitSwitch {
                                 this.pick(i, cx);
                             }
                         }
-                        cx.notify();
                     }
                 });
             })
@@ -314,6 +318,14 @@ impl LimitSwitch {
     }
 }
 
+fn empty_accounts(checked: Option<bool>) -> &'static str {
+    match checked {
+        None => "Checking accounts on this computer...",
+        Some(false) => "Couldn't check accounts. Check the connection and reopen the account switcher.",
+        Some(true) => "No other signed-in accounts are available on this computer.",
+    }
+}
+
 impl Focusable for LimitSwitch {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -341,11 +353,7 @@ impl Render for LimitSwitch {
             .gap(px(10.));
 
         if self.candidates.is_empty() {
-            body = body.child(
-                ui::wrap("No other signed-in accounts are available on this computer.")
-                    .text_size(px(12.5))
-                    .text_color(t.dim),
-            );
+            body = body.child(ui::wrap(empty_accounts(self.candidates_checked)).text_size(px(12.5)).text_color(t.dim));
         } else {
             for (idx, c) in self.candidates.iter().enumerate() {
                 body = body.child(self.candidate_row(&t, now, idx, c, cx));
@@ -528,6 +536,7 @@ impl Render for LimitSwitch {
                     .gap(px(8.))
                     .child(
                         ui::ghost(&t, "ls-cancel", None, None)
+                            .aria_label("Cancel")
                             .h(px(30.))
                             .px(px(12.))
                             .text_size(px(12.5))
@@ -567,6 +576,13 @@ impl Render for LimitSwitch {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+
+    #[test]
+    fn an_empty_snapshot_needs_confirmation() {
+        assert!(empty_accounts(None).starts_with("Checking"));
+        assert!(empty_accounts(Some(false)).starts_with("Couldn't check"));
+        assert!(empty_accounts(Some(true)).starts_with("No other"));
+    }
 
     fn snap_with_limit() -> sb_core::Snapshot {
         let now = AppState::now();

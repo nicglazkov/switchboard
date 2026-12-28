@@ -375,6 +375,22 @@ async fn a_server_that_goes_silent_after_the_request_ended_does_not_hold_the_oth
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_slow_reader_making_progress_does_not_stall() {
+    let (mut writer, mut reader) = duplex(1);
+    let copy = async move {
+        one_way(&mut &b"abcd"[..], &mut writer, &quick(), &Done::default(), &Done::default(), &AtomicU64::new(0)).await
+    };
+    let read = async {
+        for byte in b"abcd" {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(reader.read_u8().await.unwrap(), *byte);
+        }
+    };
+    let (result, ()) = tokio::join!(copy, read);
+    assert_eq!(result.unwrap(), 4);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_stalled_shutdown_is_not_a_successful_copy() {
     let (stream, _peer) = duplex(1);
     let mut writer = tokio::io::BufWriter::new(stream);

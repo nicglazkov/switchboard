@@ -96,6 +96,7 @@ def _setup_app(n_machines, n_chats, tmp):
     fl = fleet.Fleet(machines, rpc)
     app = server.App(fl, state_dir=state_dir, web_dir=state_dir, sleep=lambda s: None,
                      poll_every=0, retry_waits=(0, 0), cfg_dir=cfg_dir, clock=lambda: now)
+    app.feat.reaper.opened = lambda: set()  # The stand-in fleet has no real hub or open terminals.
     # Seed fleet state directly from stand-in data (no real SSH/node calls) and populate browse/threads indexes.
     with fl.lock:
         for m in machines:
@@ -171,10 +172,10 @@ class ScaleTest(unittest.TestCase):
         script = SERVER.parent / 'scripts' / 'lab' / 'search-scale.py'
         if not script.is_file() or not (SERVER.parent / 'agent' / 'sb.py').is_file():
             self.skipTest('The search lab needs the helper source')
-        code = ("import runpy, sys, tempfile\n"
-                "with tempfile.TemporaryDirectory() as home:\n"
-                "    runpy.run_path(sys.argv[1])['measure'](home, 41)")
-        output = subprocess.check_output([sys.executable, '-B', '-c', code, str(script)], text=True, timeout=30)
+        code = "import runpy, sys; runpy.run_path(sys.argv[1])['measure'](sys.argv[2], 41)"
+        with tempfile.TemporaryDirectory() as home:
+            output = subprocess.check_output([sys.executable, '-B', '-c', code, str(script), home],
+                                             text=True, timeout=30)
         rows = [json.loads(line) for line in output.splitlines()]
         self.assertEqual([(r['query'], r['run']) for r in rows],
                          [(q, n) for q in ('common', 'rare', 'absent') for n in (1, 2)])

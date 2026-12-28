@@ -289,8 +289,7 @@ impl Todos {
     /// Every number on the board and in a chat comes from here, so they always agree.
     fn count(&self, key: &str, cx: &App) -> Count {
         let row = self.row(key, cx);
-        let going = |l: &List| l.marks.values().any(|m| matches!(m, Mark::Going { .. }));
-        if self.lists.get(key).is_some_and(|l| l.loaded && (l.row == row || going(l))) {
+        if self.lists.get(key).is_some_and(|l| l.loaded && (l.row == row || self.saving(key))) {
             let live = self.shown(key).into_iter().filter(|s| s.late.is_none()).map(|s| s.item);
             return todo::count(&live.collect::<Vec<_>>());
         }
@@ -428,6 +427,11 @@ impl Todos {
         matches!(self.sending(key), Sending::Going | Sending::Waits)
     }
 
+    // A tick or answer shows up immediately, before the server can include it in Send now.
+    fn saving(&self, key: &str) -> bool {
+        self.lists.get(key).is_some_and(|l| l.marks.values().any(|m| matches!(m, Mark::Going { .. })))
+    }
+
     fn sending(&self, key: &str) -> Sending {
         self.lists.get(key).map(|l| l.send.clone()).unwrap_or_default()
     }
@@ -444,7 +448,7 @@ impl Todos {
     /// Tells the agent now what was ticked and answered. While it's answering, it gets it right after.
     fn send(&mut self, key: &str, cx: &mut Context<Self>) {
         let Some((m, sid)) = split(key) else { return };
-        if self.told(key) {
+        if self.told(key) || self.saving(key) {
             return;
         }
         let app = self.app.read(cx);
@@ -580,6 +584,10 @@ pub struct ForYou {
     _subs: [Subscription; 3],
 }
 
+fn review_key(row: &sb_core::api::PermissionReview) -> String {
+    format!("{:?}", (&row.machine, &row.sid, &row.id, &row.review))
+}
+
 impl ForYou {
     pub fn new(app: Entity<AppState>, cx: &mut Context<Self>) -> ForYou {
         let todos = Todos::of(&app, cx);
@@ -669,6 +677,9 @@ impl ForYou {
 
     /// Open each sleeping chat with its own question. Leave missing chats alone.
     pub(crate) fn send(&mut self, keys: &[String], window: &mut Window, cx: &mut Context<Self>) {
+        if keys.iter().any(|k| self.todos.read(cx).saving(k)) {
+            return;
+        }
         let mut seen = std::collections::HashSet::new();
         let (asleep, up): (Vec<&String>, Vec<&String>) = keys
             .iter()
@@ -743,7 +754,13 @@ impl ForYou {
 
     fn count(&self, cx: &App) -> Count {
         let t = self.todos.read(cx);
-        self.keys(cx).iter().fold(Count::default(), |n, k| n.plus(&t.count(k, cx)))
+        let mut n = self.keys(cx).iter().fold(Count::default(), |n, k| n.plus(&t.count(k, cx)));
+        if self.scope == Some(Scope::All) {
+            let count = self.app.read(cx).snap.matching.iter().map(|rows| rows.len() as u32).sum::<u32>();
+            n.open += count;
+            n.blocking += count;
+        }
+        n
     }
 
     /// Opens it on the next frame, from a click elsewhere (a chat's count on the board).
@@ -1480,7 +1497,8 @@ impl ForYou {
         let mut list = div().flex().flex_col().gap(px(6.)).text_color(t.ink);
         let app = self.app.read(cx);
         let home = app.chat_home();
-        if review_waiting(app.review_wait.get(&home), app.snap.fetched_at) {
+        let waiting = app.review_wait.get(&home).is_some_and(|wait| wait.waiting());
+        if waiting {
             if self.review.is_empty() {
                 return list.child(ui::wrap("Waiting for updated questions before another review."));
             }
@@ -1491,9 +1509,15 @@ impl ForYou {
                 let Some(first) = group.first() else { continue };
                 let rows = group.clone();
                 list = list.child(ui::wrap(first.command.clone())).child(
-                    ui::line_btn(t, SharedString::from(format!("review-{}", first.id)), 36.)
+                    ui::line_btn(t, SharedString::from(format!("review-{}", review_key(first))), 36.)
                         .child(format!("Review together ({})", rows.len()))
                         .on_click(self.press(false, cx, move |v, _, cx| {
+                            let app = v.app.read(cx);
+                            if app.review_wait.get(&app.chat_home()).is_some_and(|wait| wait.waiting())
+                                || !app.snap.matching.contains(&rows)
+                            {
+                                return;
+                            }
                             v.review = rows.clone();
                             v.review_home = Some(v.app.read(cx).chat_home());
                             v.selected.clear();
@@ -1505,7 +1529,7 @@ impl ForYou {
             return list;
         }
         for row in &self.review {
-            let id = row.id.clone();
+            let id = review_key(row);
             list = list.child(ui::wrap(format!("{} · {}\n{}\n{}", row.machine, row.title, row.folder, row.command)));
             if let Some(result) = self.receipts.get(&id) {
                 list = list.child(ui::wrap(result.clone()));
@@ -1524,7 +1548,7 @@ impl ForYou {
             }
         }
         let n = self.selected.len();
-        if n > 0 {
+        if n > 0 && !waiting {
             for (choice, title) in [("allow", format!("Allow {n} once")), ("deny", format!("Deny {n}"))] {
                 let ids = self.selected.clone();
                 list = list.child(ui::line_btn(t, choice, 36.).child(title).on_click(self.press(
@@ -1562,12 +1586,12 @@ impl ForYou {
             return;
         }
         let app = self.app.read(cx);
-        if review_waiting(app.review_wait.get(&app.chat_home()), app.snap.fetched_at) {
+        if app.review_wait.get(&app.chat_home()).is_some_and(|wait| wait.waiting()) {
             return;
         }
         let selected = std::mem::take(&mut self.selected);
         for row in self.review.clone() {
-            let id = row.id.clone();
+            let id = review_key(&row);
             if !selected.contains(&id) || self.receipts.contains_key(&id) {
                 continue;
             }
@@ -1585,17 +1609,16 @@ impl ForYou {
             let app = self.app.clone();
             let scope = app.read(cx).chat_home();
             app.update(cx, |a, cx| {
-                a.review_wait.entry(scope.clone()).or_default().0 += 1;
+                a.review_wait.entry(scope.clone()).or_default().start();
                 cx.notify();
             });
             cx.spawn(async move |this, cx| {
                 let result = cx.background_executor().spawn(async move { core.review_answer(&row, choice) }).await;
                 app.update(cx, |a, cx| {
-                    if let Some((count, until)) = a.review_wait.get_mut(&scope) {
-                        *count = count.saturating_sub(1);
-                        if result.is_err() {
-                            *until = a.snap.fetched_at;
-                        }
+                    if a.review_wait.get_mut(&scope).is_some_and(|wait| wait.finish(result.is_err()))
+                        && a.chat_home() == scope
+                    {
+                        a.refresh(cx);
                     }
                     cx.notify();
                 });
@@ -1618,8 +1641,7 @@ impl ForYou {
         let all = self.scope == Some(Scope::All);
         let title = if all { "Tasks for you" } else { "What this chat needs" };
         let close = self
-            .stop(ui::icon_btn(&t, "close", "close", 26.), "close", None, cx)
-            .aria_label("Close the list")
+            .stop(ui::icon_btn(&t, "close", "close", 26.).aria_label("Close the list"), "close", None, cx)
             .on_click(self.press(false, cx, move |this, window, cx| this.close(window, cx)));
         let groups = self.groups(cx);
         let of = groups.iter().map(|(_, l)| l.len()).sum::<usize>();
@@ -1781,6 +1803,7 @@ impl ForYou {
         let how: Vec<Sending> = keys.iter().map(|k| todos.sending(k)).collect();
         let failed = how.iter().find_map(|s| if let Sending::Failed(w) = s { Some(w.clone()) } else { None });
         let going = how.contains(&Sending::Going);
+        let saving = keys.iter().any(|k| todos.saving(k));
         let waits = how.iter().all(|s| *s == Sending::Waits);
         let next = how.iter().all(|s| *s == Sending::Next);
         let blocks = keys.iter().any(|k| todos.shown(k).iter().any(|s| s.item.blocks && s.item.waits_to_go()));
@@ -1796,8 +1819,8 @@ impl ForYou {
             ui::line_btn(t, "send", 28.).bg(t.panel).font_weight(FontWeight::SEMIBOLD)
         };
         let send = (!waits && !next).then(|| {
-            if going {
-                return send.child("Sending").opacity(ui::OFF).cursor_default();
+            if going || saving {
+                return send.child(if saving { "Saving" } else { "Sending" }).opacity(ui::OFF).cursor_default();
             }
             self.stop(send, "send", None, cx).aria_label("Send now").child("Send now").on_click(self.press(
                 false,
@@ -1905,8 +1928,7 @@ impl ForYou {
             .child(ui::line(if it.open() { "Waiting for you".to_string() } else { it.result() }).max_w(px(320.)));
         let after = self.line_end(&t, &s, cx);
         let fold = self
-            .stop(ui::icon_btn(&t, "l-fold", "up", 26.), "l-fold", None, cx)
-            .aria_label("Collapse this item")
+            .stop(ui::icon_btn(&t, "l-fold", "up", 26.).aria_label("Collapse this item"), "l-fold", None, cx)
             .tooltip(ui::tip_text("Collapse this item"))
             .on_click(self.press(true, cx, move |this, window, cx| this.fold(window, cx)));
         let mark = self.mark(&t, &s, None, cx);
@@ -2001,7 +2023,9 @@ impl ForYou {
         }
         if !matches!(how, Sending::Waits | Sending::Next) {
             let b = ui::primary_btn(t, "l-send", 28.).text_size(px(12.5));
-            out.push(if how == Sending::Going {
+            out.push(if self.todos.read(cx).saving(&k) {
+                b.child("Saving").opacity(ui::OFF).cursor_default().into_any_element()
+            } else if how == Sending::Going {
                 b.child("Sending").opacity(ui::OFF).cursor_default().into_any_element()
             } else {
                 self.stop(b, "l-send", None, cx)
@@ -2126,12 +2150,7 @@ impl Render for ForYou {
         if self.open || self.opening || matches!(self.scope, Some(Scope::Chat(_))) {
             self.todos.update(cx, |t, cx| t.look(&keys, cx));
         }
-        let mut n = self.count(cx);
-        if self.scope == Some(Scope::All) {
-            let count = self.app.read(cx).snap.matching.iter().map(|rows| rows.len() as u32).sum::<u32>();
-            n.open += count;
-            n.blocking += count;
-        }
+        let n = self.count(cx);
         if self.opening && self.scope.is_some() {
             self.opening = false;
             if n.any() {
@@ -2345,6 +2364,46 @@ mod tests {
         assert_eq!(todos.read_with(cx, |t, _| t.draft(&s.item)), "Two days");
         cx.simulate_keystrokes("escape");
         assert!(!f.read_with(cx, |f, _| f.is_open()));
+    }
+
+    #[gpui::test]
+    fn board_shortcut_opens_matching_questions_without_tasks(cx: &mut TestAppContext) {
+        let (f, _, cx) = page(three(), cx);
+        let app = f.read_with(cx, |f, _| f.app.clone());
+        app.update(cx, |a, _| {
+            let raw = serde_json::json!({"machines": []});
+            a.snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), 1.);
+            let row = sb_core::api::PermissionReview {
+                machine: "desk".into(),
+                sid: "a".into(),
+                id: "1".into(),
+                title: "Build".into(),
+                command: "make".into(),
+                folder: "app".into(),
+                review: "r".into(),
+            };
+            let other = sb_core::api::PermissionReview { sid: "b".into(), ..row.clone() };
+            assert_ne!(super::review_key(&row), super::review_key(&other));
+            a.snap.matching = vec![vec![row, other]];
+        });
+        f.update_in(cx, |f, window, cx| {
+            f.set(Some(Scope::All), None);
+            f.toggle(window, cx);
+            assert!(f.is_open());
+            assert_eq!(f.count(cx).open, 2);
+        });
+    }
+
+    #[gpui::test]
+    fn send_now_waits_for_the_tick_to_be_saved(cx: &mut TestAppContext) {
+        let (_, todos, cx) = page(three(), cx);
+        todos.update(cx, |t, cx| {
+            t.act(KEY, "tick", Act::Done, cx);
+            t.send(KEY, cx);
+            assert!(t.saving(KEY) && !t.told(KEY));
+            t.acted(KEY, "tick", (Act::Done, Rev::Null), Ok(Default::default()), cx);
+            assert!(!t.saving(KEY) && !t.told(KEY));
+        });
     }
 
     #[gpui::test]
@@ -2763,13 +2822,20 @@ mod tests {
     }
 }
 
-fn review_waiting(wait: Option<&(usize, f64)>, fetched: f64) -> bool {
-    wait.is_some_and(|&(count, at)| count > 0 || (at > 0. && fetched <= at))
-}
-
 #[test]
 fn lost_permission_reply_waits_for_a_new_list_even_after_closing() {
-    assert!(review_waiting(Some(&(1, 0.)), 20.));
-    assert!(review_waiting(Some(&(0, 20.)), 20.));
-    assert!(!review_waiting(Some(&(0, 20.)), 21.));
+    let mut wait = crate::state::ReviewWait::default();
+    wait.start();
+    wait.start();
+    assert!(!wait.finish(true));
+    assert!(wait.waiting());
+    assert!(wait.finish(false)); // request a read once the whole batch settles
+    assert!(!wait.refreshed(false, true)); // earlier read arriving late
+    assert!(!wait.refreshed(true, false)); // failed or superseded read
+    assert!(wait.waiting());
+    assert!(wait.refreshed(true, true));
+    assert!(!wait.waiting());
+    wait.start();
+    assert!(!wait.finish(false));
+    assert!(!wait.waiting());
 }

@@ -236,11 +236,17 @@ where
         if n == 0 {
             break;
         }
-        let write = async {
-            w.write_all(&buf[..n]).await?;
-            w.flush().await
-        };
-        tokio::time::timeout(opts.write_stall, write)
+        let mut remaining = &buf[..n];
+        while !remaining.is_empty() {
+            let wrote = tokio::time::timeout(opts.write_stall, w.write(remaining))
+                .await
+                .map_err(|_| stalled("the other side stopped reading"))??;
+            if wrote == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            remaining = &remaining[wrote..];
+        }
+        tokio::time::timeout(opts.write_stall, w.flush())
             .await
             .map_err(|_| stalled("the other side stopped reading"))??;
         total += n as u64;

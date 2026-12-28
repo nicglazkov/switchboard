@@ -306,11 +306,15 @@ impl BoardView {
             // What was typed and not saved is still there.
             let typed = self.setup.as_ref().and_then(|s| s.wrong.iter().find(|w| w.of == of)).map(|w| w.name.clone());
             let typed = typed.unwrap_or_else(|| name.clone());
-            let input = cx.new(|cx| InputState::new(window, cx).default_value(typed));
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Name").default_value(typed));
             let me = of.clone();
             let sub = cx.subscribe_in(&input, window, move |v, input, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Blur => v.name_left(&me, input, window, cx),
                 InputEvent::PressEnter { .. } => {
+                    // Enter explicitly retries an unchanged name after a failed save.
+                    if let Some(s) = &mut v.setup {
+                        s.wrong.retain(|w| w.of != me);
+                    }
                     v.name_left(&me, input, window, cx);
                     if let Some(s) = &v.setup {
                         window.focus(&s.focus, cx);
@@ -363,6 +367,9 @@ impl BoardView {
         let name = f.input.read(cx).value().trim().to_string();
         if name.is_empty() || name == f.known {
             s.wrong.retain(|w| w.of != *of);
+            return;
+        }
+        if s.wrong.iter().any(|w| w.of == *of && w.name == name) {
             return;
         }
         if f.sent.as_ref() != Some(&name) {
@@ -432,7 +439,13 @@ impl BoardView {
     ) {
         let app = self.app.read(cx);
         let here = self.setup.as_ref().is_some_and(|s| Self::names_here(app, s).iter().any(|n| n.0 == *of));
-        let Some(s) = &mut self.setup else { return };
+        let failure = |e: &str| format!("Couldn't save the name \"{name}\". {e} Check the connection and try again.");
+        let Some(s) = &mut self.setup else {
+            if let Err(e) = res {
+                self.app.update(cx, |a, cx| a.toast(failure(&e), None, true, cx));
+            }
+            return;
+        };
         match res {
             Ok(()) => {
                 if let Of::Computer(id) = of
@@ -463,7 +476,7 @@ impl BoardView {
                 if let Some(f) = field {
                     f.sent = None;
                 }
-                let why = format!("Couldn't save the name \"{name}\". {e} Check the connection and try again.");
+                let why = failure(&e);
                 s.wrong.retain(|w| w.of != *of);
                 s.wrong.push(Wrong { of: of.clone(), name: name.into(), why: why.clone() });
                 self.app.update(cx, |a, cx| {
@@ -1116,10 +1129,11 @@ impl BoardView {
             return;
         }
         s.dropping = Some(id.clone());
+        let base = s.base.clone();
         let core = self.app.read(cx).core.clone();
         cx.spawn(async move |this, cx| {
             let key = id.clone();
-            let res = cx.background_executor().spawn(async move { core.keys_remove_device(&key) }).await;
+            let res = cx.background_executor().spawn(async move { core.remove_device_at(&base, &key) }).await;
             let _ = this.update(cx, |v, cx| {
                 let Some(s) = &mut v.setup else { return };
                 s.dropping = None;
@@ -1303,7 +1317,8 @@ impl BoardView {
                 Some(b.into_any_element()),
             ));
         }
-        if !s.again && !s.before {
+        let undo_install = s.undo.iter().any(|step| matches!(step, undo::Change::Install(_)));
+        if !s.again && !s.before && !undo_install {
             for step in s.install.steps.iter().rev().filter(|step| step.state == StepState::Done) {
                 v.push((
                     format!("Completed setup step: {}", step.title),
@@ -1315,6 +1330,7 @@ impl BoardView {
         }
         if !s.again
             && !s.before
+            && !undo_install
             && !s.install.steps.is_empty()
             && !s.undo.iter().any(|step| matches!(step, undo::Change::Server { .. }))
             && s.install.steps.iter().all(|x| x.state == StepState::Done)
@@ -1331,7 +1347,10 @@ impl BoardView {
     pub(super) fn setup_so_far(&self, c: &Ctx, s: &Setup) -> Strip {
         let t = c.t;
         let all = self.so_far(c, s);
-        let none = all.is_empty() && s.undo.is_empty() && s.undo_notes.is_empty();
+        let none = all.is_empty()
+            && s.undo.is_empty()
+            && s.undo_notes.is_empty()
+            && !s.paired.iter().any(|p| undo::candidate(s, p, c.app.keys.node.as_ref()));
         let rows = all.into_iter().enumerate().map(|(i, (what, undo, b))| {
             div()
                 .px(px(14.))
@@ -1351,8 +1370,13 @@ impl BoardView {
             .when(!none && !s.saving, |d| d.child(card(&t).children(rows)))
             .children(Self::said_err(&t, s, c.app));
         let from = s.from;
-        let back = main_btn(&t, "setup-sofar-back", "Back to setup")
-            .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| this.setup_page(from, cx)));
+        let back = main_btn(&t, "setup-sofar-back", "Back to setup").when(s.saving, |b| b.opacity(0.45)).on_click(
+            c.cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if !this.setup_saving() {
+                    this.setup_page(from, cx);
+                }
+            }),
+        );
         let leave = side_btn(&t, "setup-sofar-leave", "Close setup")
             .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| this.close_setup(cx)));
         Strip {

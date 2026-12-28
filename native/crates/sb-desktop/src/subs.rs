@@ -98,12 +98,6 @@ impl AppState {
         self.save_settings();
         cx.notify();
     }
-
-    /// How many sub-chats these are, how many need the person, work and are parked, in words.
-    pub fn subs_said(&self, keys: &[String], now: f64) -> (String, bool) {
-        let (need, run, parked) = board::subs_count(keys.iter().filter_map(|k| self.snap.session(k)), now);
-        (board::subs_line(keys.len(), need, run, parked), need + run > 0)
-    }
 }
 
 fn remember(list: &mut Vec<String>, parent: &str, fold: bool) {

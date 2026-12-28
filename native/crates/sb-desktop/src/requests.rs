@@ -401,6 +401,7 @@ impl BoardView {
                                     .py(px(3.))
                                     .text_size(px(12.5))
                                     .role(Role::Button)
+                                    .aria_label(word.to_string())
                                     .child(label(word))
                                     .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         cx.stop_propagation();
@@ -467,6 +468,7 @@ impl BoardView {
                                     d.child(
                                         btn(&t, SharedString::from(format!("req-switch-{}", s.key)), false, false)
                                             .role(Role::Button)
+                                            .aria_label("Open Settings")
                                             .child(label("Open Settings"))
                                             .on_click(c.cx.listener(move |_, _: &ClickEvent, _, cx| {
                                                 crate::settings::open_answers(on.clone(), Agent::Claude, cx)

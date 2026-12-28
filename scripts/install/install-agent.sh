@@ -84,7 +84,9 @@ DL=""
 TMP=$(mktemp -d)
 stage=""
 swap_lock=""
+helper_stage=""
 cleanup_install() {
+  if [ -n "$helper_stage" ]; then rm -f "$helper_stage"; fi
   if [ -n "$stage" ]; then
     if [ -e "$stage/previous" ] || [ -L "$stage/previous" ]; then
       if [ ! -e "$PY_OWN" ] && [ ! -L "$PY_OWN" ]; then
@@ -184,7 +186,10 @@ else
   fi
   sums_ok "$TMP/sb.py" sb.py || die "the agent from $DL did not match its checksum; nothing was changed."
   "$PY" -m py_compile "$TMP/sb.py" || die "the agent did not compile with $PY."
-  cp "$TMP/sb.py" "$SB.new" && mv -f "$SB.new" "$SB"
+  helper_stage=$(mktemp "$SB.new.XXXXXX")
+  cp "$TMP/sb.py" "$helper_stage" || die "Could not copy the helper to $SBDIR."
+  mv -f "$helper_stage" "$SB"
+  helper_stage=""
   "$PY" "$SB" install || die "the agent's installer failed (see above)."
   say "Agent installed: Claude Code's hooks, status line and the switchboard MCP server are set up in ~/.claude."
 fi

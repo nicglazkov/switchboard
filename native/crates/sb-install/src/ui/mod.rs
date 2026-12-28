@@ -75,6 +75,16 @@ enum Msg {
     Finished(Result<Outcome, String>),
 }
 
+fn next_message(rx: &mpsc::Receiver<Msg>) -> Option<Msg> {
+    match rx.try_recv() {
+        Ok(m) => Some(m),
+        Err(mpsc::TryRecvError::Empty) => None,
+        Err(mpsc::TryRecvError::Disconnected) => Some(Msg::Finished(Err(
+            "The installer stopped unexpectedly. Check the installed app before trying again.".into(),
+        ))),
+    }
+}
+
 pub struct Installer {
     p: Arc<dyn Platform>,
     pub setup: Result<Setup, String>,
@@ -88,6 +98,8 @@ pub struct Installer {
     pub choices: Choices,
     connection: Option<&'static str>,
     pub remove_data: bool,
+    preview: Option<(bool, uninstall::Plan)>,
+    preview_changed: bool,
     pub uninstalling: bool,
     /// Opened with --uninstall: Cancel closes the window instead of going back to Welcome.
     pub uninstall_only: bool,
@@ -200,6 +212,24 @@ pub fn run(args: Args) {
     }
 }
 
+// A repaint must not scan folders or launch defaults again. Confirmation still checks the disk afresh.
+fn preview_for(
+    cache: &mut Option<(bool, uninstall::Plan)>,
+    remove_data: bool,
+    build: impl FnOnce() -> uninstall::Plan,
+) -> &uninstall::Plan {
+    if cache.as_ref().is_some_and(|(was, _)| *was != remove_data) {
+        *cache = None;
+    }
+    &cache.get_or_insert_with(|| (remove_data, build())).1
+}
+
+fn preview_covers(cache: Option<&(bool, uninstall::Plan)>, remove_data: bool, fresh: &uninstall::Plan) -> bool {
+    cache.is_some_and(|(choice, shown)| {
+        *choice == remove_data && fresh.remove.iter().all(|item| shown.remove.contains(item))
+    })
+}
+
 impl Installer {
     fn new(args: &Args, window: &mut Window, cx: &mut Context<Self>) -> Installer {
         window.observe_window_appearance(|window, _| window.refresh()).detach();
@@ -227,6 +257,8 @@ impl Installer {
             nav: 0,
             choices: args.opts.choices,
             remove_data: args.opts.remove_data,
+            preview: None,
+            preview_changed: false,
             uninstalling: false,
             uninstall_only: args.uninstall,
             rows: vec![],
@@ -260,6 +292,8 @@ impl Installer {
 
     pub fn go(&mut self, s: Screen, cx: &mut Context<Self>) {
         self.header_from = if self.screen.tall() { 168. } else { 76. };
+        self.preview = None;
+        self.preview_changed = false;
         self.screen = s;
         self.nav += 1;
         cx.notify();
@@ -307,16 +341,26 @@ impl Installer {
     }
 
     /// The lists the confirm screen shows (screenshots: the sample's full lists).
-    pub fn shown_plan(&self) -> Option<uninstall::Plan> {
-        #[cfg(feature = "shots")]
-        if std::env::var_os("SB_SHOT").is_some() {
-            return self.sample_plan();
-        }
-        self.uninstall_plan()
+    pub fn shown_plan(&mut self) -> &uninstall::Plan {
+        let (p, installed, remove_data) = (&self.p, &self.installed, self.remove_data);
+        preview_for(&mut self.preview, remove_data, || {
+            let Some((_, app, _)) = installed else { return uninstall::Plan::default() };
+            #[cfg(feature = "shots")]
+            if std::env::var_os("SB_SHOT").is_some() {
+                return uninstall::plan(&p.layout(app), remove_data, |_| true);
+            }
+            flow::uninstall_plan(p.as_ref(), app, remove_data)
+        })
     }
 
     pub fn start_uninstall(&mut self, cx: &mut Context<Self>) {
         let Some(plan) = self.uninstall_plan() else { return };
+        if !preview_covers(self.preview.as_ref(), self.remove_data, &plan) {
+            self.preview = None;
+            self.preview_changed = true;
+            cx.notify();
+            return;
+        }
         let mut rows = vec![];
         if let Some((_, app, _)) = &self.installed
             && !self.p.running(app).is_empty()
@@ -390,12 +434,15 @@ impl Installer {
             loop {
                 cx.background_executor().timer(Duration::from_millis(60)).await;
                 let mut finished = None;
-                while let Ok(m) = rx.try_recv() {
+                while let Some(m) = next_message(&rx) {
                     match m {
                         Msg::Event(e) => {
                             let _ = this.update(cx, |v, cx| v.on_event(e, cx));
                         }
-                        Msg::Finished(r) => finished = Some(r),
+                        Msg::Finished(r) => {
+                            finished = Some(r);
+                            break;
+                        }
                     }
                 }
                 let Some(res) = finished else { continue };
@@ -565,6 +612,8 @@ impl Installer {
             nav: 0,
             choices: Choices::default(),
             remove_data: shot.contains("data"),
+            preview: None,
+            preview_changed: false,
             uninstalling: shot.starts_with("uninstall"),
             uninstall_only: false,
             rows: vec![],
@@ -719,15 +768,6 @@ impl Platform for Sample {
     }
 }
 
-#[cfg(feature = "shots")]
-impl Installer {
-    /// The sample platform says every path exists, so the uninstall lists are full.
-    pub fn sample_plan(&self) -> Option<uninstall::Plan> {
-        let (_, app, _) = self.installed.as_ref()?;
-        Some(uninstall::plan(&self.p.layout(app), self.remove_data, |_| true))
-    }
-}
-
 fn before_options(fresh: bool) -> Screen {
     if fresh { Screen::Connections } else { Screen::Options }
 }
@@ -741,6 +781,44 @@ fn only_a_new_install_asks_how_to_connect() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_removals_need_a_new_preview() {
+        let layout = uninstall::Layout { node: Some("helper".into()), ..Default::default() };
+        let before = uninstall::plan(&layout, true, |_| false);
+        let after = uninstall::plan(&layout, true, |_| true);
+        let mut cache = Some((true, before.clone()));
+        assert!(!preview_covers(cache.as_ref(), true, &after));
+        cache = Some((true, after.clone()));
+        assert!(preview_covers(cache.as_ref(), true, &after));
+        assert!(preview_covers(cache.as_ref(), true, &before));
+        assert!(!preview_covers(cache.as_ref(), false, &before));
+    }
+
+    #[test]
+    fn repainting_the_uninstaller_reuses_the_plan_until_the_choice_changes() {
+        let mut cache = None;
+        let mut scans = 0;
+        for remove in [false, false, true, true, false] {
+            let plan = preview_for(&mut cache, remove, || {
+                scans += 1;
+                let layout = uninstall::Layout { data: vec!["settings".into()], ..Default::default() };
+                uninstall::plan(&layout, remove, |_| true)
+            });
+            assert_eq!(plan.keep.is_empty(), remove);
+        }
+        assert_eq!(scans, 3);
+    }
+
+    #[test]
+    fn a_lost_worker_ends_progress_but_queued_results_come_first() {
+        let (tx, rx) = mpsc::channel();
+        assert!(next_message(&rx).is_none());
+        assert!(tx.send(Msg::Finished(Ok(Outcome::default()))).is_ok());
+        drop(tx);
+        assert!(matches!(next_message(&rx), Some(Msg::Finished(Ok(_)))));
+        assert!(matches!(next_message(&rx), Some(Msg::Finished(Err(_)))));
+    }
 
     #[test]
     fn the_window_waits_for_work_but_not_for_work_that_crashed() {

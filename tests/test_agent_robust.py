@@ -522,7 +522,7 @@ class TidyTest(RpcBase):
     def test_notes_for_a_new_chat_go_after_a_week_used_or_not(self):
         from unittest import mock
         notes = self.notes(NOW)
-        with mock.patch.object(self.sb, 'claude_procs', return_value={}):
+        with mock.patch.object(self.sb, 'claude_procs', return_value={1: {'name': 'init'}}):
             self.assertEqual(self.sb.prune_state(NOW + 6 * 86400), 0)
             self.assertEqual(self.sb.prune_state(NOW + 7 * 86400 + 60), 4)
         self.assertEqual([f.name for f in notes if f.exists()], [])
@@ -539,7 +539,7 @@ class TidyTest(RpcBase):
         self.assertEqual([f.exists() for f in notes], [True, True, True, False])
         with mock.patch.object(self.sb, 'claude_procs', side_effect=OSError):  # nobody can tell: they stay
             self.assertEqual(self.sb.prune_seeds(later), 0)
-        with mock.patch.object(self.sb, 'claude_procs', return_value={}):
+        with mock.patch.object(self.sb, 'claude_procs', return_value={1: {'name': 'init'}}):
             job.unlink()
             self.assertEqual(self.sb.prune_seeds(later), 3)
 

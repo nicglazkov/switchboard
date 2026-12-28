@@ -1,6 +1,6 @@
 # Platform support
 
-This table describes the 0.9.43 source tree. It does not promise a download or a release date.
+This table describes the 0.9.44 source tree. It does not promise a download or a release date.
 See [The apps](apps.md) for availability. Phone clients control chats running on computers.
 
 **Done** means the main action is implemented. **Partial** means controls or coverage differ.
@@ -23,7 +23,7 @@ Include all five platforms in the pull request's Platform support section for co
 | New chat | Done | Done | Done | Done | Partial | Code | Android has fewer start options. |
 | Automatic computer choice | Done | Done | Done | Done | Done | Code | The server picks an available computer. |
 | Claude Code | Done | Done | Done | Done | Done | Code | Run Claude Code on the computer that holds the project. |
-| Start Codex | Done | Done | Done | Done | Planned | Code | Windows needs a native Codex installation. |
+| Start Codex | Done | Done | Done | Done | Partial | Code | Windows needs a native Codex installation. On Android choose a computer that supports Codex. |
 | Folder trust | Done | Done | Done | Done | Partial | Code | Android has fewer setup controls. |
 | Start fresh or resume | Done | Done | Done | Done | Partial | Code | Choices depend on the chat. |
 | Handoff to another computer | Done | Done | Done | Done | Partial | Code | Available context depends on the receiving agent. |
@@ -31,7 +31,7 @@ Include all five platforms in the pull request's Platform support section for co
 | Stop and dismiss | Done | Done | Done | Done | Done | Code | Actions depend on the chat state. |
 | Rename a chat | Done | Done | Done | Done | Planned | Code | Names are saved on the server. |
 | Link related chats | Done | Done | Done | Done | Planned | Code | Threads keep earlier chats together. |
-| [Second opinion](features/review-and-pictures.md) | Partial | Partial | Partial | Partial | Planned | Code | One summary review on the same computer. |
+| [Second opinion](features/review-and-pictures.md) | Partial | Partial | Partial | Partial | Planned | Code | Ask Claude Code about a Codex change summary. Follow up on the same revision and open linked lines when available. |
 | [Show me](features/review-and-pictures.md) | Partial | Partial | Partial | Partial | Planned | Code | Compare still PNG files exported by the project. |
 | Send messages | Done | Done | Done | Done | Done | Code | The computer running the chat must be reachable. |
 | Composer shortcuts | Partial | Partial | Partial | Done | Partial | Code | Claude Code and Codex slash commands, file mentions, and mode controls on iPhone. |
@@ -43,11 +43,11 @@ Include all five platforms in the pull request's Platform support section for co
 | Terminal appearance | Done | Done | Done | Done | Done | Code | Size and color controls vary by client. |
 | Transcript | Done | Done | Done | Done | Done | Code | History depends on the agent's saved messages. |
 | Browse files | Done | Done | Partial | Done | Planned | Code | Linux pickers need a desktop portal. |
-| History and threads | Done | Done | Done | Done | Planned | Code | The server indexes chats on connected computers. |
+| History and threads | Done | Done | Done | Done | Partial | Code | On Android look under Earlier. A parent chat must be in the loaded list to open it from a thread. |
 | Search chats | Done | Done | Done | Done | Done | Code | Search coverage depends on the computer's index. |
 | Compact a thread | Done | Done | Done | Done | Planned | Code | Requires a supported agent. |
 | Account management | Done | Done | Done | Partial | Planned | Code | Phone sign-in options are limited. |
-| Choose an account | Done | Done | Done | Done | Planned | Code | Choose from accounts on the selected computer. |
+| Choose an account | Done | Done | Done | Done | Partial | Code | Choose from accounts on the selected computer. Android offers a Codex account picker and shows the Claude Code account. |
 | Usage | Done | Done | Done | Done | Partial | Code | Android has fewer account details. |
 | Daily budget | Done | Done | Done | Done | Planned | Code | The server enforces the configured limit. |
 | Cold chat warning | Done | Done | Done | Done | Done | Code | Review held messages before sending. |
@@ -62,31 +62,33 @@ Include all five platforms in the pull request's Platform support section for co
 | Notifications | Partial | Partial | Partial | Done | Planned | Code | Desktop needs a running app. iPhone needs push setup. |
 | Alert choices | Partial | Partial | Partial | Done | Planned | Code | iPhone offers separate switches. |
 | Widgets | Planned | Planned | Planned | Done | Planned | Code | The widget extension ships with the iPhone app. |
-| Desktop status item | Done | Done | Done | N/A | N/A | Code | Phones have no desktop tray. |
+| Desktop status item | Done | Done | Done | N/A | N/A | Code | Click the tray count to step through chats that need you. Linux needs AppIndicator support. |
 | Live Activities | N/A | N/A | N/A | Done | Planned | Code | This uses an iPhone system feature. |
 | Pairing | Partial | Partial | Partial | Done | Done | Code | Phones can scan a code. |
-| Find or host a server | Done | Done | Done | Partial | Partial | Code | Phones connect to a home computer. |
+| Find or host a server | Done | Done | Done | Partial | Partial | Code | Phones connect to a home computer. If the port changes, type the new address and confirm which saved address to replace. |
 | Remove paired devices | Done | Done | Done | Done | Planned | Code | Managed through the home computer. |
 | Add a computer | Done | Done | Done | Done | Done | Code | Requires a reachable helper. |
 | Computer settings | Done | Done | Done | Done | Planned | Code | Folder, roaming, kind, rename, keep awake, agent questions, editable capabilities, reorder and remove. |
 | Connect away from home | Done | Done | Done | Done | Done | Code | Pair devices first. |
-| Change home computer | Partial | Partial | Partial | Planned | Planned | Code | Setup and recovery still require desktop steps. |
+| Change home computer | Partial | Partial | Partial | Planned | Planned | Code | Moving and restoring a home require the command line. |
+| [Choose which computer stays home](features/move-or-replace-home.md) | Done | Done | Done | Done | Done | Code | If two computers claim the same home, connect to the one to keep and confirm the choice in Settings. |
 | Server settings and updates | Done | Done | Done | Done | Partial | Code | iPhone shows server status, restart, logs, details copy, model notes updates and server updates. |
 | Appearance and text size | Done | Done | Done | Done | Partial | Code | Android has fewer themes. |
 | Chrome integration | Done | Done | Done | Done | Planned | Code | iPhone shows Chrome status across computers, sets the default Chrome computer and picks per chat. |
 | Computer use settings | Done | Done | Done | Planned | Planned | Code | Depends on the agent and operating system. |
+| Review app removal | Done | Done | Done | N/A | N/A | Code | Check what stays and whether other devices rely on this computer. Windows completes removal through its uninstaller. |
 | App updates | Done | Partial | Done | Planned | Planned | Code | Windows uses an installer. Phone distribution is separate. |
 | Codex details | Done | Done | Done | Done | Partial | Code | The available controls differ from Claude Code. |
 | Silk Compute accounts | Done | Done | Done | Done | Planned | Code | Account setup requires a supported client. |
-| Voice and dictation | Done | Done | Done | Done | Partial | Code | Audio routes vary by OS. Android dictation has fewer controls. |
+| Voice and dictation | Done | Done | Done | Done | Partial | Code | Desktop and iPhone support spoken conversations. Android has dictation. |
 | App links | Planned | Planned | Planned | Done | Partial | Code | Phone link handling varies by destination. |
 | Accessibility | Partial | Partial | Partial | Partial | Partial | Code | Full screen reader coverage still needs device checks. |
 | Keyboard shortcuts | Done | Partial | Partial | Partial | Partial | Code | Terminal modifiers and hardware keyboards differ. |
 | Command palette and menus | Done | Done | Done | Partial | Partial | Code | Phones offer contextual menus. |
 | Sub-chat trees | Done | Done | Done | Done | Partial | Code | Android has fewer management controls. |
-| Schedule a chat | Done | Done | Done | Done | Planned | Code | The server holds the start request. |
-| Projects | Done | Done | Done | Done | Planned | Code | Group folders across computers, set preferred Auto copy, split folders and compare notes. |
-| Master jobs | Done | Done | Done | Done | Planned | Code | Review progress and waiting workers. |
+| Schedule a chat | Done | Done | Done | Done | Planned | Code | The server holds the start request. Desktop and iPhone explain when the previous run cannot be checked. |
+| Projects | Done | Done | Done | Done | Planned | Code | Group folders across computers, set preferred Auto copy, split folders and compare notes. Desktop and iPhone show conflicting versions side by side. Choose one to save for the project without changing the original files. |
+| Master jobs | Done | Done | Done | Done | Partial | Code | Desktop and iPhone can estimate and start jobs and show both copies after a merge conflict. Android can open existing jobs, inspect workers, pause, resume and stop. |
 | Connections | Done | Done | Done | Done | Planned | Code | Inspect the route to a paired computer. |
 | Change model and effort | Done | Done | Done | Done | Planned | Code | Only supported choices are offered. |
 | Antigravity | Done | Done | Done | Done | Planned | Code | Windows computers need the node. |

@@ -356,6 +356,20 @@ class PushTokensTest(unittest.TestCase):
             self.push.alert('t', 'b', '/')  # where each one worked is remembered: one try each from now on
             self.assertEqual(sorted(self.apple.sent), [(self.DEV[:2], True), (self.STORE[:2], False), (self.BUSY[:2], sandbox)])
 
+    def test_late_refusal_keeps_same_token_registered_again(self):
+        self.make()
+        answer = self.apple._answer
+        def refresh(tok, sandbox):
+            if tok == self.OLD:
+                self.app.post('/api/devices', {'token': tok, 'name': 'Registered again'})
+                self.app.post('/api/widget-token', {'token': tok, 'name': 'Registered again'})
+            return answer(tok, sandbox)
+        self.apple._answer = refresh
+        self.push.alert('t', 'b', '/')
+        self.assertEqual(self.app.devices()[self.OLD]['name'], 'Registered again')
+        self.push.widgets()
+        self.assertIn(self.OLD, self.app.widget_tokens())
+
     def test_a_service_that_cannot_be_reached_forgets_nobody(self):
         self.make()
         self.apple.down = {False}  # the other service: the token could be good there, nobody can tell
@@ -384,14 +398,15 @@ class PushTokensTest(unittest.TestCase):
                 self.push.live('1a' * 32, {}, False, 0)
             return lines
         worked = all_of_them()
-        broken = mock.Mock(side_effect=ValueError('no'))
+        broken = mock.Mock(side_effect=ValueError('private response'))
         with mock.patch.multiple(self.apple, create=True, push=broken, push_widgets=broken, push_clear=broken, push_activity=lambda *a, **k: (200, '')):
             failed = all_of_them()
-        for lines, words in ((worked, ' -> 200'), (failed, ' failed: no')):
+        for lines, words in ((worked, ' -> 200'), (failed, ' failed: ValueError')):
             for what in ('apns jobs', 'widget push', 'clear push'):
                 for tag in toks.values():
                     self.assertTrue(any(x.startswith(f'{what} {tag}{words}') for x in lines), (what, tag, lines))
         self.assertTrue(any(x.startswith('live activity push 3f118ed8 -> 200') for x in worked), worked)
+        self.assertNotIn('private response', ''.join(failed))
         for t in (*toks, *self.app.devices()):
             self.assertNotIn(t[:6], ''.join(worked + failed))
 
@@ -403,7 +418,7 @@ class PushTokensTest(unittest.TestCase):
             send()
             with mock.patch.object(self.apple, 'push', side_effect=ValueError('no')):
                 send()
-            with mock.patch.object(self.app, 'pusher', side_effect=ValueError('no')):
+            with mock.patch.object(self.app, 'pusher', side_effect=ValueError(said[0])):
                 send()
             with mock.patch.object(server.options_mod, 'quiet_now', lambda *a: True):
                 send()
@@ -413,6 +428,16 @@ class PushTokensTest(unittest.TestCase):
             self.assertTrue(any(x.startswith(start) for x in lines), (start, lines))
         for word in ('invoices', 'which ones', '/s/', '5f0c1d2e'):
             self.assertNotIn(word, '\n'.join(lines))
+
+    def test_unrecognized_gateway_words_stay_out_of_phone_status(self):
+        self.make()
+        for response in [(410, 'gateway: private response'), (400, '{"reason":"private response"}'),
+                         (0, 'gateway not reached: private response'), (0, 'private response')]:
+            with mock.patch.object(self.apple, 'push', return_value=response):
+                result = self.push.alert('Done', 'b', '/')
+            self.assertNotIn('private response', str(result))
+            self.assertNotIn('private response', str(self.app.get('/api/prefs')['push']['last']))
+        self.assertIn('slow down', apns.why(429, 'TooManyRequests'))
 
     def test_the_apps_are_told_how_notifications_are_doing(self):
         self.make()

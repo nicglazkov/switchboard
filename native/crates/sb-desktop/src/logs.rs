@@ -7,7 +7,7 @@
 //! "debug", "warn,Switchboard=debug" (this binary's modules), "sb_core::term=trace"; the default is info.
 //! Lines never carry the home folder (it reads ~) or a token in a URL. Chat text must not be logged at all.
 use std::fs::File;
-use std::io::{BufRead, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -254,14 +254,43 @@ pub fn install() {
 
 /// The last `n` lines of the log, oldest first, reaching into Switchboard.log.1 when the current file is short.
 pub fn tail(dir: &Path, n: usize) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    for name in [format!("{FILE}.1"), FILE.to_string()] {
-        if let Ok(f) = File::open(dir.join(name)) {
-            lines.extend(std::io::BufReader::new(f).lines().map_while(Result::ok));
+    let mut lines = Vec::new();
+    for name in [FILE.to_string(), format!("{FILE}.1")] {
+        if lines.len() == n {
+            break;
+        }
+        if let Ok(mut f) = File::open(dir.join(name))
+            && let Ok(bytes) = tail_bytes(&mut f, n - lines.len())
+        {
+            lines.extend(String::from_utf8_lossy(&bytes).lines().rev().map(str::to_owned));
         }
     }
-    let skip = lines.len().saturating_sub(n);
-    lines.split_off(skip)
+    lines.reverse();
+    lines
+}
+
+// Read backwards to the newline before the requested lines, keeping split UTF-8 characters together.
+fn tail_bytes(f: &mut (impl Read + Seek), mut n: usize) -> std::io::Result<Vec<u8>> {
+    let mut end = f.seek(SeekFrom::End(0))?;
+    let mut buf = [0; 8192];
+    let mut bytes = Vec::new();
+    'blocks: while end > 0 {
+        let len = end.min(buf.len() as u64) as usize;
+        end -= len as u64;
+        f.seek(SeekFrom::Start(end))?;
+        f.read_exact(&mut buf[..len])?;
+        for &b in buf[..len].iter().rev() {
+            if b == b'\n' && !bytes.is_empty() {
+                n -= 1;
+                if n == 0 {
+                    break 'blocks;
+                }
+            }
+            bytes.push(b);
+        }
+    }
+    bytes.reverse();
+    Ok(bytes)
 }
 
 /// What the OS calls itself, for Copy diagnostics: "macOS 15.6", "Windows 10.0.26100", "Ubuntu 24.04.1 LTS".
@@ -417,6 +446,15 @@ mod tests {
     }
 
     #[test]
+    fn tail_preserves_split_characters_and_skips_older_blocks() {
+        let prefix = "x".repeat(20_000);
+        let line = format!("é{}", "z".repeat(8191));
+        let mut f = std::io::Cursor::new(format!("{prefix}\n{line}").into_bytes());
+        assert_eq!(tail_bytes(&mut f, 1).unwrap(), line.as_bytes());
+        assert!(f.position() > 0);
+    }
+
+    #[test]
     fn tail_reaches_into_the_previous_file() {
         let dir = temp("tail");
         std::fs::create_dir_all(&dir).unwrap();
@@ -424,6 +462,10 @@ mod tests {
         std::fs::write(dir.join(FILE), "d\ne\n").unwrap();
         assert_eq!(tail(&dir, 3), ["c", "d", "e"]);
         assert_eq!(tail(&dir, 200).len(), 5);
+        assert!(tail(&dir, 0).is_empty());
+        std::fs::write(dir.join(FILE), "d\r\n\r\ne").unwrap();
+        assert_eq!(tail(&dir, 2), ["", "e"]);
+        assert_eq!(tail(&dir, 4), ["c", "d", "", "e"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -194,7 +194,18 @@ The ports are kept in `~/.config/switchboard/ports.json`. Updates use them too, 
 computer carry them. The app's own setup offers the same with a button.
 
 If you change the ports of a home computer you already use, devices paired with a [device key](#with-device-keys) go
-on as they were. Phones, apps and computers that use its address have to be connected again at the new one.
+on as they were. The home computer updates its download links and local addresses. If the change stops
+partway through, the server finishes it on its next start. The desktop app can follow a local server it
+set up. On other devices that connect by address, tell them the new port.
+
+- On a phone, open **Connect by address**. On a desktop, open **Server addresses** in Settings.
+  Enter the same host with its new server port, for example `studio.local:8140`. Check both addresses and choose
+  **Replace**. If you have several addresses for the same host, add the new one and remove the old one yourself.
+  Update each address you use, including VPN addresses.
+- On a computer linked by hub address, run `switchboard-node status` to see its current machine name.
+  Get a new code and the new hub address from the home computer. Check the address, then run
+  `switchboard-node pair HOST:PORT CODE --name NAME --replace` with that **hub** port and the same machine name.
+
 An update leaves the home computer's own `switchboard-node` as it is, and one from version 0.9.33 or older doesn't
 find the server on other ports. `switchboard status` then prints the line that replaces it.
 
@@ -321,7 +332,9 @@ From a copy of the repository, `scripts/install/install-server.sh --uninstall` d
 
 This stops and removes the three services, the server, the downloads, the hub and the `switchboard` command. It
 keeps your settings and history, leaves the helper in Claude Code, and lists everything that's still there, from
-the same list as `switchboard uninstall`. On Windows it also removes `%LOCALAPPDATA%\Switchboard`, logs included.
+the same list as `switchboard uninstall`. On Windows it removes the contents of the default
+`%LOCALAPPDATA%\Switchboard` folder, logs included, except for a linked node or Python still in use by the helper.
+Move any personal files out of that folder first.
 
 On Windows, a second server run from its own folder (`SWITCHBOARD_BASE`) only removes that folder's own files. The
 logon tasks, helper, app and settings of the other one stay.

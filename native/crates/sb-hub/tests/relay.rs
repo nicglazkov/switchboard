@@ -84,6 +84,16 @@ impl Lab {
         tokio_tungstenite::connect_async(req).await.unwrap().0
     }
 
+    async fn wait_for_viewers(&self, expected: u64) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while self.get("/healthz").await["viewers"].as_u64() != Some(expected) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the hub did not release a viewer");
+    }
+
     async fn get(&self, path: &str) -> serde_json::Value {
         let mut s = tokio::net::TcpStream::connect(self.addr).await.unwrap();
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -177,7 +187,7 @@ async fn a_terminal_from_open_to_exit() {
     assert_eq!(exit["note"], "Detached. The chat keeps running.");
     assert_eq!(s.close, Some(1000));
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    lab.wait_for_viewers(0).await;
     assert_eq!(lab.get("/internal/open").await["open"], serde_json::json!([]));
 }
 
@@ -236,7 +246,7 @@ async fn at_most_max_terminals() {
     assert!(s2.texts[0]["error"].as_str().unwrap().contains("1 terminals are open"));
     // closing the first frees the place, and the refused ticket was not spent (security M6)
     drop(a);
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    lab.wait_for_viewers(0).await;
     let mut c = lab.connect(&t2, None, "").await;
     let mut s3 = Seen::default();
     read_until(&mut c, &mut s3, Duration::from_secs(10), |s| s.out.contains("PID") || s.close.is_some()).await;
@@ -271,7 +281,7 @@ async fn the_terminal_limit_counts_chats_not_the_devices_looking_at_them() {
     assert!(s.texts[0]["error"].as_str().unwrap().contains("3 views of terminals are open"), "{s:?}");
     // with a view to spare, another chat is still a second terminal
     drop(views.pop());
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    lab.wait_for_viewers(2).await;
     let mut v = lab.connect(&lab.ticket("b52d78ef"), None, "&proto=2").await;
     let mut s = Seen::default();
     read_until(&mut v, &mut s, Duration::from_secs(5), |s| s.close.is_some()).await;
@@ -307,6 +317,7 @@ async fn leaving_hangs_up_the_process() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(!alive(&pid), "the fake ssh is still running");
+    lab.wait_for_viewers(0).await;
     assert_eq!(lab.get("/internal/open").await["open"], serde_json::json!([]));
 }
 
@@ -441,7 +452,7 @@ async fn viewers_share_one_terminal_and_the_focused_one_sets_its_size() {
     // b leaves: the terminal stays for a
     b.close(None).await.unwrap();
     drop(b);
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    lab.wait_for_viewers(1).await;
     assert!(alive(&pid));
     a.send(Message::Binary(b"still here\n".to_vec().into())).await.unwrap();
     read_until(&mut a, &mut sa, Duration::from_secs(5), |s| s.out.contains("GOT still here")).await;

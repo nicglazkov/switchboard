@@ -237,13 +237,16 @@ pub fn with_copies(path: &Path) -> Vec<PathBuf> {
 }
 
 /// What a program that was killed while it wrote `path` left beside it: "<name>.<pid>.<n>.tmp" (sb-core durable.rs).
-pub fn half_written(path: &Path) -> Vec<PathBuf> {
+fn half_written(path: &Path) -> Vec<PathBuf> {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return vec![] };
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
     let start = format!("{}.", name.to_string_lossy());
+    let digits = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
     let ours = |n: &str| {
         n.strip_prefix(&start)
             .and_then(|r| r.strip_suffix(".tmp"))
-            .is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_digit() || c == '.'))
+            .and_then(|r| r.split_once('.'))
+            .is_some_and(|(pid, counter)| digits(pid) && digits(counter))
     };
     std::fs::read_dir(dir)
         .into_iter()
@@ -350,10 +353,11 @@ pub fn carry_out_saying(steps: &[Step], sh: Sh, patience: Duration, say: &mut dy
     failed
 }
 
-/// The files kept beside node.json by durable.rs: node.json.bak and every node.json.bad-<time>.
+/// Backups, interrupted writes and damaged copies beside each file written by durable.rs.
 pub fn config_copies(config: &Path) -> Vec<PathBuf> {
     let Some(name) = config.file_name().map(|n| n.to_string_lossy().into_owned()) else { return vec![] };
     let mut out = vec![config.with_file_name(format!("{name}.bak"))];
+    out.extend(half_written(config));
     out.extend(sb_core::durable::bads(config).into_iter().map(|n| config.with_file_name(n)));
     out
 }
@@ -368,7 +372,9 @@ pub fn old_programs(program: &Path) -> Vec<PathBuf> {
         .flatten()
         .filter(|e| {
             let name = e.file_name().to_string_lossy().to_lowercase();
-            name.strip_prefix(&format!("{stem}.")).is_some_and(|r| r.ends_with(".old"))
+            name.strip_prefix(&format!("{stem}."))
+                .and_then(|r| r.strip_suffix(".old"))
+                .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
         })
         .map(|e| e.path())
         .collect();
@@ -604,10 +610,19 @@ mod tests {
     fn a_half_written_file_is_found_and_nothing_else() {
         let dir = crate::testdir::path("sb-node-uninstall-half");
         std::fs::create_dir_all(&dir).unwrap();
-        for f in ["node-port.json", "node-port.json.812.3.tmp", "node-port.json.mine.tmp", "node.json.812.3.tmp"] {
+        for f in [
+            "node-port.json",
+            "node-port.json.812.3.tmp",
+            "node-port.json.mine.tmp",
+            "node-port.json.812.tmp",
+            "node-port.json.812..tmp",
+            "node-port.json.1.2.3.tmp",
+            "node.json.812.3.tmp",
+        ] {
             std::fs::write(dir.join(f), "x").unwrap();
         }
         assert_eq!(half_written(&dir.join("node-port.json")), [dir.join("node-port.json.812.3.tmp")]);
+        assert!(config_copies(&dir.join("node.json")).contains(&dir.join("node.json.812.3.tmp")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -806,9 +821,15 @@ mod tests {
     fn older_copies_of_the_program_are_found_beside_it() {
         let dir = crate::testdir::path("sb-node-old");
         std::fs::create_dir_all(&dir).unwrap();
-        for n in
-            ["switchboard-node.exe", "switchboard-node.812.old", "Switchboard-Node.9.OLD", "switchboard.ps1", "x.old"]
-        {
+        for n in [
+            "switchboard-node.exe",
+            "switchboard-node.812.old",
+            "Switchboard-Node.9.OLD",
+            "switchboard-node.notes.old",
+            "switchboard-node..old",
+            "switchboard.ps1",
+            "x.old",
+        ] {
             std::fs::write(dir.join(n), "").unwrap();
         }
         let mut names: Vec<String> = old_programs(&dir.join("switchboard-node.exe"))

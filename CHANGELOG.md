@@ -3,6 +3,45 @@
 Every user-visible change in each version of Switchboard, newest first. The app shows the same notes in
 About > What's new. Downloads are on the [releases page](https://github.com/nicglazkov/switchboard/releases).
 
+## 0.9.44 (2026-12-28)
+
+### Added
+
+- When Switchboard asks whether to start a chat or send a message, say “Sure, go ahead” or “Not now.” You can also choose Yes or No on screen.
+- Talk from the board to ask “What’s running?” or say “Start a chat about testing the new layout.” Switchboard asks before starting the chat.
+- If the server port changes, enter the new address and choose Replace. Switchboard offers this when one saved address matches the host and connection type.
+- Click the number on the Switchboard icon to open a chat that needs you. Click again for the next chat.
+- Ask Claude Code a follow-up question about its review of a Codex change. Open a linked finding to see the lines it refers to.
+- When two agents have different notes about a project, compare them and choose which version to keep. The original files stay as they were.
+- If a job stops during a merge, you can look at both copies of a conflicting file before deciding what to do.
+- In desktop setup, choose Unpair selected devices to disconnect just the devices you pick. You can review the list before confirming.
+- Windows: Review what Switchboard will remove before you uninstall it.
+- iPhone: Open Jobs from Chats to give a team of agents a job. Check the estimate before you start.
+- iPhone: Use a keyboard shortcut to start voice. Tap Send now to send what you’ve said so far, or Clear words to start over.
+
+### Changed
+
+- Android: Sub-chats appear under their parent. You can see which ones are starred and how many are parked.
+- iPhone: Use a keyboard to move through chat search results and open the selected chat.
+- Android: Check which computer will stay home before you confirm the change.
+- iPhone: In Open tabs, you can move a tab or star a chat directly below its title.
+- iPhone: Buttons are larger, and fewer controls appear twice on the same screen.
+- Android: When you answer a request to start or message a sub-chat, you can see which other requests your answer covers.
+- If the desktop app detects a change in audio output during a conversation, it pauses voice. Check your headphones and choose Resume.
+- If a schedule skips a start because it can't tell whether the last chat finished, it tells you where to check.
+- If you interrupt a spoken reply, the chat can tell how much you heard. Update the helper on the chat’s computer to use this.
+
+### Fixed
+
+- A computer you remove stays off the list even if an older connection report still includes it.
+- Android: If sign-in fails after switching agents, you can open the previous chat.
+- iPhone: When New chat is set to Auto, tapping the attachment button takes you to the computer picker, even after a long message.
+- iPhone: Usage, Settings and New chat refresh when home reconnects. An older reply no longer undoes a provider change.
+- iPhone: Opening a draft before its account loads no longer clears the model you chose for an account that pays by credit.
+- The desktop app tries to reconnect when the microphone stops responding. If voice pauses after sleep, check your microphone and choose Resume.
+- Changing ports updates local download links and addresses on the home computer. If interrupted, the server tries to finish the change at startup.
+- If an update stops halfway, the installer keeps the previous server until it can finish restoring it.
+
 ## 0.9.43 (2026-12-27)
 
 ### Added

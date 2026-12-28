@@ -289,8 +289,8 @@ impl Others {
                 tunnel::write_header(&mut s, Target::Own).await?;
                 http1::ask(&mut s, "POST", "/own/v1/roster", Some(&body), LIST_MAX).await
             };
-            if matches!(tokio::time::timeout(PULL_WAIT, told).await, Ok(Ok(_))) {
-                *self.carried.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            if let Ok(Ok(answer)) = tokio::time::timeout(PULL_WAIT, told).await {
+                acknowledge(&self.carried, carried.as_ref(), &answer);
             }
         }
         // First this device says which list it holds. A home computer that was replaced (moved, or brought back
@@ -333,5 +333,35 @@ impl Others {
 impl Drop for Others {
     fn drop(&mut self) {
         self.drop_all();
+    }
+}
+
+fn acknowledge(pending: &Mutex<Option<Envelope>>, sent: Option<&Envelope>, answer: &http1::Answer) {
+    if answer.status == 200 && answer.json().is_some_and(|v| v["ok"] == true) {
+        let mut current = pending.lock().unwrap_or_else(|e| e.into_inner());
+        if current.as_ref() == sent {
+            *current = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_successful_reply_clears_the_list_it_answered() {
+        let list = Envelope { v: 1, body: "first".into(), sig: String::new() };
+        let pending = Mutex::new(Some(list.clone()));
+        let mut answer = http1::Answer { status: 400, body: br#"{"ok":false}"#.to_vec() };
+        acknowledge(&pending, Some(&list), &answer);
+        assert_eq!(pending.lock().unwrap().as_ref(), Some(&list));
+        answer = http1::Answer { status: 200, body: br#"{"ok":true}"#.to_vec() };
+        let newer = Envelope { body: "second".into(), ..list.clone() };
+        *pending.lock().unwrap() = Some(newer.clone());
+        acknowledge(&pending, Some(&list), &answer);
+        assert_eq!(pending.lock().unwrap().as_ref(), Some(&newer));
+        acknowledge(&pending, Some(&newer), &answer);
+        assert!(pending.lock().unwrap().is_none());
     }
 }

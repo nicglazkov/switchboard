@@ -245,6 +245,9 @@ impl Render for StopSlider {
             labels = labels.child(
                 div()
                     .id(("stop", i))
+                    .role(gpui::Role::RadioButton)
+                    .aria_label(s.label.to_string())
+                    .aria_selected(on)
                     .absolute()
                     .top_0()
                     .left(relative(at(i)))

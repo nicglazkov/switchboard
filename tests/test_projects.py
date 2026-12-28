@@ -165,12 +165,18 @@ class Helper(unittest.TestCase):
         self.assertEqual([p for p in listed if '.git' in Path(p).parts], [])
 
     def test_one_bad_project_takes_nothing_from_the_others(self):
+        from tests.helpers import fixture_symlink
         self.repo('good', 'git@github.com:studio/app.git')
-        for i, (f, make) in enumerate((('config', lambda p: p.symlink_to(p)), ('HEAD', lambda p: p.mkdir()), ('config', lambda p: (p.touch(), os.truncate(p, 3 << 30))),
-                                       ('HEAD', lambda p: p.write_bytes(b'\xff\xfe')), ('config', lambda p: p.symlink_to('//far-host/s/config')))):
+        bad = ['odd']
+        for i, (f, make) in enumerate((('config', lambda p: fixture_symlink(p, p)), ('HEAD', lambda p: p.mkdir()), ('config', lambda p: (p.touch(), os.truncate(p, 3 << 30))),
+                                       ('HEAD', lambda p: p.write_bytes(b'\xff\xfe')), ('config', lambda p: fixture_symlink('//far-host/s/config', p)))):
             p = self.repo(f'bad{i}') / '.git' / f
             p.unlink()
-            make(p)
+            with self.subTest(project=i):
+                make(p)
+                bad.append(f'bad{i}')
+            if f'bad{i}' not in bad:
+                p.parent.parent.rename(self.tmp / f'unused-{i}')
         self.repo('odd')
         real = self.sb.git_project
 
@@ -181,7 +187,7 @@ class Helper(unittest.TestCase):
         with mock.patch.object(self.sb, 'git_project', fails):
             got = self.ask()
         self.assertEqual(got.pop('good')['label'], 'github.com/studio/app')
-        self.assertEqual(got, {f: {'folder': f, 'git': False, 'unread': True} for f in ('bad0', 'bad1', 'bad2', 'bad3', 'bad4', 'odd')})
+        self.assertEqual(got, {f: {'folder': f, 'git': False, 'unread': True} for f in bad})
 
     def test_a_git_config_reads_as_git_reads_it(self):
         text = ('# note\n[core]\n\tbare = false\n\tlong = one \\\n two\n[Remote "Origin"] url = "a b;c" ; note\n\tURL = second # note\n'
@@ -213,9 +219,19 @@ class Helper(unittest.TestCase):
 
     def test_submodules_and_folders_kept_elsewhere(self):
         a, d = self.repo('lib', 'git@github.com:studio/lib.git'), self.repo('app')
-        self.git(d, '-c', 'protocol.file.allow=always', 'submodule', 'add', str(a), 'lib')
+        try:
+            self.git(d, '-c', 'protocol.file.allow=always', 'submodule', 'add', str(a), 'lib')
+        except subprocess.CalledProcessError as failure:
+            from tests.helpers import check_shell_denial
+            check_shell_denial(failure, 'the Git shell')
+            raise
         self.git(d / 'lib', 'remote', 'set-url', 'origin', 'git@github.com:studio/lib.git')
-        self.git(self.root, 'clone', '--separate-git-dir', str(self.tmp / 'home' / 'kept'), str(a), 'apart')
+        try:
+            self.git(self.root, 'clone', '--separate-git-dir', str(self.tmp / 'home' / 'kept'), str(a), 'apart')
+        except subprocess.CalledProcessError as failure:
+            from tests.helpers import check_shell_denial
+            check_shell_denial(failure, 'the Git shell')
+            raise
         got = self.ask('app/lib')
         self.assertEqual([got[f]['git'] for f in ('app', 'app/lib', 'apart')], [True] * 3)
         self.assertEqual(got['app/lib']['key'], got['lib']['key'])
@@ -228,23 +244,34 @@ class Helper(unittest.TestCase):
             self.assertEqual(self.ask()['app']['label'], 'github.com/studio/app')
 
     def test_folders_macos_asks_about_are_left_alone(self):
+        from tests.helpers import fixture_symlink
         home, sb = self.tmp / 'home', self.sb
         os.environ['SB_ROOT'] = str(home)
         places = [home / d / 'app' for d in ('Desktop', 'Documents', 'Downloads', 'Library/Mobile Documents/x', 'code')]
         for p in places:
             p.mkdir(parents=True)
             self.git(p, 'init')
-        (home / 'code' / 'link').symlink_to(home / 'Documents' / 'app')
+        extra, asked = [], []
+        with self.subTest(link='folder'):
+            fixture_symlink(home / 'Documents' / 'app', home / 'code' / 'link', target_is_directory=True)
+            asked.append('code/link')
         kept = home / 'Documents' / 'kept'
         self.git(home, 'init', '--bare', str(kept))
-        for n, make in (('leads', lambda p: p.write_text('gitdir: ../../Documents/kept\n')), ('linked', lambda p: p.symlink_to(kept))):
-            (home / 'code' / n).mkdir()
-            make(home / 'code' / n / '.git')
+        (home / 'code/leads').mkdir()
+        (home / 'code/leads/.git').write_text('gitdir: ../../Documents/kept\n')
+        with self.subTest(link='git folder'):
+            (home / 'code/linked').mkdir()
+            fixture_symlink(kept, home / 'code/linked/.git', target_is_directory=True)
+            extra.append('code/linked')
         for f in ('config', 'HEAD'):
             d = home / 'code' / f'its-{f}'
             self.git(home, 'init', str(d))
             (d / '.git' / f).unlink()
-            (d / '.git' / f).symlink_to(kept / f)
+            with self.subTest(link=f):
+                fixture_symlink(kept / f, d / '.git' / f)
+                extra.append('code/' + d.name)
+            if 'code/' + d.name not in extra:
+                d.rename(self.tmp / d.name)
         (self.sb.paths()['state'] / 'index.json').write_text(json.dumps({str(i): {'cwd': str(p), 'mtime': i} for i, p in enumerate(places)}))
         seen, scan, listdir, opens = [], os.scandir, os.listdir, os.open
 
@@ -255,9 +282,9 @@ class Helper(unittest.TestCase):
             return f
         with mock.patch.object(sb, 'IS_MAC', True), mock.patch.object(os, 'scandir', spy(scan)), mock.patch.object(os, 'listdir', spy(listdir)), \
                 mock.patch.object(os, 'open', spy(opens)):
-            got = self.ask('Documents/app', '~/Desktop/app', 'code/link')
+            got = self.ask('Documents/app', '~/Desktop/app', *asked)
             sb._repos(home)
-            self.assertEqual(sorted(got), ['code/app', 'code/its-HEAD', 'code/its-config', 'code/leads', 'code/linked'])
+            self.assertEqual(sorted(got), sorted(['code/app', 'code/leads'] + extra))
             self.assertEqual([f for f, x in got.items() if not x.get('unread')], ['code/app'])
             self.assertEqual([p for p in seen if any(p.startswith(str(home / d)) for d in ('Desktop', 'Documents', 'Downloads', 'Library'))], [])
             os.environ['SB_ROOT'] = str(home / 'Desktop')  # the Claude folder the person picked is open already
@@ -872,6 +899,30 @@ class Server(unittest.TestCase):
         self.look()
         self.assertEqual(len(self.view()[0]['copies']), 1)
 
+    def test_incomplete_project_lists_keep_copies(self):
+        for self.cut, self.rows['tower'] in ((True, []), (False, None), (False, [None])):
+            self.look()
+            self.assertEqual(len(self.view()[0]['copies']), 2)
+
+    def test_unsent_project_folder_is_not_gone(self):
+        self.rows['tower'] = []
+        first = [f'a{i}' for i in range(200)]
+        self.p.fetch('tower', also=first + ['work/App'])
+        self.assertEqual(self.asked[-1], ('tower', sorted(first)))
+        self.assertTrue(self.p.seen['tower']['cut'])
+        self.assertEqual(self.p.seen['tower']['folders'], [row('work/App', **APP, chat_at=200)])
+        self.p.fetch('tower', also=['work/App'])
+        self.assertFalse(self.p.seen['tower']['cut'])
+        self.assertEqual(self.p.seen['tower']['folders'], [])
+
+    def test_project_view_uses_one_table(self):
+        from unittest.mock import patch
+        self.rows['desk'] = [row(f'item{i}') for i in range(100)]
+        self.look()
+        with patch.object(self.p, 'table', wraps=self.p.table) as table:
+            self.assertEqual(len(self.p.view()['projects']), 101)
+            table.assert_called_once()
+
     def test_a_cut_list_is_passed_on(self):
         at = lambda: self.app.get('/api/projects')['computers']['desk']['cut']
         self.assertFalse(at())
@@ -957,6 +1008,27 @@ class ProjectStatusTests(unittest.TestCase):
         self.assertTrue(non_git['ok'] and non_git['known'], non_git)
         self.assertFalse(non_git['git'])
 
+    def test_status_checks_overlap_and_share_one_deadline(self):
+        import threading
+        app = mock.Mock()
+        pair = threading.Barrier(2, timeout=5)
+        def answer(m, req, timeout):
+            pair.wait()
+            return dict(ok=True, known=True, git=False)
+        app._call.side_effect = answer
+        keys = [('a', 'app'), ('b', 'app')]
+        with mock.patch.object(projects, 'wait', wraps=projects.wait) as waited:
+            rows = projects.inspect_copies(app, keys, 25)
+        self.assertTrue(all(rows[k]['known'] for k in keys))
+        waited.assert_called_once()
+        self.assertLessEqual(waited.call_args.kwargs['timeout'], 25)
+        # Even a fast response after the deadline must not replace an incomplete result.
+        with mock.patch.object(projects, 'wait', return_value=(set(), set())):
+            app._call.side_effect = None
+            app._call.return_value = dict(ok=True, known=True, git=False)
+            rows = projects.inspect_copies(app, keys, 3)
+        self.assertTrue(all(not rows[k]['known'] for k in keys))
+
     def test_server_on_demand_status_never_marks_offline_as_matching(self):
         cfg_dir = self.tmp / 'srv'
         cfg_dir.mkdir()
@@ -998,6 +1070,12 @@ class ProjectStatusTests(unittest.TestCase):
         # GET /api/projects/status works too
         via_get = p.get('/api/projects/status', {'project': [pid]})
         self.assertTrue(via_get['ok'] and via_get['same_commit'] is True)
+
+        # A successful reply without the dirty check cannot establish matching copies.
+        del status_replies['laptop']['dirty']
+        partial = p.status(pid)
+        self.assertIsNone(partial['same_commit'])
+        self.assertFalse(next(c for c in partial['copies'] if c['machine'] == 'laptop')['known'])
 
         # Laptop has uncommitted work -> same_commit is False
         status_replies['laptop'] = dict(status_replies['laptop'], dirty=True, unstaged=2)

@@ -243,10 +243,12 @@ class HistoryTest(Chats):
         self.assertTrue(p.exists())
 
     def test_the_users_own_codex_is_left_out_unless_the_setting_is_on(self):
+        from tests.helpers import fixture_symlink
         own, linked = self.home / '.codex', self.chome('personal') / 'archived_sessions'
         self.write(self.items_chat())
         self.write([meta(SID_Y, self.cwd), ev('user_message', message='Mine')], SID_Y, own, 'archived_sessions')
-        linked.symlink_to(own / 'archived_sessions')  # an account's folder can lead there too
+        with self.subTest(link='archived sessions'):
+            fixture_symlink(own / 'archived_sessions', linked, target_is_directory=True)  # an account's folder can lead there too
         for on in (False, True, False):
             sb_options(self.sb, setup_own_codex=on)
             with self.subTest(on=on):
@@ -282,11 +284,12 @@ class HistoryTest(Chats):
 
     def test_two_folders_linked_to_one_place_stay_out_too(self):
         """~/.codex/sessions and an account's sessions can both be links to one synced folder."""
+        from tests.helpers import fixture_symlink
         synced, own, acct = self.root / 'synced', self.home / '.codex', self.chome('personal')
         self.write([meta(SID_Y, self.cwd), ev('user_message', message='Mine')], SID_Y, synced, '2026/12/01')
         own.mkdir(exist_ok=True)
-        (own / 'sessions').symlink_to(synced)
-        (acct / 'sessions').symlink_to(synced)
+        fixture_symlink(synced, own / 'sessions', target_is_directory=True)
+        fixture_symlink(synced, acct / 'sessions', target_is_directory=True)
         for on in (False, True, False):
             sb_options(self.sb, setup_own_codex=on)
             with self.subTest(on=on):
@@ -296,6 +299,7 @@ class HistoryTest(Chats):
 
     def test_an_account_whose_whole_folder_is_the_users_codex(self):
         """The account's folder is a link to ~/.codex or into it, or both are links to one other place."""
+        from tests.helpers import fixture_symlink
         own, acct, third = self.home / '.codex', self.chome('personal'), self.root / 'third'
         acct.rename(third)  # with what makes it an account's folder
         for how in ('a link', 'both links', 'inside'):
@@ -305,17 +309,17 @@ class HistoryTest(Chats):
                 elif p.exists():
                     p.rename(third)
             if how == 'both links':
-                own.symlink_to(third)
-                acct.symlink_to(third)
+                fixture_symlink(third, own, target_is_directory=True)
+                fixture_symlink(third, acct, target_is_directory=True)
             elif how == 'a link':
                 third.rename(own)
-                acct.symlink_to(own)
+                fixture_symlink(own, acct, target_is_directory=True)
             else:
                 (third / 'sessions').rename(self.root / 'kept')
                 own.mkdir()
                 third.rename(own / 'archived_sessions')
                 (self.root / 'kept').rename(own / 'archived_sessions' / 'sessions')
-                acct.symlink_to(own / 'archived_sessions')
+                fixture_symlink(own / 'archived_sessions', acct, target_is_directory=True)
             self.write([meta(SID_Y, self.cwd), ev('user_message', message='Mine')], SID_Y, acct)
             for on in (False, True, False):
                 sb_options(self.sb, setup_own_codex=on)
@@ -325,9 +329,10 @@ class HistoryTest(Chats):
                         self.rpc(verb, SID_Y, ok=on)
 
     def test_an_accounts_own_folder_is_read_when_the_users_codex_links_to_it(self):
+        from tests.helpers import fixture_symlink
         self.write(self.items_chat())
         (self.home / '.codex').mkdir(exist_ok=True)
-        (self.home / '.codex' / 'sessions').symlink_to(self.chome('personal') / 'sessions')
+        fixture_symlink(self.chome('personal') / 'sessions', self.home / '.codex' / 'sessions', target_is_directory=True)
         self.assertEqual(set(self.browse()), {SID_X})
 
     def test_turned_off_nothing_about_them_is_kept_here(self):

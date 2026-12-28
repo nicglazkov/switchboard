@@ -1,4 +1,4 @@
-import atexit, collections, functools, json, os, random, socket, sys, tempfile, importlib, time
+import atexit, collections, functools, json, os, random, socket, sys, tempfile, importlib, threading, time
 from pathlib import Path
 from unittest import mock
 
@@ -159,6 +159,29 @@ def until(test, what='', secs=30):
             raise AssertionError(f'never happened: {what or test}')
         time.sleep(0.005)
 
+class ObservedLock:
+    """Wrap a lock so a test can wait for another thread to try taking it."""
+    def __init__(self, lock):
+        self.lock = lock
+        self.changed = threading.Condition()
+        self.blocked = 0
+
+    def __enter__(self):
+        if not self.lock.acquire(blocking=False):
+            with self.changed:
+                self.blocked += 1
+                self.changed.notify_all()
+            self.lock.acquire()
+
+    def __exit__(self, *args):
+        self.lock.release()
+
+    def wait_for_contention(self, count=1):
+        with self.changed:
+            if not self.changed.wait_for(lambda: self.blocked >= count, timeout=10):
+                raise AssertionError(f'Expected {count} blocked lock attempts, saw {self.blocked}')
+
+
 class Waits(list):
     """What a module's code waits for, in place of a clock: while this is on, each Event.wait() of the module `m` adds
     (the time it would have waited at most, whether the event came)."""
@@ -217,3 +240,201 @@ def server_main(server, cfg, state, app):
     with mock.patch.dict(os.environ, env), mock.patch.object(server, 'App', app), mock.patch.object(server, 'REPEATS', None), \
             mock.patch.object(server.logfile, 'keep'):
         server.main()
+
+
+def fixture_symlink(target, link, *, target_is_directory=False):
+    """Try the fixture itself, including the volume, target type and account."""
+    try:
+        os.symlink(target, link, target_is_directory=target_is_directory)
+    except OSError as e:
+        if os.name != 'nt' or getattr(e, 'winerror', None) not in (5, 1314):
+            raise
+        from unittest import SkipTest
+        kind = 'directory' if target_is_directory else 'file'
+        raise SkipTest(f'Windows denied this {kind} symbolic link (error {e.winerror}).') from e
+
+
+def require_junction(parent):
+    if os.name != 'nt':
+        return
+    import _winapi
+    with tempfile.TemporaryDirectory(dir=str(parent)) as d:
+        target, link = Path(d, 'folder'), Path(d, 'link')
+        target.mkdir()
+        try:
+            _winapi.CreateJunction(str(target), str(link))
+        except OSError as e:
+            if getattr(e, 'winerror', None) not in (1, 5, 50, 1314):
+                raise
+            from unittest import SkipTest
+            raise SkipTest(f'Windows denied a local directory junction (error {e.winerror}).') from e
+        if not link.samefile(target):
+            raise AssertionError('The new junction does not point to its target.')
+
+
+def check_shell_denial(result, shell):
+    """Only use the failed fixture command's own signal pipe diagnostic."""
+    import re
+    from unittest import SkipTest
+    if os.name != 'nt' or not result.returncode:
+        return
+    err = result.stderr or ''
+    if isinstance(err, bytes):
+        err = err.decode('utf-8', 'replace')
+    if re.search(r"couldn't create signal pipe, Win32 error 5\s*$", err, re.MULTILINE):
+        raise SkipTest(f'Windows denied {shell} its signal pipe.')
+
+
+def require_named_pipe():
+    from contextlib import ExitStack
+    from multiprocessing.connection import Listener, Client
+    from unittest import SkipTest
+    address = r'\\.\pipe\SwitchboardCodex-' + os.urandom(10).hex()
+    with ExitStack() as stack:
+        try:
+            listener = stack.enter_context(Listener(address, family='AF_PIPE'))
+            stack.enter_context(Client(address, family='AF_PIPE'))
+            stack.enter_context(listener.accept())
+        except PermissionError as e:
+            if getattr(e, 'winerror', None) != 5:
+                raise
+            raise SkipTest('Windows denied a local named pipe connection.') from e
+
+
+# Only the disposable host joins a job. Assigning another process from the
+# test runner needs different rights. Never put the runner itself in a job.
+_JOB_CHECK = """
+import ctypes, sys
+from ctypes import wintypes as w
+kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+kernel.CreateJobObjectW.restype = kernel.GetCurrentProcess.restype = w.HANDLE
+kernel.CreateJobObjectW.argtypes = (ctypes.c_void_p, w.LPCWSTR)
+kernel.AssignProcessToJobObject.argtypes = (w.HANDLE, w.HANDLE)
+ctypes.set_last_error(0)
+job = kernel.CreateJobObjectW(None, sys.argv[1] or None)
+if job and ctypes.get_last_error() == 183:
+    raise ctypes.WinError(183)
+if not job or not kernel.AssignProcessToJobObject(job, kernel.GetCurrentProcess()):
+    err = ctypes.get_last_error()
+    if err == 5:
+        sys.exit(73)
+    raise ctypes.WinError(err)
+"""
+
+
+def require_job(*, codex=False):
+    import subprocess
+    from unittest import SkipTest
+    name = 'Global\\SwitchboardCodex-' + os.urandom(10).hex() if codex else ''
+    r = subprocess.run([sys.executable, '-c', _JOB_CHECK, name], timeout=15,
+                       creationflags=0x208 if codex else 0)
+    if r.returncode == 73:
+        raise SkipTest('Windows denied a host creating or joining its own job.')
+    r.check_returncode()
+
+
+def require_window_list():
+    import ctypes
+    from ctypes import wintypes
+    from unittest import SkipTest
+    callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user = ctypes.WinDLL('user32', use_last_error=True)
+    ctypes.set_last_error(0)
+    if not user.EnumWindows(callback(lambda *_: True), 0):
+        err = ctypes.get_last_error()
+        if err == 5:
+            raise SkipTest('Windows denied desktop window enumeration.')
+        raise ctypes.WinError(err)
+
+
+def require_process_list(pid):
+    import subprocess
+    from unittest import SkipTest
+    r = subprocess.run(['tasklist', '/FI', f'PID eq {pid}', '/FO', 'CSV', '/NH'],
+                       capture_output=True, timeout=15)
+    if r.returncode and not r.stdout.strip() and r.stderr.strip().lower() == b'error: access is denied.':
+        raise SkipTest('Windows denied tasklist access to the listener.')
+    r.check_returncode()
+
+
+_CHILD_TEMP = """
+import errno, os, shutil, sys, tempfile
+owner = sys.argv[1] == 'owner'
+root = None
+denied = False
+try:
+    root = tempfile.mkdtemp(prefix='sbt-' if owner else 'tmp')
+    if not owner:
+        os.mkdir(os.path.join(root, 'docs'))
+    path = os.path.join(root, '.sbt-pid' if owner else 'branding.toml')
+    with open(path, 'wb') as f:
+        f.write(b'1')
+    with open(path, 'rb') as f:
+        if f.read() != b'1':
+            raise RuntimeError('temporary file did not round trip')
+except PermissionError as exc:
+    winerror = getattr(exc, 'winerror', None)
+    if winerror != 5 and not (winerror is None and exc.errno == errno.EACCES):
+        raise
+    denied = True
+finally:
+    if root is not None:
+        shutil.rmtree(root, ignore_errors=denied)
+if denied:
+    print('child temp denied')
+"""
+
+
+def require_child_temp(env, *, owner=False):
+    """Probe only a failed child, under its own temp parent. Never cache across fixtures."""
+    if os.name != 'nt':
+        return
+    import subprocess
+    from unittest import SkipTest
+    result = subprocess.run([sys.executable, '-c', _CHILD_TEMP, 'owner' if owner else 'export'],
+                            env=env, stdout=subprocess.PIPE, text=True, timeout=15, check=True)
+    if result.stdout == 'child temp denied\n':
+        raise SkipTest('Windows denied a child process access to its own temporary folder.')
+
+
+def require_wmi(pid):
+    import subprocess
+    from unittest import SkipTest
+    query = ("try { "
+             f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}' -ErrorAction Stop; "
+             "} catch { if ($_.CategoryInfo.Category -eq 'PermissionDenied' -or "
+             "$_.Exception.HResult -in -2147024891,-2147217405) { exit 73 }; throw }; "
+             "if (!$p.CommandLine) { exit 1 }")
+    r = subprocess.run(['powershell', '-NoProfile', '-NonInteractive', '-Command', query],
+                       capture_output=True, timeout=20)
+    if r.returncode == 73:
+        raise SkipTest('Windows denied CIM access to the child command line.')
+    r.check_returncode()
+
+
+def installer_bash():
+    import shutil
+    if os.name == 'nt':
+        git = shutil.which('git')
+        if git:
+            candidate = Path(git).parent.parent / 'bin' / 'bash.exe'
+            if candidate.is_file():
+                return str(candidate)
+        candidate = Path(os.environ.get('ProgramFiles', 'C:/Program Files')) / 'Git/bin/bash.exe'
+        if candidate.is_file():
+            return str(candidate)
+    return shutil.which('bash') or 'bash'
+
+
+def run_installer_bash(command, **kwargs):
+    import subprocess
+    from unittest import SkipTest
+    bash = installer_bash()
+    try:
+        result = subprocess.run([bash, '-c', command], **kwargs)
+    except FileNotFoundError:
+        if os.name != 'nt' or bash != 'bash' or 'cwd' in kwargs and not os.path.isdir(kwargs['cwd']):
+            raise
+        raise SkipTest('Windows could not find Bash for the installer test.')
+    check_shell_denial(result, 'Bash')
+    return result

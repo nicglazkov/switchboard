@@ -11,7 +11,9 @@ On Mac, Windows or Linux, open **Scheduled work** on the board. On iPhone, open 
 
 The home computer keeps the instructions, launch settings, times and recent results. It needs to be running to start work. A previous run still working or waiting for you can hold up the next one. Budget limits still apply.
 
-Use **Edit** to change future starts. **Pause** keeps the schedule. **Resume** turns it back on. Deleting a schedule removes future starts. To stop a running chat, open that chat. On desktop, **Run now** requests an extra run.
+If Switchboard can't confirm that the last run ended, the schedule explains why and skips new starts. Look in Activity for the missed start. Check Starts later and the previous chat on its computer, and reconnect that computer if needed. Once Switchboard sees that the chat is idle or stopped, the next scheduled start can go ahead. Skipped starts stay skipped.
+
+Use **Edit** to change future starts. Desktop keeps the schedule’s time zone. If the form offers to keep the current timing, leave the timing blank to change just the instructions. **Pause** keeps the schedule. **Resume** turns it back on. Deleting a schedule removes future starts. To stop a running chat, open that chat. On desktop, **Run now** requests an extra run.
 
 ## Catch up in Activity
 

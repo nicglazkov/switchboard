@@ -611,6 +611,32 @@ impl BoardView {
             .into_any_element()
     }
 
+    fn change_copy(
+        &self,
+        busy: String,
+        cx: &mut gpui::Context<Self>,
+        change: impl FnOnce(&sb_core::Core) -> Result<sb_core::failover::ForkSummary, sb_core::CoreError> + Send + 'static,
+    ) {
+        self.app.update(cx, |s, cx| {
+            if !s.busy.insert(busy.clone()) {
+                return;
+            }
+            cx.notify();
+            let core = s.core.clone();
+            cx.spawn(async move |app, cx| {
+                let result = cx.background_executor().spawn(async move { change(&core) }).await;
+                let _ = app.update(cx, |s, cx| {
+                    if let Some(reason) = finish_copy(&mut s.busy, &busy, result) {
+                        s.toast("Couldn't confirm the change to the chat copy.", Some(reason), true, cx);
+                    }
+                    s.refresh_in(std::time::Duration::from_millis(200), cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        });
+    }
+
     /// Banners shown when a sleeping computer wakes up and both copies were kept (#227).
     fn failover_banners(&self, c: &Ctx, g: Geo) -> Vec<AnyElement> {
         let t = c.t;
@@ -627,6 +653,7 @@ impl BoardView {
                 let fid4 = fork.id.clone();
                 let orig_label = fork.orig_label.clone();
                 let dst_label = fork.dst_label.clone();
+                let pending = c.app.busy.contains(&format!("resolve:{}", fork.id));
                 let msg = format!(
                     "Both copies kept: {orig_label} woke up while a copy ran on {dst_label}. Pushing and deploying stay paused until you choose."
                 );
@@ -644,6 +671,7 @@ impl BoardView {
                     .justify_between()
                     .gap(px(12.))
                     .child(ui::wrap(msg).text_size(px(12.5)).text_color(t.cold))
+                    .when(pending, |d| d.child("Saving choice…"))
                     .child(
                         div()
                             .flex_none()
@@ -657,20 +685,10 @@ impl BoardView {
                                     .text_size(px(12.))
                                     .child(format!("Keep {dst_label}"))
                                     .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        let core = this.app.read(cx).core.clone();
                                         let id = fid1.clone();
-                                        cx.spawn(async move |this, cx| {
-                                            let _ = cx
-                                                .background_executor()
-                                                .spawn(async move { core.failover_resolve(&id, "keep_moved") })
-                                                .await;
-                                            let _ = this.update(cx, |v, cx| {
-                                                v.app.update(cx, |s, cx| {
-                                                    s.refresh_in(std::time::Duration::from_millis(200), cx)
-                                                });
-                                            });
-                                        })
-                                        .detach();
+                                        this.change_copy(format!("resolve:{id}"), cx, move |core| {
+                                            core.failover_resolve_primary(&id, "keep_moved", None)
+                                        });
                                     })),
                             )
                             .child(
@@ -679,20 +697,10 @@ impl BoardView {
                                     .text_size(px(12.))
                                     .child(format!("Keep {orig_label}"))
                                     .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        let core = this.app.read(cx).core.clone();
                                         let id = fid2.clone();
-                                        cx.spawn(async move |this, cx| {
-                                            let _ = cx
-                                                .background_executor()
-                                                .spawn(async move { core.failover_resolve(&id, "keep_original") })
-                                                .await;
-                                            let _ = this.update(cx, |v, cx| {
-                                                v.app.update(cx, |s, cx| {
-                                                    s.refresh_in(std::time::Duration::from_millis(200), cx)
-                                                });
-                                            });
-                                        })
-                                        .detach();
+                                        this.change_copy(format!("resolve:{id}"), cx, move |core| {
+                                            core.failover_resolve_primary(&id, "keep_original", None)
+                                        });
                                     })),
                             )
                             .child(
@@ -701,22 +709,10 @@ impl BoardView {
                                     .text_size(px(12.))
                                     .child(format!("Keep both ({dst_label} pushes)"))
                                     .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        let core = this.app.read(cx).core.clone();
                                         let id = fid3.clone();
-                                        cx.spawn(async move |this, cx| {
-                                            let _ = cx
-                                                .background_executor()
-                                                .spawn(async move {
-                                                    core.failover_resolve_primary(&id, "keep_both", Some("moved"))
-                                                })
-                                                .await;
-                                            let _ = this.update(cx, |v, cx| {
-                                                v.app.update(cx, |s, cx| {
-                                                    s.refresh_in(std::time::Duration::from_millis(200), cx)
-                                                });
-                                            });
-                                        })
-                                        .detach();
+                                        this.change_copy(format!("resolve:{id}"), cx, move |core| {
+                                            core.failover_resolve_primary(&id, "keep_both", Some("moved"))
+                                        });
                                     })),
                             )
                             .child(
@@ -725,22 +721,10 @@ impl BoardView {
                                     .text_size(px(12.))
                                     .child(format!("Keep both ({orig_label} pushes)"))
                                     .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        let core = this.app.read(cx).core.clone();
                                         let id = fid4.clone();
-                                        cx.spawn(async move |this, cx| {
-                                            let _ = cx
-                                                .background_executor()
-                                                .spawn(async move {
-                                                    core.failover_resolve_primary(&id, "keep_both", Some("original"))
-                                                })
-                                                .await;
-                                            let _ = this.update(cx, |v, cx| {
-                                                v.app.update(cx, |s, cx| {
-                                                    s.refresh_in(std::time::Duration::from_millis(200), cx)
-                                                });
-                                            });
-                                        })
-                                        .detach();
+                                        this.change_copy(format!("resolve:{id}"), cx, move |core| {
+                                            core.failover_resolve_primary(&id, "keep_both", Some("original"))
+                                        });
                                     })),
                             ),
                     )
@@ -1648,6 +1632,8 @@ impl BoardView {
                     let orig_m = s.machine.clone();
                     let orig_sid = s.sid.clone();
                     let orig_label = s.machine_label.clone();
+                    let busy = format!("carry:{}", s.key);
+                    let pending = c.app.busy.contains(&busy);
                     d.child(
                         ui::line_btn(&t, SharedString::from(format!("carry-{orig_m}-{orig_sid}")), 26.)
                             .mt(px(2.))
@@ -1656,23 +1642,13 @@ impl BoardView {
                             .tooltip(ui::tip_text(format!(
                                 "Start an isolated copy on {dst_label} from the last checkpoint. {orig_label} may have newer work."
                             )))
-                            .child(format!("Carry on on {dst_label}"))
+                            .child(if pending { "Starting copy…".to_string() } else { format!("Carry on on {dst_label}") })
                             .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 cx.stop_propagation();
-                                let core = this.app.read(cx).core.clone();
                                 let (m, sid, to) = (orig_m.clone(), orig_sid.clone(), dst_name.clone());
-                                cx.spawn(async move |this, cx| {
-                                    let _ = cx
-                                        .background_executor()
-                                        .spawn(async move { core.failover_carry_on(&m, &sid, Some(&to)) })
-                                        .await;
-                                    let _ = this.update(cx, |v, cx| {
-                                        v.app.update(cx, |s, cx| {
-                                            s.refresh_in(std::time::Duration::from_millis(200), cx)
-                                        });
-                                    });
-                                })
-                                .detach();
+                                this.change_copy(busy.clone(), cx, move |core| {
+                                    core.failover_carry_on(&m, &sid, Some(&to))
+                                });
                             })),
                     )
                 },
@@ -1918,6 +1894,27 @@ impl BoardView {
             .child(slot(replaced, replaced_w))
             .child(slot(notices, notices_w))
     }
+}
+
+fn finish_copy<T, E: std::fmt::Display>(
+    pending: &mut std::collections::HashSet<String>,
+    key: &str,
+    result: Result<T, E>,
+) -> Option<String> {
+    pending.remove(key);
+    result.err().map(|e| format!("{e} Check the board before trying again."))
+}
+
+#[test]
+fn a_lost_copy_reply_does_not_say_the_copy_failed() {
+    let mut pending = std::collections::HashSet::from(["carry:a".to_string(), "resolve:b".to_string()]);
+    assert_eq!(finish_copy(&mut pending, "carry:a", Ok::<_, &str>(())), None);
+    assert!(!pending.contains("carry:a") && pending.contains("resolve:b"));
+    assert_eq!(
+        finish_copy(&mut pending, "resolve:b", Err::<(), _>("Connection lost.")),
+        Some("Connection lost. Check the board before trying again.".into())
+    );
+    assert!(pending.is_empty());
 }
 
 /// Keep the note and actions on separate lines at narrow widths, even with a short note.

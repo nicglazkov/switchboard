@@ -1,7 +1,7 @@
 import json, os, sys, threading, time, unittest, unittest.mock, urllib.request, urllib.error
 from pathlib import Path
 from tempfile import mkdtemp
-from tests.helpers import curl_sent, until
+from tests.helpers import curl_sent
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
 import fleet, guard, apns, server  # noqa: E402
 
@@ -455,14 +455,15 @@ class HttpTest(unittest.TestCase):
             self.app.fleet.set_answers('desk', key, False)
             self.app.fleet.state['desk']['features'] = had
 
-    def test_server_page_routes(self):
+    @unittest.mock.patch.object(server.serverctl, '_probe', return_value=None)
+    def test_server_page_routes(self, probe):
         st, body = self.req('/api/server')
         self.assertEqual(st, 200)
         i = json.loads(body)
         win = os.name == 'nt'
         self.assertEqual(i['mode'], 'windows' if win else 'checkout')  # tests run from the repository
         self.assertFalse(i['can_manage'])
-        self.assertIn('run the server installer again' if win else 'git pull', i['why_not'])
+        self.assertIn('standard installation with sign-in tasks' if win else 'git pull', i['why_not'])
         self.assertEqual(self.req('/api/server/logs?part=../x')[0], 400)
         self.assertEqual(self.req('/api/server/update', {'version': '9.9.9', 'sha256': 'a' * 64})[0], 409)
         self.assertEqual(self.req('/api/server/restart', {})[0], 409)
@@ -495,25 +496,37 @@ class HttpTest(unittest.TestCase):
             time.sleep(0.02)
         self.assertEqual(verbs, ['mkdir', 'start'])
 
+    def held_timers(self):
+        callbacks = []
+
+        def timer(delay, fn):
+            return unittest.mock.Mock(start=lambda: callbacks.append(fn))
+        self.addCleanup(setattr, self.app.guard, 'timer', self.app.guard.timer)
+        self.app.guard.timer = timer
+        return callbacks
+
     def test_guard_event_pushes_unless_answered(self):
+        callbacks = self.held_timers()
         self.pushes.clear()
         self.req('/api/event', {'event': 'guard', 'machine': 'desk', 'session_id': 'S1', 'ctx': 640000, 'idle': 3600 * 9, 'title': 'Lights'})
         self.req('/api/event', {'event': 'guard', 'machine': 'desk', 'session_id': 'S2', 'ctx': 640000, 'idle': 3600 * 9, 'title': 'Other'})
         self.req('/api/event', {'event': 'guard_answer', 'machine': 'desk', 'session_id': 'S2'})
-        until(lambda: self.pushes, 'the push')
-        time.sleep(0.3)  # and no second one
+        self.assertEqual(len(callbacks), 2)
+        for fire in callbacks:
+            fire()  # even the callback racing the answer
         self.assertEqual(len(self.pushes), 1)
         self.assertIn('Lights', self.pushes[0][1])
         self.assertEqual(self.pushes[0][2], '/s/desk/S1')
         self.assertEqual(self.pushes[0][3:], ('held', 'held-S1'))  # replaces an older one for the chat on the phone
 
     def test_a_guard_event_with_an_id_that_is_no_session_id_is_refused(self):
+        callbacks = self.held_timers()
         self.pushes.clear()
         for ev in ('guard', 'guard_answer'):
             for sid in ('S9\r\nx-injected: 1', '../../etc', 'a' * 65, ''):
                 st, b = self.req('/api/event', {'event': ev, 'machine': 'desk', 'session_id': sid, 'title': 'Lights'})
                 self.assertEqual((st, json.loads(b)['error']), (400, 'bad event'), (ev, sid))
-        time.sleep(0.2)
+        self.assertEqual(callbacks, [])
         self.assertEqual(self.pushes, [])
         self.assertEqual(self.app.guard.pending, {})
 
@@ -545,6 +558,7 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(calls, ['desk'])
 
     def test_each_kind_of_notification_can_be_turned_off(self):
+        callbacks = self.held_timers()
         st, b = self.req('/api/prefs')
         self.assertEqual([n['key'] for n in json.loads(b)['notify_kinds']], ['ask', 'finished', 'held', 'jobs', 'budget'])
         self.assertEqual([n['key'] for n in json.loads(b)['notify_kinds'] if n['on']], ['ask', 'held'], 'only what a chat of yours waits for')
@@ -556,7 +570,8 @@ class HttpTest(unittest.TestCase):
         try:
             self.pushes.clear()
             self.req('/api/event', {'event': 'guard', 'machine': 'desk', 'session_id': 'S9', 'ctx': 640000, 'idle': 3600 * 9, 'title': 'Off'})
-            time.sleep(0.3)
+            self.assertEqual(len(callbacks), 1)
+            callbacks[0]()
             self.assertEqual(self.pushes, [])
         finally:
             self.req('/api/prefs', {'notify': {'held': True}})

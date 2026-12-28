@@ -181,6 +181,21 @@ class AgyUsageStandInTests(unittest.TestCase):
         self.opt_patch.start()
         self.nowin_patch = mock.patch.object(sb, '_agy_no_window', return_value=True)
         self.nowin_patch.start()
+        # Run the same Python fixture where CreateProcess does not interpret a shebang.
+        if os.name == 'nt':
+            ask = sb.agy_usage_ask
+
+            def launch(argv, **kwargs):
+                return sb.subprocess.run([sys.executable, *argv], **kwargs)
+
+            def fixture(exe, run=None, env=None):
+                if exe == str(self.fake_agy) and run is None:
+                    run = launch
+                return ask(exe, run=run, env=env)
+
+            patch = mock.patch.object(sb, 'agy_usage_ask', fixture)
+            patch.start()
+            self.addCleanup(patch.stop)
         sb.agy_signed_put(True, now=T0)
 
     def tearDown(self):

@@ -23,6 +23,7 @@ may be the last good one, so the damaged file stays where it is until the copy o
 import contextlib
 import json
 import os
+import stat
 import threading
 import time
 from pathlib import Path
@@ -54,7 +55,10 @@ def _parse(raw, shape, check):
     """The JSON in `raw`. ValueError when there is none, or it is not what the store holds."""
     if not raw.strip(b'\x00 \t\r\n'):
         raise ValueError('empty')
-    d = json.loads(raw.decode('utf-8'))
+    try:
+        d = json.loads(raw.decode('utf-8'))
+    except RecursionError as exc:
+        raise ValueError('nested too deeply') from exc
     if shape is not None and not isinstance(d, shape):
         raise ValueError('wrong type')
     if check is not None and not check(d):
@@ -277,7 +281,7 @@ def load(path, default, shape=dict, check=None, keep=False):
         try:
             put(path, copy, mode=bak_mode)
         except OSError:
-            pass  # still answered from the copy, and the next load tries again
+            _looked.discard(key)  # still answered from the copy, and the next load tries again
         return d, RECOVERED
 
 
@@ -397,20 +401,21 @@ def put(path, data, tmp=None, mode=None, keep_bak=False, force=False, fresh=Fals
                 mark_replaced = True
     tmp = Path(tmp) if tmp is not None else path.with_name(f'{path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
     raw = data.encode('utf-8') if isinstance(data, str) else data
-    bak, copied = _bak(path), False
+    bak, copied, retired = _bak(path), False, None
     try:
         _write(tmp, raw, mode)
         with _lock:
             old = _owed.get(str(path), ...)
+        owed = old is not ...
         if old is ...:
             old = _was(bak) if fresh else False
         if keep_bak and not fresh and backup(path, link=True):
             with _lock:
                 _owed.pop(str(path), None)
+            owed = False
         if fresh:
             # The copy gets the new contents first. So at every moment one whole file is there, also when the store
             # itself is missing or was put aside, and at the end what was taken out is in neither.
-            # A copy that will not open could not be put back, so it is left alone until the store is saved.
             new = path.with_name(f'{bak.name}.{os.getpid()}.{threading.get_ident()}.tmp')
             try:
                 if old is False:
@@ -420,9 +425,26 @@ def put(path, data, tmp=None, mode=None, keep_bak=False, force=False, fresh=Fals
                 copied = True
             except OSError:
                 _unlink(new)
+        if (fresh or owed) and not copied:
+            # If the backup cannot be updated, retire it before committing a removal.
+            # Only do this while the main file still holds a readable copy.
+            try:
+                if not stat.S_ISREG(bak.lstat().st_mode):
+                    raise Broken(f"Check the backup file for {path.name} and try again.")
+            except FileNotFoundError:
+                pass
+            else:
+                try:
+                    _parse(path.read_bytes(), None, None)
+                except ValueError as exc:
+                    raise Broken(f"Couldn't update the backup for {path.name}. Check the file and try again.") from exc
+                retired = bak.with_name(f'{bak.name}.old.{os.getpid()}.{threading.get_ident()}.tmp')
+                _swap(bak, retired)
         try:
             _swap(tmp, path)
         except OSError as e:
+            if retired is not None:
+                _swap(retired, bak)
             with _lock:
                 restore = copied or str(path) in _owed
             if restore:
@@ -434,9 +456,9 @@ def put(path, data, tmp=None, mode=None, keep_bak=False, force=False, fresh=Fals
                     _owed.pop(str(path), None)
             raise
         with _lock:
-            owed = _owed.pop(str(path), False) is not False
-        if (fresh or owed) and not copied:
-            _unlink(bak)  # no copy at all, rather than one from before the change
+            _owed.pop(str(path), None)
+        if retired is not None:
+            _unlink(retired)
     except BaseException:
         _unlink(tmp)
         raise

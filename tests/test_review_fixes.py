@@ -108,7 +108,7 @@ class SeedPathTest(HookBase):
         used = list(self.sb.paths_q()['seeds'].glob(f'{old_id}*'))
         self.assertEqual(len(used), 1)
         os.utime(used[0], (time.time() - 8 * 86400,) * 2)
-        with mock.patch.object(self.sb, 'claude_procs', return_value={}):
+        with mock.patch.object(self.sb, 'claude_procs', return_value={1: {'name': 'init'}}):
             self.sb.prune_seeds(time.time())  # part of the hourly tidy
         self.assertFalse(used[0].exists())
 

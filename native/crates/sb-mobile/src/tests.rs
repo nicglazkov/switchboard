@@ -549,10 +549,17 @@ fn a_changed_network_dials_again_on_the_same_ports() {
     let (phone, info) = paired_phone(&home);
     let ports = phone.start(info.clone()).unwrap();
     assert!(ok(ports.api, &ports.gate));
+    let old = lock(&phone.inner).running.as_ref().unwrap().link.as_ref().unwrap().1.clone();
     phone.network_changed();
-    // dial starts the tunnel task. The old peer may still be closing at home, and the state can still be its own.
-    until("the original port carries the new connection", || {
-        phone.status().state == LinkState::Connected && ok(ports.api, &ports.gate)
+    until("the new tunnel carries requests on the original port", || {
+        let ready = lock(&phone.inner)
+            .running
+            .as_ref()
+            .unwrap()
+            .link
+            .as_ref()
+            .is_some_and(|(_, tunnel, _)| !Arc::ptr_eq(&old, tunnel) && tunnel.status().connected);
+        ready && ok(ports.api, &ports.gate)
     });
     assert_eq!(phone.start(info).unwrap(), ports);
     until("one connection at home", || home.ep.peers().len() == 1);
@@ -792,6 +799,36 @@ fn the_listener_hears_each_change_once() {
     phone.start(info).unwrap();
     until("connected", || phone.status().state == LinkState::Connected);
     assert_eq!(heard.0.lock().unwrap().len(), n, "nobody is told after clear_listener");
+}
+
+#[test]
+fn direct_addresses_are_saved_before_the_pairing_callback() {
+    struct Saved(PathBuf, String, Arc<Mutex<Vec<SocketAddr>>>);
+    impl LinkListener for Saved {
+        fn changed(&self, _: LinkStatus) {
+            *self.2.lock().unwrap() = store::load(&self.0, &self.1);
+        }
+    }
+    let home = home();
+    let phone = phone();
+    let heard = Arc::new(Mutex::new(vec![]));
+    phone.set_listener(Box::new(Saved(phone.dir.clone(), home.key_id.to_string(), heard.clone())));
+    let addrs = home.addrs();
+    assert!(!addrs.is_empty());
+    phone.pair_at(&home.link(), "Phone", addrs.clone()).unwrap();
+    assert_eq!(heard.lock().unwrap().first(), addrs.first());
+}
+
+#[test]
+fn failed_pairing_tells_the_listener_the_link_stopped() {
+    let home = home();
+    let (phone, info) = paired_phone(&home);
+    let heard = Arc::new(Heard(Mutex::new(vec![])));
+    phone.set_listener(Box::new(heard.clone()));
+    phone.start(info).unwrap();
+    until("connected is heard", || heard.0.lock().unwrap().iter().any(|s| s.state == LinkState::Connected));
+    assert_eq!(phone.pair(home.link(), "Phone".into()).unwrap_err().message(), words::NEEDS_ADDRESS);
+    assert_eq!(heard.0.lock().unwrap().last(), Some(&LinkStatus::stopped()));
 }
 
 #[test]

@@ -94,6 +94,10 @@ fn rank(s: &sb_core::Session, now: f64) -> u8 {
     }
 }
 
+fn chat_score(query: &str, text: impl FnOnce() -> String) -> u32 {
+    if query.is_empty() { 1 } else { search::score(&text(), query) }
+}
+
 impl BoardView {
     fn commands(&self, cx: &App) -> Vec<PalRow> {
         let app = self.app.read(cx);
@@ -278,20 +282,21 @@ impl BoardView {
             .filter(|s| !app.is_hidden(&s.key) && (!s.stale || !q.is_empty()))
             .filter(|s| self.solo.as_deref().is_none_or(|m| m == s.machine))
             .filter_map(|s| {
-                let chips: Vec<String> = s.chips(true).into_iter().map(|c| c.long).collect();
-                let group = app.snap.group_of(s).map(|g| g.name.as_str()).unwrap_or("");
-                let under = app.parent_name(s).unwrap_or_default();
-                let text = format!(
-                    "{} {} {} {} {} {} {group} {under} {}",
-                    s.topic,
-                    s.machine_label,
-                    s.project,
-                    s.folder,
-                    s.tag.as_deref().unwrap_or(""),
-                    chips.join(" "),
-                    app.runs(s).name()
-                );
-                let sc = search::score(&text, q);
+                let sc = chat_score(q, || {
+                    let chips: Vec<String> = s.chips(true).into_iter().map(|c| c.long).collect();
+                    let group = app.snap.group_of(s).map(|g| g.name.as_str()).unwrap_or("");
+                    let under = app.parent_name(s).unwrap_or_default();
+                    format!(
+                        "{} {} {} {} {} {} {group} {under} {}",
+                        s.topic,
+                        s.machine_label,
+                        s.project,
+                        s.folder,
+                        s.tag.as_deref().unwrap_or(""),
+                        chips.join(" "),
+                        app.runs(s).name()
+                    )
+                });
                 (sc > 0).then_some((sc, s))
             })
             .collect();
@@ -701,7 +706,14 @@ fn pal_row(t: &Theme, r: &PalRow, i: usize, on: bool, cx: &mut gpui::Context<Boa
 
 #[cfg(test)]
 mod tests {
-    use super::{pal_at, pal_empty};
+    use super::{chat_score, pal_at, pal_empty};
+
+    #[test]
+    fn opening_the_palette_skips_building_search_text_for_every_chat() {
+        assert_eq!(chat_score("", || panic!("no query")), 1);
+        assert_eq!(chat_score("file", || "Files".into()), 3);
+        assert_eq!(chat_score("file", || "Other".into()), 0);
+    }
 
     #[test]
     fn the_marked_row_follows_a_list_that_got_shorter() {

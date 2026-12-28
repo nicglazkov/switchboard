@@ -13,12 +13,14 @@ struct Evidence {
     sid: String,
     label: String,
     summary: Entity<TextareaState>,
+    questions: std::collections::HashMap<String, Entity<TextareaState>>,
     source: Entity<InputState>,
     description: Entity<InputState>,
     pending: Value,
     saved: Value,
     previews: Vec<String>,
     pictures: Vec<(String, Option<Arc<RenderImage>>)>,
+    draft_pictures: Vec<(String, Option<Arc<RenderImage>>)>,
     reference: (String, String),
     busy: bool,
     opened: String,
@@ -59,6 +61,7 @@ pub fn open(machine: String, sid: String, label: String, reply: Option<&str>, cx
                 checks: String::new(),
                 last_reply,
                 excerpt: String::new(),
+                questions: Default::default(),
                 summary: cx.new(|cx| TextareaState::new(window, cx).placeholder("Describe the change").auto_grow(3, 8)),
                 source: cx.new(|cx| InputState::new(window, cx).placeholder("preview.png")),
                 description: cx.new(|cx| InputState::new(window, cx).placeholder("Describe the view and theme")),
@@ -66,6 +69,7 @@ pub fn open(machine: String, sid: String, label: String, reply: Option<&str>, cx
                 saved: Value::Null,
                 previews: Vec::new(),
                 pictures: Vec::new(),
+                draft_pictures: Vec::new(),
             };
             view.ask("status", cx);
             view
@@ -111,6 +115,13 @@ fn pictures(data: &Value) -> Vec<(String, Option<Arc<RenderImage>>)> {
     out
 }
 
+// A picture receipt contains only the pair. Keep review history if the next status request fails.
+fn replace_pair(saved: &mut Value, mut receipt: Value) {
+    for key in ["before", "after", "version"] {
+        saved[key] = receipt[key].take();
+    }
+}
+
 fn can_save_preview(images: &[(String, Option<Arc<RenderImage>>)]) -> bool {
     matches!(images, [(_, Some(_))])
 }
@@ -119,6 +130,64 @@ fn can_save_preview(images: &[(String, Option<Arc<RenderImage>>)]) -> bool {
 fn unreadable_previews_cannot_replace_a_saved_pair() {
     assert!(!can_save_preview(&[]));
     assert!(!can_save_preview(&[("Preview".into(), None)]));
+}
+
+fn select_reference(current: &mut (String, String), next: &(String, String), busy: bool) -> bool {
+    if busy {
+        return false;
+    }
+    current.clone_from(next);
+    true
+}
+
+fn conversation<'a>(saved: &'a Value, ticket: &str) -> Option<Vec<&'a Value>> {
+    let mut rows = std::collections::HashMap::new();
+    for row in saved["reviews"].as_array()? {
+        if let Some(id) = row["ticket"].as_str()
+            && rows.insert(id, row).is_some()
+        {
+            return None;
+        }
+    }
+    let mut turns = vec![rows.remove(ticket)?];
+    while let Some(parent) = turns.last()?["parent"].as_str() {
+        turns.push(rows.remove(parent)?);
+    }
+    turns.reverse();
+    Some(turns)
+}
+
+fn can_ask(saved: &Value, turn: &Value) -> bool {
+    saved["followups"] == true
+        && text(saved, "unavailable").is_empty()
+        && matches!(turn["state"].as_str(), Some("clean" | "answered"))
+        && !text(turn, "account").is_empty()
+}
+
+fn matches_preview(preview: &Value, turn: &Value) -> bool {
+    preview["parent"] == turn["ticket"]
+        && preview["account"] == turn["account"]
+        && !text(turn, "ticket").is_empty()
+        && !text(turn, "account").is_empty()
+}
+
+fn review_reply(op: &str, request: &Value, reply: Value) -> Result<Value, sb_core::CoreError> {
+    let valid = match op {
+        "preview" => {
+            let preview = &reply["preview"];
+            !text(&reply, "ticket").is_empty()
+                && !text(preview, "account").is_empty()
+                && preview["prompt"].as_str().is_some_and(|s| !s.trim().is_empty())
+                && preview["parent"] == request["ref"]
+                && (request["ref"].is_null() || preview["account"] == request["account"])
+        }
+        "start" => !text(request, "ticket").is_empty() && reply["review"]["ticket"] == request["ticket"],
+        "status" => reply["reviews"].is_array(),
+        "save" => reply["before"].is_object() && !text(&reply, "version").is_empty(),
+        "delete" | "discard" => reply["ok"] == true,
+        _ => true,
+    };
+    valid.then_some(reply).ok_or_else(|| sb_core::CoreError::Bad("Cannot confirm this review. Check again.".into()))
 }
 
 impl Evidence {
@@ -133,7 +202,7 @@ impl Evidence {
             return;
         }
         let source = self.source.read(cx).value().to_string();
-        let summary = self.summary.read(cx).value().to_string();
+        let summary = self.questions.get(&self.opened).unwrap_or(&self.summary).read(cx).value().to_string();
         if op == "start" && self.pending["original"].as_str() != Some(summary.as_str()) {
             self.message = "The summary changed. Preview again.".into();
             self.pending = Value::Null;
@@ -143,6 +212,22 @@ impl Evidence {
         let mut body = json!({"op":op, "sid":self.sid, "machine":self.machine});
         if matches!(op, "preview" | "start") {
             body["summary"] = json!(summary);
+            if !self.opened.is_empty() {
+                let turn = conversation(&self.saved, &self.opened).and_then(|mut rows| rows.pop());
+                let Some(turn) = turn.filter(|r| can_ask(&self.saved, r)) else {
+                    self.message = "Check this review again before asking.".into();
+                    cx.notify();
+                    return;
+                };
+                if op == "start" && !matches_preview(&self.pending["preview"], turn) {
+                    self.message = "This preview belongs to a different review. Preview again.".into();
+                    self.pending = Value::Null;
+                    cx.notify();
+                    return;
+                }
+                body["ref"] = json!(self.opened);
+                body["account"] = turn["account"].clone();
+            }
         }
         if matches!(op, "start" | "save" | "discard") {
             body["ticket"] = self.pending["ticket"].clone();
@@ -167,16 +252,13 @@ impl Evidence {
         self.busy = true;
         self.confirm_delete = false;
         self.message = "Checking…".into();
-        if op == "line" {
-            self.excerpt.clear();
-        }
         cx.notify();
         let base = self.base.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let reply = core.evidence(&base, &body);
+                    let reply = core.evidence(&base, &body).and_then(|v| review_reply(op, &body, v));
                     if op == "start" && reply.is_err() {
                         let mut query = body.clone();
                         query["op"] = json!("status");
@@ -209,6 +291,7 @@ impl Evidence {
                 match result {
                     Err(e) => {
                         v.message = if op == "start" {
+                            v.pending["uncertain"] = json!(true);
                             format!("Start uncertain. Check again before retrying. {e}")
                         } else {
                             e.to_string()
@@ -249,21 +332,35 @@ impl Evidence {
                         "preview" => v.pending = data,
                         "before" | "after" => {
                             v.pending = data;
-                            v.pictures = images;
+                            v.draft_pictures = images;
                         }
                         "start" | "discard" | "save" | "delete" => {
                             if op == "start" {
+                                v.questions.remove(&v.opened);
                                 v.opened = text(&v.pending, "ticket");
                             }
                             v.pending = Value::Null;
+                            v.draft_pictures.clear();
                             if matches!(op, "save" | "delete") {
-                                v.saved = data;
+                                replace_pair(&mut v.saved, data);
                                 v.pictures = images;
                             }
                             v.ask("status", cx);
                         }
                         _ => {
-                            v.pending = Value::Null;
+                            let ticket = text(&v.pending, "ticket");
+                            if !ticket.is_empty()
+                                && !v.pending["preview"].is_null()
+                                && conversation(&data, &ticket).is_some()
+                            {
+                                v.questions.remove(&v.opened);
+                                v.opened = ticket;
+                                v.pending = Value::Null;
+                            } else if v.pending["uncertain"] == true {
+                                v.message = "Start still uncertain. Trying again here uses the same request.".into();
+                            } else {
+                                v.pending = Value::Null;
+                            }
                             v.saved = data;
                             v.pictures = images;
                         }
@@ -278,6 +375,11 @@ impl Evidence {
 
 impl Render for Evidence {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.opened.is_empty() {
+            self.questions.entry(self.opened.clone()).or_insert_with(|| {
+                cx.new(|cx| TextareaState::new(window, cx).placeholder("Ask about this review").auto_grow(2, 8))
+            });
+        }
         let t = Theme::get(cx);
         let button = |op: &'static str, title: &'static str| {
             ui::line_btn(&t, op, 32.).px(px(10.)).child(title).when(self.busy, |d| d.opacity(0.5)).on_click(
@@ -286,6 +388,10 @@ impl Render for Evidence {
                         return;
                     }
                     match op {
+                        "reviews" => {
+                            v.opened.clear();
+                            v.pending = Value::Null;
+                        }
                         "zoom" => v.zoom = !v.zoom,
                         "cancel" => v.pending = Value::Null,
                         "ask_delete" => v.confirm_delete = true,
@@ -297,7 +403,7 @@ impl Render for Evidence {
             )
         };
         let mut page = div()
-            .id("evidence")
+            .id(gpui::SharedString::from(format!("evidence-{}", self.opened)))
             .size_full()
             .overflow_y_scroll()
             .p(px(20.))
@@ -311,6 +417,92 @@ impl Render for Evidence {
         let card = || div().flex_none().rounded(px(10.)).bg(t.panel).p(px(12.)).flex().flex_col().gap(px(8.));
         let draft = !self.pending["draft"].is_null();
         let p = &self.pending["preview"];
+        if !self.opened.is_empty() {
+            let back = ui::line_btn(&t, "source-chat", 32.).px(px(10.)).child("Back to chat").on_click(cx.listener(
+                |v, _: &ClickEvent, _, cx| {
+                    let app = state::app(cx);
+                    if app.read(cx).core.server().as_ref() != Some(&v.base) {
+                        v.message = "Home changed. Reopen this chat.".into();
+                        cx.notify();
+                        return;
+                    }
+                    let key = format!("{}:{}", v.machine, v.sid);
+                    crate::open_alert(&app, key, cx);
+                },
+            ));
+            page = page
+                .child(row().child(back).child(button("reviews", "All reviews")).child(button("status", "Check again")))
+                .child(ui::wrap(format!("Review chat · {} · {}", self.label, self.message)));
+            let Some(turns) = conversation(&self.saved, &self.opened) else {
+                return frame::framed(
+                    window,
+                    &t,
+                    "Review chat",
+                    page.child("Waiting for the full review. Check again."),
+                );
+            };
+            let latest = turns[turns.len() - 1];
+            for (i, r) in turns.into_iter().enumerate() {
+                let words = r["question"].as_str().or_else(|| r["prompt"].as_str()).unwrap_or_default();
+                page = page.child(card().child(ui::wrap(format!(
+                    "You · {}\n{}\n{}",
+                    text(r, "project"),
+                    text(r, "revision"),
+                    words
+                ))));
+                page = page.child(ui::wrap(format!(
+                    "{} · {} · {}",
+                    text(r, "reviewer"),
+                    text(r, "label"),
+                    text(r, "state")
+                )));
+                if !r["answer"].is_null() {
+                    page = page.child(card().child(ui::wrap(text(r, "answer"))));
+                }
+                for (j, link) in r["links"].as_array().into_iter().flatten().enumerate() {
+                    let reference = (text(r, "ticket"), link.as_str().unwrap_or_default().to_owned());
+                    page = page.child(
+                        ui::line_btn(&t, gpui::SharedString::from(format!("ref-{i}-{j}")), 32.)
+                            .flex_none()
+                            .child(reference.1.clone())
+                            .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
+                                if select_reference(&mut v.reference, &reference, v.busy) {
+                                    v.excerpt.clear();
+                                    v.ask("line", cx);
+                                }
+                            })),
+                    );
+                    if self.reference.0 == text(r, "ticket")
+                        && link.as_str() == Some(self.reference.1.as_str())
+                        && !self.excerpt.is_empty()
+                    {
+                        page = page.child(ui::wrap(self.excerpt.clone()));
+                    }
+                }
+            }
+            if can_ask(&self.saved, latest) {
+                let field = &self.questions[&self.opened];
+                page = if p.is_null() {
+                    page.child(
+                        card().child(gpui_base::Textarea::new(field)).child(button("preview", "Preview question")),
+                    )
+                } else {
+                    page.child(
+                        card()
+                            .child(ui::wrap(format!(
+                                "{} · {} · {}\n{}",
+                                text(p, "reviewer"),
+                                text(p, "label"),
+                                text(p, "revision"),
+                                text(p, "prompt")
+                            )))
+                            .child("Sending this conversation uses your plan.")
+                            .child(row().child(button("start", "Send question")).child(button("cancel", "Cancel"))),
+                    )
+                };
+            }
+            return frame::framed(window, &t, "Review chat", page);
+        }
         page = page.child(ui::wrap(format!("{} · {}", self.label, self.message)))
             .when(!draft && p.is_null(), |d| d.child(card()
                 .when(!self.last_reply.is_empty(), |c| c.child("Latest reply when opened")
@@ -360,7 +552,8 @@ impl Render for Evidence {
             }
         }
         let mut pair = div().flex_none().flex().gap(px(10.)).when(self.zoom, |d| d.flex_col());
-        for (label, image) in &self.pictures {
+        let visible = if draft { &self.draft_pictures } else { &self.pictures };
+        for (label, image) in visible {
             let mut cell =
                 div().flex().flex_col().min_w_0().when(!self.zoom, |d| d.flex_1()).child(ui::wrap(label.clone()));
             if let Some(image) = image {
@@ -377,9 +570,9 @@ impl Render for Evidence {
         }
         page = page.child(pair).child(
             row()
-                .when(!self.pictures.is_empty(), |d| d.child(button("zoom", if self.zoom { "Fit" } else { "Zoom" })))
+                .when(!visible.is_empty(), |d| d.child(button("zoom", if self.zoom { "Fit" } else { "Zoom" })))
                 .when(draft, |d| {
-                    d.when(can_save_preview(&self.pictures), |d| d.child(button("save", "Save picture")))
+                    d.when(can_save_preview(visible), |d| d.child(button("save", "Save picture")))
                         .child(button("discard", "Discard"))
                 })
                 .when(!draft, |d| d.child(button("status", "Check again"))),
@@ -411,49 +604,27 @@ impl Render for Evidence {
             }
             page = page.child(review);
         }
-        for (i, r) in self.saved["reviews"].as_array().into_iter().flatten().enumerate() {
-            let ticket = text(r, "ticket");
-            let opened = self.opened == ticket;
-            let title = format!("{} review · {} · {}", text(r, "reviewer"), text(r, "label"), text(r, "state"));
-            page = page.child(
-                ui::line_btn(&t, gpui::SharedString::from(format!("review-{i}")), 36.)
-                    .flex_none()
-                    .child(ui::icon(if opened { "down" } else { "chev" }, 12., t.dim))
-                    .child(title)
-                    .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
-                        v.opened = if opened { String::new() } else { ticket.clone() };
-                        cx.notify();
-                    })),
-            );
-            if !opened {
-                continue;
-            }
-            page = page.child(card().child(ui::wrap(format!(
-                "{}\n{}\n{}",
-                text(r, "project"),
-                text(r, "revision"),
-                text(r, "prompt")
-            ))));
-            if !r["answer"].is_null() {
-                page = page.child(card().child(ui::wrap(text(r, "answer"))));
-            }
-            for (j, link) in r["links"].as_array().into_iter().flatten().enumerate() {
-                let reference = (text(r, "ticket"), link.as_str().unwrap_or_default().to_owned());
+        if !draft && p.is_null() {
+            for (i, r) in self.saved["reviews"].as_array().into_iter().flatten().enumerate() {
+                let ticket = text(r, "ticket");
+                if ticket.is_empty() {
+                    continue;
+                }
+                let words = r["question"].as_str().or_else(|| r["prompt"].as_str()).unwrap_or_default();
+                let snippet: String = words.lines().last().unwrap_or_default().chars().take(24).collect();
+                let title = format!("Open review chat · {} · {} · {snippet}", text(r, "label"), text(r, "state"));
                 page = page.child(
-                    ui::line_btn(&t, gpui::SharedString::from(format!("ref-{i}-{j}")), 32.)
+                    ui::line_btn(&t, gpui::SharedString::from(format!("review-{i}")), 36.)
                         .flex_none()
-                        .child(reference.1.clone())
+                        .child(ui::icon("chev", 12., t.dim))
+                        .child(title)
                         .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
-                            v.reference = reference.clone();
-                            v.ask("line", cx);
+                            if !v.busy {
+                                v.opened = ticket.clone();
+                            }
+                            cx.notify();
                         })),
                 );
-                if self.reference.0 == text(r, "ticket")
-                    && link.as_str() == Some(self.reference.1.as_str())
-                    && !self.excerpt.is_empty()
-                {
-                    page = page.child(ui::wrap(self.excerpt.clone()));
-                }
             }
         }
         frame::framed(window, &t, "Review and pictures", page)
@@ -463,6 +634,67 @@ impl Render for Evidence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_click_cannot_move_an_in_flight_excerpt_to_another_link() {
+        let first = ("review".to_string(), "first.rs:4".to_string());
+        let next = ("review".to_string(), "other.rs:5".to_string());
+        let mut current = first.clone();
+        assert!(!select_reference(&mut current, &next, true));
+        assert_eq!(current, first);
+        assert!(select_reference(&mut current, &next, false));
+        assert_eq!(current, next);
+    }
+
+    #[test]
+    fn a_review_needs_the_requested_preview_and_its_own_receipt() {
+        let preview = json!({"ticket":"new","preview":{"account":"a","prompt":"check"}});
+        assert!(review_reply("preview", &json!({}), preview.clone()).is_ok());
+        let request = json!({"ref":"prior","account":"a","ticket":"new"});
+        assert!(review_reply("preview", &request, preview).is_err());
+        assert!(review_reply("preview", &request, json!([])).is_err());
+        assert!(review_reply("start", &request, json!({"ok":true})).is_err());
+        assert!(review_reply("start", &request, json!({"review":{"ticket":"prior"}})).is_err());
+        assert!(review_reply("start", &request, json!({"review":{"ticket":"new"}})).is_ok());
+        assert!(review_reply("status", &request, json!({})).is_err());
+    }
+
+    #[test]
+    fn review_chat_rebuilds_only_this_branch_after_reopen() {
+        let saved = json!({"followups":true,"reviews":[
+            {"ticket":"b","parent":"a","account":"1","state":"answered"},
+            {"ticket":"c","parent":"a"},
+            {"ticket":"a","account":"1","state":"clean"}
+        ]});
+        let turns = conversation(&saved, "b").unwrap();
+        assert_eq!(turns, vec![&saved["reviews"][2], &saved["reviews"][0]]);
+        assert!(can_ask(&saved, turns[1]));
+        assert!(!can_ask(&Value::Null, turns[1]));
+        assert!(matches_preview(&json!({"parent":"b","account":"1"}), turns[1]));
+        assert!(!matches_preview(&json!({"parent":"a","account":"1"}), turns[1]));
+        assert!(!matches_preview(&json!({"account":"1"}), turns[1]));
+        assert!(!matches_preview(&json!({"parent":"b","account":"2"}), turns[1]));
+        let broken = json!({"reviews":[{"ticket":"a","parent":"b"}]});
+        assert!(conversation(&broken, "a").is_none());
+        let cycle = json!({"reviews":[{"ticket":"a","parent":"a"}]});
+        assert!(conversation(&cycle, "a").is_none());
+    }
+
+    #[test]
+    fn picture_receipts_preserve_review_threads_without_a_status_refresh() {
+        assert!(review_reply("save", &json!({}), json!({"ok":true})).is_err());
+        assert!(review_reply("delete", &json!({}), json!([])).is_err());
+        let mut saved = json!({"reviews":[{"ticket":"a"}],"followups":true,"version":"old","after":{}});
+        replace_pair(&mut saved, json!({"version":"new","before":{"description":"Ready"}}));
+        assert_eq!(saved["version"], "new");
+        assert!(saved["after"].is_null());
+        assert_eq!(pictures(&saved).len(), 1);
+        replace_pair(&mut saved, json!({"ok":true}));
+        assert!(pictures(&saved).is_empty());
+        assert!(saved["version"].is_null());
+        assert!(conversation(&saved, "a").is_some());
+        assert_eq!(saved["followups"], true);
+    }
 
     #[test]
     fn pair_order_is_stable_and_a_missing_image_keeps_its_description() {

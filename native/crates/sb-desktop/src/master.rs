@@ -21,7 +21,8 @@ pub struct Page {
     app: Entity<AppState>,
     home: Option<String>,
     id: String,
-    job: Value,
+    job: std::sync::Arc<Value>,
+    comparison: Option<String>,
     pictures: Vec<std::sync::Arc<gpui::RenderImage>>,
     history: Vec<(String, std::sync::Arc<gpui::RenderImage>)>,
     show_history: bool,
@@ -82,7 +83,8 @@ impl Page {
             app,
             home,
             id,
-            job: Value::Null,
+            job: std::sync::Arc::new(Value::Null),
+            comparison: None,
             pictures: Vec::new(),
             history: Vec::new(),
             show_history: false,
@@ -127,9 +129,7 @@ impl Page {
 
     fn request(&mut self, op: &'static str, body: Value, cx: &mut Context<Self>) {
         let Some(home) = self.home.clone() else { return };
-        if (self.id.is_empty() && !matches!(op, "estimate" | "create"))
-            || self.pending.is_some_and(|active| !active.is_empty() || op.is_empty())
-        {
+        if (self.id.is_empty() && !matches!(op, "estimate" | "create")) || request_blocked(self.pending, op) {
             return;
         }
         let core = self.app.read(cx).core.clone();
@@ -137,8 +137,8 @@ impl Page {
             return;
         }
         let id = self.id.clone();
-        let old_images = self.job["final_report"]["pictures"].clone();
-        let old_history = self.job["picture_history"].clone();
+        // Compare on the worker without copying all the encoded pictures on each board refresh.
+        let previous = self.job.clone();
         // A click can overtake a refresh. Never let its older reply undo the change.
         self.seq += 1;
         let seq = self.seq;
@@ -157,7 +157,7 @@ impl Page {
                 .background_executor()
                 .spawn(async move {
                     core.master_job(&home, &id, op, &body).map(|job| {
-                        if job["final_report"]["pictures"] == old_images && job["picture_history"] == old_history {
+                        if same_pictures(&job, &previous) {
                             return (job, None);
                         }
                         let history = rows(&job, "picture_history")
@@ -199,7 +199,10 @@ impl Page {
                                 &mut page.estimate,
                             );
                         }
-                        page.job = job;
+                        if let Some(copies) = rows(&job, "merge_queue").iter().find_map(|m| m["copies"].as_str()) {
+                            page.comparison = Some(copies.to_owned());
+                        }
+                        page.job = std::sync::Arc::new(job);
                         if let Some((current, history)) = images {
                             for old in std::mem::replace(&mut page.pictures, current) {
                                 cx.drop_image(old, None);
@@ -452,10 +455,11 @@ impl Page {
                 cx.emit(Event::Chat(key.clone(), title.clone()));
             }));
         }
-        if self.error.is_some() || self.pending.is_some_and(|op| !op.is_empty()) || state == "stopped" {
+        let stop_only = self.error.is_some() || self.pending.is_some_and(|op| !op.is_empty());
+        if request_blocked(self.pending, "stop") || state == "stopped" {
             return bar.into_any_element();
         }
-        if state == "running" && text(master, "status") == "dead" {
+        if !stop_only && state == "running" && text(master, "status") == "dead" {
             let expected = master["job"].clone();
             bar = bar.child(self.button(t, "replace-master", "Start a replacement master", cx, move |p, _, cx| {
                 p.request("replace_master", json!({"expected_job":expected}), cx);
@@ -470,7 +474,7 @@ impl Page {
                 }))
                 .into_any_element();
         }
-        if matches!(state, "running" | "paused") {
+        if !stop_only && matches!(state, "running" | "paused") {
             let (op, label) = if state == "paused" { ("resume", "Resume job") } else { ("pause", "Pause job") };
             bar = bar.child(self.button(t, "pause-job", label, cx, move |p, _, cx| p.request(op, json!({}), cx)));
         }
@@ -484,7 +488,7 @@ impl Page {
         if state == "stopping" {
             return bar.child(ui::wrap("Some stops or merges are unconfirmed.")).into_any_element();
         }
-        if !matches!(state, "running" | "paused") {
+        if stop_only || !matches!(state, "running" | "paused") {
             return bar.into_any_element();
         }
         let limits = &self.job["limits"];
@@ -856,6 +860,18 @@ impl Page {
     }
 }
 
+fn request_blocked(pending: Option<&str>, op: &str) -> bool {
+    if op == "stop" {
+        return pending == Some("stop");
+    }
+    pending.is_some_and(|active| !active.is_empty() || op.is_empty())
+}
+
+fn same_pictures(job: &Value, previous: &Value) -> bool {
+    job["final_report"]["pictures"] == previous["final_report"]["pictures"]
+        && job["picture_history"] == previous["picture_history"]
+}
+
 fn thumbnail(encoded: &str) -> Option<std::sync::Arc<gpui::RenderImage>> {
     let bytes = master::picture_bytes(encoded)?;
     let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).ok()?;
@@ -991,15 +1007,30 @@ impl Render for Page {
                     }
                 }
                 for merge in rows(job, "merge_queue") {
-                    if merge["state"] == "uncertain" {
-                        body = body.child(
-                            ui::wrap(format!(
-                                "Merge unconfirmed, {}. Check the integration branch.",
-                                text(merge, "branch")
-                            ))
-                            .text_color(t.bad),
-                        );
+                    if merge["state"] == "uncertain" || merge["state"] == "conflict" {
+                        let status = if merge["state"] == "conflict" { "File conflict" } else { "Merge unconfirmed" };
+                        body =
+                            body.child(ui::wrap(format!("{status} on {}.", text(merge, "branch"))).text_color(t.bad));
+                        if let Some(id) = merge["id"].as_str() {
+                            let request = json!({"action":"inspect_conflict", "merge":id});
+                            body = body.child(self.button(
+                                &t,
+                                format!("compare-{id}"),
+                                "Check and compare copies",
+                                cx,
+                                move |p, _, cx| {
+                                    p.comparison = None;
+                                    p.request("checks", request.clone(), cx);
+                                },
+                            ));
+                        }
                     }
+                }
+                if let Some(copies) = &self.comparison {
+                    body = body.child(self.button(&t, "hide-copies", "Hide comparison", cx, |p, _, _| {
+                        p.comparison = None;
+                    }));
+                    body = body.child(ui::wrap(copies.clone()));
                 }
                 body = body.child(self.controls(&t, cx)).child(self.checks(&t, cx)).child(self.button(
                     &t,
@@ -1079,6 +1110,27 @@ impl Render for Page {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_can_overtake_comparison_without_sending_twice() {
+        assert!(!request_blocked(Some("checks"), "stop"));
+        assert!(request_blocked(Some("stop"), "stop"));
+        assert!(request_blocked(Some("stop"), "checks"));
+        assert!(request_blocked(Some("checks"), "pause"));
+    }
+
+    #[test]
+    fn only_picture_changes_need_new_thumbnails() {
+        let previous = json!({"final_report":{"pictures":["one"]},"picture_history":[{"head":"abc"}]});
+        let mut next = previous.clone();
+        next["workers_done"] = json!(1);
+        assert!(same_pictures(&next, &previous));
+        next["picture_history"][0]["head"] = json!("def");
+        assert!(!same_pictures(&next, &previous));
+        next = previous.clone();
+        next["final_report"]["pictures"] = json!([]);
+        assert!(!same_pictures(&next, &previous));
+    }
 
     #[test]
     fn clear_create_draft_resets_submitted_estimate_and_proposed_request() {

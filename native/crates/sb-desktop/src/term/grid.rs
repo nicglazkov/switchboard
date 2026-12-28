@@ -15,6 +15,7 @@ use gpui::{
 };
 
 use super::colors::Palette;
+use super::finder::Marked;
 use super::{Phase, TermTab};
 use crate::theme::mix;
 
@@ -303,6 +304,17 @@ pub struct CursorLook {
     pub held: bool,
 }
 
+/// Matches are in column order. Skip those already passed as the row is painted.
+fn mark_at(row: &[Marked], next: &mut usize, col: u32) -> Option<bool> {
+    while let Some(&(from, last, current)) = row.get(*next) {
+        if last >= col {
+            return (from <= col).then_some(current);
+        }
+        *next += 1;
+    }
+    None
+}
+
 pub fn build(
     t: &TermTab,
     m: &Metrics,
@@ -335,6 +347,7 @@ pub fn build(
         bg_run: None,
     };
     let mut cur_line = usize::MAX;
+    let mut next_mark = 0;
     let mut s = String::new();
     // What the find bar found, on the rows in view.
     let marks = t.finding.marks.as_ref().map(|m| (m.in_view(&t.term), m.theme));
@@ -351,6 +364,7 @@ pub fn build(
             }
             rows.flush_bg();
             cur_line = line;
+            next_mark = 0;
         }
         let flags = cell.flags;
         if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
@@ -371,8 +385,7 @@ pub fn build(
             bg = mix(bg, pal.sel, 0.85);
         }
         if let Some((rows, theme)) = &marks
-            && let Some(&(.., current)) =
-                rows.get(line).and_then(|r| r.iter().find(|(from, last, _)| (*from..=*last).contains(&(col as u32))))
+            && let Some(current) = rows.get(line).and_then(|r| mark_at(r, &mut next_mark, col as u32))
         {
             let (over, ink) = crate::find::mark(theme, current);
             bg = mix(bg, over.opacity(1.), over.a);
@@ -818,6 +831,17 @@ fn special(u: u32, x: f32, y: f32, w: f32, h: f32, cx: f32, cy: f32, lt: f32, fg
 mod tests {
     use super::{ARMS, Seg};
     use gpui::{FontStyle, FontWeight, font, hsla};
+
+    #[test]
+    fn many_matches_are_visited_once_across_a_row() {
+        let row: Vec<_> = (0..5000).map(|i| (3 * i, 3 * i + 1, i == 2500)).collect();
+        let mut next = 0;
+        for col in 0..15000 {
+            assert_eq!(super::mark_at(&row, &mut next, col), (col % 3 != 2).then_some(col / 3 == 2500));
+        }
+        assert_eq!(next, row.len());
+        assert_eq!(super::mark_at(&[], &mut 0, 0), None);
+    }
 
     #[test]
     fn a_long_run_is_one_run_and_copies_its_font_once() {

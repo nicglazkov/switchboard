@@ -263,14 +263,7 @@ class Later:
                     blocks[account] = self.dispatch_block(req)
                 why = blocks[account]
         if not why and it.get('schedule'):
-            req = (it.get('plan') or {}).get('req') or {}
-            if not req.get('agent') or req.get('agent') == 'claude':
-                try:
-                    st = self.app.feat.budget_for(req.get('account') or 'default').status(now)
-                    if st and st.get('blocking'):
-                        return st.get('block') or 'Waiting for your usage hard limit to clear.'
-                except Exception:
-                    pass
+            why = self.schedules._budget_block(it, now)
         if why or not it.get('dispatch'):
             return why
         p = places()
@@ -474,6 +467,8 @@ class Later:
                     if it['state'] != 'waiting':
                         continue
                     if it['machine'] != 'auto' and it['machine'] not in self.app.fleet.machines:
+                        if self.app._fleet_shut or self.app.fleet.closed:
+                            continue
                         it.update(state='failed', over=now, error='Its computer was removed from Switchboard.')
                         lost.append(dict(it))
                     elif it.get('dispatch') and self.dispatch.sent.asked(it['dispatch']):  # it came back here while its stop was on the way
@@ -722,11 +717,18 @@ class Later:
             checked = self._check_unclear(lid)
             if checked is not None:
                 return checked
-        it = self._change(lambda: dict(fn(self._get(lid), body)))
+            # Schedule before queue, as in _run_status. A retry must occupy its run
+            # before another tick can see the next occurrence as free.
+            with self.schedules.lock:
+                it = self._change(lambda: dict(fn(self._get(lid), body)))
+        else:
+            it = self._change(lambda: dict(fn(self._get(lid), body)))
         if op in ('cancel', 'retry'):
             self._tell(it)
             if op == 'cancel' and it.get('schedule'):
                 self.schedules.on_later_done(it)
+        elif op == 'clear' and it.get('schedule') and it['state'] in ('failed', 'cancelled'):
+            self.schedules.on_later_done(it, clearing=True)
         self.tick()
         return {'ok': True, 'items': self.all()}
 
@@ -788,6 +790,8 @@ class Later:
         if it['state'] not in ('failed', 'unclear', 'cancelled'):
             raise self.HttpError(409, "It's already in the queue." if it['state'] in LIVE else 'It has started.')
         if it['machine'] != 'auto' and it['machine'] not in self.app.fleet.machines:
+            if self.app._fleet_shut or self.app.fleet.closed:
+                raise self.HttpError(503, "Can't read the full computer list yet. Try again in a moment.")
             raise self.HttpError(409, 'Its computer was removed from Switchboard.')
         if it.get('chat'):
             if self._of_chat(it['machine'], it['chat']['sid']):
@@ -796,6 +800,8 @@ class Later:
             it['when'] = self._rule(it, body.get('when'))
         if body.get('trust') is True:  # the person said yes to the folder it was refused for
             it['plan']['req']['trust'] = True
+        if it.get('schedule'):
+            self.schedules.reserve_retry(it)
         it['state'] = 'waiting'
         for k in ('job', 'error', 'need', 'over', 'after', 'begun', 'want'):
             it.pop(k, None)

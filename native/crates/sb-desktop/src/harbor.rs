@@ -1242,6 +1242,12 @@ impl BoardView {
         false
     }
 
+    fn quick_needs(app: &AppState, now: f64) -> impl Iterator<Item = &sb_core::Session> {
+        app.snap.sessions().into_iter().filter(move |s| {
+            !s.stale && s.needs_you(now) && (app.snap.sub_notify || s.parent.is_none()) && !app.is_hidden(&s.key)
+        })
+    }
+
     pub fn quick_page(&self, c: &Ctx) -> AnyElement {
         let t = c.t;
         let mut panel = div()
@@ -1281,14 +1287,7 @@ impl BoardView {
                     .on_click(c.cx.listener(|v, _: &ClickEvent, window, cx| v.open_quick(window, cx))),
             );
         }
-        for s in c
-            .app
-            .snap
-            .sessions()
-            .into_iter()
-            .filter(|s| matches!(s.lamp(c.now), sb_core::Lamp::Wait | sb_core::Lamp::Held))
-            .take(5)
-        {
+        for s in Self::quick_needs(c.app, c.now).take(5) {
             let key = s.key.clone();
             let label = format!("{} · {} · {}", sb_core::chat_states::NEED, s.title, s.machine_label);
             panel = panel.child(
@@ -1434,6 +1433,24 @@ mod tests {
     fn shows(w: WindowHandle<BoardView>, cx: &mut TestAppContext) -> bool {
         cx.run_until_parked();
         w.update(cx, |v, _, _| v.pier.view.is_some()).unwrap()
+    }
+
+    #[gpui::test]
+    fn quick_needs_follows_the_board_sub_chat_setting(cx: &mut TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        let now = AppState::now();
+        let raw = serde_json::json!({"machines": [{"name": "studio", "label": "Studio", "online": true,
+        "sessions": [
+            {"sid":"p", "title":"Parent", "kind":"background", "status":"idle", "active":now},
+            {"sid":"c", "title":"Child", "kind":"background", "status":"waiting", "activity":"needs",
+                "active":now, "parent":{"machine":"studio","sid":"p"}}
+        ]}]});
+        app.update(cx, |s, _| {
+            s.snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), now);
+            assert_eq!(BoardView::quick_needs(s, now).count(), 0);
+            s.snap.sub_notify = true;
+            assert_eq!(BoardView::quick_needs(s, now).count(), 1);
+        });
     }
 
     #[gpui::test]

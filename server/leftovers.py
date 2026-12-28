@@ -279,8 +279,14 @@ def drop_authorized(p, found):
     tmp = f.with_name(f'authorized_keys.{os.getpid()}.tmp')
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except OSError:
+        return False
+    try:
         with os.fdopen(fd, 'wb') as o:
             o.write(''.join(ln for ln in found[0] if ln not in found[1]).encode('utf-8', 'surrogateescape'))
+        if authorized(p) != found or found[2]:
+            tmp.unlink()
+            return False
         shutil.copymode(f, tmp)
         os.replace(tmp, f)
         return True

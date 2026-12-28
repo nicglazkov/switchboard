@@ -587,6 +587,110 @@ class UpwardDeliveryTest(UpwardBase):
             self.assertIn(p, combined)
         self.assertEqual(self.app.feat.subs.up_pending, [])
 
+    def test_pending_and_stalled_updates_wake_the_board_stream(self):
+        _, csid = self.spawn(name='Child')
+        subs = self.app.feat.subs
+        version = self.app.version
+        with mock.patch.object(subs, '_schedule_up'):
+            subs.tell_parent({'from': {'machine': 'desk', 'sid': csid}, 'text': 'Progress'})
+        self.assertGreater(self.app.wait_change(version, 0), version)
+        subs.up_pending[0]['job'] = 'lost'
+        version = self.app.version
+        subs._reconcile_up()
+        self.assertGreater(self.app.wait_change(version, 0), version)
+        row = next(r for r in self.app.get('/api/sessions')['machines'][0]['sessions'] if r['sid'] == FROM)
+        self.assertTrue(row['pending_up'][0]['stalled'])
+        with mock.patch.object(self.app, 'bump') as bump:
+            subs._reconcile_up()
+            bump.assert_not_called()
+
+    def test_board_heads_visit_each_continuation_once(self):
+        subs = self.app.feat.subs
+        rows = {str(i): ({}, {'started': i}, 'replaced') for i in range(1000)}
+        parents = {str(i): (str(i - 1), 'fresh') for i in range(1, 1000)}
+        for key in ('a', 'b'):
+            rows[key] = ({}, {'started': 1}, 'sessions')
+            parents[key] = ('999', 'continued')
+        parents['0'] = ('1', 'fresh')  # Old records can form a cycle.
+        links = mock.Mock(wraps=parents)
+        heads = subs._heads(rows, links)
+        self.assertEqual(links.get.call_count, len(rows))
+        self.assertEqual(heads['a'], 'a')
+        self.assertEqual(heads['999'], 'b')
+        self.assertEqual(heads['0'], 'b')
+        self.assertEqual(subs._line('1', parents), ['1', '0'])
+
+    def test_unconfirmed_parent_delivery_stays_held(self):
+        _, csid = self.spawn(name='Child')
+        subs = self.app.feat.subs
+        self.f.chat(FROM).update(status='idle')
+        self.app.post('/api/subchats/tell_parent', {'from': {'machine': 'desk', 'sid': csid}, 'text': 'Progress'})
+        error = server.HttpError(502, 'private reply')
+        error.maybe_delivered = True
+        with mock.patch.object(subs, '_deliver_to_parent', side_effect=error) as send, mock.patch.object(subs, 'log') as log:
+            self.flush()
+            self.flush(subchats.UP_STALLED_RETRY + 1)
+            send.assert_called_once()
+            self.assertNotIn('private reply', str(log.call_args_list))
+        self.assertTrue(subs.up_pending[0]['stalled'])
+        self.assertTrue(subs.up_pending[0]['mid'])
+
+    def test_missing_parent_receipt_stays_visible(self):
+        _, csid = self.spawn(name='Child')
+        subs = self.app.feat.subs
+        self.f.chat(FROM).update(status='idle')
+        self.app.post('/api/subchats/tell_parent', {'from': {'machine': 'desk', 'sid': csid}, 'text': 'Progress'})
+        with mock.patch.object(subs, '_deliver_to_parent', return_value={'ok': True}) as send:
+            self.flush()
+            self.flush(subchats.UP_STALLED_RETRY + 1)
+            send.assert_called_once()
+        subs.up_pending[0]['job'] = 'lost'
+        row = next(r for r in self.app.sessions()['machines'][0]['sessions'] if r['sid'] == FROM)
+        self.assertTrue(row['pending_up'][0]['stalled'])
+
+    def test_missing_job_leaves_new_parent_updates_deliverable(self):
+        _, csid = self.spawn(name='Child')
+        subs = self.app.feat.subs
+        self.f.chat(FROM).update(status='idle')
+        source = {'machine': 'desk', 'sid': csid}
+        self.app.post('/api/subchats/tell_parent', {'from': source, 'text': 'First update'})
+        with mock.patch.object(subs, '_deliver_to_parent', return_value={'ok': True, 'job': 'lost'}) as send:
+            self.flush()
+            send.assert_called_once()
+        self.assertTrue(subs.up_pending[0]['stalled'])
+        self.app.post('/api/subchats/tell_parent', {'from': source, 'text': 'Second update'})
+        self.flush()
+        sent = sent_messages(self.f, FROM)
+        self.assertEqual(len(sent), 1)
+        self.assertIn('Second update', sent[0][1])
+        self.assertNotIn('First update', sent[0][1])
+        self.assertEqual([x['job'] for x in subs.up_pending], ['lost'])
+
+    def test_read_during_packing_cancels_report(self):
+        did, csid = self.spawn(name='Child')
+        self.f.chat(FROM).update(status='idle')
+        self.f.chat(csid).update(status='idle')
+        self.f.reports[csid] = {'text': 'Result: ready', 'at': self.clk(), 'open': False}
+        self.poll_all()
+        subs = self.app.feat.subs
+        pack = subs._pack_up
+        def read(items):
+            subs.mark_read(did, self.app.feat.dispatch.d[did])
+            return pack(items)
+        with mock.patch.object(subs, '_pack_up', side_effect=read) as called:
+            self.flush()
+            called.assert_called_once()
+        self.assertEqual(sent_messages(self.f), [])
+
+    def test_old_unsent_parent_message_survives_unrelated_save(self):
+        _, csid = self.spawn(name='Child')
+        subs = self.app.feat.subs
+        self.app.post('/api/subchats/tell_parent', {'from': {'machine': 'desk', 'sid': csid}, 'text': 'Still needed'})
+        self.clk.step(subchats.UP_KEEP + 1)
+        with subs.up_lock:
+            subs._save_up(strict=True)
+            self.assertEqual([x['text'] for x in subs.up_pending], ['Still needed'])
+
     def test_failed_subup_save_rolls_back_enqueue_and_blocks_unpersisted_send(self):
         did, csid = self.spawn(name='Disk error child')
         subs = self.app.feat.subs

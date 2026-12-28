@@ -90,6 +90,62 @@ class BudgetLogicTest(unittest.TestCase):
             with self.assertRaises(OSError):
                 mod.evidence(folder, '42')
 
+    def test_stage_previous_is_atomic_repeatable_and_only_copies_samples(self):
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / 'old'
+            source.mkdir()
+            (source / 'notes').write_text('unrelated')
+            report = dict(system='linux', build=41, measured=dict.fromkeys(mod.DEFAULT_LIMITS, 1))
+            (source / 'linux.json').write_text(json.dumps(report))
+            values = dict.fromkeys(mod.sampler.FIELDS, 1)
+            for system in mod.POLICY['systems']:
+                rows = [dict(system=system, build=41, seconds=t, parts={k: values for k in mod.sampler.PARTS})
+                        for t in (0, 30, 60)]
+                (source / (system + '.jsonl')).write_text(''.join(json.dumps(row) + '\n' for row in rows))
+            with self.assertRaises(ValueError):
+                mod.stage_previous(root, '41', source)
+            self.assertFalse((root / 'previous').exists())
+            for _ in range(2):
+                mod.stage_previous(root, '42', source)
+            self.assertFalse((root / 'previous/notes').exists())
+            old = (root / 'previous/linux.json').read_bytes()
+            report['measured']['server_start_ms'] = 2
+            (source / 'linux.json').write_text(json.dumps(report))
+            with self.assertRaises(ValueError):
+                mod.stage_previous(root, '42', source)
+            self.assertEqual(old, (root / 'previous/linux.json').read_bytes())
+            peaks = {}
+            mod.evidence(root / 'previous', '41', peaks, baseline=True)
+            self.assertEqual(peaks['linux benchmark server_start_ms'], 1)
+
+    def test_release_reports_missing_measurements_but_keeps_real_failures(self):
+        from unittest.mock import patch
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {'SB_BUDGET_DIR': td}):
+            root = Path(td)
+            (root / 'previous').mkdir()
+            with patch('builtins.print') as out:
+                self.assertEqual(mod.main(['--release', '42']), 0)
+                self.assertIn('Not measured', str(out.call_args_list))
+            values = {'processes': 1, 'rss_mib': None}
+            row = dict(system='linux', build=42, seconds=0, parts={'desktop': values})
+            sample = root / 'linux.jsonl'
+            sample.write_text(json.dumps(row))
+            report = dict(system='linux', build=42, measured={'server_start_ms': None})
+            benchmark = root / 'linux.json'
+            benchmark.write_text(json.dumps(report))
+            with patch('builtins.print'):
+                self.assertEqual(mod.main(['--release', '42']), 0)
+                values['rss_mib'] = 100000
+                sample.write_text(json.dumps(row))
+                self.assertEqual(mod.main(['--release', '42']), 1)
+                sample.unlink()
+                report['measured']['server_start_ms'] = 100000
+                benchmark.write_text(json.dumps(report))
+                self.assertEqual(mod.main(['--release', '42']), 1)
+
     def test_release_compares_live_peaks(self):
         from unittest.mock import patch
         mod = self.mod
@@ -97,7 +153,7 @@ class BudgetLogicTest(unittest.TestCase):
             root = Path(td)
             (root / 'previous').mkdir()
             (root / 'previous/linux.json').write_text('{"build":41}')
-            def sample(folder, build, peaks):
+            def sample(folder, build, peaks, *, baseline=False, notes=None):
                 peaks['linux desktop rss_mib'] = int(build)
                 return []
             with patch.object(mod, 'evidence', sample), patch('builtins.print') as out:
@@ -240,6 +296,9 @@ class OptimizationEquivalenceTest(unittest.TestCase):
     @HERE
     def test_cli_fails_when_limit_exceeded(self):
         mod = load_budgets_module()
+        if sys.platform == 'win32':
+            # proc_stats uses /proc or POSIX ps. Exercise the CLI with a known overage.
+            mod.run_all = lambda **kw: dict(mod.DEFAULT_LIMITS, server_300_rss_mb=1.0)
         with tempfile.TemporaryDirectory() as td:
             lim = Path(td) / 'tight.json'
             lim.write_text(json.dumps({'server_300_rss_mb': 0.1}), encoding='utf-8')

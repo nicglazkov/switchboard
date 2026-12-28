@@ -368,6 +368,13 @@ pub struct BrowserView {
     _subs: Vec<Subscription>,
 }
 
+fn reply_label(r: &ApiBrowseRow) -> String {
+    match sb_core::accounts::Agent::known(r.agent.as_deref()) {
+        Some(agent) => format!("Last reply from {}", agent.name()),
+        None => "Last reply".into(),
+    }
+}
+
 /// It has a page in place of a terminal, and nothing to resume or start fresh.
 fn acp(r: &ApiBrowseRow) -> Option<sb_core::accounts::Agent> {
     sb_core::accounts::Agent::known(r.agent.as_deref()).filter(|a| a.is_acp())
@@ -471,6 +478,8 @@ impl BrowserView {
     }
 
     fn load_soon(&mut self, cx: &mut Context<Self>) {
+        // Keep Show more from using the previous search's offsets during the delay.
+        self.loading = !self.in_said;
         self.seq += 1;
         let seq = self.seq;
         // (each search of the messages starts a program on every computer)
@@ -518,6 +527,9 @@ impl BrowserView {
 
     fn load(&mut self, more: bool, cx: &mut Context<Self>) {
         use sb_core::net::enc;
+        if more && self.loading {
+            return;
+        }
         self.seq += 1;
         let seq = self.seq;
         let text = self.q.read(cx).value().trim().to_string();
@@ -826,13 +838,7 @@ impl BrowserView {
                 move |ok, cx| {
                     let _ = me.update(cx, |b, cx| {
                         if ok {
-                            b.renaming = false;
-                            let rows = b.rows.iter_mut().chain(b.children.values_mut().flatten());
-                            for row in rows.chain(b.sel_row.iter_mut()) {
-                                if row.machine == r.machine && row.sid == r.sid && !n2.is_empty() {
-                                    row.title = Some(n2.clone());
-                                }
-                            }
+                            b.renamed(&r, &typed, &n2, cx);
                         }
                         cx.notify();
                     });
@@ -840,6 +846,27 @@ impl BrowserView {
                 cx,
             )
         });
+    }
+
+    fn renamed(&mut self, r: &ApiBrowseRow, typed: &str, name: &str, cx: &App) {
+        let same = |row: &ApiBrowseRow| row.machine == r.machine && row.sid == r.sid;
+        if self.sel_row.as_ref().is_some_and(same) && &*self.rn.read(cx).value() == typed {
+            self.renaming = false;
+        }
+        if !name.is_empty() {
+            let rows = self.rows.iter_mut().chain(self.children.values_mut().flatten());
+            // Show more rebuilds the list from the original pages.
+            for row in rows.chain(self.sel_row.iter_mut()).chain(self.parts.iter_mut().flatten()) {
+                if same(row) {
+                    row.title = Some(name.to_string());
+                }
+                for old in &mut row.history {
+                    if same(old) {
+                        old.title = Some(name.to_string());
+                    }
+                }
+            }
+        }
     }
 
     // ---------- rendering ----------
@@ -896,6 +923,9 @@ impl BrowserView {
         let r2 = r.clone();
         div()
             .id(SharedString::from(format!("br-{k}")))
+            .role(gpui::Role::ListBoxOption)
+            .aria_label(title.clone())
+            .aria_selected(on)
             .min_h(px(52.))
             .py(px(7.))
             .px(px(12.))
@@ -1045,8 +1075,8 @@ impl BrowserView {
         let title = o.title.clone().filter(|x| !x.trim().is_empty()).unwrap_or_else(|| "Untitled".into());
         let (topic, tag) = names::split(&title);
         let mut meta = Vec::new();
-        if let Some(st) = o.started.or(o.last) {
-            meta.push(format!("{} {}", fmt::md(st), fmt::time(st)));
+        if let Some(st) = o.started.or(o.last).filter(|v| *v > 0.) {
+            meta.push(format!("{} {}", fmt::date_year(st), fmt::time(st)));
         }
         meta.push(o.label.clone().unwrap_or_else(|| o.machine.clone()));
         if let Some(c) = o.ctx.filter(|c| *c > 0.) {
@@ -1346,7 +1376,10 @@ impl BrowserView {
         facts.push(Self::fact(
             t,
             "State",
-            format!("{state}{}", r.last.map(|l| format!(", last active {}", fmt::ago(l, now))).unwrap_or_default()),
+            format!(
+                "{state}{}",
+                r.last.map(|l| format!(", last active {}", fmt::history_ago(l, now))).unwrap_or_default()
+            ),
         ));
         if let Some(m) = &r.model {
             facts.push(Self::fact(t, "Model", fmt::model(m)));
@@ -1361,8 +1394,8 @@ impl BrowserView {
         if !sizes.is_empty() {
             facts.push(Self::fact(t, "Size", sizes.join(", ")));
         }
-        if let Some(st) = r.started {
-            facts.push(Self::fact(t, "Started", format!("{} {}", fmt::md(st), fmt::time(st))));
+        if let Some(st) = r.started.filter(|v| *v > 0.) {
+            facts.push(Self::fact(t, "Started", format!("{} {}", fmt::date_year(st), fmt::time(st))));
         }
 
         // Resume, Start fresh and Open terminal, each one click, with what it does under it.
@@ -1472,7 +1505,7 @@ impl BrowserView {
                         t,
                         "First message",
                         &first,
-                        sum.first.as_ref().and_then(|f| f.ts).map(|ts| fmt::ago(ts, now)),
+                        sum.first.as_ref().and_then(|f| f.ts).map(|ts| fmt::history_ago(ts, now)),
                     ));
                 }
                 let recent: Vec<_> =
@@ -1483,11 +1516,11 @@ impl BrowserView {
                         t,
                         label,
                         x.text.as_deref().unwrap_or(""),
-                        x.ts.map(|ts| fmt::ago(ts, now)),
+                        x.ts.map(|ts| fmt::history_ago(ts, now)),
                     ));
                 }
                 if let Some(a) = sum.answer.clone().filter(|x| !x.trim().is_empty()) {
-                    let head = format!("Last reply from {}", acp.map_or("Claude Code", |a| a.name()));
+                    let head = reply_label(&r);
                     body = body.child(Self::said(t, &head, &a, None));
                 }
             }
@@ -2034,6 +2067,56 @@ mod tests {
 
     fn row(sid: &str, last: f64, state: &str) -> ApiBrowseRow {
         ApiBrowseRow { sid: sid.into(), last: Some(last), state: Some(state.into()), ..Default::default() }
+    }
+
+    #[test]
+    fn history_names_the_agent_that_replied() {
+        let mut chat = row("a", 1., "quiet");
+        assert_eq!(super::reply_label(&chat), "Last reply from Claude Code");
+        chat.agent = Some("codex".into());
+        assert_eq!(super::reply_label(&chat), "Last reply from Codex CLI");
+    }
+
+    #[gpui::test]
+    fn show_more_cannot_replace_a_new_search(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::state::init_for_test);
+        let (v, cx) = cx.add_window_view(super::BrowserView::new);
+        v.update_in(cx, |v, _, cx| {
+            v.loading = false;
+            v.load_soon(cx);
+            let waiting = v.seq;
+            v.load(true, cx);
+            assert_eq!(v.seq, waiting);
+            v.load(false, cx);
+            let searching = v.seq;
+            assert!(searching > waiting);
+            v.load(true, cx);
+            assert_eq!(v.seq, searching);
+        });
+    }
+
+    #[gpui::test]
+    fn late_rename_preserves_the_next_edit(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::state::init_for_test);
+        let (v, cx) = cx.add_window_view(super::BrowserView::new);
+        v.update_in(cx, |v, _, cx| {
+            let old = row("a", 1., "quiet");
+            let mut next = row("b", 2., "quiet");
+            next.history.push(old.clone());
+            v.parts.push(vec![next.clone()]);
+            v.rows.push(next.clone());
+            v.sel_row = Some(next);
+            v.renaming = true;
+            v.renamed(&old, "", "First", cx);
+            assert!(v.renaming);
+            assert_eq!(v.rows[0].history[0].title.as_deref(), Some("First"));
+            assert_eq!(v.parts[0][0].history[0].title.as_deref(), Some("First"));
+            v.sel_row = Some(old.clone());
+            v.renamed(&old, "First", "First", cx);
+            assert!(v.renaming, "the text changed while saving");
+            v.renamed(&old, "", "", cx);
+            assert!(!v.renaming);
+        });
     }
 
     #[test]

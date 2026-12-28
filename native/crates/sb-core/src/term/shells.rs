@@ -202,6 +202,11 @@ impl Found {
         self.change(|was| (was.shells.iter().filter(|p| !is_wsl(p)).cloned().chain(wsl).collect(), true))
     }
 
+    #[cfg(any(windows, test))]
+    fn wsl_reply(&self, exe: &str, success: bool, stdout: &[u8]) -> bool {
+        success && self.answered(parse_wsl_list(stdout).iter().map(|d| wsl_profile(d, exe)).collect())
+    }
+
     fn change(&self, f: impl FnOnce(&List) -> (Vec<Profile>, bool)) -> bool {
         let mut list = self.0.write().unwrap_or_else(|e| e.into_inner());
         let was = list.clone().unwrap_or_default();
@@ -275,16 +280,16 @@ pub fn find_all(changed: impl Fn()) {
         if ASKING.swap(true, Ordering::AcqRel) {
             return; // an earlier look still waits for WSL
         }
-        // (None: it couldn't be asked, so what is known of it stays)
-        let wsl = match &wsl_exe {
-            Some(w) => crate::quiet::command(w).args(["-l", "-q"]).output().ok().map(|o| {
-                let names = if o.status.success() { parse_wsl_list(&o.stdout) } else { Vec::new() };
-                names.iter().map(|d| wsl_profile(d, w)).collect()
-            }),
-            None => Some(Vec::new()),
+        // A failed query leaves the last known list in place.
+        let updated = match &wsl_exe {
+            Some(w) => crate::quiet::command(w)
+                .args(["-l", "-q"])
+                .output()
+                .is_ok_and(|o| FOUND.wsl_reply(w, o.status.success(), &o.stdout)),
+            None => FOUND.answered(Vec::new()),
         };
         ASKING.store(false, Ordering::Release);
-        if wsl.is_some_and(|wsl| FOUND.answered(wsl)) {
+        if updated {
             changed();
         }
     }
@@ -465,6 +470,19 @@ mod tests {
         assert_eq!(open(&f, Some("wsl:Ubuntu")), early, "the same tab as before it answered");
         assert_eq!(open(&f, Some("wsl:Gone")).name, "Windows PowerShell");
         assert_eq!(Found::new().to_open(quick, Some("wsl:Ubuntu"), None).unwrap().name, "Windows PowerShell");
+    }
+
+    #[test]
+    fn failed_wsl_list_preserves_the_saved_shell() {
+        let f = Found::new();
+        f.looked(vec![]);
+        assert!(!f.wsl_reply("wsl.exe", false, b"unavailable"));
+        assert!(!f.get().unwrap().all);
+        assert!(f.wsl_reply("wsl.exe", true, b"Ubuntu\n"));
+        assert!(!f.wsl_reply("wsl.exe", false, b""));
+        assert_eq!(names(&f.get().unwrap().shells), ["Ubuntu"]);
+        assert!(f.wsl_reply("wsl.exe", true, b""));
+        assert!(f.get().unwrap().shells.is_empty());
     }
 
     #[test]

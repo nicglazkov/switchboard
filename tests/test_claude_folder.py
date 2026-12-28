@@ -67,7 +67,8 @@ class ClientFoldersTest(RpcBase):
         self.assertEqual(self.sb.safe_path(self.root, 'My Project\\site'), (self.root / 'My Project' / 'site').resolve())
 
     def test_a_symlink_out_is_refused(self):
-        os.symlink('/tmp', self.root / 'out')
+        from tests.helpers import fixture_symlink
+        fixture_symlink(self.tmp, self.root / 'out', target_is_directory=True)
         with self.assertRaises(ValueError):
             self.sb.safe_path(self.root, 'out')
 
@@ -80,6 +81,7 @@ class LaunchConfinedTest(RpcBase):
         self.assertEqual(self.sb.launch_dir(str(self.root / 'proj')), str(self.root / 'proj'))
 
     def test_a_chat_from_outside_is_not_resumed_there(self):
+        from tests.helpers import fixture_symlink
         outside = self.tmp / 'elsewhere'
         outside.mkdir()
         sid = '44444444-4444-4444-8444-444444444444'
@@ -87,8 +89,9 @@ class LaunchConfinedTest(RpcBase):
         r = self.sb.rpc({'verb': 'resume', 'sid': sid}, NOW, agents=[])
         self.assertFalse(r['ok'])
         self.assertIn('Start fresh continues it inside', r['error'])
-        os.symlink(outside, self.root / 'link-out')  # a symlink in the Claude folder that points out is outside too
-        self.assertTrue(self.sb.outside_root(str(self.root / 'link-out')))
+        with self.subTest(link='outside root'):
+            fixture_symlink(outside, self.root / 'link-out', target_is_directory=True)  # a symlink in the Claude folder that points out is outside too
+            self.assertTrue(self.sb.outside_root(str(self.root / 'link-out')))
         self.assertFalse(self.sb.outside_root(str(self.root / 'proj')))
 
     def test_without_a_folder_set_nothing_moves(self):
@@ -108,7 +111,6 @@ class RootDirsTest(RpcBase):
         self.home = self.tmp / 'home'
         for d in ('Desktop/Claude/site', 'Documents', '.secret', 'Library'):
             (self.home / d).mkdir(parents=True)
-        os.symlink('/etc', self.home / 'etc-link')
         os.environ['SB_USER_HOME'] = str(self.home)
 
     def tearDown(self):
@@ -116,6 +118,9 @@ class RootDirsTest(RpcBase):
         super().tearDown()
 
     def test_one_level_under_home_without_hidden_system_or_linked_folders(self):
+        from tests.helpers import fixture_symlink
+        with self.subTest(link='outside home'):
+            fixture_symlink(self.tmp, self.home / 'etc-link', target_is_directory=True)
         r = self.sb.rpc({'verb': 'root_dirs', 'path': ''}, NOW, agents=[])
         self.assertTrue(r['ok'], r)
         self.assertEqual([f['name'] for f in r['folders']], ['Desktop', 'Documents'])
@@ -125,6 +130,9 @@ class RootDirsTest(RpcBase):
         self.assertEqual(r['shown'], '~/Desktop')
 
     def test_never_outside_home(self):
+        from tests.helpers import fixture_symlink
+        with self.subTest(link='outside home'):
+            fixture_symlink(self.tmp, self.home / 'etc-link', target_is_directory=True)
         for bad in ('..', '/etc', 'etc-link', 'C:\\Windows', '~/x'):
             with self.subTest(bad=bad):
                 self.assertFalse(self.sb.rpc({'verb': 'root_dirs', 'path': bad}, NOW, agents=[])['ok'])

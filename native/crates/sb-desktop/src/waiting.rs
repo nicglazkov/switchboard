@@ -46,6 +46,7 @@ pub struct Waiting {
     edits: Vec<Edit>,
     /// Inline form for creating or editing a schedule (#165).
     creating: Option<ScheduleForm>,
+    schedule_epoch: u64,
     /// Schedule ids whose run history is expanded.
     hist_open: std::collections::HashSet<String>,
     /// What the rows show: a row that slides under the pointer takes no press meant for the one before it.
@@ -64,6 +65,9 @@ enum SchKind {
 
 struct ScheduleForm {
     editing_id: Option<String>,
+    timezone: Option<String>,
+    // A custom interval or an absolute timestamp has no exact text field here.
+    keep_rule: Option<(SchKind, String)>,
     prompt: Entity<TextareaState>,
     folder: Entity<InputState>,
     time: Entity<InputState>,
@@ -73,23 +77,41 @@ struct ScheduleForm {
     machine: String,
     agent: String,
     account: Option<String>,
-    model: Option<String>,
     kind: SchKind,
     days: [bool; 7],
     missed_run: bool,
-    sent: Option<Vec<String>>,
+    sent: Option<ScheduleDraft>,
+}
+
+#[derive(PartialEq)]
+struct ScheduleDraft {
+    fields: [String; 6],
+    machine: String,
+    agent: String,
+    account: Option<String>,
+    kind: SchKind,
+    days: [bool; 7],
+    missed_run: bool,
 }
 
 impl ScheduleForm {
-    fn words(&self, cx: &gpui::App) -> Vec<String> {
-        vec![
-            self.prompt.read(cx).value().to_string(),
-            self.folder.read(cx).value().to_string(),
-            self.time.read(cx).value().to_string(),
-            self.date.read(cx).value().to_string(),
-            self.custom.read(cx).value().to_string(),
-            self.model_input.read(cx).value().to_string(),
-        ]
+    fn draft(&self, cx: &gpui::App) -> ScheduleDraft {
+        ScheduleDraft {
+            fields: [
+                self.prompt.read(cx).value().to_string(),
+                self.folder.read(cx).value().to_string(),
+                self.time.read(cx).value().to_string(),
+                self.date.read(cx).value().to_string(),
+                self.custom.read(cx).value().to_string(),
+                self.model_input.read(cx).value().to_string(),
+            ],
+            machine: self.machine.clone(),
+            agent: self.agent.clone(),
+            account: self.account.clone(),
+            kind: self.kind,
+            days: self.days,
+            missed_run: self.missed_run,
+        }
     }
 
     fn key(&self) -> &str {
@@ -155,6 +177,7 @@ impl Waiting {
             asks: None,
             edits: Vec::new(),
             creating: None,
+            schedule_epoch: 0,
             hist_open: std::collections::HashSet::new(),
             quiet: Default::default(),
             scroll: ScrollHandle::new(),
@@ -180,6 +203,7 @@ impl Waiting {
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.open) {
+            self.schedule_epoch += 1;
             self.asks = None;
             if let Some(f) = self.before.take() {
                 f.focus(window, cx);
@@ -256,9 +280,13 @@ impl Waiting {
         cx.notify();
     }
 
+    fn cancel_schedule_form(&mut self) -> bool {
+        self.schedule_epoch += 1;
+        self.creating.take().is_some()
+    }
+
     fn open_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.creating.is_some() {
-            self.creating = None;
+        if self.cancel_schedule_form() {
             cx.notify();
             return;
         }
@@ -284,6 +312,8 @@ impl Waiting {
     }
 
     fn open_edit_schedule(&mut self, sc: &Schedule, window: &mut Window, cx: &mut Context<Self>) {
+        self.schedule_epoch += 1;
+        let epoch = self.schedule_epoch;
         if !sc.prompt_cut {
             return self.open_edit_schedule_loaded(sc.clone(), window, cx);
         }
@@ -296,6 +326,7 @@ impl Waiting {
         cx.spawn_in(window, async move |this, cx| {
             let got = got.await;
             let _ = this.update_in(cx, |this, window, cx| match got {
+                _ if epoch != this.schedule_epoch => {}
                 Ok(full) => this.open_edit_schedule_loaded(full, window, cx),
                 Err(e) => {
                     this.app.update(cx, |s, cx| s.toast("Couldn't open the schedule.", Some(e.to_string()), true, cx))
@@ -313,9 +344,9 @@ impl Waiting {
             Some("custom") => SchKind::Custom,
             _ => SchKind::Daily,
         };
-        let time_s = rule["time"].as_str().unwrap_or("09:00").to_string();
+        let time_s = rule["time"].as_str().unwrap_or("").to_string();
         let date_s = rule["date"].as_str().unwrap_or("").to_string();
-        let custom_s = rule["cron"].as_str().unwrap_or("0 9 * * 1-5").to_string();
+        let custom_s = rule["cron"].as_str().unwrap_or("").to_string();
         let mut days = [false; 7];
         if let Some(arr) = rule["days"].as_array() {
             for v in arr {
@@ -347,6 +378,14 @@ impl Waiting {
             window,
             cx,
         );
+        if let Some(f) = &mut self.creating {
+            f.timezone = rule["tz"].as_str().map(str::to_owned);
+            if (kind == SchKind::Custom && !rule["cron"].is_string())
+                || (kind == SchKind::Once && !rule["date"].is_string())
+            {
+                f.keep_rule = Some((kind, sc.summary));
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -399,7 +438,7 @@ impl Waiting {
             i.set_value(custom_v, window, cx);
             i
         });
-        let model_v = model.clone().unwrap_or_default();
+        let model_v = model.unwrap_or_default();
         let model_input = cx.new(|cx| {
             let mut i = InputState::new(window, cx).placeholder("Model id (optional)");
             if !model_v.is_empty() {
@@ -410,6 +449,8 @@ impl Waiting {
         prompt.update(cx, |p, cx| p.focus(window, cx));
         self.creating = Some(ScheduleForm {
             editing_id,
+            timezone: None,
+            keep_rule: None,
             prompt,
             folder,
             time,
@@ -419,7 +460,6 @@ impl Waiting {
             machine,
             agent,
             account,
-            model,
             kind,
             days,
             missed_run,
@@ -439,8 +479,16 @@ impl Waiting {
         let date_s = f.date.read(cx).value().trim().to_string();
         let custom_s = f.custom.read(cx).value().trim().to_string();
         let typed_model = f.model_input.read(cx).value().trim().to_string();
-        let model = f.model.clone().or_else(|| (!typed_model.is_empty()).then_some(typed_model));
-        let rule = match f.kind {
+        let model = (!typed_model.is_empty()).then_some(typed_model);
+        let preserve = f.keep_rule.as_ref().is_some_and(|(kind, _)| {
+            *kind == f.kind
+                && match kind {
+                    SchKind::Once => time_s.is_empty() && date_s.is_empty(),
+                    SchKind::Custom => custom_s.is_empty(),
+                    _ => false,
+                }
+        });
+        let mut rule = match f.kind {
             SchKind::Once => serde_json::json!({"kind": "once", "date": date_s, "time": time_s}),
             SchKind::Daily => serde_json::json!({"kind": "daily", "time": time_s}),
             SchKind::Weekly => {
@@ -449,6 +497,9 @@ impl Waiting {
             }
             SchKind::Custom => serde_json::json!({"kind": "custom", "cron": custom_s}),
         };
+        if let Some(tz) = &f.timezone {
+            rule["tz"] = serde_json::Value::String(tz.clone());
+        }
         let mut body = match &f.editing_id {
             Some(id) => serde_json::json!({
                 "op": "update",
@@ -457,7 +508,6 @@ impl Waiting {
                 "folder": folder,
                 "agent": f.agent,
                 "prompt": prompt,
-                "rule": rule,
                 "missed": if f.missed_run { "run" } else { "skip" },
             }),
             None => serde_json::json!({
@@ -466,10 +516,12 @@ impl Waiting {
                 "folder": folder,
                 "agent": f.agent,
                 "prompt": prompt,
-                "rule": rule,
                 "missed": if f.missed_run { "run" } else { "skip" },
             }),
         };
+        if !preserve {
+            body["rule"] = rule;
+        }
         if let Some(m) = model {
             body["model"] = serde_json::Value::String(m);
         } else if f.editing_id.is_some() {
@@ -483,7 +535,7 @@ impl Waiting {
         if f.sent.is_some() {
             return;
         }
-        f.sent = Some(f.words(cx));
+        f.sent = Some(f.draft(cx));
         self.sch_act(body, cx);
     }
 
@@ -606,6 +658,8 @@ impl Waiting {
         let agents = self.available_agents(app, &f.machine, &f.agent);
         let accounts = self.available_accounts(app, &f.machine, &f.agent);
         let models = self.available_models(app, &f.machine, &f.agent, f.account.as_deref());
+        let current_model = f.model_input.read(cx).value().to_string();
+        let type_model = f.agent != "claude" && models.is_empty();
         let busy = app.busy.contains(&format!("schedule:{}", f.key()));
         let can_save = !busy && !f.prompt.read(cx).value().trim().is_empty();
         let save_label = if f.editing_id.is_some() { "Save changes" } else { "Save schedule" };
@@ -656,7 +710,6 @@ impl Waiting {
                         if let Some(c) = &mut this.creating {
                             c.machine = pick.clone();
                             c.account = None;
-                            c.model = None;
                             c.model_input.update(cx, |i, cx| i.set_value("", window, cx));
                             cx.notify();
                         }
@@ -684,7 +737,6 @@ impl Waiting {
                                     c.machine = m.clone();
                                 }
                                 c.account = None;
-                                c.model = None;
                                 c.model_input.update(cx, |i, cx| i.set_value("", window, cx));
                                 cx.notify();
                             }
@@ -707,7 +759,6 @@ impl Waiting {
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                     if let Some(c) = &mut this.creating {
                                         c.account = None;
-                                        c.model = None;
                                         c.model_input.update(cx, |i, cx| i.set_value("", window, cx));
                                         cx.notify();
                                     }
@@ -726,7 +777,6 @@ impl Waiting {
                                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                     if let Some(c) = &mut this.creating {
                                         c.account = Some(pick.clone());
-                                        c.model = None;
                                         c.model_input.update(cx, |i, cx| i.set_value("", window, cx));
                                         cx.notify();
                                     }
@@ -744,19 +794,18 @@ impl Waiting {
                             ui::line_btn(t, "sch-mod-default", 24.)
                                 .px(px(8.))
                                 .text_size(px(12.))
-                                .when(f.model.is_none(), |b| b.bg(t.accent).text_color(t.on_accent))
+                                .when(current_model.trim().is_empty(), |b| b.bg(t.accent).text_color(t.on_accent))
                                 .role(Role::Button)
                                 .child("Default model")
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                     if let Some(c) = &mut this.creating {
-                                        c.model = None;
                                         c.model_input.update(cx, |i, cx| i.set_value("", window, cx));
                                         cx.notify();
                                     }
                                 })),
                         )
-                        .children(models.into_iter().take(8).map(|(mid, lbl)| {
-                            let on = f.model.as_deref() == Some(mid.as_str());
+                        .children(models.into_iter().map(|(mid, lbl)| {
+                            let on = current_model.trim() == mid.as_str();
                             let pick = mid.clone();
                             ui::line_btn(t, SharedString::from(format!("sch-mod-{mid}")), 24.)
                                 .debug_selector(move || format!("sch-mod-{mid}"))
@@ -767,7 +816,6 @@ impl Waiting {
                                 .child(lbl)
                                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                     if let Some(c) = &mut this.creating {
-                                        c.model = Some(pick.clone());
                                         c.model_input.update(cx, |i, cx| i.set_value(pick.clone(), window, cx));
                                         cx.notify();
                                     }
@@ -775,23 +823,19 @@ impl Waiting {
                         })),
                 )
             })
-            .when(
-                !matches!(f.agent.as_str(), "claude")
-                    && self.available_models(app, &f.machine, &f.agent, f.account.as_deref()).is_empty(),
-                |d| {
-                    d.child(
-                        div()
-                            .px(px(8.))
-                            .py(px(4.))
-                            .rounded(px(ui::R_CTRL))
-                            .border_1()
-                            .border_color(t.line2)
-                            .bg(t.bg)
-                            .text_size(px(12.5))
-                            .child(gpui_base::Input::new(&f.model_input)),
-                    )
-                },
-            )
+            .when(type_model, |d| {
+                d.child(
+                    div()
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(px(ui::R_CTRL))
+                        .border_1()
+                        .border_color(t.line2)
+                        .bg(t.bg)
+                        .text_size(px(12.5))
+                        .child(gpui_base::Input::new(&f.model_input)),
+                )
+            })
             .child(
                 div()
                     .px(px(8.))
@@ -841,6 +885,9 @@ impl Waiting {
                         },
                     ))),
             )
+            .when_some(f.keep_rule.as_ref().filter(|(kind, _)| *kind == f.kind), |d, (_, summary)| {
+                d.child(format!("Leave the timing blank to keep this schedule ({summary})."))
+            })
             .when(f.kind == SchKind::Weekly, |d| {
                 d.child(div().flex().flex_wrap().gap(px(4.)).children((0..7).map(|idx| {
                     let on = f.days[idx];
@@ -943,7 +990,7 @@ impl Waiting {
                     )
                     .child(ui::ghost(t, "sch-cancel", Some("Cancel"), None).h(px(28.)).role(Role::Button).on_click(
                         cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.creating = None;
+                            this.cancel_schedule_form();
                             cx.notify();
                         }),
                     )),
@@ -962,7 +1009,9 @@ impl Waiting {
         } else if !sc.enabled {
             status_parts.push("Paused".into());
         }
-        if sc.running {
+        if let Some(reason) = &sc.hold_reason {
+            status_parts.push(reason.clone());
+        } else if sc.running {
             status_parts.push("Running".into());
         } else if sc.blocked {
             status_parts.push("Blocked by budget".into());
@@ -1188,7 +1237,7 @@ impl Waiting {
             && f.sent.is_some()
             && !app.busy.contains(&format!("schedule:{}", f.key()))
         {
-            let unchanged = f.sent.take() == Some(f.words(cx));
+            let unchanged = f.sent.take() == Some(f.draft(cx));
             if app.schedules_took.contains(f.key()) {
                 if unchanged {
                     self.creating = None;
@@ -1644,7 +1693,7 @@ impl Waiting {
             .on_action(cx.listener(|this, _: &crate::view::Escape, window, cx| {
                 let at = this.edits.iter().position(|e| e.text.focus_handle(cx).is_focused(window));
                 if this.asks.take().is_some()
-                    || this.creating.take().is_some()
+                    || this.cancel_schedule_form()
                     || at.map(|n| this.edits.remove(n)).is_some()
                 {
                     cx.notify()
@@ -2137,7 +2186,11 @@ mod tests {
                 "accounts": [
                     {"id": "default", "name": "Personal", "agent": "claude"},
                     {"id": "work", "name": "Work", "agent": "claude"},
-                    {"id": "codex-1", "name": "Codex Plus", "agent": "codex", "models": [{"id": "gpt-5.4", "label": "GPT-5.4"}]}
+                    {"id": "codex-1", "name": "Codex Plus", "agent": "codex", "models": [
+                        {"id": "gpt-5.4", "label": "GPT-5.4"}, {"id": "a", "label": "A"}, {"id": "b", "label": "B"},
+                        {"id": "c", "label": "C"}, {"id": "d", "label": "D"}, {"id": "e", "label": "E"},
+                        {"id": "f", "label": "F"}, {"id": "g", "label": "G"}, {"id": "h", "label": "H"}
+                    ]}
                 ],
                 "sessions": []
             }]
@@ -2152,6 +2205,7 @@ mod tests {
         press("sch-new", cx);
         press("sch-ag-codex", cx);
         press("sch-acct-codex-1", cx);
+        assert!(cx.debug_bounds("sch-mod-h").is_some(), "the ninth model is available");
         press("sch-mod-gpt-5.4", cx);
         w.update_in(cx, |w, window, cx| {
             let p = w.creating.as_ref().unwrap().prompt.clone();
@@ -2168,9 +2222,12 @@ mod tests {
         assert_eq!(got[0]["prompt"], "Check nightly builds");
         // Failed save (no server in test) keeps form open with typed text intact.
         assert!(w.read_with(cx, |w, _| w.creating.is_some()));
-        // More typing while Create is in flight belongs to the schedule that was created.
+        // A new weekday selection while Create is in flight belongs to the schedule that was created.
         w.update(cx, |w, cx| {
-            w.creating.as_mut().unwrap().sent = Some(Vec::new());
+            let f = w.creating.as_mut().unwrap();
+            f.sent = Some(f.draft(cx));
+            f.kind = SchKind::Weekly;
+            f.days[0] = false;
             w.app.update(cx, |a, _| {
                 a.created_schedule = Some("saved".into());
                 a.schedules_took.insert("new".into());
@@ -2181,7 +2238,7 @@ mod tests {
         // Once the server accepts it, the form closes cleanly.
         w.update(cx, |w, cx| {
             if let Some(f) = &mut w.creating {
-                f.sent = Some(f.words(cx));
+                f.sent = Some(f.draft(cx));
             }
             w.app.update(cx, |a, cx| {
                 a.schedules_took.insert("saved".into());
@@ -2190,6 +2247,62 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(w.read_with(cx, |w, _| w.creating.is_none()));
+    }
+
+    #[gpui::test]
+    fn new_schedule_and_close_supersede_pending_edits(cx: &mut TestAppContext) {
+        let (w, cx) = list(serde_json::json!([]), cx);
+        w.update_in(cx, |w, window, cx| {
+            let pending = w.schedule_epoch;
+            w.open_create(window, cx);
+            assert_ne!(w.schedule_epoch, pending);
+            let pending = w.schedule_epoch;
+            w.close(window, cx);
+            assert_ne!(w.schedule_epoch, pending);
+        });
+    }
+
+    #[gpui::test]
+    fn schedule_save_uses_the_edited_model_id(cx: &mut TestAppContext) {
+        let (w, cx) = list(serde_json::json!([]), cx);
+        w.update_in(cx, |w, window, cx| {
+            let sc = Schedule {
+                id: "sch-1".into(),
+                agent: "opencode".into(),
+                model: Some("old".into()),
+                prompt: "Check builds".into(),
+                machine: "studio".into(),
+                ..Default::default()
+            };
+            w.open_edit_schedule_loaded(sc, window, cx);
+            let input = w.creating.as_ref().unwrap().model_input.clone();
+            input.update(cx, |i, cx| i.set_value("new", window, cx));
+            w.save_schedule(cx);
+        });
+        assert_eq!(sent(&w, cx)[0]["model"], "new");
+    }
+
+    #[gpui::test]
+    fn schedule_edit_keeps_intervals_and_absolute_times(cx: &mut TestAppContext) {
+        for rule in [
+            serde_json::json!({"kind": "custom", "every": {"unit": "hours", "count": 2}}),
+            serde_json::json!({"kind": "custom", "times": ["08:30", "09:00"]}),
+            serde_json::json!({"kind": "once", "at": 1791782400}),
+        ] {
+            let (w, cx) = list(serde_json::json!([]), cx);
+            w.update_in(cx, |w, window, cx| {
+                let sc = Schedule {
+                    id: "sch-1".into(),
+                    rule,
+                    prompt: "Check builds".into(),
+                    machine: "studio".into(),
+                    ..Default::default()
+                };
+                w.open_edit_schedule_loaded(sc, window, cx);
+                w.save_schedule(cx);
+            });
+            assert!(sent(&w, cx)[0].get("rule").is_none());
+        }
     }
 
     #[gpui::test]
@@ -2207,7 +2320,7 @@ mod tests {
                 "agent": "claude",
                 "model": "sonnet",
                 "account": "work",
-                "rule": {"kind": "weekly", "days": [0, 2, 4], "time": "08:30"},
+                "rule": {"kind": "weekly", "days": [0, 2, 4], "time": "08:30", "tz": "UTC"},
                 "summary": "Mon, Wed, Fri at 08:30",
                 "missed": "run",
                 "enabled": true
@@ -2230,7 +2343,7 @@ mod tests {
             let f = w.creating.as_ref().expect("edit form open");
             assert_eq!(f.editing_id.as_deref(), Some("sch-1234567890ab"));
             assert_eq!(f.prompt.read(cx).value(), "Run smoke tests");
-            assert_eq!(f.model.as_deref(), Some("sonnet"));
+            assert_eq!(f.model_input.read(cx).value(), "sonnet");
             assert_eq!(f.account.as_deref(), Some("work"));
             assert!(f.missed_run);
             f.prompt.update(cx, |p, cx| p.set_value("Run full tests", window, cx));
@@ -2246,6 +2359,7 @@ mod tests {
         assert_eq!(got[0]["model"], "opus");
         assert_eq!(got[0]["account"], "work");
         assert_eq!(got[0]["rule"]["kind"], "weekly");
+        assert_eq!(got[0]["rule"]["tz"], "UTC");
         assert_eq!(got[0]["missed"], "run");
     }
 }

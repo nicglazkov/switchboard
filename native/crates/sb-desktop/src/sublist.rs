@@ -35,6 +35,11 @@ pub struct SubList {
     back_up: bool,
 }
 
+fn sub_summary(rows: &[&Session], now: f64) -> String {
+    let (need, run, parked) = board::subs_count(rows.iter().copied(), now);
+    board::subs_line(rows.len(), need, run, parked)
+}
+
 impl BoardView {
     /// The list shows now (and not a sub-chat opened from it).
     pub fn sub_list_shows(&self) -> bool {
@@ -135,7 +140,7 @@ impl BoardView {
     fn sub_list_near(&self, key: &str, cx: &Context<Self>) -> Option<String> {
         let app = self.app.read(cx);
         let find = self.sub_find.read(cx).value().to_string();
-        let (_, rows) = self.sub_list_rows(app, &find, AppState::now());
+        let rows = self.sub_list_rows(app, &find, AppState::now());
         let shows = |k: &str| rows.iter().any(|s| s.key == k);
         if let Some(k) = [key.to_string(), app.snap.latest_key(key)].into_iter().find(|k| shows(k)) {
             return Some(k);
@@ -146,10 +151,8 @@ impl BoardView {
     }
 
     fn sub_list_stands(&mut self, at: Option<String>, cx: &Context<Self>) {
-        let Some(l) = &self.sub_list else { return };
         let app = self.app.read(cx);
-        let mut rows = board::subs_of(&app.snap, AppState::now(), &app.hidden_set(), &l.parent);
-        board::hold_order(&mut rows, &l.order, AppState::now());
+        let rows = self.sub_list_all(app, AppState::now());
         let last = rows.iter().map(|s| s.key.clone()).collect();
         if let Some(l) = &mut self.sub_list {
             (l.last, l.at) = (last, at);
@@ -192,19 +195,29 @@ impl BoardView {
         cx.notify();
     }
 
-    fn sub_list_rows<'a>(&self, app: &'a AppState, find: &str, now: f64) -> (usize, Vec<&'a Session>) {
-        let Some(l) = &self.sub_list else { return (0, Vec::new()) };
-        let mut rows = board::subs_of(&app.snap, AppState::now(), &app.hidden_set(), &l.parent);
-        let all = rows.len();
+    fn sub_list_all<'a>(&self, app: &'a AppState, now: f64) -> Vec<&'a Session> {
+        let Some(l) = &self.sub_list else { return Vec::new() };
+        let mut rows = board::subs_of(&app.snap, now, &app.hidden_set(), &l.parent);
         board::hold_order(&mut rows, &l.order, now);
-        rows.retain(|s| l.filter.takes(s, now) && board::sub_matches(s, find));
-        (all, rows)
+        rows
+    }
+
+    fn sub_list_filter(&self, rows: &mut Vec<&Session>, find: &str, now: f64) {
+        if let Some(l) = &self.sub_list {
+            rows.retain(|s| l.filter.takes(s, now) && board::sub_matches(s, find));
+        }
+    }
+
+    fn sub_list_rows<'a>(&self, app: &'a AppState, find: &str, now: f64) -> Vec<&'a Session> {
+        let mut rows = self.sub_list_all(app, now);
+        self.sub_list_filter(&mut rows, find, now);
+        rows
     }
 
     /// The arrows: one row up or down.
     pub fn sub_list_step(&mut self, d: i32, cx: &mut Context<Self>) {
         let find = self.sub_find.read(cx).value().to_string();
-        let (_, rows) = self.sub_list_rows(self.app.read(cx), &find, AppState::now());
+        let rows = self.sub_list_rows(self.app.read(cx), &find, AppState::now());
         let Some(last) = rows.len().checked_sub(1) else { return };
         let at = self.sub_list.as_ref().and_then(|l| l.at.as_ref()).and_then(|k| rows.iter().position(|s| s.key == *k));
         let i = at.map_or(0, |i| (i as i32 + d).clamp(0, last as i32) as usize);
@@ -219,7 +232,7 @@ impl BoardView {
     /// Enter: the row the arrows are on, else the first.
     pub fn sub_list_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let find = self.sub_find.read(cx).value().to_string();
-        let (_, rows) = self.sub_list_rows(self.app.read(cx), &find, AppState::now());
+        let rows = self.sub_list_rows(self.app.read(cx), &find, AppState::now());
         let at = self.sub_list.as_ref().and_then(|l| l.at.as_deref());
         let row = rows.iter().find(|s| Some(s.key.as_str()) == at).or(rows.first());
         if let Some(key) = row.map(|s| s.key.clone()) {
@@ -230,19 +243,20 @@ impl BoardView {
 
     /// A chat's own details: how many sub-chats it has, and the way to their list.
     pub fn subs_link(&self, c: &Ctx, s: &Session) -> Option<AnyElement> {
-        let keys: Vec<String> =
-            board::subs_of(&c.app.snap, c.now, &c.app.hidden_set(), &s.key).iter().map(|x| x.key.clone()).collect();
-        if keys.is_empty() {
+        let rows = board::subs_of(&c.app.snap, c.now, &c.app.hidden_set(), &s.key);
+        if rows.is_empty() {
             return None;
         }
         let key = s.key.clone();
+        let summary = sub_summary(&rows, c.now);
         Some(
             ui::ghost(&c.t, "ins-subs", None, None)
+                .aria_label(format!("Show sub-chats. {summary}"))
                 .mt(px(8.))
                 .ml(px(-6.))
                 .max_w_full()
                 .text_size(px(12.5))
-                .child(ui::line(c.app.subs_said(&keys, c.now).0))
+                .child(ui::line(summary))
                 .child(ui::icon("chev", 11., c.t.dim).flex_none())
                 .on_click(
                     c.cx.listener(move |this, _: &ClickEvent, _, cx| this.open_subs(&key, true, SubFilter::All, cx)),
@@ -269,17 +283,9 @@ impl BoardView {
         let l = self.sub_list.as_ref()?;
         let parent = c.app.snap.session(&l.parent)?;
         let find = self.sub_find.read(c.cx).value().to_string();
-        let (all, rows) = self.sub_list_rows(c.app, &find, c.now);
-        let every: Vec<String> = l.order.clone();
-        let (line, _) = if all == every.len() {
-            c.app.subs_said(&every, c.now)
-        } else {
-            let now: Vec<String> = board::subs_of(&c.app.snap, c.now, &c.app.hidden_set(), &l.parent)
-                .iter()
-                .map(|s| s.key.clone())
-                .collect();
-            c.app.subs_said(&now, c.now)
-        };
+        let mut rows = self.sub_list_all(c.app, c.now);
+        let line = sub_summary(&rows, c.now);
+        self.sub_list_filter(&mut rows, &find, c.now);
         let key = parent.key.clone();
         let head = div()
             .flex_none()
@@ -314,6 +320,8 @@ impl BoardView {
             )));
         let title = div()
             .id("sl-title")
+            .role(gpui::Role::Button)
+            .aria_label(format!("Open parent chat {}", parent.topic))
             .cursor_pointer()
             .line_clamp(2)
             .text_size(px(18.))
@@ -489,6 +497,21 @@ mod tests {
     const NEXT: [(&str, Option<&str>); 3] = [("next", None), ("a", Some("next")), ("b", Some("next"))];
 
     #[gpui::test]
+    fn unfiltered_summary_tracks_replacements_even_at_the_same_count(cx: &mut TestAppContext) {
+        let w = open(cx);
+        say(w, &[("boss", None), ("a", Some("boss")), ("c", Some("boss"))], &[], cx);
+        w.update(cx, |v, _, cx| {
+            let mut rows = v.sub_list_all(v.app.read(cx), AppState::now());
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().any(|s| s.key == "studio:c"));
+            assert!(sub_summary(&rows, AppState::now()).starts_with("2 sub-chats"));
+            v.sub_list_filter(&mut rows, "no match", AppState::now());
+            assert!(rows.is_empty());
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
     fn the_list_goes_on_with_the_chat_that_replaced_its_own(cx: &mut TestAppContext) {
         let w = open(cx);
         say(w, &NEXT, &[("boss", "next")], cx);
@@ -496,7 +519,7 @@ mod tests {
             assert!(v.sub_list_shows() && v.sub_find.read(cx).focus_handle(cx).is_focused(window));
             assert_eq!(v.sub_list.as_ref().unwrap().parent, "studio:next");
             assert_eq!(v.sel.as_deref(), Some("studio:next"));
-            assert_eq!(v.sub_list_rows(v.app.read(cx), "", AppState::now()).0, 2);
+            assert_eq!(v.sub_list_rows(v.app.read(cx), "", AppState::now()).len(), 2);
         })
         .unwrap();
         // with a sub-chat open, Back leads to the newer one's list

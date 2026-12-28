@@ -109,10 +109,6 @@ class HelperSyncFilesTest(unittest.TestCase):
 
     def test_refuses_forbidden_paths_and_escaping_symlinks(self):
         (self.home / '.claude').mkdir(parents=True)
-        outside = self.home / 'outside.md'
-        outside.write_text('secret outside\n', encoding='utf-8')
-        os.symlink(outside, self.home / '.claude' / 'CLAUDE.md')
-
         for bad_id in (
             'claude:settings.json',
             'claude:hooks/pre.sh',
@@ -124,15 +120,22 @@ class HelperSyncFilesTest(unittest.TestCase):
         ):
             with self.assertRaises(self.sb.RpcError):
                 self.sb.rpc_sync_file_write({'id': bad_id, 'text': 'hi'}, 1000.0)
-        # Symlink escaping ~/.claude is refused
+
+    def test_escaping_file_link_is_refused(self):
+        from tests.helpers import fixture_symlink
+        (self.home / '.claude').mkdir(parents=True)
+        outside = self.home / 'outside.md'
+        outside.write_text('secret outside\n', encoding='utf-8')
+        fixture_symlink(outside, self.home / '.claude' / 'CLAUDE.md')
         with self.assertRaises(self.sb.RpcError) as ctx:
             self.sb.rpc_sync_file_write({'id': 'claude:CLAUDE.md', 'text': 'overwrite'}, 1000.0)
         self.assertIn('symbolic link', str(ctx.exception))
 
-        # Symlink on parent directory (e.g. ~/.claude/rules/sub -> outside dir) is also refused
+    def test_escaping_parent_link_is_refused(self):
+        from tests.helpers import fixture_symlink
         outside_dir = Path(mkdtemp())
         (self.home / '.claude' / 'rules').mkdir(parents=True)
-        os.symlink(outside_dir, self.home / '.claude' / 'rules' / 'sub')
+        fixture_symlink(outside_dir, self.home / '.claude' / 'rules' / 'sub', target_is_directory=True)
         with self.assertRaises(self.sb.RpcError) as ctx2:
             self.sb.rpc_sync_file_write({'id': 'claude:rules/sub/note.md', 'text': 'hi'}, 1000.0)
         self.assertIn('symbolic link', str(ctx2.exception))
@@ -261,6 +264,44 @@ class ServerSharedFilesTest(unittest.TestCase):
         body.update(source_sha256=diff['source_sha256'],
                     expected={r['machine']: r['target_sha256'] for r in diff['diffs']})
         return self.app.post('/api/shared_files/apply', body, ua='SwitchboardDesktop/1.0')
+
+    def test_uncertain_file_reply_is_not_a_missing_copy(self):
+        from unittest.mock import patch
+        files = syncfiles.SharedFiles(self.app, server.HttpError)
+        fid = 'claude:CLAUDE.md'
+        present = {'id': fid, 'exists': True, 'text': 'local changes'}
+        absent = {'id': fid, 'exists': False}
+        for response in ({}, {'files': []}, {'files': [{'id': fid, 'exists': True, 'sha256': 'unknown'}]},
+                         {'files': [present, absent]}, {'files': [dict(absent, text='local changes')]},
+                         {'files': [dict(present, sha256='wrong')]}):
+            with patch.object(self.app, '_call', return_value=response):
+                info, _ = files._fetch_all(['studio'], file_id=fid)
+                self.assertTrue(info[0]['error'])
+
+    def test_incomplete_file_list_is_not_a_missing_or_matching_copy(self):
+        from unittest.mock import patch
+        fid = 'claude:rules/last.md'
+        present = {'id': fid, 'exists': True, 'sha256': 'a' * 64}
+        fixed = [{'id': name, 'exists': False} for name in syncfiles.FIXED_IDS]
+        full = fixed + [dict(present, id=f'claude:rules/a{i}.md') for i in range(197)]
+        for rows in (full, fixed + [dict(present, sha256=None)], fixed + [dict(present, sha256=[])]):
+            def reply(name, req, timeout):
+                return {'files': rows if name == 'laptop' else fixed + [present]}
+
+            with patch.object(self.app, '_call', side_effect=reply):
+                files = self.app.get('/api/shared_files')['files']
+            entry = next(f for f in files if f['id'] == fid)
+            self.assertEqual(entry['status'], 'unknown')
+            copy = next(c for c in entry['copies'] if c['machine'] == 'laptop')
+            self.assertIsNone(copy['exists'])
+            self.assertTrue(copy['error'])
+
+    def test_failed_backup_flush_blocks_write(self):
+        from unittest.mock import patch
+        files = syncfiles.SharedFiles(self.app, server.HttpError)
+        with patch.object(os, 'fsync', side_effect=OSError):
+            self.assertFalse(files._save_server_backup('sb-123456789abc', 'studio', 'claude:CLAUDE.md', True, 'old'))
+        self.assertFalse(list(files.backup_dir.iterdir()))
 
     def test_missing_keys_in_preview_are_only_account_ids(self):
         (self.homes['studio'] / '.claude').mkdir(parents=True, exist_ok=True)

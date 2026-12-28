@@ -58,7 +58,7 @@ pub struct Frame {
 }
 
 pub struct Recorder {
-    out: BufWriter<File>,
+    out: Option<BufWriter<File>>,
     start: Instant,
     pub path: PathBuf,
 }
@@ -87,7 +87,7 @@ impl Recorder {
         let path = dir.join(format!("{stamp}-{}-{n}-{label}.rec", std::process::id()));
         let mut out = BufWriter::new(File::create(&path)?);
         out.write_all(MAGIC)?;
-        Ok(Recorder { out, start: Instant::now(), path })
+        Ok(Recorder { out: Some(out), start: Instant::now(), path })
     }
 
     /// Recording is on (`SB_TERM_REC`): a capture for this connection, or None.
@@ -109,12 +109,16 @@ impl Recorder {
     }
 
     pub fn frame(&mut self, kind: Kind, bytes: &[u8]) {
+        let Some(out) = self.out.as_mut() else { return };
         let ms = self.start.elapsed().as_millis() as u64;
-        let _ = writeln!(self.out, "{ms} {} {}", kind.letter(), bytes.len());
-        let _ = self.out.write_all(bytes);
-        let _ = self.out.write_all(b"\n");
-        // a capture is for finding a glitch, often right before something went wrong: keep it on disk as it goes
-        let _ = self.out.flush();
+        let result = writeln!(out, "{ms} {} {}", kind.letter(), bytes.len())
+            .and_then(|_| out.write_all(bytes))
+            .and_then(|_| out.write_all(b"\n"))
+            .and_then(|_| out.flush());
+        if let Err(e) = result {
+            log::warn!("Terminal recording stopped because the capture could not be saved. {e}");
+            drop(self.out.take().map(BufWriter::into_parts));
+        }
     }
 }
 
@@ -163,6 +167,18 @@ mod tests {
         assert!(read(format!("SBREC1\n5 o {}\n", usize::MAX).as_bytes()).is_err());
         assert!(read(b"SBREC1\n5 o 1\nx!6 o 1\ny\n").is_err());
         assert_eq!(read(b"SBREC1\n5 o 1\nx").unwrap()[0].bytes, b"x");
+    }
+
+    #[test]
+    fn a_failed_write_stops_recording() {
+        let dir = crate::testdir::path("sbrec-write");
+        let mut r = Recorder::create(&dir, "term").unwrap();
+        drop(r.out.take());
+        r.out = Some(BufWriter::new(File::open(&r.path).unwrap()));
+        r.frame(Kind::Out, b"first");
+        assert!(r.out.is_none());
+        r.frame(Kind::Out, b"second");
+        assert_eq!(std::fs::read(&r.path).unwrap(), MAGIC);
     }
 
     #[test]

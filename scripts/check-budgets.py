@@ -42,58 +42,152 @@ POLICY = json.loads((ROOT / 'native/scripts/limits.json').read_text(encoding='ut
 DEFAULT_LIMITS = {**POLICY['synthetic'], **POLICY['systems'][sampler.SYSTEM]['synthetic']}
 
 
-def evidence(folder, build, peaks=None):
+def evidence(folder, build, peaks=None, *, baseline=False, notes=None):
     """Validate each build's raw idle samples and Linux isolated benchmark before publication."""
     failures = []
     for system, policy in POLICY['systems'].items():
         previous = None
-        with (folder / (system + '.jsonl')).open(encoding='utf-8-sig') as stream:
+        try:
+            stream = (folder / (system + '.jsonl')).open(encoding='utf-8-sig')
+        except FileNotFoundError:
+            if notes is None:
+                raise
+            notes.add(f'{system} samples')
+            continue
+        with stream:
             for line in stream:
+                if notes is not None and not line.strip():
+                    continue
                 row = json.loads(line)
                 elapsed = row['seconds']
                 if (row['system'] != system or str(row['build']) != build or not sampler.numeric(elapsed)
-                        or (elapsed != 0 if previous is None else not previous < elapsed <= previous + 35)):
-                    raise ValueError('Wrong build or missing intervals')
-                sampler.summary([line])
-                if (set(row['parts']) != set(sampler.PARTS)
-                        or any(type(values['processes']) is not int for values in row['parts'].values())
-                        or row['parts']['desktop']['processes'] < 1):
-                    raise ValueError('Incomplete sample or desktop missing')
-                for part, values in row['parts'].items():
-                    for key, limit in policy['live'].items():
+                        or (previous is not None and previous >= elapsed)):
+                    raise ValueError('Wrong build or invalid sample time')
+                if (previous is None and elapsed != 0) or (previous is not None and elapsed > previous + 35):
+                    if notes is None:
+                        raise ValueError('Missing intervals')
+                    notes.add(f'{system} sampling intervals')
+                parts = row.get('parts', {})
+                if not isinstance(parts, dict) or parts.keys() - set(sampler.PARTS):
+                    raise ValueError('Invalid parts')
+                for part in sampler.PARTS:
+                    values = parts.get(part, {})
+                    if not isinstance(values, dict):
+                        raise ValueError('Invalid sample')
+                    for key in sampler.FIELDS:
+                        value = values.get(key)
+                        if value is not None and (not sampler.numeric(value)
+                                                  or (key == 'processes' and type(value) is not int)):
+                            raise ValueError('Invalid counter')
                         if key == 'cpu_pct' and previous is None:
                             continue
-                        value = values[key]
+                        if value is None or (part == 'desktop' and key == 'processes' and value == 0):
+                            if notes is not None:
+                                notes.add(f'{system} {part} {key}')
+                                continue
+                            if key not in values or key == 'processes':
+                                raise ValueError('Incomplete sample or desktop missing')
+                        if key not in policy['live']:
+                            continue
+                        limit = policy['live'][key]
                         if peaks is not None and sampler.numeric(value):
                             metric = f'{system} {part} {key}'
                             peaks[metric] = max(value, peaks.get(metric, value))
+                        if baseline and not sampler.numeric(value):
+                            raise ValueError('Unavailable earlier counter')
                         if not sampler.numeric(value) or value > limit:
                             failures.append(f'{system} {part} {key} unavailable or above {limit}')
                 previous = elapsed
         if previous is None or previous < 60:
-            raise ValueError('Sample at least one minute')
-    report = json.loads((folder / 'linux.json').read_text(encoding='utf-8'))
-    if report.get('system') != 'linux' or str(report.get('build')) != build:
+            if notes is None:
+                raise ValueError('Sample at least one minute')
+            notes.add(f'{system} full minute of samples')
+    try:
+        raw = (folder / 'linux.json').read_text(encoding='utf-8')
+    except FileNotFoundError:
+        if notes is None:
+            raise
+        raw = ''
+    if notes is not None and not raw.strip():
+        notes.add('Linux benchmark')
+        return sorted(set(failures))
+    report = json.loads(raw)
+    if not isinstance(report, dict) or report.get('system') != 'linux' or str(report.get('build')) != build:
         raise ValueError('Wrong benchmark build')
     limits = {**POLICY['synthetic'], **POLICY['systems']['linux']['synthetic']}
-    failures.extend(check_limits(report['measured'], limits, required=True))
+    measured = report.get('measured', {})
+    if not isinstance(measured, dict):
+        raise ValueError('Expected benchmark measurements')
+    if notes is not None:
+        for key in limits:
+            if measured.get(key) is None and not key.startswith('soak_'):
+                notes.add('Linux benchmark ' + key)
+        measured = {k: v for k, v in measured.items() if v is not None}
+    if baseline and check_limits(measured, dict.fromkeys(limits, math.inf), required=notes is None):
+        raise ValueError('Incomplete earlier benchmark')
+    if peaks is not None:
+        for key in limits:
+            if key in measured:
+                peaks['linux benchmark ' + key] = measured[key]
+    failures.extend(check_limits(measured, limits, required=notes is None))
     return sorted(set(failures))
+
+
+def earlier_build(folder, build):
+    old = str(json.loads((folder / 'linux.json').read_text(encoding='utf-8'))['build'])
+    if not old.isdigit() or int(old) >= int(build):
+        raise ValueError('Expected an earlier build')
+    return old
+
+
+def stage_previous(folder, build, source):
+    """Copy only the named samples. Repeated publication checks never replace a baseline."""
+    names = ['linux.json'] + [system + '.jsonl' for system in POLICY['systems']]
+    prior = folder / 'previous'
+    with tempfile.TemporaryDirectory(dir=folder, prefix='.previous-') as tmp:
+        staged = Path(tmp) / 'samples'
+        staged.mkdir(mode=0o700)
+        for name in names:
+            src = source / name
+            if src.is_symlink() or not src.is_file():
+                raise ValueError('Expected regular sample files')
+            shutil.copyfile(src, staged / name)
+        old = earlier_build(staged, build)
+        evidence(staged, old, baseline=True)
+        if prior.is_symlink():
+            raise ValueError('Expected a private previous directory')
+        if prior.exists():
+            if any((prior / n).is_symlink() or not (prior / n).is_file()
+                   or (prior / n).read_bytes() != (staged / n).read_bytes() for n in names):
+                raise ValueError('Different evidence already staged')
+        else:
+            staged.rename(prior)
+    print(f'Previous release samples ready for build {old}.')
 
 
 def release_check(folder, build):
     current = {}
-    failures = evidence(folder, build, current)
+    missing = set()
+    failures = evidence(folder, build, current, notes=missing)
+    if missing:
+        print('Not measured for this build: ' + ', '.join(sorted(missing)) + '.')
     prior = folder / 'previous'
-    if not prior.is_dir():
+    if prior.is_symlink() or (prior.exists() and not prior.is_dir()):
+        raise ValueError('Invalid previous evidence directory')
+    benchmark = prior / 'linux.json'
+    if not benchmark.is_file() or not benchmark.read_text(encoding='utf-8').strip():
         print('No previous release samples for comparison.')
         return failures
-    old = str(json.loads((prior / 'linux.json').read_text(encoding='utf-8'))['build'])
-    if not old.isdigit() or int(old) >= int(build):
-        raise ValueError('Expected an earlier build')
+    old = earlier_build(prior, build)
     peaks = {}
-    evidence(prior, old, peaks)  # Current ceilings apply to the candidate only.
+    missing = set()
+    evidence(prior, old, peaks, baseline=True, notes=missing)
+    if missing:
+        print('Previous measurements incomplete. Skipping comparison.')
+        return failures
     for metric, delta in sorted(growth(current, peaks).items()):
-        print(f'{metric} peak grew by {delta} since build {old}.')
+        label = metric if metric.startswith('linux benchmark ') else metric + ' peak'
+        print(f'{label} grew by {delta} since build {old}.')
     return failures
 
 
@@ -599,7 +693,10 @@ def main(argv=None):
     ap.add_argument('--idle-seconds', type=float, default=3.0, help='Idle sampling window in seconds (default 3.0).')
     ap.add_argument('--build', default=os.environ.get('SB_BUILD', ''))
     ap.add_argument('--release', help='Check saved build evidence in SB_BUDGET_DIR.')
+    ap.add_argument('--stage-previous', type=Path, help='Copy an earlier measurement directory into SB_BUDGET_DIR/previous.')
     args = ap.parse_args(argv)
+    if args.stage_previous and (not args.release or not os.environ.get('SB_BUDGET_DIR')):
+        ap.error('Staging needs --release BUILD and SB_BUDGET_DIR.')
     if args.release is not None:
         if not args.release.isdigit():
             ap.error('Supply the candidate build number.')
@@ -608,7 +705,10 @@ def main(argv=None):
             print('Resource use was not measured for this build (SB_BUDGET_DIR is not set). See docs/measurements.md.')
             return 0
         try:
-            failed = release_check(Path(os.environ['SB_BUDGET_DIR']), args.release)
+            folder = Path(os.environ['SB_BUDGET_DIR'])
+            if args.stage_previous:
+                stage_previous(folder, args.release, args.stage_previous)
+            failed = release_check(folder, args.release)
         except (OSError, KeyError, TypeError, ValueError, OverflowError):
             ap.error('Missing or invalid build measurements. See docs/measurements.md.')
         for line in failed:

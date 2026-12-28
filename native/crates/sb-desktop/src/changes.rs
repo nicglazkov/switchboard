@@ -323,10 +323,16 @@ impl Line {
         if self.key.as_deref() != Some(key) {
             return;
         }
-        if let Some(b) = list.branch.clone().filter(|_| list.repo) {
-            if self.branch(cx).as_ref() != Some(&b) {
-                self.seen.pull = None;
-            }
+        let branch = list.branch.clone().filter(|_| list.repo);
+        // A refresh supersedes pending reads even when the branch name stayed the same.
+        self.epoch += 1;
+        self.seen.loading = false;
+        self.seen.pulling = false;
+        if branch.is_none() || self.branch(cx) != branch {
+            self.seen.pull = None;
+            self.seen.pull_of = None;
+        }
+        if let Some(b) = branch {
             self.load_pull((b, list.head.clone().unwrap_or_default()), true, cx);
         }
         (self.seen.list, self.seen.at, self.seen.failed) = (Some(list), Some(Instant::now()), false);
@@ -631,6 +637,38 @@ mod tests {
             l.show(Some("studio:zz".into()), None, cx);
             l.loaded(before, on("fix/cart"), cx);
             assert!(l.seen.list.is_none(), "a late answer about the chat before");
+        });
+    }
+
+    #[gpui::test]
+    fn refresh_supersedes_a_pending_read_on_the_same_branch(cx: &mut TestAppContext) {
+        let (l, _, cx) = line(json!({"branch": "main"}), cx);
+        l.update(cx, |l, cx| {
+            let read = |head: &str| list(json!({"repo":true,"branch":"main","head":head,"files":[],"count":0}));
+            let before = l.epoch;
+            l.loaded(before, read("old"), cx);
+            l.took(KEY, read("new").unwrap(), cx);
+            l.loaded(before, read("old"), cx);
+            l.pulled(before, pull(json!({"repo":true,"branch":"main","pr":pr(4, "passed")})), cx);
+            assert_eq!(l.list().unwrap().head.as_deref(), Some("new"));
+            assert!(l.pull().is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn refreshing_after_detaching_drops_the_old_pull_request(cx: &mut TestAppContext) {
+        let (l, _, cx) = line(json!({"branch": "main"}), cx);
+        l.update(cx, |l, cx| {
+            let old = || list(json!({"repo":true,"branch":"main","files":[],"count":0}));
+            l.loaded(l.epoch, old(), cx);
+            l.pulled(l.epoch, pull(json!({"repo":true,"branch":"main","pr":pr(4, "passed")})), cx);
+            assert!(l.pr(cx).is_some());
+            let before = l.epoch;
+            let detached = list(json!({"repo":true,"files":[],"count":0})).unwrap();
+            l.took(KEY, detached, cx);
+            assert!(l.pr(cx).is_none() && l.seen.pull_of.is_none());
+            l.loaded(before, old(), cx);
+            assert!(l.branch(cx).is_none());
         });
     }
 

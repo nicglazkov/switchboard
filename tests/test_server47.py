@@ -34,6 +34,35 @@ class Server47(unittest.TestCase):
         self.app.fleet.state = {}
         self.app.fleet.lock = threading.RLock()
 
+    def test_spend_requires_a_week_and_retries_same_data(self):
+        f = fleet.Fleet([dict(name='one', target='local')])
+        path = self.root / 'spend.json'
+        report = dict(total=2, chats=[])
+        path.write_text(json.dumps(dict(one=report)))
+        f.keep_spend(path)
+        f._since = 10
+        self.assertEqual(f.spend_view()['reports'], {})
+        f._spend_asked['one'] = dict(week=10)
+        with mock.patch.object(durable, 'put', side_effect=OSError()):
+            f._spend_got('one', report, 11)
+        f._spend_got('one', report, 12)
+        self.assertEqual(json.loads(path.read_text())['one']['since'], 10)
+
+    def test_unrepresentable_spend_week_is_not_a_live_sample(self):
+        f = fleet.Fleet([dict(name='one', target='local')])
+        path = self.root / 'spend.json'
+        path.write_text(json.dumps(dict(one=dict(total=2, chats=[], since=10**400, at=10))))
+        f.keep_spend(path)
+        f._since = 10.0
+        self.assertEqual(f.spend_view()['reports'], {})
+        self.assertIsNone(fleet._num(10**400))
+        self.assertIsNone(fleet._num(float('inf')))
+
+    def test_malformed_usage_times(self):
+        self.assertIsNone(fleet.merge_limits([dict(seven_day=5, seven_day_reset='bad')], 100)['seven_day_reset'])
+        for bad in (10**400, 'inf'):
+            self.assertIsNone(fleet.WeekHistory._week(dict(reset=bad, samples=[])))
+
     def test_title_cannot_grant_lineage(self):
         t = features.Threads(self.app)
         t.store = lambda: dict(auto={}, links={}, unlinked={})
@@ -202,7 +231,7 @@ class Server47(unittest.TestCase):
         r._hear(5, lambda: ['b'])
         self.assertEqual(r._open, (10, {'a'}))
 
-    def test_voice_slot_is_free_during_rpc_and_after_lost_end(self):
+    def test_voice_rpc_runs_unlocked_and_lost_end_keeps_lease(self):
         v = voice.VoicePlan(self.app, Error, self.app.clock)
         body = dict(machine='m', sid=SID, session='a' * 32, op='start', confirmed=True, sdp='v=0')
         locked = []
@@ -218,7 +247,16 @@ class Server47(unittest.TestCase):
         self.app._call.side_effect = TimeoutError()
         with self.assertRaises(Error):
             v.post(dict(body, op='end'), 'iPhone')
-        self.assertIsNone(v.owner)
+        self.assertIsNotNone(v.owner)
+        other = dict(body, session='b' * 32)
+        self.app._call.side_effect = None
+        self.app._call.return_value = {'ok': True}
+        with self.assertRaises(Error):
+            v.post(other, 'iPhone')
+        self.assertEqual(self.app._call.call_count, 2)
+        self.app.clock.return_value = 180
+        v.post(other, 'iPhone')
+        self.assertEqual(self.app._call.call_count, 3)
 
     def test_wake_network_outside_global_lock(self):
         w = sleep.Wakes(self.app, Error)
@@ -597,6 +635,7 @@ class Server47(unittest.TestCase):
     def test_late_schedule_result_cannot_replace_the_next_chat(self):
         s = schedules.Schedules(self.app, mock.Mock(), Error)
         s.items = [dict(id='a', active_chat=dict(sid='current'))]
+        s.later = mock.Mock(lock=threading.RLock(), items=[])
         s.on_later_done(dict(id='old', schedule=dict(id='a'), state='started', machine='m', sid='old'))
         self.assertEqual(s.items[0]['active_chat']['sid'], 'current')
 

@@ -602,7 +602,7 @@ pub struct Toast {
 }
 
 /// What a toast's (or a notice's) button does.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum NoticeAct {
     /// Resume the chat it just stopped.
     Resume { machine: String, sid: String, title: Option<String> },
@@ -960,6 +960,40 @@ impl BusyAsk {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct ReviewWait {
+    pending: usize,
+    lost: bool,
+}
+
+impl ReviewWait {
+    pub fn start(&mut self) {
+        self.pending += 1;
+    }
+
+    pub fn finish(&mut self, failed: bool) -> bool {
+        self.pending = self.pending.saturating_sub(1);
+        self.lost |= failed;
+        self.needs_refresh()
+    }
+
+    pub fn waiting(&self) -> bool {
+        self.pending > 0 || self.lost
+    }
+
+    fn needs_refresh(&self) -> bool {
+        self.pending == 0 && self.lost
+    }
+
+    pub(crate) fn refreshed(&mut self, started_after_loss: bool, succeeded: bool) -> bool {
+        if started_after_loss && succeeded && self.needs_refresh() {
+            self.lost = false;
+            return true;
+        }
+        false
+    }
+}
+
 pub struct AppState {
     pub core: Arc<Core>,
     pub(crate) page_core: Arc<Core>,
@@ -967,7 +1001,7 @@ pub struct AppState {
     pub snap: Snapshot,
     /// True once live data arrived in this run (before that, the board shows the saved snapshot).
     pub live: bool,
-    pub review_wait: std::collections::HashMap<String, (usize, f64)>,
+    pub(crate) review_wait: HashMap<String, ReviewWait>,
     /// The chats of the snapshot before the one on screen: a chat missing from one snapshot only (a row can drop
     /// out for a poll) is not treated as gone.
     pub before: HashSet<String>,
@@ -1130,6 +1164,7 @@ pub struct AppState {
     counted: bool,
     /// When /api/prefs was last read (the synced look is checked every half minute).
     prefs_at: f64,
+    pub(crate) prefs_epoch: u64,
     /// The question or note about the optional settings (optional.rs).
     pub optional: crate::optional::Optional,
     /// Changes to the look made here, and how many of them the server has: while it is behind (the server could
@@ -1422,6 +1457,7 @@ impl AppState {
                 minute: 0,
                 counted: false,
                 prefs_at: 0.0,
+                prefs_epoch: 0,
                 optional: Default::default(),
                 look_edits: 0,
                 look_sent: 0,
@@ -1480,7 +1516,11 @@ impl AppState {
                     let Ok(now) = this.update(cx, |s, cx| {
                         // A quiet changes stream sends a fresh board every 30 seconds.
                         let quiet = s.last_delta.is_none_or(|t| t.elapsed() > Duration::from_secs(40));
-                        if away || s.error.is_some() || quiet {
+                        if away
+                            || s.error.is_some()
+                            || quiet
+                            || s.review_wait.get(&s.chat_home()).is_some_and(ReviewWait::needs_refresh)
+                        {
                             s.refresh(cx);
                         }
                         s.away().is_some()
@@ -1550,6 +1590,8 @@ impl AppState {
         self.inflight = true;
         let core = self.core.clone();
         let home = self.chat_home();
+        // A read already on the wire when the answer was lost may still show the old group.
+        let after_loss = self.review_wait.get(&home).is_some_and(ReviewWait::needs_refresh);
         let edits = self.edits;
         let trying = self.trying.clone();
         let installed = self.settings.installed_port.filter(|port| {
@@ -1594,7 +1636,12 @@ impl AppState {
                     s.trying = None;
                 }
                 let pending = s.pending_delta.take();
-                if overtaken(edits, s.edits) {
+                let stale = overtaken(edits, s.edits);
+                if s.review_wait.get_mut(&home).is_some_and(|wait| wait.refreshed(after_loss, !stale && res.is_ok())) {
+                    // Even an unchanged board must unlock the review controls.
+                    cx.notify();
+                }
+                if stale {
                     s.again = true;
                 } else if let Some((base, snap)) = pending
                     && s.core.server().as_ref() == Some(&base)
@@ -2027,12 +2074,19 @@ impl AppState {
     }
 
     pub fn track_settings(&self) -> Option<crate::save::Receipt> {
-        self.settings_path.as_ref().map(|p| {
+        self.track_settings_at(self.settings_path.as_deref(), cfg!(test))
+    }
+
+    fn track_settings_at(&self, path: Option<&std::path::Path>, test_only: bool) -> Option<crate::save::Receipt> {
+        if path.is_none() && !test_only {
+            return Some(crate::save::Receipt::failed());
+        }
+        path.map(|p| {
             let Ok(bytes) = serde_json::to_vec_pretty(&self.settings) else {
                 return crate::save::Receipt::failed();
             };
             crate::save::tracked(crate::save::Write {
-                path: p.clone(),
+                path: p.to_path_buf(),
                 bytes: Some(bytes),
                 bak: SETTINGS_BAK,
                 force: true,
@@ -2127,9 +2181,10 @@ impl AppState {
         if act.is_some() {
             secs += 3.0;
         }
-        if let Some(t) = self.toasts.iter_mut().find(|t| t.title == title && t.sub == sub && t.bad == bad) {
+        if let Some(t) =
+            self.toasts.iter_mut().find(|t| t.title == title && t.sub == sub && t.bad == bad && t.act == act)
+        {
             t.until = now + secs;
-            t.act = act;
             cx.notify();
             return;
         }
@@ -2987,6 +3042,14 @@ impl AppState {
             .unwrap_or_else(|| Arc::new(self.core.for_page()));
         self.chat_routes(self.settings.saved.connect_order());
         self.pending_delta = None;
+        self.prefs_epoch += 1;
+        self.prefs = None;
+        self.prefs_at = 0.;
+        self.prefs_failed = false;
+        self.models = None;
+        self.look_sent = self.look_edits;
+        self.acp_chats_err = None;
+        self.agy_busy.retain(|key| !key.starts_with("chats:") || !key.ends_with(":save"));
         self.snap = Snapshot::empty();
         self.live = false;
         self.requests = Default::default();
@@ -3106,13 +3169,9 @@ impl AppState {
             let (id, text) = (s.id.clone(), s.text.clone());
             let chat = self.storage_key(&chat);
             self.settings.unsent.push(talk::Unsent { chat, id, text, at: Self::now(), why: None });
-            let saved = self.track_settings();
-            if saved.is_none() && !cfg!(test) {
-                return Some(crate::save::Receipt::failed());
-            }
-            return saved;
         }
-        None // A retry already has a saved request.
+        // A retry can still be in memory after the first write failed.
+        self.track_settings()
     }
 
     /// How message `id` ended. A no waits here until the chat's page has said it.
@@ -4218,13 +4277,33 @@ impl AppState {
         sb_core::actions::model_menu(self.models.as_ref())
     }
 
+    // A page keeps its own routes. The epoch also discards late replies after switching away and back.
+    pub(crate) fn call_prefs<R: Send + 'static>(
+        &mut self,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(&Core) -> Result<R, CoreError> + Send + 'static,
+        done: impl FnOnce(&mut AppState, Result<R, CoreError>, &mut Context<AppState>) + 'static,
+    ) {
+        let epoch = self.prefs_epoch;
+        let page = self.page_core.clone();
+        self.call(
+            cx,
+            move |_| work(&page),
+            move |st, res, cx| {
+                if st.prefs_epoch == epoch {
+                    done(st, res, cx);
+                }
+            },
+        );
+    }
+
     pub fn load_prefs(
         &mut self,
         done: impl FnOnce(&mut AppState, &mut Context<AppState>) + 'static,
         cx: &mut Context<Self>,
     ) {
         let edits = self.look_edits;
-        self.call(
+        self.call_prefs(
             cx,
             |core| core.prefs().map(|p| (p, core.models())),
             move |st, res, cx| {
@@ -4278,7 +4357,7 @@ impl AppState {
         let body = self.appearance_body();
         self.look_edits += 1;
         let n = self.look_edits;
-        self.call(
+        self.call_prefs(
             cx,
             move |core| core.set_prefs(&body),
             move |st, res, _| match res {
@@ -4317,7 +4396,7 @@ impl AppState {
             self.settings.term_blink,
         );
         if before != after {
-            self.save_settings();
+            self.save_settings_quietly();
             true
         } else {
             false
@@ -4326,7 +4405,7 @@ impl AppState {
 
     /// Saves a change to the prefs (the Chrome machine, the presets), then loads them again.
     pub fn save_prefs(&mut self, body: serde_json::Value, ok: Option<String>, cx: &mut Context<Self>) {
-        self.call(
+        self.call_prefs(
             cx,
             move |core| core.set_prefs(&body),
             move |st, res, cx| {
@@ -4358,7 +4437,7 @@ impl AppState {
         let was = self.show_all_chats();
         let body = show_all_step(&mut self.prefs, on);
         cx.notify();
-        self.call(
+        self.call_prefs(
             cx,
             move |core| core.set_prefs(&body),
             move |st, res, cx| {
@@ -4413,7 +4492,7 @@ impl AppState {
         };
         put(self, Some(on));
         cx.notify();
-        self.call(
+        self.call_prefs(
             cx,
             move |core| core.set_prefs(&serde_json::json!({ agent.key(): on })),
             move |st, res, cx| {
@@ -4714,7 +4793,9 @@ impl AppState {
                     }
                     Err(e) => {
                         st.groups_want = None;
-                        st.group_waiting.clear();
+                        if let Some(temp) = created {
+                            st.group_waiting.retain(|o| names(o).as_ref() != Some(&temp));
+                        }
                         let back = st.groups_server.clone();
                         st.snap.regroup(back);
                         st.toast("Couldn't save the tab group.", Some(format!("{e} Try again.")), true, cx);
@@ -5485,7 +5566,9 @@ impl AppState {
         if on {
             drafts.push(key.to_string());
             let over = drafts.len().saturating_sub(DRAFTS_MAX);
-            drafts.drain(..over);
+            for old in drafts.drain(..over) {
+                self.settings.drafts_maybe.remove(&old);
+            }
         } else {
             drafts.retain(|k| k != key);
         }
@@ -5553,6 +5636,10 @@ impl AppState {
     fn take_job(&mut self, id: &str, res: Result<ApiJob, CoreError>, cx: &mut Context<Self>) -> Option<Duration> {
         let now = Self::now();
         let job = self.jobs.iter_mut().find(|j| j.id == id)?;
+        // A poll sent before cancellation can still report the job as queued.
+        if job.state.finished() {
+            return None;
+        }
         let was = job.state;
         match res {
             Ok(j) => {
@@ -5746,6 +5833,28 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_home_switch_retires_preferences_even_after_switching_back(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(super::init_for_test);
+        app.update(cx, |a, cx| {
+            let first = a.chat_home();
+            a.prefs = Some(super::ApiPrefs::default());
+            a.prefs_at = 12.;
+            a.agy_busy.insert("chats:copilot:save".into());
+            a.look_edits = 1;
+            a.call_prefs(cx, |_| Ok(()), |_, _, _| panic!("reply from the previous visit"));
+            a.switch_scope("another".into());
+            assert!(a.prefs.is_none());
+            assert_eq!(a.prefs_at, 0.);
+            assert!(!a.agy_busy.contains("chats:copilot:save"));
+            assert_eq!(a.look_edits, a.look_sent);
+            a.switch_scope(first);
+            a.call_prefs(cx, |_| Ok(()), |s, _, _| s.prefs_at = 42.);
+        });
+        cx.run_until_parked();
+        app.update(cx, |s, _| assert_eq!(s.prefs_at, 42.));
+    }
+
+    #[gpui::test]
     fn replacing_the_unpaired_entry_is_different_from_adding_a_route(cx: &mut gpui::TestAppContext) {
         let app = cx.update(super::init_for_test);
         app.update(cx, |a, cx| {
@@ -5805,7 +5914,23 @@ mod tests {
         });
         let result = crate::save::before_send([failed]);
         assert!(matches!(sb_core::talk::outcome(&result), sb_core::talk::Outcome::Refused(_)));
+        let retry = app.update(cx, |a, _| a.unsent_put("b".into(), &next));
+        assert!(crate::save::before_send(retry).is_err());
+        let missing = app.update(cx, |a, _| a.track_settings_at(None, false));
+        assert!(crate::save::before_send(missing).is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui::test]
+    fn dropping_an_old_draft_removes_its_expiry(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(super::init_for_test);
+        app.update(cx, |a, cx| {
+            a.settings.drafts = (0..super::DRAFTS_MAX).map(|n| format!("m:{n}")).collect();
+            a.settings.drafts_maybe.insert("m:0".into(), super::AppState::now());
+            a.draft("m:new", true, false, cx);
+            assert!(a.settings.drafts_maybe.is_empty());
+            assert_eq!(a.settings.drafts.len(), super::DRAFTS_MAX);
+        });
     }
 
     #[gpui::test]
@@ -5985,6 +6110,8 @@ mod tests {
                     // account_op deferred, then ran `done` inside `me.update`) a view's callback could update AppState
                     // again and panic.
                     && *l != "let _ = this.update(cx, |s, cx| done(s, res, cx));"
+                    // `call_prefs` passes on what `call` gave it. Its callers only change AppState.
+                    && !(*l == "done(st, res, cx);" && i > 0 && lines[i - 1] == "if st.prefs_epoch == epoch {")
             })
             .map(|(_, l)| *l)
             .collect();
@@ -6005,6 +6132,53 @@ mod tests {
 
     fn job(id: &str, kind: super::JobKind, key: Option<&str>) -> super::Job {
         super::Job::new(id, kind, key.map(str::to_string), "Studio", "Studio", None, None, 1000.0)
+    }
+
+    #[gpui::test]
+    fn a_late_poll_cannot_revive_a_cancelled_job(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(super::init_for_test);
+        app.update(cx, |a, cx| {
+            let mut j = job("stop", super::JobKind::Stop, Some("studio:a"));
+            j.call_off(super::AppState::now());
+            a.jobs.push(j);
+            let queued = super::ApiJob { state: Some("queued".into()), ..Default::default() };
+            assert_eq!(a.take_job("stop", Ok(queued), cx), None);
+            assert_eq!(a.jobs[0].state, super::JobState::Error);
+            assert_eq!(a.take_job("stop", Err(super::CoreError::Timeout), cx), None);
+        });
+    }
+
+    #[gpui::test]
+    fn matching_toasts_keep_separate_resume_buttons(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(super::init_for_test);
+        app.update(cx, |a, cx| {
+            for sid in ["a", "b", "a"] {
+                let act = super::NoticeAct::Resume { machine: "m".into(), sid: sid.into(), title: None };
+                a.toast_with("Stopped chat", None, false, Some(act), cx);
+            }
+            assert_eq!(a.toasts.len(), 2);
+            assert_ne!(a.toasts[0].act, a.toasts[1].act);
+        });
+    }
+
+    #[gpui::test]
+    fn a_failed_group_create_only_drops_its_own_waiting_edits(cx: &mut gpui::TestAppContext) {
+        use sb_core::groups::{GroupColor, Op};
+        let app = cx.update(super::init_for_test);
+        app.update(cx, |a, cx| {
+            // Make the create fail even when the test runner has a server configured.
+            a.core.set_servers(Vec::new());
+            a.core.set_discovery(false);
+            let id =
+                a.group_op(Op::Create { name: "A".into(), color: GroupColor::Blue, members: vec!["a".into()] }, cx);
+            a.group_op(Op::Delete { id }, cx);
+            a.group_op(Op::Delete { id: "new-other".into() }, cx);
+            assert_eq!(a.group_waiting.len(), 2);
+        });
+        cx.run_until_parked();
+        app.update(cx, |a, _| {
+            assert!(matches!(a.group_waiting.as_slice(), [Op::Delete { id }] if id == "new-other"));
+        });
     }
 
     #[test]
@@ -6055,6 +6229,26 @@ mod tests {
         assert_eq!(s.theme.as_deref(), Some("light"));
         assert_eq!(super::load_settings(&dir.join("missing.json")).1, None, "no file yet is not a problem");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn synced_appearance_does_not_replace_lost_settings(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(super::init_for_test);
+        let dir = crate::testdir::path("appearance-lost");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        std::fs::write(&p, b"{").unwrap();
+        let (settings, trouble) = super::load_settings(&p);
+        assert!(matches!(trouble, Some(super::SettingsTrouble::Lost(_))));
+        app.update(cx, |a, _| {
+            a.settings_path = Some(p.clone());
+            a.settings = settings;
+            let look = sb_core::term::scheme::Appearance { term: Some(Default::default()), ..Default::default() };
+            assert!(a.take_appearance(&look));
+        });
+        crate::save::wait(Duration::from_secs(20));
+        assert!(!p.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -6289,6 +6483,8 @@ mod list_tests {
             s.prefs = None;
             s.notify_needs(cx);
             assert_eq!(s.needs.as_ref().map_or(0, |n| n.len()), 0, "sub-chat ignored by default");
+            s.live = true;
+            assert_eq!(crate::status_item::waiting(s, AppState::now()).count(), 0);
             s.snap = mk(Some(false));
             s.prefs = Some(serde_json::from_str(r#"{"sub_notify": false}"#).unwrap());
             s.notify_needs(cx);
@@ -6297,6 +6493,9 @@ mod list_tests {
             s.prefs = Some(serde_json::from_str(r#"{"sub_notify": true}"#).unwrap());
             s.notify_needs(cx);
             assert_eq!(s.needs.as_ref().map_or(0, |n| n.len()), 1, "notifies when turned on");
+            assert_eq!(crate::status_item::waiting(s, AppState::now()).collect::<Vec<_>>(), ["studio:c1"]);
+            s.live = false;
+            assert_eq!(crate::status_item::waiting(s, AppState::now()).count(), 0);
         });
     }
 

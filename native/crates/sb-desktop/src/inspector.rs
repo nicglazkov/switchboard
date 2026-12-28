@@ -142,6 +142,64 @@ pub struct InsOpts {
     pub detached: bool,
 }
 
+fn history_action(link: bool, on_list: bool) -> Option<(&'static str, &'static str)> {
+    if link {
+        Some(("Open", "out"))
+    } else if on_list {
+        Some(("View", "chev"))
+    } else {
+        None
+    }
+}
+
+#[test]
+fn only_reachable_history_rows_offer_an_action() {
+    assert_eq!(history_action(false, false), None);
+    assert_eq!(history_action(false, true), Some(("View", "chev")));
+    assert_eq!(history_action(true, true), Some(("Open", "out")));
+}
+
+fn cache_fact(live: &Live) -> String {
+    match live.cache.as_ref().map(|tag| tag.kind) {
+        Some(LiveKind::Warm) if live.left > 0 => format!("Warm, {} left", fmt::clock(live.left)),
+        Some(LiveKind::Warm) => "Warm".into(),
+        Some(LiveKind::Cold) => "Cold".into(),
+        _ => "Unknown".into(),
+    }
+}
+
+#[test]
+fn an_unknown_cache_is_not_cold_in_details() {
+    let now = 1800000000.;
+    let raw = serde_json::json!({"machines": [{"name": "test", "online": true, "sessions": [
+        {"sid":"one", "ctx":1000, "cache":"unknown", "activity":"quiet", "active":now}
+    ]}]});
+    let snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), now);
+    let chat = snap.session("test:one").unwrap();
+    assert_eq!(cache_fact(&sb_core::live::live(chat, now, true, None)), "Unknown");
+}
+
+fn safe_saved(
+    st: &mut crate::state::AppState,
+    result: Result<(), sb_core::CoreError>,
+    cx: &mut Context<crate::state::AppState>,
+) {
+    if let Err(e) = result {
+        st.toast("Couldn't confirm the Safe to repeat change", Some(e.to_string()), true, cx);
+    }
+    st.refresh_in(std::time::Duration::from_millis(200), cx);
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn a_lost_safe_to_repeat_reply_is_visible(cx: &mut gpui::TestAppContext) {
+    let app = cx.update(crate::state::init_for_test);
+    app.update(cx, |st, cx| {
+        safe_saved(st, Err(sb_core::CoreError::Unreachable), cx);
+        assert!(st.toasts.iter().any(|t| t.bad && t.title.contains("Safe to repeat")));
+    });
+}
+
 fn keycap(k: &str) -> Option<&'static str> {
     match k {
         "Enter" => Some("↵"),
@@ -567,7 +625,7 @@ impl BoardView {
             .when(kept, |d| d.child(div().mt(px(8.)).flex().child(ui::note_tag(&t, "pin", "Kept running"))))
             .child(self.ins_choice(c, s, offline))
             .child(self.ins_places(c, s, offline))
-            .child(self.ins_facts(c, s))
+            .child(self.ins_facts(c, s, &live))
             .children(self.ins_project_notes(c, s))
             .when(!s.is_acp(), |d| d.child(self.ins_flags(c, s)))
             // (tools, Chrome and computer use are Claude Code's)
@@ -677,7 +735,9 @@ impl BoardView {
         let r_w = (r_up / scale).clamp(0.03, 1.);
         let f_w = (f_up / scale).clamp(0.03, 1.);
         let k = |n: f64| fmt::k(n.max(0.0).round() as u64);
+        let unknown = s.ctx > 0 && s.cache_now(now) == sb_core::model::Cache::Unknown;
         let resume_cost = match cost {
+            _ if unknown => format!("If the cache is cold, resuming re-reads {}.", s.ctx_label()),
             Some(c) if warm => format!(
                 "About {} up front, because the cache is warm. Then about {} each reply.",
                 k(c.resume.warm),
@@ -834,7 +894,7 @@ impl BoardView {
                 "It's away, so Resume is what works right now.".to_string(),
             )
         } else {
-            (head, g.why.clone())
+            (head, if unknown { "The estimate assumes a cold cache.".into() } else { g.why.clone() })
         };
         let how = g.how.clone();
         let how_open = self.how_open;
@@ -884,6 +944,8 @@ impl BoardView {
                     .child(
                         div()
                             .id("ch-how")
+                            .role(gpui::Role::Button)
+                            .aria_label("How is this estimated?")
                             .flex()
                             .items_center()
                             .gap(px(5.))
@@ -955,7 +1017,7 @@ impl BoardView {
     }
 
     /// Context, cache, model, last active, machine and memory, two to a row.
-    fn ins_facts(&self, c: &Ctx, s: &Session) -> AnyElement {
+    fn ins_facts(&self, c: &Ctx, s: &Session, live: &Live) -> AnyElement {
         let t = c.t;
         let now = c.now;
         let mb = c
@@ -1008,8 +1070,6 @@ impl BoardView {
                     .child(div().absolute().top(px(-2.)).h(px(8.)).w(px(2.)).left(relative(0.5)).bg(t.faint)),
             )
             .into_any_element();
-        let cache =
-            if s.cache_left(now) > 0 { format!("Warm, {} left", fmt::clock(s.cache_left(now))) } else { "Cold".into() };
         let machine = if c.app.snap.machine(&s.machine).is_some_and(|m| m.is_offline()) {
             format!("{} (offline)", s.machine_label)
         } else {
@@ -1037,7 +1097,10 @@ impl BoardView {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(row(cell("Context", ctx).into_any_element(), cell("Cache", txt(cache)).into_any_element()))
+            .child(row(
+                cell("Context", ctx).into_any_element(),
+                cell("Cache", txt(cache_fact(live))).into_any_element(),
+            ))
             .child(row(
                 cell("Model", txt(if s.model.is_empty() { "Default".into() } else { s.model.clone() }))
                     .into_any_element(),
@@ -1158,20 +1221,10 @@ impl BoardView {
                             ui::switch(&t, SharedString::from(format!("ins-safe-{}", s.sid)), safe, false)
                                 .aria_label("Safe to repeat")
                                 .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    let core = this.app.read(cx).core.clone();
                                     let (m, id) = (machine.clone(), sid.clone());
-                                    cx.spawn(async move |this, cx| {
-                                        let _ = cx
-                                            .background_executor()
-                                            .spawn(async move { core.failover_mark_safe(&m, &id, next) })
-                                            .await;
-                                        let _ = this.update(cx, |v, cx| {
-                                            v.app.update(cx, |st, cx| {
-                                                st.refresh_in(std::time::Duration::from_millis(200), cx)
-                                            });
-                                        });
-                                    })
-                                    .detach();
+                                    this.app.update(cx, |st, cx| {
+                                        st.call(cx, move |core| core.failover_mark_safe(&m, &id, next), safe_saved);
+                                    });
                                 })),
                         ),
                 )
@@ -1989,21 +2042,17 @@ impl BoardView {
         let raw = crate::link::first_line(x.title.as_deref(), "Untitled chat").to_string();
         let (topic, tag) = names::split(&raw);
         let kind = names::tag_kind(tag.as_deref());
-        let when = fmt::md(x.started.or(x.ended).unwrap_or(0.0));
+        let when = x.started.or(x.ended).filter(|v| *v > 0.).map(fmt::date_year).unwrap_or_default();
         let key = format!("{}:{}", x.machine, x.sid);
         let on_list = c.app.snap.session(&key).is_some() || c.app.snap.replaced_row(&key).is_some();
         let url = x.url.clone().filter(|u| !u.is_empty());
-        let (go, go_icon) = if url.is_some() {
-            ("Open", "out")
-        } else if on_list {
-            ("View", "chev")
-        } else {
-            ("", "")
-        };
+        let action = history_action(url.is_some(), on_list);
         let hover = t.hover;
-        let clickable = url.is_some() || on_list;
+        let clickable = action.is_some();
         div()
             .id(SharedString::from(format!("hist-{key}")))
+            .when(clickable, |d| d.role(gpui::Role::Button))
+            .aria_label(action.map_or_else(|| topic.clone(), |(go, _)| format!("{go} {topic}")))
             .mx(px(-6.))
             .px(px(6.))
             .py(px(8.))
@@ -2017,7 +2066,7 @@ impl BoardView {
             .child(
                 div()
                     .flex_none()
-                    .w(px(40.))
+                    .w(px(92.))
                     .pt(px(1.))
                     .font_family(NUM)
                     .text_size(px(11.5))
@@ -2048,7 +2097,7 @@ impl BoardView {
                     )
                     .child(div().text_size(px(11.5)).line_height(relative(1.4)).text_color(t.dim).child(sub)),
             )
-            .when(clickable, |d| {
+            .when_some(action, |d, (go, go_icon)| {
                 d.child(
                     div()
                         .flex_none()
@@ -2063,11 +2112,12 @@ impl BoardView {
                         .child(ui::icon(go_icon, 12., t.accent)),
                 )
             })
-            .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| match &url {
-                Some(u) => crate::state::open_link(cx, u),
-                None if on_list => this.select(Some(key.clone()), cx),
-                None => {}
-            }))
+            .when(clickable, |d| {
+                d.on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| match &url {
+                    Some(u) => crate::state::open_link(cx, u),
+                    None => this.select(Some(key.clone()), cx),
+                }))
+            })
             .into_any_element()
     }
 
@@ -2145,12 +2195,11 @@ impl BoardView {
             Some((_, Some(Ok(data)))) => {
                 let mut col = div().flex().flex_col().gap(px(8.));
                 if data.notes.is_empty() {
-                    col = col.child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(t.dim)
-                            .child(format!("No notes for {project} on other online computers.")),
-                    );
+                    col = col.child(div().text_size(px(12.)).text_color(t.dim).child(if data.incomplete() {
+                        format!("Couldn’t check all computers for {project} notes.")
+                    } else {
+                        format!("No notes for {project} on other online computers.")
+                    }));
                 } else {
                     for (index, note) in data.notes.iter().enumerate() {
                         let nk = format!("{}:{}:{}:{index}", note.machine, note.agent, note.name);
@@ -2189,7 +2238,15 @@ impl BoardView {
                                             .text_color(t.ink),
                                     ),
                             );
-                        if let Some(local) = &note.local_text {
+                        let comparing = !note.conflicts.is_empty()
+                            && note.note_id.is_some()
+                            && data.revision.is_some()
+                            && !note.truncated
+                            && note.refused.is_none()
+                            && note.text.is_some();
+                        if let Some(local) = &note.local_text
+                            && !(comparing && note.conflicts.iter().any(|v| &v.text == local))
+                        {
                             let heading = if note.local_truncated || note.truncated {
                                 "Compare the notes. Only part is shown. Your local copy stays in use."
                             } else {
@@ -2204,7 +2261,9 @@ impl BoardView {
                             card = card.child(
                                 div().text_size(px(11.5)).text_color(t.bad).child(ui::wrap(format!("Hidden: {why}"))),
                             );
-                        } else if let Some(txt) = preview {
+                        } else if let Some(txt) = preview
+                            && !comparing
+                        {
                             card = card.child(
                                 div()
                                     .text_size(px(12.))
@@ -2216,6 +2275,9 @@ impl BoardView {
                                 card = card.child(
                                     div()
                                         .id(SharedString::from(format!("ins-pnote-toggle-{nk}")))
+                                        .role(gpui::Role::Button)
+                                        .aria_label(if open { "Show less" } else { "Show more" })
+                                        .aria_expanded(open)
                                         .cursor_pointer()
                                         .text_size(px(11.5))
                                         .text_color(t.accent)
@@ -2233,7 +2295,7 @@ impl BoardView {
                             card = card.child(ui::wrap(format!("Saved on home · {scope}")));
                         }
                         if let (Some(id), Some(revision)) = (&note.note_id, &data.revision)
-                            && (!long || open)
+                            && (!long || open || comparing)
                         {
                             let actions: &[(&str, &str)] = if note.scope.is_some() {
                                 &[
@@ -2247,15 +2309,11 @@ impl BoardView {
                                     ("computer", "Save for the source computer only"),
                                 ]
                             };
-                            for &(action, label) in actions {
-                                let body = serde_json::json!({
-                                    "action": action, "note_id": id, "revision": revision,
-                                    "machine": s.machine, "sid": s.sid
-                                });
+                            let review = |label: &str, key_suffix: &str, body: serde_json::Value| {
                                 let (key, machine, sid) = (s.key.clone(), s.machine.clone(), s.sid.clone());
                                 let scope = scope.clone();
-                                let button = SharedString::from(format!("note-{index}-{action}"));
-                                card = card.child(ui::ghost(&t, button, Some(label), None).on_click(c.cx.listener(
+                                let button = SharedString::from(format!("note-{index}-{key_suffix}"));
+                                ui::ghost(&t, button, Some(label), None).on_click(c.cx.listener(
                                     move |this, _: &ClickEvent, _, cx| {
                                         let (key, machine, sid) = (key.clone(), machine.clone(), sid.clone());
                                         let scope = scope.clone();
@@ -2288,7 +2346,51 @@ impl BoardView {
                                         })
                                         .detach();
                                     },
-                                )));
+                                ))
+                            };
+                            if comparing {
+                                card = card.child(ui::wrap(
+                                    "Choose a version to save for this project. The other version will be forgotten here. Original files stay unchanged.",
+                                ));
+                                for (i, other) in note.conflicts.iter().enumerate() {
+                                    let mut pair = div().flex().gap(px(8.));
+                                    for (side, keep, discard, label, text, saved) in [
+                                        (
+                                            "left",
+                                            id,
+                                            &other.note_id,
+                                            &note.label,
+                                            note.text.as_deref().unwrap_or_default(),
+                                            note.scope.is_some(),
+                                        ),
+                                        ("right", &other.note_id, id, &other.label, other.text.as_str(), other.saved),
+                                    ] {
+                                        let body = serde_json::json!({
+                                            "action": "choose", "note_id": keep, "other_id": discard,
+                                            "revision": revision, "machine": s.machine, "sid": s.sid
+                                        });
+                                        let source = if saved { "Saved copy" } else { "On computer" };
+                                        pair = pair.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(6.))
+                                                .child(ui::wrap(format!("{label} · {source}")).text_color(t.dim))
+                                                .child(ui::wrap(text.to_owned()).text_size(px(12.)))
+                                                .child(review("Keep this", &format!("{i}-{side}"), body)),
+                                        );
+                                    }
+                                    card = card.child(pair);
+                                }
+                            }
+                            for &(action, label) in actions {
+                                let body = serde_json::json!({
+                                    "action": action, "note_id": id, "revision": revision,
+                                    "machine": s.machine, "sid": s.sid
+                                });
+                                card = card.child(review(label, action, body));
                             }
                         }
                         col = col.child(card);

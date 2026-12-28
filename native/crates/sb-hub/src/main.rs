@@ -21,7 +21,8 @@ async fn tunnel(hub: Arc<Hub>, addr: std::net::SocketAddr) {
     loop {
         match tokio::net::TcpListener::bind(addr).await {
             Ok(l) => {
-                log(format!("switchboard-hub: tunnel connections on {addr}"));
+                let bound = l.local_addr().unwrap_or(addr);
+                log(format!("switchboard-hub: tunnel connections on {bound}"));
                 said = false;
                 if let Err(e) = server::serve_public(hub.clone(), l).await {
                     log(format!("switchboard-hub: the tunnel listener stopped: {e}"));
@@ -101,6 +102,7 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    let listen = listener.local_addr().unwrap_or(listen);
     let mode = match keys {
         Keys::Off => "",
         Keys::Both => ", keys on",

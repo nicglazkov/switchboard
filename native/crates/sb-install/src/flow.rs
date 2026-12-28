@@ -361,7 +361,7 @@ impl swap::Fs for PlatformFs<'_> {
         self.0.rename(from, to)
     }
     fn remove_tree(&self, p: &Path) -> std::io::Result<()> {
-        swap::remove_tree(p)
+        self.0.remove_copy(p)
     }
     fn verify(&self, app: &Path) -> std::io::Result<()> {
         self.0.verify_app(app)
@@ -411,7 +411,7 @@ pub fn install(
     ev(Event::Done(Task::Swap, s.dest.display().to_string()));
     if let Some(l) = left {
         out.notes.push(format!(
-            "{NAME} is installed. The previous copy is still at {}. You can delete it after checking that the new version opens.",
+            "{NAME} is installed. Some files remain at {}. Check for files you want to keep before removing that folder.",
             l.display()
         ));
     }
@@ -429,8 +429,12 @@ pub fn install(
         }
     }
 
+    if s.chosen_before() {
+        return Ok(out);
+    }
     let Some(settings) = p.settings_dir() else { return Ok(out) };
     let Decision::Apply(c) = record::decide(record::read(&settings), choices) else {
+        out.notes.push("Your installation choices were skipped. Check your shortcuts and login settings.".into());
         return Ok(out);
     };
     ev(Event::Start(Task::Choices));
@@ -510,7 +514,7 @@ pub fn uninstall(
                 What::Registry => p.unregister(&app),
                 What::App => p.remove_app(&i.path),
                 What::Node => remove_node(&i.path),
-                _ => swap::remove_tree(&i.path).map(|_| Applied::Done),
+                _ => p.remove_item(&i.path).map(|_| Applied::Done),
             };
             match res {
                 Ok(Applied::Done) => {}
@@ -523,14 +527,22 @@ pub fn uninstall(
                     ));
                 }
             }
+            // unregister handles all the listed keys in one call.
+            if what == What::Registry {
+                break;
+            }
         }
         let detail = items.iter().map(|i| i.path.display().to_string()).collect::<Vec<_>>().join(", ");
         ev(Event::Done(t, detail));
     }
     // The login item, Dock icon and shortcuts the record noted are gone now, so a later install asks again.
-    if let Some(d) = p.settings_dir() {
-        let _ = std::fs::remove_file(record::path(&d));
+    if let Some(d) = p.settings_dir()
+        && let Err(e) = std::fs::remove_file(record::path(&d))
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        out.notes.push(format!("Couldn't clear your installation choices. {e} A new install may skip those options."));
     }
+    p.finish_uninstall();
     Ok(out)
 }
 
@@ -540,6 +552,11 @@ pub fn uninstall(
 /// something would not go has removed the rest by then: nothing more of it is touched here, the program stays so
 /// that `switchboard-node uninstall` can be run again, and the note says it did not finish.
 fn remove_node(node: &Path) -> std::io::Result<Applied> {
+    if !node.symlink_metadata().is_ok_and(|m| m.is_file())
+        || !node.parent().is_some_and(|p| matches!(swap::plain_dir(p), Ok(true)))
+    {
+        return Ok(Applied::Skipped("Could not verify the helper file. Check the helper on this computer.".into()));
+    }
     let mut cmd = std::process::Command::new(node);
     cmd.arg("uninstall").stdin(std::process::Stdio::null());
     #[cfg(windows)]
@@ -548,7 +565,10 @@ fn remove_node(node: &Path) -> std::io::Result<Applied> {
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     match cmd.output() {
-        Ok(out) if out.status.success() => swap::remove_tree(node).map(|_| Applied::Done),
+        Ok(out) if out.status.success() => match std::fs::remove_file(node) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Applied::Done),
+            result => result.map(|_| Applied::Done),
+        },
         Ok(out) => {
             let err = String::from_utf8_lossy(&out.stderr);
             let last = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("it gave no reason").trim();
@@ -752,6 +772,26 @@ mod tests {
         assert_eq!(crate::platform::info_plist_version(&s.dest).as_deref(), Some("0.9.0"), "unchanged");
     }
 
+    #[test]
+    fn first_run_requires_absence_at_preview_and_install() {
+        let t = setup("choices-change", false);
+        let path = record::path(&t.settings_dir().unwrap());
+        let s = prepare(&t, &opts(&t, "1.0.0")).unwrap();
+        assert!(!s.chosen_before());
+        std::fs::create_dir_all(&path).unwrap();
+        let asked = Choices { open_at_login: true, ..Default::default() };
+        let out = install(&t, &s, asked, &|| false, &mut || false, &mut |_| {}).unwrap();
+        assert!(out.notes.iter().any(|n| n.contains("installation choices")));
+
+        let s = prepare(&t, &opts(&t, "1.0.1")).unwrap();
+        assert!(s.chosen_before());
+        std::fs::remove_dir(&path).unwrap();
+        let mut events = vec![];
+        install(&t, &s, asked, &|| false, &mut || false, &mut |e| events.push(e)).unwrap();
+        assert!(!events.contains(&Event::Start(Task::Choices)));
+        assert!(!path.exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn falls_back_to_the_home_folder_and_says_why() {
@@ -812,6 +852,17 @@ mod tests {
         let s = prepare(&t, &opts(&t, "0.9.1")).unwrap();
         assert_eq!(crate::platform::info_plist_version(&s.dest).as_deref(), Some("0.9.0"));
         drop(s);
+    }
+
+    #[test]
+    fn uninstall_reports_choices_that_could_not_be_cleared() {
+        let t = setup("choices-stuck", false);
+        let dest = t.root.join("Applications/Switchboard.app");
+        app(&dest, "1.0.0");
+        std::fs::create_dir_all(record::path(&t.settings_dir().unwrap())).unwrap();
+        let plan = uninstall_plan(&t, &dest, false);
+        let out = uninstall(&t, &plan, &|| false, &mut || false, &mut |_| {}).unwrap();
+        assert!(out.notes.iter().any(|n| n.contains("installation choices")));
     }
 
     #[test]
@@ -877,6 +928,18 @@ mod tests {
         assert!(!node.exists(), "and its program is gone");
         assert_eq!(done.last(), Some(&Task::Remove(uninstall::What::Node)), "last, after everything of the app's");
         assert!(out.notes.is_empty(), "{:?}", out.notes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_place_of_the_node_is_left_alone() {
+        let t = setup("uninstall-node-link", false);
+        let node = fake_node(&t, true);
+        let target = node.with_extension("other");
+        std::fs::rename(&node, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &node).unwrap();
+        assert!(matches!(remove_node(&node).unwrap(), Applied::Skipped(_)));
+        assert!(node.is_symlink() && t.root.join("home/node.json").exists());
     }
 
     #[cfg(unix)]
@@ -1016,9 +1079,11 @@ mod tests {
             .unwrap();
         assert_eq!(*r.calls.lock().unwrap(), ["register 0.8.3", "desktop true", "register 0.9.0"]);
 
-        let plan = uninstall_plan(&r, &s.dest, false);
+        let mut plan = uninstall_plan(&r, &s.dest, false);
+        plan.remove.push(uninstall::Item { what: uninstall::What::Registry, path: "HKCU\\protocol".into() });
+        r.calls.lock().unwrap().clear();
         uninstall(&r, &plan, &|| false, &mut || false, &mut |_| {}).unwrap();
-        assert_eq!(r.calls.lock().unwrap().last().unwrap(), "unregister");
+        assert_eq!(*r.calls.lock().unwrap(), ["unregister"]);
     }
 
     #[test]

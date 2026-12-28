@@ -518,32 +518,52 @@ impl FilesView {
         self.nav.read(cx).machine.clone()
     }
 
-    fn rows(&self, cx: &App) -> Vec<Row> {
-        let Some(l) = self.nav.read(cx).shown_listing() else { return Vec::new() };
-        l.dirs
-            .iter()
-            .map(|d| Row::Dir(d.folder.clone()))
-            .chain(l.files.iter().filter(|_| self.choose.is_none()).map(|f| Row::File(f.name.clone(), f.open)))
-            .collect()
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        // Reload retires any preview request. Its answer can no longer finish the loading pane.
+        self.file = None;
+        self.preview = None;
+        if let Some(c) = &mut self.choose {
+            c.picked = None;
+        }
+        self.nav.update(cx, |n, cx| n.reload(cx));
+    }
+
+    fn row(&self, cx: &App) -> Option<Row> {
+        let l = self.nav.read(cx).shown_listing()?;
+        if let Some(d) = l.dirs.get(self.cur) {
+            return Some(Row::Dir(d.folder.clone()));
+        }
+        if self.choose.is_some() {
+            return None;
+        }
+        l.files.get(self.cur - l.dirs.len()).map(|f| Row::File(f.name.clone(), f.open))
     }
 
     fn step(&mut self, d: i32, cx: &mut Context<Self>) {
-        let rows = self.rows(cx);
-        if rows.is_empty() {
+        let Some(l) = self.nav.read(cx).shown_listing() else { return };
+        let n = l.dirs.len() + if self.choose.is_none() { l.files.len() } else { 0 };
+        if n == 0 {
             return;
         }
-        self.cur = (self.cur as i32 + d).clamp(0, rows.len() as i32 - 1) as usize;
+        let first_pick = self.choose.as_ref().is_some_and(|c| c.picked.is_none());
+        self.cur = if first_pick { 0 } else { (self.cur as i32 + d).clamp(0, n as i32 - 1) as usize };
         self.list.scroll_to_item(self.cur, gpui::ScrollStrategy::Nearest);
-        match rows.into_iter().nth(self.cur) {
-            // Choosing: the folder under the keyboard is the one Choose takes.
+        match self.row(cx) {
             Some(Row::Dir(f)) if self.choose.is_some() => {
                 if let Some(c) = &mut self.choose {
                     c.picked = Some(f);
                 }
             }
-            // A file under the keyboard shows in the preview, like Quick Look.
-            Some(Row::File(name, true)) => self.open_file(name, cx),
-            _ => {}
+            Some(Row::File(name, true)) => {
+                if self.file.as_ref() != Some(&name) {
+                    self.open_file(name, cx);
+                }
+            }
+            _ => {
+                self.file = None;
+                self.preview = None;
+                self.file_seq += 1;
+            }
         }
         cx.notify();
     }
@@ -552,7 +572,7 @@ impl FilesView {
         if self.choose.is_some() {
             return self.choose_now(cx);
         }
-        match self.rows(cx).into_iter().nth(self.cur) {
+        match self.row(cx) {
             Some(Row::Dir(f)) => self.go(f, cx),
             Some(Row::File(name, true)) => self.open_file(name, cx),
             _ => {}
@@ -1135,7 +1155,7 @@ impl FilesView {
                 Closed::RoamOff => btn.on_click(
                     cx.listener(move |_, _: &ClickEvent, _, cx| crate::settings::open_machine(machine.clone(), cx)),
                 ),
-                _ => btn.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.nav.update(cx, |n, cx| n.reload(cx)))),
+                _ => btn.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.reload(cx))),
             };
             actions.push(btn.into_any_element());
         }
@@ -1534,7 +1554,7 @@ impl FilesView {
             .child(
                 ui::icon_btn(&t, "fx-reload", "restore", 28.)
                     .aria_label("Reload files")
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.nav.update(cx, |n, cx| n.reload(cx)))),
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.reload(cx))),
             );
 
         div()
@@ -1545,7 +1565,7 @@ impl FilesView {
             .on_action(cx.listener(|this, _: &FxDown, _, cx| this.step(1, cx)))
             .on_action(cx.listener(|this, _: &FxOpen, _, cx| this.open_cur(cx)))
             .on_action(cx.listener(|this, _: &FxInto, _, cx| {
-                if let Some(Row::Dir(f)) = this.rows(cx).into_iter().nth(this.cur) {
+                if let Some(Row::Dir(f)) = this.row(cx) {
                     this.go(f, cx)
                 }
             }))
@@ -1633,7 +1653,7 @@ impl FilesView {
             .child(
                 ui::icon_btn(t, "fx-reload", "restore", 28.)
                     .aria_label("Reload files")
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.nav.update(cx, |n, cx| n.reload(cx)))),
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.reload(cx))),
             );
         let foot = div()
             .flex_none()
@@ -1681,7 +1701,7 @@ impl FilesView {
             .on_action(cx.listener(|this, _: &FxDown, _, cx| this.step(1, cx)))
             .on_action(cx.listener(|this, _: &FxOpen, _, cx| this.choose_now(cx)))
             .on_action(cx.listener(|this, _: &FxInto, _, cx| {
-                if let Some(Row::Dir(f)) = this.rows(cx).into_iter().nth(this.cur) {
+                if let Some(Row::Dir(f)) = this.row(cx) {
                     this.go(f, cx)
                 }
             }))
@@ -2152,6 +2172,48 @@ mod tests {
         assert_eq!(window_title("Add a computer, Switchboard", true), "Add a computer");
         assert_eq!(window_title("Settings, Switchboard", false), "Settings, Switchboard");
         assert_eq!(window_title("Switchboard", true), "Switchboard");
+    }
+
+    #[gpui::test]
+    fn file_navigation_retires_stale_previews_and_picks(cx: &mut gpui::TestAppContext) {
+        use super::FilesView;
+        use sb_core::api::{ApiFileDir, ApiFileEntry, ApiFiles};
+
+        let app = cx.update(crate::state::init_for_test);
+        let w = cx.add_window(|window, cx| {
+            let choose = FilesView::choose_parts("Folder", "Choose", vec![]);
+            FilesView::chooser(app, String::new(), String::new(), choose, window, cx)
+        });
+        w.update(cx, |s, _, cx| {
+            s.nav.update(cx, |nav, _| {
+                nav.listing = Some(ApiFiles {
+                    dirs: vec![
+                        ApiFileDir { folder: "one".into(), ..Default::default() },
+                        ApiFileDir { folder: "two".into(), ..Default::default() },
+                    ],
+                    files: vec![ApiFileEntry { name: "note".into(), open: true, ..Default::default() }],
+                    ..Default::default()
+                });
+            });
+            s.step(1, cx);
+            assert_eq!(s.choice(cx), "one");
+            s.step(1, cx);
+            assert_eq!(s.choice(cx), "two");
+            s.reload(cx);
+            assert_eq!(s.choice(cx), "");
+            s.choose = None;
+            s.cur = 2;
+            s.file = Some("note".into());
+            let seq = s.file_seq;
+            s.step(1, cx);
+            assert_eq!(s.file_seq, seq, "holding Down at the end does not request the file again");
+            s.step(-1, cx);
+            assert!(s.file.is_none() && s.file_seq != seq);
+            s.file = Some("note".into());
+            s.reload(cx);
+            assert!(s.file.is_none() && s.preview.is_none());
+        })
+        .unwrap();
     }
 
     #[test]

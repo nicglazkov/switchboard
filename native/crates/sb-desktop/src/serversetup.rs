@@ -159,11 +159,16 @@ pub struct Progress {
     page: Page,
     again: bool,
     server: u64,
+    // An open setup must follow the same verified move before it saves progress again.
+    #[serde(skip)]
+    moved: Option<(String, String)>,
     opt: usize,
     picks: Vec<(String, bool)>,
     // Compare with a fresh list on restart. Never keep device keys in setup progress.
     #[serde(default)]
     old_phones: Option<Vec<u64>>,
+    old_keys: Option<Vec<u64>>,
+    paired_after: Option<u64>,
     #[serde(default)]
     old_computers: Option<Vec<u64>>,
     #[serde(default)]
@@ -178,6 +183,8 @@ pub struct Progress {
 impl Progress {
     pub(crate) fn move_local(&mut self, was: &str, now: &str) {
         if !self.again && self.server == setup_tag(was) {
+            let first = self.moved.take().map_or_else(|| was.to_owned(), |(first, _)| first);
+            self.moved = Some((first, now.to_owned()));
             self.server = setup_tag(now);
         }
     }
@@ -229,8 +236,12 @@ pub struct Setup {
     leaving: Option<bool>,
     /// The phones in the server's list of devices, in the order they were added.
     phones: Vec<keys::Device>,
+    paired: Vec<keys::Device>,
+    pair_revision: u64,
     /// The phones and computers that were there before setup, once that's known.
     old_phones: Option<Vec<u64>>,
+    old_keys: Option<Vec<u64>>,
+    paired_after: Option<u64>,
     old_computers: Option<Vec<u64>>,
     /// The accounts setup made, the ones it opened a sign-in for, and the optional settings it turned on.
     made: Vec<String>,
@@ -332,6 +343,10 @@ impl Setup {
             before: false,
             leaving: None,
             phones: vec![],
+            paired: vec![],
+            pair_revision: 0,
+            old_keys: None,
+            paired_after: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs()),
             old_phones: None,
             old_computers: None,
             made: vec![],
@@ -390,6 +405,11 @@ impl Setup {
         matches!(self.power, Some(Power::Laptop(_)))
     }
 
+    fn set_choices(&mut self, c: Choices, cx: &mut App) {
+        self.rows = c.rows.iter().map(|_| cx.focus_handle().tab_stop(true)).collect();
+        self.choices = Some(c);
+    }
+
     /// The optional settings have arrived.
     fn show_choices(&mut self, mut c: Choices, cx: &mut App) {
         if let Some(saved) = self.restore.take() {
@@ -400,9 +420,10 @@ impl Setup {
                 }
             }
         }
-        self.rows = c.rows.iter().map(|_| cx.focus_handle().tab_stop(true)).collect();
-        self.choices = Some(c);
-        self.turn(Page::Options);
+        self.set_choices(c, cx);
+        if self.page != Page::SoFar {
+            self.turn(Page::Options);
+        }
     }
 
     /// Another page: it starts at its top and takes the keyboard.
@@ -437,15 +458,26 @@ impl Setup {
 /// What the installer thread reports.
 enum Said {
     Line(String),
+    Installed(hostsetup::rollback::Receipt),
     End(bool),
 }
 
 impl BoardView {
-    fn remember_setup(&self, cx: &mut Context<Self>) {
-        let Some(s) = self.setup.as_ref().filter(|s| !s.shot) else { return };
+    fn remember_setup(&mut self, cx: &mut Context<Self>) {
+        let Some(s) = self.setup.as_mut().filter(|s| !s.shot) else { return };
+        if !s.again
+            && let Some(saved) = &self.app.read(cx).settings.setup_progress
+            && let Some((was, now)) = &saved.moved
+            && &s.base == was
+        {
+            s.base.clone_from(now);
+        }
         // Undo from the last page is still work in progress. Keep its
         // remaining receipts if the app quits between two reversals.
-        let page = if s.page == Page::SoFar && s.from == Page::Done && !s.undo.is_empty() {
+        let page = if s.behind() == Page::Done
+            && ((s.page == Page::SoFar && !s.undo.is_empty())
+                || s.undo.iter().any(|step| matches!(step, undo::Change::Pair { .. })))
+        {
             Page::Options
         } else {
             s.behind()
@@ -460,9 +492,12 @@ impl BoardView {
             page,
             undo: s.undo.clone(),
             old_phones: s.old_phones.clone(),
+            old_keys: s.old_keys.clone(),
+            paired_after: s.paired_after,
             old_computers: s.old_computers.clone(),
             again: s.again,
             server: setup_tag(&s.base),
+            moved: None,
             opt: s.restore.as_ref().map_or(s.opt, |r| r.opt),
             picks,
             laptop: s.laptop_yes,
@@ -490,6 +525,8 @@ impl BoardView {
         }
         s.again = saved.again;
         s.old_phones = saved.old_phones.clone();
+        s.old_keys = saved.old_keys.clone();
+        s.paired_after = saved.paired_after.or(s.paired_after);
         s.old_computers = saved.old_computers.clone();
         s.undo = saved.undo.iter().filter(|step| undo::reversible(step)).cloned().collect();
         s.connection = saved.connection.clone();
@@ -530,7 +567,7 @@ impl BoardView {
                 if !s.can_recheck(&session, pass) {
                     return;
                 }
-                s.choices = Some(Choices::new(got, v.app.read(cx).notify_on()));
+                s.set_choices(Choices::new(got, v.app.read(cx).notify_on()), cx);
                 cx.notify();
             });
         })
@@ -640,26 +677,47 @@ impl BoardView {
             loop {
                 let core = this.update(cx, |v, cx| {
                     let s = v.setup.as_ref().filter(|s| !s.shot && Arc::ptr_eq(&session, &s.session))?;
-                    Some((first || s.page == Page::Phone).then(|| v.app.read(cx).core.clone()))
+                    Some(
+                        (first || matches!(s.page, Page::Phone | Page::Computers | Page::SoFar))
+                            .then(|| (v.app.read(cx).core.clone(), s.base.clone(), s.pair_revision)),
+                    )
                 });
                 let Ok(Some(core)) = core else { break };
-                if let Some(core) = core {
-                    let got = cx.background_executor().spawn(async move { core.keys_devices() }).await;
-                    let phones = got.ok().map(|d| {
-                        let mut all: Vec<_> = d.into_iter().filter(|d| d.kind == "phone").collect();
-                        all.sort_by(|a, b| a.paired.total_cmp(&b.paired));
-                        all
-                    });
+                if let Some((core, base, revision)) = core {
+                    let got = cx.background_executor().spawn(async move { core.setup_devices_at(&base) }).await;
                     let _ = this.update(cx, |v, cx| {
-                        let Some(phones) = phones else { return };
+                        let Ok(mut paired) = got else { return };
                         let Some(s) = v.setup.as_mut().filter(|s| Arc::ptr_eq(&session, &s.session)) else { return };
+                        // Ignore a poll that began before a removal finished.
+                        if revision != s.pair_revision {
+                            return;
+                        }
+                        paired.sort_by(|a, b| a.paired.total_cmp(&b.paired));
+                        let phones: Vec<_> = paired.iter().filter(|d| d.kind == "phone").cloned().collect();
+                        let baseline = s.old_keys.is_none();
+                        s.old_keys.get_or_insert_with(|| paired.iter().map(|p| setup_tag(&p.id)).collect());
                         s.old_phones.get_or_insert_with(|| phones.iter().map(|p| setup_tag(&p.id)).collect());
-                        // Not when it was last seen: that changes all the time and isn't shown.
-                        let who =
-                            |v: &[keys::Device]| v.iter().map(|p| (p.id.clone(), p.name.clone())).collect::<Vec<_>>();
-                        if who(&s.phones) != who(&phones) {
+                        let who = |v: &[keys::Device]| {
+                            v.iter()
+                                .map(|p| {
+                                    (
+                                        p.id.clone(),
+                                        p.name.clone(),
+                                        p.kind.clone(),
+                                        p.machine.clone(),
+                                        p.paired,
+                                        p.via.clone(),
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        };
+                        if who(&s.paired) != who(&paired) {
+                            s.paired = paired;
                             s.phones = phones;
                             cx.notify();
+                        }
+                        if baseline {
+                            v.remember_setup(cx);
                         }
                     });
                     first = false;
@@ -775,7 +833,9 @@ impl BoardView {
         let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
         let (tx, rx) = smol::channel::unbounded::<Said>();
         let installer = s.installer.clone();
+        let os = s.os;
         let spawned = std::thread::Builder::new().name("sb-install".into()).spawn(move || {
+            let fresh = hostsetup::rollback::fresh(os);
             let mut cmd = sb_core::quiet::command(&prog);
             cmd.args(&args)
                 .env("PATH", path)
@@ -814,6 +874,12 @@ impl BoardView {
             }
             installer.runs(None);
             let ok = child.wait().is_ok_and(|s| s.success());
+            if ok
+                && fresh
+                && let Some(receipt) = hostsetup::rollback::Receipt::capture(os, &kit)
+            {
+                let _ = tx.send_blocking(Said::Installed(receipt));
+            }
             let _ = tx.send_blocking(Said::End(ok));
         });
         if let Err(e) = spawned {
@@ -881,6 +947,9 @@ impl BoardView {
         (s.heard, s.slow) = (Instant::now(), false);
         match said {
             Said::Line(l) => s.install.line(&l),
+            Said::Installed(receipt) => {
+                s.undo.insert(0, undo::Change::Install(receipt));
+            }
             Said::End(ok) => {
                 s.install.finish(ok);
                 // One that failed by itself says why instead, and so does one that couldn't put the old server back.
@@ -904,6 +973,7 @@ impl BoardView {
                             .filter(|v| keys::CONNECTIONS.iter().any(|(id, _, _)| *id == v.as_str()));
                     }
                     s.turn(Page::Home);
+                    self.remember_setup(cx);
                     self.watch_phone(cx);
                 } else {
                     s.turn(Page::Failed);
@@ -1241,12 +1311,15 @@ impl BoardView {
             && let (Some(ch), Some((_, rows, _))) = (&s.choices, s.opt_page())
             && let Some(at) = self.picture.as_ref().and_then(|p| p.read(c.cx).flags_at())
         {
-            // A click on a flag flips its switch. The switch under it is the real control, so this has no name.
-            let flags = rows.into_iter().map(|i| ch.rows[i].key.clone()).filter(|k| setupscene::has_flag(k));
-            for (key, [from, to]) in flags.zip(at) {
+            let flags = rows.into_iter().map(|i| &ch.rows[i]).filter(|o| setupscene::has_flag(&o.key));
+            for (option, [from, to]) in flags.zip(at) {
+                let key = option.key.clone();
                 let on = key.clone();
                 let hit = div()
                     .id(gpui::ElementId::from(format!("flag-{key}")))
+                    .role(gpui::Role::Switch)
+                    .aria_label(option.label.clone())
+                    .aria_toggled(if option.on { Toggled::True } else { Toggled::False })
                     .absolute()
                     .top_0()
                     .h_full()
@@ -2252,9 +2325,38 @@ mod tests {
             let saved = v.app.read(cx).settings.setup_progress.clone().unwrap();
             assert_eq!(saved.page, Page::Options);
             assert_eq!(saved.undo.len(), 1);
+            let s = v.setup.as_mut().unwrap();
+            s.undo = vec![undo::Change::Pair { tag: 7, name: "Tablet".into(), kind: "phone".into(), paired: 10 }];
+            s.turn(Page::Done);
+            v.remember_setup(cx);
+            let saved = v.app.read(cx).settings.setup_progress.clone().unwrap();
+            assert_eq!(saved.undo, v.setup.as_ref().unwrap().undo);
             v.setup.as_mut().unwrap().undo.clear();
             v.remember_setup(cx);
             assert!(v.app.read(cx).settings.setup_progress.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn open_setup_follows_verified_port_before_saving_again(cx: &mut TestAppContext) {
+        let (v, _, cx) = in_setup(cx);
+        v.update(cx, |v, cx| {
+            let s = v.setup.as_mut().unwrap();
+            s.again = false;
+            s.base = "http://localhost:8130".into();
+            s.turn(Page::Home);
+            v.remember_setup(cx);
+            v.app.update(cx, |a, _| {
+                a.settings.saved.add_typed("http://localhost:8130");
+                a.settings.installed_port = Some(8130);
+                assert!(a.settings.move_installed_server(8140));
+                assert!(a.settings.move_installed_server(8150));
+            });
+            v.remember_setup(cx);
+            let saved = v.app.read(cx).settings.setup_progress.as_ref().unwrap();
+            assert_eq!(saved.server, setup_tag("http://localhost:8150"));
+            assert_eq!(v.setup.as_ref().unwrap().base, "http://localhost:8150");
+            assert!(saved.moved.is_none());
         });
     }
 
@@ -2272,6 +2374,13 @@ mod tests {
             assert!(saved.other_ports);
             let json = serde_json::to_string(&saved).unwrap();
             assert!(!json.contains("old-device-id"));
+            let mut legacy = serde_json::to_value(&saved).unwrap();
+            let fields = legacy.as_object_mut().unwrap();
+            fields.remove("old_keys");
+            fields.remove("paired_after");
+            let previous: Progress = serde_json::from_value(legacy).unwrap();
+            assert_eq!(previous.picks, saved.picks);
+            assert!(previous.old_keys.is_none() && previous.paired_after.is_none());
             let saved: Progress = serde_json::from_str(&json).unwrap();
             assert!(saved.start_at_login);
             let mut local = saved.clone();
@@ -2773,6 +2882,28 @@ mod tests {
     }
 
     #[gpui::test]
+    fn resumed_options_have_controls_and_keep_the_current_page(cx: &mut TestAppContext) {
+        let (v, _, cx) = in_setup(cx);
+        v.update(cx, |v, cx| {
+            let s = v.setup.as_mut().unwrap();
+            let choices = || {
+                let options = vec![ApiSetupOption { key: "ai_chat_names".into(), ..Default::default() }];
+                Choices::new(ApiSetupOptions { options, ..Default::default() }, false)
+            };
+            s.turn(Page::Account);
+            s.set_choices(choices(), cx);
+            assert_eq!(s.page, Page::Account);
+            s.turn(Page::Options);
+            assert!(s.opt_page().unwrap().1.iter().all(|i| s.rows.get(*i).is_some()));
+            s.from = Page::Options;
+            s.turn(Page::SoFar);
+            s.show_choices(choices(), cx);
+            assert_eq!(s.page, Page::SoFar);
+            assert_eq!(s.behind(), Page::Options);
+        });
+    }
+
+    #[gpui::test]
     fn picked_switches_are_still_there_after_going_back(cx: &mut TestAppContext) {
         let (v, _, cx) = in_setup(cx);
         picked(&v, cx);
@@ -2842,6 +2973,13 @@ mod tests {
         };
         assert_eq!(typed(cx), "Personal");
         v.read_with(cx, |v, _| assert_eq!(v.setup.as_ref().unwrap().wrong.len(), 1));
+        go(&v, Page::Phone, cx);
+        v.read_with(cx, |v, _| assert_eq!(v.setup.as_ref().unwrap().wrong.len(), 1));
+        v.update(cx, |v, cx| {
+            v.drop_setup();
+            v.name_said(&of(), "Work", "Personal", Err("Lost reply.".into()), cx);
+        });
+        v.read_with(cx, |v, cx| assert!(v.app.read(cx).toasts.iter().any(|t| t.title.contains("Lost reply."))));
     }
 
     #[gpui::test]

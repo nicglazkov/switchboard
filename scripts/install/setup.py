@@ -15,7 +15,7 @@ Claude folder. Run it on the server machine after install-server (`switchboard s
 It talks only to the server on this machine (http://127.0.0.1:8130, or the port in ports.json) and writes ~/.config/switchboard/server.json.
 Python 3.9 or newer, nothing to install.
 """
-import argparse, json, os, re, shutil, socket, subprocess, sys, time, urllib.error, urllib.request
+import argparse, http.client, json, os, re, shutil, socket, subprocess, sys, time, urllib.error, urllib.request
 from pathlib import Path
 
 
@@ -107,6 +107,10 @@ def candidates(lan=lan_ip, ts=tailscale, hostname=socket.gethostname, mac=sys.pl
     return out
 
 
+def _host(address):
+    return f'[{address}]' if ':' in address else address
+
+
 def server_json(address, others, old=None, port=PORT):
     """server.json for the chosen address: it comes first (what the apps and the machines are told), the others are
     accepted too. Every other setting stays as it is, also one this does not know: "keys", "peers" and "allow" say who
@@ -115,8 +119,7 @@ def server_json(address, others, old=None, port=PORT):
     listed = lambda k: [x for x in old[k] if isinstance(x, str)] if isinstance(old.get(k), list) else []
     hosts = [address] + [h for h in others if h != address]
     hosts += [h for h in listed('hosts') if h not in hosts]
-    url = lambda h: f'http://[{h}]:{port}' if ':' in h else f'http://{h}:{port}'
-    origins = [url(h) for h in hosts]
+    origins = [f'http://{_host(h)}:{port}' for h in hosts]
     origins += [o for o in listed('origins') if o not in origins]
     return dict(old, bind=old.get('bind') or ['0.0.0.0'], hosts=hosts, origins=origins)
 
@@ -175,16 +178,28 @@ class Api:
     def call(self, method, path, body=None, timeout=15):
         h = {'X-Switchboard': '1', 'Content-Type': 'application/json'}
         if self.host:  # the address devices use: pairing answers with it
-            h['Host'] = f'[{self.host}]:{PORT}' if ':' in self.host else f'{self.host}:{PORT}'
+            h['Host'] = f'{_host(self.host)}:{PORT}'
         data = None if body is None else json.dumps(body).encode()
         req = urllib.request.Request(self.base + path, data=data, method=method, headers=h)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
-                return json.loads(r.read() or b'{}')
+                reply = json.loads(r.read())
+                if not isinstance(reply, dict):
+                    raise RuntimeError('the server returned an unexpected reply')
+                if path == '/api/setup/options':
+                    rows = reply.get('options')
+                    if (not isinstance(rows, list) or not rows or reply.get('ok') is False
+                            or any(not isinstance(row, dict) or not isinstance(row.get('on'), bool)
+                                   or not all(isinstance(row.get(k), str) for k in ('key', 'label', 'where', 'does', 'sends', 'usage'))
+                                   for row in rows)):
+                        raise RuntimeError('the server did not return the settings')
+                return reply
+        except (ValueError, http.client.HTTPException) as e:
+            raise RuntimeError('could not read the server reply') from e
         except urllib.error.HTTPError as e:
             try:
                 msg = json.loads(e.read() or b'{}').get('error')
-            except ValueError:
+            except (ValueError, AttributeError, OSError, http.client.HTTPException):
                 msg = None
             raise RuntimeError(msg or f'the server answered {e.code}')
         except (urllib.error.URLError, OSError) as e:
@@ -242,7 +257,7 @@ def _paint(text):
 
 
 class Stopped(Exception):
-    """The input ended in the middle of the optional settings: nothing is saved."""
+    """The input ended before a required answer."""
 
 
 class Ask:
@@ -267,12 +282,12 @@ class Ask:
             return default
         return v or default
 
-    def choose(self, prompt, options, default=1):
+    def choose(self, prompt, options, default=1, must=False):
         """options: [label]; returns the index picked (0-based)."""
         for i, o in enumerate(options, 1):
             self.out(f'  {i}. {o}')
         while True:
-            v = self.line(prompt, str(default))
+            v = self.line(prompt, str(default), must=must)
             if v.isdigit() and 1 <= int(v) <= len(options):
                 return int(v) - 1
             self.out(f'  Type a number from 1 to {len(options)}.')
@@ -347,7 +362,10 @@ def step_address(api, ask, given=None):
     while not valid_address(address):
         if ask.yes:
             raise SystemExit(f'setup: "{address}" is not an address')
-        address = ask.line('That is not an address. Type an IP or a name, like 10.0.0.5 or studio.local')
+        try:
+            address = ask.line('That is not an address. Type an IP or a name, like 10.0.0.5 or studio.local', must=True)
+        except Stopped:
+            raise SystemExit('setup: no address chosen.')
     if save_address(address, [a for a, _ in found], ask):
         ask.out('Saved. Restarting the server so it answers there...')
         restart_server()
@@ -356,7 +374,7 @@ def step_address(api, ask, given=None):
         ask.out(f'Keys only is still on: other devices reach this server with a key, not at this address. '
                 f'On this computer, open {LOCAL}.')
     else:
-        ask.out(f'Open Switchboard at http://{address}:{PORT} (in the iPhone app: Settings, Server).')
+        ask.out(f'Open Switchboard at http://{_host(address)}:{PORT} (in the iPhone app: Settings, Server).')
     (CFG / 'setup.json').write_text(json.dumps({'address': address}, indent=1))
     return address
 
@@ -372,13 +390,16 @@ def hub_up():
 def link_lines(address, code):
     """What to paste on the new machine. The install script comes from the server's downloads, so nothing here
     depends on the internet."""
+    address = _host(address)
     dl = f'http://{address}:{DOWNLOADS_PORT}'
+    shell_host = f'"{address}"' if ':' in address else address
+    script = f'"{dl}/install-agent.sh"' if ':' in address else f'{dl}/install-agent.sh'
     at = (PORT, DOWNLOADS_PORT, HUB_PORT)
     more, more_win = ports.unix_args(at), ports.windows_args(at)
-    unix = f'curl -fsSL {dl}/install-agent.sh | bash -s -- --server {address} --code {code}{more}'
+    unix = f'curl -fsSL {script} | bash -s -- --server {shell_host} --code {code}{more}'
     unix_nocurl = (f'python3 -c "import urllib.request,sys; sys.stdout.write(urllib.request.urlopen(\'{dl}/install-agent.sh\')'
-                   f'.read().decode())" | bash -s -- --server {address} --code {code}{more}')
-    win = f'& ([scriptblock]::Create((iwr -UseBasicParsing {dl}/install-agent.ps1).Content)) -Server {address} -Code {code}{more_win}'
+                   f'.read().decode())" | bash -s -- --server {shell_host} --code {code}{more}')
+    win = f'& ([scriptblock]::Create((iwr -UseBasicParsing {dl}/install-agent.ps1).Content)) -Server {shell_host} -Code {code}{more_win}'
     return {'mac': unix, 'linux': unix, 'linux (no curl)': unix_nocurl, 'windows': win}
 
 
@@ -424,11 +445,14 @@ def ssh_key():
 
 
 def ssh_lines(address, pub):
+    address = _host(address)
     dl = f'http://{address}:{DOWNLOADS_PORT}'
+    shell_host = f'"{address}"' if ':' in address else address
+    script = f'"{dl}/install-agent.sh"' if ':' in address else f'{dl}/install-agent.sh'
     at = (PORT, DOWNLOADS_PORT, HUB_PORT)
-    unix = f'curl -fsSL {dl}/install-agent.sh | bash -s -- --server {address} --ssh-key "{pub}"{ports.unix_args(at)}'
+    unix = f'curl -fsSL {script} | bash -s -- --server {shell_host} --ssh-key "{pub}"{ports.unix_args(at)}'
     return {'mac': unix, 'linux': unix,
-            'windows': f'& ([scriptblock]::Create((iwr -UseBasicParsing {dl}/install-agent.ps1).Content)) -Server {address} -SshKey "{pub}"{ports.windows_args(at)}'}
+            'windows': f'& ([scriptblock]::Create((iwr -UseBasicParsing {dl}/install-agent.ps1).Content)) -Server {shell_host} -SshKey "{pub}"{ports.windows_args(at)}'}
 
 
 def known_host(host):
@@ -453,41 +477,52 @@ def pick_folder(api, name, ask):
     """Browse the machine's folders one level at a time; returns the folder for new sessions (~/... form)."""
     # Folders come relative to the machine's current folder: the one set before, else its home folder.
     root = next((m.get('root') for m in api.machines() if m['name'] == name), None) or '~'
-    try:
-        api.call('GET', f'/api/folders/{name}?parent=', timeout=30)
-    except RuntimeError as e:
-        ask.out(f'Could not look at its folders ({e}).')
-        return ask.line('Type its Claude folder', root)
-    default = ''  # the home folder (or the folder set before); the list below shows what exists to pick from
     if ask.yes:
-        return _join(root, default)
+        return _join(root, '')
     here = ''
     while True:
         try:
-            kids = api.call('GET', f'/api/folders/{name}?parent={urllib.request.quote(here)}', timeout=30).get('folders') or []
+            kids = api.call('GET', f'/api/folders/{name}?parent={urllib.request.quote(here)}', timeout=30).get('folders')
+            if not isinstance(kids, list) or any(not isinstance(k, dict) or not isinstance(k.get('name'), str)
+                                                 or not isinstance(k.get('folder'), str) for k in kids):
+                raise RuntimeError('the computer did not return a folder list')
         except RuntimeError as e:
-            ask.out(f'  {e}')
-            kids = []
+            ask.out(f'Could not look at its folders ({e}).')
+            return ask.line('Type its Claude folder', _join(root, here), must=True)
         ask.out(f'\n  {_join(root, here)}')
-        for i, k in enumerate(kids[:40], 1):
-            ask.out(f'    {i}. {k["name"]}' + ('/' if k.get('kids') else ''))
-        hint = 'Enter picks this folder, a number opens one, .. goes up'
-        v = ask.line(f'  {hint}', '' if here or not default else default)
-        if v == '':
-            return _join(root, here)
-        if v == '..':
-            here = here.rsplit('/', 1)[0] if '/' in here else ''
-        elif v.isdigit() and 1 <= int(v) <= len(kids[:40]):
-            here = kids[int(v) - 1]['folder']
-        elif v == default:
-            return _join(root, default)
-        else:
+        start = 0
+        while True:
+            for i, k in enumerate(kids[start:start + 40], start + 1):
+                ask.out(f'    {i}. {k["name"]}' + ('/' if k.get('kids') else ''))
+            hint = '  Enter picks this folder, a number opens one, .. goes up'
+            if start + 40 < len(kids):
+                hint += ', n shows more'
+            if start:
+                hint += ', p shows the previous page'
+            v = ask.line(hint, must=True)
+            if v.lower() == 'n' and start + 40 < len(kids):
+                start += 40
+                continue
+            if v.lower() == 'p' and start:
+                start -= 40
+                continue
+            if v == '':
+                return _join(root, here)
+            if v == '..':
+                here = here.rsplit('/', 1)[0] if '/' in here else ''
+                break
+            if v.isdecimal() and 1 <= int(v) <= len(kids):
+                here = kids[int(v) - 1]['folder']
+                break
             ask.out('  Type a number, .. or press Enter.')
 
 
 def _join(root, rel):
-    root = root.rstrip('/\\') or '~'
-    return f'{root}/{rel}' if rel else root
+    root = root or '~'
+    base = root.rstrip('/\\')
+    if rel:
+        return f'{base}/{rel}'
+    return root if not base or re.fullmatch(r'[A-Za-z]:', base) else base
 
 
 def full_folder(f):
@@ -499,13 +534,19 @@ def full_folder(f):
         f = '~' + f[len(home):]
     if not f or f == '~' or f.startswith(('~/', '~\\', '/', '\\')) or re.match(r'[A-Za-z]:[\\/]', f):
         return f or '~'
-    return '~/' + f.lstrip('./')
+    while f.startswith('./'):
+        f = f[2:]
+    return '~' if f in ('', '.') else '~/' + f
 
 
 def step_folder(api, name, ask, given=None):
     label = next((m['label'] for m in api.machines() if m['name'] == name), name)
     ask.out(f'\nThe Claude folder on {label}: where new sessions start and folders are picked from.')
-    folder = full_folder(given or pick_folder(api, name, ask))
+    try:
+        folder = full_folder(given or pick_folder(api, name, ask))
+    except Stopped:
+        ask.out('No folder chosen. The starting folder is unchanged.')
+        return
     api.call('POST', '/api/machines', {'op': 'root', 'machine': name, 'root': folder})
     ask.out(f'{label}: new sessions start in {folder}.')
 
@@ -525,7 +566,10 @@ def step_machines(api, address, ask):
         opts = ['Add a computer with a code', 'Add a computer over ssh', 'Done']
         if not hub_up():
             opts[0] = 'Add a computer with a code (needs the hub, which is not running)'
-        i = ask.choose('Pick one', opts, default=3 if have else 1)
+        try:
+            i = ask.choose('Pick one', opts, default=3 if have else 1, must=True)
+        except Stopped:
+            return added
         if i == 2:
             return added
         before = {m['name'] for m in have}
@@ -557,7 +601,7 @@ def _listed(options):
 
 def say_new(d, ask):
     """One mention of the settings that came with an update. They're off until someone turns them on."""
-    new = [o for o in d['options'] if o['key'] in d['new']]
+    new = [o for o in d['options'] if o['key'] in (d.get('new') or [])]
     if new:
         ask.out(f'New since you last looked: {_listed(new)}. ' + ('It\'s off.' if len(new) == 1 else 'They\'re off.'))
     return bool(new)
@@ -660,7 +704,8 @@ def step_options(api, ask):
             return
         ask.out('\nStopped, so none of these changed.')
     except RuntimeError as e:
-        ask.out(f'That didn\'t save, so none of these changed: {e}')
+        ask.out(f"Couldn't confirm the save ({e}). Check with: switchboard setup --options")
+        return
     ask.out('')
     say_chosen(d, ask)
 
@@ -736,12 +781,12 @@ def main(argv=None):
     if a.code:
         address = a.address or saved or (candidates() or [(lan_ip() or '127.0.0.1', '')])[0][0]
         api.host = address
+        if not a.json:
+            link_code(api, address, ask)
+            return 0
         r = api.call('POST', '/api/pair', {})
-        out = {'code': r['code'], 'expires': r['expires'], 'hub': f'{address}:{HUB_PORT}', 'lines': link_lines(address, r['code'])}
-        if a.json:
-            print(json.dumps(out, indent=1))
-        else:
-            link_code(api, address, Ask(yes=True))
+        out = {'code': r['code'], 'expires': r['expires'], 'hub': f'{_host(address)}:{HUB_PORT}', 'lines': link_lines(address, r['code'])}
+        print(json.dumps(out, indent=1))
         return 0
     if a.ssh or a.root:
         for spec in a.ssh:
@@ -785,7 +830,7 @@ def main(argv=None):
     if keys_only():
         ask.out(f'\nAll set. Open {LOCAL} in a browser on this computer.')
         return 0
-    ask.out(f'\nAll set. Open http://{address}:{PORT} in a browser, or put {address} in the app\'s Settings.')
+    ask.out(f'\nAll set. Open http://{_host(address)}:{PORT} in a browser, or put {address} in the app\'s Settings.')
     return 0
 
 

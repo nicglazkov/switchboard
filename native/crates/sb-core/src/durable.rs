@@ -391,16 +391,17 @@ impl Store {
     /// the user asked for or a store that can be gathered again. Any other write to a broken store fails with an
     /// error `is_refused` knows. The temp file is removed when the write fails.
     pub fn put(&self, bytes: &[u8], force: bool) -> io::Result<()> {
-        if let Some(m) = seen().marks.get_mut(&self.path)
+        if self.broken() && !force {
+            return Err(io::Error::other(Refused(name_of(&self.path))));
+        }
+        self.write(bytes, self.bak)?;
+        if force
+            && let Some(m) = seen().marks.get_mut(&self.path)
             && m.status == Status::Broken
-            && !m.replaced
         {
-            if !force {
-                return Err(io::Error::other(Refused(name_of(&self.path))));
-            }
             m.replaced = true;
         }
-        self.write(bytes, self.bak)
+        Ok(())
     }
 
     pub fn put_json<T: serde::Serialize>(&self, value: &T, force: bool) -> io::Result<()> {
@@ -599,6 +600,12 @@ mod tests {
         // over a restart too: the file is gone, the one put aside says why
         restart(&d);
         assert_eq!(s.load(object), (None, Status::Broken));
+        assert!(is_refused(&s.put(b"{}", false).unwrap_err()));
+
+        // A failed explicit save must not enable automatic saves.
+        fs::create_dir(s.path()).unwrap();
+        assert!(s.put(b"{}", true).is_err());
+        fs::remove_dir(s.path()).unwrap();
         assert!(is_refused(&s.put(b"{}", false).unwrap_err()));
 
         // a save the user asked for ends it

@@ -132,14 +132,20 @@ fn texts(v: &[String], max: usize, n: usize) -> Vec<String> {
 
 fn question(q: &ApiAskQuestion) -> Option<AskQuestion> {
     let text_q = text(q.q.as_deref(), QUESTION_MAX)?;
-    let options = texts(&q.options, LABEL_MAX, 5);
+    let (indices, options): (Vec<_>, Vec<_>) = q
+        .options
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| text(Some(s), LABEL_MAX).map(|label| (i, label)))
+        .take(5)
+        .unzip();
     let about_you = q.about_you.unwrap_or(false);
     let recommended = if about_you {
         None
     } else {
         match &q.recommended {
-            Some(serde_json::Value::Number(n)) => n.as_u64().map(|i| i as usize).filter(|i| *i < options.len()),
-            Some(serde_json::Value::String(s)) => options.iter().position(|o| o.eq_ignore_ascii_case(s.trim())),
+            Some(serde_json::Value::Number(n)) => n.as_u64().and_then(|i| indices.iter().position(|&j| j as u64 == i)),
+            Some(serde_json::Value::String(s)) => options.iter().position(|o| o == s.trim()),
             _ => None,
         }
     };
@@ -480,6 +486,19 @@ pub mod tests {
         assert_eq!(a.quick(), ("Wait".to_string(), Quick::Send("Wait".into())));
         // with assumptions to check, the card's button only opens the sheet
         assert_eq!(choose().quick().1, Quick::Answer);
+    }
+
+    #[test]
+    fn recommendations_keep_the_original_index_or_exact_label() {
+        let a = Ask::from_api(
+            &api(r#"{"kind":"questions","questions":[
+                {"q":"Which?","options":[" ",null,"First","Second"],"recommended":2},
+                {"q":"Which?","options":[" ","Second"],"recommended":0},
+                {"q":"Which branch?","options":["main","Main"],"recommended":"Main"}]}"#),
+            None,
+        );
+        assert_eq!(a.default_answers(), vec![vec![0], vec![], vec![1]]);
+        assert_eq!(a.questions[0].options, ["First", "Second"]);
     }
 
     #[test]

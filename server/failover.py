@@ -12,6 +12,7 @@ import os
 import posixpath
 import re
 import threading
+import time
 from pathlib import Path
 
 import durable
@@ -107,6 +108,18 @@ class Failover:
 
     def _online(self, machine):
         return bool(self._state(machine).get('online'))
+
+    def _asleep(self, machine):
+        if self._state(machine).get('online') is not False:
+            return False
+        fleet = self.app.fleet
+        cfg = fleet.machines.get(machine)
+        if not cfg:
+            return False
+        # A failed RPC may mean the hub itself is away, even while the original chat runs.
+        if str(cfg.get('target')).startswith('node:'):
+            return time.monotonic() < fleet.node_offline.get(machine, float('-inf'))
+        return True
 
     def _has_snap(self, machine):
         st = self._state(machine)
@@ -339,7 +352,6 @@ class Failover:
             'folder': folder,
             'snapshot': snap,
         }
-        self._write_payload(snap_id, payload)
 
         project_id = row.get('project') or ''
         if not project_id and hasattr(self.app, 'feat') and getattr(self.app.feat, 'projects', None) and folder:
@@ -366,11 +378,22 @@ class Failover:
             'note': note,
             'progress': progress,
         }
+        self._write_payload(snap_id, payload)
+        try:
+            with self.lock:
+                self.mem.need()
+                old = self.data['checkpoints'].get(key)
+                with self.mem.change(lambda: self.data):
+                    self.data['checkpoints'][key] = meta
+        except durable.Unsure:
+            raise
+        except Exception:
+            try:
+                (self.ckpt_dir / f'{snap_id}.json').unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         with self.lock:
-            self.mem.need()
-            old = self.data['checkpoints'].get(key)
-            with self.mem.change(lambda: self.data):
-                self.data['checkpoints'][key] = meta
             self.failed.pop(key, None)
             old_id = old.get('snap_id') if isinstance(old, dict) else None
             if isinstance(old_id, str) and SNAP_ID_RE.fullmatch(old_id) and old_id != snap_id and not self._snap_used_by_fork(old_id):
@@ -514,7 +537,7 @@ class Failover:
                     return {'ok': False, 'skipped': 'tried'}
                 raise self.HttpError(409, 'This checkpoint was already used. Check the destination or save a new checkpoint.')
             if auto:
-                if self._online(orig) or not self.data['enabled_machines'].get(orig) or not self.data['safe_to_repeat'].get(key):
+                if not self._asleep(orig) or not self.data['enabled_machines'].get(orig) or not self.data['safe_to_repeat'].get(key):
                     return {'ok': False, 'skipped': 'cancelled'}
                 with self.mem.change(lambda: self.data):
                     self.data['auto_tried'][key] = ckpt['snap_id']
@@ -591,7 +614,7 @@ class Failover:
                 raise self.HttpError(409, 'The original chat may be working. Check it before carrying on.')
             with self.lock:
                 self.mem.need()
-                if auto and (self._online(orig) or not self.data['enabled_machines'].get(orig)
+                if auto and (not self._asleep(orig) or not self.data['enabled_machines'].get(orig)
                              or not self.data['safe_to_repeat'].get(key)):
                     return {'ok': False, 'skipped': 'cancelled'}
                 with self.mem.change(lambda: self.data):
@@ -760,7 +783,7 @@ class Failover:
             changed = False
             now = self.app.clock()
             for m in self.data['enabled_machines']:
-                if self._online(m):
+                if not self._asleep(m):
                     self.away.pop(m, None)
                 else:
                     self.away.setdefault(m, now)
@@ -838,7 +861,7 @@ class Failover:
             if ':' not in key:
                 continue
             m, sid = key.split(':', 1)
-            if m not in enabled or self._online(m) or now - self.away.get(m, now) < ASLEEP_AFTER:
+            if m not in enabled or not self._asleep(m) or now - self.away.get(m, now) < ASLEEP_AFTER:
                 continue
             if key in self.failed or key not in known_ckpts or tried.get(key) == known_ckpts[key].get('snap_id'):
                 continue

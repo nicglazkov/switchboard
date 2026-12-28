@@ -176,7 +176,8 @@ start() {  # --missing: start only the parts that don't run (selfupdate.py, afte
                done
                left="$next"
                [ -n "$left" ] || break
-             done ;;
+             done
+             return 0 ;;
   esac
 }
 
@@ -253,7 +254,7 @@ keys() {
       keys_py "$what" "$@"; rc=$?
       case "$rc" in 0) ;; 3) return 0 ;; *) return "$rc" ;; esac
       stop >/dev/null 2>&1
-      start
+      start || return 1
       keys_py wait ;;
     *) keys_usage; return 2 ;;
   esac
@@ -348,7 +349,8 @@ link() {
     out=$("$PY" "$sb" install 2>&1) || { rm -f "$sb"; echo "The helper for Claude Code could not be set up: $out"; return 1; }
   fi
   tmp=$(mktemp -d) || return 1
-  cp "$node" "$tmp/switchboard-node" && chmod +x "$tmp/switchboard-node"
+  cp "$node" "$tmp/switchboard-node" && chmod +x "$tmp/switchboard-node" || {
+    rm -rf "$tmp"; echo "Could not prepare switchboard-node."; return 1; }
   [ "$OSN" = mac ] && xattr -d com.apple.quarantine "$tmp/switchboard-node" 2>/dev/null
   if [ ! -f "$NODE_CFG" ]; then
     code=$(hub_ask code) || { rm -rf "$tmp"; echo "The hub on this computer gave no code."; return 1; }
@@ -359,7 +361,8 @@ link() {
       rm -rf "$tmp"; echo "$out"; echo "The link is saved, but switchboard-node could not be set to run when you log in."; return 1; }
   else  # no user service manager: a background process, like the server itself here
     mkdir -p "$BIN" "$LOGS"
-    install -m 755 "$tmp/switchboard-node" "$BIN/switchboard-node"
+    install -m 755 "$tmp/switchboard-node" "$BIN/switchboard-node" || {
+      rm -rf "$tmp"; echo "Could not install switchboard-node. Run switchboard link again."; return 1; }
     nohup "$BIN/switchboard-node" run >>"$LOGS/node.log" 2>&1 &
   fi
   rm -rf "$tmp"
@@ -618,9 +621,52 @@ uninstall_node() {  # (it prints each thing as it goes, and stops its service la
 }
 
 case "${1:-status}" in
-  start) start "${2:-}"; sleep 2; status ;;
+  start) start "${2:-}"; rc=$?; sleep 2; status; exit "$rc" ;;
+  stop-setup)
+    case "$(mode)" in
+      systemd)
+        for p in $PARTS; do
+          [ -f "$HOME/.config/systemd/user/$(unit "$p").service" ] || continue
+          name="$(unit "$p").service"
+          file="$HOME/.config/systemd/user/$name"
+          link="$HOME/.config/systemd/user/default.target.wants/$name"
+          fragment=$(systemctl --user show -p FragmentPath --value "$name") || exit 1
+          [ "$fragment" = "$file" ] || exit 1
+          systemctl --user stop "$name" || exit 1
+          if [ -L "$link" ]; then
+            [ "$link" -ef "$file" ] && rm "$link" || exit 1
+          fi
+        done ;;
+      launchd)
+        for p in $PARTS; do
+          [ -f "$HOME/Library/LaunchAgents/$(label "$p").plist" ] || continue
+          target="gui/$(id -u)/$(label "$p")"
+          info=$(launchctl print "$target" 2>/dev/null); rc=$?
+          [ "$rc" != 113 ] || continue
+          [ "$rc" = 0 ] || exit 1
+          path=$(printf '%s\n' "$info" | sed -n 's/^[[:space:]]*path = //p' | head -1)
+          [ "$path" = "$HOME/Library/LaunchAgents/$(label "$p").plist" ] || exit 1
+          launchctl bootout "$target" || exit 1
+        done ;;
+      plain)
+        [ ! -f "$HOME/.config/systemd/user/switchboard.service" ] || exit 1
+        for p in $PARTS; do
+          has_part "$p" || continue
+          pid=$(cat "$RUN/$p.pid") || exit 1
+          case "$pid" in ''|0*|1|*[!0-9]*) exit 1 ;; esac
+          kill -0 "$pid" 2>/dev/null || continue
+          cmd=$(ps -ww -p "$pid" -o command= 2>/dev/null) || exit 1
+          case "$p:$cmd" in
+            server:*" -u $APP/server/server.py"|hub:"$BIN/switchboard-hub"|downloads:*" $APP/server/downloads.py --port "*" --directory $SHARE/downloads") ;;
+            *) exit 1 ;;
+          esac
+          kill "$pid" || exit 1
+          for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+          if kill -0 "$pid" 2>/dev/null; then exit 1; fi
+        done ;;
+    esac ;;
   stop) stop; echo "Stopped." ;;
-  restart) stop; start; sleep 2; status ;;
+  restart) stop; start; rc=$?; sleep 2; status; exit "$rc" ;;
   status) status ;;
   logs) logs "${2:-}" ;;
   setup) shift; exec "$PY" "$APP/install/setup.py" "$@" ;;

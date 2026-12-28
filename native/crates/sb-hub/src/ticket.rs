@@ -157,6 +157,10 @@ pub fn redeem(key: &[u8], nonces: &Nonces, ticket: &str, now: u64) -> Result<Cla
 /// Read the shared key, or make it: 32 random bytes, mode 600, in a mode 700 folder. Made with a hard link from a
 /// finished temp file, so a server and hub starting at the same moment both end up with the same, whole key.
 pub fn load_or_create_key(path: &Path) -> std::io::Result<Vec<u8>> {
+    load_key(path, true)
+}
+
+fn load_key(path: &Path, create: bool) -> std::io::Result<Vec<u8>> {
     match std::fs::read(path) {
         Ok(k) if k.len() == KEY_LEN => {
             #[cfg(unix)]
@@ -175,7 +179,7 @@ pub fn load_or_create_key(path: &Path) -> std::io::Result<Vec<u8>> {
                 format!("{} holds {} bytes, not {KEY_LEN}", path.display(), k.len()),
             ));
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if create && e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
     let dir = path.parent().unwrap_or(Path::new("."));
@@ -204,7 +208,7 @@ pub fn load_or_create_key(path: &Path) -> std::io::Result<Vec<u8>> {
     let _ = std::fs::remove_file(&tmp);
     match linked {
         Ok(()) => Ok(key),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => load_or_create_key(path),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => load_key(path, false),
         Err(e) => Err(e),
     }
 }
@@ -302,6 +306,17 @@ mod tests {
         // padded base64 (Python's urlsafe_b64encode) is accepted too
         let (body, sig) = t.split_once('.').unwrap();
         assert!(verify(&key, &format!("{body}.{sig}="), NOW).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_key_link_returns_an_error() {
+        let dir = crate::testdir::path("sbhub-missing-key");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("term.key");
+        std::os::unix::fs::symlink(dir.join("missing"), &path).unwrap();
+        assert_eq!(load_or_create_key(&path).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
     }
 
     #[test]

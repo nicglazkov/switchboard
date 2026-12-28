@@ -29,8 +29,6 @@ use std::sync::{Mutex, MutexGuard};
 /// The file format this version reads and writes.
 pub const VERSION: u32 = 1;
 pub const NAME_MAX: usize = 64;
-/// So many removed devices are remembered.
-const GONE_MAX: usize = 256;
 
 /// Where the list lives for the user whose home folder is `home`.
 pub fn paired_path(home: &Path) -> PathBuf {
@@ -171,12 +169,29 @@ impl Paired {
 
     /// Adds a device, in place of any with the same id. It is on disk when this returns Ok.
     pub fn add(&self, device: Device) -> io::Result<()> {
+        self.insert(device, false)
+    }
+
+    /// An automatic upgrade may only fill an unclaimed place on the list.
+    pub fn add_from_walk(&self, device: Device) -> io::Result<()> {
+        self.insert(device, true)
+    }
+
+    fn insert(&self, device: Device, automatic: bool) -> io::Result<()> {
         let device = Device {
             name: crate::clean(&device.name, NAME_MAX),
             machine: device.machine.filter(|m| crate::valid_machine(m)),
             ..device
         };
         let mut s = self.state();
+        if automatic
+            && (device.machine.is_none()
+                || s.gone.contains(&device.id)
+                || s.list.iter().any(|d| d.id == device.id || d.machine == device.machine)
+                || s.removing.iter().any(|r| Some(&r.machine) == device.machine.as_ref()))
+        {
+            return Err(io::Error::other("The pairing changed. Use a new code to pair this computer."));
+        }
         let mut next: Vec<Device> = s.list.iter().filter(|d| d.id != device.id).cloned().collect();
         let gone = s.gone.iter().filter(|id| **id != device.id).copied().collect();
         next.push(device);
@@ -245,7 +260,6 @@ impl Paired {
         if expel {
             gone.retain(|g| g != id);
             gone.push(*id);
-            gone.drain(..gone.len().saturating_sub(GONE_MAX));
         }
         let next: Vec<Device> = s.list.iter().filter(|d| d.id != *id).cloned().collect();
         self.save(&mut s, next, removing, gone).map(|()| true)
@@ -266,9 +280,6 @@ impl Paired {
             s.list.push(old);
         } else {
             s.gone.push(*id);
-            if s.gone.len() > GONE_MAX {
-                s.gone.remove(0);
-            }
         }
         s.pending_rollback = true;
         self.flush_rollback(&mut s)
@@ -325,7 +336,17 @@ impl Paired {
 
 fn read(store: &Store) -> State {
     let path = store.path().display();
-    match store.load_json::<PairedFile>() {
+    #[derive(Deserialize)]
+    struct Format {
+        v: u32,
+    }
+    match store.load(|raw| {
+        serde_json::from_slice::<PairedFile>(raw).ok().or_else(|| {
+            // A newer format may also have changed the shape of a device.
+            let Format { v } = serde_json::from_slice(raw).ok()?;
+            (v != VERSION).then(|| PairedFile { v, devices: vec![], removing: vec![], gone: vec![] })
+        })
+    }) {
         (Some(f), _) if f.v != VERSION => State {
             unread: Some(format!("it is version {}, and this program reads version {VERSION}", f.v)),
             note: Some(format!(
@@ -516,12 +537,41 @@ mod tests {
         assert_eq!(p.removing(), waiting);
         p.add(phone).unwrap();
         assert_eq!(Paired::load(&path).removing(), waiting);
+        let upgrade = Device { via: Via::Upgrade, ..mac.clone() };
+        let other = Device { id: DeviceKey::generate().id(), ..upgrade.clone() };
+        assert!(p.add_from_walk(other.clone()).is_err());
         p.forgotten("tower").unwrap();
         assert_eq!(p.removing(), waiting);
         p.forgotten("laptop").unwrap();
         assert!(p.removing().is_empty() && Paired::load(&path).removing().is_empty());
         assert!(!fs::read_to_string(&path).unwrap().contains("removing"));
+        assert!(p.add_from_walk(upgrade.clone()).is_err());
+        assert!(p.gone(&mac.id));
+        p.add(mac.clone()).unwrap();
+        assert!(p.add_from_walk(upgrade).is_err());
+        assert!(p.add_from_walk(other).is_err());
+        assert_eq!(p.get(&mac.id), Some(mac));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_new_key_can_upgrade_after_the_old_token_is_forgotten() {
+        let path = scratch("paired-reinstall").join("paired.json");
+        let p = Paired::load(&path);
+        let old = Device { machine: Some("desk".into()), via: Via::Upgrade, ..device("Desk", Kind::Computer) };
+        p.add_from_walk(old.clone()).unwrap();
+        p.rename(&old.id, "Studio").unwrap();
+        assert!(p.add_from_walk(old.clone()).is_err());
+        assert_eq!(p.get(&old.id).unwrap().name, "Studio");
+        p.expel(&old.id).unwrap();
+        let other = Device { machine: Some("tower".into()), ..device("Desk", Kind::Computer) };
+        p.add_from_walk(Device { via: Via::Upgrade, ..other }).unwrap();
+        p.forgotten("desk").unwrap();
+        let new = Device { id: DeviceKey::generate().id(), ..old.clone() };
+        p.add_from_walk(new.clone()).unwrap();
+        let p = Paired::load(&path);
+        assert!(p.gone(&old.id));
+        assert_eq!(p.get(&new.id), Some(new));
     }
 
     #[test]
@@ -538,13 +588,15 @@ mod tests {
         assert!(p.gone(&phone.id));
         p.add(phone.clone()).unwrap();
         assert!(!p.gone(&phone.id) && !fs::read_to_string(&path).unwrap().contains("gone"));
-        // only so many
         let mut s = p.state();
-        s.gone = (0..GONE_MAX).map(|_| DeviceKey::generate().id()).collect();
+        s.gone = (0..256).map(|_| DeviceKey::generate().id()).collect();
         let first = s.gone[0];
         drop(s);
         p.expel(&phone.id).unwrap();
-        assert!(p.gone(&phone.id) && !p.gone(&first) && p.state().gone.len() == GONE_MAX);
+        let p = Paired::load(&path);
+        assert!(p.gone(&phone.id) && p.gone(&first));
+        let old = Device { id: first, machine: Some("desk".into()), via: Via::Upgrade, ..mac };
+        assert!(p.add_from_walk(old).is_err());
     }
 
     #[test]
@@ -606,6 +658,20 @@ mod tests {
         assert_eq!(p.read_list().unwrap().len(), 1);
         assert_eq!(ids(&p), [a.id]);
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_newer_device_shape_is_left_alone_even_with_an_older_copy() {
+        let d = scratch("paired-new-shape");
+        let path = d.join("paired.json");
+        Paired::load(&path).add(device("old", Kind::Phone)).unwrap();
+        let text = r#"{"v":2,"devices":{"new":[]}}"#;
+        fs::write(&path, text).unwrap();
+        let p = Paired::load(&path);
+        assert!(p.unread() && p.list().is_empty());
+        assert!(p.add(device("new", Kind::Phone)).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), text);
+        let _ = fs::remove_dir_all(d);
     }
 
     #[test]

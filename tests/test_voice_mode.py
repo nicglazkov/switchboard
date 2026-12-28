@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -60,11 +61,25 @@ class Helper(unittest.TestCase):
         self.rpc('off', id='d' * 32)
         self.assertTrue(self.note('Hi'))
 
+    def test_turn_does_not_scan_other_chats(self):
+        self.rpc('on')
+        with mock.patch.object(Path, 'glob', side_effect=AssertionError('Unexpected sweep')):
+            self.rpc('next', text='Go ahead', heard='The button', cut=True)
+        self.assertIn('The button', self.note('Go ahead'))
+
     def test_short_result_keeps_caveat(self):
         self.rpc('on')
         note = self.note('Check the build')
         self.assertIn('One or two short sentences', note)
         self.assertIn('important caveat together', note)
+        self.assertIn('Before the first tool call', note)
+
+    def test_closed_lease_cannot_claim_an_interruption_was_stored(self):
+        self.rpc('off')
+        self.assertFalse(self.rpc('on')['hidden'])
+        self.assertFalse(self.rpc('next', text='Change it')['hidden'])
+        self.assertFalse(self.rpc('next', text='Change it', cut=True, heard='First')['hidden'])
+        self.assertEqual(self.note('Change it'), '')
 
     def test_cut_off(self):
         self.rpc('next', text='No, the other one', heard='I changed the header and', cut=True)
@@ -73,6 +88,46 @@ class Helper(unittest.TestCase):
         self.assertNotIn('interrupted', self.note('Something else'))
         self.rpc('next', text='Wait', cut=True, message_id='message2')
         self.assertIn('heard none of it', self.note('Wait', mid='message2'))
+
+    def test_interrupted_segment_reports_time_without_guessing_words(self):
+        self.rpc('next', text='Wait', played_ms=210)
+        note = self.note('Wait')
+        self.assertIn('210 milliseconds', note)
+        self.assertNotIn('heard none', note)
+        self.assertNotIn('210 milliseconds', self.note('Wait'))
+        for bad in (-1, 3.2, False, 'soon'):
+            with self.assertRaises(ValueError):
+                self.rpc('next', text='Wait', played_ms=bad)
+
+    def test_five_minute_job_keeps_only_the_exact_interruption(self):
+        heard = 'Start  ' + 'old words ' * 80 + 'the last word'
+        self.rpc('next', text='No', heard=heard, played_ms=423)
+        self.rpc('on', now=self.now + 299)
+        self.assertNotIn('423 milliseconds', self.submit(SID, 'No', 300))
+        note = sb.talk_note(SID, 'No', self.now + 300, mid='message1', terminal=False)
+        self.assertIn(heard, note)
+        self.assertIn('423 milliseconds', note)
+        self.assertNotIn('423 milliseconds', self.note('No', after=301))
+        self.rpc('next', text='No', heard='private', cut=True, message_id='message2')
+        self.assertNotIn('private', self.note('No', after=sb.TALK_QUEUED + 1, mid='message2'))
+
+    def test_delayed_claude_wake_and_codex_launch_keep_playback_position(self):
+        self.rpc('next', text='Wait', played_ms=700)
+        turn = sb._Turn(None)
+        turn.start_wake(dict(verb='resume', sid=SID, voice_mid='message1'),
+                        self.dir, 'Wait', self.now + 300)
+        sb.talk_session(OTHER, self.dir, self.now + 301)
+        self.assertIn('700 milliseconds', self.submit(OTHER, 'Wait', 302))
+        self.rpc('next', text='Next', message_id='message2', played_ms=991)
+        env = {}
+        sb._talk_env(env, SID, 'message2')
+        note = sb.talk_note(SID, 'Next', self.now + 310, launch=env['SB_VOICE_TURN'])
+        self.assertIn('991 milliseconds', note)
+        self.assertNotIn('700 milliseconds', note)
+
+    def test_late_terminal_paste_cannot_take_a_previous_note(self):
+        self.rpc('next', text='Wait', typed=True, played_ms=500)
+        self.assertNotIn('500 milliseconds', self.submit(SID, 'Wait', sb.TALK_NEXT + 1))
 
     def wake(self, in_place=False, mid='message1'):
         self.rpc('next', text='yes', cut=True, heard='private', message_id=mid)
@@ -213,8 +268,9 @@ class Helper(unittest.TestCase):
             self.assertTrue(both['hookSpecificOutput']['additionalContext'].startswith('First.'))
             block = {'decision': 'block', 'reason': 'x'}
             self.assertIs(sb.talk_tell(block, SID, 'Hi'), block)
-            with mock.patch.object(sb, 'talk_note', side_effect=RuntimeError), mock.patch.object(sb, 'log'):
+            with mock.patch.object(sb, 'talk_note', side_effect=RuntimeError('private')), mock.patch.object(sb, 'log') as logged:
                 self.assertIsNone(sb.talk_tell(None, SID, 'Hi'))
+                self.assertNotIn('private', str(logged.call_args))
 
     def test_damaged_file_and_bad_input(self):
         self.rpc('on')
@@ -303,6 +359,19 @@ class Server(unittest.TestCase):
     def ask(self, **kw):
         return voice.mode(self, dict({'machine': 'desk', 'sid': SID, 'id': TALK}, **kw), HttpError)
 
+    def test_voice_preparation_needs_no_board_scan(self):
+        app = mock.Mock()
+        app._machine.return_value = 'desk'
+        app.fleet.state = {'desk': {'features': ['answer', 'voice_turn']}}
+        app.fleet.snapshot.side_effect = AssertionError('Unexpected board scan')
+        app._answerable = lambda body, asleep_ok: server_mod.App._answerable(app, body, asleep_ok)
+        app._call.return_value = {'ok': True, 'hidden': True}
+        body = dict(machine='desk', sid=SID, id=TALK, op='next', text='Hello')
+        self.assertEqual(voice.mode(app, body, HttpError)['send'], 'Hello')
+        app.fleet.state['desk']['features'] = []
+        with self.assertRaises(server_mod.HttpError):
+            voice.mode(app, body, HttpError)
+
     def test_desktop_voice_rechecks_sleep_and_never_answers(self):
         app = mock.Mock()
         app.jobs_lock, app.overlay_lock, app.overlay = mock.MagicMock(), mock.MagicMock(), {}
@@ -332,6 +401,27 @@ class Server(unittest.TestCase):
         self.assertEqual((self.calls[-1]['text'], self.calls[-1]['heard'], self.calls[-1]['cut']), ('Hello', 'so', True))
         self.ask(op='off')
         self.assertEqual([c['op'] for c in self.calls], ['on', 'next', 'off'])
+
+    def test_older_helper_cannot_describe_partial_playback(self):
+        with mock.patch.object(self, '_call', return_value=dict(ok=True, hidden=True)) as send:
+            result = self.ask(op='next', text='Wait', cut=True, played_ms=475, heard='Earlier words')
+            self.assertEqual(result, dict(ok=True, send='Wait', hidden=False))
+            send.assert_not_called()
+            self.assertTrue(self.ask(op='next', text='Again', cut=True, heard='Earlier words')['hidden'])
+            send.assert_called_once()
+
+    def test_playback_position_is_optional_and_checked(self):
+        self.features.append('voice_playback')
+        reply = self.ask(op='next', text='Hi', played_ms=475, heard='Earlier words')
+        self.assertFalse(reply['hidden'])
+        self.assertTrue(self.calls[-1]['cut'])
+        self.assertEqual(self.calls[-1]['played_ms'], 475)
+        self.assertEqual(self.calls[-1]['heard'], 'Earlier words')
+        self.ask(op='next', text='Hi')
+        self.assertNotIn('played_ms', self.calls[-1])
+        for bad in (-1, 1.5, True, '10'):
+            with self.assertRaises(HttpError):
+                self.ask(op='next', text='Hi', played_ms=bad)
 
     def test_typed_flag_reaches_helper(self):
         self.once = lambda rid, run, *args: run()
@@ -383,7 +473,9 @@ class Server(unittest.TestCase):
         handler = server_mod.make_handler(app)
         h = object.__new__(handler)
         data = json.dumps({'text': '字' * 350000}, ensure_ascii=False).encode()
-        h.headers = {'Content-Length': str(len(data)), 'Content-Type': 'application/json', 'X-Switchboard': '1'}
+        h.headers = Message()
+        for k, v in {'Content-Length': str(len(data)), 'Content-Type': 'application/json', 'X-Switchboard': '1'}.items():
+            h.headers[k] = v
         h.client_address = None
         h.rfile = io.BytesIO(data)
         h._guarded = lambda run: run()

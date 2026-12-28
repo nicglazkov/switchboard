@@ -1521,12 +1521,13 @@ impl TermTab {
         r.wait_id += 1;
         let g = r.wait_id;
         self.epoch += 1;
+        let epoch = self.epoch;
         self.cut_conn();
         self.phase = Phase::Ticket;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(wait).await;
             let _ = this.update(cx, |t, cx| {
-                if t.reconnect.as_ref().is_some_and(|r| r.wait_id == g) {
+                if t.epoch == epoch && t.reconnect.as_ref().is_some_and(|r| r.wait_id == g) {
                     t.dial_again(cx);
                 }
             });
@@ -1606,6 +1607,10 @@ impl TermTab {
     fn on_hub(&mut self, epoch: u64, batch: Vec<FromHub>, cx: &mut Context<Self>) -> bool {
         if epoch != self.epoch {
             return false;
+        }
+        #[cfg(windows)]
+        if let Some(notice) = self.pty.as_ref().and_then(local::Pty::take_interrupt_notice) {
+            self.pending.push_back(notice);
         }
         for ev in batch {
             match ev {
@@ -2110,20 +2115,24 @@ impl TermTab {
                         if t.epoch != epoch {
                             return;
                         }
-                        match res {
-                            Ok(Some(jid)) => t.phase = Phase::Job(jid),
-                            Ok(None) => return t.connect(cx), // it is up already
-                            Err(e) => {
-                                t.revive_failed();
-                                t.phase = Phase::Failed(e);
-                            }
-                        }
-                        t.changed(cx);
+                        t.start_result(res, cx);
                     });
                 },
                 cx,
             )
         });
+        self.changed(cx);
+    }
+
+    fn start_result(&mut self, res: Result<Option<String>, String>, cx: &mut Context<Self>) {
+        match res {
+            Ok(Some(jid)) => self.phase = Phase::Job(jid),
+            Ok(None) => return self.attach_after_start(cx), // it is up already
+            Err(e) => {
+                self.revive_failed();
+                self.phase = Phase::Failed(e);
+            }
+        }
         self.changed(cx);
     }
 
@@ -2189,13 +2198,7 @@ impl TermTab {
         cx.spawn(async move |this, cx| {
             for c in cmds {
                 for (bytes, pause) in [(c.into_bytes(), 160), (b"\r".to_vec(), 900)] {
-                    let sent = this.update(cx, |t, _| {
-                        let ok = same_link(link, t.epoch, t.live());
-                        if ok {
-                            t.send(bytes);
-                        }
-                        ok
-                    });
+                    let sent = this.update(cx, |t, cx| same_link(link, t.epoch, t.live()) && t.send_keys(bytes, cx));
                     if !matches!(sent, Ok(true)) {
                         return;
                     }
@@ -2255,6 +2258,14 @@ impl TermTab {
         .detach();
     }
 
+    // Keep input typed during a resume, including when the server found the chat awake already.
+    fn attach_after_start(&mut self, cx: &mut Context<Self>) {
+        let (ahead, reviving) = (std::mem::take(&mut self.ahead), self.reviving);
+        self.connect(cx);
+        self.ahead = ahead;
+        self.reviving = reviving;
+    }
+
     fn on_app(&mut self, ev: &AppEvent, cx: &mut Context<Self>) {
         if let (true, AppEvent::OpenLogin { account, ticket, .. }) = (self.login_retry, ev)
             && ticket.machine == self.machine
@@ -2283,11 +2294,7 @@ impl TermTab {
                 if self.label.is_empty() {
                     self.label = self.app.read(cx).snap.label_of(&self.machine).unwrap_or_else(|| self.machine.clone());
                 }
-                // what was typed while a resume ran still waits, for the attach now (connect starts clean)
-                let (ahead, reviving) = (std::mem::take(&mut self.ahead), self.reviving);
-                self.connect(cx);
-                self.ahead = ahead;
-                self.reviving = reviving;
+                self.attach_after_start(cx);
             }
             AppEvent::JobFailed { id: failed, error } if failed == id => {
                 self.revive_failed();
@@ -2528,11 +2535,13 @@ impl TermTab {
         self.send_keys(bytes, cx);
     }
 
-    fn send_keys(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+    fn send_keys(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) -> bool {
         self.last_key.set(AppState::now());
         if !self.same_home(cx) || self.conn.as_ref().is_none_or(|tx| tx.try_send(ToHub::Input(bytes)).is_err()) {
             self.note("Keys weren’t sent", "Check the connection and type them again.", cx);
+            return false;
         }
+        true
     }
 
     fn pasted(&mut self, text: &str, bracketed: bool, cx: &mut Context<Self>) {
@@ -2806,30 +2815,35 @@ impl TermTab {
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
-        let text = clipboard_text(cx).filter(|t| !t.is_empty());
         #[cfg(not(feature = "shots"))]
+        self.paste_from(|cx| cx.read_from_clipboard(), cx);
+        #[cfg(feature = "shots")]
+        self.paste_from(
+            |_| {
+                std::env::var("SB_TEST_CLIPBOARD").ok().map(|s| gpui::ClipboardItem::new_string(s.replace("\\n", "\n")))
+            },
+            cx,
+        );
+    }
+
+    fn paste_from(
+        &mut self,
+        read: impl FnOnce(&mut Context<Self>) -> Option<gpui::ClipboardItem>,
+        cx: &mut Context<Self>,
+    ) {
+        let item = read(cx);
         let files = self.local.is_none()
-            && cx.read_from_clipboard().is_some_and(|c| {
+            && item.as_ref().is_some_and(|c| {
                 let file = |e: &_| matches!(e, gpui::ClipboardEntry::Image(_) | gpui::ClipboardEntry::ExternalPaths(_));
                 c.entries().iter().any(file)
             });
-        #[cfg(feature = "shots")]
-        let files = false;
-        if text.is_none() && !files {
-            return;
-        }
         let wait = self.link_away() || self.settling();
-        let file_wait = files && (wait || self.phase.connecting() || self.sleeping());
-        if self.phase != Phase::Open && !wait && !file_wait {
-            if self.local.is_none() {
-                self.not_pasted_note("The terminal is disconnected. Reconnect, then paste again.", cx);
-            }
-            return;
-        }
+        let file_wait = files && (self.phase.connecting() || self.sleeping());
+        let disconnected = self.phase != Phase::Open && !wait && !file_wait;
         // An image or files on the clipboard are sent to the chat's machine, then their path is pasted.
-        #[cfg(not(feature = "shots"))]
-        if self.local.is_none()
-            && let Some(item) = cx.read_from_clipboard()
+        if files
+            && !disconnected
+            && let Some(item) = &item
         {
             for e in item.entries() {
                 match e {
@@ -2842,6 +2856,14 @@ impl TermTab {
                     _ => {}
                 }
             }
+        }
+        let text = item.and_then(|c| c.text());
+        let text = text.filter(|t| !t.is_empty());
+        if disconnected {
+            if self.local.is_none() && (files || text.is_some()) {
+                self.not_pasted_note("The terminal is disconnected. Reconnect, then paste again.", cx);
+            }
+            return;
         }
         if let Some(text) = text {
             if wait {
@@ -3198,6 +3220,8 @@ impl TermTab {
         div().absolute().right(px(18.)).bottom(px(12.)).child(
             div()
                 .id("term-back")
+                .role(gpui::Role::Button)
+                .aria_label("Back to latest output")
                 .h(px(28.))
                 .px(px(12.))
                 .flex()
@@ -3452,6 +3476,8 @@ impl TermTab {
             row = row.child(
                 div()
                     .id(gpui::SharedString::from(format!("tcont-{name}")))
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("Continue on {label}"))
                     .h(px(18.))
                     .px(px(6.))
                     .flex()
@@ -3478,6 +3504,8 @@ impl TermTab {
         let name = colors::name_of(&colors::chosen(cx));
         div()
             .id("term-colors")
+            .role(gpui::Role::Button)
+            .aria_label("Terminal appearance")
             .flex_none()
             .h(px(24.))
             .px(px(8.))
@@ -3537,6 +3565,9 @@ impl TermTab {
             let peek = id.clone();
             div()
                 .id(gpui::SharedString::from(format!("scheme-{id}")))
+                .role(gpui::Role::RadioButton)
+                .aria_label(name.clone())
+                .aria_selected(on)
                 .h(px(34.))
                 .px(px(6.))
                 .flex()
@@ -3703,6 +3734,8 @@ impl TermTab {
         Some(
             div()
                 .id("term-flags")
+                .role(gpui::Role::Button)
+                .aria_label("Change flags")
                 .flex_none()
                 .h(px(24.))
                 .px(px(8.))
@@ -3726,6 +3759,8 @@ impl TermTab {
         let hover = t.hover;
         div()
             .id("term-attach")
+            .role(gpui::Role::Button)
+            .aria_label("Attach files")
             .flex_none()
             .h(px(24.))
             .px(px(8.))
@@ -3771,6 +3806,8 @@ impl TermTab {
                     d.child(
                         div()
                             .id("term-reconnect-now")
+                            .role(gpui::Role::Button)
+                            .aria_label("Reconnect now")
                             .flex_none()
                             .h(px(22.))
                             .px(px(7.))
@@ -3802,6 +3839,8 @@ impl TermTab {
         Some(
             div()
                 .id("term-size-chip")
+                .role(gpui::Role::Button)
+                .aria_label("Fit terminal to this window")
                 .flex_none()
                 .h(px(24.))
                 .px(px(8.))
@@ -3941,19 +3980,6 @@ fn web(u: &str) -> bool {
 pub(crate) fn ensure_stop(s: &str) -> String {
     let s = s.trim();
     if s.ends_with(['.', '!', '?']) { s.to_string() } else { format!("{s}.") }
-}
-
-/// What a paste sends. `shots` builds (driven tests) take it from SB_TEST_CLIPBOARD, never the real clipboard.
-fn clipboard_text(cx: &App) -> Option<String> {
-    #[cfg(feature = "shots")]
-    {
-        let _ = cx;
-        std::env::var("SB_TEST_CLIPBOARD").ok().map(|s| s.replace("\\n", "\n"))
-    }
-    #[cfg(not(feature = "shots"))]
-    {
-        cx.read_from_clipboard().and_then(|c| c.text())
-    }
 }
 
 impl TermTab {
@@ -4349,6 +4375,8 @@ impl Render for TermTab {
                     d.child(
                         div()
                             .id("term-fresh")
+                            .role(gpui::Role::Button)
+                            .aria_label("Start fresh")
                             .flex_none()
                             .h(px(22.))
                             .px(px(8.))
@@ -4469,6 +4497,8 @@ impl Render for TermTab {
             .child(
                 div()
                     .id("term-grid")
+                    .role(gpui::Role::Group)
+                    .aria_label("Terminal")
                     .group("term-drop")
                     .relative()
                     .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
@@ -5947,6 +5977,53 @@ mod held_paste_tests {
     }
 
     #[gpui::test]
+    fn a_refused_command_never_sends_return_by_itself(cx: &mut TestAppContext) {
+        let (tab, _) = attached(cx);
+        let (tx, rx) = smol::channel::bounded(1);
+        tx.try_send(ToHub::Focus).unwrap();
+        tab.update(cx, |t, cx| {
+            t.conn = Some(tx);
+            t.type_cmds(vec!["/model".into()], cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(rx.try_recv().unwrap(), ToHub::Focus);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert!(rx.try_recv().is_err());
+        assert_eq!(tab.read_with(cx, |t, _| notes(t)), 1);
+    }
+
+    #[gpui::test]
+    fn a_previous_reconnect_timer_cannot_skip_the_next_wait(cx: &mut TestAppContext) {
+        let (tab, _) = attached(cx);
+        tab.update(cx, |t, cx| assert!(t.retry_later(cx)));
+        cx.run_until_parked();
+        let epoch = tab.update(cx, |t, cx| {
+            t.stop_reconnect();
+            assert!(t.retry_later(cx));
+            t.epoch
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(600));
+        cx.run_until_parked();
+        assert_eq!(tab.read_with(cx, |t, _| t.epoch), epoch);
+    }
+
+    #[gpui::test]
+    fn an_already_awake_chat_keeps_what_was_typed_during_resume(cx: &mut TestAppContext) {
+        let (tab, _) = attached(cx);
+        tab.update(cx, |t, cx| {
+            t.sid = Some("a1".into());
+            t.phase = Phase::Job(String::new());
+            t.reviving = true;
+            t.hold(b"first", cx);
+            t.start_result(Ok(None), cx);
+            assert!(t.coming_back());
+            assert_eq!(t.ahead.open(Instant::now()).unwrap(), b"first");
+        });
+    }
+
+    #[gpui::test]
     fn a_closed_writer_reports_unsent_keys(cx: &mut TestAppContext) {
         let (tab, rx) = attached(cx);
         rx.close();
@@ -5970,6 +6047,36 @@ mod held_paste_tests {
             assert!(t.send_paste(vec![b'b']));
         });
         assert_eq!(sent(&rx), format!("{}xb", "a".repeat(PASTE_SLOTS)));
+    }
+
+    #[gpui::test]
+    fn paste_uses_a_single_clipboard_snapshot(cx: &mut TestAppContext) {
+        let (tab, rx) = attached(cx);
+        tab.update(cx, |t, cx| {
+            let snapshot = ClipboardItem::new_string("first".into());
+            t.paste_from(
+                |cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string("changed".into()));
+                    Some(snapshot)
+                },
+                cx,
+            );
+        });
+        assert_eq!(sent(&rx), "first");
+    }
+
+    #[cfg(not(feature = "shots"))]
+    #[gpui::test]
+    fn an_empty_clipboard_does_not_report_a_failed_paste(cx: &mut TestAppContext) {
+        let (tab, rx) = attached(cx);
+        tab.update(cx, |t, cx| {
+            t.phase = Phase::Failed("Offline".into());
+            paste(t, "", cx);
+            assert_eq!(notes(t), 0);
+            paste(t, "text", cx);
+            assert_eq!(notes(t), 1);
+        });
+        assert!(sent(&rx).is_empty());
     }
 
     #[gpui::test]

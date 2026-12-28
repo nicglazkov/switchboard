@@ -170,6 +170,80 @@ class NodesTest(unittest.TestCase):
         self.assertNotIn('agy_answers', m)
         self.assertEqual(m.get('paired'), 1700009999)
 
+    def test_partial_list_cannot_unlink_a_computer(self):
+        self.hub.nodes = [{'name': 'lab'}]
+        nodes.sync(self.fleet, hub=self.hub.url)
+        for rows in ([None], [{'name': 'Not A Name!'}]):
+            self.hub.nodes = rows
+            nodes.sync(self.fleet, hub=self.hub.url)
+            self.assertNotIn('lab', self.fleet.unlinked)
+        with mock.patch.object(nodes, 'hub_call', return_value={'ok': False, 'nodes': []}):
+            self.assertIsNone(nodes.sync(self.fleet))
+        self.assertNotIn('lab', self.fleet.unlinked)
+
+    def test_late_hub_list_cannot_undo_a_new_pairing(self):
+        def old_list(*args, **kwargs):
+            with mock.patch.object(nodes, 'hub_call', return_value={'nodes': [{'name': 'lab'}]}):
+                nodes.sync(self.fleet)
+            self.fleet.set_roam('lab', True)
+            return {'nodes': []}
+
+        with mock.patch.object(nodes, 'hub_call', side_effect=old_list):
+            nodes.sync(self.fleet)
+        self.assertNotIn('lab', self.fleet.unlinked)
+        self.assertTrue(self.fleet.machines['lab']['roam'])
+
+    def test_incomplete_roster_does_not_refresh_a_missing_link(self):
+        nodes.sync(self.fleet, hub=self.hub.url, poll_new=False)
+        self.assertTrue(self.fleet._linked('lab'))
+        self.fleet.links_at -= fleet.LINK_FRESH + 1
+        for rows in ([None], [{'name': 'lab'}]):
+            with mock.patch.object(nodes, 'hub_call', return_value={'nodes': rows}):
+                nodes.sync(self.fleet)
+            self.assertFalse(self.fleet._linked('lab'))
+        self.assertNotIn('lab', self.fleet.unlinked)
+
+    def test_first_poll_cannot_restore_a_dropped_link(self):
+        self.hub.nodes[0]['since'] = 7
+        self.check_dropped_link()
+
+    def test_link_without_a_timestamp_also_retires_a_late_poll(self):
+        self.hub.nodes[0].pop('since', None)
+        self.check_dropped_link()
+
+    def check_dropped_link(self):
+        nodes.sync(self.fleet, hub=self.hub.url, poll_new=False)
+
+        def late(*args):
+            self.hub.nodes[0]['online'] = False
+            nodes.sync(self.fleet, hub=self.hub.url)
+            return {'ok': True, 'sessions': []}
+
+        self.fleet.transport = late
+        self.fleet.poll_one('lab')
+        self.assertIs(self.fleet.state['lab']['online'], False)
+        self.assertNotIn('lab', self.fleet.node_links)
+        self.assertIn('lab', self.fleet.node_offline)
+        with mock.patch.object(nodes, 'hub_call', side_effect=OSError('hub unavailable')):
+            self.assertIsNone(nodes.sync(self.fleet))
+        self.assertNotIn('lab', self.fleet.node_offline)
+
+    def test_regular_poll_asks_new_links_only_once(self):
+        self.hub.nodes[0]['since'] = 7
+        self.assertTrue(nodes.sync(self.fleet, hub=self.hub.url, poll_new=False))
+        self.assertEqual(self.fleet.node_links.get('lab'), 7)
+        nodes.sync(self.fleet, hub=self.hub.url)
+        self.fleet.poll()
+        self.assertTrue(self.fleet.state['lab']['online'])
+        self.assertEqual(sum('rpc/lab' in path for _, path, _ in self.hub.seen), 1)
+
+    def test_only_explicit_busy_refusals_are_retried(self):
+        with mock.patch.object(nodes, 'hub_call', side_effect=[{'ok': True, 'node_busy': True}, {}]) as call:
+            self.assertTrue(nodes.transport('node:lab', {'verb': 'start'}, 40, sleep=lambda _: None)['ok'])
+            call.assert_called_once()
+            with self.assertRaises(fleet.MaybeDelivered):
+                nodes.transport('node:lab', {'verb': 'start'}, 40)
+
     def test_one_odd_machine_or_answer_never_stops_the_sync(self):
         self.hub.nodes = [{'name': 'Not A Name!', 'label': 7, 'os': None}, None, {'name': 5}, {'name': 'lab', 'label': ['x'], 'os': 'linux'}]
         self.assertTrue(nodes.sync(self.fleet, hub=self.hub.url))
@@ -190,9 +264,12 @@ class NodesTest(unittest.TestCase):
                 self._send(*said['now'])
         hub.httpd.RequestHandlerClass = Odd
         ask = lambda: nodes.transport('node:lab', {'verb': 'start'}, 5, hub=hub.url)
-        for code, msg, maybe in ((504, 'Lab box did not answer in 40 s.', True),
+        for code, msg, maybe in ((504, "Lab isn't linked to the hub right now. Connection dropped.", True),
+                                 (504, 'Lab box did not answer in 40 s.', True),
                                  (503, 'The link to Lab box dropped before it answered.', True),
                                  (503, "Lab box isn't linked to the hub right now.", False),
+                                 (503, "Can't tell which computers are linked to the hub right now. Nothing was sent.", False),
+                                 (503, "Your home computer can't read its list of linked computers right now.", False),
                                  (404, 'No linked computer is named lab.', False)):
             said['now'] = (code, {'ok': False, 'error': msg})
             with self.assertRaises(OSError) as e:
@@ -209,7 +286,7 @@ class NodesTest(unittest.TestCase):
 
     def test_an_answer_cut_off_part_way_is_an_oserror_like_any_other(self):
         import http.client, socket
-        for boom in (http.client.IncompleteRead(b'{"ok"'), http.client.BadStatusLine(''), socket.timeout('timed out')):
+        for boom in (http.client.IncompleteRead(b'{"ok"'), http.client.BadStatusLine(''), socket.timeout('timed out'), RecursionError()):
             def cut(req, timeout=None, boom=boom):
                 raise boom
             with mock.patch.object(nodes, 'direct_open', cut):
@@ -218,7 +295,7 @@ class NodesTest(unittest.TestCase):
                 self.assertIsNone(nodes.sync(fleet.Fleet([], lambda *a: {'ok': True}), hub=self.hub.url), 'the poller goes on')
                 with self.assertRaises(OSError) as e:
                     nodes.control_call('GET', '/status', control='http://127.0.0.1:9')
-                self.assertIn('did not answer', str(e.exception))
+                self.assertIn('could not be read' if isinstance(boom, RecursionError) else 'did not answer', str(e.exception))
 
     def busy(self, times):
         """The machine turns this many requests away; returns what was sent and the waits in between."""

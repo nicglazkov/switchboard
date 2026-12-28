@@ -24,6 +24,10 @@ pub fn first_line<'a>(title: Option<&'a str>, or: &'a str) -> &'a str {
     title.and_then(|t| t.lines().map(str::trim).find(|l| !l.is_empty())).unwrap_or(or)
 }
 
+fn matches_query(shown: &str, input: &str) -> bool {
+    shown == input.trim()
+}
+
 pub enum LinkEvent {
     Close,
 }
@@ -106,6 +110,7 @@ impl LinkSheet {
     /// Asks the server for older chats: at once when `now`, else 250 ms after the last key.
     fn search(&mut self, now: bool, cx: &mut Context<Self>) {
         let q = self.q.read(cx).value().trim().to_string();
+        cx.notify();
         if !now && self.rows.is_some() && q == self.shown {
             // Back to what the list already shows: a search still waiting for the keys in between is dropped.
             self.seq += 1;
@@ -133,7 +138,10 @@ impl LinkSheet {
                         me.rows = Some(rows);
                         me.failed = None;
                     }
-                    Err(e) => me.failed = Some(e.to_string()),
+                    Err(e) => {
+                        me.rows = None;
+                        me.failed = Some(e.to_string());
+                    }
                 }
                 me.shown = q;
                 me.idx = 0;
@@ -161,7 +169,7 @@ impl LinkSheet {
 
     fn pick(&mut self, i: usize, cx: &mut Context<Self>) {
         // While the list shows only an error, the rows of the search before are not there to be picked.
-        if self.sending.is_some() || self.failed.is_some() {
+        if self.sending.is_some() || self.failed.is_some() || !matches_query(&self.shown, &self.q.read(cx).value()) {
             return;
         }
         let Some(c) = self.rows.as_ref().and_then(|r| r.get(i)).cloned() else { return };
@@ -211,7 +219,7 @@ impl LinkSheet {
         let sub = [
             Some(label),
             c.folder.clone().filter(|f| !f.is_empty()),
-            c.ended.filter(|v| *v > 0.0).map(|v| format!("last used {}", fmt::md(v))),
+            c.ended.filter(|v| *v > 0.0).map(|v| format!("last used {}", fmt::date_year(v))),
             c.ctx.filter(|v| *v > 0.0).map(|v| fmt::k(v as u64)),
         ]
         .into_iter()
@@ -227,6 +235,9 @@ impl LinkSheet {
         };
         div()
             .id(("link-row", i))
+            .role(gpui::Role::ListBoxOption)
+            .aria_label(format!("{topic}, {sub}"))
+            .aria_selected(on)
             .relative()
             .px(px(12.))
             .py(px(8.))
@@ -325,7 +336,9 @@ impl Render for LinkSheet {
             .track_scroll(&self.scroll)
             .p(px(6.));
         let note = |text: String| div().px(px(12.)).py(px(18.)).text_size(px(13.)).text_color(t.faint).child(text);
-        match (&self.rows, &self.failed) {
+        let current = matches_query(&self.shown, &self.q.read(cx).value());
+        let (rows, failed) = if current { (self.rows.as_ref(), self.failed.as_ref()) } else { (None, None) };
+        match (rows, failed) {
             (_, Some(e)) => {
                 list = list.child(note(format!("Couldn't load the chats. {e} Check the connection and try again.")))
             }
@@ -343,7 +356,7 @@ impl Render for LinkSheet {
                 }
             }
         }
-        let n = self.rows.as_ref().map(|r| r.len()).unwrap_or(0);
+        let n = rows.map_or(0, Vec::len);
         let cap = |k: &str| ui::kbd(&t, k);
         let foot = |keys: Vec<&str>, text: &str| {
             div().flex().items_center().gap(px(4.)).children(keys.into_iter().map(cap)).child(text.to_string())
@@ -462,6 +475,13 @@ fn count_words(n: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn typing_invalidates_the_previous_link_target_immediately() {
+        assert!(!super::matches_query("", "next"));
+        assert!(!super::matches_query("old", "older"));
+        assert!(super::matches_query("old", " old "));
+    }
+
     #[test]
     fn a_full_list_says_there_are_more() {
         use super::count_words;

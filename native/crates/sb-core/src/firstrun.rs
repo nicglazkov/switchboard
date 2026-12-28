@@ -105,7 +105,10 @@ impl Search {
         // The server on this computer may have answered on its own port first: the network's name for it replaces
         // that row.
         if here {
-            self.found.retain(|f| !(f.here && f.name == HERE));
+            if self.found.iter().any(|f| f.here && f.name != HERE) {
+                return false;
+            }
+            self.found.retain(|f| !f.here);
         }
         self.found.push(Found { name, url: url.trim_end_matches('/').to_string(), here });
         true
@@ -121,10 +124,17 @@ impl Search {
         let keys: Vec<String> = addresses.iter().map(|a| key(a)).chain([key(url)]).collect();
         self.local = Some((url.to_string(), addresses.to_vec()));
         let mut marked = false;
-        for f in self.found.iter_mut().filter(|f| keys.contains(&key(&f.url))) {
+        self.found.retain_mut(|f| {
+            if !keys.contains(&key(&f.url)) {
+                return true;
+            }
+            if marked {
+                return false;
+            }
             f.here = true;
             marked = true;
-        }
+            true
+        });
         if !marked {
             self.found.push(Found { name: HERE.into(), url: url.trim_end_matches('/').to_string(), here: true });
         }
@@ -296,6 +306,26 @@ mod tests {
         assert!(matches!(s.show(), Show::Pick(_)));
         assert_eq!(s.others().len(), 1);
         assert_eq!(s.here().map(|f| f.name), Some("studio1".into()));
+    }
+
+    #[test]
+    fn local_aliases_count_once_in_either_reply_order() {
+        let urls = ["http://studio.local:8130".to_string(), "http://192.0.2.10:8130".to_string()];
+        for local_first in [true, false] {
+            let mut s = Search::default();
+            let run = s.start();
+            if local_first {
+                s.local(run, "http://127.0.0.1:8130", &urls);
+            }
+            for url in &urls {
+                s.add(run, "studio", url);
+            }
+            if !local_first {
+                s.local(run, "http://127.0.0.1:8130", &urls);
+            }
+            s.finish(run, None);
+            assert!(s.take_single().is_some_and(|f| f.here && f.name == "studio"));
+        }
     }
 
     #[test]

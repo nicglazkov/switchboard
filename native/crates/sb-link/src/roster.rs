@@ -379,6 +379,7 @@ const BEFORE_MAX: usize = 8;
 
 #[derive(Default)]
 struct Held {
+    unsaved: bool,
     roster: Option<Arc<Roster>>,
     before: Vec<(Arc<Roster>, Option<Claim>)>,
     note: Option<String>,
@@ -471,7 +472,8 @@ impl RosterCache {
     }
 
     /// Takes `envelope` if it is a roster this device's home signed and it is newer than the one held.
-    /// Ok(true): it was taken, and is on disk. Ok(false): the one held is as new or newer, and stays.
+    /// Ok(true): it was taken. A failed save is reported by `trouble` and retried on the next offer.
+    /// Ok(false): the one held is as new or newer, and stays.
     /// Err: it is not a roster from home; the one held stays.
     ///
     /// A list with another claim (the home computer moved, or was brought back from a backup) takes the place of
@@ -516,6 +518,12 @@ impl RosterCache {
         held.roster.iter().chain(held.before.iter().map(|(b, _)| b)).cloned().collect()
     }
 
+    fn save(&self, held: &mut Held) -> std::io::Result<()> {
+        let result = self.store.put_json(&file(held.roster.as_deref(), &held.before), true);
+        held.unsaved = result.is_err();
+        result
+    }
+
     /// The home computer with this claim has looked at one of `unshown`. The list is kept for the next one, also when
     /// this one used it: the same backup may be restored once more, and that home doesn't count what this one signs.
     pub fn shown(&self, list: Stamp, home: Claim) {
@@ -524,18 +532,21 @@ impl RosterCache {
             b.1 = Some(home);
         }
         // (when this can't be saved, it is shown once more after a restart)
-        let _ = self.store.put_json(&file(held.roster.as_deref(), &held.before), true);
+        let _ = self.save(&mut held);
     }
 
     /// Keeps a list that is dated ahead of the clock here, when it is newer than the one in use.
     fn keep_ahead(&self, list: Roster) {
         let mut held = self.held();
-        if held.roster.as_ref().is_some_and(|have| list.stamp() <= have.stamp())
-            || !put_before(&mut held.before, Arc::new(list))
-        {
+        let newer = held.roster.as_ref().is_none_or(|have| list.stamp() > have.stamp());
+        let changed = newer && put_before(&mut held.before, Arc::new(list));
+        if !changed {
+            if held.unsaved {
+                let _ = self.save(&mut held);
+            }
             return;
         }
-        if let Err(e) = self.store.put_json(&file(held.roster.as_deref(), &held.before), true) {
+        if let Err(e) = self.save(&mut held) {
             held.note = Some(format!(
                 "{} could not be saved ({e}). A list of devices dated ahead of the clock here is kept until this \
                  program stops.",
@@ -554,6 +565,9 @@ impl RosterCache {
         };
         let mut held = self.held();
         if held.roster.as_ref().is_some_and(|have| next.stamp() <= have.stamp()) {
+            if held.unsaved {
+                let _ = self.save(&mut held);
+            }
             return Ok(false);
         }
         // Kept in memory even when the disk refuses it: a newer list must not be ignored because a file would
@@ -567,13 +581,13 @@ impl RosterCache {
         }
         // (one of this home's own that was dated ahead has done its work once a list as new is in use)
         held.before.retain(|(b, _)| b.stamp().claim() != next.stamp().claim() || b.stamp() > next.stamp());
-        if let Err(e) = self.store.put_json(&file(Some(&next), &held.before), true) {
+        held.roster = Some(Arc::new(next));
+        if let Err(e) = self.save(&mut held) {
             held.note = Some(format!(
                 "{} could not be saved ({e}). The newer list of devices is in use until this program stops.",
                 self.store.path().display()
             ));
         }
-        held.roster = Some(Arc::new(next));
         Ok(true)
     }
 }
@@ -1172,6 +1186,40 @@ mod tests {
         assert_eq!(cache.offer(&signed(&other, 9, 9, T0, std::slice::from_ref(&b)), T0), Err(RosterError::Signature));
         assert_eq!(cache.stamp(), Some(stamp(2, 1, T0 + 5)));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn retrying_the_same_future_list_does_not_repeat_the_warning() {
+        let home = DeviceKey::generate();
+        let d = scratch("roster-ahead-retry");
+        let path = d.join("roster.json");
+        let cache = RosterCache::load(&path, home.id());
+        let list = signed(&home, 1, 2, T0 + 86_400, &[]);
+        fs::create_dir(&path).unwrap();
+        assert_eq!(cache.offer(&list, T0), Err(RosterError::Ahead));
+        assert!(cache.trouble().is_some());
+        assert_eq!(cache.offer(&list, T0), Err(RosterError::Ahead));
+        assert!(cache.trouble().is_none());
+        fs::remove_dir(&path).unwrap();
+        assert_eq!(cache.offer(&list, T0), Err(RosterError::Ahead));
+        assert_eq!(RosterCache::load(&path, home.id()).ahead().len(), 1);
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_repeated_offer_retries_a_failed_save() {
+        let home = DeviceKey::generate();
+        let d = scratch("roster-retry");
+        let path = d.join("roster.json");
+        let cache = RosterCache::load(&path, home.id());
+        let list = signed(&home, 1, 2, T0, &[]);
+        fs::create_dir(&path).unwrap();
+        assert_eq!(cache.offer(&list, T0), Ok(true));
+        assert!(cache.trouble().is_some());
+        fs::remove_dir(&path).unwrap();
+        assert_eq!(cache.offer(&list, T0), Ok(false));
+        assert_eq!(RosterCache::load(&path, home.id()).stamp(), Some(stamp(1, 2, T0)));
+        let _ = fs::remove_dir_all(d);
     }
 
     #[test]

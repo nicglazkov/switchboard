@@ -264,9 +264,12 @@ class NothingRunsTest(ChangesBase):
                                  (no_must + ['diff', '--no-ext-diff'], plain, ['diff.evil.textconv'])):
             ran.unlink(missing_ok=True)
             r = subprocess.run(['git', *args], cwd=str(self.top), stdin=subprocess.DEVNULL, capture_output=True, timeout=30, env=dict(env, GIT_TRACE='1'))
-            said = ran.read_text() if ran.exists() else ''
-            for name in names:
-                self.assertRegex(said, rf'(?m)evil\.sh {re.escape(name)}( |$)', r.stderr.decode('utf-8', 'replace'))
+            from tests.helpers import check_shell_denial
+            with self.subTest(control=names):
+                check_shell_denial(r, 'the Git shell')
+                said = ran.read_text() if ran.exists() else ''
+                for name in names:
+                    self.assertRegex(said, rf'(?m)evil\.sh {re.escape(name)}( |$)', r.stderr.decode('utf-8', 'replace'))
 
     # Every setting of a project that git gets. None of them can start a program: they say how files are written, and
     # where the branches go (url.*.insteadOf changes only what an address reads as, and no address is ever opened).
@@ -307,11 +310,11 @@ class NothingRunsTest(ChangesBase):
                 f.write(f'[{sec}' + (f' "{name}"' if name else '') + f']\n\t{key} = evil\n')
         seen, real = [], self.sb._Git._index
 
-        def index(g):
+        def index(g, *rest):
             raw = subprocess.run(['git', 'config', '--file', str(g.own / 'config'), '--no-includes', '--name-only', '--list'], env=CLEAN,
                                  capture_output=True, text=True, check=True).stdout
             seen.append((set(raw.split('\n')) - {''}, {k for k in g.env if k.upper().startswith('GIT_')}, g.env.get('GIT_ALLOW_PROTOCOL')))
-            return real(g)
+            return real(g, *rest)
         evil = dict.fromkeys(('GIT_EXTERNAL_DIFF', 'GIT_SSH_COMMAND', 'GIT_SSH', 'GIT_PAGER', 'GIT_EDITOR', 'GIT_SEQUENCE_EDITOR', 'GIT_ASKPASS',
                               'GIT_PROXY_COMMAND', 'GIT_EXEC_PATH', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_PARAMETERS'), 'evil')
         with mock.patch.object(self.sb._Git, '_index', index), mock.patch.dict(os.environ, evil):

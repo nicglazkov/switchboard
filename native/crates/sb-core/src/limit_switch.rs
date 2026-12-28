@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::accounts::{self, Agent, DEFAULT_ID};
-use crate::api::{lenient_f64, lenient_opt, lenient_vec};
+use crate::api::{lenient_f64, lenient_opt};
 use crate::fmt;
 use crate::handover::{self, FEATURE};
 use crate::model::{Session, Snapshot};
@@ -64,8 +64,22 @@ pub struct Options {
     pub can_switch: bool,
     #[serde(default)]
     pub at_limit: bool,
-    #[serde(default, deserialize_with = "lenient_vec")]
+    #[serde(deserialize_with = "candidate_rows")]
     pub candidates: Vec<Candidate>,
+}
+
+fn candidate_rows<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Candidate>, D::Error> {
+    let items = Vec::<serde_json::Value>::deserialize(d)?;
+    let empty = items.is_empty();
+    let rows: Vec<_> = items
+        .into_iter()
+        .filter_map(|item| serde_json::from_value::<Candidate>(item).ok())
+        .filter(|c| !c.id.trim().is_empty() && !c.agent.trim().is_empty())
+        .collect();
+    if !empty && rows.is_empty() {
+        return Err(serde::de::Error::custom("Could not read the account list."));
+    }
+    Ok(rows)
 }
 
 /// POST /api/limit-switch {op: "confirm", confirmed: true, ...}
@@ -211,14 +225,14 @@ pub fn limits_line(c: &Candidate, now: f64) -> String {
         };
     }
     let mut parts = Vec::new();
-    if let Some(p) = c.five_pct {
+    if let Some(p) = c.five_pct.filter(|_| c.five_reset.is_none_or(|r| r > now)) {
         let mut s = format!("5h {}%", used(p));
         if let Some(r) = c.five_reset.filter(|r| *r > now) {
             s.push_str(&format!(" (resets in {})", fmt::until(r - now)));
         }
         parts.push(s);
     }
-    if let Some(p) = c.week_pct {
+    if let Some(p) = c.week_pct.filter(|_| c.week_reset.is_none_or(|r| r > now)) {
         let mut s = format!("Week {}%", used(p));
         if let Some(r) = c.week_reset.filter(|r| *r > now) {
             s.push_str(&format!(" (resets {})", fmt::when_exact(r, now)));
@@ -241,6 +255,18 @@ pub fn cost_line(preview: &handover::Preview, c: &Candidate) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_explicit_empty_list_confirms_no_accounts() {
+        let parse = serde_json::from_str::<Options>;
+        assert!(parse("{}").is_err());
+        assert!(parse(r#"{"candidates":null}"#).is_err());
+        assert!(parse(r#"{"candidates":[null,{}]}"#).is_err());
+        assert!(parse(r#"{"candidates":[]}"#).unwrap().candidates.is_empty());
+        let mixed = parse(r#"{"candidates":[false,{"agent":"codex","id":"work"}]}"#).unwrap();
+        assert_eq!(mixed.candidates.len(), 1);
+        assert_eq!(mixed.candidates[0].id, "work");
+    }
 
     fn snap_with_accounts(now: f64) -> Snapshot {
         let raw = serde_json::json!({
@@ -300,6 +326,15 @@ mod tests {
         let backup = cands.iter().find(|c| c.id == "backup").unwrap();
         assert!(!backup.available);
         assert!(backup.at_limit);
+    }
+
+    #[test]
+    fn expired_windows_drop_out_of_the_switch_preview() {
+        let mut c =
+            Candidate { five_pct: Some(100.0), five_reset: Some(50.0), week_pct: Some(40.0), ..Default::default() };
+        assert_eq!(limits_line(&c, 50.0), "Week 40%");
+        c.week_reset = Some(51.0);
+        assert_eq!(limits_line(&c, 52.0), "Limits not reported yet");
     }
 
     #[test]

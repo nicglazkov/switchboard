@@ -13,6 +13,12 @@ use crate::view::{BoardView, Ctx};
 const W: f32 = 304.;
 const ROW: f32 = 28.;
 
+fn vertical_bounds(pointer: f32, height: f32, menu: f32) -> (f32, f32) {
+    let available = (height - 16.).max(0.);
+    let top = pointer.min(height - menu - 8.).max(8.);
+    (top, (height - top - 8.).clamp(0., available))
+}
+
 fn keycap(k: &str) -> Option<&'static str> {
     match k {
         "Enter" => Some("↵"),
@@ -134,13 +140,15 @@ impl BoardView {
             + 9.
             + if costs { 48. } else { 0. };
         let x = f32::from(at.x).min(w - W - 8.).max(8.);
-        let y = f32::from(at.y).min(h - menu_h - 8.).max(8.);
+        let (y, max_height) = vertical_bounds(f32::from(at.y), h, menu_h);
 
         let mut menu = div()
             .id("ctx-menu")
             .absolute()
             .left(px(x))
             .top(px(y))
+            .max_h(px(max_height))
+            .overflow_y_scroll()
             .w(px(W))
             .p(px(6.))
             .rounded(px(ui::R_POP))
@@ -164,6 +172,9 @@ impl BoardView {
             .child(
                 div()
                     .id("ctx-flags")
+                    .flex_none()
+                    .role(gpui::Role::Button)
+                    .aria_label("Flags")
                     .h(px(ROW))
                     .px(px(8.))
                     .flex()
@@ -200,6 +211,9 @@ impl BoardView {
             menu = menu.child(
                 div()
                     .id(SharedString::from(format!("ctx-{i}")))
+                    .flex_none()
+                    .role(gpui::Role::Button)
+                    .aria_label(title.to_string())
                     .h(px(ROW))
                     .px(px(8.))
                     .flex()
@@ -244,4 +258,11 @@ impl BoardView {
         }
         scrim.child(menu)
     }
+}
+
+#[test]
+fn a_long_chat_menu_scrolls_inside_the_window() {
+    assert_eq!(vertical_bounds(300., 480., 900.), (8., 464.));
+    assert_eq!(vertical_bounds(430., 480., 200.), (272., 200.));
+    assert_eq!(vertical_bounds(40., 480., 200.), (40., 432.));
 }

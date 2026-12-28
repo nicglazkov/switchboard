@@ -496,6 +496,10 @@ async fn session(hub: Arc<Hub>, mut ws: WebSocket, origin: Option<String>, q: Te
             .await;
         }
         (None, None, Ok(f)) => match f.machines.iter().find(|m| m.name == claims.m) {
+            Some(m) if m.target.starts_with("node:") => {
+                let msg = format!("{} isn't linked to the hub right now.", m.label());
+                return refuse(&mut ws, proto::CLOSE_INTERNAL, &msg).await;
+            }
             Some(m) => Route::Ssh(m.clone()),
             None => {
                 return refuse(

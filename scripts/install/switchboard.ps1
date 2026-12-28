@@ -93,9 +93,13 @@ $HubExe = Join-Path $Base 'switchboard-hub.exe'
 # (-NoTasks): one that switchboard-node installed runs from its own logon task and reads the mode by itself.
 $NodeExe = Join-Path $Base 'switchboard-node.exe'
 $KeysPy = Join-Path $App 'server\keys.py'
+function Old-Downloads([string]$line) {
+    return $IsRealBase -and $line -like '*http.server 8131*' -and
+        $line -match ('(?:^|\s)-m\s+http\.server\s+8131\s+--directory\s+"?' + [regex]::Escape($Dl) + '"?(?=\s|$)')
+}
 function Procs {
     Get-CimInstance Win32_Process -Filter "Name = 'python.exe' OR Name = 'pythonw.exe'" |
-        Where-Object { $_.CommandLine -and ($_.CommandLine -like "*$App\server\server.py*" -or $_.CommandLine -like "*$App\server\downloads.py*" -or ($IsRealBase -and $_.CommandLine -like '*http.server 8131*')) }
+        Where-Object { $_.CommandLine -and ($_.CommandLine -like "*$App\server\server.py*" -or $_.CommandLine -like "*$App\server\downloads.py*" -or (Old-Downloads $_.CommandLine)) }
     $exes = @($HubExe); if ($ByHand) { $exes += $NodeExe }
     Get-CimInstance Win32_Process -Filter "Name = 'switchboard-hub.exe' OR Name = 'switchboard-node.exe'" |
         Where-Object { $_.ExecutablePath -and ($exes -contains $_.ExecutablePath) }
@@ -108,7 +112,7 @@ function Up([string]$url) {
 function Part-Running([string]$task, $procs) {
     switch ($task) {
         'SwitchboardServer'    { return @($procs | Where-Object { $_.CommandLine -like "*$App\server\server.py*" }).Count -gt 0 }
-        'SwitchboardDownloads' { return @($procs | Where-Object { $_.CommandLine -like "*$App\server\downloads.py*" -or ($IsRealBase -and $_.CommandLine -like '*http.server 8131*') }).Count -gt 0 }
+        'SwitchboardDownloads' { return @($procs | Where-Object { $_.CommandLine -like "*$App\server\downloads.py*" -or (Old-Downloads $_.CommandLine) }).Count -gt 0 }
         'SwitchboardHub'       { return @($procs | Where-Object { $_.ExecutablePath -eq $HubExe }).Count -gt 0 }
         'SwitchboardNode'      { return @($procs | Where-Object { $_.ExecutablePath -eq $NodeExe }).Count -gt 0 }
         default { return $false }
@@ -535,6 +539,37 @@ function Uninstall {
 
 switch ($Verb) {
     'start' { Start-Parts; Start-Sleep 3; Status }
+    'stop-setup' {
+        if (-not $IsRealBase) { exit 1 }
+        foreach ($t in $Tasks) {
+            if (-not (Test-Path (Join-Path $Base "$t.vbs"))) { continue }
+            $action = Task-Runs $t
+            if ($action) {
+                if ($action -ne ('wscript.exe"' + (Join-Path $Base "$t.vbs") + '"')) { exit 1 }
+                Run-Out 'schtasks' @('/Delete', '/TN', $t, '/F') | Out-Null
+            }
+            if (Task-Left $t $true) { exit 1 }
+        }
+        function Setup-Processes {
+            $server = [regex]::Escape("$App\server\server.py")
+            $downloads = [regex]::Escape("$App\server\downloads.py")
+            Get-CimInstance Win32_Process -Filter "Name = 'python.exe' OR Name = 'pythonw.exe' OR Name = 'switchboard-hub.exe'" |
+                Where-Object {
+                    $line = ([string]$_.CommandLine).Trim()
+                    if ($_.ExecutablePath -eq $HubExe -or
+                        $line -match ('^(?:"[^"]+"|\S+)\s+-u\s+"?' + $server + '"?$') -or
+                        $line -match ('^(?:"[^"]+"|\S+)\s+"?' + $downloads + '"?\s+--port\s+\d+\s+--directory\s+"?' + [regex]::Escape($Dl) + '"?$')) { $true }
+                    elseif ($line -match $server -or $line -match $downloads) { throw "Could not identify the server process." }
+                }
+        }
+        $parts = @(Setup-Processes)
+        $children = @(Announcer | Where-Object {
+            $d = $_
+            @($parts | Where-Object { $d.ParentProcessId -eq $_.ProcessId -and $_.CreationDate -and $d.CreationDate -gt $_.CreationDate }).Count
+        })
+        $parts + $children | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+        if (@(Setup-Processes).Count) { exit 1 }
+    }
     'stop' { Stop-Parts; Write-Host 'Stopped.' }
     'restart' { Stop-Parts; Start-Sleep 1; Start-Parts; Start-Sleep 3; Status }
     'status' { Status }

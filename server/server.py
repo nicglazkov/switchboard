@@ -248,7 +248,7 @@ def appearance(d, base=None):
     theme = d.get('theme') if d.get('theme') in THEMES else base.get('theme') if base.get('theme') in THEMES else 'system'
     return {'theme': theme, 'term': {
         # Claude Code paints for a dark terminal, so the default is a dark scheme, not "match the app"
-        'scheme': pick('scheme', lambda v: v == 'match' or v in SCHEME_IDS, 'converge-dark'),
+        'scheme': pick('scheme', lambda v: isinstance(v, str) and (v == 'match' or v in SCHEME_IDS), 'converge-dark'),
         'size': pick('size', size_ok, None), 'size_phone': pick('size_phone', size_ok, None),
         'cursor': pick('cursor', lambda v: v in TERM_CURSORS, 'block'), 'blink': pick('blink', lambda v: isinstance(v, bool), True)}}
 
@@ -658,12 +658,12 @@ class App:
                 d.pop(old, None)
             self._save_json(file, d, force=True)  # a phone asking is the list starting again
 
-    def token_gone(self, file, tok):
+    def token_gone(self, file, tok, expected=None):
         """Apple says this token is no longer in use. Taken out of the file as it is now, not as it was when the
         push went out: a phone that registered in the meantime stays."""
         with self.devices_lock:
             d = self.devices() if file == 'devices.json' else self.widget_tokens()
-            if tok in d:
+            if tok in d and (expected is None or d[tok] == expected):
                 d.pop(tok)
                 self._save_json(file, d)
 
@@ -684,8 +684,8 @@ class App:
             url = re.sub(r'^/s/[^/]+/', '/s/-/', url)  # Apple can read it, and it names the computer
         try:
             self.pusher(title, body, url, kind, group)
-        except Exception:
-            log(f'push {kind} failed: ' + traceback.format_exc())
+        except Exception as e:
+            log(f'push {kind} failed: {type(e).__name__}')
 
     @staticmethod
     def _is_chat_message(j):
@@ -1354,7 +1354,7 @@ class App:
             err = HttpError(502, str(e))
             err.maybe_delivered = e.maybe_delivered  # no answer, but the machine may have acted on it (_reach)
             raise err
-        if not isinstance(r, dict):
+        if not isinstance(r, dict) or not isinstance(r.get('ok'), bool):
             err = HttpError(502, f"{self._label(name)}'s answer could not be read.")
             err.maybe_delivered = True
             raise err
@@ -1495,7 +1495,7 @@ class App:
                     self._deliver_name(m, k, n)
                 s['chrome_machine'] = chrome.get(k)
         if known:
-            self.forget_names(known)
+            self.forget_names(known, names)
         self._apply_overlay(snap)
         raw_prefs = self._prefs_raw()
         prefs = self.prefs(raw_prefs)
@@ -1855,9 +1855,11 @@ class App:
             raise HttpError(400, 'bad session id')
         if 'answer' not in ((self.fleet.state.get(name) or {}).get('features') or []):
             raise HttpError(409, f'Update Switchboard on {self._label(name)} to answer its chats from here.')
+        if asleep_ok:
+            return name, sid
         m = next((m for m in self.fleet.snapshot()['machines'] if m['name'] == name), None)
         chat = next((s for s in (m or {}).get('sessions') or [] if s.get('sid') == sid), None)
-        if not asleep_ok and chat:
+        if chat:
             agent = chat.get('agent') or 'claude'
             if not fleet_mod.allows_control(self.fleet.state.get(name) or {}, agent, control):
                 if agent == 'codex':
@@ -1877,6 +1879,7 @@ class App:
         everything else itself, and its waiting process checks it again; nothing about the request is kept here. A question
         that the server asked for a chat (subchats.py) is answered here and never reaches the chat."""
         if self.feat.subs.asked(body.get('id')):
+            self._by_person('chat' if self._non_person_sender(body, origin, ua) else origin)
             return self.feat.subs.answer(body)
         name, sid = self._answerable(body)
         if not isinstance(body.get('id'), str) or not body['id'] or not isinstance(body.get('choice'), str):
@@ -2043,7 +2046,8 @@ class App:
                 if x.get('id') == mid:
                     if chat[1] != sid or x.get('text') != text:
                         raise HttpError(409, 'That message id was used for another message.')
-                    if j.get('state') == 'error' and (p.get('req') or {}).get('verb') == 'say':
+                    if (j.get('state') == 'error' and (p.get('req') or {}).get('verb') == 'say'
+                            and not (j.get('maybe_sent') or j.get('unclear'))):
                         continue  # asked again: its computer knows the id, and takes it only if it didn't then
                     return {'ok': True, 'job': jid, 'machine': 'server'}
 
@@ -2581,7 +2585,7 @@ class App:
         try:
             _, s = self._session(name, sid)
         except HttpError:
-            s = {}
+            s = {}  # its computer answered and has no such chat on its list: a closed one, nothing runs there
         replying = s.get('status') == 'busy'
         return {'live': replying, 'subagents': [], 'commands': [], 'replying': replying, 'pending': [],
                 'summary': 'Claude is still replying.' if replying else ''}
@@ -2666,6 +2670,8 @@ class App:
                 return 'Waiting for you to answer the question.'
         if row.get('status') == 'waiting' or any(row.get(k) for k in ('ask', 'asks', 'waiting')):
             return 'Waiting for you to answer the question.'
+        if row.get('agent') in fleet_mod.ACP and 'acp_wait_awake' not in (machine.get('features') or []):
+            return 'Waiting for a helper update so the message cannot wake the chat.'
         if (machine.get('agents_ok') is False or row.get('status') != 'idle' or row.get('working')
                 or row.get('kind') == 'interactive' or row.get('unsent')):
             return 'Waiting for the chat to be awake and idle.'
@@ -2703,8 +2709,9 @@ class App:
                     self._session(name, sid)
                 except HttpError:
                     if not guarded and (self.fleet.state.get(name) or {}).get('updated'):
-                        return self._go(jid)
-                    b = {'live': True, 'unknown': True, 'summary': f"{self._label(name)} hasn't answered yet."}
+                        b = self.feat.wakes.starting(name, sid, jid) or self._waiting_busy(name, sid, jid, ended, was)
+                    else:
+                        b = {'live': True, 'unknown': True, 'summary': f"{self._label(name)} hasn't answered yet."}
                 else:
                     b = self.feat.wakes.starting(name, sid, jid) or self._waiting_busy(name, sid, jid, ended, was)
                     if guarded and (b.get('status') == 'waiting' or b.get('status') == 'stopped'):
@@ -2730,6 +2737,8 @@ class App:
                 return self._go(jid)  # it never ended: a command that stays up
             limit = RELAUNCH_WAIT if only_reply and blind is None else CHILD_WAIT
             if self.clock() - start > limit:
+                if hold:
+                    raise HttpError(409, f'{hold} The wait ended after 15 minutes. Nothing was sent.')
                 raise HttpError(409, ('Claude was still replying after 15 minutes' if only_reply else
                                       f"{b['summary'] or 'Its work was still running.'} That was still true after 4 hours")
                                 + ", so nothing changed. Try again when it's done, or pick Now.")
@@ -2926,9 +2935,14 @@ class App:
                 self.fleet.poll_one(name)
             except Exception:
                 log('poll failed: ' + traceback.format_exc(limit=1))
-        t = threading.Timer(delay, run)
-        t.daemon = True
-        t.start()
+        try:
+            t = threading.Timer(delay, run)
+            t.daemon = True
+            t.start()
+        except RuntimeError:
+            with self.overlay_lock:
+                self._polls.discard(name)
+            log('Could not start an early poll.')
 
     # ---- iPhone widgets: a WidgetKit push when what they show changed
     def widget_tokens(self):
@@ -2958,8 +2972,14 @@ class App:
                 return
             wait = max(0.0, w['last'] + WIDGET_EVERY - self.clock())
             w['timer'] = t = threading.Timer(wait, self._widget_send)
-        t.daemon = True
-        t.start()
+        try:
+            t.daemon = True
+            t.start()
+        except RuntimeError:
+            with self.widget_lock:
+                if w['timer'] is t:
+                    w['timer'] = None
+            log('Could not start a widget update.')
 
     def _widget_send(self):
         w = self._widget
@@ -3366,11 +3386,13 @@ class App:
         with self._names_lock:
             self._name_refused[key] = name
 
-    def forget_names(self, keys):
+    def forget_names(self, keys, expected=None):
         with self._names_lock:
+            d = self.names()
+            if expected is not None:
+                keys = {k for k in keys if d.get(k) == expected.get(k)}
             for k in keys:
                 self._name_refused.pop(k, None)
-            d = self.names()
             if any(k in d for k in keys):
                 self._save_json('names.json', {k: v for k, v in d.items() if k not in keys})
 
@@ -3430,7 +3452,7 @@ class App:
         return dict({'chrome_machine': d.get('chrome_machine'), 'last': d.get('last'), 'presets': d.get('presets') or [],
                      'appearance': appearance(d.get('appearance')),
                      'summary_model': d.get('summary_model') if d.get('summary_model') in SUMMARY_MODELS else 'opus',
-                     'migrations': [m for m in d.get('migrations') or [] if isinstance(m, str)],
+                     'migrations': [m for m in (d['migrations'] if isinstance(d.get('migrations'), list) else []) if isinstance(m, str)],
                      'auto_stop_h': features_mod.auto_hours(d.get('auto_stop_h')),
                      'cmd_stop_h': features_mod.cmd_hours(d.get('cmd_stop_h')),
                      'show_claude_procs': d.get('show_claude_procs') is True,
@@ -3542,7 +3564,7 @@ class App:
         existing = status != durable.ABSENT
         opts, done, ran = options_mod.migrate(d, existing)
         if options_mod.NOTIFY_QUIET_MIGRATION not in done:
-            chosen = set(raw.get('notify_chosen') or []) if isinstance(raw.get('notify_chosen'), list) else set()
+            chosen = {k for k in raw['notify_chosen'] if isinstance(k, str)} if isinstance(raw.get('notify_chosen'), list) else set()
             if existing and isinstance(raw.get('notify'), dict):
                 n = dict(d['notify'])
                 for k in options_mod.NOTIFY_DEFAULT_OFF:
@@ -3719,7 +3741,7 @@ class App:
                 raise HttpError(400, 'notify is {kind: true or false} for ' + ', '.join(options_mod.NOTIFY_KEYS))
             picked = {k: v for k, v in n.items() if k in options_mod.NOTIFY_KEYS}
             d['notify'] = dict(d['notify'], **picked)
-            chosen = set(raw.get('notify_chosen') or []) if isinstance(raw.get('notify_chosen'), list) else set()
+            chosen = {k for k in raw['notify_chosen'] if isinstance(k, str)} if isinstance(raw.get('notify_chosen'), list) else set()
             d['notify_chosen'] = sorted(chosen | set(picked))
         if 'quiet_hours' in body:  # {on, from, to}: no phone notifications between two times of day
             try:
@@ -4098,7 +4120,7 @@ class App:
                 self._set(jid, inner=j['want'], inner_at=self.clock())
                 return j['want']
             except HttpError as e:
-                if 'unknown job' in str(e):
+                if e.code == 400 and str(e) == 'unknown job':
                     if asked - j['out'] > LAND_KEEP:
                         break
                     self._set(jid, start_id=None)  # this id is called off: the next try needs another
@@ -4140,11 +4162,17 @@ class App:
                             raise HttpError(409, 'The earlier move may have started. Check its destination first.')
                         # Retry only the status lookup, even after a restart or a long outage.
                         if j.get('state') == 'error' and j.get('out'):
+                            previous = dict(j)
                             j.update(state='running', step='starting', watched=now)
                             for key in ('finished', 'error', 'unclear', 'maybe_sent'):
                                 j.pop(key, None)
                             self._jobs_save()
-                            threading.Thread(target=self._rewatch, args=(other,), daemon=True).start()
+                            try:
+                                threading.Thread(target=self._rewatch, args=(other,), daemon=True).start()
+                            except RuntimeError:
+                                j.clear()
+                                j.update(previous)
+                                self._jobs_save()
                         return {'ok': True, 'job': other, 'machine': 'server'}
                     if same_rid and j.get('state') != 'error' and not j.get('cancel'):
                         return {'ok': True, 'job': other, 'machine': 'server'}
@@ -4328,7 +4356,9 @@ class App:
                 if k == jid:
                     break
                 p = j.get('plan') or {}
-                if p.get('in_turn') and j.get('state') not in ('done', 'error') \
+                # one that failed after this was asked still counts, also when this job got going late
+                late = j.get('state') == 'error' and (j.get('finished') or 0) > me['created']
+                if p.get('in_turn') and (j.get('state') not in ('done', 'error') or late) \
                         and self._chat_of(j['kind'], j['machine'], p) == chat:
                     before.append(k)
         for k in before:
@@ -4352,20 +4382,33 @@ class App:
         if req.get('verb') == 'start' and req.get('agent') in tuple(fleet_mod.ACP) and req['agent'] not in ((self.fleet.state.get(name) or {}).get('features') or []):
             self._sure_acp(name, req['agent'])  # (one that waited, and its computer has an older helper now)
         with self.jobs_lock:
-            kept = self.jobs[jid].get('start_id') or (self.jobs[jid].get('plan') or {}).get('want')
+            j = self.jobs.get(jid) or {}
+            kept = j.get('start_id') or (j.get('plan') or {}).get('want')
         if (req.get('verb') in ('start', 'say') or (req.get('verb') == 'import_chat' and req.get('stage') != 'chunk')) \
                 and 'start_id' in ((self.fleet.state.get(name) or {}).get('features') or []):
             mark = {'want': kept or os.urandom(6).hex(), 'machine': name}
             req = dict(req, job=mark['want'])
-        if req.get('wait_awake') and 'wait_awake' not in (self.fleet.state.get(name, {}).get('features') or []):
-            raise HttpError(409, 'Update the chat computer first. Nothing was sent.')
         for wait in (*self.retry_waits, None):
+            if req.get('wait_awake'):
+                features = (self.fleet.state.get(name) or {}).get('features') or []
+                if 'wait_awake' not in features or (req.get('verb') == 'say' and 'acp_wait_awake' not in features):
+                    raise HttpError(409, 'Update the chat computer first. Nothing was sent.')
             if req.get('verb') not in AGAIN_OK:
                 if not self._set(jid, out=self.clock(), **mark):  # after a restart it would look as if this never went out
                     raise HttpError(507, f"Your home computer couldn't save the request. Nothing was sent to {self._label(name)}. "
                                          "Check the home computer's storage and try again.")
             try:
-                return self._call(name, req)
+                reply = self._call(name, req)
+                verb = req.get('verb')
+                if (verb in ('start', 'resume', 'fresh', 'handoff', 'compact')
+                        or (verb == 'import_chat' and req.get('stage') != 'chunk')
+                        or (verb == 'say' and mark)):
+                    ticket = reply.get('job')
+                    if not isinstance(ticket, str) or not ticket.strip():
+                        err = HttpError(502, f"{self._label(name)} didn't return a job ID.")
+                        err.maybe_delivered = True
+                        raise err
+                return reply
             except HttpError as e:
                 again = req.get('verb') in AGAIN_OK  # asking twice changes nothing there
                 if e.code == 502 and (e.maybe_delivered or '(timed out)' in str(e)) and not again:
@@ -5301,7 +5344,9 @@ class App:
                     raise HttpError(503, 'Could not save the request ID. Check the home computer and try again.')
         if first:
             if not first['done'].wait(ONCE_WAIT):
-                raise HttpError(504, 'Switchboard is still working on this. Look at the list before trying again.')
+                error = HttpError(504, 'Switchboard is still working on this. Look at the list before trying again.')
+                error.maybe_delivered = True
+                raise error
             if first['err']:
                 # A crash between jobs.json and the final onces.json save leaves
                 # an uncertain reservation. Return only its exact persisted ticket.
@@ -5740,7 +5785,11 @@ def make_handler(app):
 
         def _body(self, n):
             self._left = 0
-            return self.rfile.read(n) if n else b''
+            data = self.rfile.read(n) if n else b''
+            if len(data) != n:
+                self.close_connection = True
+                raise HttpError(400, 'The request was interrupted.')
+            return data
 
         def _refused(self):
             """Answers 403 and says True when this request is not for us: it comes from an address outside the
@@ -5770,7 +5819,8 @@ def make_handler(app):
                 # as the next request. This server reads a length only (_left is None here, so _send ends the
                 # connection).
                 raise HttpError(411, 'Send a Content-Length: this server does not read a body sent in chunks.')
-            if not (v.isascii() and v.isdigit()):
+            if len(v) > 20 or not (v.isascii() and v.isdigit()) or len(self.headers.get_all('Content-Length') or []) > 1:
+                self._left = None
                 raise HttpError(400, 'bad Content-Length')
             return int(v)
 
@@ -5958,7 +6008,7 @@ def make_handler(app):
             path = u.path
             # How much of this request is still in the socket (None: it does not say in a way this server reads).
             v = (self.headers.get('Content-Length') or '0').strip()
-            self._left = int(v) if v.isascii() and v.isdigit() and not self.headers.get('Transfer-Encoding') else None
+            self._left = int(v) if len(v) <= 20 and v.isascii() and v.isdigit() and not self.headers.get('Transfer-Encoding') else None
 
             def deliver(query, raw):
                 rid = self.headers.get('X-Request-Id') or ''
@@ -6128,7 +6178,7 @@ class Pushers:
         return {'state': 'ready' if self.apns else 'broken' if self.why else 'unset', 'why': None if self.apns else self.why,
                 'devices': len(self.app.devices()) if self.app else 0, 'last': last}
 
-    def _alert_one(self, tok, title, body, url, kind, group):
+    def _alert_one(self, tok, title, body, url, kind, group, registration):
         """One alert to one phone: (outcome, why not). The token is forgotten when Apple says it is gone."""
         seen = []
 
@@ -6140,10 +6190,10 @@ class Pushers:
             status, resp = seen[-1] if seen else (0, '')
             why = None if got == self.m.SENT else self.m.why(status, resp or '')
             if got == self.m.GONE:
-                self.app.token_gone('devices.json', tok)
+                self.app.token_gone('devices.json', tok, registration)
         except Exception as e:
-            log(f'apns {kind} {self.m.phone_id(tok)} failed: {e}')
-            got, why = self.m.FAILED, f'The home computer could not send it: {e}'
+            log(f'apns {kind} {self.m.phone_id(tok)} failed: {type(e).__name__}')
+            got, why = self.m.FAILED, 'The home computer could not send it.'
         return got, why
 
     def alert(self, title, body, url, kind='jobs', group=None):
@@ -6156,7 +6206,7 @@ class Pushers:
         for tok, d in list(self.app.devices().items()):  # one phone's trouble never keeps the push from the others
             if tok not in self.app.devices():
                 continue  # removed while the push went to the phones before it
-            got, why = self._alert_one(tok, title, body, url, kind, group)
+            got, why = self._alert_one(tok, title, body, url, kind, group, d)
             out.append({'name': (d or {}).get('name') if isinstance(d, dict) else None, 'ok': got == self.m.SENT, 'why': why})
         if out:
             bad = next((o for o in out if not o['ok']), None)
@@ -6179,15 +6229,15 @@ class Pushers:
 
     def widgets(self):
         self.app.phones.sync_quietly(log)
-        for tok in list(self.app.widget_tokens()):
+        for tok, d in list(self.app.widget_tokens().items()):
             if tok not in self.app.widget_tokens():
                 continue
             try:
                 got = self.router.send(tok, lambda sb: self.apns.push_widgets(tok, sandbox=sb), lambda line: log('widget push ' + line))
                 if got == self.m.GONE:
-                    self.app.token_gone('widget_tokens.json', tok)
+                    self.app.token_gone('widget_tokens.json', tok, d)
             except Exception as e:
-                log(f'widget push {self.m.phone_id(tok)} failed: {e}')
+                log(f'widget push {self.m.phone_id(tok)} failed: {type(e).__name__}')
 
     def clear(self, group, before):
         """The alert sent with this `group` is answered or dismissed: every phone whose app can take it off its screen
@@ -6199,9 +6249,9 @@ class Pushers:
             try:
                 got = self.router.send(tok, lambda sb: self.apns.push_clear(tok, group, before, sandbox=sb), lambda line: log('clear push ' + line))
                 if got == self.m.GONE:
-                    self.app.token_gone('devices.json', tok)
+                    self.app.token_gone('devices.json', tok, d)
             except Exception as e:
-                log(f'clear push {self.m.phone_id(tok)} failed: {e}')
+                log(f'clear push {self.m.phone_id(tok)} failed: {type(e).__name__}')
 
     def live(self, tok, state, end, dismiss_after):
         """True: the token is gone. 'retry': Apple was not reached, worth another try (App._live). Else False."""
@@ -6326,6 +6376,10 @@ def main():
     if held is None:
         log('another Switchboard server is running on this state folder, so this one stops')
         raise SystemExit(1)
+    try:
+        ports_mod.recover(cfg)
+    except OSError:
+        log('Could not finish updating local addresses. Check the settings files and restart the server.')
     first_start(cfg, state)
     holder = []  # the Pushers, once made: a gateway sender asks its app for a phone's sealing key
     load = lambda: load_push(cfg, lambda tok: holder[0].app.push_key(tok) if holder and holder[0].app else None)  # noqa: E731
@@ -6356,7 +6410,7 @@ def main():
         while True:
             try:
                 app.fleet_open()  # when fleet.json would not open at the start
-                nodes_mod.sync(app.fleet)  # machines linked through the hub (switchboard-node)
+                nodes_mod.sync(app.fleet, poll_new=False)  # the full poll below includes newly linked computers
                 app.fleet.poll()
                 app.alerts.soon()  # also when nothing changed: quiet hours end, a question has waited long enough
                 _start_after_poll(after, app.feat.after_poll)  # stops and probes never hold up a poll

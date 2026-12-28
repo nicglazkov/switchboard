@@ -6,6 +6,7 @@ the way Windows Script Host and cmd would, from the paths in SwitchboardServer.v
 here, and neither is Windows: file locks, code pages and logon tasks need a real PC."""
 import hashlib, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, time, unittest, urllib.request
 from pathlib import Path
+from tests.helpers import free_port
 
 ROOT = Path(__file__).resolve().parents[1]
 INSTALL = ROOT / 'scripts' / 'install'
@@ -37,6 +38,9 @@ import os, re, signal, subprocess, sys
 from pathlib import Path
 ctl = Path(sys.argv[sys.argv.index('-File') + 1])
 verb, base = sys.argv[sys.argv.index('-File') + 2], ctl.parent
+if verb == 'stop':
+    Path(os.environ['FAKE_LOG'] + '.stopctl').write_text(str(ctl))
+    base = Path(os.environ.get('SWITCHBOARD_BASE') or Path(os.environ['LOCALAPPDATA']) / 'Switchboard')
 with open(os.environ['FAKE_LOG'], 'a') as f:
     f.write('ctl ' + verb + '\n')
 pid = Path(os.environ['FAKE_LOG'] + '.pid')
@@ -93,12 +97,6 @@ CIM = r'''function Get-CimInstance([string]$Class, [string]$Filter) {
         ForEach-Object { $_ } | Where-Object { $Filter -like "*Name = '$($_.Name)'*" }
 }
 '''
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(('127.0.0.1', 0))
-        return s.getsockname()[1]
 
 
 class Encodings(unittest.TestCase):
@@ -159,10 +157,10 @@ class Windows(unittest.TestCase):
         cim = self.home / '.local' / 'share' / 'powershell' / 'Modules' / 'CimCmdlets'
         cim.mkdir(parents=True)
         (cim / 'CimCmdlets.psm1').write_text(CIM)
-        self.port = free_port()
+        self.port = free_port(lease=self.addCleanup)
         self.env = dict(HOME=str(self.home), LOCALAPPDATA=str(self.base.parent), PATH=f'{self.fake}:/usr/bin:/bin', LANG='C.UTF-8',
-                        SWITCHBOARD_PORT=str(self.port), SWITCHBOARD_DOWNLOADS_PORT=str(free_port()),
-                        SWITCHBOARD_HUB_PORT=str(free_port()), SWITCHBOARD_INSTALL_WAIT='4', FAKE_LOG=str(self.log),
+                        SWITCHBOARD_PORT=str(self.port), SWITCHBOARD_DOWNLOADS_PORT=str(free_port(lease=self.addCleanup)),
+                        SWITCHBOARD_HUB_PORT=str(free_port(lease=self.addCleanup)), SWITCHBOARD_INSTALL_WAIT='4', FAKE_LOG=str(self.log),
                         DOTNET_SYSTEM_GLOBALIZATION_INVARIANT='1', POWERSHELL_TELEMETRY_OPTOUT='1')
 
     def cleanup(self):
@@ -285,6 +283,86 @@ class Names(Windows):
 class FailedUpdate(Windows):
     """Whatever fails, the server from before is there again, whole, and running."""
 
+    def test_incomplete_rollback_list_leaves_the_running_server_alone(self):
+        self.installed()
+        before = self.files()
+        kit = self.kit('2.0.0')
+        script = kit / 'scripts/install/install-server.ps1'
+        source = script.read_text()
+        # Simulate a disk filling while PowerShell writes the inventory.
+        write = 'Set-Content -LiteralPath "$HadList.new" -Encoding unicode -Value $had'
+        self.assertIn(write, source)
+        script.write_text(source.replace(write, write.replace('$had', "'app'") + "; throw 'disk full'"))
+        code, out = self.install(kit)
+        self.assertEqual(code, 1, out)
+        self.assertIn('disk full', out)
+        self.assertEqual((self.answer(), self.files()), ('1.0.0', before))
+
+    def test_cannot_retire_rollback_list_before_cleanup(self):
+        self.installed()
+        before = self.files()
+        kit = self.kit('2.0.0')
+        script = kit / 'scripts/install/install-server.ps1'
+        source = script.read_text()
+        # Fail just the first deletion. PutBack can still read and retire the list.
+        retire = 'Remove-Item -LiteralPath $HadList -Force -ErrorAction'
+        self.assertIn(retire, source)
+        script.write_text(source.replace(retire, retire.replace('$HadList', '"$HadList.missing"'), 1))
+        code, out = self.install(kit)
+        self.assertEqual(code, 1, out)
+        self.assertIn('was put back', out)
+        self.assertEqual((self.answer(), self.files()), ('1.0.0', before))
+
+    def test_update_stops_with_the_kit_controller(self):
+        self.installed()
+        kit = self.kit('2.0.0')
+        code, out = self.install(kit)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(Path(f'{self.log}.stopctl').read_text(), str(kit / 'scripts/install/switchboard.ps1'))
+
+    def test_undo_leaves_other_tasks_and_announcers_alone(self):
+        ctl = (INSTALL / 'switchboard.ps1').read_text()
+        verb = ctl[ctl.index("    'stop-setup' {"):ctl.index("    'stop' { Stop-Parts")]
+        for action, code in (('other.exe', 1), ('', 0)):
+            script = r"""
+$ErrorActionPreference = 'Stop'
+$IsRealBase = $true
+$Tasks = @('SwitchboardServer')
+$Base = '/work'
+$App = '/work/app'
+$HubExe = '/work/hub.exe'
+$Dl = '/work/downloads'
+function Test-Path { return $true }
+function Task-Here { return $true }
+function Task-Runs { return $env:ACTION }
+function Run-Out { throw 'Deleted another task' }
+function Task-Left { return '' }
+function Announcer { [pscustomobject]@{ ProcessId=2; ParentProcessId=3; CreationDate=4 } }
+function Get-CimInstance { }
+function Procs { }
+function Stop-Process { throw 'Stopped another service' }
+switch ('stop-setup') {
+""" + verb + "}\nexit 0"
+            r = subprocess.run([PWSH, '-NoProfile', '-Command', script], env=dict(self.env, ACTION=action),
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, code, r.stderr)
+            self.assertEqual(r.stderr, '')
+
+    def test_legacy_downloads_must_serve_our_directory(self):
+        ctl = (INSTALL / 'switchboard.ps1').read_text()
+        match = ctl[ctl.index('function Old-Downloads'):ctl.index('function Procs')]
+        script = match + r"""
+$IsRealBase = $true
+$Dl = 'C:\Example Folder\downloads'
+Old-Downloads 'python.exe -m http.server 8131 --directory "C:\Example Folder\downloads"'
+Old-Downloads 'python.exe -m http.server 8131 --directory "C:\Example Folder\downloads-other"'
+Old-Downloads 'python.exe -m http.server 8131'
+Old-Downloads 'python.exe -m http.server 81310 --directory "C:\Example Folder\downloads"'
+"""
+        r = subprocess.run([PWSH, '-NoProfile', '-Command', script], env=self.env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ['True', 'False', 'False', 'False'])
+
     def test_each_step_that_fails_puts_everything_back(self):
         self.installed()
         before = self.files()
@@ -312,13 +390,37 @@ class FailedUpdate(Windows):
             self.assertEqual((self.answer(), self.files()), ('1.0.0', before))
         self.installed('2.0.0')
 
+    def test_direct_address_recovery_uses_current_ports(self):
+        self.installed()
+        new = []
+        while len(new) < 3:
+            port = str(free_port(lease=self.addCleanup))
+            if port not in new and port not in self.env.values():
+                new.append(port)
+        code, out = self.install(self.kit('2.0.0'), '-Ports', ','.join(new), '-NoStart')
+        self.assertEqual(code, 0, out)
+        self.assertIn(f'change the port to {new[0]}', out)
+        self.assertIn(f'new code and command for hub port {new[2]}', out)
+
+    def test_unconfirmed_ports_are_not_reported_restored(self):
+        self.installed()
+        path = self.home / '.config' / 'switchboard' / 'ports.json'
+        data = json.loads(path.read_text())
+        data['moving_from'] = [1]
+        path.write_text(json.dumps(data))
+        code, out = self.install(self.kit('2.0.0'), '-NoStart')
+        self.assertEqual(code, 1, out)
+        self.assertIn('Check ports.json', out)
+        self.assertNotIn('was put back', out)
+        self.assertEqual(json.loads(path.read_text()), data)
+
     def test_the_ports_go_back_too(self):
         self.installed()
         cfg = self.home / '.config' / 'switchboard'
         before, kept = self.files(), (cfg / 'ports.json').read_bytes()
         new = []
         while len(new) < 3:
-            p = str(free_port())
+            p = str(free_port(lease=self.addCleanup))
             if p not in new and p not in self.env.values():
                 new.append(p)
         for what, args, kw, env in (('the new server does not start', (), dict(server=BAD), {}),
@@ -376,6 +478,33 @@ class FailedUpdate(Windows):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(([p.name for p in (self.tmp / 'b').iterdir()], (self.tmp / 'g').read_text()), (['x'], 'one file'))
         self.assertFalse((self.tmp / 'a').exists() or (self.tmp / 'f').exists())
+
+    def test_killed_port_move_restores_saved_addresses_before_next_install(self):
+        self.installed()
+        cfg = self.home / '.config' / 'switchboard'
+        kept = (cfg / 'ports.json').read_bytes()
+        origins = {'origins': [f'http://127.0.0.1:{self.port}']}
+        (cfg / 'server.json').write_text(json.dumps(origins))
+        kit = self.kit('2.0.0')
+        script = kit / 'scripts/install/install-server.ps1'
+        # Stop just after saving the move, leaving the recovery files as a killed installer would.
+        cut = "    SetAside 'app'"
+        source = script.read_text()
+        self.assertIn(cut, source)
+        script.write_text(source.replace(cut, "    throw 'interrupted after ports'", 1).replace(
+            "    if (-not $Done) {", "    if ($false) {", 1))
+        ports = ','.join(str(free_port(lease=self.addCleanup)) for _ in range(3))
+        code, out = self.install(kit, '-Ports', ports)
+        self.assertEqual(code, 1, out)
+        self.assertIn('interrupted after ports', out)
+        self.assertNotEqual(json.loads((cfg / 'server.json').read_text()), origins)
+        # Fail before the next install can write its own ports.
+        code, out = self.install(self.kit('3.0.0'), '-HubBinary', str(self.tmp / 'missing'))
+        self.assertEqual(code, 1, out)
+        self.assertIn('there is no hub', out)
+        self.assertEqual((cfg / 'ports.json').read_bytes(), kept)
+        self.assertEqual(json.loads((cfg / 'server.json').read_text()), origins)
+        self.assertEqual(self.answer(), '1.0.0')
 
     def test_a_run_that_was_killed_is_undone_by_the_next_one(self):
         self.installed()
@@ -641,8 +770,12 @@ class Standby(Windows):
                 self.assertIn('Switchboard no longer starts when you sign in.', out)
                 self.assertEqual(self.tasks(), [])
                 self.assertEqual(self.answer(0.5), None if flag == '-Standby' else '1.0.0')
-        self.installed()
-        self.assertEqual(self.tasks(), self.ALL)
+                # a plain install keeps that choice; -Logon takes it back
+                self.assertEqual(self.install(self.kit('1.0.0'))[0], 0)
+                self.assertEqual(self.tasks(), [])
+                code, out = self.install(self.kit('1.0.0'), '-Logon')
+                self.assertEqual(code, 0, out)
+                self.assertEqual(self.tasks(), self.ALL)
         self.assertFalse((self.base / 'by-hand.txt').exists())
 
     def test_a_task_that_cannot_be_removed_puts_the_server_back(self):
@@ -685,7 +818,7 @@ class Standby(Windows):
 
     def test_a_second_server_leaves_the_real_ones_tasks(self):
         self.installed()
-        code, out = self.install(self.kit('2.0.0'), '-NoTasks', '-NoStart', SWITCHBOARD_BASE=str(self.tmp / 'second'), SWITCHBOARD_PORT=str(free_port()))
+        code, out = self.install(self.kit('2.0.0'), '-NoTasks', '-NoStart', SWITCHBOARD_BASE=str(self.tmp / 'second'), SWITCHBOARD_PORT=str(free_port(lease=self.addCleanup)))
         self.assertEqual(code, 0, out)
         self.assertEqual((self.tasks(), self.answer()), (self.ALL, '1.0.0'))
 

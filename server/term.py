@@ -44,9 +44,18 @@ def load_or_create_key(path):
         # deleted by hand. It is put aside and a new key made below; a hub that is already running reads its key
         # when it starts, so it has to be restarted to take the new one.
         kept = durable.aside(path)
-        print(time.strftime('%Y-%m-%d %H:%M:%S'), f'term.key held {len(k)} bytes that are no key: kept as {kept}, and a new '
-              'key is made. Restart the hub (switchboard restart) if terminals do not open.', flush=True)
-        k = None
+        if kept:
+            print(time.strftime('%Y-%m-%d %H:%M:%S'), f'term.key held {len(k)} bytes that are no key: kept as {kept}, and a new '
+                  'key is made. Restart the hub (switchboard restart) if terminals do not open.', flush=True)
+            k = None
+        else:
+            # The other starter may have already moved the bad file and published its replacement.
+            try:
+                k = path.read_bytes()
+            except FileNotFoundError:
+                k = None
+            if k is not None and (len(k) != KEY_LEN or not any(k)):
+                raise OSError("Could not set aside the damaged terminal key.")
     if k is not None:
         try:
             if os.name != 'nt' and path.stat().st_mode & 0o077:
@@ -65,14 +74,19 @@ def load_or_create_key(path):
     # it no key and makes another, so every open terminal's ticket stops working.
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0), 0o600)
     try:
-        os.write(fd, key)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    try:
-        os.link(tmp, path)
-    except FileExistsError:
-        return load_or_create_key(path)
+        try:
+            if os.write(fd, key) != len(key):
+                raise OSError("Could not write the whole terminal key.")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            other = path.read_bytes()
+            if len(other) != KEY_LEN or not any(other):
+                raise OSError("Could not read the new terminal key.")
+            return other
     finally:
         tmp.unlink(missing_ok=True)
     return key

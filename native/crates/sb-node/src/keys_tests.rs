@@ -90,6 +90,7 @@ type Rpc = Box<dyn Fn(&str, &Value) -> (u16, Value) + Send + Sync>;
 struct FakeHub {
     machines: Mutex<Vec<String>>,
     unpaired: Mutex<Vec<String>>,
+    forget_requests: AtomicU64,
     nodes: Mutex<Value>,
     rpc: Mutex<Option<Rpc>>,
     asked: Mutex<Vec<String>>,
@@ -160,7 +161,12 @@ async fn fake_hub() -> (Arc<FakeHub>, SocketAddr) {
                 if h.cannot_forget.load(Ordering::SeqCst) {
                     return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false})));
                 }
-                h.machines.lock().unwrap().retain(|x| *x != m);
+                h.forget_requests.fetch_add(1, Ordering::SeqCst);
+                let mut machines = h.machines.lock().unwrap();
+                let Some(i) = machines.iter().position(|x| *x == m) else {
+                    return (axum::http::StatusCode::NOT_FOUND, Json(json!({"ok": false})));
+                };
+                machines.remove(i);
                 h.unpaired.lock().unwrap().push(m);
                 (axum::http::StatusCode::OK, Json(json!({"ok": true})))
             }),
@@ -502,7 +508,7 @@ async fn nothing_happens_until_keys_are_turned_on() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_list_that_cannot_be_read_is_an_error_and_never_an_empty_list() {
-    let (_hub, hub_addr) = fake_hub().await;
+    let (hub, hub_addr) = fake_hub().await;
     let d = scratch("unread-list");
     let list =
         |v: u32| json!({"v": v, "devices": [{"id": "ab".repeat(32), "name": "Phone", "kind": "phone", "via": "code"}]});
@@ -516,9 +522,83 @@ async fn a_list_that_cannot_be_read_is_an_error_and_never_an_empty_list() {
     let (_, v) = control(&home, "GET", "/status", None).await;
     assert!(v["problems"].to_string().contains("can't be read"), "the status still answers: {v}");
 
+    let lines = crate::control::lines_of(&home.status().unwrap()).join("\n");
+    assert!(lines.contains("Paired devices: unknown") && !lines.contains("none yet. Add one"), "{lines}");
+
+    home.publish_now().await;
+    assert!(home.roster().is_none(), "no list was signed without the paired devices");
+    *hub.nodes.lock().unwrap() = json!([{"name": "desk", "online": true}]);
+    home.walk_now().await;
+    assert!(hub.asked.lock().unwrap().is_empty());
+
     std::fs::write(d.join("paired.json"), list(1).to_string()).unwrap();
     let (status, v) = control(&home, "GET", "/devices", None).await;
     assert_eq!((status, v["devices"][0]["name"].as_str()), (200, Some("Phone")), "{v}");
+}
+
+#[test]
+fn old_restore_metadata_waits_for_a_readable_device_list() {
+    let path = scratch("upgrade-list").join("paired.json");
+    std::fs::write(&path, r#"{"v":2,"devices":[]}"#).unwrap();
+    let paired = Paired::load(&path);
+    let seen = roster::Stamp { restore: None, epoch: 1, turn: 0, seq: 2, at: 3 };
+    let mut c = Counters { adopted: Some(seen), restored: Some(5), ..Counters::default() };
+    assert!(c.upgrade(&paired).is_err());
+    assert_eq!(c.adopted, Some(seen));
+    assert!(c.lines.is_empty());
+
+    let device = json!({"id": "ab".repeat(32), "name": "Phone", "kind": "phone", "paired": 4, "via": "code"});
+    std::fs::write(&path, json!({"v": 1, "devices": [device]}).to_string()).unwrap();
+    c.upgrade(&paired).unwrap();
+    assert_eq!(c.adopted, None);
+    assert_eq!(c.lines[0].known, vec![(DeviceId([0xab; 32]), 4)]);
+}
+
+#[test]
+fn losing_the_welcome_is_not_a_refusal() {
+    assert!(!Shared::pairing_declined(&PairError::Timeout));
+    assert!(!Shared::pairing_declined(&PairError::Io(std::io::ErrorKind::UnexpectedEof.into())));
+    assert!(!Shared::pairing_declined(&PairError::Protocol("incomplete welcome")));
+    assert!(Shared::pairing_declined(&PairError::Gone));
+    assert!(Shared::pairing_declined(&PairError::WrongCode));
+}
+
+#[tokio::test]
+async fn a_failed_join_keeps_a_key_recovered_from_its_copy() {
+    let d = scratch("recover-key");
+    let member = computer(&d, local(9), local(9)).await;
+    let key = DeviceKey::generate();
+    std::fs::write(d.join("device.key.bak"), key.secret_bytes()).unwrap();
+    std::fs::write(&member.places.key, b"damaged").unwrap();
+    sb_core::durable::aside(&member.places.key).unwrap();
+    let error = member.join("ABCD-EFGH", None, vec![], false).await.unwrap_err();
+    assert_eq!(error.kind, "no_relay");
+    assert_eq!(DeviceKey::load(&member.places.key).unwrap().unwrap().0.id(), key.id());
+    assert!(d.join("device.key.bak").exists());
+    member.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_join_retried_after_settings_could_not_be_saved_reuses_the_paired_key() {
+    let (_hub, hub) = fake_hub().await;
+    let (hd, md) = (scratch("save-home"), scratch("save-member"));
+    let home = computer(&hd, hub, hub).await;
+    let member = computer(&md, hub, hub).await;
+    keys_on(&hd);
+    home.tick().await;
+    std::fs::create_dir(&member.places.config).unwrap();
+    let link = home.pair_new().await.unwrap().link;
+    let error = member.join(&link, Some("Desk".into()), home.addrs(), false).await.unwrap_err();
+    assert_eq!(error.kind, "save");
+    let id = home.devices().unwrap()[0].id;
+    std::fs::remove_dir(&member.places.config).unwrap();
+    let next = home.pair_new().await.unwrap().link;
+    member.join(&next, Some("Desk".into()), home.addrs(), false).await.unwrap();
+    let devices = home.devices().unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].id, id);
+    member.shutdown().await;
+    home.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1230,6 +1310,16 @@ async fn computers_the_hub_already_lists_are_asked_once_to_switch() {
     newer.tick().await;
     assert!(newer.status().is_err(), "off until home asks");
 
+    // A previous walk finished reporting success after the old pairing was removed.
+    home.runtime()
+        .unwrap()
+        .home
+        .as_ref()
+        .unwrap()
+        .asked
+        .lock()
+        .unwrap()
+        .insert("new".into(), Asked { version: crate::VERSION.into(), state: "paired", why: None, again: None });
     let (answering, asked) = (newer.clone(), Arc::new(Mutex::new(Vec::new())));
     let note = asked.clone();
     // Install the fake RPC handler BEFORE exposing hub.nodes so home's own background loop cannot race ahead of it.
@@ -1344,14 +1434,35 @@ async fn a_computer_removed_while_the_hub_is_down_stays_out_until_it_has_a_new_c
     until("nothing waits", || home.removing().is_empty()).await;
     assert!(!std::fs::read_to_string(hd.join("paired.json")).unwrap().contains("laptop"));
 
+    // The fake hub deliberately still advertises the old link. Force that late walk
+    // instead of relying on it happening to run between removal and the next join.
+    let requests = hub.forget_requests.load(Ordering::SeqCst);
+    home.walk_now().await;
+    assert!(home.devices().unwrap().is_empty(), "an old upgrade cannot restore the removed computer");
+
     // a new code lets it in under its name, and the removal does not come after it
     let (_, v) = control(&home, "POST", "/pair/new", Some(json!({}))).await;
     let w = member.join(v["link"].as_str().unwrap(), Some("Laptop".into()), home.addrs(), false).await.unwrap();
     assert_eq!(w.machine.as_deref(), Some("laptop"));
     let rt = home.runtime().unwrap();
     assert!(home.finish_removals(&rt).await.is_empty());
-    assert_eq!(*hub.unpaired.lock().unwrap(), ["laptop"], "told once");
+    assert_eq!(*hub.unpaired.lock().unwrap(), ["laptop"], "only one token removed");
+    assert_eq!(hub.forget_requests.load(Ordering::SeqCst), requests, "no repeat after durable completion");
+    assert_eq!(*hub.machines.lock().unwrap(), ["laptop"], "the new token survives");
     assert_eq!(home.devices().unwrap().len(), 1);
+
+    // Now model a lost acknowledgement: the hub has already removed the new token
+    // but home still has its removal on disk. Only a 404 can settle this retry.
+    hub.cannot_forget.store(true, Ordering::SeqCst);
+    let second = home.devices().unwrap()[0].id;
+    home.remove(&second).await.unwrap();
+    assert!(!home.removing().is_empty());
+    hub.machines.lock().unwrap().clear();
+    hub.cannot_forget.store(false, Ordering::SeqCst);
+    assert!(home.finish_removals(&rt).await.is_empty());
+    assert!(home.removing().is_empty());
+    assert_eq!(hub.forget_requests.load(Ordering::SeqCst), requests + 1, "one check of the missing token");
+    assert_eq!(*hub.unpaired.lock().unwrap(), ["laptop"]);
     member.shutdown().await;
     home.shutdown().await;
 }
@@ -1601,9 +1712,10 @@ async fn a_computer_that_connects_after_homes_first_publish_gets_its_address_lis
     let home = computer_at(&hd, hub_addr, hub_addr, free_port().await).await;
     keys_on(&hd);
     home.tick().await;
-    // Past the 3-second start sleep, so home's background loop is in its 60-second wait
-    // (as on Windows, where pairing and starting a member take longer than 3 seconds).
-    tokio::time::sleep(Duration::from_millis(3300)).await;
+    until("home published after its first walk", || {
+        home.runtime().is_some_and(|r| r.home.as_ref().unwrap().first_walk_done.load(Ordering::Acquire))
+    })
+    .await;
     let (_, v) = control(&home, "POST", "/pair/new", Some(json!({}))).await;
     let member = computer(&md, hub_addr, hub_addr).await;
     member.join(v["link"].as_str().unwrap(), Some("Laptop".into()), home.addrs(), false).await.unwrap();

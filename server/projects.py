@@ -26,6 +26,7 @@ Nobody has looked at what is in the copies: not whether they hold the same files
 pushed. Whoever needs that has to ask git when the user acts (#224), and no screen may say or suggest it before.
 """
 import copy, hashlib, itertools, json, os, re, threading, time, uuid
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
 import durable
@@ -39,6 +40,42 @@ GONE_MAX = 200  # max missing folders remembered per computer for _moved compari
 GONE_DAYS = 90 * 86400  # how long a missing folder's last row is kept
 GONE_KEEP = ('folder', 'key', 'label', 'unread', 'worktree_of', 'gone_at')
 CFG = dict(auto=dict, alias=dict, pins=list, added=list, removed=list, apart=list, joins=list, moves=list, left=list)
+
+
+def inspect_copies(app, pairs, timeout):
+    """Read-only Git checks share one deadline, including time waiting for a worker."""
+    if not pairs:
+        return {}
+    until = time.monotonic() + timeout
+    late = {'known': False, 'reason': 'Checking this copy took too long. Try again.'}
+
+    def inspect(machine, folder):
+        remaining = until - time.monotonic()
+        if remaining < 1:
+            return late
+        try:
+            got = app._call(machine, {'verb': 'project_status', 'folder': folder}, timeout=remaining)
+        except Exception as e:
+            return {'known': False, 'reason': str(e)}
+        if (not isinstance(got, dict) or got.get('ok') is not True or got.get('folder', folder) != folder
+                or (got.get('known') is True and type(got.get('git')) is not bool)
+                or (got.get('known') is True and got.get('git') is True
+                    and (type(got.get('dirty')) is not bool
+                         or not isinstance(got.get('commit'), (str, type(None)))
+                         or not isinstance(got.get('branch'), (str, type(None)))))):
+            return {'known': False, 'reason': 'Could not check this copy. Try again.'}
+        return dict(got, known=got.get('known') is True)
+
+    pool = ThreadPoolExecutor(max_workers=min(8, len(pairs)))
+    try:
+        try:
+            calls = {pair: pool.submit(inspect, *pair) for pair in pairs}
+        except RuntimeError:
+            return {pair: {'known': False, 'reason': 'Could not start the project check. Try again.'} for pair in pairs}
+        done, _ = wait(calls.values(), timeout=max(0, until - time.monotonic()))
+        return {pair: call.result() if call in done else late for pair, call in calls.items()}
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def natural(key):
@@ -161,9 +198,12 @@ class Projects:
 
     def copies(self, project):
         """Every known copy of a project, the one with the newest chat first."""
+        return self._copies((m, r) for (m, _), (p, r) in self.table().items() if p == project)
+
+    def _copies(self, rows):
         out = [dict({k: r.get(k) for k in SHOWN}, machine=m, label=self.app._label(m), seen=(self.seen.get(m) or {}).get('at'),
                     online=bool((self.app.fleet.state.get(m) or {}).get('online')))
-               for (m, _), (p, r) in self.table().items() if p == project]
+               for m, r in rows]
         return sorted(out, key=lambda c: (-(c['chat_at'] or 0), c['machine'], c['folder']))
 
     def view(self):
@@ -172,28 +212,29 @@ class Projects:
             by.setdefault(p, []).append((m, r))
         c = self.cfg()
         apart = {frozenset(x) for x in c['apart']}
-        out, names = [], {}
+        out, names, folders = [], {}, {}
         for p, rows in by.items():
             m, r = min(rows, key=lambda x: (natural(self._key(*x)) != p, not x[1].get('label'), bool(x[1].get('worktree_of')), x[0], x[1]['folder']))
             name = (r.get('label') or r['folder']).rsplit('/', 1)[-1] or self.app._label(m)
-            copies = self.copies(p)
+            copies = self._copies(rows)
             out.append({'id': p, 'auto': c['auto'].get(p), 'name': name, 'where': r.get('label') or f'{r["folder"]} on {self.app._label(m)}', 'git': any(x['git'] for x in copies),
                         'copies': copies, 'maybe_same': [], 'can_undo': bool(self._last(c, p, rows)), 'left': self._left(c, p)})
             for _, x in rows:
                 if not x.get('label') and not x.get('worktree_of'):
-                    names.setdefault(x['folder'].rsplit('/', 1)[-1].casefold(), set()).add(p)
-        for q in out:  # a folder with no origin that has the project's name
+                    leaf = x['folder'].rsplit('/', 1)[-1].casefold()
+                    names.setdefault(leaf, set()).add(p)
+                    folders.setdefault(p, set()).add(leaf)
+        matches = {p: set() for p in by}
+        for q in out:
+            p = q['id']
             on = {c['machine'] for c in q['copies']}
-            like = {o for o in set().union(names.get(q['name'].casefold(), ()), *(s for s in names.values() if q['id'] in s))
-                     if on.isdisjoint(m for m, _ in by[o])}  # two folders called "docs" on one computer are two folders
-            for o in like - {q['id']}:
-                if frozenset((q['id'], o)) not in apart:
-                    q['maybe_same'].append(o)
-        for q in out:  # each says so of the other
-            for o in out:
-                if q['id'] in o['maybe_same'] and o['id'] not in q['maybe_same']:
-                    q['maybe_same'].append(o['id'])
-            q['maybe_same'].sort()
+            for leaf in folders.get(p, set()) | {q['name'].casefold()}:
+                for other in names.get(leaf, ()):
+                    if on.isdisjoint(m for m, _ in by[other]) and frozenset((p, other)) not in apart:
+                        matches[p].add(other)
+                        matches[other].add(p)
+        for q in out:
+            q['maybe_same'] = sorted(matches[q['id']])
         out.sort(key=lambda q: (-(q['copies'][0]['chat_at'] or 0), q['name'].casefold(), q['id']))
         return {'ok': True, 'projects': out,
                 'computers': {m: {'at': (self.seen.get(m) or {}).get('at'), 'error': (self.seen.get(m) or {}).get('error'),
@@ -284,10 +325,13 @@ class Projects:
         # Only the helper can tell whether a nested chat has its own Git checkout.
         # Filter non-Git descendants in table() once we know.
         chats = {f for f in _chat_folders(self.app.fleet.state.get(name) or {}) if self._fold(name, f) not in drop}
-        want = (sorted(mine) + sorted(chats - mine))[:200]
+        candidates = sorted(mine) + sorted(chats - mine)
+        want = candidates[:200]
         try:
             r = self.app._call(name, {'verb': 'projects', 'folders': want}, timeout=CALL_S)
-            rows = [x for x in r.get('folders') or [] if isinstance(x, dict) and isinstance(x.get('folder'), str)]
+            rows = r.get('folders')
+            if not isinstance(rows, list) or not all(isinstance(x, dict) and isinstance(x.get('folder'), str) for x in rows):
+                raise ValueError('The computer returned an incomplete project list.')
             err = None
         except Exception as e:
             r, rows, err = {}, None, str(e)[:200]
@@ -307,8 +351,14 @@ class Projects:
                 for x in rows:
                     f = self._fold(name, x['folder'])
                     got[f] = was_live[f] if x.get('unread') and (was_live.get(f) or {}).get('key') else x  # git did not answer this time
-                if r.get('partial'):  # it ran out of time: what it did not get to is as it was
+                if r.get('partial') or r.get('cut'):
                     got = {**was_live, **got}
+                elif len(candidates) > len(want):
+                    # A complete reply still says nothing about folders left out of the request.
+                    for folder in candidates[len(want):]:
+                        key = self._fold(name, folder)
+                        if key in was_live:
+                            got.setdefault(key, was_live[key])
                 self._moved(name, was, got)
                 # Keep the last row of missing folders (bounded and pruned) so one that returns with another project's
                 # origin still compares against what the user took it apart from (#517).
@@ -321,7 +371,8 @@ class Projects:
                         gone_rows.append({k: v for k, v in x.items() if k in GONE_KEEP})
                 gone_rows.sort(key=lambda x: -(x.get('gone_at') or 0))
                 gone_rows = gone_rows[:GONE_MAX]
-                rec = {'at': now, 'asked': now, 'folders': list(got.values()), 'error': None, 'cut': bool(r.get('cut')),
+                rec = {'at': now, 'asked': now, 'folders': list(got.values()), 'error': None,
+                       'cut': bool(r.get('cut')) or len(candidates) > len(want),
                        **({'gone': gone_rows} if gone_rows else {})}
             self.seen[name] = rec
             self._map = None
@@ -425,7 +476,7 @@ class Projects:
         rows = [(m, r) for (m, _), (p, r) in self.table().items() if p == project_id]
         if not rows:
             self._bad("That project isn't there anymore.", 404)
-        copies = []
+        copies, pending = [], {}
         for m, r in sorted(rows, key=lambda x: (x[0], x[1]['folder'])):
             folder = r['folder']
             st = (self.app.fleet.state.get(m) or {}) if hasattr(self.app, 'fleet') else {}
@@ -438,20 +489,14 @@ class Projects:
                 copies.append({'machine': m, 'folder': folder, 'known': False,
                                'reason': f'Update Switchboard on {label} to check project status.'})
                 continue
-            try:
-                got = self.app._call(m, {'verb': 'project_status', 'folder': folder}, timeout=25)
-            except Exception as e:
-                copies.append({'machine': m, 'folder': folder, 'known': False, 'reason': str(e)})
-                continue
-            if not isinstance(got, dict) or not got.get('ok'):
-                copies.append({'machine': m, 'folder': folder, 'known': False,
-                               'reason': (got or {}).get('error') or f'{label} did not answer.'})
-                continue
-            entry = {'machine': m, 'folder': folder, 'known': bool(got.get('known')), 'git': got.get('git')}
+            pending[m, folder] = entry = {'machine': m, 'folder': folder}
+            copies.append(entry)
+        for pair, got in inspect_copies(self.app, pending, timeout=25).items():
+            entry = pending[pair]
+            entry.update(known=got['known'], git=got.get('git'))
             for k in ('branch', 'detached', 'unborn', 'commit', 'short_commit', 'dirty', 'staged', 'unstaged', 'untracked', 'ahead', 'behind', 'reason'):
                 if got.get(k) is not None:
                     entry[k] = got[k]
-            copies.append(entry)
         git_copies = [c for c in copies if c.get('git') is True]
         if any(not c.get('known') for c in copies) or not git_copies or len(git_copies) != len(copies):
             same_commit = None

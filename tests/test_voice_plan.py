@@ -49,6 +49,7 @@ class PlanWire(unittest.TestCase):
         self.assertEqual(thread['environments'], [])
         self.assertEqual(start['transport'], dict(type='webrtc', sdp='offer'))
         self.assertTrue(start['clientManagedHandoffs'])
+        self.assertIn('no microphone input', start['prompt'])
         self.notify('transcript/delta', role='user', delta='Hel')
         self.notify('transcript/done', role='assistant', text='Discard')
         self.notify('transcript/done', role='user', text='Hello')
@@ -126,6 +127,27 @@ class PlanLease(unittest.TestCase):
         self.post(session='2'*32)
         self.post(op='end', session='2'*32)
         self.post()
+
+    def test_lost_renewal_can_have_extended_the_worker_lease(self):
+        self.post()
+        self.now = 58
+
+        def losing_renewal(name, req, timeout):
+            self.assertEqual(req['op'], 'renew')
+            self.now = 60
+            with self.assertRaises(ValueError):
+                self.post(session='2'*32)
+            raise TimeoutError()
+        self.app._call.side_effect = losing_renewal
+        with self.assertRaises(ValueError):
+            self.post(op='renew')
+        self.app._call.side_effect = None
+        self.now = 61
+        with self.assertRaises(ValueError):
+            self.post(session='2'*32)
+        self.assertEqual(self.app._call.call_count, 2)
+        self.now = 120
+        self.post(session='2'*32)
 
     def test_only_signaling_and_sanitized_errors(self):
         self.post(audio='never')

@@ -143,6 +143,13 @@ class WorktreeGitTest(unittest.TestCase):
         self.assertTrue(sb_mod.wt_remove(worker)['removed'])
         self.assertFalse(marker.exists())
 
+    def test_conflict_preview_omits_private_or_binary_files(self):
+        with mock.patch.object(sb_mod, '_git_run', return_value=(0, 'binary\0bytes', '')) as git:
+            preview = sb_mod._wt_conflict_copies(self.root, ['.env', 'image.png'], 'a'*40, 'b'*40)
+        self.assertNotIn('binary', preview)
+        self.assertEqual(git.call_count, 2)
+        self.assertTrue(all(call.args[1][-1].endswith(':image.png') for call in git.call_args_list))
+
     def test_ten_workers_change_nearby_code_merge_in_order_and_handle_conflict(self):
         repo = _init_repo(self.root / 'app')
         # 10 nearby sections separated by clean lines so 10 workers touch nearby code in the same file
@@ -218,6 +225,13 @@ class WorktreeGitTest(unittest.TestCase):
         self.assertFalse(m_conf['merged'])
         self.assertTrue(m_conf.get('conflict'))
         self.assertIn('module.py', m_conf.get('files') or [])
+        self.assertEqual(_git(repo, 'rev-parse', 'stage'), head_before)
+
+        preview = self.merge(dict(folder='app', job_id='m-000000000001', branch=w_conf['branch'],
+                                  base_branch='stage', verify_only=True, inspect_conflict=True))
+        self.assertIn('return 100', preview['copies'])
+        self.assertIn('return 999', preview['copies'])
+        self.assertNotIn('copies', m_conf)
         self.assertEqual(_git(repo, 'rev-parse', 'stage'), head_before)
 
         # Worker whose change breaks check_cmd is rejected and stage stays untouched
@@ -336,7 +350,12 @@ class WorktreeGitTest(unittest.TestCase):
         _git(studio_repo, 'add', '.')
         _git(studio_repo, 'commit', '-m', 'init')
         laptop_repo = self.root / 'laptop_repo'
-        _git(self.root, 'clone', str(studio_repo), str(laptop_repo))
+        try:
+            _git(self.root, 'clone', str(studio_repo), str(laptop_repo))
+        except subprocess.CalledProcessError as failure:
+            from tests.helpers import check_shell_denial
+            check_shell_denial(failure, 'the Git shell')
+            raise
         _git(laptop_repo, 'config', 'user.name', 'Test')
         _git(laptop_repo, 'config', 'user.email', 'test@example.com')
 
@@ -537,6 +556,73 @@ class MasterAgentServerTest(unittest.TestCase):
         app.post('/api/master', dict(goal='Second', machine='studio', folder='repo'))
         self.assertIn(first['id'], json.loads(jobs.file.read_text()))
 
+    def test_stop_during_assignment_review_and_merge(self):
+        for stage in ('assignment', 'review', 'merge', 'submitted'):
+            with self.subTest(stage=stage):
+                app, j, w, src = self.finished()
+                jobs = app.feat.master
+                self.passed(app, j['id'], w['id'])
+                call, replies = app._call, []
+
+                def interrupt(machine, request, **kwargs):
+                    result = call(machine, request, **kwargs)
+                    watch = {'assignment': 'wt_create', 'review': 'wt_create', 'merge': 'wt_status', 'submitted': 'wt_merge'}
+                    if request['verb'] == watch[stage] and not replies:
+                        def stop():
+                            try:
+                                replies.append(jobs.stop(j['id'])['job']['state'])
+                            except Exception as e:
+                                replies.append(str(e))
+                        t = threading.Thread(target=stop)
+                        t.start()
+                        t.join(5)
+                    return result
+
+                starts = len(self.stub.calls_of('start'))
+                with mock.patch.object(app, '_call', interrupt):
+                    if stage == 'assignment':
+                        with self.assertRaises(server.HttpError):
+                            app.post('/api/master/tool', {'do': 'start', 'from': src, 'machine': 'studio', 'task': 'More'})
+                    elif stage == 'review':
+                        jobs.action(j['id'], dict(action='check', worker=w['id']))
+                    else:
+                        app.post('/api/master/tool', {'do': 'merge', 'from': src, 'worker': w['id']})
+                self.assertEqual(replies, ['stopping'])
+                jobs.after_poll()
+                self.assertEqual(j['state'], 'stopped')
+                self.assertEqual(len(self.stub.calls_of('start')), starts)
+                self.assertEqual(len(self.stub.calls_of('wt_merge')), int(stage == 'submitted'))
+                self.assertIn(w['sid'], [req['sid'] for req in self.stub.calls_of('stop')])
+
+    def test_queued_stop_survives_failed_save_without_automatic_replay(self):
+        app, j, w, _ = self.finished()
+        jobs = app.feat.master
+        gate = mock.Mock()
+        gate.acquire.return_value = False
+        with mock.patch.dict(jobs.operations, {j['id']: gate}), mock.patch.object(jobs.mem, 'save', side_effect=OSError()):
+            result = jobs.stop(j['id'])['job']
+            self.assertEqual(result['state'], 'stopping')
+            self.assertEqual(result['events'][-1]['kind'], 'stop_unsaved')
+        with mock.patch.object(app, '_call', side_effect=server.HttpError(502, 'lost reply')) as send:
+            jobs.after_poll()
+            self.assertEqual(send.call_count, 2)
+            jobs.after_poll()
+            self.assertEqual(send.call_count, 2)
+        restarted = self.make(stub=self.stub, state=self.state).feat.master
+        restarted.after_poll()
+        self.assertFalse(self.stub.calls_of('stop'))
+        self.assertEqual(restarted.jobs[j['id']]['state'], 'stopping')
+        self.assertEqual(restarted.stop(j['id'])['job']['state'], 'stopped')
+
+    def test_stop_attempts_all_chats_even_when_storage_is_full(self):
+        app, j, w, _ = self.finished()
+        jobs = app.feat.master
+        with mock.patch.object(jobs.mem, 'save', side_effect=OSError()), self.assertRaises(server.HttpError):
+            jobs.stop(j['id'])
+        self.assertEqual({r['sid'] for r in self.stub.calls_of('stop')}, {j['master']['sid'], w['sid']})
+        self.assertEqual(j['state'], 'stopping')
+        self.assertEqual(jobs.stop(j['id'])['job']['state'], 'stopped')
+
     def test_stop_keeps_merged_and_skips_failed_before_launch(self):
         app = self.make()
         jobs = app.feat.master
@@ -636,6 +722,23 @@ class MasterAgentServerTest(unittest.TestCase):
             app.post('/api/master/tool', {'from': dict(machine='studio', sid=j['master']['sid']),
                 'do': 'start', 'task': 'Extra', 'task_id': 't3'})
         self.assertEqual(len(self.stub.calls_of('start')), 1)
+
+    def test_failed_worker_reservation_neither_starts_nor_strands_work(self):
+        app = self.make()
+        jobs = app.feat.master
+        jid = app.post('/api/master', dict(goal='First', machine='studio', folder='repo'))['job']['id']
+        workers = jobs.jobs[jid]['workers']
+        with mock.patch.object(jobs.mem, 'save', side_effect=OSError()), \
+                mock.patch.object(jobs, '_start_worker_now') as start:
+            with mock.patch.object(jobs, '_must_queue', return_value='busy'), self.assertRaises(server.HttpError) as err:
+                jobs._tool_start(jid, dict(task='Review'))
+            self.assertEqual(err.exception.code, 503)
+            self.assertFalse(workers)
+            workers['w'] = dict(id='w', state='queued', req_machine='studio')
+            with mock.patch.object(jobs, '_pick_machine', return_value=('studio', None)), self.assertRaises(server.HttpError):
+                jobs._drain_queued(jid)
+            self.assertEqual(workers['w']['state'], 'queued')
+            start.assert_not_called()
 
     def test_one_fleet_copy_per_queue_decision(self):
         app = self.make()
@@ -1234,6 +1337,7 @@ class MasterAgentServerTest(unittest.TestCase):
             m._deliver_event(j)
             send.assert_called_once()
             self.assertNotIn('private', send.call_args.args[0]['text'])
+            self.assertIs(send.call_args.args[0]['wake'], False)
         argv = sb_mod.codex_argv(dict(master_job=True, cwd='.', opts={'bypass': True}), 'codex')
         self.assertIn('read-only', argv)
         self.assertNotIn('--dangerously-bypass-approvals-and-sandbox', argv)
@@ -1258,6 +1362,26 @@ class MasterAgentServerTest(unittest.TestCase):
             self.assertEqual(checks.verdict(raw)[0], 'not checked')
         self.assertEqual(checks.verdict('{"result":"passed","reason":"verified"}'), ('passed','verified'))
         self.assertEqual(checks.reviewer([dict(agent='codex', id='work', signed_in=True)], 'claude'), ('codex','work'))
+
+    def test_failed_check_save_keeps_mode_report_and_pictures(self):
+        app, job, worker, _ = self.finished()
+        master = app.feat.master
+        worker['check'] = dict(status='passed')
+        report = dict(status='passed', head='b' * 40, pictures=['original'])
+        key = worker['task_id']
+        with mock.patch.object(master, '_save', side_effect=server.HttpError(503, 'disk full')):
+            with self.assertRaisesRegex(server.HttpError, 'disk full'):
+                master._action(job['id'], dict(action='mode', worker=worker['id'], mode='person'))
+            self.assertEqual(job['modes'][key], 'review')
+            self.assertEqual(worker['mode'], 'review')
+            self.assertEqual(worker['check'], dict(status='passed'))
+            worker['state'] = 'merged'
+            job['final'] = report
+            job['picture_history'] = []
+            with self.assertRaisesRegex(server.HttpError, 'disk full'):
+                master._begin(job, None)
+            self.assertIs(job['final'], report)
+            self.assertEqual(job['picture_history'], [])
 
     def test_fresh_review_restart_and_final(self):
         app, j, w, src = self.finished()
@@ -1367,6 +1491,27 @@ class MasterAgentServerTest(unittest.TestCase):
         self.assertNotIn(json.dumps(['laptop','/tmp/repo']), app.feat.master.commands)
         self.assertEqual([t['title'] for t in app.get(path[:-7])['job']['tasks']], ['First','Second'])
         self.assertFalse(self.stub.calls_of('wt_issues'))
+
+    def test_failed_policy_saves_do_not_allow_more_work(self):
+        app, j, w, _ = self.finished('person')
+        master = app.feat.master
+        master.action(j['id'], dict(action='check', worker=w['id']))
+        old = dict(j['limits'])
+        with mock.patch.object(master.mem, 'save', side_effect=OSError()):
+            with self.assertRaises(server.HttpError):
+                master.action(j['id'], dict(action='override', worker=w['id'], head='a'*40, base_head='b'*40))
+            self.assertFalse(w['check'].get('override'))
+            with self.assertRaises(server.HttpError):
+                master.update_limits(j['id'], dict(limits=dict(max_workers=99)))
+            self.assertEqual(j['limits'], old)
+
+    def test_no_review_tree_without_start_commit(self):
+        app, j, w, _ = self.finished()
+        w.pop('start_head')
+        before = len(self.stub.calls_of('wt_create'))
+        with self.assertRaises(server.HttpError):
+            app.feat.master.action(j['id'], dict(action='check', worker=w['id']))
+        self.assertEqual(len(self.stub.calls_of('wt_create')), before)
 
     def test_person_only_override(self):
         app, j, w, src = self.finished('person')
@@ -1533,6 +1678,48 @@ class MasterAgentServerTest(unittest.TestCase):
         self.assertTrue(self.stub.calls_of('wt_merge')[0]['verify_only'])
         self.assertEqual([req['branch'] for req in self.stub.calls_of('wt_merge')],
                          ['sb/' + job['id'] + '/' + wid for wid in ids])
+
+    def test_interrupted_conflict_preview_never_sends_or_persists_copies(self):
+        app, j, w, src = self.finished()
+        jid, wid = j['id'], w['id']
+        self.passed(app, jid, wid)
+        master = app.feat.master
+        with mock.patch.object(master, '_drain_merges'):
+            app.post('/api/master/tool', {'from': src, 'do': 'merge', 'worker': wid})
+        entry = j['merge_queue'][0]
+        entry['state'] = 'merging'
+        master._save()
+        app = self.make(stub=self.stub, state=self.state)
+        path = '/api/master/' + jid
+        body = dict(action='inspect_conflict', merge=entry['id'])
+        self.stub.merge_outcomes[w['branch']] = dict(ok=True, merged=False, conflict=True,
+            copies='integration and worker previews', files=['file.txt'])
+        with self.assertRaises(server.HttpError) as bad:
+            app.post(path + '/checks', dict(body, by='chat'))
+        self.assertEqual(bad.exception.code, 403)
+        self.assertFalse(self.stub.calls_of('wt_merge'))
+        out = app.post(path + '/checks', body)['job']['merge_queue'][0]
+        self.assertEqual(out['copies'], 'integration and worker previews')
+        self.assertEqual(out['state'], 'uncertain')
+        self.assertNotIn('copies', app.get(path)['job']['merge_queue'][0])
+        call = self.stub.calls_of('wt_merge')[-1]
+        self.assertTrue(call['verify_only'] and call['inspect_conflict'])
+        self.assertEqual((call['head'], call['base_head']), (entry['head'], entry['base_head']))
+        reads = len(self.stub.calls_of('wt_status'))
+        with mock.patch.object(app.feat.master, '_tool_message') as send:
+            result = app.post('/api/master/tool', {'from': src, 'do': 'merge', 'worker': wid})
+            self.assertEqual(len(self.stub.calls_of('wt_status')), reads)
+            self.assertEqual(result['merge']['state'], 'conflict')
+            send.assert_not_called()
+
+    def test_missing_merge_result_never_authorizes_a_second_merge(self):
+        app, j, w, src = self.finished()
+        self.passed(app, j['id'], w['id'])
+        self.stub.merge_outcomes[w['branch']] = dict(ok=True)
+        for attempt in range(2):
+            reply = app.post('/api/master/tool', {'from': src, 'do': 'merge', 'worker': w['id']})
+            self.assertEqual(reply['merge']['state'], 'uncertain')
+        self.assertEqual([r['verify_only'] for r in self.stub.calls_of('wt_merge')], [False, True])
 
     def test_stop_keeps_lost_merge_pending_until_verified(self):
         app = self.make()

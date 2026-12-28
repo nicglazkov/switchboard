@@ -6,6 +6,7 @@ import sys
 from tempfile import mkdtemp
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if not all((ROOT / path).is_file() for path in ('server/server.py', 'server/fleet.py', 'server/schedules.py',
@@ -73,6 +74,32 @@ class TimeMathTest(unittest.TestCase):
         sat = ts(2026, 10, 31, 9, 0)
         sun = sch_mod.next_run(rule, sat)
         self.assertEqual(sun - sat, 25 * 3600)
+
+    def test_future_anchor_and_epoch_anchor(self):
+        rule = {'kind': 'custom', 'every': {'unit': 'days', 'count': 2}, 'anchor': '2026-06-11',
+                'time': '09:00', 'tz': 'America/Los_Angeles'}
+        self.assertEqual(sch_mod.next_run(rule, ts(2026, 6, 1, 8, 0)), ts(2026, 6, 11, 9, 0))
+        rule.update(every={'unit': 'hours', 'count': 1}, anchor_ts=0)
+        self.assertEqual(sch_mod.next_run(rule, 120), 3600)
+        rule['anchor_ts'] = None
+        self.assertEqual(sch_mod.next_run(rule, 120), 3720)
+
+    def test_leap_day_across_century(self):
+        rule = {'kind': 'custom', 'cron': '0 9 29 2 *', 'tz': 'America/Los_Angeles'}
+        self.assertEqual(sch_mod.next_run(rule, ts(2096, 2, 29, 9, 0)), ts(2104, 2, 29, 9, 0))
+
+    def test_extreme_date_is_a_bad_request(self):
+        with self.assertRaisesRegex(ValueError, 'within a year'):
+            sch_mod.parse_rule({'kind': 'once', 'date': '9999-12-31', 'time': '23:59'},
+                               'America/Los_Angeles', ts(2026, 1, 1, 0, 0), ValueError)
+
+    def test_custom_anchor_outside_utc_range(self):
+        rule = {'kind': 'custom', 'every': {'unit': 'days', 'count': 2}, 'anchor': '9999-12-31',
+                'time': '23:59', 'tz': 'America/Los_Angeles'}
+        now = ts(2026, 1, 1, 0, 0)
+        with self.assertRaises(ValueError):
+            sch_mod.parse_rule(rule, rule['tz'], now, ValueError)
+        self.assertIsNone(sch_mod.next_run(rule, now))
 
     def test_weekly_and_custom_rules(self):
         # 2026-06-01 is Monday.
@@ -149,6 +176,19 @@ class SchedulesServerTest(unittest.TestCase):
         self.assertEqual(sk['history'][0]['state'], 'skipped')
         self.assertEqual(datetime.fromtimestamp(sk['next_at'], LA).day, 4)
 
+    def test_missing_schedule_callback_uses_confirmed_start(self):
+        later = self.app.feat.later
+        sc = dict(id='schedule', active_later='q')
+        later.items.append(dict(id='q', state='started', schedule={'id': 'schedule'}, machine='desk', sid='chat'))
+        st = self.app.fleet.state['desk']
+        st.update(online=True, agents_ok=False, slow=False, error=None, sessions=[dict(sid='chat', status='idle')])
+        self.assertTrue(later.schedules._is_running(sc))
+        st.update(agents_ok=True)
+        self.assertFalse(later.schedules._is_running(sc))
+        for signals in (dict(turn_open=True), dict(state='blocked'), dict(asks=['question']), dict(status='busy')):
+            st['sessions'][0] = dict({'sid': 'chat', 'status': 'idle'}, **signals)
+            self.assertTrue(later.schedules._is_running(sc))
+
     def test_unconfirmed_launch_keeps_its_place(self):
         sc = self.create(rule={'kind': 'daily', 'time': '09:00', 'tz': 'America/Los_Angeles'})
         schedules = self.app.feat.later.schedules
@@ -157,6 +197,51 @@ class SchedulesServerTest(unittest.TestCase):
             saved['active_later'] = 'missing'
             schedules.on_later_done({'id': 'missing', 'state': state, 'schedule': {'id': sc['id']}})
             self.assertTrue(schedules._is_running(saved))
+            self.assertIn('Starts later', schedules.view(saved)['hold_reason'])
+
+    def test_retry_holds_next_occurrence_even_after_restart(self):
+        sc = self.create()
+        later = self.app.feat.later
+        self.app.fleet.state['desk']['online'] = False
+        later.schedules.run_now(sc['id'])
+        lid = later.items[0]['id']
+        later.post({'op': 'cancel', 'id': lid})
+        cancelled = dict(later.items[0])
+        self.assertFalse(later.schedules.all()[0]['running'])
+        later.post({'op': 'retry', 'id': lid, 'when': {'kind': 'at', 'at': self.now[0] + 7200}})
+        later.schedules.on_later_done(cancelled)
+        self.assertTrue(later.schedules.all()[0]['running'])
+        self.app = self.boot()
+        later = self.app.feat.later
+        self.now[0] += 3600
+        later.tick()
+        self.assertEqual([(x['id'], x['state']) for x in later.items], [(lid, 'waiting')])
+        self.assertEqual(later.schedules.all()[0]['history'][0]['state'], 'skipped')
+
+    def test_clearing_a_cancelled_item_after_a_failed_retry_save_releases_the_schedule(self):
+        sc = self.create()
+        later = self.app.feat.later
+        self.app.fleet.state['desk']['online'] = False
+        later.schedules.run_now(sc['id'])
+        lid = later.items[0]['id']
+        later.post({'op': 'cancel', 'id': lid})
+        with mock.patch.object(later, '_save', side_effect=OSError):
+            with self.assertRaises(server.HttpError):
+                later.post({'op': 'retry', 'id': lid, 'when': {'kind': 'at', 'at': self.now[0] + 7200}})
+        self.assertEqual(later.items[0]['state'], 'cancelled')
+        later.post({'op': 'clear', 'id': lid})
+        self.assertFalse(later.schedules.all()[0]['running'])
+        self.assertFalse(self.boot().feat.later.schedules.all()[0]['running'])
+
+    def test_interrupted_retry_releases_only_confirmed_non_starts(self):
+        sc = self.create()
+        later = self.app.feat.later
+        saved = later.schedules.items[0]
+        for state in ('unclear', 'failed', 'cancelled'):
+            saved['active_later'] = 'interrupted'
+            later.items[:] = [dict(id='interrupted', state=state, schedule={'id': sc['id']})]
+            later.schedules._recover_started()
+            self.assertEqual('active_later' in saved, state == 'unclear')
 
     def test_saved_start_without_callback_releases_only_when_idle(self):
         sc = self.create()
@@ -171,6 +256,42 @@ class SchedulesServerTest(unittest.TestCase):
         self.assertFalse(later.schedules._is_running(saved))
         machine['online'] = False
         self.assertTrue(later.schedules._is_running(saved))
+
+    def test_incomplete_last_run_neither_releases_nor_breaks_schedule(self):
+        self.create()
+        schedules = self.app.feat.later.schedules
+        for malformed in ({}, {'machine': 'desk'}, {'machine': ['desk'], 'sid': 'previous'}):
+            schedules.items[0]['active_chat'] = malformed
+            row = schedules.all()[0]
+            self.assertTrue(row['running'])
+            self.assertIn('Check Chats', row['hold_reason'])
+
+    def test_missing_chat_explains_skips_once_across_restart(self):
+        self.create(name='Daily check')
+        schedules = self.app.feat.later.schedules
+        saved = schedules.items[0]
+        saved.update(active_chat=dict(machine='desk', sid='previous'), last_run=self.now[0])
+        for day in (1, 2):
+            self.now[0] = ts(2026, 6, day, 9, 0)
+            schedules = self.app.feat.later.schedules
+            machine = self.app.fleet.state['desk']
+            machine.update(online=True, sessions=[], agents_ok=True, slow=False, error=None)
+            schedules.tick()
+            row = schedules.all()[0]
+            self.assertTrue(row['running'])
+            self.assertIn('Check Chats', row['hold_reason'])
+            self.assertEqual(row['history'][0]['reason'], row['hold_reason'])
+            self.assertEqual(row['history'][0]['state'], 'skipped')
+            self.assertFalse(self.app.feat.later.items)
+            notices = self.app.feat.activity.view()['items']
+            self.assertEqual(sum('Daily check' in n['title'] for n in notices), 1)
+            if day == 1:
+                self.app = self.boot()
+        machine.update(online=False, sessions=[dict(sid='previous', status='idle')])
+        self.assertIn('connection', schedules.all()[0]['hold_reason'])
+        machine.update(online=True)
+        self.assertNotIn('hold_reason', schedules.all()[0])
+        self.assertFalse(schedules.all()[0]['running'])
 
     def test_never_runs_two_at_once(self):
         sc = self.create(rule={'kind': 'daily', 'time': '09:00', 'tz': 'America/Los_Angeles'})
@@ -203,6 +324,38 @@ class SchedulesServerTest(unittest.TestCase):
         self.now[0] = ts(2026, 6, 3, 9, 0)
         self.app.feat.later.tick()
         self.wait_started(sc['id'], count=2)
+
+    def test_unreadable_budget_blocks_manual_and_queued_runs(self):
+        from unittest.mock import patch
+        sc = self.create(missed='run')
+        later = self.app.feat.later
+        with patch.object(self.app.feat.budget_for('default'), 'status', side_effect=OSError()):
+            with self.assertRaises(server.HttpError) as cm:
+                later.schedules.run_now(sc['id'])
+            self.assertEqual(cm.exception.code, 409)
+            item = dict(later.schedules.items[0], schedule={'id': sc['id']}, when={'kind': 'on'})
+            self.assertIn('hard limit', later._waits(item, self.now[0], later._once()))
+
+    def test_locked_budget_retries_once_inside_grace(self):
+        from unittest.mock import patch
+        sc = self.create(rule={'kind': 'once', 'date': '2026-06-01', 'time': '09:00', 'tz': 'America/Los_Angeles'})
+        budget = self.app.feat.budget_for('default')
+        budget.path.write_text('{}')
+        original = Path.read_bytes
+
+        def busy(path):
+            if path == budget.path:
+                raise PermissionError
+            return original(path)
+
+        self.now[0] = sc['next_at']
+        with patch.object(Path, 'read_bytes', busy):
+            self.app.feat.later.tick()
+            self.assertFalse(self.app.feat.later.items)
+            self.assertEqual(self.app.feat.later.schedules.items[0]['next_at'], sc['next_at'])
+        self.now[0] += 1
+        self.app.feat.later.tick()
+        self.wait_started(sc['id'])
 
     def test_respects_budget_hard_limit(self):
         sc = self.create(missed='run')

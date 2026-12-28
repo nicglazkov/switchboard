@@ -22,6 +22,14 @@ fn usage_scope(a: &Account, split: bool, source: Option<&str>) -> (bool, bool) {
     (!split, !split || source.is_some_and(|name| a.machines.iter().any(|m| m.machine == name)))
 }
 
+fn shows_chat_on(a: &Account, split_default: bool, machine: &str) -> bool {
+    (!split_default && a.agent != Agent::Codex) || a.machines.iter().any(|m| m.machine == machine)
+}
+
+fn remove_target<'a>(accounts: &'a [Account], key: &str) -> Option<&'a Account> {
+    accounts.iter().find(|a| ac::usage_key(a) == key)
+}
+
 const INSPECTOR_W: f32 = 380.;
 
 // Include both table gutters, row padding and every inter-column gap.
@@ -231,7 +239,18 @@ impl AccountsView {
                     f.step = Step::SignIn;
                 }
             }
-            Some(Show::Remove(id)) => self.remove = Some((id, false)),
+            Some(Show::Remove(id)) => {
+                let key = self
+                    .app
+                    .read(cx)
+                    .usage_groups()
+                    .iter()
+                    .flat_map(|g| &g.members)
+                    .find(|a| a.id == id)
+                    .map(ac::usage_key)
+                    .unwrap_or(id);
+                self.remove = Some((key, false));
+            }
             None => {}
         }
         cx.notify();
@@ -762,10 +781,12 @@ impl Render for AccountsView {
         }
         if self.add.is_some() {
             body = body.child(self.add_sheet(&t, window, cx));
-        } else if let Some((id, del)) = self.remove.clone()
-            && let Some(a) = sel.as_ref().filter(|a| a.id == id).or_else(|| accts.iter().find(|a| a.id == id))
-        {
-            body = body.child(self.remove_sheet(&t, a, del, cx));
+        } else if let Some((key, del)) = self.remove.clone() {
+            if let Some(a) = remove_target(&accts, &key) {
+                body = body.child(self.remove_sheet(&t, a, del, cx));
+            } else {
+                self.remove = None;
+            }
         }
         crate::frame::framed(window, &t, "Accounts", body)
     }
@@ -1509,7 +1530,7 @@ impl AccountsView {
             .sessions()
             .into_iter()
             .filter(|s| s.alive && ac::account_of(s) == a.id)
-            .filter(|s| !split_default || a.machines.iter().any(|m| m.machine == s.machine))
+            .filter(|s| shows_chat_on(a, split_default, &s.machine))
             .map(|s| (s.topic.clone(), s.machine_label.clone(), s.activity == sb_core::model::Activity::Working))
             .take(6)
             .collect();
@@ -1560,7 +1581,7 @@ impl AccountsView {
         }
         body = body.child(comps);
         // Footer
-        let acct2 = a.clone();
+        let remove_key = ac::usage_key(a);
         let mut foot = div()
             .flex_none()
             .px(px(20.))
@@ -1575,7 +1596,7 @@ impl AccountsView {
             let bad = t.bad;
             foot = foot.child(ui::ghost(t, "ins-remove", Some("Remove"), None).text_color(bad).on_click(cx.listener(
                 move |this, _: &ClickEvent, _, cx| {
-                    this.remove = Some((acct2.id.clone(), false));
+                    this.remove = Some((remove_key.clone(), false));
                     cx.notify();
                 },
             )));
@@ -1964,13 +1985,16 @@ impl AccountsView {
                     })
                     .child(field_lbl(t, "Color"));
                 let mut sw = div().flex().gap(px(10.));
-                for i in 0..COLORS.len() {
+                for (i, (label, ..)) in COLORS.iter().enumerate() {
                     let on = f.color == i;
                     let c = au::color(Color::Named(i), t);
                     let ink = t.ink;
                     sw = sw.child(
                         div()
                             .id(SharedString::from(format!("add-color-{i}")))
+                            .role(gpui::Role::RadioButton)
+                            .aria_label(*label)
+                            .aria_selected(on)
                             .size(px(28.))
                             .rounded_full()
                             .bg(c)
@@ -2318,10 +2342,19 @@ impl AccountsView {
         let app = self.app.read(cx);
         let everywhere = only_own_codex(app, a);
         let own: Vec<_> = a.machines.iter().filter(|m| own_codex_on(app, a, &m.machine)).map(|m| &*m.label).collect();
-        let line = remove_line(&own, everywhere);
+        let line = match a.machines.as_slice() {
+            [m] if a.agent == Agent::Codex && !everywhere => format!(
+                "Switchboard stops using it on {}. Its chats stay in its folder unless you delete that too.",
+                m.label
+            ),
+            _ => remove_line(&own, everywhere),
+        };
         let machines = self.removes(a, delete, cx);
         let check = div()
             .id("rm-delete")
+            .role(gpui::Role::CheckBox)
+            .aria_label("Also delete the account folder")
+            .aria_toggled(if delete { gpui::Toggled::True } else { gpui::Toggled::False })
             .flex()
             .items_center()
             .gap(px(8.))
@@ -2411,7 +2444,7 @@ impl AccountsView {
                                 for (m, delete) in machines {
                                     let body = serde_json::json!({"op": "remove", "machine": m, "account": id, "delete": delete});
                                     let me = cx.entity().downgrade();
-                                    let id2 = id.clone();
+                                    let key = ac::usage_key(&acct);
                                     let (left, failed) = (left.clone(), failed.clone());
                                     this.app.update(cx, |s, cx| {
                                         s.account_op(body, cx, move |res, cx| {
@@ -2423,8 +2456,10 @@ impl AccountsView {
                                                 return;
                                             }
                                             let _ = me.update(cx, |v, cx| {
-                                                v.remove = None;
-                                                if v.sel.as_deref() == Some(id2.as_str()) {
+                                                if v.remove.as_ref().is_some_and(|r| r.0 == key) {
+                                                    v.remove = None;
+                                                }
+                                                if v.sel.as_deref() == Some(key.as_str()) {
                                                     v.sel = None;
                                                 }
                                                 cx.notify();
@@ -2482,6 +2517,19 @@ mod tests {
         assert_eq!(usage_scope(&a, true, Some("laptop")), (false, false));
         assert_eq!(usage_scope(&a, true, None), (false, false));
         assert_eq!(usage_scope(&a, false, None), (true, true));
+    }
+
+    #[test]
+    fn codex_details_and_removal_stay_on_the_selected_computer() {
+        let studio = Account { agent: Agent::Codex, ..account("work") };
+        let mut other = studio.clone();
+        other.machines[0].machine = "tower".into();
+        let key = ac::usage_key(&studio);
+        assert!(shows_chat_on(&studio, false, "studio"));
+        assert!(!shows_chat_on(&studio, false, "tower"));
+        let list = [other, studio];
+        assert_eq!(remove_target(&list, &key).unwrap().machines[0].machine, "studio");
+        assert!(remove_target(&list[..1], &key).is_none());
     }
 
     fn typed(v: &AccountsView, cx: &App) -> Option<String> {

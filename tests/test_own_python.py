@@ -398,11 +398,28 @@ class Pack(Fetch):
         self.assertIn('Python was not added, so no kit was made.', out)
         self.assertFalse(kit.exists())
 
+    def test_failed_vendor_download_cleans_up_partial_wheels(self):
+        self.shim('python3', f"""#!/bin/bash
+if [ "$1 $2" = "-m pip" ]; then
+    while [ "$1" != -d ]; do [ "$#" -gt 0 ] || exit 1; shift; done
+    echo "$2" > "$HOME/wheels"
+    touch "$2/partial.whl"
+    exit 1
+fi
+exec "{sys.executable}" "$@"
+""")
+        code, out = self.run_script(INSTALL / 'pack-server-kit.sh', '--out', str(self.tmp / 'packed'),
+                                    '--no-binaries', '--no-sources', '--no-python', TMPDIR=str(self.tmp),
+                                    PATH=f'{self.fake}:/usr/bin:/bin:/usr/sbin:/sbin')
+        self.assertEqual(code, 0, out)
+        self.assertIn('without server/vendor', out)
+        self.assertFalse(Path((self.home / 'wheels').read_text().strip()).exists())
+
     def test_what_the_public_copy_leaves_out_is_in_no_kit(self):
         repo = self.tmp / 'repo'
         for d in ('server', 'agent', 'scripts/install'):
             shutil.copytree(scripts.ROOT / d, repo / d, ignore=shutil.ignore_patterns('__pycache__'))
-        for f in ('LICENSE', 'native/Cargo.toml', 'native/scripts/artifact_paths.py', 'native/scripts/limits.json',
+        for f in ('LICENSE', 'branding.toml', 'native/Cargo.toml', 'native/scripts/artifact_paths.py', 'native/scripts/limits.json',
                   'native/crates/sb-core/src/term/schemes.json'):
             (repo / f).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(scripts.ROOT / f, repo / f)
@@ -422,6 +439,7 @@ class Pack(Fetch):
             with tarfile.open(self.tmp / 'p' / 'switchboard-server-kit.tar.gz') as tar:
                 names = tar.getnames()
             self.assertIn('switchboard-server-kit/native/Cargo.toml', names)
+            self.assertIn('switchboard-server-kit/branding.toml', names)
             self.assertEqual('switchboard-server-kit/native/spikes/try.rs' in names, there)
 
 

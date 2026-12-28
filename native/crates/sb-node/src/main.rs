@@ -342,6 +342,21 @@ pub(crate) async fn http_json(
     body: Option<&Value>,
     patience: Duration,
 ) -> Result<(u16, Value), String> {
+    match request_json(addr, method, path, body, patience).await {
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Err(format!("The hub at {addr} didn't answer.")),
+        Err(e) => Err(format!("Can't reach the hub at {addr} ({e}).")),
+        Ok(o) => Ok(o),
+    }
+}
+
+/// Only a refused connection proves that nobody took the request.
+async fn request_json(
+    addr: &str,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    patience: Duration,
+) -> std::io::Result<(u16, Value)> {
     let text = body.map(Value::to_string).unwrap_or_default();
     let io = async {
         let mut s = tokio::net::TcpStream::connect(addr).await?;
@@ -350,14 +365,10 @@ pub(crate) async fn http_json(
             "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{kind}Content-Length: {}\r\nConnection: close\r\n\r\n{text}",
             text.len()
         );
-        s.write_all(req.as_bytes()).await?;
-        read_http_answer(&mut s).await
+        s.write_all(req.as_bytes()).await.map_err(std::io::Error::other)?;
+        read_http_answer(&mut s).await.map_err(std::io::Error::other)
     };
-    match tokio::time::timeout(patience, io).await {
-        Err(_) => Err(format!("The hub at {addr} didn't answer.")),
-        Ok(Err(e)) => Err(format!("Can't reach the hub at {addr} ({e}).")),
-        Ok(Ok(o)) => Ok(o),
-    }
+    tokio::time::timeout(patience, io).await.map_err(|_| std::io::ErrorKind::TimedOut)?
 }
 
 async fn pair(args: &[String]) -> i32 {
@@ -721,10 +732,8 @@ fn install() -> i32 {
             // A node that is running can't be replaced on Windows, but it can be renamed: move it aside first.
             // Old ones still running stay until they exit; the next install clears them.
             if cfg!(windows) && dest.exists() {
-                for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-                    if e.file_name().to_string_lossy().ends_with(".old") {
-                        let _ = std::fs::remove_file(e.path());
-                    }
+                for old in uninstall::old_programs(&dest) {
+                    let _ = std::fs::remove_file(old);
                 }
                 let _ = std::fs::rename(&dest, dest.with_extension(format!("{}.old", std::process::id())));
             }
@@ -859,7 +868,6 @@ fn uninstall(args: &[String]) -> i32 {
             .chain(uninstall::with_copies(&key_places.roster))
             .chain(uninstall::with_copies(&key_places.blocked))
             .chain(uninstall::with_copies(&key_places.port))
-            .chain(uninstall::half_written(&key_places.port))
             .collect(),
         paired: uninstall::with_copies(&key_places.paired)
             .into_iter()
@@ -978,7 +986,30 @@ fn taken_for_good(times: u32, hub: &str) -> String {
 }
 
 #[cfg(test)]
-static PARKED_LINKS: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkWait {
+    Backoff,
+    Locked,
+    Parked,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static LINK_WAIT: tokio::sync::watch::Sender<Option<LinkWait>>;
+}
+
+#[cfg(test)]
+fn observed_wait(state: LinkWait) {
+    let _ = LINK_WAIT.try_with(|tx| {
+        tx.send_if_modified(|last| {
+            if *last == Some(state) {
+                return false;
+            }
+            *last = Some(state);
+            true
+        });
+    });
+}
 
 /// `run`: link with the token in node.json. With no token it waits for `pair` to write one instead of exiting,
 /// since the user service (KeepAlive, Restart=always) would only start it again at once, over and over.
@@ -1106,8 +1137,18 @@ async fn run_link(
         match load_from(path) {
             Ok(c) => {
                 let fresh = parked.as_ref().is_none_or(|p| p.token != c.token);
+                #[cfg(test)]
+                let mut locked = false;
                 let due = parked.as_ref().is_some_and(|p| {
-                    p.until.is_some_and(|t| Instant::now() >= t) && !(p.replaced && link::held_elsewhere(&lock))
+                    if p.until.is_none_or(|t| Instant::now() < t) {
+                        return false;
+                    }
+                    let blocked = p.replaced && link::held_elsewhere(&lock);
+                    #[cfg(test)]
+                    {
+                        locked = blocked;
+                    }
+                    !blocked
                 });
                 if fresh || due {
                     said = false;
@@ -1135,8 +1176,6 @@ async fn run_link(
                     let stop = replaced && times >= slow.replaced_most;
                     if stop {
                         link::log(taken_for_good(times, &c.hub));
-                        #[cfg(test)]
-                        PARKED_LINKS.lock().unwrap().push(path.to_path_buf());
                     } else if linked || before.is_none_or(|p| p.replaced != replaced) {
                         let (next, most) = (minutes(wait), minutes(slow.max));
                         link::log(if replaced {
@@ -1151,6 +1190,18 @@ async fn run_link(
                     }
                     let until = (!stop).then(|| Instant::now() + wait);
                     parked = Some(Parked { token: c.token, replaced, times, wait, until });
+                } else {
+                    // Observe a retry actually skipped by the loop, after the decision.
+                    #[cfg(test)]
+                    if let Some(p) = parked.as_ref().filter(|p| p.replaced) {
+                        observed_wait(if locked {
+                            LinkWait::Locked
+                        } else if p.until.is_none() {
+                            LinkWait::Parked
+                        } else {
+                            LinkWait::Backoff
+                        });
+                    }
                 }
             }
             // (the home computer need not be a machine in its own list: with keys on, that is not worth a word)
@@ -1802,7 +1853,7 @@ mod tests {
     }
 
     /// A hub where another node with this token already took over: it closes every link as replaced.
-    async fn replacing_hub() -> (String, Arc<AtomicUsize>) {
+    async fn replacing_hub(first_delay: Duration) -> (String, Arc<AtomicUsize>) {
         use futures_util::StreamExt;
         use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
         let hub = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1811,9 +1862,12 @@ mod tests {
         let n = tries.clone();
         tokio::spawn(async move {
             while let Ok((s, _)) = hub.accept().await {
-                n.fetch_add(1, SeqCst);
+                let first = n.fetch_add(1, SeqCst) == 0;
                 tokio::spawn(async move {
                     let Ok(mut ws) = tokio_tungstenite::accept_async(s).await else { return };
+                    if first && !first_delay.is_zero() {
+                        tokio::time::sleep(first_delay).await;
+                    }
                     let code = CloseCode::from(sb_hub::link_proto::CLOSE_REPLACED);
                     let _ = ws.close(Some(CloseFrame { code, reason: "".into() })).await;
                     while let Some(Ok(_)) = ws.next().await {}
@@ -1821,6 +1875,13 @@ mod tests {
             }
         });
         (addr, tries)
+    }
+
+    async fn wait_for_state(rx: &mut tokio::sync::watch::Receiver<Option<LinkWait>>, want: LinkWait) {
+        tokio::time::timeout(Duration::from_secs(15), rx.wait_for(|state| *state == Some(want)))
+            .await
+            .expect("the link never reached the expected state")
+            .expect("the node exited before reaching the expected state");
     }
 
     async fn wait_for_tries(tries: &AtomicUsize, want: usize, limit: Duration) -> usize {
@@ -1836,7 +1897,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_replaced_node_does_not_take_the_link_back_at_once() {
-        let (addr, tries) = replacing_hub().await;
+        let (addr, tries) = replacing_hub(Duration::ZERO).await;
         let d = scratch("replaced");
         let path = d.join("node.json");
         let c = NodeConfig {
@@ -1848,11 +1909,13 @@ mod tests {
             ..Default::default()
         };
         std::fs::write(&path, serde_json::to_string(&c).unwrap()).unwrap();
-        let node = tokio::spawn({
+        let (tx, mut rx) = tokio::sync::watch::channel(None);
+        let node = tokio::spawn(LINK_WAIT.scope(tx, {
             let path = path.clone();
             async move { run(&path, Duration::from_millis(10), SLOW, None).await }
-        });
+        }));
         assert!(wait_for_tries(&tries, 1, Duration::from_secs(10)).await >= 1, "it links once");
+        wait_for_state(&mut rx, LinkWait::Backoff).await;
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert_eq!(tries.load(SeqCst), 1, "it links once and then leaves the link to the other node");
         assert!(!node.is_finished());
@@ -1862,7 +1925,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_replaced_node_takes_the_link_back_only_when_no_node_here_has_it() {
-        let (addr, tries) = replacing_hub().await;
+        // The old 400 ms assertion could pass before the first replacement arrived.
+        let (addr, tries) = replacing_hub(Duration::from_millis(600)).await;
         let d = scratch("replaced-again");
         let path = d.join("node.json");
         let c = NodeConfig {
@@ -1878,12 +1942,13 @@ mod tests {
         let other = std::fs::File::create(lock_path(&path)).unwrap();
         other.try_lock().unwrap();
         assert!(link::held_elsewhere(&lock_path(&path)));
-        let node = tokio::spawn({
+        let (tx, mut rx) = tokio::sync::watch::channel(None);
+        let node = tokio::spawn(LINK_WAIT.scope(tx, {
             let path = path.clone();
             async move { run(&path, Duration::from_millis(10), QUICK, None).await }
-        });
+        }));
         assert!(wait_for_tries(&tries, 1, Duration::from_secs(10)).await >= 1, "initial connect");
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        wait_for_state(&mut rx, LinkWait::Locked).await;
         assert_eq!(tries.load(SeqCst), 1, "the two would take the link from each other in turns");
         // that node is gone (it was run by hand, and stopped): this one is the machine's node again
         drop(other);
@@ -1898,7 +1963,7 @@ mod tests {
     #[tokio::test]
     async fn a_node_replaced_three_times_in_a_row_stops_taking_the_link_back() {
         // another computer has this token: nothing on this one holds node.lock, and the hub keeps saying replaced
-        let (addr, tries) = replacing_hub().await;
+        let (addr, tries) = replacing_hub(Duration::ZERO).await;
         let d = scratch("replaced-elsewhere");
         let path = d.join("node.json");
         let c = NodeConfig {
@@ -1910,19 +1975,14 @@ mod tests {
             ..Default::default()
         };
         std::fs::write(&path, serde_json::to_string(&c).unwrap()).unwrap();
-        let node = tokio::spawn({
+        let (tx, mut rx) = tokio::sync::watch::channel(None);
+        let node = tokio::spawn(LINK_WAIT.scope(tx, {
             let path = path.clone();
             async move { run(&path, Duration::from_millis(10), QUICK, None).await }
-        });
+        }));
         // (waits of 100 and 200 ms, then it stops after 3 replacements)
         assert_eq!(wait_for_tries(&tries, 3, Duration::from_secs(10)).await, 3, "three tries before parking");
-        tokio::time::timeout(Duration::from_secs(15), async {
-            while !super::PARKED_LINKS.lock().unwrap().contains(&path) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the node parks after the third replacement");
+        wait_for_state(&mut rx, LinkWait::Parked).await;
         assert_eq!(tries.load(SeqCst), 3, "the two computers would trade the link for ever");
         assert!(!node.is_finished(), "it stays up, waiting to be paired again");
         // pairing this computer again gives it a token of its own, and it links at once
@@ -1936,7 +1996,7 @@ mod tests {
     #[tokio::test]
     async fn a_link_kept_for_a_long_stretch_starts_the_count_of_replacements_again() {
         // (here every link counts as kept long enough, so no run of three ever builds up)
-        let (addr, tries) = replacing_hub().await;
+        let (addr, tries) = replacing_hub(Duration::ZERO).await;
         let d = scratch("replaced-steady");
         let path = d.join("node.json");
         let c = NodeConfig {

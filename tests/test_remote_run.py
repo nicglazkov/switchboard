@@ -30,6 +30,9 @@ def _git(cwd, *args):
     )
     r = subprocess.run(['git', *args], cwd=str(cwd), env=e, capture_output=True, text=True)
     if r.returncode != 0:
+        if args[0] in ('push', 'clone'):
+            from tests.helpers import check_shell_denial
+            check_shell_denial(r, 'the Git shell')
         raise RuntimeError(f'git {args} failed ({r.returncode}): {r.stderr}')
     return r.stdout
 
@@ -67,6 +70,7 @@ class RemoteCommandTests(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix='sb-run-test-')).resolve()
         self._old_sb_home = sb.SB_HOME
         self._old_env = {k: os.environ.get(k) for k in ('HOME', 'SWITCHBOARD_HUB_URL', 'SWITCHBOARD_NODE_CONTROL')}
+        self.addCleanup(self._restore_environment)
         os.environ['SWITCHBOARD_HUB_URL'] = 'http://127.0.0.1:1'
         os.environ['SWITCHBOARD_NODE_CONTROL'] = '127.0.0.1:1'
 
@@ -96,7 +100,7 @@ class RemoteCommandTests(unittest.TestCase):
         self.dst = self.machines['studio']['claude'] / 'app'
         _git(self.machines['studio']['claude'], 'clone', str(origin), str(self.dst))
 
-    def tearDown(self):
+    def _restore_environment(self):
         sb.SB_HOME = self._old_sb_home
         for k, v in self._old_env.items():
             if v is None:
@@ -277,6 +281,19 @@ class RemoteCommandTests(unittest.TestCase):
         lines = counter.read_text(encoding='utf-8').splitlines()
         self.assertEqual(lines, ['tick'])
 
+    def test_darwin_snapshot_uses_mac_rules(self):
+        self.assertEqual(self._make_app().workspace._target_os('studio'), 'macos')
+
+    def test_bad_timeout_rejected_before_snapshot(self):
+        app = self._make_app()
+        with mock.patch.object(app.workspace, 'transfer') as transfer:
+            for bad in (0, -1, 10 ** 500, float('inf')):
+                with self.assertRaises(srv.HttpError) as refusal:
+                    app.workspace.start_remote_run(dict(machine='laptop', to='studio', src_folder='app',
+                                                        command='echo ok', timeout_s=bad))
+                self.assertEqual(refusal.exception.code, 400)
+            transfer.assert_not_called()
+
     def test_lost_command_reply_preserves_work_and_lookup(self):
         app = self._make_app()
         calls = []
@@ -395,12 +412,12 @@ class RemoteCommandTests(unittest.TestCase):
             self.assertEqual(ctx_o.exception.code, 403)
 
     def test_symlink_secret_fetch_blocked_output_masks_keys_and_owner_only_perms(self):
+        from tests.helpers import fixture_symlink
         app = self._make_app(studio_allowed=True)
         secret_tok = 'sk-' + 'ant-api03-' + '1234567890abcdefghijklmnopqrstuvwxyz1234567890'
         py_cmd = (
             "import os, pathlib; "
             "pathlib.Path('.env').write_text('FOO=bar\\n'); "
-            "os.symlink('.env', 'artifact.bin'); "
             f"print('TOKEN=' + {secret_tok!r}, flush=True)"
         )
         started = app.workspace.start_remote_run({
@@ -416,13 +433,19 @@ class RemoteCommandTests(unittest.TestCase):
         self.assertIn(sb.REDACTED, poll['output'])
 
         # Symlink pointing at .env cannot be fetched even under a benign name
-        with self.assertRaises(srv.HttpError) as ctx:
-            app.workspace.fetch_remote_file(rid, {'path': ['artifact.bin']})
-        self.assertIn(ctx.exception.code, (400, 403))
+        run_dir = self.machines['studio']['sb_home'] / 'runs' / rid
+        cwd = Path(sb._run_meta_read(run_dir)['cwd'])
+        self.assertIn(self.tmp, cwd.resolve().parents)
+        self.assertTrue((cwd / '.env').is_file())
+        with self.subTest(link='secret alias'):
+            fixture_symlink('.env', cwd / 'artifact.bin')
+            with self.assertRaises(srv.HttpError) as ctx:
+                app.workspace.fetch_remote_file(rid, {'path': ['artifact.bin']})
+            self.assertIn(ctx.exception.code, (400, 403))
+            self.assertIn('symlink', str(ctx.exception).lower())
 
         # Run directory, metadata, and output log are owner-only on POSIX
         if os.name != 'nt':
-            run_dir = self.machines['studio']['sb_home'] / 'runs' / rid
             self.assertEqual(run_dir.stat().st_mode & 0o077, 0)
             self.assertEqual((run_dir / 'meta.json').stat().st_mode & 0o077, 0)
             self.assertEqual((run_dir / 'output.log').stat().st_mode & 0o077, 0)

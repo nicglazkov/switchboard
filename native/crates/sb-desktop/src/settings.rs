@@ -12,7 +12,7 @@ use gpui::{
     Window, div, prelude::*, px, relative,
 };
 use gpui_base::input::{InputEvent, InputState, TextareaState};
-use sb_core::api::{ApiCapsView, ApiMachineRow, ApiMachines, ApiMcp, ApiPrefs, ApiRootDirs};
+use sb_core::api::{ApiCapsView, ApiMachineRow, ApiMachines, ApiMcp, ApiPrefs, ApiRootDirs, ApiSetup};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -419,8 +419,8 @@ pub struct SettingsView {
     dev_relay: Entity<InputState>,
     addr_err: Option<String>,
     addr_removing: Option<(String, f64)>,
-    /// A saved setup's Remove asks twice too: (its place in the list, when).
-    preset_removing: Option<(usize, f64)>,
+    /// A second click must still refer to the same saved setup.
+    preset_removing: Option<(usize, ApiSetup, f64)>,
     /// The open dropdown (Terminal's default shell), if any.
     drop: ui::Drop,
     /// Settings > Server (settings_server.rs).
@@ -428,6 +428,10 @@ pub struct SettingsView {
     /// Settings > Devices (settings_devices.rs).
     #[cfg(unix)]
     removal: crate::removal::Removal,
+    #[cfg(not(unix))]
+    removal_inventory: Option<crate::removal_inventory::Inventory>,
+    #[cfg(not(unix))]
+    reviewing_removal: bool,
     dev: devices_ui::Pane,
     phones: phones_ui::Pane,
     shared: shared_ui::Pane,
@@ -480,7 +484,7 @@ impl SettingsView {
 
     pub fn new(section: Section, window: &mut Window, cx: &mut Context<Self>) -> SettingsView {
         let app = crate::state::app(cx);
-        let field = cx.new(|cx| InputState::new(window, cx));
+        let field = cx.new(|cx| InputState::new(window, cx).placeholder("New value"));
         let add_id = cx.new(|cx| InputState::new(window, cx).placeholder("work"));
         let add_label = cx.new(|cx| InputState::new(window, cx).placeholder("Work"));
         let add_target = cx.new(|cx| InputState::new(window, cx).placeholder("user@192.0.2.10"));
@@ -497,7 +501,7 @@ impl SettingsView {
         let subs = vec![
             cx.subscribe_in(&addr, window, |this, _, ev: &InputEvent, window, cx| match ev {
                 InputEvent::PressEnter { .. } => this.add_address(window, cx),
-                InputEvent::Change if this.addr_err.is_some() => {
+                InputEvent::Change => {
                     this.addr_err = None;
                     cx.notify();
                 }
@@ -552,7 +556,7 @@ impl SettingsView {
             agy_off_ask: None,
             subs_ui: subs_ui::SubsUi::new(window),
             addr,
-            device_name: cx.new(|cx| InputState::new(window, cx)),
+            device_name: cx.new(|cx| InputState::new(window, cx).placeholder("Device name")),
             dev_relay,
             addr_err: None,
             addr_removing: None,
@@ -589,6 +593,10 @@ impl SettingsView {
             srv: Default::default(),
             #[cfg(unix)]
             removal: Default::default(),
+            #[cfg(not(unix))]
+            removal_inventory: None,
+            #[cfg(not(unix))]
+            reviewing_removal: false,
             dev: Default::default(),
             phones: Default::default(),
             shared: Default::default(),
@@ -658,20 +666,11 @@ impl SettingsView {
     }
 
     pub fn open_machine(&mut self, name: String, cx: &mut Context<Self>) {
-        colors::set_preview(None, cx);
-        if self.section == Section::Devices {
-            self.devices_close();
-        }
-        self.section = Section::Machines;
-        self.edit = None;
-        self.agy_off_ask = None;
-        self.answers_reveal = None;
+        let picker = self.picker.take().filter(|p| p.machine == name);
+        self.go(Section::Machines, cx);
+        self.picker = picker;
         self.error = None;
-        if self.picker.as_ref().is_some_and(|p| p.machine != name) {
-            self.picker = None;
-        }
         self.machine = Some(name.clone());
-        self.scroll.scroll_to_item(0);
         self.load_machine(name, cx);
         cx.notify();
     }
@@ -840,9 +839,16 @@ impl SettingsView {
     }
 
     fn start_edit(&mut self, e: Edit, value: String, window: &mut Window, cx: &mut Context<Self>) {
+        let hint = match &e {
+            Edit::Name(_) => "Computer name",
+            Edit::Root(_) => "Claude folder",
+            Edit::When(_) => "When to use this tool",
+            Edit::Limit(_) | Edit::SubMax(_) => "Sub-chat limit",
+        };
         self.edit = Some(e);
         self.error = None;
         self.field.update(cx, |f, cx| {
+            f.set_placeholder(hint, window, cx);
             f.set_value(value, window, cx);
             f.focus(window, cx);
         });
@@ -1383,12 +1389,13 @@ impl SettingsView {
         for (i, (h, label)) in IDLE_STOP_CHOICES.into_iter().enumerate() {
             seg = seg.child(ui::seg_btn(t, ("st-idle-stop", i), lit == Some(i), false).child(label).on_click(
                 cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.app.update(cx, |s, cx| {
-                        if let Some(p) = s.prefs.as_mut() {
-                            p.auto_stop_h = Some(h);
-                        }
-                        s.save_prefs(serde_json::json!({"auto_stop_h": h}), Some("Saved".into()), cx)
-                    })
+                    this.save_field(
+                        serde_json::json!({"auto_stop_h": h}),
+                        Some(h),
+                        |p| Some(&mut p.auto_stop_h),
+                        Some("Saved"),
+                        cx,
+                    )
                 }),
             ));
         }
@@ -1400,12 +1407,13 @@ impl SettingsView {
             for (i, (h, label)) in CMD_STOP_CHOICES.into_iter().enumerate() {
                 seg = seg.child(ui::seg_btn(t, ("st-cmd-stop", i), lit == Some(i), false).child(label).on_click(
                     cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.app.update(cx, |s, cx| {
-                            if let Some(p) = s.prefs.as_mut() {
-                                p.cmd_stop_h = Some(h);
-                            }
-                            s.save_prefs(serde_json::json!({"cmd_stop_h": h}), Some("Saved".into()), cx)
-                        })
+                        this.save_field(
+                            serde_json::json!({"cmd_stop_h": h}),
+                            Some(h),
+                            |p| Some(&mut p.cmd_stop_h),
+                            Some("Saved"),
+                            cx,
+                        )
                     }),
                 ));
             }
@@ -1531,7 +1539,8 @@ impl SettingsView {
             s.prefs.as_mut().and_then(|p| std::mem::replace(&mut p.chat_notify, val))
         };
         let was = self.app.update(cx, |s, _| put(s, Some(on)));
-        let (app, core) = (self.app.clone(), self.app.read(cx).core.clone());
+        let epoch = self.app.read(cx).prefs_epoch;
+        let (app, core) = (self.app.clone(), self.app.read(cx).page_core.clone());
         cx.spawn(async move |this, cx| {
             let body = if on {
                 serde_json::json!({ "chat_notify": true, "chat_notify_confirm": true })
@@ -1540,6 +1549,9 @@ impl SettingsView {
             };
             let res = cx.background_executor().spawn(async move { core.set_prefs(&body) }).await;
             app.update(cx, |s, cx| {
+                if s.prefs_epoch != epoch {
+                    return;
+                }
                 match res {
                     Ok(()) => s.load_prefs(|_, _| {}, cx),
                     Err(e) => {
@@ -1609,12 +1621,16 @@ impl SettingsView {
         let put =
             move |s: &mut AppState, on: Option<bool>| s.prefs.as_mut().and_then(|p| std::mem::replace(field(p), on));
         let was = self.app.update(cx, |s, _| put(s, Some(on)));
-        let (app, core) = (self.app.clone(), self.app.read(cx).core.clone());
+        let epoch = self.app.read(cx).prefs_epoch;
+        let (app, core) = (self.app.clone(), self.app.read(cx).page_core.clone());
         cx.spawn(async move |this, cx| {
             let body = serde_json::json!({ key: on });
             let res = cx.background_executor().spawn(async move { core.set_prefs(&body) }).await;
             // The window may be closed by now. A failure is still told, on the board.
             app.update(cx, |s, cx| {
+                if s.prefs_epoch != epoch {
+                    return;
+                }
                 match res {
                     Ok(()) => s.load_prefs(|_, _| {}, cx),
                     Err(e) => {
@@ -2069,10 +2085,30 @@ impl SettingsView {
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.add_address(window, cx))),
                     ),
             )
+            .children(saved.port_change(self.addr.read(cx).value().trim()).map(|(old, next)| {
+                ui::line_btn(t, "st-srv-port", 32.)
+                    .px(px(12.))
+                    .text_size(px(13.))
+                    .child(format!("Replace {old} with {next}"))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        let typed = this.addr.read(cx).value().to_string();
+                        let current = this.app.read(cx).settings.saved.port_change(&typed);
+                        if current != Some((old.clone(), next.clone())) {
+                            return;
+                        }
+                        this.app.update(cx, |s, cx| {
+                            if s.use_server(&next, cx).is_ok() {
+                                s.remove_server(&old, cx);
+                            }
+                        });
+                        this.addr.update(cx, |f, cx| f.set_value("", window, cx));
+                        cx.notify();
+                    }))
+            }))
             .child(match &self.addr_err {
                 Some(e) => ui::wrap(e.clone()).text_size(px(12.)).text_color(t.bad),
                 None => ui::wrap(
-                    "Enter another address for your home computer. You can use its Tailscale address when you're away.",
+                    "If the port changed, enter the address with the new port, like studio.local:8140. Then choose Replace.",
                 )
                 .text_size(px(12.))
                 .text_color(t.faint),
@@ -3082,10 +3118,74 @@ impl SettingsView {
         Self::group(t, "MCP servers", Some(sub), rows)
     }
 
+    fn preset_armed(&self, i: usize, setup: &ApiSetup) -> Option<f64> {
+        self.preset_removing.as_ref().filter(|(j, p, _)| *j == i && p == setup).map(|(_, _, at)| *at)
+    }
+
+    fn remove_preset(&mut self, i: usize, setup: &ApiSetup, cx: &mut Context<Self>) {
+        if self.app.read(cx).prefs.as_ref().and_then(|p| p.presets.get(i)) != Some(setup) {
+            return;
+        }
+        let now = AppState::now();
+        match arm_click(self.preset_armed(i, setup), now) {
+            ArmClick::Go => self.preset_removing = None,
+            ArmClick::Wait => return,
+            ArmClick::Arm => {
+                self.preset_removing = Some((i, setup.clone(), now));
+                self.disarm_later(cx);
+                return cx.notify();
+            }
+        }
+        let Some(mut rest) = self.app.read(cx).prefs.as_ref().map(|p| p.presets.clone()) else { return };
+        rest.remove(i);
+        self.save_field(serde_json::json!({"presets": rest}), rest, |p| Some(&mut p.presets), Some("Removed"), cx);
+    }
+
+    /// Show the edit right away. If saving fails, roll back just that field unless it changed in the meantime.
+    fn save_field<T: Clone + PartialEq + 'static>(
+        &self,
+        body: serde_json::Value,
+        next: T,
+        field: impl Fn(&mut ApiPrefs) -> Option<&mut T> + 'static,
+        success: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.app.update(cx, |s, cx| {
+            // The summary model can be chosen before the first preferences reply.
+            let previous = s.prefs.as_mut().and_then(&field).map(|slot| std::mem::replace(slot, next.clone()));
+            s.call_prefs(
+                cx,
+                move |core| core.set_prefs(&body),
+                move |s, res, cx| {
+                    match res {
+                        Ok(()) => {
+                            if let Some(message) = success {
+                                s.toast(message, None, false, cx);
+                            }
+                            s.load_prefs(|_, _| {}, cx);
+                            s.refresh_in(std::time::Duration::from_millis(200), cx);
+                        }
+                        Err(e) => {
+                            if let Some(previous) = previous
+                                && let Some(slot) = s.prefs.as_mut().and_then(field)
+                                && *slot == next
+                            {
+                                *slot = previous;
+                            }
+                            s.toast(e.to_string(), None, true, cx);
+                        }
+                    }
+                    cx.notify();
+                },
+            );
+            cx.notify();
+        });
+    }
+
     fn new_sessions(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
         let app = self.app.read(cx);
-        let model = app.prefs.as_ref().and_then(|p| p.summary_model.clone()).unwrap_or_else(|| "opus".into());
-        let presets = app.prefs.as_ref().map(|p| p.presets.clone()).unwrap_or_default();
+        let model = app.prefs.as_ref().map(|p| p.summary_model.as_deref().unwrap_or("opus"));
+        let presets = app.prefs.as_ref().map(|p| p.presets.as_slice()).unwrap_or_default();
         let mut seg = ui::seg_box(t);
         // The server takes these two (server.py SUMMARY_MODELS); each shows while the machines' Claude Code offers it,
         // by the name of the version it points at today ("Opus 5.5").
@@ -3094,20 +3194,21 @@ impl SettingsView {
             .into_iter()
             .filter(|v| {
                 app.models.as_ref().is_none_or(|l| l.models.is_empty() || l.models.iter().any(|m| m.id == *v))
-                    || model == *v
+                    || model == Some(*v)
             })
             .map(|v| (v, sb_core::actions::model_menu_name(&menu, v)))
             .collect();
         for (i, (v, l)) in offered.into_iter().enumerate() {
             let about = menu.iter().find(|m| m.id == v).and_then(|m| m.about.as_ref());
-            let btn = ui::seg_btn(t, ("st-sum", i), model == v, false).child(l.clone()).on_click(cx.listener(
+            let btn = ui::seg_btn(t, ("st-sum", i), model == Some(v), false).child(l.clone()).on_click(cx.listener(
                 move |this, _: &ClickEvent, _, cx| {
-                    this.app.update(cx, |s, cx| {
-                        if let Some(p) = s.prefs.as_mut() {
-                            p.summary_model = Some(v.to_string());
-                        }
-                        s.save_prefs(serde_json::json!({"summary_model": v}), Some("Saved".into()), cx)
-                    })
+                    this.save_field(
+                        serde_json::json!({"summary_model": v}),
+                        Some(v.to_string()),
+                        |p| Some(&mut p.summary_model),
+                        Some("Saved"),
+                        cx,
+                    )
                 },
             ));
             seg = seg.child(crate::modelcard::with_card(
@@ -3127,7 +3228,7 @@ impl SettingsView {
                 None,
             ));
         }
-        let arming = self.preset_removing.filter(|(_, at)| AppState::now() - at < ARM_FOR).map(|(i, _)| i);
+        let now = AppState::now();
         for (i, p) in presets.iter().enumerate() {
             let mut bits = vec![];
             if let Some(m) = &p.model {
@@ -3140,7 +3241,8 @@ impl SettingsView {
                 bits.push(m.to_string());
             }
             bits.extend(p.flags.iter().map(|f| f.join(" ")));
-            let rest: Vec<_> = presets.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, x)| x.clone()).collect();
+            let arming = self.preset_armed(i, p).is_some_and(|at| now - at < ARM_FOR);
+            let setup = p.clone();
             setups.push(Self::crow(
                 t,
                 p.name.clone().unwrap_or_else(|| "Setup".into()),
@@ -3149,34 +3251,14 @@ impl SettingsView {
                     ui::ghost(
                         t,
                         SharedString::from(format!("st-preset-x-{i}")),
-                        Some(if arming == Some(i) { "Remove saved setup" } else { "Remove" }),
+                        Some(if arming { "Remove saved setup" } else { "Remove" }),
                         None,
                     )
                     .h(px(28.))
                     .px(px(8.))
                     .text_size(px(12.5))
-                    .when(arming == Some(i), |d| d.text_color(t.bad))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        // A saved setup can't be brought back, so Remove asks first.
-                        let now = AppState::now();
-                        let at = this.preset_removing.filter(|(j, _)| *j == i).map(|(_, at)| at);
-                        match arm_click(at, now) {
-                            ArmClick::Go => this.preset_removing = None,
-                            ArmClick::Wait => return,
-                            ArmClick::Arm => {
-                                this.preset_removing = Some((i, now));
-                                this.disarm_later(cx);
-                                return cx.notify();
-                            }
-                        }
-                        let rest = rest.clone();
-                        this.app.update(cx, |s, cx| {
-                            if let Some(p) = s.prefs.as_mut() {
-                                p.presets = rest.clone();
-                            }
-                            s.save_prefs(serde_json::json!({"presets": rest}), Some("Removed".into()), cx)
-                        })
-                    }))
+                    .when(arming, |d| d.text_color(t.bad))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_preset(i, &setup, cx)))
                     .into_any_element(),
                 ),
             ));
@@ -3324,13 +3406,13 @@ impl SettingsView {
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     let body = sb_core::api::notify_body(&key, !on);
                                     let key = key.clone();
-                                    this.app.update(cx, |s, cx| {
-                                        if let Some(p) = &mut s.prefs {
-                                            p.set_notify(&key, !on);
-                                        }
-                                        s.save_prefs(body, None, cx);
-                                    });
-                                    cx.notify();
+                                    this.save_field(
+                                        body,
+                                        !on,
+                                        move |p| p.notify.iter_mut().find(|n| n.key == key).map(|n| &mut n.on),
+                                        None,
+                                        cx,
+                                    );
                                 }))
                                 .into_any_element(),
                         ),
@@ -3481,12 +3563,13 @@ impl SettingsView {
                         .aria_label(o.label.clone())
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             let key = key.clone();
-                            this.app.update(cx, |s, cx| {
-                                if let Some(p) = s.prefs.as_mut() {
-                                    p.set_option(&key, !on);
-                                }
-                                s.save_prefs(sb_core::api::option_body(&key, !on), Some("Saved".into()), cx)
-                            })
+                            this.save_field(
+                                sb_core::api::option_body(&key, !on),
+                                !on,
+                                move |p| p.options.iter_mut().find(|o| o.key == key).map(|o| &mut o.on),
+                                Some("Saved"),
+                                cx,
+                            )
                         }));
                     ui::option_row(t, o.label.clone(), o.explain.clone(), o.off.clone(), sw.into_any_element())
                         .into_any_element()
@@ -3884,11 +3967,55 @@ impl SettingsView {
 }
 
 impl SettingsView {
+    #[cfg(not(unix))]
+    fn review_removal(&mut self, scan: fn() -> crate::removal_inventory::Inventory, cx: &mut Context<Self>) {
+        if self.reviewing_removal || self.removal_inventory.is_some() {
+            return;
+        }
+        self.reviewing_removal = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let inventory = cx.background_executor().spawn(async move { scan() }).await;
+            let _ = this.update(cx, |view, cx| {
+                view.reviewing_removal = false;
+                view.removal_inventory = Some(inventory);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Updates: whether this build gets them, when it last looked, and Check now. A build without an update key
     /// says updates are off and links to how a build gets them.
     #[cfg(not(unix))]
-    fn removal_panel(&self, _: &Theme, _: &Context<Self>) -> AnyElement {
-        div().into_any_element()
+    fn removal_panel(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
+        let mut panel = div().mt(px(18.)).flex().flex_col().items_start().gap(px(10.)).text_color(t.ink);
+        if self.reviewing_removal {
+            return panel.child(ui::loading(t, "review-loading", "Checking files")).into_any_element();
+        }
+        let Some(inventory) = &self.removal_inventory else {
+            return panel
+                .child(ui::line_btn(t, "review", 32.).child("Review removal").on_click(cx.listener(
+                    |v, _: &ClickEvent, _, cx| {
+                        v.review_removal(crate::removal_inventory::Inventory::windows, cx);
+                    },
+                )))
+                .into_any_element();
+        };
+        panel = panel.child(ui::wrap(inventory.warning())).child(ui::wrap(
+            "Windows uses a separate uninstaller. It removes the app, shortcuts and known cache files. Leave the settings option off to keep your settings and the link to your home computer.",
+        )).child(ui::wrap(
+            "Your chats and server stay here. The current uninstaller lists other files it will keep. If you have an older uninstaller, move your own files out of these folders first.",
+        ));
+        for line in &inventory.lines {
+            panel = panel.child(ui::wrap(line.clone()).text_size(px(13.)));
+        }
+        panel
+            .child(ui::line_btn(t, "keep", 32.).child("Cancel").on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
+                v.removal_inventory = None;
+                cx.notify();
+            })))
+            .into_any_element()
     }
 
     #[cfg(unix)]
@@ -3923,13 +4050,18 @@ impl SettingsView {
         box_ = box_.child(ui::wrap(
             "Only the app moves to the Trash. The helper, login items, home server, chats, settings, sign-ins, keys, caches and shortcuts stay.",
         ));
-        box_ = box_.child(ui::wrap(
-            "If this is your home computer, other devices still use it. Move your home server before removing it or those devices will lose their connection.",
-        ));
-        for (verb, items) in [("Remove", &plan.files.remove), ("Keep", &plan.files.keep)] {
-            for item in items {
-                box_ = box_.child(ui::wrap(format!("{verb} {}", item.path.display())).text_size(px(13.)));
-            }
+        box_ = box_.child(ui::wrap(plan.inventory.warning()));
+        for item in &plan.files.remove {
+            box_ = box_.child(ui::wrap(format!("Move {} to Trash", item.path.display())).text_size(px(13.)));
+        }
+        if !plan.inventory.lines.is_empty() || !plan.files.keep.is_empty() {
+            box_ = box_.child("These files and folders stay here");
+        }
+        for line in &plan.inventory.lines {
+            box_ = box_.child(ui::wrap(line.clone()).text_size(px(13.)));
+        }
+        for item in &plan.files.keep {
+            box_ = box_.child(ui::wrap(item.path.display().to_string()).text_size(px(13.)));
         }
         let plan = plan.clone();
         box_.child(choose("keep", "Cancel"))
@@ -4515,6 +4647,129 @@ mod view_tests {
         let w = cx.add_window(|window, cx| SettingsView::new(section, window, cx));
         cx.run_until_parked();
         w
+    }
+
+    #[cfg(not(unix))]
+    #[gpui::test]
+    fn removal_review_waits_for_one_scan(cx: &mut TestAppContext) {
+        let w = settings(Section::Updates, cx);
+        w.update(cx, |v, _, cx| {
+            v.review_removal(crate::removal_inventory::Inventory::default, cx);
+            v.review_removal(|| panic!("duplicate scan"), cx);
+            assert!(v.reviewing_removal && v.removal_inventory.is_none());
+        })
+        .unwrap();
+        cx.run_until_parked();
+        w.update(cx, |v, _, _| assert!(!v.reviewing_removal && v.removal_inventory.is_some())).unwrap();
+    }
+
+    #[gpui::test]
+    fn a_failed_switch_does_not_roll_back_the_next_home(cx: &mut TestAppContext) {
+        let w = settings(Section::NewSessions, cx);
+        w.update(cx, |v, _, cx| {
+            v.app.update(cx, |s, _| {
+                s.paired_home(Some("first"));
+                s.chat_routes(Vec::new());
+                s.prefs = Some(ApiPrefs { sub_notify: Some(false), ..Default::default() });
+            });
+            v.set_sub_notify(true, cx);
+            v.app.update(cx, |s, _| {
+                s.paired_home(Some("second"));
+                s.prefs = Some(ApiPrefs { sub_notify: Some(true), ..Default::default() });
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        w.update(cx, |v, _, cx| {
+            assert!(!v.sub_notify_saving);
+            assert!(v.app.read(cx).sub_notify_on());
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_changed_setup_in_the_same_row_needs_its_own_confirmation(cx: &mut TestAppContext) {
+        let w = settings(Section::NewSessions, cx);
+        w.update(cx, |v, _, cx| {
+            let a = ApiSetup { name: Some("A".into()), ..Default::default() };
+            let b = ApiSetup { name: Some("B".into()), ..Default::default() };
+            v.preset_removing = Some((0, a.clone(), AppState::now() - 1.));
+            v.app.update(cx, |s, _| {
+                s.prefs = Some(ApiPrefs { presets: vec![b.clone()], ..Default::default() });
+            });
+            v.remove_preset(0, &a, cx);
+            v.remove_preset(0, &b, cx);
+            assert!(v.preset_armed(0, &b).is_some());
+            assert_eq!(v.app.read(cx).prefs.as_ref().unwrap().presets, [b]);
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn summary_choice_before_preferences_load_still_reports_a_failed_save(cx: &mut TestAppContext) {
+        let w = settings(Section::NewSessions, cx);
+        w.update(cx, |v, _, cx| {
+            v.app.update(cx, |s, _| {
+                s.prefs = None;
+                s.toasts.clear();
+            });
+            v.save_field(
+                serde_json::json!({"summary_model": "sonnet"}),
+                Some("sonnet".to_string()),
+                |p| Some(&mut p.summary_model),
+                Some("Saved"),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        w.update(cx, |v, _, cx| {
+            let app = v.app.read(cx);
+            assert!(app.prefs.is_none());
+            assert!(app.toasts.iter().any(|t| t.bad));
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn failed_edits_put_back_only_fields_that_still_show_the_edit(cx: &mut TestAppContext) {
+        let w = settings(Section::NewSessions, cx);
+        w.update(cx, |v, _, cx| {
+            v.app.update(cx, |s, _| {
+                s.prefs = Some(ApiPrefs { auto_stop_h: Some(2.), cmd_stop_h: Some(24.), ..Default::default() });
+            });
+            v.save_field(serde_json::json!({"auto_stop_h": 6}), Some(6.), |p| Some(&mut p.auto_stop_h), None, cx);
+            v.save_field(serde_json::json!({"cmd_stop_h": 6}), Some(6.), |p| Some(&mut p.cmd_stop_h), None, cx);
+            v.app.update(cx, |s, _| {
+                let p = s.prefs.as_mut().unwrap();
+                assert_eq!((p.auto_stop_h, p.cmd_stop_h), (Some(6.), Some(6.)));
+                p.cmd_stop_h = Some(72.);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        w.update(cx, |v, _, cx| {
+            let p = v.app.read(cx).prefs.as_ref().unwrap();
+            assert_eq!((p.auto_stop_h, p.cmd_stop_h), (Some(2.), Some(72.)));
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_setup_returns_if_removing_it_fails(cx: &mut TestAppContext) {
+        let w = settings(Section::NewSessions, cx);
+        let a = ApiSetup { name: Some("A".into()), ..Default::default() };
+        w.update(cx, |v, _, cx| {
+            v.preset_removing = Some((0, a.clone(), AppState::now() - 1.));
+            v.app.update(cx, |s, _| {
+                s.prefs = Some(ApiPrefs { presets: vec![a.clone()], ..Default::default() });
+            });
+            v.remove_preset(0, &a, cx);
+            assert!(v.app.read(cx).prefs.as_ref().unwrap().presets.is_empty());
+        })
+        .unwrap();
+        cx.run_until_parked();
+        w.update(cx, |v, _, cx| assert_eq!(v.app.read(cx).prefs.as_ref().unwrap().presets, [a])).unwrap();
     }
 
     #[gpui::test]
