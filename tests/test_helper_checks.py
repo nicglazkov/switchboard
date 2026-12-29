@@ -231,11 +231,16 @@ class QuietPollTest(RpcBase):
                     return real_lock(p, *a, **k)
                 wrote.append(p.name)
             with mock.patch.object(sb, '_write_then_replace', write), mock.patch.object(sb, 'lock_take', lock):
+                elapsed = 0
                 for i in range(10):
+                    start = time.perf_counter_ns()
                     r = sb.rpc({'verb': 'list'}, NOW + i, agents=[])
+                    elapsed += time.perf_counter_ns() - start
                     self.assertTrue(r['sessions'][0]['flags'].get('computer') or not LINUX)
                     self.assertEqual(sb.launch_queue(), 0)
         self.assertEqual((self.git, wrote), ([], []))
+        if os.environ.get('SB_TRIES_HOME'):
+            print('TRY_LIST_NS', elapsed)
 
     def test_an_earlier_tests_thread_does_not_count(self):
         stop, on = threading.Event(), threading.Event()

@@ -51,3 +51,70 @@ class Rehearsal(unittest.TestCase):
             lab.restore(home, saved)
             self.assertEqual((home / 'data').read_bytes(), b'old')
             self.assertEqual((home.parent / 'after-update/data').read_bytes(), b'new')
+
+    def test_by_hand_uses_two_newest_versions_and_refuses_changed_bytes(self):
+        import hashlib
+        import io
+        import tarfile
+        with tempfile.TemporaryDirectory() as root:
+            folders = []
+            for version in ('1.0.1', '1.0.9', '1.0.10', '1.0.11'):
+                folder = Path(root) / version
+                folders.append(folder)
+                kit = folder / 'release/switchboard-server-kit.tar.gz'
+                kit.parent.mkdir(parents=True)
+                with tarfile.open(kit, 'w:gz') as archive:
+                    info = tarfile.TarInfo('kit/VERSION')
+                    data = (version + ' (abcdef)\n').encode()
+                    info.size = len(data)
+                    archive.addfile(info, io.BytesIO(data))
+                digest = hashlib.sha256(kit.read_bytes()).hexdigest()
+                (folder / 'release.sha256').write_text(digest + '  ' + kit.name + '\n')
+            kits = lab.by_hand(folders[-1])
+            self.assertEqual([f.parent.parent for f in kits], folders[1:])
+            kits[1].write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, '1.0.10'):
+                lab.by_hand(folders[-1])
+
+    def test_restarted_or_replayed_chat_fails(self):
+        from unittest.mock import Mock, patch
+        chat = Mock(pid=123)
+        chat.poll.return_value = None
+        with patch.object(lab.select, 'select', return_value=([chat.stdout], [], [])):
+            chat.stdout.readline.return_value = '["a",123,1,"update"]'
+            lab.ask({'a': chat}, 1, 'update')
+            with self.assertRaisesRegex(ValueError, 'restore'):
+                lab.ask({'a': chat}, 2, 'restore')
+            chat.poll.return_value = 0
+            with self.assertRaisesRegex(ValueError, 'exited'):
+                lab.ask({'a': chat}, 2, 'restore')
+
+    def test_rebuilt_files_need_a_fresh_rehearsal_before_publication(self):
+        import subprocess
+        import sys
+        root = Path(__file__).resolve().parents[1]
+        script = root / 'scripts/agents/release/steps.py'
+        if not script.is_file():
+            self.skipTest('Private release scripts are absent from the export')
+        with tempfile.TemporaryDirectory() as folder:
+            sums = Path(folder) / 'release.sha256'
+            sums.write_text('0' * 64 + '  sb.py\n')
+            helper = Path(folder) / 'agent/sb.py'
+            helper.parent.mkdir()
+            helper.write_text('changed')
+            result = subprocess.run([sys.executable, str(script), 'same', folder, '1.2.3', str(sums)],
+                                    capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('sb.py', result.stderr)
+        self.assertIn('Run collect, check, rehearse, symbols, try and updates again', result.stderr)
+        guide = (root / 'docs/release-by-hand.md').read_text(encoding='utf-8')
+        self.assertIn('run `collect`, `check`, `rehearse`, `symbols`, `try` and `updates` again before publishing', guide)
+
+    def test_by_hand_publication_requires_the_rehearsal_stamp(self):
+        steps = Path(__file__).resolve().parents[1] / 'scripts/agents/release'
+        if not steps.is_dir():
+            self.skipTest('Private release scripts are absent from the export')
+        release = (steps / 'release.sh').read_text()
+        self.assertIn('check rehearse symbols', release)
+        self.assertIn('passed rehearse', release)
+        self.assertIn('for f in check symbols try rehearse;', (steps / 'publish.sh').read_text())

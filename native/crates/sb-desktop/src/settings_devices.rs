@@ -130,6 +130,21 @@ impl Pane {
         (current == Some(base)).then(|| base.to_string())
     }
 
+    fn finish_stay(&mut self, pair: &str, result: Result<(), String>) {
+        self.staying = false;
+        // A poll may already have brought in another claim.
+        if self.notes.claim_pair.as_deref() != Some(pair) {
+            return;
+        }
+        match result {
+            Ok(()) => {
+                self.notes.claimed = None;
+                self.notes.claim_pair = None;
+            }
+            Err(e) => self.stay_err = Some(format!("Couldn't settle it. {e} Try again.")),
+        }
+    }
+
     fn confirm_home(&mut self) -> Option<String> {
         let pair = self.notes.claim_pair.clone()?;
         if self.stay_confirm.take().as_ref() == Some(&pair) {
@@ -586,16 +601,15 @@ impl SettingsView {
         cx.notify();
         let core = self.app.read(cx).core.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx.background_executor().spawn(async move { core.keys_home_stay(&pair) }).await;
+            let (pair, res) = cx
+                .background_executor()
+                .spawn(async move {
+                    let res = core.keys_home_stay(&pair);
+                    (pair, res)
+                })
+                .await;
             let _ = this.update(cx, |v, cx| {
-                v.dev.staying = false;
-                match res {
-                    Ok(()) => {
-                        v.dev.notes.claimed = None;
-                        v.dev.notes.claim_pair = None;
-                    }
-                    Err(e) => v.dev.stay_err = Some(format!("Couldn't settle it. {e} Try again.")),
-                }
+                v.dev.finish_stay(&pair, res.map_err(|e| e.to_string()));
                 v.devices_load(cx);
                 cx.notify();
             });
@@ -2035,6 +2049,29 @@ mod tests {
         assert_eq!(pane.rename_base(Some("http://home-b:8130")), None);
         pane.take_base("http://home-b:8130".into());
         assert_eq!(pane.editing, None);
+    }
+
+    #[gpui::test]
+    fn only_the_confirmed_restore_warning_clears(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::state::init_for_test);
+        let w = cx.add_window(|window, cx| SettingsView::new(super::super::Section::Connections, window, cx));
+        w.update(cx, |v, _, cx| {
+            v.dev.notes.claim_pair = Some("first".into());
+            v.devices_home_stay(cx);
+            let pair = v.dev.confirm_home().unwrap();
+            v.dev.notes.claim_pair = Some("second".into());
+            v.dev.notes.claimed = Some("Another home".into());
+            v.dev.finish_stay(&pair, Ok(()));
+            v.dev.finish_stay(&pair, Err("late".into()));
+            assert_eq!(v.dev.notes.claimed.as_deref(), Some("Another home"));
+            assert!(v.dev.stay_err.is_none());
+            v.devices_home_stay(cx);
+            let current = v.dev.confirm_home().unwrap();
+            v.dev.finish_stay(&current, Ok(()));
+            assert!(v.dev.notes.claimed.is_none() && v.dev.notes.claim_pair.is_none());
+        })
+        .unwrap();
+        cx.update(|_| {});
     }
 
     #[test]

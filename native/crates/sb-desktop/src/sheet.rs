@@ -4,6 +4,7 @@
 //! v2: Auto, first in the machine row when a machine shares what it can do: Claude picks the machine (and the folder,
 //! unless one is typed). While the message is typed, the rules preview the pick.
 
+use crate::ui::ControlName;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -35,13 +36,15 @@ mod agysheet;
 mod sheetmore;
 #[path = "sheetquick.rs"]
 mod sheetquick;
+#[path = "startfields.rs"]
+mod startfields;
 #[path = "switcher.rs"]
 mod switcher;
 use sheetmore::{INDENT, LABEL_W, More};
 pub use sheetquick::ASK as QUICK_ASK;
 
 type ResetReview = (&'static str, String, f64);
-type TrustTarget = (String, String, String, bool, &'static str, Option<ResetReview>);
+type TrustTarget = (String, String, String, bool, String, Option<ResetReview>);
 
 fn reset_matches(shown: &Option<ResetReview>, timing: &str, account: &str, at: f64) -> bool {
     matches!(shown, Some((window, id, time)) if *window == timing && id == account && *time == at)
@@ -77,6 +80,8 @@ pub struct Draft {
 
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DraftChoice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extra: Option<startfields::Extra>,
     account: Option<String>,
     codex_bare: bool,
     codex_model: String,
@@ -200,6 +205,7 @@ pub struct NewSheet {
     /// The account picked in the switcher; None follows the folder's tie, else the default account.
     account: Option<String>,
     /// Antigravity or OpenCode is picked (agysheet.rs), and its last start when nobody knows if it arrived.
+    extra: Option<startfields::Extra>,
     agy: Option<sb_core::accounts::Agent>,
     /// Codex was picked, and no computer has an account of it yet.
     codex_bare: bool,
@@ -239,6 +245,8 @@ pub struct NewSheet {
     retired_paths: Vec<String>,
     fleet_inputs: [Entity<InputState>; 2],
     fleet_pages: [usize; 2],
+    #[cfg(test)]
+    painted_machines: Vec<usize>,
     newf: Entity<InputState>,
     newf_ph: String,
     root: Option<String>,
@@ -297,6 +305,7 @@ pub struct NewSheet {
     /// The trust question over the sheet: the folder as shown, whether it was once declined, and what its own settings
     /// have to do with it (CoreError::Trust).
     trust_ask: Option<(String, bool, Option<String>, TrustTarget)>,
+    ends: [gpui::FocusHandle; 2],
     trust_buttons: [gpui::FocusHandle; 2],
     /// Choose... over the sheet: a Finder-like folder chooser on this machine, and whether it adds an extra folder
     /// (--add-dir) instead of picking the one to work in.
@@ -412,6 +421,8 @@ impl NewSheet {
             draft_saved: Draft::default(),
             fleet_inputs,
             fleet_pages: [0; 2],
+            #[cfg(test)]
+            painted_machines: Vec::new(),
             newf,
             newf_ph: String::new(),
             root: None,
@@ -450,8 +461,10 @@ impl NewSheet {
             check_seq: 0,
             prep_hint: None,
             trust_ask: None,
+            ends: std::array::from_fn(|_| cx.focus_handle().tab_index(0).tab_stop(true)),
             trust_buttons: [cx.focus_handle(), cx.focus_handle()],
             chooser: None,
+            extra: None,
             agy: None,
             codex_bare: false,
             agy_pick: Default::default(),
@@ -479,7 +492,12 @@ impl NewSheet {
             if d.machine == s.machine {
                 s.restore_folder(d.folder.clone(), window, cx);
             }
-            if let Some(choice) = d.choice.clone() {
+            if let Some(mut choice) = d.choice.clone() {
+                if d.machine != s.machine
+                    && let Some(extra) = &mut choice.extra
+                {
+                    extra.choices.clear();
+                }
                 s.restore_choice(choice);
                 if !s.is_auto()
                     && !s.agy_on(cx)
@@ -640,6 +658,7 @@ impl NewSheet {
 
     fn draft_choice(&self) -> DraftChoice {
         DraftChoice {
+            extra: self.extra.clone(),
             account: self.account.clone(),
             codex_bare: self.codex_bare,
             codex_model: self.codex_model.clone(),
@@ -652,6 +671,7 @@ impl NewSheet {
     }
 
     fn restore_choice(&mut self, choice: DraftChoice) {
+        self.extra = choice.extra;
         self.account = choice.account;
         self.codex_bare = choice.codex_bare;
         self.codex_model = choice.codex_model;
@@ -955,8 +975,9 @@ impl NewSheet {
         let (app, machine) = (self.app.clone(), self.machine.clone());
         let mut parts = FilesView::choose_parts(title, ok, recent);
         parts.root_ok = !adding;
+        let from = window.focused(cx);
         let view = cx.new(|cx| FilesView::chooser(app, machine, start, parts, window, cx));
-        let sub = cx.subscribe(&view, |this, _, ev: &FilesEvent, cx| {
+        let sub = cx.subscribe_in(&view, window, move |this, _, ev: &FilesEvent, window, cx| {
             let adding = this.chooser.as_ref().is_some_and(|c| c.1);
             if let FilesEvent::Chosen(f) = ev {
                 if adding {
@@ -969,6 +990,11 @@ impl NewSheet {
                 }
             }
             this.chooser = None;
+            if let Some(f) = &from {
+                window.focus(f, cx);
+            } else {
+                this.focus_message(window, cx);
+            }
             cx.notify();
         });
         self.chooser = Some((view, adding, sub));
@@ -1091,7 +1117,7 @@ impl NewSheet {
                             .gap(px(3.))
                             .child(
                                 ui::line(name)
-                                    .text_size(ui::font(14.))
+                                    .text_size(ui::font(sb_core::chat_states::BODY))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.ink),
                             )
@@ -1174,6 +1200,9 @@ impl NewSheet {
             return;
         }
         let changed = !self.machine.is_empty();
+        if let Some(extra) = &mut self.extra {
+            extra.choices.clear();
+        }
         self.move_attachments(cx);
         self.machine = machine.clone();
         if changed && self.is_auto() {
@@ -1406,18 +1435,19 @@ impl NewSheet {
             folder
         };
         let mode = match self.mode {
-            _ if agy => "",
+            _ if agy || self.extra.is_some() || !self.offers("mode", cx) => "",
             "ultracode" => ", UltraCode on Opus",
             "max" => ", max effort",
             _ => "",
         };
-        let model = if !agy && !self.locked() && !self.model.is_empty() {
-            format!(", {}", sb_core::actions::model_word(&self.model))
-        } else if agy {
-            self.agy_model_words(cx)
-        } else {
-            String::new()
-        };
+        let model =
+            if !agy && self.extra.is_none() && self.offers("model", cx) && !self.locked() && !self.model.is_empty() {
+                format!(", {}", sb_core::actions::model_word(&self.model))
+            } else if agy {
+                self.agy_model_words(cx)
+            } else {
+                String::new()
+            };
         if self.is_auto() {
             let who = "Auto picks";
             return format!("{who} the computer{auto_place}{mode}{model}");
@@ -1439,11 +1469,16 @@ impl NewSheet {
             && self.target(cx).is_some()
             && (self.is_auto()
                 || self.app.read(cx).snap.machine(&self.machine).is_some_and(|m| {
+                    if let Some(x) = &self.extra {
+                        return x.ready(m);
+                    }
                     let agent = self.selected_agent(cx);
                     sb_core::setup::allows_start(m, agent)
                         && can_pick_agent(m.is_offline(), sb_core::setup::start_advice(m, agent).is_some())
                 }))
-            && if self.agy_on(cx) {
+            && if self.extra.is_some() {
+                !self.is_auto()
+            } else if self.agy_on(cx) {
                 self.is_auto() || (self.agy_why_not(cx).is_none() && !self.agy_model_waits(cx))
             } else {
                 !self.codex_bare
@@ -1459,7 +1494,7 @@ impl NewSheet {
             && self.can_start(cx)
             && self.new_name(cx).is_none()
             // (that answer is about Claude: the server asks for Antigravity and OpenCode itself)
-            && !self.agy_on(cx)
+            && !self.agy_on(cx) && self.extra.is_none()
         {
             self.trust_ask = self.trust_target(cx).map(|target| (c.shown.clone(), c.declined(), None, target));
             cx.notify();
@@ -1478,6 +1513,9 @@ impl NewSheet {
             let [no, yes] = &self.trust_buttons;
             let to_yes = if back { !yes.is_focused(window) } else { no.is_focused(window) };
             window.focus(if to_yes { yes } else { no }, cx);
+        } else if !self.drop.any_open() && self.ends[usize::from(!back)].is_focused(window) {
+            // The board is still mounted underneath this dialog.
+            window.focus(&self.ends[usize::from(back)], cx);
         } else if back {
             window.focus_prev(cx);
         } else {
@@ -1487,7 +1525,7 @@ impl NewSheet {
 
     fn trust_target(&self, cx: &App) -> Option<TrustTarget> {
         let (folder, create) = self.target(cx)?;
-        let agent = self.selected_agent(cx).key();
+        let agent = self.extra.as_ref().map(|x| x.key.clone()).unwrap_or_else(|| self.selected_agent(cx).key().into());
         Some((self.app.read(cx).chat_home(), self.machine.clone(), folder, create, agent, self.shown_reset.clone()))
     }
 
@@ -1510,14 +1548,14 @@ impl NewSheet {
         let asked_target = self.trust_target(cx);
         self.fit_model(cx);
         let prompt = self.message_text(cx).trim().to_string();
-        let model = if self.locked() {
+        let model = if self.locked() && self.offers("mode", cx) {
             Some(ULTRA_MODEL.to_string())
         } else {
             (!self.model.is_empty()).then(|| self.model.clone())
         };
         let effort = (!flags::effort_locked(self.mode) && !self.opt.effort.is_empty()).then(|| self.opt.effort.clone());
         let agy = self.agy_on(cx);
-        let codex = self.codex_account(cx).filter(|_| !agy);
+        let codex = self.codex_account(cx).filter(|_| !agy && self.extra.is_none());
         if let Some(a) = &codex
             && !self.codex_selection_valid(a)
         {
@@ -1526,6 +1564,15 @@ impl NewSheet {
             return;
         }
         let mut req = match &codex {
+            _ if self.extra.is_some() => NewRequest {
+                machine: self.machine.clone(),
+                folder,
+                create,
+                prompt,
+                trust,
+                name: self.chat_name(cx).and_then(Result::ok),
+                ..Default::default()
+            },
             _ if agy => self.agy_request(
                 self.agy.unwrap_or(sb_core::accounts::Agent::Antigravity),
                 folder,
@@ -1569,13 +1616,64 @@ impl NewSheet {
                 parent: None,
             },
         };
+        if let Some(extra) = &self.extra {
+            extra.apply(&mut req, self.start_fields(cx));
+        } else {
+            if !self.offers("model", cx) {
+                req.model = None;
+            }
+            if !self.offers("effort", cx) {
+                req.effort = None;
+            }
+            if !self.offers("account", cx) {
+                req.account = None;
+            }
+            if !self.offers("mode", cx) {
+                req.mode = "normal".into();
+            }
+            if !self.offers("worktree", cx) {
+                req.flags.retain(|f| f.first().is_none_or(|v| v != "--worktree"));
+            }
+            if let Some(opts) = &mut req.codex {
+                if !self.offers("model", cx) {
+                    opts.model = None;
+                }
+                if !self.offers("effort", cx) {
+                    opts.effort = None;
+                }
+                if !self.offers("worktree", cx) {
+                    opts.worktree = false;
+                }
+                if !self.offers("mode", cx) {
+                    opts.approval = None;
+                    opts.sandbox = None;
+                    opts.bypass = false;
+                }
+            }
+        }
         let last_chat = (
             self.machine.clone(),
             asked_folder.clone(),
-            self.acp(cx).map(|a| a.key()).unwrap_or(if codex.is_some() { "codex" } else { "claude" }).to_owned(),
-            self.shown_account(&self.all_accounts(cx), cx).map(|a| a.id),
-            if codex.is_some() { self.codex_model.clone() } else { self.model.clone() },
-            if codex.is_some() { self.codex_effort.clone() } else { self.opt.effort.clone() },
+            req.agent.clone().unwrap_or_else(|| "claude".into()),
+            if self.extra.is_some() {
+                req.account.clone()
+            } else {
+                self.shown_account(&self.all_accounts(cx), cx).map(|a| a.id)
+            },
+            if self.extra.is_some() {
+                req.model.clone().unwrap_or_default()
+            } else if codex.is_some() {
+                self.codex_model.clone()
+            } else {
+                self.model.clone()
+            },
+            if self.extra.is_some() {
+                req.effort.clone().unwrap_or_default()
+            } else if codex.is_some() {
+                self.codex_effort.clone()
+            } else {
+                self.opt.effort.clone()
+            },
         );
         if self.timing != "now" {
             if req.prompt.trim().is_empty() {
@@ -1836,7 +1934,7 @@ impl NewSheet {
             .mr(px(4.))
             .flex()
             .items_center()
-            .gap(px(8.))
+            .gap(px(sb_core::chat_states::GAP))
             .rounded(px(ui::R_CTRL))
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
@@ -2341,7 +2439,7 @@ impl NewSheet {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(8.))
+            .gap(px(sb_core::chat_states::GAP))
             .text_size(ui::font(12.))
             .text_color(t.dim)
             .child(ui::icon("globe", 13., t.faint));
@@ -2513,13 +2611,18 @@ impl NewSheet {
                     .child(l)
             }))
             .child(div().flex().items_center().gap(px(10.)).child(label("Permissions")).child(perms))
-            .child(div().flex().items_center().gap(px(10.)).child(label("Effort")).child(efforts).when(locked, |d| {
-                d.child(div().text_size(ui::font(12.)).text_color(t.faint).child(if self.mode == "max" {
-                    "Max sets it."
-                } else {
-                    "UltraCode sets it."
-                }))
-            }))
+            .when(self.offers("effort", cx), |d| {
+                d.child(div().flex().items_center().gap(px(10.)).child(label("Effort")).child(efforts).when(
+                    locked,
+                    |d| {
+                        d.child(div().text_size(ui::font(12.)).text_color(t.faint).child(if self.mode == "max" {
+                            "Max sets it."
+                        } else {
+                            "UltraCode sets it."
+                        }))
+                    },
+                ))
+            })
             .child(div().flex().items_center().gap(px(10.)).child(label("Folders")).child(dirs))
             .child(self.more_section(t, window, cx))
             .child(div().flex().items_center().gap(px(10.)).child(label("Other flags")).child(other))
@@ -2528,7 +2631,7 @@ impl NewSheet {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(sb_core::chat_states::GAP))
                     .pl(px(INDENT))
                     .font_family(NUM)
                     .text_size(ui::font(11.5))
@@ -2953,7 +3056,7 @@ impl NewSheet {
                             div()
                                 .flex()
                                 .items_start()
-                                .gap(px(8.))
+                                .gap(px(sb_core::chat_states::GAP))
                                 .child(div().pt(px(1.)).child(ui::icon(
                                     w.icon,
                                     13.,
@@ -3030,7 +3133,7 @@ impl NewSheet {
                 .py(px(7.))
                 .flex()
                 .items_start()
-                .gap(px(8.))
+                .gap(px(sb_core::chat_states::GAP))
                 .border_t_1()
                 .border_color(t.rule)
                 .child(div().pt(px(1.)).child(ui::icon(ic, 12., color)))
@@ -3272,7 +3375,8 @@ impl Render for NewSheet {
         // Machine: Auto first for every agent, while some online computer shares what it can do and has the agent ready.
         // Many machines or long names wrap onto more rows instead of running under the folder column.
         let mut machines = ui::seg_box(&t).flex_shrink(1.).max_w_full().flex_wrap();
-        let auto_ready = self.auto_ready(cx);
+        let extra = self.extra.is_some();
+        let auto_ready = !extra && self.auto_ready(cx);
         let agy = self.agy_on(cx);
         let codex = self.on_codex(cx);
         if (auto_ready || self.is_auto()) && !self.codex_bare {
@@ -3290,13 +3394,15 @@ impl Render for NewSheet {
         let agent = self.selected_agent(cx);
         let mut help = Vec::new();
         let (search, indices) = self.fleet_picker(&t, false, cx);
+        #[cfg(test)]
+        self.painted_machines.clear();
         for index in indices {
             let m = &snap.machines[index];
             let off = m.is_offline() && !codex && self.timing == "now";
             let name = m.name.clone();
-            let advice = sb_core::setup::start_advice(m, agent);
+            let advice = if extra { None } else { sb_core::setup::start_advice(m, agent) };
             let lacks = advice.as_ref().map(|(why, _)| why.clone());
-            let allowed = sb_core::setup::allows_start(m, agent);
+            let allowed = self.extra.as_ref().map_or_else(|| sb_core::setup::allows_start(m, agent), |x| x.ready(m));
             let off = off || !allowed || !can_pick_agent(m.is_offline(), lacks.is_some());
             if let Some((why, fix)) = advice {
                 // The selected agent already has a detailed card with its own controls.
@@ -3311,7 +3417,7 @@ impl Render for NewSheet {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.))
+                            .gap(px(sb_core::chat_states::GAP))
                             .child(ui::wrap(text).flex_1().min_w_0().text_size(ui::font(12.5)).text_color(t.dim))
                             .children(fix.map(|word| {
                                 ui::line_btn(&t, SharedString::from(format!("nm-help-{name}")), 28.)
@@ -3332,7 +3438,7 @@ impl Render for NewSheet {
                 }
             }
             let b = ui::seg_btn(&t, SharedString::from(format!("nm-{}", m.name)), m.name == self.machine, off)
-                .aria_label(format!("{} · {}", m.label, lacks.as_deref().unwrap_or(agent.name())))
+                .control_name(format!("{} · {}", m.label, lacks.as_deref().unwrap_or(agent.name())))
                 .when_some(lacks, |b, why| b.opacity(0.6).tooltip(ui::tip_text(why)))
                 .min_w_0()
                 .h_auto()
@@ -3340,6 +3446,8 @@ impl Render for NewSheet {
                 .py(px(3.))
                 .child(ui::machine_icon(&m.name, 15., t.machine(m.lamp())))
                 .child(ui::wrap(m.label.clone()).max_w(px(200.)).line_height(relative(1.25)));
+            #[cfg(test)]
+            self.painted_machines.push(index);
             machines = machines.child(if off {
                 b.into_any_element()
             } else {
@@ -3475,10 +3583,11 @@ impl Render for NewSheet {
                 )
             })
             .children(help)
+            .children(self.extra_fields(&t, cx))
             .children(self.agy_box(&t, cx).filter(|_| agy))
-            .children(self.agy_model_field(&t, cx).filter(|_| agy))
-            .children(self.codex_box(&t, cx))
-            .when(!codex && !agy, |d| {
+            .children(self.agy_model_field(&t, cx).filter(|_| agy && self.offers("model", cx)))
+            .children(self.codex_box(&t, cx).filter(|_| !extra))
+            .when(!extra && !codex && !agy && self.offers("mode", cx), |d| {
                 d.child(Self::field(&t, "Mode", modes).when(!locked, |d| {
                     d.child(
                         div().text_size(ui::font(12.)).line_height(relative(1.35)).text_color(t.faint).child(mode_hint),
@@ -3486,13 +3595,24 @@ impl Render for NewSheet {
                 }))
                 .children(ultra)
             })
-            .when(!agy && !self.codex_bare, |d| {
+            .when(!extra && !agy && !self.codex_bare && (self.offers("model", cx) || self.offers("account", cx)), |d| {
                 d.child(match self.switcher(&t, &menu, cx) {
-                    Some(sw) => Self::field(&t, "Model and effort", sw),
+                    Some(sw) => Self::field(
+                        &t,
+                        if !self.offers("model", cx) {
+                            "Account"
+                        } else if self.offers("effort", cx) {
+                            "Model and effort"
+                        } else {
+                            "Model"
+                        },
+                        sw,
+                    ),
                     None => Self::field(&t, "Model", models),
                 })
             })
             .child(self.message_box(&t, msg_focused, cx))
+            .children(self.attachment_buttons(&t, cx))
             .children(self.file_targets(&t, cx))
             .when(self.upload_batches > 0, |d| d.child("Uploading…"))
             .children(self.file_error.clone().map(|e| {
@@ -3538,7 +3658,7 @@ impl Render for NewSheet {
                             .px(px(12.))
                             .flex()
                             .items_center()
-                            .gap(px(8.))
+                            .gap(px(sb_core::chat_states::GAP))
                             .border_b_1()
                             .border_color(t.rule)
                             .bg(t.accent.alpha(if t.dark { 0.14 } else { 0.07 }))
@@ -3559,7 +3679,7 @@ impl Render for NewSheet {
                             .px(px(12.))
                             .flex()
                             .items_center()
-                            .gap(px(8.))
+                            .gap(px(sb_core::chat_states::GAP))
                             .border_b_1()
                             .border_color(t.rule)
                             .font_family(NUM)
@@ -3583,7 +3703,7 @@ impl Render for NewSheet {
                     .px(px(10.))
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(sb_core::chat_states::GAP))
                     .rounded(px(ui::R_CTRL))
                     .border_1()
                     .border_color(if bad_name {
@@ -3625,7 +3745,8 @@ impl Render for NewSheet {
         self.shown_reset = reset.as_ref().map(|(a, at)| (self.timing, a.id.clone(), *at));
         let shown = self.shown_reset.clone();
         let start = ui::primary_btn(&t, "nw-go", 32.)
-            .aria_label(if self.sending {
+            .track_focus(&self.ends[1])
+            .control_name(if self.sending {
                 "Sending"
             } else {
                 match (self.timing == "now", can) {
@@ -3686,6 +3807,14 @@ impl Render for NewSheet {
             .key_context("NewSheet")
             .role(gpui::Role::Dialog)
             .aria_label("New chat")
+            .on_action(cx.listener(|s, _: &crate::view::Escape, window, cx| {
+                if s.drop.any_open() && !s.trust_open() && !window.context_stack().iter().any(|c| c.contains("confirming")) {
+                    s.drop.dismiss(window, cx);
+                    cx.notify();
+                } else {
+                    cx.propagate();
+                }
+            }))
             .relative()
             .on_action(cx.listener(|s, _: &crate::view::FocusNext, window, cx| s.sheet_tab(false, window, cx)))
             .on_action(cx.listener(|s, _: &crate::view::FocusPrev, window, cx| s.sheet_tab(true, window, cx)))
@@ -3748,7 +3877,8 @@ impl Render for NewSheet {
                     )
                     .child(
                         ui::icon_btn(&t, "nw-close", "x", 26.)
-                            .aria_label("Close New chat")
+                            .track_focus(&self.ends[0])
+                            .control_name("Close New chat")
                             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(SheetEvent::Close))),
                     ),
             )
@@ -3807,7 +3937,7 @@ impl Render for NewSheet {
                                 };
                                 d.child(div().px(px(22.)).py(px(8.)).child(ui::wrap(words)))
                             })
-                            .child(if agy {
+                            .child(if agy || extra {
                                 div().into_any_element()
                             } else if !codex {
                                 self.options(&t, other_focused, window, cx).into_any_element()
@@ -3832,7 +3962,7 @@ impl Render for NewSheet {
                     .when(self.timing != "now" && self.is_auto(), |d| d.child("Choose a computer."))
             ))
             .when(!self.sending && self.app.read(cx).settings.pending_queue.is_some(), |d| d.child(
-                div().flex().flex_wrap().items_center().gap(px(8.)).px(px(18.))
+                div().flex().flex_wrap().items_center().gap(px(sb_core::chat_states::GAP)).px(px(18.))
                     .child("Check Scheduled work on the board. Sending again may start two chats.")
                     .child(ui::line_btn(&t, "queue-ack", 26.).aria_label("Allow another start. This could start two chats.").child("Allow another start")
                         .on_click(cx.listener(|s, _, _, cx| {
@@ -4150,6 +4280,55 @@ mod preview_tests {
     use super::*;
 
     #[gpui::test]
+    fn new_chat_wraps_between_close_and_the_actual_start_action(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        cx.update(crate::view::bind_keys);
+        let w = cx.add_window(|window, cx| NewSheet::new(app, None, window, cx));
+        cx.run_until_parked();
+        w.update(cx, |s, window, cx| window.focus(&s.ends[0], cx)).unwrap();
+        w.update(cx, |s, window, cx| {
+            s.drop.toggle_from("nw-model", window, cx);
+            window.focus(&s.ends[1], cx);
+        })
+        .unwrap();
+        cx.simulate_keystrokes(w.into(), "escape");
+        w.update(cx, |s, window, _| {
+            assert!(!s.drop.any_open());
+            assert!(s.ends[0].is_focused(window));
+        })
+        .unwrap();
+        cx.simulate_keystrokes(w.into(), "shift-tab");
+        let name = ui::probe_name(|| cx.simulate_keystrokes(w.into(), "f12"));
+        assert!(matches!(name.as_str(), "Start" | "Start, unavailable"), "{name}");
+        cx.simulate_keystrokes(w.into(), "tab");
+        assert_eq!(ui::probe_name(|| cx.simulate_keystrokes(w.into(), "f12")), "Close New chat");
+    }
+
+    #[gpui::test]
+    fn folder_cancel_returns_to_new_chat_without_choosing(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        cx.update(crate::view::bind_keys);
+        let (sheet, cx) = cx.add_window_view(|window, cx| NewSheet::new(app, None, window, cx));
+        cx.run_until_parked();
+        sheet.update_in(cx, |s, window, cx| {
+            s.machine = "work".into();
+            window.focus(&s.ends[0], cx);
+            s.open_chooser(false, window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("shift-tab shift-tab");
+        assert_eq!(ui::probe_name(|| cx.simulate_keystrokes("f12")), "Cancel");
+        let key = gpui::Keystroke::parse("enter").unwrap();
+        cx.simulate_event(gpui::KeyDownEvent { keystroke: key.clone(), is_held: false, prefer_character_input: false });
+        cx.simulate_event(gpui::KeyUpEvent { keystroke: key });
+        cx.run_until_parked();
+        sheet.update_in(cx, |s, window, _| {
+            assert!(s.chooser.is_none());
+            assert!(s.ends[0].is_focused(window));
+        });
+    }
+
+    #[gpui::test]
     fn trust_answer_stays_with_the_original_destination(cx: &mut gpui::TestAppContext) {
         let app = cx.update(crate::state::init_for_test);
         let w = cx.add_window(|window, cx| NewSheet::new(app, None, window, cx));
@@ -4280,6 +4459,110 @@ mod preview_tests {
             s.drop_draft();
             assert!(s.draft_path.is_none());
             assert_eq!(Draft::load(&path, AppState::now()).unwrap().msg, new.msg);
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn large_picker_filters_the_last_page_without_changing_the_choice(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        let raw = include_str!("../../sb-core/tests/fixtures/api_sessions.json");
+        let snap = sb_core::model::normalize(&serde_json::from_str(raw).unwrap(), 1.);
+        app.update(cx, |a, _| {
+            a.snap.machines = (0..3000)
+                .map(|n| {
+                    let mut m = snap.machines[0].clone();
+                    m.name = format!("id-{n}");
+                    m.label = format!("Computer {n}");
+                    m.sessions.clear();
+                    if n >= 2998 {
+                        m.accounts = serde_json::from_value(serde_json::json!([
+                            {"id":"work","name":"Work","signed_in":true},
+                            {"id":"other","name":"Work","signed_in":true}
+                        ]))
+                        .unwrap();
+                    }
+                    m
+                })
+                .collect();
+        });
+        cx.update(crate::view::bind_keys);
+        let (sheet, visual) = cx.add_window_view(|window, cx| NewSheet::new(app, None, window, cx));
+        visual.run_until_parked();
+        sheet.update_in(visual, |s, _, cx| {
+            assert_eq!(s.painted_machines, (0..8).collect::<Vec<_>>());
+            s.account = Some("work".into());
+            s.fleet_pages[0] = 374;
+            cx.notify();
+        });
+        visual.run_until_parked();
+        let before = sheet.update_in(visual, |s, window, cx| {
+            assert_eq!(s.painted_machines, (2992..3000).collect::<Vec<_>>());
+            s.fleet_inputs[0].update(cx, |input, cx| {
+                input.set_value("Computer 299", window, cx);
+                cx.emit(InputEvent::Change);
+            });
+            window.focus(&s.fleet_inputs[0].focus_handle(cx), cx);
+            s.machine.clone()
+        });
+        visual.run_until_parked();
+        visual.simulate_keystrokes("end");
+        visual.simulate_input("9");
+        for width in [720., 1440.] {
+            visual.simulate_resize(gpui::size(px(width), px(600.)));
+            visual.run_until_parked();
+            sheet.update_in(visual, |s, window, cx| {
+                assert!(s.finding_computer(window, cx));
+                assert_eq!(s.fleet_pages[0], 0);
+                assert_eq!(s.painted_machines, [2999]);
+                assert_eq!(s.machine, before);
+            });
+        }
+        let reached = (0..12).any(|_| {
+            visual.simulate_keystrokes("tab");
+            visual.run_until_parked();
+            ui::probe_name(|| visual.simulate_keystrokes("f12")).starts_with("Computer 2999 ·")
+        });
+        assert!(reached, "the search result must be reachable from the field");
+        let k = gpui::Keystroke::parse("enter").unwrap();
+        visual.simulate_event(gpui::KeyDownEvent {
+            keystroke: k.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        visual.simulate_event(gpui::KeyUpEvent { keystroke: k });
+        visual.run_until_parked();
+        sheet.read_with(visual, |s, cx| {
+            assert_eq!(s.machine, "id-2999");
+            assert_eq!(s.account_to_send(cx).as_deref(), Some("work"));
+        });
+        cx.update(|_| {});
+    }
+
+    #[gpui::test]
+    fn a_reconnected_picker_requires_the_original_id_even_with_identical_labels(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        let fleet = |scope: &str| {
+            let rows: Vec<_> = (0..300)
+                .map(|i| {
+                    serde_json::json!({
+                        "name":format!("{scope}-{i}"), "label":format!("Computer {i}"), "online":true, "sessions":[]
+                    })
+                })
+                .collect();
+            let raw = serde_json::from_value(serde_json::json!({"machines":rows})).unwrap();
+            sb_core::model::normalize(&raw, 1.)
+        };
+        app.update(cx, |a, _| a.snap = fleet("work"));
+        let w = cx.add_window(|window, cx| NewSheet::new(app, Some("work-299".into()), window, cx));
+        w.update(cx, |s, _, cx| {
+            s.fleet_pages[0] = 37;
+            for scope in ["work", "other", "other", "work"] {
+                s.app.update(cx, |a, _| a.snap = fleet(scope));
+                assert_eq!(s.fleet_picker(&Theme::get(cx), false, cx).1, [296, 297, 298, 299]);
+                assert_eq!(s.can_start(cx), scope == "work");
+                assert_eq!(s.machine, "work-299");
+            }
         })
         .unwrap();
     }

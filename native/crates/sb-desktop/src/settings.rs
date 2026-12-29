@@ -6,6 +6,7 @@
 //! terminal, the terminal's text size, Stop a chat when its tab closes, this computer's notifications, the server's
 //! addresses) says "This computer only".
 
+use crate::ui::ControlName;
 use gpui::{
     AnyElement, App, AppContext, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement,
     IntoElement, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
@@ -368,6 +369,8 @@ pub struct SettingsView {
     projects: project_page::Projects,
     app: Entity<AppState>,
     focus: FocusHandle,
+    current_page: Option<FocusHandle>,
+    nav_stops: HashMap<String, FocusHandle>,
     section: Section,
     /// The machine whose page is open (Machines only).
     machine: Option<String>,
@@ -590,6 +593,8 @@ impl SettingsView {
             projects: project_page::Projects::new(window, cx),
             app,
             focus: cx.focus_handle(),
+            current_page: None,
+            nav_stops: HashMap::new(),
             section,
             machine: None,
             picker: None,
@@ -676,6 +681,7 @@ impl SettingsView {
         if matches!(section, Section::Library | Section::Machines) {
             v.app.update(cx, |s, cx| s.load_library(cx));
         }
+        window.focus(&v.focus, cx);
         v
     }
 
@@ -1366,8 +1372,8 @@ impl SettingsView {
         let cur =
             profiles.iter().find(|p| def.as_deref() == Some(p.id.as_str())).map(|p| p.name.clone()).unwrap_or_default();
         let trigger = ui::dropdown(t, "st-shell", Some("term"), cur, open).on_click(cx.listener(
-            |this, _: &ClickEvent, _, cx| {
-                this.drop.toggle("st-shell");
+            |this, _: &ClickEvent, window, cx| {
+                this.drop.toggle_from("st-shell", window, cx);
                 cx.notify();
             },
         ));
@@ -1380,8 +1386,8 @@ impl SettingsView {
                         label: format!("{}  {}", p.name, p.program).into(),
                         on: def.as_deref() == Some(p.id.as_str()),
                         off: false,
-                        pick: Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.drop.close();
+                        pick: Box::new(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.drop.dismiss(window, cx);
                             let id = id.clone();
                             this.app.update(cx, |s, _| {
                                 s.settings.term_profile = Some(id);
@@ -1440,7 +1446,7 @@ impl SettingsView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(sb_core::chat_states::GAP))
                     .child(step("st-smaller", "zoomout", false))
                     .child(
                         div()
@@ -1448,7 +1454,7 @@ impl SettingsView {
                             .flex()
                             .justify_center()
                             .font_family(NUM)
-                            .text_size(ui::font(14.))
+                            .text_size(ui::font(sb_core::chat_states::BODY))
                             .text_color(t.ink)
                             .child(size.to_string()),
                     )
@@ -1599,7 +1605,7 @@ impl SettingsView {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(sb_core::chat_states::GAP))
                     .child(
                         ui::primary_btn(t, "st-chat-notify-confirm", 30.)
                             .px(px(12.))
@@ -1776,7 +1782,7 @@ impl SettingsView {
             .mt(px(22.))
             .flex()
             .flex_col()
-            .gap(px(8.))
+            .gap(px(sb_core::chat_states::GAP))
             .child(
                 div()
                     .flex()
@@ -1877,7 +1883,7 @@ impl SettingsView {
         div()
             .flex()
             .flex_wrap()
-            .gap(px(8.))
+            .gap(px(sb_core::chat_states::GAP))
             .child(self.text_field(t, ids.0, focused))
             .child(
                 ui::primary_btn(t, ids.1, 32.)
@@ -1978,7 +1984,7 @@ impl SettingsView {
                                     .flex()
                                     .flex_wrap()
                                     .items_center()
-                                    .gap(px(8.))
+                                    .gap(px(sb_core::chat_states::GAP))
                                     .child(
                                         ui::wrap(m.label.clone())
                                             .text_size(ui::font(14.5))
@@ -2089,7 +2095,7 @@ impl SettingsView {
                     .gap(px(12.))
                     .child(
                         div()
-                            .text_size(ui::font(14.))
+                            .text_size(ui::font(sb_core::chat_states::BODY))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.ink)
                             .child("Add a computer over SSH"),
@@ -2115,7 +2121,7 @@ impl SettingsView {
                         div()
                             .flex()
                             .justify_end()
-                            .gap(px(8.))
+                            .gap(px(sb_core::chat_states::GAP))
                             .child(
                                 ui::ghost(t, "st-add-x", Some("Cancel"), None)
                                     .h(crate::ui::font(32.))
@@ -2143,7 +2149,7 @@ impl SettingsView {
                     .mt(px(16.))
                     .flex()
                     .flex_wrap()
-                    .gap(px(8.))
+                    .gap(px(sb_core::chat_states::GAP))
                     .child(
                         ui::primary_btn(t, "st-pair", 34.)
                             .px(px(14.))
@@ -2188,7 +2194,7 @@ impl SettingsView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(sb_core::chat_states::GAP))
                     .child(
                         div()
                             .flex_1()
@@ -2783,7 +2789,7 @@ impl SettingsView {
                             ),
                     )
                     .child(
-                        div().flex().flex_wrap().gap(px(8.)).child(
+                        div().flex().flex_wrap().gap(px(sb_core::chat_states::GAP)).child(
                             ui::primary_btn(t, "st-root-sug", 30.)
                                 .px(px(12.))
                                 .text_size(ui::font(13.))
@@ -2801,7 +2807,7 @@ impl SettingsView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
+                    .gap(px(sb_core::chat_states::GAP))
                     .child(
                         ui::wrap(if m.os.as_deref() == Some("windows") {
                             "Enter a folder path, such as C:\\Users\\you\\Work."
@@ -2937,7 +2943,7 @@ impl SettingsView {
                             .px(px(8.))
                             .flex()
                             .items_center()
-                            .gap(px(8.))
+                            .gap(px(sb_core::chat_states::GAP))
                             .rounded(px(ui::R_ITEM))
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover))
@@ -2971,7 +2977,7 @@ impl SettingsView {
         div()
             .flex()
             .flex_col()
-            .gap(px(8.))
+            .gap(px(sb_core::chat_states::GAP))
             .child(crumbs)
             .child(div().p(px(4.)).rounded(px(ui::R_CTRL)).border_1().border_color(t.line).bg(t.panel).child(list))
             .child(
@@ -2979,7 +2985,7 @@ impl SettingsView {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(sb_core::chat_states::GAP))
                     .child(
                         ui::wrap("Open a folder, then choose Use this folder.")
                             .flex_1()
@@ -3107,7 +3113,7 @@ impl SettingsView {
             }
         }
         // The user's own lines
-        let mut own = div().flex().flex_col().gap(px(8.)).child(
+        let mut own = div().flex().flex_col().gap(px(sb_core::chat_states::GAP)).child(
             div()
                 .flex()
                 .flex_col()
@@ -3130,7 +3136,7 @@ impl SettingsView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(sb_core::chat_states::GAP))
                     .pl(px(10.))
                     .pr(px(4.))
                     .py(px(4.))
@@ -3151,7 +3157,7 @@ impl SettingsView {
         own = own.child(
             div()
                 .flex()
-                .gap(px(8.))
+                .gap(px(sb_core::chat_states::GAP))
                 .child(
                     div()
                         .id("st-extra")
@@ -3224,7 +3230,7 @@ impl SettingsView {
                                     .flex()
                                     .flex_wrap()
                                     .items_center()
-                                    .gap(px(8.))
+                                    .gap(px(sb_core::chat_states::GAP))
                                     .child(
                                         ui::wrap(s.name.clone())
                                             .text_size(ui::font(13.5))
@@ -3562,8 +3568,14 @@ impl SettingsView {
                     save(v, serde_json::json!({"quiet_hours": {"to": h}}), cx)
                 });
                 let word = |s: &'static str| div().text_size(ui::font(12.5)).text_color(t.dim).child(s);
-                let both =
-                    div().flex().items_center().gap(px(8.)).child(word("From")).child(from).child(word("to")).child(to);
+                let both = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(sb_core::chat_states::GAP))
+                    .child(word("From"))
+                    .child(from)
+                    .child(word("to"))
+                    .child(to);
                 rows.push(Self::crow(t, "Quiet hours", None, Some(both.into_any_element())));
             }
         }
@@ -3741,7 +3753,7 @@ impl SettingsView {
         div()
             .flex()
             .flex_col()
-            .gap(px(8.))
+            .gap(px(sb_core::chat_states::GAP))
             .child(ui::setting_row(t, "iPhone notifications", Some(push.explain.into()), None))
             .child(action)
             .into_any_element()
@@ -4001,7 +4013,7 @@ impl SettingsView {
                             .gap(px(2.))
                             .child(
                                 div()
-                                    .text_size(ui::font(14.))
+                                    .text_size(ui::font(sb_core::chat_states::BODY))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(t.ink)
                                     .child("Hard limit reached"),
@@ -4162,7 +4174,12 @@ impl SettingsView {
                             .flex()
                             .flex_col()
                             .gap(px(1.))
-                            .child(div().text_size(ui::font(14.)).text_color(t.ink).child(m.label.clone()))
+                            .child(
+                                div()
+                                    .text_size(ui::font(sb_core::chat_states::BODY))
+                                    .text_color(t.ink)
+                                    .child(m.label.clone()),
+                            )
                             .child(div().text_size(ui::font(12.5)).text_color(t.faint).child(state)),
                     ),
             );
@@ -4608,9 +4625,9 @@ impl SettingsView {
     /// One line of the sidebar: an icon and a name, washed when it is the page shown. A keyboard stop.
     fn nav_item(t: &Theme, id: &str, label: &'static str, ic: &str, on: bool) -> gpui::Stateful<gpui::Div> {
         let hover = t.hover;
-        ui::focusable(div().id(SharedString::from(id.to_string())), t)
+        ui::focusable_flat(div().id(SharedString::from(id.to_string())), t)
             .role(gpui::Role::Tab)
-            .aria_label(label)
+            .control_name(label)
             .aria_selected(on)
             .flex_none()
             .min_h(crate::ui::font(32.))
@@ -4669,6 +4686,22 @@ impl SettingsView {
             .gap(px(2.));
         // Which of the list's lines is the page shown, counted as the list is built (`rows` lines so far).
         let (mut rows, mut shown) = (0usize, None);
+        // Track by identity. Computers can appear or move while Tab is walking the sidebar.
+        let mut previous = std::mem::take(&mut self.nav_stops);
+        let mut stops = HashMap::new();
+        let mut active = None;
+        let mut focused = None;
+        let mut stop = |id: String, selected: bool, index: Option<usize>| {
+            let f = previous.remove(&id).unwrap_or_else(|| cx.focus_handle().tab_index(0).tab_stop(true));
+            if selected {
+                active = Some(f.clone());
+            }
+            if f.is_focused(window) {
+                focused = index;
+            }
+            stops.insert(id, f.clone());
+            f
+        };
         for (i, (group, sections)) in NAV.into_iter().enumerate() {
             if !sections.iter().any(|s| in_sidebar(*s, &self.app.read(cx).keys)) {
                 continue;
@@ -4695,7 +4728,8 @@ impl SettingsView {
                     shown = Some(rows);
                 }
                 rows += 1;
-                nav = nav.child(self.nav_row(&t, s, cx));
+                let f = stop(s.nav().0.into(), shown == Some(rows - 1), Some(rows - 1));
+                nav = nav.child(self.nav_row(&t, s, cx).track_focus(&f));
                 // Under Machines, each machine: its own page.
                 if s == Section::Machines
                     && let Some(Ok(ms)) = &self.machines
@@ -4708,18 +4742,27 @@ impl SettingsView {
                         }
                         rows += 1;
                         nav = nav.child(
-                            ui::focusable(div().id(SharedString::from(format!("st-nav-m-{}", m.name))), &t)
+                            ui::focusable_flat(div().id(SharedString::from(format!("st-nav-m-{}", m.name))), &t)
+                                .track_focus(&stop(format!("computer-{name}"), mon, Some(rows - 1)))
                                 .flex_none()
                                 .role(gpui::Role::Tab)
                                 .aria_selected(mon)
-                                .aria_label(m.label.clone())
+                                .control_name(format!(
+                                    "{}, {}",
+                                    m.label,
+                                    match m.online {
+                                        Some(true) => "online",
+                                        Some(false) => "offline",
+                                        None => "status unknown",
+                                    }
+                                ))
                                 .min_h(crate::ui::font(30.))
                                 .py(px(5.))
                                 .pl(px(30.))
                                 .pr(px(10.))
                                 .flex()
                                 .items_center()
-                                .gap(px(8.))
+                                .gap(px(sb_core::chat_states::GAP))
                                 .rounded(px(ui::R_CTRL))
                                 .cursor_pointer()
                                 .text_size(ui::font(13.))
@@ -4745,8 +4788,11 @@ impl SettingsView {
         let mut foot =
             div().flex_none().px(px(10.)).py(px(8.)).flex().flex_col().gap(px(2.)).border_t_1().border_color(t.line);
         for s in NAV_FOOT {
-            foot = foot.child(self.nav_row(&t, s, cx));
+            let f = stop(s.nav().0.into(), s == self.section, None);
+            foot = foot.child(self.nav_row(&t, s, cx).track_focus(&f));
         }
+        self.current_page = active;
+        self.nav_stops = stops;
         let foot = foot.child(
             Self::nav_item(&t, "st-nav-about", "About", "info", false)
                 .on_click(|_: &ClickEvent, _, cx| cx.defer(crate::about::open)),
@@ -4755,7 +4801,7 @@ impl SettingsView {
         // moment after the window), never while the list is only being scrolled. It can be placed once the list
         // has been laid out with these lines, so until then another frame is asked for.
         let view = self.nav_scroll.bounds();
-        if let Some(ix) = shown {
+        if let Some(ix) = focused.or(shown) {
             let scale = ui::text_scale(self.app.read(cx).settings.ui_text_scale);
             let key = Some(nav_layout(ix, rows, f32::from(view.size.height), scale));
             if self.nav_reveal.0 != key {
@@ -4774,7 +4820,7 @@ impl SettingsView {
                         let height = f32::from(view.size.height);
                         let mut bottom = f32::from(b.bottom() - view.top());
                         // Reveal whole computer rows with the overview, keeping the selected row visible.
-                        if self.section == Section::Machines && self.machine.is_none() {
+                        if shown == Some(ix) && self.section == Section::Machines && self.machine.is_none() {
                             for next in ix + 1..rows {
                                 let Some(row) = self.nav_scroll.bounds_for_item(next) else { break };
                                 let end = f32::from(row.bottom() - view.top());
@@ -4875,6 +4921,16 @@ impl SettingsView {
             .id("settings")
             .key_context("Settings")
             .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &crate::view::Escape, window, cx| {
+                if this.drop.any_open() {
+                    this.drop.dismiss(window, cx);
+                    cx.notify();
+                } else if let Some(f) = &this.current_page {
+                    window.focus(f, cx);
+                } else {
+                    window.focus(&this.focus, cx);
+                }
+            }))
             .on_action(|_: &crate::view::FocusNext, window, cx| window.focus_next(cx))
             .on_action(|_: &crate::view::FocusPrev, window, cx| window.focus_prev(cx))
             .size_full()
@@ -5109,6 +5165,27 @@ mod view_tests {
         let w = cx.add_window(|window, cx| SettingsView::new(section, window, cx));
         cx.run_until_parked();
         w
+    }
+
+    #[gpui::test]
+    fn tab_reads_settings_pages_in_sidebar_order(cx: &mut TestAppContext) {
+        cx.update(crate::view::bind_keys);
+        let w = settings(Section::Appearance, cx);
+        let pages = w
+            .update(cx, |v, _, cx| {
+                let app = v.app.read(cx);
+                NAV.iter()
+                    .flat_map(|(_, pages)| pages.iter().copied())
+                    .filter(|s| in_sidebar(*s, &app.keys))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        for page in pages {
+            cx.simulate_keystrokes(w.into(), "tab");
+            assert_eq!(ui::probe_name(|| cx.simulate_keystrokes(w.into(), "f12")), page.nav().0);
+        }
+        cx.simulate_keystrokes(w.into(), "escape");
+        assert_eq!(ui::probe_name(|| cx.simulate_keystrokes(w.into(), "f12")), "Appearance");
     }
 
     #[cfg(unix)]

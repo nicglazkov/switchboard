@@ -2016,6 +2016,11 @@ impl Shared {
             return Err(home::CLAIMED.into()); // (the code was made before anybody told this home)
         }
         let before = home.paired.get(&req.id);
+        // The pairing form can still have the factory name after a rename in Devices.
+        let label = before
+            .as_ref()
+            .filter(|d| d.kind == req.about.kind && !d.name.trim().is_empty())
+            .map_or(&req.about.name, |d| &d.name);
         let mut grant = Grant::default();
         if req.about.kind == Kind::Computer {
             // (a computer that was removed and now has a new code: its old token goes first)
@@ -2023,7 +2028,7 @@ impl Shared {
             let _one = home.tokens.lock().await;
             let removing = home.paired.removing();
             // a computer that pairs again keeps its name: its old link is taken away first
-            let known = before.and_then(|d| d.machine);
+            let known = before.as_ref().and_then(|d| d.machine.clone());
             if let Some(m) = &known {
                 let _ = self.hub("POST", &format!("/internal/unpair/{m}"), Some(&json!({})), 20).await;
             }
@@ -2038,7 +2043,7 @@ impl Shared {
                 let Some(code) = v["code"].as_str().filter(|_| status == 200) else {
                     return Err(format!("the hub on the home computer answered {status}"));
                 };
-                let body = json!({"code": code, "name": name, "label": req.about.name, "os": req.about.os});
+                let body = json!({"code": code, "name": name, "label": label, "os": req.about.os});
                 let (status, v) = self.hub("POST", "/pair", Some(&body), 20).await?;
                 match (status, v["machine"].as_str(), v["token"].as_str()) {
                     (200, Some(m), Some(t)) => {
@@ -2058,7 +2063,7 @@ impl Shared {
         }
         let device = Device {
             id: req.id,
-            name: req.about.name.clone(),
+            name: label.clone(),
             kind: req.about.kind,
             machine: grant.machine.clone(),
             paired: unix_now(),

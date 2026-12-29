@@ -47,6 +47,17 @@ def sample(count, total):
             original = data
         elif label == 'after' and original != data:
             raise ValueError('Legacy response changed')
+    # Two independently scoped readers reconnect. Same account and
+    # display names everywhere must never substitute one computer for another.
+    started = time.perf_counter()
+    for name in dict.fromkeys(('c0', 'c' + str(count - 1))):
+        query = {'machine': [name], 'account': ['work']}
+        for connected in (True, False, True):
+            f.state[name]['online'] = connected
+            page = app.destinations(query, 'first' if not connected else 'reconnected')
+            if [(r['machine'], r['account'], r['online']) for r in page['rows']] != [(name, 'work', connected)] or page['after']:
+                raise ValueError('Wrong computer after reconnect')
+    result['scope_ms'] = round((time.perf_counter() - started) * 1000, 2)
     return result
 
 
@@ -77,7 +88,7 @@ def footprint(total):
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as home:
         os.environ.update(HOME=home, USERPROFILE=home, SB_HOME=home + '/fixture',
-                          SWITCHBOARD_HUB_URL='http://127.0.0.1:1', SWITCHBOARD_NODE_CONTROL='127.0.0.1:1')
+                          SWITCHBOARD_HUB_URL='http://127.0.0.1:1', XDG_STATE_HOME=home, SWITCHBOARD_NODE_CONTROL='http://127.0.0.1:1')
         if '--footprint' in sys.argv:
             for chats in (0, 10000):
                 print(json.dumps(footprint(chats)))

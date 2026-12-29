@@ -417,7 +417,7 @@ def _probe(tmp, http=None):
     for name in ('groups', 'chrome', 'tabs', 'prefs', 'schedules', 'master/estimate', 'alerts', 'prep',
                  'pr', 'subchats/decline/clear', 'flags', 'answer', 'interrupt', 'privacy_settings', 'voice', 'shared_files/mode', 'shared_files/diff',
                  'pair', 'pair_device', 'term', 'model_switch', 'chat-evidence', 'refresh', 'setup/options/answer', 'voice_mode', 'updates/later', 'todo/agent', 'todo/send', 'event', 'continue', 'handover',
-                 'usage/refresh', 'widget-token', 'devices', 'new', 'subchats', 'message', 'remote_run', 'dispatch',
+                 'usage/refresh', 'widget-token', 'devices', 'new', 'start-receipt', 'subchats', 'message', 'remote_run', 'dispatch',
                  'library/import', 'library/defaults', 'library/attach', 'library/update', 'library/rollback', 'library/delete'):
         probes.append(('POST /api/' + name, lambda name=name: app.post('/api/' + name, EXAMPLES[name].copy(), ua='SwitchboardDesktop')))
     probes.extend([
@@ -538,6 +538,7 @@ EXAMPLES = {
     'master/<mid>/checks': dict(action='cleanup', worker='w-0123456789ab'),
     'master/tool': {'do': 'start', 'from': CHAT, 'task': 'Review the page', 'machine': 'studio'},
     'new': dict(machine='studio', folder='example', prompt='Check tests'),
+    'start-receipt': dict(id='b'*32, start=dict(machine='studio', folder='example', prompt='Check tests')),
     'message': dict(CHAT, text='Check tests', id='message-01', when='idle'),
     'answer': dict(CHAT, id='question-1', choice='deny'),
     'dispatch': {'from': CHAT, 'task': 'Check tests', 'machine': 'laptop', 'id': 'd-0123456789ab'},
@@ -611,6 +612,7 @@ def operations(routes, responses):
     job_fields = {'job.plan_pending': 'bool', 'job.combined_pr': 'bool', 'job.plan_token': 'str',
                   'job.job_pr': 'str', 'job.workers[].agent_reason': 'str'}
     optional = {
+        'POST /api/start-receipt': dict(machine='str', job='str'),
         'GET /api/master/<mid>': job_fields,
         'GET /api/project_notes': {'notes[].conflicts': [dict(note_id='str', text='str', label='str', saved='bool')]},
         'GET /api/schedules': {'schedules[].hold_reason': 'str'},

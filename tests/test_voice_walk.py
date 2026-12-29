@@ -209,6 +209,9 @@ class SpokenWalk(unittest.TestCase):
                      if isinstance(node, ast.Assign) and getattr(node.targets[0], 'id', None) == 'ASIDE')
         self.assertIn(aside, swift)
         self.assertIn(aside, rust)
+        android = read('android-native/core/src/main/kotlin/dev/switchboard/core/Voice.kt')
+        self.assertIn(aside, android)
+        keys = {'repeat the question': 'repeat', 'forget about it': 'dismiss', 'approve once': 'permission'}
         groups = {}
         for node in ast.walk(tree):
             if isinstance(node, ast.Compare) and isinstance(node.left, ast.Name) and node.left.id in ('word', 'command_word'):
@@ -229,9 +232,11 @@ class SpokenWalk(unittest.TestCase):
              phrases(local, 'match board_request_phrase', '=>'))):
             self.assertEqual(groups[marker], ios, marker)
             self.assertEqual(groups[marker], desktop, marker)
+            self.assertEqual(groups[marker], phrases(android, 'val ' + keys[marker] + ' = setOf(', '\n    )'), marker)
         mobile = read('ios/Shared/Core/TalkMind.swift').split('static func holdsFloor', 1)[1]
         holds = phrases(mobile, 'return [', '].contains')
         desktop = read('native/crates/sb-desktop/src/voice/mind.rs').split('pub fn holds_floor', 1)[1]
+        self.assertEqual(holds, phrases(android, 'val hold = setOf(', '\n    )'))
         self.assertEqual(holds, phrases(desktop, 'matches!(', '\n}'))
         self.assertEqual({x.replace(',', '') for x in groups['wait a minute']}, holds)
 

@@ -1061,7 +1061,7 @@ class App:
         when = self.feat.later.parse(body.get('when'), name, req.get('account') or 'codex-default')
         if auto:
             if not when and not self.feat.auto.candidates(account=req.get('account'), agent='codex')[0]:
-                raise HttpError(400, self.feat.auto.none_reason('codex'))
+                raise self.feat.auto.start_unavailable(body, 'codex')
             return (go or self._start)('auto', {'req': req, 'auto': {'folder': folder, 'agent': 'codex'}, 'chrome_machine': None,
                                                 'tools': None, 'by': by, **self.feat.subs.person(body)}, when)
         return (go or self._start)(name, {'req': req, 'mkdir': folder if body.get('create') else None, 'chrome_machine': None,
@@ -1177,7 +1177,7 @@ class App:
             if not self.prefs()[agent]:
                 raise HttpError(409, f'{word} is turned off in Switchboard.')
             if not when and not self.feat.auto.candidates(agent=agent)[0]:
-                raise HttpError(400, self.feat.auto.none_reason(agent))
+                raise self.feat.auto.start_unavailable(body, agent)
             req = {'verb': 'start', 'agent': agent, 'folder': folder, 'prompt': body.get('prompt') or '', 'origin': origin}
             if body.get('trust') is True:
                 req['trust'] = True
@@ -1212,6 +1212,42 @@ class App:
         return (go or self._start)(name, {'req': req, 'mkdir': folder if body.get('create') else None, 'chrome_machine': None,
                                           'tools': None, 'by': by, **self.feat.subs.person(body)}, when)
 
+    def _reported_start(self, name, body, origin, go):
+        """Forward only the selected computer's own advertised options. Never
+        infer Codex from a coincidentally matching account on a different agent."""
+        agent = body['agent']
+        row = ((self.fleet.state.get(name) or {}).get('agent_features') or {}).get(agent, [])
+        if agent.lower() in ('copilot', 'opencode', 'cursor', 'grok', 'claude', 'codex', 'silk', 'antigravity') or 'start' not in row:
+            raise HttpError(400, fleet_mod.AGENTS_ARE)
+        if any(body.get(k) for k in ('other', 'chrome', 'chrome_machine', 'computer', 'codex', 'tools')):
+            raise HttpError(400, 'Check the options for this agent.')
+        req = dict(verb='start', agent=agent, origin=origin)
+        for key in ('folder', 'prompt', 'name'):
+            value = body.get(key)
+            if value is not None and not isinstance(value, str):
+                raise HttpError(400, f'{key} must be text')
+            if value or key != 'name':
+                req[key] = value or ''
+        for key in ('model', 'effort', 'mode', 'account'):
+            value = body.get(key)
+            if value in (None, '') or (key == 'mode' and value == 'normal'):
+                continue
+            if not isinstance(value, str) or f'new_{key}={value}' not in row:
+                raise HttpError(400, f'Choose a {key} available on this computer.')
+            req[key] = value
+        if body.get('flags'):
+            if body['flags'] != [['--worktree']] or 'new_worktree' not in row:
+                raise HttpError(400, 'Check the options for this agent.')
+            req['flags'] = [['--worktree']]
+        if body.get('trust') is True:
+            req['trust'] = True
+        by = body.get('by', 'you' if origin in features_mod.APP_ORIGINS else 'claude')
+        if by not in features_mod.STARTED_BY:
+            raise HttpError(400, 'by is "you" or "claude"')
+        when = self.feat.later.parse(body.get('when'), name, req.get('account'))
+        return (go or self._start)(name, dict(req=req, mkdir=req['folder'] if body.get('create') else None,
+                                             chrome_machine=None, tools=None, by=by, **self.feat.subs.person(body)), when)
+
     def build_new_plan(self, body, origin='web'):
         """Validate a /api/new request and return (machine, plan) without starting a job."""
         got = []
@@ -1236,13 +1272,21 @@ class App:
         asked, body = body, self.feat.subs.under(name, body)  # a chat under another one (#627)
         if body.get('agent') in tuple(fleet_mod.ACP):
             return self._new_acp(name, body, origin, go=go)
-        is_codex_acct = bool(body.get('account')) and any(
-            self._account_agent(m, body.get('account')) == 'codex' for m in (self.fleet.machines if auto else [name])
-        )
-        if body.get('agent') == 'codex' or is_codex_acct:
+        if body.get('agent') not in (None, 'claude', 'codex'):
+            if not isinstance(body['agent'], str) or auto:
+                raise HttpError(400, fleet_mod.AGENTS_ARE)
+            return self._reported_start(name, body, origin, go)
+        # Both apps omit the agent for Claude. An account id is local to a
+        # computer. Infer Codex for legacy account-only starts only when
+        # there is no Claude account with that id among the destinations.
+        owners = set()
+        if body.get('account') and body.get('agent') != 'codex':
+            owners = {self._account_agent(m, body['account']) for m in (self.fleet.machines if auto else [name])}
+        codex_only = 'codex' in owners and 'claude' not in owners
+        if body.get('agent') == 'claude' and codex_only and (not auto or None not in owners):
+            raise HttpError(400, 'That account is a Codex account. Choose a Claude account.')
+        if body.get('agent') == 'codex' or (body.get('agent') is None and codex_only):
             return self._new_codex(name, body, origin, go=go)
-        if body.get('agent') not in (None, 'claude'):
-            raise HttpError(400, fleet_mod.AGENTS_ARE)
         self._check_start_action(name, 'claude')
         parent = self.feat.subs.person(body)
         folder, model, mode = body.get('folder') or '', body.get('model') or None, body.get('mode') or 'normal'
@@ -1326,7 +1370,7 @@ class App:
         start = go or self._start
         if auto:
             if not when and not self.feat.auto.candidates()[0] and not (req.get('chrome') and self.feat.auto.chrome_pick(want=cm)):
-                raise HttpError(400, self.feat.auto.none_reason())
+                raise self.feat.auto.start_unavailable(body)
             r = start('auto', {'req': req, 'auto': {'folder': folder}, 'chrome_machine': cm, 'tools': tools, 'by': by, **parent}, when)
         else:
             r = start(name, {'req': req, 'mkdir': folder if body.get('create') else None, 'chrome_machine': cm,
@@ -5761,6 +5805,29 @@ class App:
                 self.bump()
             self._refresh_soon(name)
             return r
+        if path == '/api/start-receipt':
+            # A phone lost the reply. A miss must never reserve an ID or start a chat.
+            rid, start = body.get('id'), body.get('start')
+            if not isinstance(rid, str) or not REQUEST_RE.fullmatch(rid) or not isinstance(start, dict):
+                raise HttpError(400, 'Expected the original request ID and start.')
+            digest = hashlib.sha256(json.dumps(start, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+            with self.once_lock:
+                self.once_mem.open()
+                first = self.onces.get(rid)
+                if (not first or first.get('path') != '/api/new' or first.get('digest') != digest
+                        or not first['done'].is_set() or self.clock() - first['at'] > ONCE_KEEP):
+                    return {'ok': True}
+                out = first.get('out')
+                if (isinstance(out, dict) and out.get('ok') is True and out.get('machine') == 'server'
+                        and isinstance(out.get('job'), str) and JOB_RE.fullmatch(out['job'])):
+                    return {'ok': True, 'machine': 'server', 'job': out['job']}
+            if getattr(first.get('err'), 'maybe_delivered', False):
+                self.need_jobs()
+                with self.jobs_lock:
+                    for jid, job in self.jobs.items():
+                        if job.get('request_receipt') == [rid, digest, first.get('reserved', first['at'])]:
+                            return {'ok': True, 'job': jid, 'machine': 'server'}
+            return {'ok': True}
         if path == '/api/new':
             return self._new_session(body, origin)
         if path == '/api/continue':

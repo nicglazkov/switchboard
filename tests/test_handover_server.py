@@ -810,6 +810,26 @@ class ContinueMoveServerTest(unittest.TestCase):
         self.assertEqual(cm.exception.code, 409)
         self.assertIn('chat changed', str(cm.exception))
 
+    def test_same_provider_restart_warning_matches_across_clients(self):
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[1]
+        warning = '"Switching now restarts the chat and drops the open question."'
+        action = '"Drop question and switch now"'
+        desktop = root / 'native/crates/sb-desktop/src/modelswitch.rs'
+        android = root / 'android-native/app/src/main/kotlin/dev/switchboard/android/chat/PromptModel.kt'
+        phone = root / 'ios/App/V4/V4ModelSwitch.swift'
+        shared = root / 'ios/Shared/Core/ModelSwitch.swift'
+        if not all(path.is_file() for path in (desktop, android, phone, shared)):
+            self.skipTest('needs the three client sources')
+        for path in (desktop, android):
+            text = path.read_text(encoding='utf-8')
+            self.assertIn(warning, text)
+            self.assertIn(action, text)
+        self.assertIn('questionLoss = ' + warning, shared.read_text(encoding='utf-8'))
+        panel = phone.read_text(encoding='utf-8').split('case .ask(.answerFirst, let same):', 1)[1].split('case .ask(.replying', 1)[0]
+        self.assertIn('words(Handover.questionLoss)', panel)
+        self.assertIn(action, panel)
+
     def test_same_provider_switch_refuses_while_asking_for_claude_and_codex_unless_now(self):
         # Claude chat stopped at a question
         app, _ = self.setup_pair()

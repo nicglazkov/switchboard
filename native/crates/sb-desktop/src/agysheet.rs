@@ -65,6 +65,7 @@ impl NewSheet {
 
     pub fn pick_agent(&mut self, agent: Agent, cx: &mut Context<Self>) {
         self.error = None;
+        self.extra = None;
         self.agy = agent.is_acp().then_some(agent);
         self.agy_pick.is_for(self.agy);
         cx.notify();
@@ -121,7 +122,23 @@ impl NewSheet {
         let there = |s: &sb_core::setup::ApiSetup| s.version.is_some() || s.slow() || s.action.is_some();
         let mut setups = app.snap.machines.iter().filter_map(|m| m.agent_setup.as_ref()?.get("codex"));
         let codex = account || self.codex_bare || setups.any(there);
-        if !Agent::ACP.iter().any(|a| app.snap.acp_on(*a)) && (account || !codex) {
+        let mut more = std::collections::BTreeMap::new();
+        for m in &app.snap.machines {
+            if (self.is_auto() && m.is_offline()) || (!self.is_auto() && m.name != self.machine) {
+                continue;
+            }
+            for (key, fields) in &m.agent_features {
+                if super::startfields::additional(key, fields) {
+                    let name = fields.iter().find_map(|s| s.strip_prefix("new_name=")).unwrap_or(key);
+                    more.entry(key.clone()).or_insert((name.to_owned(), m.name.clone()));
+                }
+            }
+        }
+        if more.is_empty()
+            && self.extra.is_none()
+            && !Agent::ACP.iter().any(|a| app.snap.acp_on(*a))
+            && (account || !codex)
+        {
             return None; // (with an account of it, Codex is in the account menu)
         }
         let now = if let Some(a) = self.acp(cx) {
@@ -136,8 +153,8 @@ impl NewSheet {
             a => !a.is_acp() || app.snap.acp_on(*a),
         };
         let agents = [Agent::Claude, Agent::Codex].into_iter().chain(Agent::ACP);
-        let row = agents.filter(there).fold(ui::seg_box(t).max_w_full().flex_wrap(), |row, a| {
-            let on = a == now;
+        let mut row = agents.filter(there).fold(ui::seg_box(t).max_w_full().flex_wrap(), |row, a| {
+            let on = self.extra.is_none() && a == now;
             // The sheet's own words: with whole names, five don't fit beside each other.
             let name = match a {
                 Agent::Claude => "Claude",
@@ -152,6 +169,24 @@ impl NewSheet {
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_agent(a, cx))),
             )
         });
+        for (key, (name, machine)) in more {
+            let on = self.extra.as_ref().is_some_and(|x| x.key == key);
+            row = row.child(
+                ui::seg_btn(t, gpui::SharedString::from(format!("nw-extra-{key}")), on, false).child(name).on_click(
+                    cx.listener(move |s, _: &ClickEvent, _, cx| {
+                        if on {
+                            return;
+                        }
+                        s.agy = None;
+                        s.account = None;
+                        s.codex_bare = false;
+                        s.set_machine(machine.clone(), cx);
+                        s.extra = Some(super::startfields::Extra { key: key.clone(), ..Default::default() });
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
         Some(row.into_any_element())
     }
 

@@ -83,4 +83,4 @@ class ReleaseInputs(unittest.TestCase):
         ui = source('native/crates/sb-desktop/src/ui.rs')
         for name in ('icon_btn', 'caption_btn', 'dropdown', 'drop_menu'):
             body = ui.split('pub fn ' + name + '(', 1)[1].split('\npub fn ', 1)[0]
-            self.assertIn('.aria_label(', body, name)
+            self.assertRegex(body, r'\.(aria_label|control_name)\(', name)

@@ -31,13 +31,36 @@ _COPY = r'(\.bak|\.bad-[\d-]+)?'
 NODE_LINK = re.compile(r'node\.json' + _COPY + r'|node\.lock')
 NODE_KEYS = re.compile(r'(device\.key|node-port\.json|roster\.json|blocked\.json|paired\.json|roster-state\.json)' + _COPY + r'|keys\.lock')
 # In ~/.config/switchboard people keep files of their own, so only these names are Switchboard's.
-SETTINGS = re.compile(r'\.?((server|setup|fleet|apns|downloads|reaper|caps|stars|groups|projects|chat-icons|chat-icons_art|failover|model_switches|prep_ready|pull_requests|pr_watches|budget[\w.-]*?|ports|node|node-port|nodes|roster|blocked|paired|roster-state|remote_runs|'
-                      r'home-[a-z]+)\.json|(term|device|backup)\.key(\.next|\.home|\.kept)?|(node|keys|keys-next|home-change|home-files)\.lock|home-step\.\d+)'
+SETTINGS = re.compile(r'\.?((server|setup|fleet|apns|downloads|reaper|caps|stars|groups|projects|chat-icons|chat-icons_art|failover|model_switches|prep_ready|pull_requests|pr_watches|budget(?:\.[a-z0-9][a-z0-9-]{0,31})?|ports|node|node-port|nodes|roster|blocked|paired|roster-state|remote_runs|'
+                      r'home-(?:move|arrive|taking|witness|stopping|other|owed|stepdown))\.json|(term|device|backup)\.key(\.next|\.home|\.kept)?|(node|keys|keys-next|home-change|home-files)\.lock|home-step\.\d+)'
                       r'(\.bak|\.bad|\.lock|\.tmp|\.bad-[\d-]+|(\.\d+)+\.tmp)?')
 # The app's, in ~/.config/Switchboard on Linux. On a disk where that is the same folder, they are among the ones above.
 APP_SETTINGS = re.compile(r'\.?(settings|update)\.json(\.bak|\.tmp|\.bad-[\d-]+|(\.\d+)+\.tmp)?')
 # Dated copies made before Switchboard changes one of Claude Code's files (sb.py's _backup), and computer use's one.
 COPY_OF = re.compile(r'(settings\.json|CLAUDE\.md|\.claude\.json)\.bak-sb-(\d{8}-\d{6}|computer-use)')
+
+
+def budget_settings(path, info):
+    """budget.<account>.json can also be a personal filename. Check the format Budget._save writes."""
+    if info.st_size > 16384:
+        return False
+    try:
+        with path.open('rb') as src:
+            if not os.path.samestat(info, os.fstat(src.fileno())):
+                return False
+            data = json.loads(src.read(info.st_size + 1))
+        after = path.lstat()
+        if not os.path.samestat(info, after) or (info.st_mtime_ns, info.st_size) != (after.st_mtime_ns, after.st_size):
+            return False
+    except (OSError, ValueError, RecursionError):
+        return False
+    if not isinstance(data, dict) or set(data) != {'daily', 'five_hour', 'hard', 'lifted_until'}:
+        return False
+    hard = data['hard']
+    return (isinstance(hard, dict) and set(hard) == {'on', 'daily', 'five_hour'}
+            and type(hard['on']) is bool
+            and all(v is None or type(v) in (int, float) for v in
+                    (data['daily'], data['five_hour'], data['lifted_until'], hard['daily'], hard['five_hour'])))
 
 
 class Places:
@@ -145,11 +168,17 @@ def is_dir(p):
         return True
 
 
+def redirected(info):
+    return bool(getattr(info, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400))
+
+
 def look(p, through=False):
     """(the names in a folder, why it could not be read or ''). A link to somewhere else is not gone into, unless through."""
     try:
-        if not through and stat.S_ISLNK(os.lstat(p).st_mode):
-            return [], 'it is a link to somewhere else'
+        if not through:
+            info = os.lstat(p)
+            if stat.S_ISLNK(info.st_mode) or redirected(info):
+                return [], 'it is a link to somewhere else'
         return sorted(os.listdir(p)), ''
     except FileNotFoundError:
         return [], ''
@@ -421,7 +450,7 @@ class Sweep:
     def rm(self, path):
         """Removes one file or folder. '' or why it is still there. A link goes, never what it points to."""
         try:
-            if path.is_dir() and not path.is_symlink():
+            if path.parent != self.p.cfg and path.is_dir() and not path.is_symlink():
                 shutil.rmtree(path)
             else:
                 path.unlink()
@@ -466,11 +495,12 @@ class Sweep:
             if [n for n in names if mine(n) is not None]:
                 self.say('left', d, what)
             return
-        bad = {n: why for n in names if mine(n) for why in [self.rm(d / n)] if why}
+        owned = [n for n in names if mine(n)]
+        bad = {n: why for n in owned for why in [self.rm(d / n)] if why}
         others = [n for n in look(d)[0] if mine(n) is False]
         if bad:
             self.say('left', d, f'{what}, some of which could not be removed: {", ".join(sorted(bad))}')
-        elif any(mine(n) for n in names):
+        elif owned:
             self.say('removed', d, what)
         if others:
             self.say('left', d, f'files Switchboard did not make: {", ".join(others[:20])}{" and more" if len(others) > 20 else ""}')
@@ -479,13 +509,86 @@ class Sweep:
         except OSError:
             pass
 
+    def windows_cache(self):
+        # The local cache is separate from roaming settings. Never sweep its parent.
+        local = self.p.env.get('LOCALAPPDATA')
+        if not local or not Path(local).is_absolute():
+            return
+        cache = Path(local) / 'Switchboard' / 'cache'
+        try:
+            for folder in (Path(local), cache.parent, cache):
+                info = folder.lstat()
+                if not stat.S_ISDIR(info.st_mode) or redirected(info):
+                    self.say('left', cache, 'the app cache path is redirected')
+                    return
+        except FileNotFoundError:
+            return
+        except OSError:
+            self.say('left', cache, 'the app cache path could not be checked')
+            return
+        # Only the two formats written by sb-core/cache.rs. Keep older, damaged or unknown files.
+        for name in ('sessions.json', 'folders.json'):
+            path = cache / name
+            if not there(path):
+                continue
+            try:
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or redirected(info):
+                    raise ValueError
+                if info.st_size > 64 * 1024 * 1024:
+                    raise ValueError
+                with path.open('rb') as src:
+                    if not os.path.samestat(info, os.fstat(src.fileno())):
+                        raise ValueError
+                    data = json.loads(src.read(info.st_size + 1))
+                if name == 'sessions.json':
+                    known = (isinstance(data, dict) and set(data) == {'v', 'fetched_at', 'base', 'data'}
+                             and type(data['v']) is int and data['v'] == 1
+                             and type(data['fetched_at']) in (int, float) and isinstance(data['base'], str)
+                             and isinstance(data['data'], dict)
+                             and isinstance(data['data'].get('machines'), list))
+                else:
+                    known = (isinstance(data, dict) and set(data) == {'machines'}
+                             and isinstance(data['machines'], dict) and data['machines']
+                             and all(isinstance(row, dict) and set(row) == {'root', 'recent', 'tree', 'fetched_at'}
+                                     and (row['root'] is None or isinstance(row['root'], str))
+                                     and isinstance(row['tree'], dict) and isinstance(row['recent'], list)
+                                     and type(row['fetched_at']) in (int, float)
+                                     for row in data['machines'].values()))
+                after = path.lstat()
+                if not known or not os.path.samestat(info, after) or (info.st_mtime_ns, info.st_size) != (after.st_mtime_ns, after.st_size):
+                    raise ValueError
+            except (OSError, ValueError, RecursionError):
+                self.say('left', path, 'could not confirm an app snapshot')
+                continue
+            if self.a.purge:
+                try:
+                    path.unlink()
+                except OSError:
+                    self.say('left', path, 'the app snapshot could not be removed')
+                else:
+                    self.say('removed', path, 'app snapshot')
+            else:
+                self.say('left', path, 'app snapshot')
+
     def run(self):
         p, a = self.p, self.a
+        if p.os == WINDOWS:
+            self.windows_cache()
         rows, unlisted = accounts(p)  # (read before the list of them goes)
         chats, self.untold = codex_chats(p)
         whole = p.whole()  # (before anything goes: it compares folders)
         shared = p.os == LINUX and same(p.home / '.config' / 'Switchboard', p.cfg)
-        settings = lambda n: bool(SETTINGS.fullmatch(n) or shared and APP_SETTINGS.fullmatch(n))
+        def settings(n):
+            if not (SETTINGS.fullmatch(n) or shared and APP_SETTINGS.fullmatch(n)):
+                return False
+            try:
+                info = (p.cfg / n).lstat()
+                if not stat.S_ISREG(info.st_mode) or redirected(info):
+                    return False
+                return not n.lstrip('.').startswith('budget.') or budget_settings(p.cfg / n, info)
+            except OSError:
+                return False
         by_node = lambda n: a.node and bool(NODE_LINK.fullmatch(n) or NODE_KEYS.fullmatch(n))
         # None: somebody else's job (a program, or the node's own file). True: ours. False: not ours.
         self.part(p.cfg, 'settings and keys', lambda n: None if by_node(n) and (a.purge or NODE_LINK.fullmatch(n)) else settings(n))

@@ -2,11 +2,13 @@
 
 These are runtime capabilities advertised in `agent_features`. Check the computer's actual reply, installed version, operating system, account and selected model before offering a control. A missing capability on an older helper is unknown. Do not change the account or agent to make an action available.
 
+Only rows with `new_chat` list all the New chat options. Older rows describe actions in existing chats. Keep the old form for those helpers. The `attach` action connects a terminal. File uploads use `new_attachments`.
+
 | Runtime | Advertised controls |
 |---|---|
-| claude | start, resume, fork, fresh, handoff, compact, stop, idle_stop, dismiss, rename, busy, transcript, summary, browse, search, relaunch, model_once, terminal, attach, keep, remote_link, continue, subagents, library, computer_use, chrome, cost, answer, interrupt |
-| codex | start, resume, fork, fresh, handoff, compact, stop, idle_stop, dismiss, rename, busy, transcript, summary, browse, search, relaunch, model_once, terminal, continue, library, chrome |
-| antigravity | start, resume, stop, dismiss, rename, busy, transcript, browse, search, relaunch, continue, say, interrupt, model_once, answer |
+| claude | new_chat, new_model, new_effort, new_mode, new_account, new_attachments, new_worktree, start, resume, fork, fresh, handoff, compact, stop, idle_stop, dismiss, rename, busy, transcript, summary, browse, search, relaunch, model_once, terminal, attach, keep, remote_link, continue, subagents, library, computer_use, chrome, cost, answer, interrupt |
+| codex | new_chat, new_model, new_effort, new_mode, new_account, new_attachments, new_worktree, start, resume, fork, fresh, handoff, compact, stop, idle_stop, dismiss, rename, busy, transcript, summary, browse, search, relaunch, model_once, terminal, continue, library, chrome |
+| antigravity | start, resume, stop, dismiss, rename, busy, transcript, browse, search, relaunch, continue, say, interrupt, model_once, answer, new_chat, new_attachments, new_name=Antigravity, new_model, new_effort |
 | opencode | start, resume, stop, dismiss, rename, busy, transcript, browse, search, relaunch, continue, say, interrupt, model_once, answer |
 | copilot | start, resume, stop, dismiss, rename, busy, transcript, browse, search, relaunch, continue, say, interrupt, model_once, answer |
 

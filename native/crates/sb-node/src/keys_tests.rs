@@ -1281,6 +1281,13 @@ async fn a_computer_that_pairs_again_keeps_its_name_and_a_taken_name_gets_a_numb
         b.join(&link().await, Some("Desk".into()), home.addrs(), false).await.unwrap().machine.as_deref(),
         Some("desk2")
     );
+    let id_of = |machine: &str| {
+        home.devices().unwrap().iter().find(|d| d.machine.as_deref() == Some(machine)).unwrap().id.to_string()
+    };
+    let (first, second) = (id_of("desk"), id_of("desk2"));
+    assert_ne!(first, second);
+    let (status, _) = control(&home, "POST", "/devices/rename", Some(json!({"id": first, "name": "Study"}))).await;
+    assert_eq!(status, 200);
     // the first one again: its old link at the hub is taken away and it is "desk" still
     assert_eq!(
         a.join(&link().await, Some("Other".into()), home.addrs(), false).await.unwrap().machine.as_deref(),
@@ -1288,6 +1295,16 @@ async fn a_computer_that_pairs_again_keeps_its_name_and_a_taken_name_gets_a_numb
     );
     assert_eq!(*hub.unpaired.lock().unwrap(), vec!["desk".to_string()]);
     assert_eq!(home.devices().unwrap().len(), 2);
+    let (status, list) = control(&home, "GET", "/devices", None).await;
+    assert_eq!(status, 200);
+    let devices = sb_core::keys::read_devices(&list).unwrap();
+    let rows = sb_core::keys::device_rows(&devices, 1., None);
+    assert_eq!(rows.len(), 2);
+    for (id, machine, name) in [(first, "desk", "Study"), (second, "desk2", "Desk")] {
+        let device = devices.iter().find(|d| d.id == id).unwrap();
+        assert_eq!(device.machine.as_deref(), Some(machine));
+        assert_eq!(rows.iter().find(|r| r.id == id).unwrap().edit_name, name);
+    }
     // the home computer itself pairs with nobody
     let err = home.join(&link().await, None, vec![], false).await.unwrap_err();
     assert!(err.contains("This is the home computer"), "{err}");
@@ -2611,3 +2628,69 @@ async fn a_computer_that_was_off_learns_of_a_removal_from_another_computer_while
 /// Moving the home computer, a copy of it, and bringing it back (home.rs).
 #[path = "home_tests.rs"]
 mod home_tests;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn paired_member_restarts_on_remembered_udp_and_recovers_from_occupation() {
+    // Production port selection, but force every endpoint onto loopback.
+    let (_hub, hub) = fake_hub().await;
+    let server = fake_server("hello from home").await;
+    let (hd, md) = (scratch("home"), scratch("member"));
+    keys_on(&hd);
+    let home = computer(&hd, hub, server).await;
+    home.tick().await;
+    let (_, pair) = control(&home, "POST", "/pair/new", Some(json!({}))).await;
+    let mut first = None;
+    let mut occupied = None;
+    let mut fallback = None;
+    for round in 0..5 {
+        if round == 4 {
+            drop(occupied.take());
+        }
+        let (socket, conflict) = port::take(&md.join("node-port.json"), Duration::from_millis(300), |p| async move {
+            let socket = std::net::UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], p.0)))?;
+            let actual = socket.local_addr()?.port();
+            Ok((socket, (actual, 0)))
+        })
+        .await
+        .unwrap();
+        let at = socket.local_addr().unwrap();
+        drop(socket);
+        let member = computer_at(&md, hub, server, at).await;
+        if round == 0 {
+            member.join(pair["link"].as_str().unwrap(), Some("Work".into()), home.addrs(), false).await.unwrap();
+        }
+        member.tick().await;
+        looking_at(&[&home, &member], || connected(&member)).await;
+        through(&member).await;
+        assert_eq!(member.runtime().unwrap().ep.ports().0, at.port());
+        let id = member.status().unwrap().id;
+        let (key, usual) = first.get_or_insert((id, at));
+        assert_eq!(&id, &*key);
+        if occupied.is_some() {
+            assert_eq!(conflict, Some(usual.port()));
+            assert_ne!(at, *usual);
+            assert_eq!(*fallback.get_or_insert(at), at);
+        } else {
+            assert_eq!(conflict, None);
+            assert_eq!(at, *usual);
+        }
+        member.shutdown().await;
+        if round == 1 {
+            let held = tokio::time::timeout(port::LET_GO_IN, async {
+                loop {
+                    match std::net::UdpSocket::bind(at) {
+                        Ok(socket) => break socket,
+                        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                        }
+                        Err(e) => panic!("could not occupy the remembered port: {e}"),
+                    }
+                }
+            })
+            .await
+            .expect("member did not release its port");
+            occupied = Some(held);
+        }
+    }
+    home.shutdown().await;
+}

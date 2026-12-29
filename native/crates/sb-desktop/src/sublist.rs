@@ -2,6 +2,7 @@
 //! The board itself shows three. A click opens a sub-chat's details in the same place, and Back returns to the list as
 //! it was: the rows keep their order while it's open, and only the ones in sight are drawn.
 
+use crate::ui::ControlName;
 use gpui::{
     AnyElement, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Role, ScrollStrategy,
     SharedString, StatefulInteractiveElement, Styled, Toggled, Window, div, prelude::*, px, relative,
@@ -191,7 +192,8 @@ impl BoardView {
             self.sel = None;
             self.sel_at = AppState::now();
         }
-        window.focus(&self.focus, cx);
+        let from = self.sub_from.take().filter(|f| self.focus.contains(f, window));
+        window.focus(from.as_ref().unwrap_or(&self.focus), cx);
         cx.notify();
     }
 
@@ -268,6 +270,7 @@ impl BoardView {
     pub fn back_to_list(&self, c: &Ctx) -> AnyElement {
         let name = self.sub_list.as_ref().and_then(|l| c.app.snap.session(&l.parent)).map(|p| p.topic.clone());
         ui::ghost(&c.t, "ins-sublist", None, Some("back"))
+            .aria_label(format!("Back to sub-chats of {}", name.as_deref().unwrap_or_default()))
             .mt(px(8.))
             .ml(px(-6.))
             .max_w_full()
@@ -298,7 +301,7 @@ impl BoardView {
             .when(l.from_details, |d| {
                 d.child(
                     ui::icon_btn(&t, "sl-back", "back", 26.)
-                        .aria_label("Back")
+                        .control_name("Back to parent chat")
                         .on_click(c.cx.listener(|this, _: &ClickEvent, window, cx| this.sub_list_close(window, cx))),
                 )
             })
@@ -310,7 +313,7 @@ impl BoardView {
                     .text_color(t.dim)
                     .child("Sub-chats"),
             )
-            .child(ui::icon_btn(&t, "sl-close", "x", 26.).aria_label("Close").on_click(c.cx.listener(
+            .child(ui::icon_btn(&t, "sl-close", "x", 26.).control_name("Close sub-chats").on_click(c.cx.listener(
                 |this, _: &ClickEvent, window, cx| {
                     if let Some(l) = &mut this.sub_list {
                         l.from_details = false;
@@ -318,9 +321,9 @@ impl BoardView {
                     this.sub_list_close(window, cx)
                 },
             )));
-        let title = ui::focusable(div().id("sl-title"), &t)
+        let title = ui::focusable_flat(div().id("sl-title"), &t)
             .role(gpui::Role::Button)
-            .aria_label(format!("Open parent chat {}", parent.topic))
+            .control_name(format!("Open parent chat {}", parent.topic))
             .cursor_pointer()
             .line_clamp(2)
             .text_size(crate::ui::font(18.))
@@ -335,7 +338,7 @@ impl BoardView {
             .px(px(11.))
             .flex()
             .items_center()
-            .gap(px(8.))
+            .gap(px(sb_core::chat_states::GAP))
             .rounded(px(ui::R_CTRL))
             .border_1()
             .border_color(t.line2)
@@ -498,6 +501,32 @@ mod tests {
         w.update(cx, |v, _, cx| v.open_subs("studio:boss", false, SubFilter::All, cx)).unwrap();
         cx.run_until_parked();
         w
+    }
+
+    #[gpui::test]
+    fn sub_chat_header_and_palette_keep_the_search_return_path(cx: &mut TestAppContext) {
+        let w = open(cx);
+        for chats in [false, true] {
+            w.update(
+                cx,
+                |v, window, cx| {
+                    if chats { v.open_chat_palette(window, cx) } else { v.open_palette(window, cx) }
+                },
+            )
+            .unwrap();
+            cx.run_until_parked();
+            cx.simulate_keystrokes(w.into(), "tab");
+            w.update(cx, |v, _, _| assert_eq!(v.pal_idx, 1)).unwrap();
+            cx.simulate_keystrokes(w.into(), "shift-tab escape");
+            cx.run_until_parked();
+            w.update(cx, |v, window, cx| assert!(v.sub_find.read(cx).focus_handle(cx).is_focused(window))).unwrap();
+        }
+        for name in ["Open parent chat boss", "Close sub-chats"] {
+            cx.simulate_keystrokes(w.into(), "shift-tab");
+            assert_eq!(ui::probe_name(|| cx.simulate_keystrokes(w.into(), "f12")), name);
+        }
+        cx.simulate_keystrokes(w.into(), "escape");
+        w.update(cx, |v, _, _| assert!(!v.sub_list_shows())).unwrap();
     }
 
     const NEXT: [(&str, Option<&str>); 3] = [("next", None), ("a", Some("next")), ("b", Some("next"))];

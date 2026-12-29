@@ -3,6 +3,34 @@
 Every user-visible change in each version of Switchboard, newest first. The app shows the same notes in
 About > What's new. Downloads are on the [releases page](https://github.com/nicglazkov/switchboard/releases).
 
+## 0.9.51 (2026-12-28)
+
+### Added
+
+- On desktop, use Tab and Shift-Tab to move through New chat, the folder picker and Settings. Screen readers name more buttons as you go.
+- On desktop and iPhone, see how long a subagent worked and how many tokens its last reply used, when available.
+- Android: Start and follow Antigravity, OpenCode and GitHub Copilot chats without opening a terminal.
+- Android: See which chats started other chats and open a child chat from its parent.
+- Android: Talk with an agent in a spoken call. Your voice stays on the phone, and answers that need a decision wait for your tap.
+
+### Changed
+
+- New chat shows the choices available for the agent on the computer you pick.
+- Chat status labels now use the same colors on desktop, iPhone and Android, in light and dark mode.
+- iPhone: Follow each step as you pair your phone and choose what to turn on.
+- iPhone: The app prepares the board, long chats and picture previews in the background.
+
+### Fixed
+
+- Auto can tell a Claude account from a Codex account with the same name on another computer.
+- New chat picks the account from the folder settings of the computer you chose.
+- A computer or phone you renamed keeps its name when you pair it again.
+- iPhone: Fixed ways the app could close while you pick a model or search in a terminal.
+- iPhone: Show earlier messages works after Find takes you far back in a long chat.
+- Android: Switching home computers keeps drafts and messages waiting to send with the right chats.
+- Android: When a reply fails, the chat says Failed and its details explain why.
+- Removing Switchboard leaves personal budget files alone when their contents differ from the app’s settings.
+
 ## 0.9.50 (2026-12-28)
 
 ### Added

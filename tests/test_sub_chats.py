@@ -1680,6 +1680,20 @@ class TellTest(Base):
         self.no(403, self.app.post, '/api/answer', dict(body, by='chat'), APP)
         self.assertEqual(self.asks()[0]['id'], qid)
 
+    def test_duplicate_followup_approval_delivers_once(self):
+        self.wider({}, {'launch': {'flags': [['--permission-mode', 'plan']]}, 'now': {'perm': 'plan'}}, 'codex',
+                   {'flags': {'approval': 'never', 'sandbox': 'danger-full-access'}})
+        qid = self.asks()[0]['id']
+        self.assertEqual(len(self.starts()), 1)
+        self.answer(0)
+        replay = self.app.post('/api/answer', dict(machine='desk', sid=FROM, id=qid, choice='answer',
+                                                   answers=[dict(pick=[0])]), APP)
+        self.assertTrue(replay['already'])
+        until(self.sent)
+        self.assertEqual(len(self.sent()), 1)
+        self.assertEqual(len(self.starts()), 1)
+        self.assertNotIn(qid, [ask['id'] for ask in self.asks()])
+
     def test_first_saved_answer_stands(self):
         self.wider({}, {'launch': {'flags': [['--permission-mode', 'plan']]}, 'now': {'perm': 'plan'}}, 'codex',
                    {'flags': {'approval': 'never', 'sandbox': 'danger-full-access'}})
@@ -2919,8 +2933,11 @@ class HelperTest(unittest.TestCase):
             self.assertFalse(self.sb.codex_managed_policy(roots=[mdm]))
             with mock.patch.object(Path, 'stat', side_effect=PermissionError()):
                 self.assertTrue(self.sb.codex_managed_policy(roots=[mdm]))
-            (mdm / 'com.openai.codex.plist').write_text('<plist/>')
-            self.assertTrue(self.sb.codex_managed_policy(roots=[mdm]))
+            (mdm / 'com.openai.codex.plist').write_text('<plist/>', encoding='utf-8')
+            with mock.patch('subprocess.Popen', side_effect=AssertionError('policy launched a program')), \
+                    mock.patch('builtins.input', side_effect=AssertionError('policy asked a question')), \
+                    mock.patch('getpass.getpass', side_effect=AssertionError('policy asked for a password')):
+                self.assertTrue(self.sb.codex_managed_policy(roots=[mdm]))
             codex_home = top / 'codex-home'
             codex_home.mkdir()
             work = top / 'work'

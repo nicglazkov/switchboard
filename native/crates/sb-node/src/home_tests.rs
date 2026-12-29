@@ -1473,8 +1473,19 @@ async fn an_old_trial_restore_does_not_stop_a_healthy_home_and_a_person_can_say_
     assert!(home.status().unwrap().problems.iter().any(|p| p == home::CLAIMED));
     assert_eq!(home.pair_new().await.unwrap_err().kind, "unsure");
 
-    // a person says that it stays: the laptop follows it again, and new devices can be added
-    let (status, v) = control(&home, "POST", "/home/stay", Some(json!({}))).await;
+    // Read the same warning and pair as Devices, then take the checked route.
+    let (_, devices) = control(&home, "GET", "/devices", None).await;
+    let warning = sb_core::keys::ListNotes::read(&devices);
+    assert!(warning.claimed.is_some());
+    let choice = json!({"pair": warning.claim_pair.unwrap()});
+    let route = "/home/stay-checked";
+    assert_eq!(control(&home, "POST", route, Some(json!({"pair": "obsolete"}))).await.0, 409);
+    assert!(claimed(&home) && is_home(&home));
+    let (status, v) = control(&home, "POST", route, Some(choice.clone())).await;
+    assert_eq!(control(&home, "POST", route, Some(choice)).await.0, 409);
+    let (_, settled) = control(&home, "GET", "/devices", None).await;
+    let notes = sb_core::keys::ListNotes::read(&settled);
+    assert!(notes.claim_pair.is_none() && notes.claimed.is_none() && is_home(&home));
     assert_eq!(status, 200, "{v}");
     assert!(!claimed(&home) && home.pair_new().await.is_ok());
     let claim = home.roster().unwrap().stamp().claim();
@@ -2070,6 +2081,19 @@ async fn holds_the_list_of(k: &Arc<Shared>, home: &Shared) -> bool {
 fn blocked_on(k: &Shared, id: &DeviceId) -> bool {
     let v = k.roster_rows().unwrap();
     v["devices"].as_array().unwrap().iter().any(|d| d["id"] == id.to_string() && d["blocked"] == true)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_local_device_block_can_be_lifted_without_pairing_again() {
+    let t = three().await;
+    assert!(!blocked_on(&t.laptop, &t.tower_id));
+    t.laptop.block(&t.tower_id).unwrap();
+    assert!(blocked_on(&t.laptop, &t.tower_id));
+    assert!(t.home.roster().unwrap().device(&t.tower_id).is_some());
+    assert!(t.laptop.unblock(&t.tower_id).unwrap());
+    assert!(!blocked_on(&t.laptop, &t.tower_id));
+    assert!(!t.laptop.unblock(&t.tower_id).unwrap());
+    assert!(t.laptop.roster().unwrap().device(&t.tower_id).is_some());
 }
 
 fn set_clock(k: &Shared, off: i64) {

@@ -778,7 +778,7 @@ impl BoardView {
                     .flex_col()
                     .gap(px(2.))
                     .child(
-                        ui::wrap(format!("{} {}", away.line(), away.home_status(c.now)))
+                        ui::wrap(away_heading(away, c.now))
                             .text_size(ui::font(14.))
                             .line_height(relative(1.4))
                             .text_color(t.ink2),
@@ -2098,8 +2098,26 @@ fn size_fits(card_w: f32, state: &str, size: &str, stale: bool) -> bool {
     card_w >= 190. && clock + state_w + text(size) + 6. + CONTROLS_W <= card_w - CARD_PAD_X
 }
 
+fn away_heading(away: &sb_core::api::ApiAway, now: f64) -> String {
+    format!("{} {}", away.line(), away.home_status(now))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn away_heading_dates_the_last_contact_without_guessing() {
+        let away = sb_core::api::ApiAway {
+            home: Some(sb_core::api::ApiAwayHome { last_seen: Some(100.), ..Default::default() }),
+            ..Default::default()
+        };
+        let base = "Home is away. Home may be asleep, off or out of reach.";
+        assert_eq!(super::away_heading(&away, 99.), base);
+        assert_eq!(super::away_heading(&away, 159.), format!("{base} Last seen less than a minute ago."));
+        assert_eq!(super::away_heading(&away, 160.), format!("{base} Last seen 1m ago."));
+        assert_eq!(super::away_heading(&away, 3820.), format!("{base} Last seen 1h 2m ago."));
+        assert_eq!(super::away_heading(&Default::default(), 3820.), base);
+    }
+
     use super::{
         Geo, INS_GAP, INS_MAX, INS_MIN, check_text, claude_fits, cost_fits, panel_w, panel_w_dragged, quiet_pill,
         quiet_tip, reveal, x_fades,

@@ -516,6 +516,14 @@
       "folder": "example",
       "prompt": "Check tests"
     },
+    "start-receipt": {
+      "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "start": {
+        "machine": "studio",
+        "folder": "example",
+        "prompt": "Check tests"
+      }
+    },
     "message": {
       "machine": "studio",
       "sid": "11111111-2222-3333-4444-555555555555",

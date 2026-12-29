@@ -37,6 +37,19 @@ class DurableOnceTests(unittest.TestCase):
             poll_every=0,
         )
 
+    def test_start_lookup_never_reserves_or_repeats(self):
+        app = self._app()
+        body = {'prompt': 'hello'}
+        rid = '1' * 32
+        lookup = {'id': rid, 'start': body}
+        ticket = {'ok': True, 'machine': 'server', 'job': 's-0123456789ab'}
+        self.assertEqual(app.post('/api/start-receipt', lookup), {'ok': True})
+        self.assertNotIn(rid, app.onces)
+        app.once(rid, lambda: ticket, '/api/new', body)
+        again = self._app()
+        self.assertEqual(again.post('/api/start-receipt', lookup), ticket)
+        self.assertEqual(again.post('/api/start-receipt', dict(lookup, start={})), {'ok': True})
+
     def test_voice_upload_reused_after_restart(self):
         uploads = []
         body = dict(machine='desk', sid='a' * 36, id='c' * 32, op='next', message_id='message1', text='x' * 20001)

@@ -128,7 +128,7 @@ class BudgetLogicTest(unittest.TestCase):
             root = Path(td)
             (root / 'previous').mkdir()
             with patch('builtins.print') as out:
-                self.assertEqual(mod.main(['--release', '42']), 0)
+                self.assertEqual(mod.main(['--release', '42']), 1)
                 self.assertIn('Not measured', str(out.call_args_list))
             values = {'processes': 1, 'rss_mib': None}
             row = dict(system='linux', build=42, seconds=0, parts={'desktop': values})
@@ -138,14 +138,22 @@ class BudgetLogicTest(unittest.TestCase):
             benchmark = root / 'linux.json'
             benchmark.write_text(json.dumps(report))
             with patch('builtins.print'):
-                self.assertEqual(mod.main(['--release', '42']), 0)
+                self.assertEqual(mod.main(['--release', '42']), 1)
+                note = root / 'exception.json'
+                args = ['--release', '42', '--exception', str(note)]
+                for build, reason in [(41, 'another build'), (42, '  ')]:
+                    note.write_text(json.dumps(dict(build=build, reason=reason)))
+                    with self.assertRaises(SystemExit):
+                        mod.main(args)
+                note.write_text(json.dumps(dict(build=42, reason='The test machine is offline')))
+                self.assertEqual(mod.main(args), 0)
                 values['rss_mib'] = 100000
                 sample.write_text(json.dumps(row))
-                self.assertEqual(mod.main(['--release', '42']), 1)
+                self.assertEqual(mod.main(args), 1)
                 sample.unlink()
                 report['measured']['server_start_ms'] = 100000
                 benchmark.write_text(json.dumps(report))
-                self.assertEqual(mod.main(['--release', '42']), 1)
+                self.assertEqual(mod.main(args), 1)
 
     def test_release_compares_live_peaks(self):
         from unittest.mock import patch
@@ -194,6 +202,43 @@ class BudgetLogicTest(unittest.TestCase):
             self.assertEqual(self.mod.saved_peaks(last, '41'), (None, {}))
             self.assertEqual(json.loads(last.read_text())['build'], '41')
 
+    def test_published_comparison_wins_over_an_older_staged_build(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as td, patch('builtins.print') as output, patch.dict(os.environ, {}, clear=True):
+            root = Path(td)
+            (root / 'previous').mkdir()
+            (root / 'previous/linux.json').write_text('{"build":40,"system":"linux","measured":{"server_start_ms":5}}')
+            (root / 'linux.json').write_text('{"build":42,"system":"linux","measured":{"server_start_ms":10}}')
+            last = root / 'last.json'
+            last.write_text('{"build":"41","peaks":{"linux benchmark server_start_ms":7}}')
+            gaps = set()
+            self.mod.release_check(root, '42', last=last, gaps=gaps)
+            self.assertIn('Linux overnight run', gaps)
+            self.assertIn('grew by 3 since build 41.', str(output.call_args_list))
+
+    def test_missing_folder_requires_a_build_specific_record(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {}, clear=True):
+            note = Path(td) / 'note.json'
+            args = ['--release', '42']
+            self.assertEqual(self.mod.main(args), 1)
+            note.write_text('{"build":"42","reason":"The lab was offline"}')
+            os.environ['SB_BUDGET_EXCEPTION'] = str(note)
+            self.assertEqual(self.mod.main(args), 0)
+
+    def test_standalone_overnight_only_runs_the_fake_fleet(self):
+        import runpy
+        from unittest.mock import patch
+        main = runpy.run_path(str(ROOT / 'scripts/overnight'))['main']
+        for args, seconds in [(['--short'], 48), ([], 28800)]:
+            with patch.object(sys, 'argv', ['overnight', *args]), patch.object(sys, 'platform', 'darwin'), \
+                    patch.object(self.mod, 'measure_server', return_value=({},)) as fake, \
+                    patch.object(runpy, 'run_path', return_value=vars(self.mod)):
+                self.assertEqual(main(), 1)  # empty result cannot pass
+                fake.assert_called_once_with(300, soak_seconds=seconds)
+                fake.return_value = ({k: 0 for k in self.mod.DEFAULT_LIMITS if k.startswith('soak_')},)
+                self.assertEqual(main(), 0)
+
     def test_soak_smoke_cycles_and_restores_all_machines(self):
         from unittest.mock import Mock, patch
         mod = self.mod
@@ -207,12 +252,15 @@ class BudgetLogicTest(unittest.TestCase):
         first = dict(rss=10, files=1, children=0, disk=1, cpu_seconds=1)
         last = dict(first, rss=75, children=1, files=202, cpu_seconds=2)
         with tempfile.TemporaryDirectory() as td, patch.object(mod, 'time_http', request), \
+                patch.object(mod, 'open_files', side_effect=[4, 7]), \
                 patch.object(mod, 'footprint', side_effect=[first, last]), patch.object(mod, 'time') as clock:
             ctrl = Path(td)
             clock.monotonic.side_effect = lambda: now[0]
             clock.sleep.side_effect = lambda seconds: now.__setitem__(0, now[0] + seconds)
             result = mod.soak_fleet(Mock(pid=1, **{'poll.return_value': None}), ctrl, 1234, 24)
             self.assertEqual(result['soak_cycles'], 4)
+            self.assertEqual(result['soak_open_files_growth'], 3)
+            self.assertEqual(result['soak_programs'], 2)
             self.assertEqual(len(set(chats)), 6)
             self.assertEqual(len(mod.check_limits(result)), 3)
             self.assertEqual(list(ctrl.iterdir()), [])

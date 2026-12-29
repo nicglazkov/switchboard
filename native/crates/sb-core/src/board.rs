@@ -981,6 +981,26 @@ mod tests {
     }
 
     #[test]
+    fn every_child_agent_routes_questions_to_its_own_computer_and_parent() {
+        for parent in ["claude", "codex"] {
+            for child in ["claude", "codex", "antigravity"] {
+                let mut s = snap(&[("studio", "boss", "quiet", 10., None), ("laptop", "asks", "needs", 5., BOSS)]);
+                for chat in s.machines.iter_mut().flat_map(|m| &mut m.sessions) {
+                    chat.agent = Some(if chat.sid == "boss" { parent } else { child }.into());
+                }
+                let b = on(&s);
+                assert_eq!(b.under("studio:boss"), ["laptop:asks"]);
+                assert_eq!(b.locate("laptop:asks"), Some((1, Column::Need, 0)));
+                let list = subs_of(&s, NOW, &HashSet::new(), "studio:boss");
+                assert_eq!(list.len(), 1);
+                assert_eq!(list[0].agent.as_deref(), Some(child));
+                assert_eq!(list[0].key, "laptop:asks");
+                assert_eq!(subs_count(list.iter().copied(), NOW).0, 1);
+            }
+        }
+    }
+
+    #[test]
     fn a_sub_chat_that_asks_is_in_needs_you_as_well() {
         let b = on(&snap(&[("studio", "boss", "quiet", 10., None), ("laptop", "asks", "needs", 5., BOSS)]));
         assert_eq!(b.under("studio:boss"), ["laptop:asks"]);

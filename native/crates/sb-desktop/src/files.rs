@@ -21,7 +21,7 @@ use sb_core::places::{self, FileKind};
 use crate::nav::{Closed, Nav};
 use crate::state::{AppEvent, AppState, copy_text};
 use crate::theme::{NUM, Theme};
-use crate::ui;
+use crate::ui::{self, ControlName};
 
 const PREVIEW_LINES: usize = 2000;
 const SIDEBAR_W: f32 = 214.;
@@ -30,6 +30,10 @@ const PANE_W: f32 = 380.;
 // Leave room for the path, navigation and New chat here above the file names.
 fn stack_preview(width: f32) -> bool {
     width < SIDEBAR_W + PANE_W + 410.
+}
+
+fn choose_accessible_name(label: &str, blocked: bool) -> String {
+    if blocked { format!("{label}, unavailable") } else { label.to_owned() }
 }
 
 fn machine_segments(width: f32, machines: &[(String, String, bool)]) -> bool {
@@ -49,6 +53,8 @@ gpui::actions!(files, [FxUp, FxDown, FxOpen, FxParent, FxInto, FxLook, FxCancel,
 pub fn bind_keys(cx: &mut App) {
     let f = Some("Files");
     cx.bind_keys([
+        gpui::KeyBinding::new("tab", crate::view::FocusNext, f),
+        gpui::KeyBinding::new("shift-tab", crate::view::FocusPrev, f),
         gpui::KeyBinding::new("up", FxUp, f),
         gpui::KeyBinding::new("down", FxDown, f),
         gpui::KeyBinding::new("enter", FxOpen, f),
@@ -249,7 +255,15 @@ pub fn state_card(t: &Theme, ic: &str, tint: Hsla, title: String, body: String, 
                     .line_height(relative(1.5)),
             )
             .when(!actions.is_empty(), |d| {
-                d.child(div().mt(px(6.)).flex().flex_wrap().justify_center().gap(px(8.)).children(actions))
+                d.child(
+                    div()
+                        .mt(px(6.))
+                        .flex()
+                        .flex_wrap()
+                        .justify_center()
+                        .gap(px(sb_core::chat_states::GAP))
+                        .children(actions),
+                )
             }),
     )
 }
@@ -356,6 +370,7 @@ pub struct FilesView {
     fwd: Vec<String>,
     nav: Entity<Nav>,
     focus: FocusHandle,
+    ends: [FocusHandle; 2],
     file: Option<String>,
     preview: Option<Result<ApiFile, String>>,
     /// Bumped per file opened, so a preview that comes back late does not replace the one picked after it.
@@ -413,6 +428,7 @@ impl FilesView {
             fwd: Vec::new(),
             nav,
             focus,
+            ends: std::array::from_fn(|_| cx.focus_handle().tab_index(0).tab_stop(true)),
             file: None,
             preview: None,
             file_seq: 0,
@@ -450,6 +466,7 @@ impl FilesView {
             fwd: Vec::new(),
             nav,
             focus,
+            ends: std::array::from_fn(|_| cx.focus_handle().tab_index(0).tab_stop(true)),
             file: None,
             preview: None,
             file_seq: 0,
@@ -522,6 +539,16 @@ impl FilesView {
         }
         let f = self.choice(cx);
         cx.emit(FilesEvent::Chosen(f));
+    }
+
+    fn open_focused(&mut self, _: &FxOpen, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus.is_focused(window) {
+            cx.propagate();
+        } else if self.choose.is_some() {
+            self.choose_now(cx);
+        } else {
+            self.open_cur(cx);
+        }
     }
 
     fn machine(&self, cx: &App) -> String {
@@ -826,7 +853,7 @@ impl FilesView {
                         div()
                             .flex()
                             .items_start()
-                            .gap(px(8.))
+                            .gap(px(sb_core::chat_states::GAP))
                             .child(div().pt(px(1.)).child(ui::icon(ic, 13., t.dim)))
                             .child(
                                 ui::wrap(text)
@@ -926,7 +953,7 @@ impl FilesView {
             .px(px(10.))
             .flex()
             .items_center()
-            .gap(px(8.))
+            .gap(px(sb_core::chat_states::GAP))
             .border_b_1()
             .border_color(t.rule)
             .child(
@@ -1220,7 +1247,7 @@ impl FilesView {
                     .py(px(4.))
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(sb_core::chat_states::GAP))
                     .rounded(px(ui::R_CTRL))
                     .hover(move |s| s.bg(hover))
                     .child(crate::acct_ui::said_mark(t, runs, 14.))
@@ -1341,7 +1368,7 @@ impl FilesView {
                     div()
                         .flex()
                         .items_start()
-                        .gap(px(8.))
+                        .gap(px(sb_core::chat_states::GAP))
                         .child(div().pt(px(1.)).child(ui::icon(tic, 13., tcol)))
                         .child(
                             ui::wrap(ttext)
@@ -1525,8 +1552,8 @@ impl FilesView {
             let open = self.drop.is_open("fx-machine");
             let cur = machines.iter().find(|m| m.0 == cur_machine).map(|m| m.1.clone()).unwrap_or_default();
             let trigger = ui::dropdown(&t, "fx-machine", Some(ui::machine_glyph(&cur_machine)), cur, open).on_click(
-                cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.drop.toggle("fx-machine");
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.drop.toggle_from("fx-machine", window, cx);
                     cx.notify();
                 }),
             );
@@ -1537,8 +1564,8 @@ impl FilesView {
                         label: label.into(),
                         on: cur_machine == name,
                         off: !ok,
-                        pick: Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.drop.close();
+                        pick: Box::new(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.drop.dismiss(window, cx);
                             this.set_machine(name.clone(), cx);
                         })),
                         sub: None,
@@ -1598,7 +1625,17 @@ impl FilesView {
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &FxUp, _, cx| this.step(-1, cx)))
             .on_action(cx.listener(|this, _: &FxDown, _, cx| this.step(1, cx)))
-            .on_action(cx.listener(|this, _: &FxOpen, _, cx| this.open_cur(cx)))
+            .on_action(|_: &crate::view::FocusNext, window, cx| window.focus_next(cx))
+            .on_action(|_: &crate::view::FocusPrev, window, cx| window.focus_prev(cx))
+            .on_action(cx.listener(Self::open_focused))
+            .on_action(cx.listener(|this, _: &FxCancel, window, cx| {
+                if this.drop.any_open() {
+                    this.drop.dismiss(window, cx);
+                    cx.notify();
+                } else {
+                    window.focus(&this.focus, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &FxInto, _, cx| {
                 if let Some(Row::Dir(f)) = this.row(cx) {
                     this.go(f, cx)
@@ -1607,7 +1644,11 @@ impl FilesView {
             .on_action(cx.listener(|this, _: &FxParent, _, cx| this.parent(cx)))
             .on_action(cx.listener(|this, _: &FxBack, _, cx| this.step_history(false, cx)))
             .on_action(cx.listener(|this, _: &FxFwd, _, cx| this.step_history(true, cx)))
-            .on_action(cx.listener(|this, _: &FxLook, _, cx| this.open_cur(cx)))
+            .on_action(cx.listener(
+                |this, _: &FxLook, window, cx| {
+                    if this.focus.is_focused(window) { this.open_cur(cx) } else { cx.propagate() }
+                },
+            ))
             .size_full()
             .flex()
             .flex_col()
@@ -1686,10 +1727,17 @@ impl FilesView {
             .border_color(t.rule)
             .bg(t.bg2)
             .child(ui::icon("folder", 15., t.accent))
-            .child(div().flex_none().text_size(crate::ui::font(14.)).font_weight(FontWeight::BOLD).child(title))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(crate::ui::font(sb_core::chat_states::BODY))
+                    .font_weight(FontWeight::BOLD)
+                    .child(title.clone()),
+            )
             .child(ui::line(format!("on {label}")).flex_1().min_w_0().text_size(ui::font(12.5)).text_color(t.dim))
             .child(
                 ui::icon_btn(t, "fx-reload", "restore", 28.)
+                    .track_focus(&self.ends[0])
                     .aria_label("Reload files")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.reload(cx))),
             );
@@ -1717,29 +1765,50 @@ impl FilesView {
                 ui::line_btn(t, "fx-cancel", 32.)
                     .px(px(14.))
                     .text_size(crate::ui::font(13.))
-                    .aria_label("Cancel")
+                    .control_name("Cancel")
                     .child("Cancel")
                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(FilesEvent::Cancel))),
             )
             .child(
                 ui::primary_btn(t, "fx-choose", 32.)
+                    .track_focus(&self.ends[1])
                     .px(px(16.))
                     .text_size(crate::ui::font(13.))
                     .when(blocked, |d| d.opacity(0.45).cursor_default())
                     .max_w(relative(0.55))
                     .min_w_0()
-                    .aria_label(choose_label.clone())
+                    .aria_label(choose_accessible_name(&choose_label, blocked))
                     .tooltip(ui::tip_text(choose_label.clone()))
                     .child(ui::line(choose_label))
                     .when(!blocked, |d| d.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_now(cx)))),
             );
         div()
             .id("files-choose")
+            .role(gpui::Role::Dialog)
+            .aria_label(title)
             .key_context("Files")
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &FxUp, _, cx| this.step(-1, cx)))
             .on_action(cx.listener(|this, _: &FxDown, _, cx| this.step(1, cx)))
-            .on_action(cx.listener(|this, _: &FxOpen, _, cx| this.choose_now(cx)))
+            .on_action(cx.listener(Self::open_focused))
+            .on_action(cx.listener(|this, _: &crate::view::FocusNext, window, cx| {
+                if this.focus.is_focused(window) {
+                    window.focus(&this.ends[0], cx);
+                } else if this.ends[1].is_focused(window) {
+                    window.focus(&this.focus, cx);
+                } else {
+                    window.focus_next(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::view::FocusPrev, window, cx| {
+                if this.focus.is_focused(window) {
+                    window.focus(&this.ends[1], cx);
+                } else if this.ends[0].is_focused(window) {
+                    window.focus(&this.focus, cx);
+                } else {
+                    window.focus_prev(cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &FxInto, _, cx| {
                 if let Some(Row::Dir(f)) = this.row(cx) {
                     this.go(f, cx)
@@ -2144,7 +2213,7 @@ impl PairView {
             .child(
                 div()
                     .flex()
-                    .gap(px(8.))
+                    .gap(px(sb_core::chat_states::GAP))
                     .child(
                         ui::primary_btn(&t, "pair-copy", 34.)
                             .px(px(16.))
@@ -2194,6 +2263,12 @@ fn still_asked(asked: (u64, u64), now: (u64, u64)) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn choose_announces_when_the_folder_cannot_be_used() {
+        assert_eq!(super::choose_accessible_name("Choose this folder", false), "Choose this folder");
+        assert_eq!(super::choose_accessible_name("Choose this folder", true), "Choose this folder, unavailable");
+    }
+
     #[test]
     fn file_preview_moves_below_the_list_before_names_run_out_of_space() {
         assert!(super::stack_preview(760.));

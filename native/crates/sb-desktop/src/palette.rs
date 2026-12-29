@@ -572,6 +572,11 @@ impl BoardView {
             .child(
                 div()
                     .id("palette")
+                    .role(gpui::Role::EditableComboBox)
+                    .aria_label(if self.pal_chats { HINT_CHATS.trim() } else { HINT.trim() })
+                    .aria_expanded(true)
+                    .aria_value(q.clone())
+                    .track_focus(&gpui::Focusable::focus_handle(self.pal.read(cx), cx).tab_stop(false))
                     .absolute()
                     .top(px(88.))
                     .left(px(((w - pw) / 2.).max(16.)))
@@ -710,6 +715,7 @@ fn pal_row(t: &Theme, r: &PalRow, i: usize, on: bool, epoch: u64, cx: &mut gpui:
         .id(("pal-row", i))
         .role(gpui::Role::ListBoxOption)
         .aria_selected(on)
+        .when(on, |d| d.aria_active_descendant())
         .aria_label(r.sub.as_ref().map_or_else(|| r.title.clone(), |sub| format!("{}, {sub}", r.title)))
         .w_full()
         .h(ui::font(PAL_ROW))
@@ -753,7 +759,9 @@ fn pal_row(t: &Theme, r: &PalRow, i: usize, on: bool, epoch: u64, cx: &mut gpui:
                     .child(s),
             )
         })
-        .when_some(r.key.clone(), |d, k| d.child(div().flex_none().ml(px(8.)).child(ui::kbd(t, &k))))
+        .when_some(r.key.clone(), |d, k| {
+            d.child(div().flex_none().ml(px(sb_core::chat_states::GAP)).child(ui::kbd(t, &k)))
+        })
         .into_any_element()
 }
 

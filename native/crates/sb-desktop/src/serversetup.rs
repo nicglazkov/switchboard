@@ -2506,6 +2506,7 @@ mod tests {
     #[gpui::test]
     fn the_boards_shortcuts_work_after_setup_closes(cx: &mut TestAppContext) {
         let (v, _, cx) = in_setup(cx);
+        cx.simulate_resize(gpui::size(px(720.), px(500.)));
         let palette = |v: &Entity<BoardView>, cx: &mut VisualTestContext| {
             cx.simulate_keystrokes("secondary-k");
             v.read_with(cx, |v, _| matches!(v.overlay, crate::view::Overlay::Palette))
@@ -3236,6 +3237,21 @@ mod tests {
         v.update(cx, |v, cx| v.look_at("ai_chat_names", false, cx));
         assert_eq!(hot(&v, cx), None);
     }
+}
+
+#[test]
+fn each_setup_checkpoint_returns_without_installing_again() {
+    use Page::*;
+    for page in [Checks, Confirm, Running, Failed] {
+        assert_eq!(resume_page(page, true, true), Checks);
+    }
+    for page in [Home, Connections, Options, Account, Phone, Computers, Chat, Done, SoFar] {
+        assert_eq!(resume_page(page, true, false), page);
+        assert_eq!(resume_page(page, false, true), page);
+        assert_eq!(resume_page(page, false, false), Checks);
+    }
+    assert_eq!(resume_page(Again, true, true), Again);
+    assert_eq!(resume_page(Intro, false, false), Intro);
 }
 
 #[test]

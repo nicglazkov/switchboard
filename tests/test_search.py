@@ -733,7 +733,8 @@ class ServerSearch(v.ServerBase):
     def test_each_acp_filter_reaches_the_computer(self):
         for agent in ('antigravity', 'opencode', 'copilot'):
             self.get(q='menu', machine='desk', agent=agent)
-            self.assertEqual(self.f.calls[-1][1]['agent'], agent)
+            asked = [r for _, r in self.f.calls if r['verb'] == 'search']   # other checks may ask in between
+            self.assertEqual(asked[-1]['agent'], agent)
 
     def test_old_helper_rejecting_an_acp_filter_is_not_an_empty_result(self):
         with mock.patch.object(self.app, '_call', side_effect=server.HttpError(400, 'agent is claude or codex')):
@@ -857,6 +858,22 @@ class ServerSearch(v.ServerBase):
         self.assertNotIn(f'desk/{stand_in}', keep)
         self.assertEqual(snap['machines'][0]['sessions'][0]['started_by'], 'claude')
         self.assertNotIn(f'desk/{stand_in}', self.app.feat.started.d)
+
+    def test_reconnect_search_and_open_on_returning_host(self):
+        self.found = {'desk': [self.hit(1, 10)], 'tower': [self.hit(2, 20)]}
+        self.app.fleet.state['tower']['online'] = False
+        start = time.monotonic()
+        partial = self.get(q='sample')
+        self.assertLess(time.monotonic() - start, 1)
+        self.assertEqual([c['sid'] for c in partial['chats']], [v.sid(1)])
+        self.assertEqual(partial['missing'][0]['why'], 'offline')
+        self.app.fleet.poll()
+        result = self.get(q='sample')
+        self.assertFalse(result['missing'])
+        self.assertEqual([c['sid'] for c in result['chats']], [v.sid(1), v.sid(2)])
+        target = result['chats'][1]
+        self.app.get('/api/transcript/{machine}/{sid}'.format(**target), {'at': ['120']})
+        self.assertEqual(self.f.calls[-1], ('tower', {'verb': 'transcript', 'sid': v.sid(2), 'at': 120}))
 
     def test_a_result_opens_at_its_message(self):
         self.app.get(f'/api/transcript/desk/{v.sid(1)}', {'at': ['120']})

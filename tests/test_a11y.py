@@ -36,7 +36,7 @@ def _controls(source):
                 break
             seen.add(step.start(1))
             end = ends[step.end() - 1] + 1
-            methods.append((step[1], source[step.end():end - 1].strip()))
+            methods.append(('aria_label' if step[1] == 'control_name' else step[1], source[step.end():end - 1].strip()))
         if methods or call[0].strip().endswith(('ui::icon_btn', 'ui::switch', 'InputState::new', 'TextareaState::new')):
             yield call.start(), call[0].strip(), source[call.end() + 1:ends[call.end()]], methods
 
@@ -202,6 +202,7 @@ class DesktopA11yTest(unittest.TestCase):
     def test_labels_belong_to_the_control(self):
         for source in (
             'ui::icon_btn(t, id, "plus", 24.).child(div().aria_label("Other"))',
+            'ui::icon_btn(t, id, "x", 24.).control_name(" ")',
             'ui::switch(t, id, true, false); div().aria_label("Next")',
             'ui::line_btn(t, id, 30.).child(ui::icon("x", 12., ink)).on_click(close)',
             'ui::primary_btn(t, id, 30.).aria_label(" ").on_click(send)',

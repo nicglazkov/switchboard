@@ -39,6 +39,36 @@ fn far_of(agent: Agent) -> &'static Far {
     far::of(agent).unwrap()
 }
 
+#[gpui::test]
+fn accounts_and_add_agree_on_install_and_sign_in(cx: &mut TestAppContext) {
+    let app = cx.update(crate::state::init_for_test);
+    app.update(cx, |a, _| {
+        a.snap.machines = machines(json!([
+            pc("studio", there("codex", json!([codex("work", "Work", true)]))),
+            pc("tower", there("codex", json!([codex("work", "Work", false)]))),
+            pc("laptop", missing("codex"))
+        ]));
+        let accounts = a.accounts();
+        let work = accounts.iter().find(|row| row.id == "work").unwrap();
+        let c = Agent::Codex;
+        for m in &a.snap.machines {
+            let add = has(m, far_of(c), None);
+            let install = crate::accounts::missing(m, c);
+            let on = work.machines.iter().find(|on| on.machine == m.name);
+            if m.name == "laptop" {
+                assert!(on.is_none());
+                assert_eq!(install.unwrap().1.as_deref(), Some("the installer"));
+                assert_eq!(add, Has::Install(Op::Install, "the installer".into()));
+            } else {
+                assert!(install.is_none());
+                let signed = m.name == "studio";
+                assert_eq!(on.unwrap().state, if signed { State::SignedIn } else { State::SignedOut });
+                assert_eq!(add, if signed { Has::Ready } else { Has::SignedOut("Signed out") });
+            }
+        }
+    });
+}
+
 #[test]
 fn each_computer_says_what_it_needs() {
     let is = |m: Value, agent, told: Option<State>| has(&machines(json!([m]))[0], far_of(agent), told.as_ref());
@@ -69,6 +99,26 @@ fn each_computer_says_what_it_needs() {
     let mut old = one();
     old["features"] = json!([]);
     assert!(matches!(is(old, a, Some(State::SignedOut)), Has::Cant(_)), "an older helper would open a page there");
+}
+
+#[test]
+fn reversing_sign_ins_moves_only_the_repair_for_that_account() {
+    for signed in [true, false] {
+        let accounts = |ok| there("codex", json!([codex("work", "Work", ok), codex("other", "Other", true)]));
+        let mut all = machines(json!([pc("first", accounts(signed)), pc("second", accounts(!signed))]));
+        for _ in 0..2 {
+            let on: Vec<_> = all.iter().map(|m| (m, None)).collect();
+            let queue = turns(&on, far_of(Agent::Codex), |_| false, &None);
+            assert_eq!(queue.len(), 1);
+            let repair = &queue[0];
+            assert_eq!(repair.account.as_deref(), Some("work"));
+            assert_eq!(repair.name, "Work");
+            assert_eq!(repair.machine, if signed { "second" } else { "first" });
+            assert_eq!(repair.label, if signed { "Second" } else { "First" });
+            assert_eq!(repair.is, TurnIs::Next);
+            all.reverse();
+        }
+    }
 }
 
 #[test]

@@ -1674,7 +1674,7 @@ mod tests {
         let chat = |i: usize| {
             let up = (i > 0).then(|| serde_json::json!({"machine": "studio", "sid": "c0"}));
             serde_json::json!({"sid": format!("c{i}"), "title": format!("c{i}"), "status": "busy", "activity": "working", "mtime": now,
-                "active": now, "parent": up})
+                "active": now, "parent": up, "agent": (["claude", "codex", "antigravity"][i % 3])})
         };
         let raw = serde_json::json!({"machines": [{"name": "studio", "label": "Studio", "online": true,
             "sessions": (0..=100).map(chat).collect::<Vec<_>>()}]});

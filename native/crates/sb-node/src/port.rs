@@ -162,6 +162,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn overlapping_listeners_keep_the_same_udp_port() {
+        let path = file("udp-overlap");
+        let bind = |p: Pair| async move {
+            let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, p.0))?;
+            let port = socket.local_addr()?.port();
+            Ok((socket, (port, 0)))
+        };
+        let (old, _) = take(&path, LET_GO_IN, bind).await.unwrap();
+        let addr = old.local_addr().unwrap();
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(old);
+        };
+        let (result, ()) = tokio::join!(biased; take(&path, LET_GO_IN, bind), release);
+        let (new, conflict) = result.unwrap();
+        assert_eq!(conflict, None);
+        assert_eq!(new.local_addr().unwrap(), addr);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
     async fn two_helpers_with_the_same_file_from_a_copied_folder_both_listen() {
         let (s, a, b) = (System::default(), file("a"), file("b"));
         let first = s.start(&a).await;

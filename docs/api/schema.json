@@ -2145,6 +2145,25 @@
       },
       "observed": true
     },
+    "POST /api/start-receipt": {
+      "version": 1,
+      "body": {
+        "id": "str",
+        "start": {
+          "machine": "str",
+          "folder": "str",
+          "prompt": "str"
+        }
+      },
+      "response": {
+        "ok": "bool"
+      },
+      "observed": true,
+      "optional_response_fields": {
+        "machine": "str",
+        "job": "str"
+      }
+    },
     "POST /api/subchats": {
       "version": 1,
       "body": {
@@ -2848,6 +2867,9 @@
     ],
     "/api/shared_files/undo": [
       "syncfiles.py"
+    ],
+    "/api/start-receipt": [
+      "server.py"
     ],
     "/api/stream": [
       "server.py"
@@ -3699,6 +3721,9 @@
     "POST /api/new": {
       "job": "str",
       "machine": "str",
+      "ok": "bool"
+    },
+    "POST /api/start-receipt": {
       "ok": "bool"
     },
     "POST /api/subchats": {

@@ -161,10 +161,13 @@ def evidence(folder, build, peaks=None, *, baseline=False, notes=None):
             if key not in measured:
                 limits.pop(key, None)
     if notes is not None:
+        duration = measured.get('soak_elapsed_s')
+        if not baseline and (not sampler.numeric(duration) or duration < 8 * 3600):
+            notes.add('Linux overnight run')
         for key in limits:
             value = measured.get(key)
             if not valid_peak('linux benchmark ' + key, value):
-                if key in measured or not key.startswith('soak_'):
+                if not baseline or key in measured or not key.startswith('soak_'):
                     notes.add('Linux benchmark ' + key)
                 measured.pop(key, None)
     if baseline and check_limits(measured, dict.fromkeys(limits, math.inf), required=notes is None):
@@ -239,13 +242,18 @@ def valid_peak(key, value):
             and type(value) in (int, float) and value < 0 and sampler.numeric(-value)))
 
 
-def release_check(folder, build, packages=None, snapshot=None, last=None):
+def release_check(folder, build, packages=None, snapshot=None, last=None, *, gaps=None):
     current = {}
     missing = set()
     failures = evidence(folder, build, current, notes=missing) if folder else []
+    if not folder:
+        missing.add('live samples and Linux benchmark')
     if packages:
         try:
-            current.update(package_sizes(packages))
+            sizes = package_sizes(packages)
+            if not sizes:
+                missing.add('download sizes')
+            current.update(sizes)
         except OSError:
             missing.add('download sizes')
     if snapshot:
@@ -255,7 +263,9 @@ def release_check(folder, build, packages=None, snapshot=None, last=None):
                 pending.write_text(json.dumps(dict(build=build, peaks=current)), encoding='utf-8')
                 pending.replace(snapshot)
         except OSError:
-            print('Could not save this release’s measurements.')
+            failures.append('Could not save this release’s measurements.')
+    if gaps is not None:
+        gaps.update(missing)
     if missing:
         print('Not measured for this build: ' + ', '.join(sorted(missing)) + '.')
     source = os.environ.get('SB_PREVIOUS_BUDGET_DIR')
@@ -274,7 +284,8 @@ def release_check(folder, build, packages=None, snapshot=None, last=None):
                 if row.get('system') == system and 'build' in row:
                     builds.add(str(row['build']))
     old = next(iter(builds), '')
-    if len(builds) == 1 and old.isascii() and old.isdigit() and len(old) <= 20 and int(old) < int(build):
+    if ((not published or published == old) and len(builds) == 1 and old.isascii()
+            and old.isdigit() and len(old) <= 20 and int(old) < int(build)):
         peaks = stored if published == old else {}
         missing = set()
         evidence(prior, old, peaks, baseline=True, notes=missing)
@@ -283,9 +294,13 @@ def release_check(folder, build, packages=None, snapshot=None, last=None):
     elif published:
         old, peaks = published, stored
     else:
+        if gaps is not None:
+            gaps.add('previous release')
         print('No previous release samples for comparison.')
         return failures
     if not current.keys() & peaks.keys():
+        if gaps is not None:
+            gaps.add('matching previous measurements')
         print('No matching measurements for comparison.')
     for metric, delta in sorted(growth(current, peaks).items()):
         label = metric if metric.startswith(('linux benchmark ', 'download bytes ')) else metric + ' peak'
@@ -519,10 +534,18 @@ def footprint(pid, root):
     return dict(rss=rss, cpu_seconds=cpu, files=files, children=parents.count(str(pid)), disk=round(size / 1e6, 3))
 
 
+def open_files(pid):
+    if sys.platform == 'linux':
+        return len(os.listdir(f'/proc/{pid}/fd'))
+    output = sampler.read('/usr/sbin/lsof', '-nP', '-p', str(pid), '-Ff')
+    return len(re.findall(r'^f\d+', output, re.M))
+
+
 def soak_fleet(proc, ctrl, port, seconds):
     # The tower stays awake to serve a different transcript on each fresh connection.
     flags = [ctrl / 'empty-studio', ctrl / 'off-laptop', ctrl / 'sleep-studio']
     before = footprint(proc.pid, ctrl.parent)
+    descriptors = open_files(proc.pid)
     start = time.monotonic()
     cycle = 0
     result = {}
@@ -555,10 +578,14 @@ def soak_fleet(proc, ctrl, port, seconds):
         sid = uuid.uuid5(uuid.NAMESPACE_DNS, f'budget-{machine}-0')
         time_http(port, f'/api/transcript/{machine}/{sid}', n=1)
     after = footprint(proc.pid, ctrl.parent)
+    remaining = open_files(proc.pid)
     elapsed = time.monotonic() - start
     for key in ('rss', 'children', 'files', 'disk'):
         result['soak_start_' + key] = before[key]
-    result.update(soak_cycles=cycle, soak_elapsed_s=round(elapsed, 2), soak_rss_mb=after['rss'],
+    result.update(soak_start_open_files=descriptors, soak_open_files=remaining,
+                  soak_open_files_growth=remaining - descriptors,
+                  soak_start_programs=1 + before['children'], soak_programs=1 + after['children'],
+                  soak_cycles=cycle, soak_elapsed_s=round(elapsed, 2), soak_rss_mb=after['rss'],
                   soak_cpu_pct=round(100 * (after['cpu_seconds'] - before['cpu_seconds']) / elapsed, 3),
                   soak_rss_growth_mb=round(after['rss'] - before['rss'], 2),
                   soak_files_growth=after['files'] - before['files'],
@@ -841,7 +868,7 @@ def main(argv=None):
     ap.add_argument('--json', action='store_true', help='Print JSON report.')
     ap.add_argument('--measure-only', action='store_true', help='Print measurements without failing on limits.')
     duration = ap.add_mutually_exclusive_group()
-    duration.add_argument('--soak-smoke', action='store_true', help='Try one 24-second fleet cycle.')
+    duration.add_argument('--soak-smoke', action='store_true', help='Try two 24-second fleet cycles.')
     duration.add_argument('--overnight', action='store_true', help='Cycle the synthetic fleet for eight hours.')
     ap.add_argument('--previous', type=Path, help='Previous release JSON from this command.')
     ap.add_argument('--reason', help='Written explanation for any relaxed limit.')
@@ -851,6 +878,8 @@ def main(argv=None):
     ap.add_argument('--idle-seconds', type=float, default=3.0, help='Idle sampling window in seconds (default 3.0).')
     ap.add_argument('--build', default=os.environ.get('SB_BUILD', ''))
     ap.add_argument('--release', help='Check saved build evidence in SB_BUDGET_DIR.')
+    ap.add_argument('--exception', type=Path, default=os.environ.get('SB_BUDGET_EXCEPTION'),
+                    help='Written exception for missing evidence, with build and reason in JSON.')
     ap.add_argument('--packages', type=Path)
     ap.add_argument('--snapshot', type=Path)
     ap.add_argument('--last', type=Path)
@@ -861,16 +890,22 @@ def main(argv=None):
     if args.release is not None:
         if not args.release.isdigit():
             ap.error('Supply the candidate build number.')
-        if not os.environ.get('SB_BUDGET_DIR'):
-            # The ceilings are still first guesses, so a build nobody measured is said out loud and not held back.
-            print('Live and benchmark measurements unavailable (SB_BUDGET_DIR is not set). See docs/measurements.md.')
-            if not args.packages:
-                return 0
         try:
             folder = Path(os.environ['SB_BUDGET_DIR']) if os.environ.get('SB_BUDGET_DIR') else None
             if args.stage_previous:
                 stage_previous(folder, args.release, args.stage_previous)
-            failed = release_check(folder, args.release, args.packages, args.snapshot, args.last)
+            gaps = set()
+            failed = release_check(folder, args.release, args.packages, args.snapshot, args.last, gaps=gaps)
+            if gaps:
+                detail = ', '.join(sorted(gaps))
+                if args.exception:
+                    note = json.loads(args.exception.read_text(encoding='utf-8'))
+                    if (not isinstance(note, dict) or str(note.get('build')) != args.release
+                            or not isinstance(note.get('reason'), str) or not note['reason'].strip()):
+                        ap.error('The written exception needs this build number and a reason.')
+                    print(f"Build {args.release} exception for {detail}: {note['reason'].strip()}", file=sys.stderr)
+                else:
+                    failed.append('Missing measurements: ' + detail + '. Supply evidence or a written --exception.')
         except (OSError, KeyError, TypeError, ValueError, OverflowError):
             ap.error('Missing or invalid build measurements. See docs/measurements.md.')
         for line in failed:
@@ -894,7 +929,7 @@ def main(argv=None):
             ap.error('Explain relaxed limits with --reason.')
     previous = json.loads(args.previous.read_text(encoding='utf-8'))['measured'] if args.previous else {}
     measured = run_all(node_bin=args.node_bin, skip_node=args.skip_node, idle_s=args.idle_seconds,
-                       soak_seconds=8 * 3600 if args.overnight else (24 if args.soak_smoke else 0))
+                       soak_seconds=8 * 3600 if args.overnight else (48 if args.soak_smoke else 0))
     increases = growth(measured, previous)
     failures = [] if args.measure_only else check_limits(measured, {
         k: v for k, v in limits.items() if not (args.skip_node and k.startswith('node_'))

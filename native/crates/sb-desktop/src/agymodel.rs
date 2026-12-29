@@ -102,7 +102,8 @@ impl AgyPick {
 impl NewSheet {
     fn agy_takes_model(&self, cx: &App) -> bool {
         let Some(agent) = self.agy.filter(|a| self.agy_pick.agent == Some(*a)) else { return false };
-        self.app.read(cx).snap.machine(&self.machine).is_some_and(|m| handover::takes_model(m, agent))
+        self.offers("model", cx)
+            && self.app.read(cx).snap.machine(&self.machine).is_some_and(|m| handover::takes_model(m, agent))
     }
 
     /// Reads the models of the computer picked, once for each computer.
@@ -145,6 +146,9 @@ impl NewSheet {
     /// A model is picked, and nobody knows yet if this computer has it.
     pub(super) fn agy_model_waits(&self, cx: &App) -> bool {
         let p = &self.agy_pick;
+        if !self.offers("model", cx) {
+            return false;
+        }
         let known = p.machine == self.machine && matches!(p.list, List::Have(_) | List::Failed);
         if self.agy_takes_model(cx) { !p.model.is_empty() && !known } else { self.picked_here() }
     }
@@ -220,7 +224,7 @@ impl NewSheet {
             List::Unasked | List::Reading => dim("Reading its models".into()).into_any_element(),
             _ => self.agy_model_menu(agent, t, cx),
         };
-        let levels = p.row().map(|m| m.efforts.clone()).filter(|l| !l.is_empty());
+        let levels = p.row().map(|m| m.efforts.clone()).filter(|l| self.offers("effort", cx) && !l.is_empty());
         let note = match &p.list {
             List::Failed => Some(
                 div().flex().items_center().gap(px(8.)).child(dim(handover::unread(agent)).flex_1()).child(

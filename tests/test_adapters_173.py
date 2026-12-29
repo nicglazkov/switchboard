@@ -107,6 +107,50 @@ class AgentAdapters173Tests(unittest.TestCase):
         self.assertEqual(set(raw), {'claude', 'codex', 'antigravity'})
         self.assertFalse({'model_once', 'relaunch'} & set(raw['antigravity']))
 
+    def test_new_chat_fields_survive_the_board_and_old_rows_stay_partial(self):
+        raw = sb.agent_features_map()
+        for key in ('claude', 'codex'):
+            self.assertTrue({'new_chat', 'new_model', 'new_effort', 'new_mode', 'new_account',
+                             'new_attachments', 'new_worktree'}.issubset(raw[key]))
+        for old in ({}, {'claude': ['start', 'attach']}, {'codex': []}):
+            self.assertEqual(fleet_mod.agent_controls(old, [], {}, 'linux'), old)
+        future = {'sample': ['start', 'new_chat', 'new_model=small', 'new_mode=plan']}
+        self.assertEqual(fleet_mod.agent_controls(future, [], {}, 'linux'), future)
+
+    def test_newer_agent_reaches_its_own_start_plan(self):
+        import server
+        app = object.__new__(server.App)
+        app.fleet = mock.Mock(machines={'work': {}}, state={'work': {'agent_features': {
+            'sample': ['start', 'new_chat', 'new_account=work', 'new_model=small', 'new_effort=low',
+                       'new_mode=plan', 'new_worktree']}}})
+        app.feat = mock.Mock()
+        app.feat.subs.under.side_effect = lambda name, body: body
+        app.feat.subs.person.return_value = {}
+        app.feat.later.parse.return_value = None
+        body = dict(machine='work', agent='sample', account='work', model='small', mode='plan',
+                    effort='low', flags=[['--worktree']], prompt='Check this', folder='sample')
+        for origin in ('desktop', 'iPhone'):
+            name, plan = app.build_new_plan(body, origin)
+            self.assertEqual(name, 'work')
+            self.assertEqual(plan['req'], dict({k: v for k, v in body.items() if k != 'machine'}, verb='start', origin=origin))
+        for edit in (dict(agent='absent'), dict(model='old'), dict(flags=[['--other']])):
+            with self.assertRaises(server.HttpError):
+                app.build_new_plan(dict(body, **edit), 'desktop')
+
+    def test_shared_context_stays_with_its_adapter(self):
+        with mock.patch.object(sb, 'option', return_value=True), mock.patch.object(sb, 'shared_for_claude', return_value='first'), \
+                mock.patch.object(sb, 'shared_for_codex', return_value='second') as second:
+            self.assertEqual(sb.shared_context('claude', 'sample'), 'first')
+            self.assertEqual(sb.shared_context('codex', 'sample', 'work'), 'second')
+            second.assert_called_once_with('sample', 'work')
+            self.assertIsNone(sb.shared_context('unknown', 'sample'))
+
+    def test_adapter_account_sources_stay_separate(self):
+        with mock.patch.object(sb, 'accounts', return_value=['personal']), mock.patch.object(sb, 'codex_accounts', return_value=['work']):
+            self.assertEqual(sb.agent_adapter('claude').start_accounts(), ['personal'])
+            self.assertEqual(sb.agent_adapter('codex').start_accounts(), ['work'])
+            self.assertIsNone(sb.agent_adapter('antigravity').start_accounts())
+
     def test_dynamic_acp_agent_appears_with_its_real_capabilities(self):
         class MinimalAcp(sb.AcpAgent):
             id, name, maker, cli, need = 'quill_test', 'Quill', 'Nobody', 'Quill CLI', '1.0.0'
@@ -119,6 +163,9 @@ class AgentAdapters173Tests(unittest.TestCase):
             with mock.patch.object(sb, 'AGENT_FEATURES', tuple(sb.AGENT_FEATURES) + ('quill_test',)):
                 fmap = sb.agent_features_map()
             self.assertIn('quill_test', fmap)
+            self.assertIn('new_name=Quill', fmap['quill_test'])
+            self.assertIn('new_attachments', fmap['quill_test'])
+            self.assertNotIn('new_model', fmap['quill_test'])
             self.assertNotIn('model_once', fmap['quill_test'])
             self.assertNotIn('answer', fmap['quill_test'])
             self.assertNotIn('relaunch', fmap['quill_test'])

@@ -5609,6 +5609,73 @@ mod held_paste_tests {
     }
 
     #[gpui::test]
+    fn paging_and_switching_keep_one_grid_question_and_draft(cx: &mut TestAppContext) {
+        let (tab, rx) = attached_chat(cx);
+        let shown = tab.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| Shown(shown));
+        cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(600.)));
+        let (key, grid, epoch, page) = tab.update_in(cx, |t, window, cx| {
+            let key = t.key.clone().unwrap();
+            t.sync_conversation(cx);
+            t.choose_view(&key, true, window, cx);
+            t.sync_conversation(cx);
+            (key, t.grid_view.entity_id(), t.epoch, t.visible_page().unwrap())
+        });
+        let read = |start, end, more, items: serde_json::Value| {
+            serde_json::from_value(serde_json::json!({
+                "ok":true, "start":start, "end":end, "more":more, "reset":false, "items":items
+            }))
+            .unwrap()
+        };
+        page.update(cx, |p, cx| {
+            p.add_text("/review @src/main.rs", cx);
+            let transcript = p.transcript_for_test();
+            transcript.take(
+                None,
+                read(
+                    500,
+                    900,
+                    true,
+                    serde_json::json!([
+                        {"k":"tool","id":"t","verb":"Ran","cmd":"ls","o":500},
+                        {"k":"result","id":"t","out":"src","o":600}
+                    ]),
+                ),
+            );
+            assert_eq!(transcript.before(), Some(500));
+            transcript.take_older(
+                500,
+                read(
+                    0,
+                    500,
+                    false,
+                    serde_json::json!([
+                        {"k":"user","text":"Check the files","o":10}
+                    ]),
+                ),
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+        sent(&rx);
+        for chat in [false, true, false, true] {
+            tab.update_in(cx, |t, window, cx| t.choose_view(&key, chat, window, cx));
+            cx.run_until_parked();
+            tab.read_with(cx, |t, cx| {
+                assert!(t.question(&crate::theme::Theme::get(cx), cx).is_some());
+                assert_eq!((t.grid_view.entity_id(), t.epoch), (grid, epoch));
+                assert_eq!(t.visible_page().map(|p| p.entity_id()), chat.then(|| page.entity_id()));
+            });
+        }
+        page.update(cx, |p, _| {
+            assert_eq!(p.typed(), "/review @src/main.rs");
+            assert_eq!(p.transcript_for_test().span(), (0, 900, 3));
+            assert_eq!(p.transcript_for_test().rows().len(), 2);
+        });
+        assert!(sent(&rx).is_empty());
+    }
+
+    #[gpui::test]
     fn chat_owns_the_keyboard_until_terminal_is_selected(cx: &mut TestAppContext) {
         let (tab, rx) = attached_chat(cx);
         let shown = tab.clone();

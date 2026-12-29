@@ -2813,6 +2813,9 @@ mod tests {
             s.show(window, cx);
             s.pick(&g, &g.models[1], window, cx);
             assert!(s.press.sending && s.on_list());
+            let body = &s.press.submitted.as_ref().unwrap().0;
+            assert_eq!(body["model"], "gemini-helium");
+            assert_eq!(body["same_only"], true);
             s.press = Press::new();
             s.own_effort("max".into(), window, cx);
             assert!(!s.press.sending, "one it doesn't have");
@@ -2824,6 +2827,22 @@ mod tests {
             });
             s.own_effort("high".into(), window, cx);
             assert!(s.press.sending);
+            let body = &s.press.submitted.as_ref().unwrap().0;
+            assert_eq!(body["sid"], "a1");
+            assert_eq!(body["machine"], "studio");
+            assert_eq!(body["same_only"], true);
+            assert_eq!(body["model"], "gemini-4-neon");
+            assert_eq!(body["effort"], "high");
+            // Once the helper reports the running model the pending override disappears.
+            s.app.update(cx, |a, _| {
+                let row = a.snap.machines[0].sessions.iter_mut().find(|r| r.sid == "a1").unwrap();
+                row.model = "Gemini 4 Neon".into();
+                row.flags.model = None;
+                row.flags.effort = Some("high".into());
+            });
+            let updated = s.session(cx).unwrap();
+            assert_eq!(updated.key, chat.key);
+            assert_eq!(agy_group(s, cx).next(updated).unwrap().id, "gemini-4-neon");
         })
         .unwrap();
     }

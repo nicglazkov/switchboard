@@ -11,6 +11,9 @@ sys.path.insert(0, str(ROOT / 'server'))
 import leftovers  # noqa: E402
 from tests import test_install_server as scripts  # noqa: E402
 
+BUDGET = json.dumps({'daily': 14.3, 'five_hour': None, 'lifted_until': None,
+                     'hard': {'on': False, 'daily': 20.0, 'five_hour': None}})
+
 NODE = '''#!/bin/sh
 echo "node $*" >> "$FAKE_LOG"
 cd "$HOME"
@@ -126,8 +129,9 @@ class WholeTest(Home):
         self.assertEqual(code, 0, out)
         self.assertIn('sb.py', (self.claude / 'settings.json').read_text())
         self.node()
-        for n in ('server', 'setup', 'fleet', 'apns', 'downloads', 'reaper', 'caps', 'stars', 'groups', 'budget', 'budget.work', 'node', 'node-port'):
+        for n in ('server', 'setup', 'fleet', 'apns', 'downloads', 'reaper', 'caps', 'stars', 'groups', 'node', 'node-port'):
             self.put(f'.config/switchboard/{n}.json')
+        self.put('.config/switchboard/budget.json', '.config/switchboard/budget.work.json', text=BUDGET)
         self.put('.config/switchboard/term.key', '.config/switchboard/device.key', '.config/switchboard/server.json.bak',
                  '.config/switchboard/server.json.bad-20261201-101010', '.config/switchboard/node-port.json.812.3.tmp', '.config/switchboard/build-hosts.env',
                  '.local/share/switchboard/paired.json', '.local/share/switchboard/history.jsonl', '.cache/switchboard/a',
@@ -292,6 +296,42 @@ class NeverWholeTest(unittest.TestCase):
         out = io.StringIO()
         leftovers.Sweep(self.p, None, None, out).drop(path, 'a thing')
         return out.getvalue()
+
+    def test_windows_cache_preview_and_purge_are_selective(self):
+        p = leftovers.Places(leftovers.WINDOWS, self.home, {'LOCALAPPDATA': str(self.home)})
+        sweep = leftovers.Sweep(p, mock.Mock(purge=False), None, io.StringIO())
+        cache = self.home / 'Switchboard' / 'cache'
+        cache.mkdir(parents=True)
+        board, folders = cache / 'sessions.json', cache / 'folders.json'
+        board.write_text('{"v":1,"fetched_at":1,"base":"local","data":{"machines":[]}}')
+        folders.write_text('{"machines":{"a":{"root":null,"tree":{},"recent":[],"fetched_at":1}}}')
+        other = cache / 'notes'
+        other.write_text('keep')
+        sweep.windows_cache()
+        self.assertTrue(board.exists() and folders.exists())
+        sweep.a.purge = True
+        sweep.windows_cache()
+        self.assertFalse(board.exists() or folders.exists())
+        board.write_text('{"v":1,"fetched_at":"mine","base":"local","data":{"machines":[]}}')
+        folders.write_text('{"machines":{"a":{"root":null,"tree":{},"recent":"mine","fetched_at":1}}}')
+        sweep.windows_cache()
+        self.assertTrue(board.exists() and folders.exists())
+        folders.unlink()
+        board.write_text('{"mine":1}')
+        folders.mkdir()
+        sweep.windows_cache()
+        self.assertTrue(board.exists() and folders.is_dir() and other.exists())
+
+    @unittest.skipIf(os.name == 'nt', 'needs links')
+    def test_windows_cache_does_not_follow_a_linked_parent(self):
+        p = leftovers.Places(leftovers.WINDOWS, self.home, {'LOCALAPPDATA': str(self.home)})
+        (self.home / 'Switchboard').symlink_to(self.p.share)
+        cache = self.p.share / 'cache'
+        cache.mkdir()
+        board = cache / 'sessions.json'
+        board.write_text('{"v":1,"fetched_at":1,"base":"local","data":{"machines":[]}}')
+        leftovers.Sweep(p, mock.Mock(purge=True), None, io.StringIO()).windows_cache()
+        self.assertTrue(board.exists())
 
     def test_a_folder_with_what_must_stay_in_it(self):
         backups = self.home / 'other'
@@ -515,6 +555,28 @@ class UntoldTest(Home):
             for line in ('~/.config/switchboard  settings and keys', '~/.local/share/switchboard  history and logs', '~/.cache/switchboard  downloaded',
                          "~/.claude  may have copies of Claude Code's own files"):
                 self.assertIn('left\t' + line, out)
+
+    def test_purge_preserves_personal_budgets_even_with_valid_account_names(self):
+        personal = '{"daily":20,"rent":900}'
+        self.put('.config/switchboard/budget.personal.json', '.config/switchboard/budget.2026.json.bak', text=personal)
+        self.put('.config/switchboard/budget.work.json.bak', text=BUDGET)
+        out = self.sweep('--purge')
+        for name in ('budget.personal.json', 'budget.2026.json.bak'):
+            self.assertEqual((self.cfg / name).read_text(), personal, out)
+            self.assertIn(name, out)
+        self.assertFalse((self.cfg / 'budget.work.json.bak').exists(), out)
+
+    def test_settings_purge_keeps_lookalikes_and_directories(self):
+        self.put('.config/switchboard/budget.work-2.json', text=BUDGET)
+        self.put('.config/switchboard/home-move.json',
+                 '.config/switchboard/budgeting.json', '.config/switchboard/home-notes.json',
+                 '.config/switchboard/projects.json/notes')
+        out = self.sweep('--purge')
+        for name in ('budget.work-2.json', 'home-move.json'):
+            self.assertFalse((self.cfg / name).exists(), out)
+        for name in ('budgeting.json', 'home-notes.json', 'projects.json/notes'):
+            self.assertTrue((self.cfg / name).exists(), out)
+            self.assertIn(name.split('/')[0], out)
 
     def test_folders_that_are_links_are_named(self):
         self.put('real/cfg/server.json', 'real/claude/settings.json.bak-sb-20261201-101010', 'real/claude/settings.json')

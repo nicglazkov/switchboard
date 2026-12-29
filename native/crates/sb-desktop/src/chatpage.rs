@@ -2,6 +2,7 @@
 //! it asks with exactly the answers it offers, a box to write in, and Stop. It sits in a tab as a terminal does
 //! (term/mod.rs `page`), so tabs, windows and the floating sheet work the same. What it may say and do is sb_core::talk.
 
+use crate::ui::ControlName;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -509,6 +510,11 @@ impl ChatPage {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn transcript_for_test(&mut self) -> &mut sb_core::talk::Page {
+        &mut self.page
+    }
+
     /// What is in the box.
     pub fn typed(&self) -> &str {
         &self.typed
@@ -641,6 +647,13 @@ impl ChatPage {
                                 }),
                             );
                     let mut row = div().pl(px(depth.min(6) as f32 * 12.)).child(link);
+                    let details = a.details();
+                    if !details.is_empty() {
+                        row = row.child(ui::wrap(details));
+                    }
+                    if let Some(task) = a.asked.as_ref().filter(|s| !s.is_empty() && *s != &a.name) {
+                        row = row.child(ui::wrap(format!("Task: {task}")));
+                    }
                     if let Some(note) = a.result.as_ref().or(a.error.as_ref()) {
                         row = row.child(ui::wrap(note.clone()));
                     }
@@ -1620,7 +1633,7 @@ impl ChatPage {
             .px(px(8.))
             .flex()
             .items_center()
-            .gap(px(8.))
+            .gap(px(sb_core::chat_states::GAP))
             .rounded(px(ui::R_ITEM))
             .text_size(ui::font(12.5))
             .text_color(t.dim)
@@ -1789,7 +1802,7 @@ impl ChatPage {
 
     fn live_answers(&self, t: &Theme, r: &ApiRequest, cx: &Context<Self>) -> Div {
         use sb_core::startask::Sent;
-        let mut col = div().w_full().flex().flex_col().gap(px(8.));
+        let mut col = div().w_full().flex().flex_col().gap(px(sb_core::chat_states::GAP));
         let Some(f) = self.request.as_ref().filter(|f| f.id == r.id) else { return col };
         for qi in 0..r.questions.len() {
             col = col.child(self.question(*t, cx, r, f, qi));
@@ -1819,7 +1832,7 @@ impl ChatPage {
             return col.child(small(t, "Open Terminal to answer this question."));
         }
         let typed: Vec<_> = f.typed.iter().map(|e| e.read(cx).value().to_string()).collect();
-        let mut row = div().flex().flex_wrap().gap(px(8.));
+        let mut row = div().flex().flex_wrap().gap(px(sb_core::chat_states::GAP));
         for c in offers {
             let reply = match c {
                 Choice::Answer => r.answered(&f.picks, &typed),
@@ -1865,7 +1878,7 @@ impl ChatPage {
         let title =
             r.title.clone().or_else(|| r.line.clone()).unwrap_or_else(|| format!("{} asks", self.whose(cx).name()));
         let buttons = r.buttons();
-        let mut row = div().flex().flex_wrap().items_center().gap(px(8.));
+        let mut row = div().flex().flex_wrap().items_center().gap(px(sb_core::chat_states::GAP));
         match how {
             Some(Answer::Going) => row = row.child(small(t, "Sending your answer")),
             Some(Answer::Gone(c)) => row = row.child(small(t, format!("Answered: {}", c.label()))),
@@ -2295,8 +2308,11 @@ impl ChatPage {
         for (i, choice) in choices.into_iter().enumerate() {
             let before = self.typed.clone();
             options = options.child(
-                ui::line_btn(t, ("completion", i), 28.).max_w_full().child(ui::line(choice.clone())).on_click(
-                    cx.listener(move |p, _: &ClickEvent, window, cx| {
+                ui::line_btn(t, ("completion", i), 28.)
+                    .control_name(format!("Insert {choice}"))
+                    .max_w_full()
+                    .child(ui::line(choice.clone()))
+                    .on_click(cx.listener(move |p, _: &ClickEvent, window, cx| {
                         if p.typed != before || !p.here(cx) || p.put.is_some() {
                             return;
                         }
@@ -2308,8 +2324,7 @@ impl ChatPage {
                         p.keep(cx);
                         p.focus(window, cx);
                         cx.notify();
-                    }),
-                ),
+                    })),
             );
         }
         let blocked = self.blocked(cx);
@@ -2343,7 +2358,7 @@ impl ChatPage {
                 .pb(px(14.))
                 .flex()
                 .flex_col()
-                .gap(px(8.))
+                .gap(px(sb_core::chat_states::GAP))
                 .children((self.typed.len() > crate::typed::MAX).then(|| small(t, TOO_LONG).text_color(t.bad)))
                 .children(line.map(|(l, c)| small(t, l).text_color(c)))
                 .when(self.can_wait(cx), |d| {
@@ -2359,7 +2374,7 @@ impl ChatPage {
                     d.child(ui::wrap("Start this chat and send your message?").text_color(t.ink)).child(
                         div()
                             .flex()
-                            .gap(px(8.))
+                            .gap(px(sb_core::chat_states::GAP))
                             .child(
                                 ui::primary_btn(t, "wake-send", 34.)
                                     .role(gpui::Role::Button)
@@ -2434,7 +2449,7 @@ impl ChatPage {
                     div()
                         .flex()
                         .items_end()
-                        .gap(px(8.))
+                        .gap(px(sb_core::chat_states::GAP))
                         .child(
                             div()
                                 .flex()
@@ -2442,15 +2457,14 @@ impl ChatPage {
                                 .gap(px(4.))
                                 .child(
                                     ui::line_btn(t, "paste-file", 28.)
-                                        .aria_label("Paste file")
+                                        .control_name("Paste a file or image")
                                         .child("Paste file")
-                                        .aria_label("Paste a file or image")
                                         .on_click(cx.listener(|p, _: &ClickEvent, _, cx| p.paste_file(cx))),
                                 )
                                 .child(
                                     ui::line_btn(t, "pick-files", 32.)
                                         .role(gpui::Role::Button)
-                                        .aria_label("Attach files")
+                                        .control_name("Attach files")
                                         .child("Attach")
                                         .on_click(cx.listener(|p, _: &ClickEvent, _, cx| p.pick(cx))),
                                 ),
@@ -2922,6 +2936,26 @@ mod tests {
             assert!(!p.reading_older);
             assert!(p.open.is_empty());
             assert!(p.finding.span.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn composer_tab_reads_both_file_actions_and_returns_to_the_draft(cx: &mut TestAppContext) {
+        let p = page(true, "idle", cx);
+        cx.update(crate::view::bind_keys);
+        let shown = p.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| Shown(shown));
+        p.update_in(cx, |p, window, cx| p.focus(window, cx));
+        cx.run_until_parked();
+        cx.simulate_input("draft");
+        for label in ["Attach files", "Paste a file or image"] {
+            cx.simulate_keystrokes("shift-tab");
+            assert_eq!(ui::probe_name(|| cx.simulate_keystrokes("f12")), label);
+        }
+        cx.simulate_keystrokes("tab tab");
+        p.update_in(cx, |p, window, cx| {
+            assert!(p.at_box(window, cx));
+            assert_eq!(p.typed(), "draft");
         });
     }
 

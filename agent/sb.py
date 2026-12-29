@@ -8801,10 +8801,44 @@ def _tidy_dir(folder):
         return False
 
 
+def _preview_files(folder, pattern):
+    if not SID_RE.fullmatch(folder.name) or not _tidy_dir(folder):
+        return
+    for path in folder.glob(pattern):
+        if re.fullmatch(r'[0-9a-f]{32}\.(clipdraft|pngdraft|preview)', path.name):
+            yield path
+
+
+def _expire_previews(folder, now, clips_only=False):
+    gone = 0
+    for path in _preview_files(folder, '*.clipdraft' if clips_only else '*'):
+        try:
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or
+                    getattr(info, 'st_file_attributes', 0) & 0x400 or info.st_mtime >= now - 900):
+                continue
+            # An interrupted creation can leave an empty ticket. For a written
+            # clip, check the same ticket and lifetime used when saving it.
+            if path.suffix == '.clipdraft' and info.st_size:
+                clip = _clip_info(path)
+                at = clip.get('at')
+                if clip.get('ticket') != path.stem or type(at) not in (int, float) or not 0 <= at < now - 900:
+                    continue
+            path.unlink()
+            gone += 1
+        except (OSError, RpcError, RecursionError):
+            pass
+    return gone
+
+
 def prune_by_age(now):
     """What goes by its age alone, whatever became of its chat: attached files and notes for a new chat (a week), stop
     notes, messages held for a terminal that is gone, and prompt files a killed run left. How many went."""
     gone = prune_uploads(now) + prune_seeds(now)
+    evidence = SB_HOME / 'chat-evidence'
+    if _tidy_dir(evidence):
+        for folder in evidence.glob('*'):
+            gone += _expire_previews(folder, now, clips_only=True)
     for d, pattern, keep in ((paths()['state'] / 'stopnotes', r'[A-Za-z0-9_-]{1,64}\.json', STOP_NOTE_KEEP),
                              (paths()['pending'], r'[0-9]+\.json', 86400),
                              (SB_HOME / 'tmp', r'prompt-[0-9]+(?:-[0-9a-f]+)?\.txt', 86400)):
@@ -33502,7 +33536,8 @@ def shared_context(agent, cwd, home=None):
     if not option(SHARE_KEY) or not isinstance(cwd, str) or not cwd:
         return None
     try:
-        return shared_for_codex(cwd, home) if agent == AGENT_CODEX else shared_for_claude(cwd)
+        adapter = agent_adapter(agent)
+        return adapter.context(cwd, home) if adapter else None
     except Exception:
         log(f'shared context: {traceback.format_exc(limit=3)}')
         return None
@@ -34301,6 +34336,12 @@ class AgentAdapter:
     verbs = ()
     capabilities = ()
 
+    def context(self, cwd, home):
+        return None
+
+    def start_accounts(self):
+        return None
+
     def features(self):
         return tuple(self.capabilities)
 
@@ -34332,7 +34373,15 @@ class AgentAdapter:
         raise ValueError(f'{self.name} does not support budget_stop.')
 
 
+# Only a row containing new_chat is exhaustive. Older helpers sent chat actions
+# alone. A future adapter can supply inline choices as new_model=value, etc.
 class ClaudeAdapter(AgentAdapter):
+    def context(self, cwd, home):
+        return shared_for_claude(cwd)
+
+    def start_accounts(self):
+        return accounts()
+
     def start(self, req, now):
         return rpc_jobs('start', req, now, None)
 
@@ -34342,6 +34391,7 @@ class ClaudeAdapter(AgentAdapter):
 
     name = AGENT_CLAUDE
     capabilities = (
+        'new_chat', 'new_model', 'new_effort', 'new_mode', 'new_account', 'new_attachments', 'new_worktree',
         'start', 'resume', 'fork', 'fresh', 'handoff', 'compact', 'stop', 'idle_stop',
         'dismiss', 'rename', 'busy', 'transcript', 'summary', 'browse', 'search',
         'relaunch', 'model_once', 'terminal', 'attach', 'keep', 'remote_link',
@@ -34411,9 +34461,16 @@ class ClaudeAdapter(AgentAdapter):
 
 
 class CodexAdapter(AgentAdapter):
+    def context(self, cwd, home):
+        return shared_for_codex(cwd, home)
+
+    def start_accounts(self):
+        return codex_accounts()
+
     name = AGENT_CODEX
     verbs = CODEX_VERBS
     capabilities = (
+        'new_chat', 'new_model', 'new_effort', 'new_mode', 'new_account', 'new_attachments', 'new_worktree',
         'start', 'resume', 'fork', 'fresh', 'handoff', 'compact', 'stop', 'idle_stop',
         'dismiss', 'rename', 'busy', 'transcript', 'summary', 'browse', 'search',
         'relaunch', 'model_once', 'terminal', 'continue', 'library', 'chrome',
@@ -34489,6 +34546,10 @@ class AcpAdapter(AgentAdapter):
             caps.remove('relaunch')
         if not who.answers:
             caps.remove('answer')
+        if self.name not in ('copilot', 'opencode', 'grok', 'cursor'):
+            caps.extend(('new_chat', 'new_attachments', 'new_name=' + (who.name or self.name)))
+            if 'model_once' in caps:
+                caps.extend(('new_model', 'new_effort'))
         return tuple(caps)
 
     def owns(self, sid, now):
@@ -38470,7 +38531,7 @@ def _idea_clip(req, own, root, rid):
         if op == 'clip-save' and current.get('ticket') == rid:
             return dict(ok=True, clip=current)
         if op == 'clip-delete' and current.get('ticket') == rid:
-            for other in root.glob('*.clipdraft'):
+            for other in _preview_files(root, '*.clipdraft'):
                 other.unlink(missing_ok=True)
             saved.unlink()
             return dict(ok=True)
@@ -38644,13 +38705,7 @@ def _idea_chat(req, own):
     if isinstance(op, str) and op.startswith('clip-'):
         return _idea_clip(req, own, root, rid)
     if op == 'status':
-        for stale in root.iterdir():
-            if stale.suffix in ('.pngdraft', '.preview', '.clipdraft'):
-                try:
-                    if stale.stat().st_mtime < time.time() - 900:
-                        stale.unlink()
-                except OSError:
-                    pass
+        _expire_previews(root, time.time())
         rows = []
         for file in root.glob('*.json'):
             if re.fullmatch('[0-9a-f]{32}', file.stem):
@@ -38674,7 +38729,7 @@ def _idea_chat(req, own):
             if pair.get('version', '') != req.get('version', ''):
                 raise RpcError('Pictures changed. Refresh before trying again.')
             if op == 'delete':
-                for draft in root.glob('*.pngdraft'):
+                for draft in _preview_files(root, '*.pngdraft'):
                     draft.unlink(missing_ok=True)
                 path.unlink(missing_ok=True)
                 return dict(ok=True)
@@ -40741,8 +40796,10 @@ def _prep_accounts(req):
         if name == AGENT_AGY:
             signed = agy_signed()[0]
         else:
-            rows = (codex_accounts() if name == AGENT_CODEX else accounts() if name == AGENT_CLAUDE
-                    else [a for a in all_accounts() if a['id'] == name])
+            adapter = agent_adapter(name)
+            rows = adapter.start_accounts() if adapter else None
+            if rows is None:
+                rows = [a for a in all_accounts() if a['id'] == name]
             signed = False
             for row in rows:
                 state = signed_in_now(row['id'], time.time())

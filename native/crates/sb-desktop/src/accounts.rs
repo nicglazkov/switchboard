@@ -567,7 +567,7 @@ fn cant_add(app: &AppState, m: &sb_core::Machine, agent: Agent) -> Option<String
 }
 
 /// The program an account of this agent needs isn't on that computer: how it stands, and the command that installs it.
-fn missing(m: &sb_core::Machine, agent: Agent) -> Option<(String, Option<String>)> {
+pub(crate) fn missing(m: &sb_core::Machine, agent: Agent) -> Option<(String, Option<String>)> {
     let s = m.agent_setup.as_ref()?.get(program(agent).key())?;
     if s.slow() {
         return None;

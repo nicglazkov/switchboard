@@ -1998,6 +1998,10 @@ mod tests {
         tokio::spawn(async move {
             while let Ok((s, _)) = hub.accept().await {
                 let gate = first_gate.take();
+                // Only the isolated #594 runner requests a slow first handshake.
+                if n.load(SeqCst) == 0 && std::env::var_os("SB_TEST_DELAY_LINK").is_some() {
+                    tokio::time::sleep(Duration::from_millis(750)).await;
+                }
                 n.fetch_add(1, SeqCst);
                 tokio::spawn(async move {
                     let Ok(mut ws) = tokio_tungstenite::accept_async(s).await else { return };

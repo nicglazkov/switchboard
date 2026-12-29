@@ -55,6 +55,11 @@ class ApiContractTest(unittest.TestCase):
     def test_probes_cover_common_actions_and_nonstandard_replies(self):
         ops = self.saved['operations']
         self.assertEqual(self.saved['uncovered_paths'], [])
+        receipt = ops['POST /api/start-receipt']
+        self.assertTrue(receipt['observed'])
+        self.assertEqual(receipt['body']['start'], ops['POST /api/new']['body'])
+        self.assertEqual(receipt['response'], {'ok': 'bool'})
+        self.assertEqual(receipt['optional_response_fields'], {'machine': 'str', 'job': 'str'})
         for name, field in [('new', 'job'), ('message', 'job'), ('action', 'ok'), ('upload', 'path'),
                             ('subchats', 'id'), ('voice_plan', 'sdp'), ('remote_run', 'run_id'),
                             ('shared_files/note', 'ok'), ('shared_files/undo', 'restored')]:

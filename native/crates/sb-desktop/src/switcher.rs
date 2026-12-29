@@ -53,6 +53,10 @@ impl NewSheet {
                 a.models.clear();
             }
         } else if let Some(machine) = app.snap.machine(&self.machine) {
+            // The fleet list merges equal account IDs. A folder tie belongs to just one computer.
+            for a in &mut accounts {
+                a.folders = a.folders_on(&self.machine);
+            }
             for a in accounts.iter_mut().filter(|a| a.agent == Agent::Codex || a.metered) {
                 a.model_rows = machine
                     .accounts
@@ -130,7 +134,7 @@ impl NewSheet {
 
     /// The chat starts on Codex: on an account of it, or none is there yet and the sheet says what is missing.
     pub(super) fn on_codex(&self, cx: &App) -> bool {
-        !self.agy_on(cx) && (self.codex_bare || self.codex_account(cx).is_some())
+        self.extra.is_none() && !self.agy_on(cx) && (self.codex_bare || self.codex_account(cx).is_some())
     }
 
     /// Codex on the computer picked. None when the chat doesn't start on Codex, or no computer is picked.
@@ -237,6 +241,7 @@ impl NewSheet {
 
     /// Pick an account here. A Codex one moves the sheet to a computer it can run on.
     pub(super) fn pick_account(&mut self, a: &Account, cx: &mut Context<Self>) {
+        self.extra = None;
         // Claude's model names mean nothing on another API, and its models mean nothing on Claude's
         let was_metered = self.metered_account(cx).is_some();
         if was_metered || a.metered {
@@ -394,9 +399,14 @@ impl NewSheet {
         menu: &[sb_core::actions::ModelChoice],
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
+        let account_on = self.offers("account", cx);
+        let model_on = self.offers("model", cx);
+        if !account_on && !model_on {
+            return None;
+        }
         let accts = self.all_accounts(cx);
         let shown = self.shown_account(&accts, cx)?;
-        let tied = self.tied_account(&accts, cx);
+        let tied = self.tied_account(&accts, cx).filter(|_| account_on);
         let lock = tied.as_deref() == Some(shown.id.as_str());
         let open = self.drop.is_open(ID);
         let locked_model = self.locked().then_some(sb_core::actions::ULTRA_MODEL);
@@ -414,13 +424,24 @@ impl NewSheet {
             sb_core::actions::model_menu_name(menu, locked_model.unwrap_or(&self.model))
         };
         let level = if shown.agent == Agent::Codex { &self.codex_effort } else { &self.opt.effort };
-        let suffix =
-            if level.is_empty() { String::new() } else { format!(" · {}", sb_core::actions::effort_word(level)) };
+        let suffix = if level.is_empty() || !self.offers("effort", cx) {
+            String::new()
+        } else {
+            format!(" · {}", sb_core::actions::effort_word(level))
+        };
+        let title = if !account_on {
+            format!("{model}{suffix}")
+        } else if !model_on {
+            shown.name.clone()
+        } else {
+            format!("{}, {model}{suffix}", shown.name)
+        };
         let accent = t.accent;
         let (bot, win_h) = (self.switch_bottom.clone(), self.switch_win_h.clone());
         let trigger = ui::focusable(div().id(ID), t)
+            .debug_selector(|| "start-switcher".into())
             .role(gpui::Role::Button)
-            .aria_label(format!("Account and model, {}, {model}{suffix}", shown.name))
+            .aria_label(if account_on && model_on { format!("Account and model, {title}") } else { title.clone() })
             .aria_expanded(open)
             .relative()
             .h(crate::ui::font(32.))
@@ -443,12 +464,7 @@ impl NewSheet {
                 move |s| s.bg(h)
             })
             .child(au::acct_mark(t, &shown, 18.))
-            .child(
-                ui::line(format!("{}, {model}{suffix}", shown.name))
-                    .text_size(crate::ui::font(13.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.ink),
-            )
+            .child(ui::line(title).text_size(crate::ui::font(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink))
             .when(lock, |d| d.child(ui::icon("lock", 12., t.dim)))
             .child(ui::icon("down", 11., t.faint))
             .child(
@@ -651,7 +667,7 @@ impl NewSheet {
                 c.about.as_ref(),
             ));
             model_idx += 1;
-            if !c.efforts.is_empty() {
+            if self.offers("effort", cx) && !c.efforts.is_empty() {
                 let model = c.id.clone();
                 let cur = if codex { &self.codex_effort } else { &self.opt.effort };
                 let buttons = effort_buttons(
@@ -691,7 +707,10 @@ impl NewSheet {
             .flex()
             .flex_col()
             .gap(px(2.))
-            .child(pane_head(t, format!("Model for {}", shown.name)))
+            .child(pane_head(
+                t,
+                if self.offers("account", cx) { format!("Model for {}", shown.name) } else { "Model".into() },
+            ))
             .children(shown.models_note.clone().map(|n| {
                 ui::wrap(n)
                     .px(px(8.))
@@ -702,12 +721,16 @@ impl NewSheet {
             }))
             .child(models)
             .child(
-                ui::wrap("Choose a model for default effort, or choose an effort below it.")
-                    .px(px(8.))
-                    .pt(px(8.))
-                    .text_size(crate::ui::font(11.5))
-                    .line_height(relative(1.35))
-                    .text_color(t.faint),
+                ui::wrap(if self.offers("effort", cx) {
+                    "Choose a model for default effort, or choose an effort below it."
+                } else {
+                    "Choose a model."
+                })
+                .px(px(8.))
+                .pt(px(8.))
+                .text_size(crate::ui::font(11.5))
+                .line_height(relative(1.35))
+                .text_color(t.faint),
             );
         let banner = tied.and_then(|id| accts.iter().find(|a| a.id == id)).map(|a| {
             let folder = self.folder_path(cx).map(|f| sb_core::fmt::last_seg(&f)).unwrap_or_default();
@@ -729,6 +752,7 @@ impl NewSheet {
         });
         let panel = div()
             .id("nw-acct-menu")
+            .debug_selector(|| "start-switcher-menu".into())
             .w(px(580.))
             .max_h(px(panel_max))
             .overflow_y_scroll()
@@ -747,7 +771,13 @@ impl NewSheet {
             .flex()
             .flex_col()
             .children(banner)
-            .child(div().flex().items_start().child(left).child(right));
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .when(self.offers("account", cx), |d| d.child(left))
+                    .when(self.offers("model", cx), |d| d.child(right)),
+            );
         let panel = if au::reduce_motion() {
             panel.into_any_element()
         } else {
@@ -870,6 +900,102 @@ fn pane_head(t: &Theme, text: String) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn home_preview_and_start_follow_only_the_chosen_computers_ties(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        let machines: Vec<_> = ["desk", "tower"]
+            .into_iter()
+            .map(|name| {
+                let work = if name == "desk" { "~/Desktop/Claude" } else { "~/other" };
+                serde_json::json!({"name":name,"label":name,"online":true,"sessions":[],
+                "home_work":"~/Desktop/Claude","accounts":[
+                    {"id":"home","name":"Home","folders":["~"]},
+                    {"id":"work","name":"Work","folders":[work]}]})
+            })
+            .collect();
+        let raw = serde_json::from_value(serde_json::json!({"machines":machines})).unwrap();
+        app.update(cx, |a, _| a.snap = sb_core::model::normalize(&raw, 1.));
+        let w = cx.add_window(|window, cx| NewSheet::new(app, None, window, cx));
+        w.update(cx, |s, _, cx| {
+            s.root = Some("~".into());
+            s.folder.clear();
+            for (machine, pick, expected) in
+                [("desk", None, "work"), ("tower", None, "home"), ("desk", Some("home"), "home")]
+            {
+                s.machine = machine.into();
+                s.account = pick.map(str::to_owned);
+                assert_eq!(s.shown_account(&s.all_accounts(cx), cx).unwrap().id, expected);
+                assert_eq!(s.account_to_send(cx).as_deref(), Some(expected));
+            }
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn small_switcher_scrolls_both_choices_into_view_in_both_themes(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        let rows: Vec<_> = (0..25)
+            .map(|i| {
+                serde_json::json!({
+                    "id":format!("a{i}"),"name":format!("Plan {i}"),"agent":"claude","signed_in":true
+                })
+            })
+            .collect();
+        let raw = serde_json::from_value(serde_json::json!({"machines":[
+            {"name":"desk","label":"Desk","online":true,"accounts":rows,"sessions":[]}
+        ]}))
+        .unwrap();
+        app.update(cx, |a, _| a.snap = sb_core::model::normalize(&raw, 1.));
+        let (sheet, v) = cx.add_window_view(|window, cx| NewSheet::new(app, None, window, cx));
+        v.simulate_resize(gpui::size(px(800.), px(640.)));
+        v.run_until_parked();
+        for theme in [Theme::light(), Theme::dark()] {
+            let index = sheet.update_in(v, |s, _, cx| {
+                theme.install(cx);
+                s.machine = "desk".into();
+                let accounts = s.all_accounts(cx);
+                let group: Vec<_> = accounts.iter().filter(|a| a.agent == Agent::Claude).collect();
+                s.account = Some(group.last().unwrap().id.clone());
+                s.local_models = Some(sb_core::api::ApiModels {
+                    models: (0..25)
+                        .map(|i| sb_core::api::ApiModel { id: format!("m{i}"), ..Default::default() })
+                        .collect(),
+                    ..Default::default()
+                });
+                s.model = "m24".into();
+                s.acct_scroll.set_offset(Default::default());
+                s.model_scroll.set_offset(Default::default());
+                cx.notify();
+                group.len() // one heading before the first account
+            });
+            v.run_until_parked();
+            // The first opening only measures the lists, so look at the second one.
+            for _ in 0..3 {
+                let trigger = v.debug_bounds("start-switcher").unwrap();
+                v.simulate_click(trigger.center(), Default::default());
+                v.run_until_parked();
+            }
+            let panel = v.debug_bounds("start-switcher-menu").unwrap();
+            assert!(panel.top() >= v.debug_bounds("start-switcher").unwrap().bottom() - px(1.));
+            assert!(panel.bottom() <= px(640. - MENU_MARGIN + 1.));
+            assert!(panel.left() >= px(0.) && panel.right() <= px(800.));
+            sheet.read_with(v, |s, _| {
+                for (handle, at) in [(&s.acct_scroll, index), (&s.model_scroll, 25)] {
+                    let (bounds, off) = (handle.bounds(), handle.offset().y);
+                    let row = handle.bounds_for_item(at).unwrap();
+                    assert!(handle.max_offset().y > px(0.) && off < px(0.));
+                    assert!(bounds.top() >= px(s.switch_bottom.get()));
+                    assert!(bounds.bottom() <= px(640. - MENU_MARGIN + 1.));
+                    assert!(row.top() + off >= bounds.top() - px(1.));
+                    assert!(row.bottom() + off <= bounds.bottom() + px(1.));
+                }
+            });
+            sheet.update_in(v, |s, _, cx| s.shot_switcher("", cx));
+            v.run_until_parked();
+        }
+        cx.update(|_| {});
+    }
 
     #[test]
     fn menu_room_fits_below_trigger_with_bottom_margin() {

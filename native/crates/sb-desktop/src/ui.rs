@@ -437,6 +437,41 @@ pub fn num(text: impl Into<SharedString>, size: f32, color: Hsla) -> Div {
     div().flex_none().font_family(NUM).text_size(font(size)).text_color(color).child(text.into())
 }
 
+/// Tests ask the focused element for the exact name passed to GPUI.
+/// The probe adds no focus handles or stops and is absent in release builds.
+pub(crate) trait ControlName {
+    fn control_name(self, label: impl Into<SharedString>) -> Self;
+}
+
+impl ControlName for gpui::Stateful<Div> {
+    fn control_name(self, label: impl Into<SharedString>) -> Self {
+        let label = label.into();
+        #[cfg(test)]
+        let read = label.clone();
+        #[cfg(test)]
+        let button = self.on_key_down(move |ev, _, _| {
+            if ev.keystroke.key == "f12" {
+                FOCUSED_NAME.with(|n| *n.borrow_mut() = read.to_string());
+            }
+        });
+        #[cfg(not(test))]
+        let button = self;
+        button.aria_label(label)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FOCUSED_NAME: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn probe_name(press: impl FnOnce()) -> String {
+    FOCUSED_NAME.with(|n| n.borrow_mut().clear());
+    press();
+    FOCUSED_NAME.with(|n| n.take())
+}
+
 /// Makes a control a keyboard stop: Tab reaches it, Enter or Space presses it, and it shows the focus ring only when
 /// the keyboard brought focus there (GPUI's focus-visible; a click never shows it). A click does not take focus
 /// either, so a text field keeps the caret when a button next to it is clicked.
@@ -525,7 +560,7 @@ pub fn primary_btn(t: &Theme, id: impl Into<gpui::ElementId>, h: f32) -> gpui::S
 pub fn icon_btn(t: &Theme, id: impl Into<gpui::ElementId>, ic: &str, size: f32) -> gpui::Stateful<Div> {
     let hover = t.hover;
     let press = t.press;
-    focusable(div().id(id.into()), t)
+    focusable_flat(div().id(id.into()), t)
         .role(gpui::Role::Button)
         .flex_none()
         .size(px(size))
@@ -1026,6 +1061,7 @@ pub fn setup_note(t: &Theme, ic: &str, text: impl Into<SharedString>, btn: gpui:
 #[derive(Default)]
 pub struct Drop {
     open: Option<SharedString>,
+    from: Option<gpui::FocusHandle>,
     closed: Option<(SharedString, std::time::Instant)>,
     /// A menu's collapsed section ("More models") is shown; folds again when the menu next opens.
     pub more: bool,
@@ -1041,6 +1077,18 @@ impl Drop {
 
     pub fn any_open(&self) -> bool {
         self.open.is_some()
+    }
+
+    pub fn toggle_from(&mut self, id: &str, window: &gpui::Window, cx: &gpui::App) {
+        self.toggle(id);
+        self.from = if self.any_open() { window.focused(cx) } else { None };
+    }
+
+    pub fn dismiss(&mut self, window: &mut gpui::Window, cx: &mut gpui::App) {
+        self.close();
+        if let Some(f) = self.from.take() {
+            window.focus(&f, cx);
+        }
     }
 
     pub fn toggle(&mut self, id: &str) {
@@ -1103,8 +1151,8 @@ pub fn choice<V: 'static>(
     if disabled {
         trigger = trigger.opacity(0.55).cursor_default();
     } else {
-        trigger = trigger.on_click(cx.listener(move |v, _: &gpui::ClickEvent, _, cx| {
-            drop(v).toggle(id);
+        trigger = trigger.on_click(cx.listener(move |v, _: &gpui::ClickEvent, window, cx| {
+            drop(v).toggle_from(id, window, cx);
             cx.notify();
         }));
     }
@@ -1115,8 +1163,8 @@ pub fn choice<V: 'static>(
                 label: label.into(),
                 on: value == cur,
                 off: false,
-                pick: Box::new(cx.listener(move |v, _: &gpui::ClickEvent, _, cx| {
-                    drop(v).close();
+                pick: Box::new(cx.listener(move |v, _: &gpui::ClickEvent, window, cx| {
+                    drop(v).dismiss(window, cx);
                     pick(v, value, cx);
                     cx.notify();
                 })),
@@ -1160,8 +1208,8 @@ pub fn pick_owned<V: 'static>(
     if disabled {
         trigger = trigger.opacity(0.55).cursor_default();
     } else {
-        trigger = trigger.on_click(cx.listener(move |v, _: &gpui::ClickEvent, _, cx| {
-            drop(v).toggle(id);
+        trigger = trigger.on_click(cx.listener(move |v, _: &gpui::ClickEvent, window, cx| {
+            drop(v).toggle_from(id, window, cx);
             cx.notify();
         }));
     }
@@ -1172,8 +1220,8 @@ pub fn pick_owned<V: 'static>(
                 label: label.into(),
                 on: value == cur,
                 off: false,
-                pick: Box::new(cx.listener(move |v, _: &gpui::ClickEvent, _, cx| {
-                    drop(v).close();
+                pick: Box::new(cx.listener(move |v, _: &gpui::ClickEvent, window, cx| {
+                    drop(v).dismiss(window, cx);
                     pick(v, value.clone(), cx);
                     cx.notify();
                 })),
@@ -1221,8 +1269,8 @@ pub fn model_pick<V: 'static>(
     if locked.is_some() {
         trigger = trigger.opacity(0.7).cursor_default();
     } else {
-        trigger = trigger.on_click(cx.listener(move |v, _: &gpui::ClickEvent, _, cx| {
-            drop(v).toggle(id);
+        trigger = trigger.on_click(cx.listener(move |v, _: &gpui::ClickEvent, window, cx| {
+            drop(v).toggle_from(id, window, cx);
             cx.notify();
         }));
     }
@@ -1236,8 +1284,8 @@ pub fn model_pick<V: 'static>(
                 label: c.name.clone().into(),
                 on: c.id == cur,
                 off: false,
-                pick: Box::new(cx.listener(move |v, _: &gpui::ClickEvent, _, cx| {
-                    drop(v).close();
+                pick: Box::new(cx.listener(move |v, _: &gpui::ClickEvent, window, cx| {
+                    drop(v).dismiss(window, cx);
                     pick(v, value.clone(), cx);
                     cx.notify();
                 })),
@@ -1331,10 +1379,18 @@ pub fn drop_menu(
         .flex_col();
     for (i, it) in items.into_iter().enumerate() {
         let (about, name) = (it.about, it.label.clone());
+        let mut spoken = name.to_string();
+        if let Some(detail) = &it.sub {
+            spoken.push_str(", ");
+            spoken.push_str(detail);
+        }
+        if it.off {
+            spoken.push_str(", unavailable");
+        }
         let row = div()
             .id(SharedString::from(format!("{id}-{i}")))
             .role(gpui::Role::Button)
-            .aria_label(if it.off { format!("{name}, unavailable") } else { name.to_string() })
+            .control_name(spoken)
             .when_some(it.fold, |d, open| d.aria_expanded(open))
             .when(it.fold.is_none(), |d| d.aria_selected(it.on))
             .flex_none() // a long menu scrolls; its rows keep their height
@@ -1426,6 +1482,36 @@ pub fn drop_menu(
             .with_priority(1),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn menu_tab_reads_the_detail_that_sets_two_choices_apart(cx: &mut gpui::TestAppContext) {
+    struct Menu;
+    impl gpui::Render for Menu {
+        fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            let rows = ["Personal", "Unavailable", "Work"]
+                .into_iter()
+                .map(|detail| DropItem {
+                    label: "Default".into(),
+                    sub: Some(detail.into()),
+                    on: false,
+                    off: detail == "Unavailable",
+                    pick: Box::new(|_, _, _| {}),
+                    fold: None,
+                    about: None,
+                    icon: None,
+                })
+                .collect();
+            div().child(drop_menu(&Theme::light(), "choices", rows, None, |_, _, _| {}))
+        }
+    }
+    let w = cx.add_window(|_, _| Menu);
+    cx.run_until_parked();
+    for name in ["Default, Personal", "Default, Work"] {
+        w.update(cx, |_, window, cx| window.focus_next(cx)).unwrap();
+        assert_eq!(probe_name(|| cx.simulate_keystrokes(w.into(), "f12")), name);
+    }
 }
 
 /// The tallest a dropdown's menu gets; a longer list scrolls inside it.

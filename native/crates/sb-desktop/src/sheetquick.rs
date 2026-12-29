@@ -20,7 +20,21 @@ impl NewSheet {
         s.quick = true;
         let settings = &s.app.read(cx).settings;
         let last = settings.last_chat.clone().filter(|_| settings.last_chat_home.as_ref().is_none_or(|h| h == &s.home));
-        if s.msg.read(cx).value().trim().is_empty()
+        let empty = s.msg.read(cx).value().trim().is_empty();
+        if empty
+            && let Some((machine, folder, key, account, model, effort)) = &last
+            && let Some(m) = s.app.read(cx).snap.machine(machine)
+            && !m.is_offline()
+            && m.agent_features.get(key).is_some_and(|row| super::startfields::additional(key, row))
+        {
+            let mut choices = HashMap::from([("model".into(), model.clone()), ("effort".into(), effort.clone())]);
+            if let Some(id) = account {
+                choices.insert("account".into(), id.clone());
+            }
+            s.set_machine(machine.clone(), cx);
+            s.extra = Some(super::startfields::Extra { key: key.clone(), choices });
+            s.restore_folder(folder.clone(), window, cx);
+        } else if empty
             && let Some((machine, folder, agent, account, model, effort)) = last
             && (machine == AUTO_MACHINE || s.app.read(cx).snap.machine(&machine).is_some())
             && let Some(agent) = sb_core::accounts::Agent::known(Some(&agent))
@@ -142,7 +156,7 @@ impl NewSheet {
         cx: &mut Context<Self>,
     ) {
         let home = self.app.read(cx).chat_home();
-        if self.home != home || self.sending || self.upload_batches > 0 {
+        if self.home != home || self.sending || self.upload_batches > 0 || !self.offers("attachments", cx) {
             self.file_error = Some("Files were not added. Try attaching them again.".into());
             cx.notify();
             return;
@@ -205,7 +219,7 @@ impl NewSheet {
         cx.spawn_in(window, async move |this, cx| {
             let target = machine.clone();
             let tokens = ids.clone();
-            let (paths, failed, mut unsure, mut retained) = cx
+            let (paths, failed, mut unsure, retained) = cx
                 .background_executor()
                 .spawn(async move {
                     let mut retained = HashMap::new();
@@ -256,14 +270,10 @@ impl NewSheet {
                     return cx.notify();
                 }
                 if machine != s.machine {
-                    let room_exceeded = retained.len() < paths.len();
-                    for file in paths.iter().filter_map(|path| retained.remove(path)) {
-                        s.queue_upload(file);
-                    }
-                    if room_exceeded {
-                        s.attachment_error("Computer changed. Attach the remaining files again.".into());
-                    }
-                } else if !paths.is_empty() {
+                    s.queue_transferred(paths, retained, failed);
+                    return cx.notify();
+                }
+                if !paths.is_empty() {
                     let text = append_paths(&s.message_text(cx), &paths);
                     s.upload_bytes.extend(retained);
                     s.uploads.extend(paths);
@@ -294,6 +304,28 @@ impl NewSheet {
             let text = self.message_text(cx);
             self.retired_paths.clear();
             self.msg.update(cx, |m, cx| m.set_value(text, window, cx));
+        }
+    }
+
+    fn queue_transferred(
+        &mut self,
+        paths: Vec<String>,
+        mut retained: HashMap<String, (String, Vec<u8>)>,
+        failed: Option<String>,
+    ) {
+        let mut missing = Vec::new();
+        for path in paths {
+            if let Some(file) = retained.remove(&path) {
+                self.queue_upload(file);
+            } else {
+                missing.push(path.rsplit(['/', '\\']).next().unwrap_or_default().to_owned());
+            }
+        }
+        if let Some(error) = failed {
+            self.attachment_error(error);
+        }
+        if !missing.is_empty() {
+            self.attachment_error(format!("Computer changed. Attach these files again: {}", missing.join(", ")));
         }
     }
 
@@ -330,6 +362,16 @@ impl NewSheet {
         }
     }
 
+    fn accepts_transfer(&self, m: &sb_core::Machine, cx: &App) -> bool {
+        if let Some(extra) = &self.extra {
+            return self.machine == m.name
+                && extra.ready(m)
+                && m.agent_features[&extra.key].iter().any(|v| v == "new_attachments");
+        }
+        let agent = self.selected_agent(cx);
+        super::startfields::accepts_files(m, agent.key()) && sb_core::setup::start_advice(m, agent).is_none()
+    }
+
     pub(super) fn file_targets(&self, t: &Theme, cx: &Context<Self>) -> Option<AnyElement> {
         // Offer the whole batch once the upload in progress has returned.
         if self.upload_batches > 0 {
@@ -346,7 +388,9 @@ impl NewSheet {
             if (!self.is_auto() && self.machine != m.name)
                 || m.online != Some(true)
                 || pending.home != app.chat_home()
-                || (!self.agy_on(cx)
+                || !self.accepts_transfer(m, cx)
+                || (self.extra.is_none()
+                    && !self.agy_on(cx)
                     && selected.as_ref().is_some_and(|a| {
                         !a.default
                             && !a
@@ -354,7 +398,6 @@ impl NewSheet {
                                 .iter()
                                 .any(|r| r.machine == m.name && r.state == sb_core::accounts::State::SignedIn)
                     }))
-                || sb_core::setup::start_advice(m, self.selected_agent(cx)).is_some()
             {
                 continue;
             }
@@ -375,7 +418,10 @@ impl NewSheet {
                         let app = s.app.read(cx);
                         if s.upload_batches > 0
                             || (!s.is_auto() && s.machine != name)
-                            || app.snap.machine(&name).and_then(|m| m.online) != Some(true)
+                            || !app
+                                .snap
+                                .machine(&name)
+                                .is_some_and(|m| m.online == Some(true) && s.accepts_transfer(m, cx))
                             || !s.queued_files.as_ref().is_some_and(|q| q.home == app.chat_home())
                         {
                             return;
@@ -502,6 +548,52 @@ impl NewSheet {
         )
     }
 
+    pub(super) fn attachment_buttons(&self, t: &Theme, cx: &Context<Self>) -> Option<gpui::Div> {
+        self.offers("attachments", cx).then(|| self.file_controls(t, cx))
+    }
+
+    fn file_controls(&self, t: &Theme, cx: &Context<Self>) -> gpui::Div {
+        div()
+            .flex()
+            .flex_wrap()
+            .gap(px(sb_core::chat_states::GAP))
+            .child(
+                ui::line_btn(t, "quick-files", 30.)
+                    .aria_label("Attach files")
+                    .child(if self.upload_batches > 0 { "Uploading…" } else { "Attach files" })
+                    .on_click(cx.listener(|s, _: &ClickEvent, window, cx| {
+                        let original = (s.machine.clone(), s.home.clone());
+                        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+                            files: true,
+                            directories: false,
+                            multiple: true,
+                            prompt: Some("Attach".into()),
+                        });
+                        cx.spawn_in(window, async move |this, cx| {
+                            if let Ok(Ok(Some(files))) = rx.await {
+                                let _ = this.update_in(cx, |s, window, cx| {
+                                    if same_destination(
+                                        (&original.0, &original.1),
+                                        (&s.machine, &s.app.read(cx).chat_home()),
+                                    ) {
+                                        s.attach_quick(files, None, window, cx);
+                                    } else {
+                                        s.file_error = Some("Computer changed. Attach the files again.".into());
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        })
+                        .detach();
+                    })),
+            )
+            .child(ui::line_btn(t, "quick-paste", 30.).aria_label("Paste file").child("Paste file").on_click(
+                cx.listener(|s, _: &ClickEvent, window, cx| {
+                    s.paste_quick(false, window, cx);
+                }),
+            ))
+    }
+
     pub(super) fn quick_box(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = Theme::get(cx);
         if self.msg_rows != ROWS {
@@ -512,13 +604,18 @@ impl NewSheet {
         let menu = self.app.read(cx).model_menu();
         let ready = self.can_start(cx) && self.msg_len > 0;
         let bad = self.offline(cx);
-        let selected = if self.agy_on(cx) { None } else { self.shown_account(&self.all_accounts(cx), cx) };
+        let selected =
+            if self.extra.is_some() || self.agy_on(cx) { None } else { self.shown_account(&self.all_accounts(cx), cx) };
         let limit = selected.as_ref().and_then(|a| a.limit_words(AppState::now()));
         let place = self.where_text(cx);
-        let alternatives = self.quick_choices(&t, limit.is_some(), cx);
+        let alternatives = if self.extra.is_some() { None } else { self.quick_choices(&t, limit.is_some(), cx) };
         let account = self
-            .acp(cx)
-            .map(|a| a.name().to_string())
+            .extra
+            .as_ref()
+            .map(|x| {
+                self.start_fields(cx).iter().find_map(|v| v.strip_prefix("new_name=")).unwrap_or(&x.key).to_owned()
+            })
+            .or_else(|| self.acp(cx).map(|a| a.name().to_string()))
             .or_else(|| selected.as_ref().map(|a| format!("{}, {}", a.agent.name(), a.name)));
         let doubt = self.in_doubt(cx);
         // A start left open in the New sheet comes back with its agent, which has no accounts to pick from.
@@ -619,47 +716,7 @@ impl NewSheet {
             .children(self.file_targets(&t, cx))
             .children(alternatives)
             .children(limit.map(|line| ui::wrap(line).text_size(crate::ui::font(13.)).text_color(t.bad)))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(sb_core::chat_states::GAP))
-                    .child(
-                        ui::line_btn(&t, "quick-files", 30.)
-                            .aria_label("Attach files")
-                            .child(if self.upload_batches > 0 { "Uploading…" } else { "Attach files" })
-                            .on_click(cx.listener(|s, _: &ClickEvent, window, cx| {
-                                let original = (s.machine.clone(), s.home.clone());
-                                let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
-                                    files: true,
-                                    directories: false,
-                                    multiple: true,
-                                    prompt: Some("Attach".into()),
-                                });
-                                cx.spawn_in(window, async move |this, cx| {
-                                    if let Ok(Ok(Some(files))) = rx.await {
-                                        let _ = this.update_in(cx, |s, window, cx| {
-                                            if same_destination(
-                                                (&original.0, &original.1),
-                                                (&s.machine, &s.app.read(cx).chat_home()),
-                                            ) {
-                                                s.attach_quick(files, None, window, cx);
-                                            } else {
-                                                s.file_error = Some("Computer changed. Attach the files again.".into());
-                                                cx.notify();
-                                            }
-                                        });
-                                    }
-                                })
-                                .detach();
-                            })),
-                    )
-                    .child(ui::line_btn(&t, "quick-paste", 30.).aria_label("Paste file").child("Paste file").on_click(
-                        cx.listener(|s, _: &ClickEvent, window, cx| {
-                            s.paste_quick(false, window, cx);
-                        }),
-                    )),
-            )
+            .children(self.attachment_buttons(&t, cx))
             .children(
                 self.file_error
                     .clone()
@@ -672,7 +729,7 @@ impl NewSheet {
                     .items_center()
                     .gap(px(sb_core::chat_states::GAP))
                     .flex_wrap()
-                    .children(agy.or_else(|| self.switcher(&t, &menu, cx)))
+                    .when(self.extra.is_none(), |d| d.children(agy.or_else(|| self.switcher(&t, &menu, cx))))
                     .child(more)
                     .child(div().flex_1())
                     .child(start),
@@ -907,6 +964,65 @@ mod tests {
             let warning = s.file_error.as_deref().unwrap();
             assert!(warning.contains("old.txt") && warning.contains("is offline"));
             assert_eq!(s.message_text(cx), "Read these");
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn transfer_names_only_the_files_left_behind(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        let w = cx.add_window(|window, cx| NewSheet::quick(app, window, cx));
+        w.update(cx, |s, _, _| {
+            s.queue_transferred(
+                vec!["/private/a.txt".into(), r"C:\uploads\b.txt".into(), "/ok.txt".into()],
+                HashMap::from([("/ok.txt".into(), ("ok.txt".into(), vec![1]))]),
+                Some("Upload failed.".into()),
+            );
+            assert_eq!(s.queued_files.as_ref().unwrap().images.len(), 1);
+            assert_eq!(
+                s.file_error.as_deref(),
+                Some("Upload failed. Computer changed. Attach these files again: a.txt, b.txt")
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn queued_transfer_checks_the_selected_agent_instead_of_claude(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        let w = cx.add_window(|window, cx| NewSheet::quick(app, window, cx));
+        w.update(cx, |s, _, cx| {
+            let raw = serde_json::json!({"machines": [
+                {"name": "studio", "label": "Studio", "online": true, "sessions": []}]});
+            let mut snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), 1791782400.);
+            let m = &mut snap.machines[0];
+            s.machine = m.name.clone();
+            s.extra = Some(super::super::startfields::Extra { key: "sample".into(), ..Default::default() });
+            m.agent_features.insert("sample".into(), vec!["start".into(), "attach".into()]);
+            assert!(!s.accepts_transfer(m, cx));
+            m.agent_features.insert("claude".into(), vec!["new_chat".into()]);
+            m.agent_features.get_mut("sample").unwrap().push("new_attachments".into());
+            assert!(s.accepts_transfer(m, cx));
+            s.machine = "other".into();
+            assert!(!s.accepts_transfer(m, cx));
+            s.machine = m.name.clone();
+            m.agent_features.remove("sample");
+            assert!(!s.accepts_transfer(m, cx));
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn opening_more_options_on_auto_keeps_attachment_controls_and_queue(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        let w = cx.add_window(|window, cx| NewSheet::quick(app, window, cx));
+        w.update(cx, |s, window, cx| {
+            s.pick_auto(cx);
+            s.attach_quick(vec!["notes.txt".into()], None, window, cx);
+            assert!(s.attachment_buttons(&Theme::get(cx), cx).is_some());
+            s.whole(window, cx);
+            assert!(s.attachment_buttons(&Theme::get(cx), cx).is_some());
+            assert_eq!(s.queued_files.as_ref().unwrap().files.len(), 1);
         })
         .unwrap();
     }

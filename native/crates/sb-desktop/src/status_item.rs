@@ -426,6 +426,26 @@ fn tray_target<'a>(mut keys: impl Iterator<Item = &'a str>, previous: Option<&st
     Some(first.to_owned())
 }
 
+#[cfg(test)]
+#[gpui::test]
+fn tray_count_and_destination_follow_the_live_board(cx: &mut gpui::TestAppContext) {
+    let app = cx.update(crate::state::init_for_test);
+    app.update(cx, |a, _| {
+        let now = crate::AppState::now();
+        for (first, count, target) in [("needs", 2, "desk:a"), ("quiet", 1, "desk:b")] {
+            let raw = serde_json::json!({"machines":[{"name":"desk","label":"Desk","online":true,
+                "sessions":[{"sid":"a","title":"Same","activity":first,"status":"idle","active":now,"mtime":now},
+                            {"sid":"b","title":"Same","activity":"needs","status":"idle","active":now,"mtime":now}]}]});
+            a.snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), now);
+            a.live = false;
+            assert!(waiting(a, now).next().is_none());
+            a.live = true;
+            assert_eq!(waiting(a, now).count(), count);
+            assert_eq!(tray_target(waiting(a, now), None).as_deref(), Some(target));
+        }
+    });
+}
+
 #[test]
 fn tray_cycles_waiting_chats_and_skips_answered_ones() {
     assert_eq!(tray_label(0), "Switchboard · Needs you (0)");

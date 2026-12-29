@@ -114,6 +114,26 @@ class HelperSyncFilesTest(unittest.TestCase):
             self.assertTrue(row['refused'])
             self.assertIsNone(row['text'])
 
+    def test_instruction_and_skill_round_trip_exact_bytes(self):
+        header = '---\nname: review\ndescription: Check the result\n---\n'
+        for relative, prefix in [('CLAUDE.md', ''), ('skills/review/SKILL.md', header)]:
+            with self.subTest(relative=relative):
+                path = self.home / '.claude' / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                fid = 'claude:' + relative
+                text = prefix + 'Before\n'
+                original = text.replace('\n', '\r\n').encode()
+                path.write_bytes(original)
+                new = prefix + 'After\n'
+                saved = self.sb.rpc_sync_file_write({
+                    'id': fid, 'text': new,
+                    'expected_sha256': self.sb.hashlib.sha256(text.encode()).hexdigest(),
+                }, 1000)
+                self.assertTrue(saved['ok'])
+                self.assertEqual(path.read_text(encoding='utf-8'), new)
+                self.sb.rpc_sync_file_undo({'id': fid, 'backup_id': saved['backup_id']}, 1001)
+                self.assertEqual(path.read_bytes(), original)
+
     def test_only_reviewed_skill_markdown_can_travel(self):
         for agent in ('claude', 'codex'):
             folder = self.home / ('.' + agent) / 'skills' / 'review'

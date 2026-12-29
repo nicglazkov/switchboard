@@ -265,7 +265,7 @@ impl Theme {
         t.season = Some(s);
         // Subtle tint toward a calm seasonal hue while keeping surfaces neutral and readable.
         let (tint, accent_dark, accent_light, on_dark) = match s {
-            Season::Spring => (c(0x63B387), c(0x47CFA0), c(0x137A5A), c(0x06241B)),
+            Season::Spring => (c(0x63B387), c(0x47CFA0), c(0x13795A), c(0x06241B)),
             Season::Summer => (c(0x52A8D8), c(0x3CC7C2), c(0x0C7480), c(0x072624)),
             Season::Autumn => (c(0xC88A4B), c(0xE0A352), c(0x9A5812), c(0x241505)),
             Season::Winter => (c(0x7EA8D8), c(0x68B9E8), c(0x1C659A), c(0x071C2B)),
@@ -594,10 +594,22 @@ mod tests {
         for dark in [false, true] {
             for s in std::iter::once(None).chain(Season::ALL.into_iter().map(Some)) {
                 let t = Theme::for_look(dark, s);
-                for (sname, surf) in [("bg", t.bg), ("panel", t.panel), ("panel3", t.panel3)] {
+                for fill in [t.accent, mix(t.accent, t.ink, 0.1), mix(t.accent, t.ink, 0.2)] {
+                    assert!(contrast(t.on_accent, fill) >= 4.5, "button in {s:?} (dark={dark})");
+                }
+                for (sname, surf) in [
+                    ("bg", t.bg),
+                    ("bg2", t.bg2),
+                    ("panel", t.panel),
+                    ("panel2", t.panel2),
+                    ("panel3", t.panel3),
+                    ("chip", t.chip_bg),
+                ] {
                     for (tname, ink) in [
                         ("ink", t.ink),
                         ("ink2", t.ink2),
+                        ("label", t.label),
+                        ("link", t.accent),
                         ("dim", t.dim),
                         ("faint", t.faint),
                         ("need", t.need),

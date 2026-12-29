@@ -2466,6 +2466,17 @@ class Auto:
             return self.HttpError(400, 'No available computer has this agent and account ready. Check sign-in and Auto settings.')
         return self.HttpError(400, self.none_reason(agent))
 
+    def start_unavailable(self, body, agent='claude'):
+        """Use the preview's offline hint when a start is refused before routing."""
+        folder = str(body.get('folder') or '').strip().strip('/\\')
+        pinned = self.app.feat.projects.auto_copy(folder) if folder else None
+        error = self.unavailable(self.app.fleet.snapshot(), agent, body.get('account'),
+                                 {pinned[0]} if pinned else None, str(body.get('prompt') or '')[:8000])
+        # Keep the short all-offline message for fleets, with the eligible IDs for clients.
+        if len(error.extra.get('offline', [])) > 1:
+            return self.HttpError(400, self.none_reason(agent), error.extra)
+        return error
+
     def none_reason(self, agent=None):
         if not self.enabled():
             return 'Auto is off: no computer shares what it can do yet.'

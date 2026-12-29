@@ -425,6 +425,31 @@ impl Receipt {
 }
 
 #[test]
+fn windows_undo_resumes_after_moving_the_app_without_touching_settings() {
+    let home = crate::testdir::path("windows-setup-undo");
+    let base = home.join("Switchboard");
+    let app = base.join("app");
+    let ctl = base.join("switchboard.ps1");
+    fs::create_dir_all(home.join("Temp")).unwrap();
+    fs::create_dir_all(&app).unwrap();
+    fs::write(app.join("extra"), "personal").unwrap();
+    fs::write(base.join("settings.json"), "before").unwrap();
+    fs::write(&ctl, "stand-in").unwrap();
+    let receipt = Receipt(vec![
+        ("Switchboard/app".into(), stamp(&app, "app").unwrap()),
+        ("Switchboard/switchboard.ps1".into(), stamp(&ctl, "switchboard.ps1").unwrap()),
+    ]);
+    fs::rename(&app, base.join("app.setup-backup")).unwrap();
+    assert!(receipt.apply(Os::Windows, &home, |path| path == ctl.as_path()));
+    assert!(receipt.apply(Os::Windows, &home, |_| panic!("already stopped")));
+    assert!(!ctl.exists());
+    assert_eq!(fs::read(base.join("switchboard.ps1.setup-backup")).unwrap(), b"stand-in");
+    assert_eq!(fs::read(base.join("app.setup-backup/extra")).unwrap(), b"personal");
+    assert_eq!(fs::read(base.join("settings.json")).unwrap(), b"before");
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn undo_install_preserves_contents_and_resumes_after_a_move() {
     let home = crate::testdir::path("setup-undo");
     let app = home.join(".local/share/switchboard/app");

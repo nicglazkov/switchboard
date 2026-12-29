@@ -196,7 +196,13 @@ impl NewSheet {
             let ok = p.chars().count() <= 32 && p.chars().all(|c| c.is_ascii_alphanumeric() || "_-".contains(c));
             return (!ok).then(|| "A profile's name uses letters, digits, - and _ (32 at most).".into());
         }
-        self.opt.more_error()
+        if self.offers("worktree", cx) {
+            return self.opt.more_error();
+        }
+        let mut options = self.opt.clone();
+        options.worktree = false;
+        options.worktree_name.clear();
+        options.more_error()
     }
 
     /// Fill the typed fields from the options (after a setup was picked), on a frame with the window.
@@ -466,20 +472,22 @@ impl NewSheet {
         let wt_on = self.opt.worktree;
         let wt_bad =
             wt_on && !self.opt.worktree_name.trim().is_empty() && !flags::is_word(self.opt.worktree_name.trim(), 64);
-        body = body.child(
-            Self::row(
-                t,
-                "Worktree",
-                ui::check_chip(t, "nw-wt", wt_on, false, "fcode", "Work in a new git worktree").on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        this.opt.worktree = !this.opt.worktree;
-                        this.touched = true;
-                        cx.notify();
-                    },
-                )),
-            )
-            .when(wt_on, |d| d.child(self.more_field(t, &self.more.wt, foc(&self.more.wt), wt_bad, Some(190.)))),
-        );
+        if self.offers("worktree", cx) {
+            body = body.child(
+                Self::row(
+                    t,
+                    "Worktree",
+                    ui::check_chip(t, "nw-wt", wt_on, false, "fcode", "Work in a new git worktree").on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.opt.worktree = !this.opt.worktree;
+                            this.touched = true;
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .when(wt_on, |d| d.child(self.more_field(t, &self.more.wt, foc(&self.more.wt), wt_bad, Some(190.)))),
+            );
+        }
         // Agent: None, the computer's saved ones, or one typed by name.
         let mut agents: Vec<(String, String, Option<String>)> = vec![(String::new(), "None".into(), None)];
         agents.extend(self.more.agents.iter().map(|a| (a.name.clone(), a.name.clone(), Some(a.description.clone()))));
@@ -676,11 +684,16 @@ impl NewSheet {
             .border_t_1()
             .border_color(t.rule)
             .child(Self::row(t, "Name", self.more_field(t, &m.name, name_foc, bad_name, Some(300.))))
-            .child(div().flex().items_center().gap(px(10.)).child(label("Approvals")).child(approvals))
-            .child(div().flex().items_center().gap(px(10.)).child(label("Sandbox")).child(sandboxes))
-            .child(div().flex().items_center().gap(px(10.)).child(label("")).child(bypass))
-            .when(m.bypass, |d| {
-                d.child(Self::note(t, "Codex runs every command without asking and with full access to this computer."))
+            .when(self.offers("mode", cx), |d| {
+                d.child(div().flex().items_center().gap(px(10.)).child(label("Approvals")).child(approvals))
+                    .child(div().flex().items_center().gap(px(10.)).child(label("Sandbox")).child(sandboxes))
+                    .child(div().flex().items_center().gap(px(10.)).child(label("")).child(bypass))
+                    .when(m.bypass, |d| {
+                        d.child(Self::note(
+                            t,
+                            "Codex runs every command without asking and with full access to this computer.",
+                        ))
+                    })
             })
             .child(
                 div()
@@ -689,9 +702,11 @@ impl NewSheet {
                     .gap(px(10.))
                     .child(label("Tools"))
                     .child(chip("nw-cx-search", m.search, "globe", "Web search", |m| m.search = !m.search))
-                    .child(chip("nw-cx-wt", m.codex_wt, "fcode", "Work in a new git worktree", |m| {
-                        m.codex_wt = !m.codex_wt
-                    })),
+                    .when(self.offers("worktree", cx), |d| {
+                        d.child(chip("nw-cx-wt", m.codex_wt, "fcode", "Work in a new git worktree", |m| {
+                            m.codex_wt = !m.codex_wt
+                        }))
+                    }),
             )
             .child(div().flex().items_center().gap(px(10.)).child(label("Browser")).child(
                 ui::check_chip(t, "nw-cx-chrome", self.opt.chrome, false, "globe", "Claude in Chrome").on_click(

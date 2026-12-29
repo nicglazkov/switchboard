@@ -260,6 +260,7 @@ impl BoardView {
         let parent = s.parent.clone()?;
         Some(
             ui::ghost(&t, "ins-parent", None, Some("back"))
+                .aria_label(format!("Open parent chat {name}"))
                 .mt(px(8.))
                 .ml(px(-6.))
                 .max_w_full()
@@ -336,6 +337,7 @@ impl BoardView {
         let (key, k2) = (s.key.clone(), s.key.clone());
         div()
             .id(SharedString::from(format!("{id}-{}", s.key)))
+            .when(of.is_none(), |d| ui::focusable_flat(d, &t))
             .flex_1()
             .min_w_0()
             .h_full()

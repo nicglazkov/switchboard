@@ -2548,6 +2548,22 @@ mod tests {
     }
 
     #[gpui::test]
+    fn answered_and_dismissed_items_leave_only_the_child_open(cx: &mut TestAppContext) {
+        let (f, todos, cx) = page(three(), cx);
+        for (id, act, left) in [
+            ("type", Act::Answer("Two days".into()), 2),
+            ("tick", Act::Dismiss, 1),
+            ("yes", Act::Answer("yes".into()), 0),
+        ] {
+            for _ in 0..2 {
+                todos.update(cx, |t, cx| t.acted(KEY, id, (act.clone(), Rev::Null), Ok(Default::default()), cx));
+                assert_eq!(numbers(&f, cx), (left + 1, left + 1, left, 1));
+                assert_eq!(todos.read_with(cx, |t, cx| t.count(KEY, cx).unsent), 3 - left);
+            }
+        }
+    }
+
+    #[gpui::test]
     fn every_number_says_the_same(cx: &mut TestAppContext) {
         let (f, todos, cx) = page(three(), cx);
         assert_eq!(numbers(&f, cx), (4, 4, 3, 1), "the chat's has its sub-chat's in it");

@@ -2,6 +2,7 @@
 //! status bars, and the overlays (palette, sheets, popover, confirm, toasts and job progress).
 //! A torn-off lane is the same view with `solo` set to one machine.
 
+use crate::ui::ControlName;
 use std::collections::{HashMap, HashSet};
 
 use gpui::{
@@ -124,6 +125,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-tab", FocusPrev, Some("Board && cardMenu")),
         KeyBinding::new("tab", FocusNext, k),
         KeyBinding::new("shift-tab", FocusPrev, k),
+        KeyBinding::new("escape", Escape, Some("Settings")),
         KeyBinding::new("tab", FocusNext, Some("Settings")),
         KeyBinding::new("shift-tab", FocusPrev, Some("Settings")),
         KeyBinding::new("shift-enter", OpenWindow, k),
@@ -139,6 +141,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("secondary-enter", StartNew, b),
         KeyBinding::new("secondary-enter", StartNew, Some("NewSheet > Input")),
         // Include the sheet's controls in both directions. Keep Tab in a raw terminal.
+        KeyBinding::new("escape", Escape, Some("NewSheet")),
         KeyBinding::new("tab", FocusNext, Some("NewSheet")),
         KeyBinding::new("shift-tab", FocusPrev, Some("NewSheet")),
         KeyBinding::new("tab", FocusNext, Some("ChatPage")),
@@ -150,6 +153,8 @@ pub fn bind_keys(cx: &mut App) {
         // The palette's arrows win over the text field's own up and down.
         KeyBinding::new("up", PalPrev, Some("LinkSheet > Input")),
         KeyBinding::new("down", PalNext, Some("LinkSheet > Input")),
+        KeyBinding::new("tab", PalNext, Some("Palette > Input")),
+        KeyBinding::new("shift-tab", PalPrev, Some("Palette > Input")),
         KeyBinding::new("up", PalPrev, Some("Palette > Input")),
         KeyBinding::new("down", PalNext, Some("Palette > Input")),
         // The same in the list of sub-chats: the arrows walk it while the search has the keyboard.
@@ -459,6 +464,7 @@ pub struct BoardView {
     /// just opened, so the search is emptied and gets the keyboard at the next frame.
     pub sub_list: Option<crate::sublist::SubList>,
     pub sub_find: Entity<InputState>,
+    pub(crate) sub_from: Option<FocusHandle>,
     pub sub_scroll: gpui::UniformListScrollHandle,
     pub sub_fresh: bool,
     /// The two-step stop armed now.
@@ -1088,6 +1094,7 @@ impl BoardView {
             pier: crate::harbor::Pier { on: kept_harbor, ..Default::default() },
             sent_open: HashSet::new(),
             sub_list: None,
+            sub_from: None,
             sub_find,
             sub_scroll: gpui::UniformListScrollHandle::new(),
             sub_fresh: false,
@@ -2525,7 +2532,7 @@ impl BoardView {
     // ---------- overlays ----------
 
     pub fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let from = self.sheet_from.take().filter(|_| matches!(self.overlay, Overlay::New(_)));
+        let from = self.sheet_from.take().filter(|_| matches!(self.overlay, Overlay::New(_) | Overlay::Palette));
         self.overlay = Overlay::None;
         self.cont_open = None;
         self.pal_chats = false;
@@ -2542,6 +2549,9 @@ impl BoardView {
 
     pub fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.plan_open = false;
+        if self.overlay.is_none() {
+            self.sheet_from = window.focused(cx);
+        }
         self.overlay = Overlay::Palette;
         self.pal_chats = false;
         crate::state::find_shells(cx);
@@ -2558,6 +2568,9 @@ impl BoardView {
     pub fn open_chat_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.plan_open = false;
         self.menu = None;
+        if self.overlay.is_none() {
+            self.sheet_from = window.focused(cx);
+        }
         self.overlay = Overlay::Palette;
         self.pal_chats = true;
         self.pal_idx = 0;
@@ -3872,6 +3885,9 @@ impl Render for BoardView {
             window.focus(&self.focus, cx);
         }
         if std::mem::take(&mut self.sub_fresh) {
+            if !gpui::Focusable::focus_handle(self.sub_find.read(cx), cx).is_focused(window) {
+                self.sub_from = window.focused(cx);
+            }
             self.sub_find.update(cx, |f, cx| {
                 f.set_value("", window, cx);
                 f.focus(window, cx);
@@ -4515,7 +4531,7 @@ impl BoardView {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
+                    .gap(px(sb_core::chat_states::GAP))
                     // one chat: just what is running (the buttons say the rest); several: the server's sentence
                     .child(
                         ui::wrap(match ask.busy.as_slice() {
@@ -4540,7 +4556,7 @@ impl BoardView {
                             .mt(px(10.))
                             .flex()
                             .flex_col()
-                            .gap(px(8.))
+                            .gap(px(sb_core::chat_states::GAP))
                             .child(
                                 choice(
                                     "busy-idle",
@@ -4591,7 +4607,7 @@ impl BoardView {
             Some(Err(why)) => div()
                 .flex()
                 .flex_col()
-                .gap(px(8.))
+                .gap(px(sb_core::chat_states::GAP))
                 .child(ui::wrap(why.clone()).text_size(crate::ui::font(12.5)).text_color(t.bad))
                 .child(
                     ui::wrap("You can still try moving with a summary.")
@@ -4604,7 +4620,7 @@ impl BoardView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
+                    .gap(px(sb_core::chat_states::GAP))
                     .children(p.choices.iter().enumerate().map(|(i, ch)| {
                         let on = ch.available && ch.mode == picked;
                         let mode_val = ch.mode.clone();
@@ -4711,7 +4727,7 @@ impl BoardView {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(8.))
+                                        .gap(px(sb_core::chat_states::GAP))
                                         .child(
                                             div()
                                                 .text_size(crate::ui::font(13.))
@@ -4810,12 +4826,12 @@ impl BoardView {
                     .flex_none()
                     .flex()
                     .justify_end()
-                    .gap(px(8.))
+                    .gap(px(sb_core::chat_states::GAP))
                     .child(
                         ui::line_btn(&t, "mv-cancel", 32.)
                             .track_focus(&buttons[0])
                             .px(px(12.))
-                            .aria_label("Cancel")
+                            .control_name("Cancel move")
                             .child("Cancel")
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.app.update(cx, |s, cx| s.cancel_move(cx));
@@ -5022,13 +5038,13 @@ impl BoardView {
                             .flex()
                             .flex_wrap()
                             .justify_end()
-                            .gap(px(8.))
+                            .gap(px(sb_core::chat_states::GAP))
                             .child(
                                 ui::line_btn(&t, "cf-no", 36.)
                                     .track_focus(&self.confirm_buttons[0])
                                     .aria_label(conf.cancel.clone())
                                     .px(px(14.))
-                                    .gap(px(8.))
+                                    .gap(px(sb_core::chat_states::GAP))
                                     .child(conf.cancel.clone())
                                     .when(leaves.is_none(), |b| {
                                         b.child(
@@ -5383,7 +5399,7 @@ impl BoardView {
                                 .mb(px(10.))
                                 .flex()
                                 .items_center()
-                                .gap(px(8.))
+                                .gap(px(sb_core::chat_states::GAP))
                                 .when(calling_off, |d| d.opacity(0.55))
                                 .when_some(now_label, |d, l| {
                                     d.child(
@@ -5589,7 +5605,7 @@ impl BoardView {
             .flex()
             .flex_col()
             .items_end()
-            .gap(px(8.))
+            .gap(px(sb_core::chat_states::GAP))
             .children(self.optional_card(c))
             .children(setup)
             .children(jobs)
@@ -5915,6 +5931,7 @@ mod tests {
         cx.simulate_keystrokes("space enter");
         assert!(app.read_with(cx, |a, _| a.move_ask.is_some()));
         cx.simulate_keystrokes("shift-tab");
+        assert_eq!(crate::ui::probe_name(|| cx.simulate_keystrokes("f12")), "Cancel move");
         v.update_in(cx, |v, window, _| assert!(v.confirm_buttons[0].is_focused(window)));
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
@@ -5938,18 +5955,20 @@ mod tests {
         });
         let w = cx.add_window(|window, cx| super::BoardView::new(None, window, cx));
         w.update(cx, |v, window, cx| {
-            assert!(v.sel.is_none());
-            v.win_w = 900.;
-            let key = v.order(cx).into_iter().last().expect("fixture has chats");
-            let (_, col, _) = v.board(cx).locate(&key).unwrap();
-            let x = if col.index() == 0 { -300. } else { 0. };
-            v.lanes_x.set_offset(gpui::point(gpui::px(x), gpui::px(0.)));
-            v.select_board(Some(key.clone()), false, cx);
-            assert_eq!(v.sel, Some(key));
-            assert_eq!(v.lanes_x.offset().x, gpui::px(x));
-            v.on_escape(&super::Escape, window, cx);
-            assert!(v.sel.is_none());
-            assert_eq!(v.lanes_x.offset().x, gpui::px(x));
+            for width in [900., 1600.] {
+                assert!(v.sel.is_none());
+                v.win_w = width;
+                let key = v.order(cx).into_iter().last().expect("fixture has chats");
+                let (_, col, _) = v.board(cx).locate(&key).unwrap();
+                let x = if col.index() == 0 { -300. } else { 0. };
+                v.lanes_x.set_offset(gpui::point(gpui::px(x), gpui::px(0.)));
+                v.select_board(Some(key.clone()), false, cx);
+                assert_eq!(v.sel, Some(key));
+                assert_eq!(v.lanes_x.offset().x, gpui::px(x));
+                v.on_escape(&super::Escape, window, cx);
+                assert!(v.sel.is_none());
+                assert_eq!(v.lanes_x.offset().x, gpui::px(x));
+            }
         })
         .unwrap();
     }

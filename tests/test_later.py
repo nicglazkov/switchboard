@@ -713,6 +713,29 @@ class Later(unittest.TestCase):
         for key in ('prompt', 'state', 'when', 'sender'):
             self.assertEqual(after[key], before[key], key)
 
+    def test_cancel_one_of_two_and_run_the_other(self):
+        self.back()
+        self.app.post('/api/prefs', {'sub_limits': {'chat': 5, 'computer': 1, 'all': 5}}, ua='SwitchboardDesktop/1.0')
+        active = self.app.post('/api/dispatch', {'from': {'machine': 'tower', 'sid': FROM},
+                                                  'machine': 'desk', 'task': 'Active task.'})
+        self.until_job(active['job'])
+        first, second = self.send(), self.send(task='Check the guide.')
+        for task in (first, second):
+            row = self.item(task['later'])
+            self.assertTrue(row['sender'].endswith(' on ' + self.app._label('tower')))
+            self.assertIn('Desk', row['waiting'])
+            self.assertIn('the most at a time', row['waiting'])
+        self.op('cancel', first['later'])
+        with self.app.feat.dispatch.lock:
+            self.app.feat.dispatch.d[active['id']].update(state='done', done_at=self.now[0])
+            self.app.feat.dispatch._save()
+        self.app.feat.later.tick()
+        self.until(second['later'], 'started')
+        self.assertEqual(len(self.starts()), 2)
+        self.assertEqual(self.task(second)['sid'], CHILD)
+        self.assertEqual(self.task(first)['state'], 'failed')
+        self.assertEqual(self.item(first['later'])['state'], 'cancelled')
+
     def test_a_sent_task_waits_and_then_runs(self):
         r = self.send()
         self.assertEqual((r['state'], r['job'], r['note']), ('queued', None, 'Waiting for Desk to come online.'))

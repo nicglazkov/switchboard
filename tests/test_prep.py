@@ -297,6 +297,23 @@ class ProjectPrepTests(unittest.TestCase):
             with self.assertRaisesRegex(sb.RpcError, 'confirm sign-in'):
                 sb.project_prep_plan(req)
 
+    def test_preview_apply_twice_same_project(self):
+        d = self._proj('twice')
+        (d / '.devcontainer').mkdir()
+        command = [sys.executable, 'local.py']
+        (d / '.devcontainer' / 'devcontainer.json').write_text(json.dumps({'postCreateCommand': command}))
+        (d / 'local.py').write_text("from pathlib import Path; Path('ready').write_text('ready')")
+        for attempt in range(2):
+            plan = sb.project_prep_plan({'folder': 'twice'})
+            self.assertEqual(plan['ready'], bool(attempt))
+            self.assertEqual((d / 'ready').exists(), bool(attempt))
+            commands = [step['command'] for step in plan['steps']]
+            self.assertEqual(commands, [command])
+            reply = sb.project_prep_run(dict(folder='twice', plan_hash=plan['plan_hash'], approved_commands=commands))
+            self.assertTrue(reply['ok'] and reply['ready'])
+            self.assertEqual((d / 'ready').read_text(), 'ready')
+        self.assertFalse(sb.project_prep_plan({'folder': 'twice'})['needs_approval'])
+
     def test_run_requires_matching_hash_and_exact_commands_and_remembers_ready(self):
         d = self._proj('run-ok')
         (d / '.devcontainer').mkdir()

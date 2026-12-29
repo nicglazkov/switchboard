@@ -2060,6 +2060,43 @@ class MoveWholeAgentTest(Old, Chats):
         self.assertEqual(original.read_bytes(), before)
         self.assertIn('Fix the total.', new_tp.read_text(encoding='utf-8'))
 
+    def test_move_markers_and_summary_both_ways(self):
+        src = Path(self.claude_chat([assistant(_iso(NOW - 10), 'Late marker 966')]))
+        original = src.read_bytes()
+        projects = self.cdir / 'projects'
+        (self.root / 'work').mkdir()
+        sid = SID
+        for i, folder in enumerate(('work', 'proj')):
+            full = self.ask('export_chat', sid=sid, kind='native')
+            self.assertTrue(full['done'])
+            note = self.ask('export_chat', sid=sid, kind='summary')['text']
+            self.assertTrue(note.strip())
+            self.assertNotIn(WORD, note)
+            # Hide the sending host's projects before the receiving helper reads anything.
+            projects.rename(self.cdir / ('away%d' % i))
+            if i:
+                (self.cdir / 'away0').rename(projects)
+            else:
+                projects.mkdir()
+            jid = 'abcdef01234%d' % i
+            self.ask('import_chat', stage='finish', kind='native', agent='claude', folder=folder,
+                     job=jid, offset=0, **{k: full[k] for k in ('data', 'sha256', 'src_sid', 'src_cwd')})
+            job = json.loads((self.sb.paths_q()['queue'] / (jid + '.json')).read_text())
+            self.assertNotEqual(job['sid'], sid)
+            sid = job['sid']
+            dest = Path(job['transcript'])
+            self.assertIn(projects, dest.parents)
+            text = dest.read_text()
+            for marker in ('Fix the total.', 'Late marker 966'):
+                self.assertEqual(text.count(marker), 1)
+            self.assertLess(text.index('Fix the total.'), text.index('Late marker 966'))
+            os.utime(dest, (NOW - 7200,) * 2)
+            short = 'abcdef01235%d' % i
+            self.ask('import_chat', stage='finish', kind='summary', agent='claude', folder=folder,
+                     job=short, text=note)
+            self.assertEqual((self.sb._handover_dir(short) / 'note.md').read_text(), note)
+        self.assertEqual(src.read_bytes(), original)
+
     def test_whole_export_preserves_middle_and_masks_it(self):
         import base64, gzip
         message = 'a ' * 9000 + 'middle line\nAPI_KEY=' + WORD + '\n' + 'b ' * 9000

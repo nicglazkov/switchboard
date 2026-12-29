@@ -1,5 +1,7 @@
 """No real provider, sign-in, window or server."""
 import base64
+import os
+import time
 from pathlib import Path
 import struct
 import sys
@@ -249,6 +251,40 @@ class Evidence(ChangesBase):
             self.sb.cfg_write(file, dict(draft['draft'], **bad))
             self.op('save', ticket=rid, version=pair['version'], ok=False)
             self.assertEqual(self.op('status')['version'], pair['version'])
+
+    def test_cleanup_without_reopening_a_chat(self):
+        root = self.sb.SB_HOME / 'chat-evidence' / SID
+        root.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        expired = root / ('a' * 32 + '.clipdraft')
+        fresh = root / ('b' * 32 + '.clipdraft')
+        saved = root / 'saved.clip'
+        other = root / 'mine.clipdraft'
+        for file in (expired, fresh, saved, other):
+            file.touch()
+            if file != fresh:
+                os.utime(file, (now - 901, now - 901))
+        self.sb.prune_by_age(now)
+        self.assertFalse(expired.exists())
+        self.assertTrue(all(f.exists() for f in (fresh, saved, other)))
+
+    def test_status_and_background_cleanup_respect_ticket_and_clip_time(self):
+        source = self.top / 'preview.mp4'
+        source.write_bytes(b'\0\0\0\x18ftypisom' + bytes(128))
+        clip = self.op('clip-preview', source=source.name)['clip']
+        root = self.sb.SB_HOME / 'chat-evidence' / SID
+        live = root / (clip['ticket'] + '.clipdraft')
+        others = [root / name for name in ('mine.clipdraft', 'mine.pngdraft', 'mine.preview', 'c' * 32 + '.clipdraft')]
+        for path in others:
+            path.write_bytes(b'keep')
+        for path in others + [live]:
+            os.utime(path, (1, 1))
+        self.op('status')
+        self.sb.prune_by_age(time.time())
+        self.assertTrue(live.exists())
+        self.sb.prune_by_age(clip['at'] + 901)
+        self.assertFalse(live.exists())
+        self.assertTrue(all(path.read_bytes() == b'keep' for path in others))
 
     def test_clip_chunks_are_pinned_to_chat_and_version(self):
         source = self.top / 'preview.mp4'

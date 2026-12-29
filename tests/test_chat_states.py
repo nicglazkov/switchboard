@@ -25,9 +25,11 @@ class SharedStates(unittest.TestCase):
             if not source.exists():
                 self.skipTest("No phone app in this checkout")
             v4 = source.read_text(encoding="utf-8")
+            palette = (ROOT / "ios/Shared/Palette.swift").read_text(encoding="utf-8")
             for key in STATES:
-                pair = f"pair(ChatStateTokens.{key}Light, ChatStateTokens.{key}Dark)"
-                self.assertIn(f"static var {key}: Color {{ {pair} }}", v4)
+                pair = f"dynamic(ChatStateTokens.{key}Dark, ChatStateTokens.{key}Light)"
+                self.assertIn(f"static var {key}: Color {{ {pair} }}", palette)
+                self.assertIn(f"static var {key}: Color {{ Palette.{key} }}", v4)
         for key, row in STATES.items():
             if len(row) == 3:
                 for mode in ("LIGHT", "DARK"):
@@ -75,6 +77,15 @@ class SharedStates(unittest.TestCase):
             self.assertIn(f"SessionState.{case} -> StateWords.{name}\n", src)
             self.assertIn(f"SessionState.{case} -> Color(if (p.dark) StateWords.{name}_DARK else StateWords.{name}_LIGHT)", src)
         self.assertIn("StateWords.PARKED", src)
+        self.assertIn("raw.turnError != null -> StateWords.FAILED", src)
+        self.assertIn("raw.turnError != null -> failedColor(p)", src)
+        self.assertIn("if (p.dark) StateWords.FAILED_DARK else StateWords.FAILED_LIGHT", src)
+        self.assertIn("val chip = item.displayChip(st, parked)", src)
+        self.assertIn("val color = item.displayColor(p, st, parked)", src)
+        header = (app / "src/main/kotlin/dev/switchboard/android/chat/ChatPage.kt").read_text(encoding="utf-8")
+        self.assertIn("it.displayChip(model.state(it), parked)", header)
+        self.assertIn("item.displayColor(p, model.state(item), parked)", header)
+        self.assertRegex(header, r"contentDescription = .*chip\?\.let")
         for size in CHIP:
             self.assertIn("StateWords.CHIP_" + size.upper(), src)
         for view in ("SessionRow", "SessionDetail", "Common"):
@@ -82,6 +93,19 @@ class SharedStates(unittest.TestCase):
             self.assertNotRegex(page, r"\b(?:st|state)\.tone\.color")
             if view != "Common":
                 self.assertIn(".stateText(", page)
+
+    def test_chat_layout_uses_shared_metrics(self):
+        desktop = ROOT / "native/crates/sb-desktop/src"
+        for file in ("settings", "sheet", "chatpage", "view", "sublist", "files"):
+            code = (desktop / f"{file}.rs").read_text(encoding="utf-8")
+            self.assertNotIn(".gap(px(8.))", code)
+            self.assertNotIn("ui::font(14.)", code)
+        phone = ROOT / "ios/App"
+        if phone.exists():
+            for file in ("V4Entries", "V4ChatPage", "V4Home"):
+                self.assertIn("ChatStateTokens.gap", (phone / f"V4/{file}.swift").read_text(encoding="utf-8"))
+            self.assertIn("ChatStateTokens.body", (phone / "Views/ChatParts.swift").read_text(encoding="utf-8"))
+            self.assertIn("case .bad: V4.bad", (phone / "Accounts/AccountMeter.swift").read_text(encoding="utf-8"))
 
     def test_phone_state_mapping(self):
         source = ROOT / "ios/App/V4/V4Theme.swift"
@@ -107,6 +131,10 @@ class SharedStates(unittest.TestCase):
         if app.is_dir():
             theme = (app / "src/main/kotlin/dev/switchboard/android/ui/theme/Theme.kt").read_text(encoding="utf-8")
             surfaces["Android"] = re.findall(r"\b(?:bg|panel|paper) = Color\(0xFF([0-9A-Fa-f]{6})\)", theme)
+            row_src = (app / "src/main/kotlin/dev/switchboard/android/ui/ChatRow.kt").read_text(encoding="utf-8")
+            tint = re.search(r"background\(color.copy\(alpha = ([0-9.]+)f\)", row_src)
+            self.assertIsNotNone(tint)
+            alpha = float(tint[1])
         for client, cards in surfaces.items():
             self.assertEqual(len(cards), 6, client)
             for index, background in enumerate(cards):  # dark, then light
@@ -115,6 +143,11 @@ class SharedStates(unittest.TestCase):
                     fg = colors[2 if index < 3 else 1]
                     lo, hi = sorted(map(self.luminance, (background, fg)))
                     self.assertGreaterEqual((hi + .05) / (lo + .05), 4.5, (client, background, key))
+                    if client == "Android":
+                        chip = bytes(round(b * (1 - alpha) + f * alpha)
+                                     for b, f in zip(bytes.fromhex(background), bytes.fromhex(fg)))
+                        lo, hi = sorted(map(self.luminance, (chip.hex(), fg)))
+                        self.assertGreaterEqual((hi + .05) / (lo + .05), 4.5, ("chip", background, key))
 
     def test_state_text_on_all_phone_cards(self):
         luminance = self.luminance

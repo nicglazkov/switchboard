@@ -54,6 +54,13 @@ class Changelog(unittest.TestCase):
         rel = changelog.releases()
         self.assertEqual(changelog.problems(rel), [])
         self.assertGreater(len(rel), 50)
+        with open(os.path.join(ROOT, 'native', 'Cargo.toml'), encoding='utf-8') as manifest:
+            version = re.search(r'^version = "([^"]+)"', manifest.read(), re.M)[1]
+        self.assertEqual(rel[0][0], version)
+        for _, notes in rel[0][1]:
+            for note in notes:
+                self.assertTrue(note.endswith('.'), note)
+                self.assertNotIn('!', note)
         # The dates come from git history, which a copy of the repository may not have: take them from the file.
         with open(changelog.OUT, encoding='utf-8') as f:
             cur = f.read()

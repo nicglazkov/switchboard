@@ -447,6 +447,11 @@ class WorkspaceSnapshotTests(unittest.TestCase):
 
     def test_partial_transfer_and_lost_apply_reply(self):
         src, dst, _ = self._make_pair('retry')
+        (src / 'local.txt').write_bytes(b'only in this commit')
+        _git(src, 'add', 'local.txt')
+        _git(src, 'commit', '-m', 'local change')
+        payload = bytes(range(256)) * 4096
+        (src / 'large.bin').write_bytes(payload)
         (src / 'keep.txt').write_text('in progress')
         original = _tree_digest(src)
         sys.path.insert(0, str(ROOT / 'server'))
@@ -474,6 +479,10 @@ class WorkspaceSnapshotTests(unittest.TestCase):
         self.assertIn('already exists', replay['error'])
         self.assertEqual(_git(dst, 'worktree', 'list', '--porcelain').count('worktree '), 2)
         self.assertEqual((Path(first['path']) / 'keep.txt').read_text(), 'in progress')
+        self.assertEqual((Path(first['path']) / 'large.bin').read_bytes(), payload)
+        self.assertEqual((Path(first['path']) / 'local.txt').read_bytes(), b'only in this commit')
+        self.assertEqual(_git(Path(first['path']), 'rev-parse', 'HEAD'), _git(src, 'rev-parse', 'HEAD'))
+        self.assertEqual(_git(Path(first['path']), 'status', '--porcelain'), _git(src, 'status', '--porcelain'))
         self.assertEqual(_tree_digest(src), original)
 
     def test_ignored_paths_are_literal(self):

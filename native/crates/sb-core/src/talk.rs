@@ -994,8 +994,36 @@ pub struct Subagent {
     pub name: String,
     pub state: String,
     pub parent: Option<String>,
+    pub asked: Option<String>,
+    pub elapsed: Option<u64>,
+    pub tokens: Option<u64>,
     pub result: Option<String>,
     pub error: Option<String>,
+}
+
+impl Subagent {
+    pub fn details(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(s) = self.elapsed {
+            parts.push(if s < 60 { format!("{s}s") } else { format!("{}m {}s", s / 60, s % 60) });
+        }
+        if let Some(n) = self.tokens {
+            parts.push(format!("{n} tokens in last reply"));
+        }
+        parts.join(" · ")
+    }
+}
+
+#[test]
+fn subagent_reports_last_reply_and_keeps_unknowns_out() {
+    let a: Subagent = serde_json::from_str(
+        r#"{"id":"a","name":"A","state":"running","asked":"Find bugs","elapsed":61,"tokens":123}"#,
+    )
+    .unwrap();
+    assert_eq!(a.asked.as_deref(), Some("Find bugs"));
+    assert_eq!(a.details(), "1m 1s · 123 tokens in last reply");
+    let old: Subagent = serde_json::from_str(r#"{"id":"b","name":"B","state":"failed"}"#).unwrap();
+    assert!(old.details().is_empty());
 }
 
 impl Subagents {
@@ -1527,20 +1555,20 @@ mod tests {
 
     #[test]
     fn model_change_note_is_marked_for_chat_page_divider() {
-        let mut p = Page::default();
-        p.take(
-            None,
-            slice(serde_json::json!({
-                "items": [
-                    {"k": "user", "id": "1.0", "o": 1, "text": "Hi"},
-                    {"k": "note", "id": "2.0", "o": 2, "what": "model", "text": "Model changed to opus (high)."}
-                ],
-                "start": 0,
-                "end": 50
-            })),
-        );
+        let mut p = page();
+        let update = serde_json::json!({"start":40, "end":80, "items":[
+            {"k":"note","id":"41.0","o":41,"what":"model","text":"Model changed to Gemini 4 Neon (high)."},
+            {"k":"text","id":"60.0","o":60,"text":"Here it is"}
+        ]});
+        p.take(Some(40), slice(update.clone()));
+        p.take(Some(40), slice(update));
         let rows = p.rows();
-        assert_eq!(rows.len(), 2);
-        assert!(matches!(rows[1], Row::Note { text: "Model changed to opus (high).", model_change: true, .. }));
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0], Row::You("hello"));
+        assert!(matches!(
+            rows[1],
+            Row::Note { text: "Model changed to Gemini 4 Neon (high).", model_change: true, .. }
+        ));
+        assert_eq!(rows[2], Row::Said("Here it is"));
     }
 }

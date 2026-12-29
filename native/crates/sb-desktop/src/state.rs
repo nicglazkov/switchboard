@@ -3262,7 +3262,7 @@ impl AppState {
         // Chat keys can be identical on two homes. Retire pending action state
         // with the page that owns it, including a Stop waiting for a job ID.
         self.busy.retain(|key| {
-            ![":stop", ":dismiss", ":fork", ":handoff", ":fresh", ":resume", ":pass"]
+            ![":stop", ":relaunch", ":dismiss", ":fork", ":handoff", ":fresh", ":resume", ":pass"]
                 .iter()
                 .any(|suffix| key.ends_with(*suffix))
         });
@@ -5686,7 +5686,7 @@ impl AppState {
         let id = self.work_id("Restart", &saved, id);
         self.remember_work("Restart", title.clone(), saved, &id);
         let receipt = self.track_settings();
-        let home = self.chat_home();
+        let epoch = self.prefs_epoch;
         b2["_request_id"] = id.clone().into();
         cx.notify();
         let page = self.page_core.clone();
@@ -5698,15 +5698,15 @@ impl AppState {
                 core.relaunch(&m, &sid, &b2, when)
             },
             move |st, res, cx| {
-                st.busy.remove(&busy);
                 let settled = match &res {
                     Ok(r) => r.job.is_some() || r.need.as_deref() == Some("terminal"),
                     Err(e) => !matches!(talk::outcome::<()>(&Err(e.clone())), talk::Outcome::Unsure),
                 };
                 st.settle_work(&id, !settled, cx);
-                if home != st.chat_home() {
+                if epoch != st.prefs_epoch {
                     return;
                 }
+                st.busy.remove(&busy);
                 if settled {
                     st.retry_ids.remove(&key);
                 }
@@ -5773,7 +5773,7 @@ impl AppState {
         self.remember_work("Change model", title.clone(), body, &id);
         let sent = id.clone();
         let receipt = self.track_settings();
-        let home = self.chat_home();
+        let epoch = self.prefs_epoch;
         cx.notify();
         let page = self.page_core.clone();
         self.call(
@@ -5784,11 +5784,11 @@ impl AppState {
                 core.handover(&req, &sent)
             },
             move |st, res, cx| {
-                st.busy.remove(&busy);
                 st.settle_work(&id, matches!(res, Ok(None)) || matches!(talk::outcome(&res), Outcome::Unsure), cx);
-                if home != st.chat_home() {
+                if epoch != st.prefs_epoch {
                     return;
                 }
+                st.busy.remove(&busy);
                 match res {
                     Ok(Some(job)) => {
                         st.start_job(&job, JobKind::Relaunch, Some(key.clone()), &label, &label, Some(title), None, cx);
@@ -6311,11 +6311,13 @@ mod tests {
             a.schedules_took.insert("new".into());
             a.created_schedule = Some("q".into());
             a.busy.insert("studio:a:stop".into());
+            a.busy.insert("studio:a:relaunch".into());
             a.stop_off.insert("studio:a".into());
             a.close_stop.insert("studio:a".into());
             a.switch_scope("another".into());
             assert!(a.busy_ask.is_none());
             assert!(!a.busy.contains("studio:a:stop"));
+            assert!(!a.busy.contains("studio:a:relaunch"));
             assert!(!a.busy.contains("later:q") && !a.busy.contains("schedule:new"));
             assert!(a.later_took.is_empty() && a.schedules_took.is_empty() && a.created_schedule.is_none());
             assert!(a.stop_off.is_empty() && a.close_stop.is_empty());

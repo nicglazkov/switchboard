@@ -412,6 +412,23 @@ class AutoServer(unittest.TestCase):
         self.assertEqual(r['machine'], 'desk')
         self.assertEqual(r['why'], 'No online computer has CUDA, so this is a fallback.')
 
+    def test_preview_and_launch_with_offline_favorite(self):
+        app = self.make()
+        self.f.ask_ok = False
+        self.f.down.add('tower')
+        app.fleet.poll()
+        prompt = 'pytorch training'
+        preview = app.post('/api/route', {'prompt': prompt, 'rules': True})
+        self.assertEqual(preview['machine'], 'desk')
+        self.assertIn('No online computer has CUDA', preview['why'])
+        self.assertFalse(self.f.verbs('start'))
+        request = app.post('/api/new', {'machine': 'auto', 'prompt': prompt, 'folder': ''})
+        done = self.wait(request['job'])
+        self.assertEqual((done['state'], done['machine']), ('done', preview['machine']))
+        self.assertIn('CUDA', done['picked'])
+        (where, start), = self.f.verbs('start')
+        self.assertEqual((where, start['prompt']), ('desk', prompt))
+
     def test_new_session_on_auto(self):
         app = self.make()
         r = app.post('/api/new', {'machine': 'auto', 'prompt': 'Fix the switchboard iOS widget', 'folder': ''})
@@ -735,6 +752,30 @@ class AutoAllAgents(unittest.TestCase):
         )
         return app
 
+    def test_auto_start_without_optional_fields_before_and_after_disconnect(self):
+        app = self._ready_fleet()
+        app.fleet.state['tower']['online'] = False
+        for agent in ('claude', 'codex', 'antigravity', 'opencode', 'copilot'):
+            with self.subTest(agent=agent):
+                body = {'machine': 'auto'}
+                if agent != 'claude':
+                    body['agent'] = agent
+                app.fleet.state['desk']['online'] = True
+                machine, plan = app.build_new_plan(body.copy())
+                self.assertEqual(machine, 'auto')
+                self.assertEqual(plan['req'].get('agent', 'claude'), agent)
+                self.assertEqual((plan['req']['folder'], plan['req']['prompt']), ('', ''))
+                app.fleet.state['desk']['online'] = False
+                with self.assertRaises(server.HttpError) as caught:
+                    app.post('/api/new', body)
+                error = caught.exception
+                self.assertEqual(error.code, 400)
+                self.assertTrue(str(error))
+                self.assertFalse(error.maybe_delivered)
+                expected = {'desk'} if agent in ('antigravity', 'opencode') else {'desk', 'tower'}
+                self.assertCountEqual(error.extra['offline'], expected)
+        self.assertFalse(self.f.verbs('start'))
+
     def test_route_for_every_agent_checks_installed_and_signed_in(self):
         app = self._ready_fleet()
         # Antigravity: only Desk is signed in (Tower is signed_out)
@@ -763,6 +804,34 @@ class AutoAllAgents(unittest.TestCase):
         r = app.post('/api/route', {'prompt': 'Summarize notes', 'agent': 'claude', 'rules': True})
         self.assertEqual(r['machine'], 'desk')
         self.assertIn('Most room right now', r['why'])
+
+    def test_auto_account_id_shared_across_agents_keeps_the_requested_agent(self):
+        app = self._ready_fleet()
+        app.fleet.state['desk']['accounts'].append(dict(id='work', name='Work', agent='claude', signed_in=True))
+        app.fleet.state['tower']['accounts'].append(dict(id='work', name='Work', agent='codex', signed_in=True))
+        body = dict(machine='auto', account='work', prompt='Check the tests')
+        for fields, agent, computer in (({}, 'claude', 'desk'), ({'agent': 'claude'}, 'claude', 'desk'),
+                                        ({'agent': 'codex'}, 'codex', 'tower')):
+            with self.subTest(fields=fields):
+                _, plan = app.build_new_plan(dict(body, **fields))
+                self.assertEqual(plan['req'].get('agent', 'claude'), agent)
+                self.assertEqual(plan['req']['account'], 'work')
+                result = app.post('/api/new', dict(body, **fields))
+                job = AutoServer.wait(self, result['job'])
+                self.assertEqual((job['state'], job['machine']), ('done', computer))
+        # Older clients could identify Codex by its account alone.
+        _, plan = app.build_new_plan(dict(body, account='codex-default'))
+        self.assertEqual(plan['req']['agent'], 'codex')
+
+    def test_an_explicit_claude_start_never_switches_to_codex(self):
+        app = self._ready_fleet()
+        for machine in ('desk', 'auto'):
+            body = dict(machine=machine, account='codex-default', prompt='Check the tests')
+            with self.subTest(machine=machine):
+                with self.assertRaisesRegex(server.HttpError, 'Choose a Claude account'):
+                    app.build_new_plan(dict(body, agent='claude'))
+                _, plan = app.build_new_plan(body)
+                self.assertEqual(plan['req']['agent'], 'codex')
 
     def test_new_session_on_auto_for_codex_and_acp(self):
         app = self._ready_fleet()

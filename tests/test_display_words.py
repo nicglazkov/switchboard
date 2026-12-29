@@ -38,6 +38,33 @@ class DisplayWords(unittest.TestCase):
         self.assertEqual(words.count('won’t cancel the switch'), 2)
         self.assertIn('stop checking', source('ios/UITests/EverythingUITests.swift'))
 
+    def test_android_quick_chat_and_model_switch_match_iphone(self):
+        android = 'android-native/app/src/main/kotlin/dev/switchboard/android/'
+        quick = source(android + 'ui/NewSession.kt')
+        for words, path in [('What should the next chat do?', 'ios/Shared/Core/QuickChat.swift'),
+                            ('More options', 'ios/App/V4/V4QuickChat.swift')]:
+            self.assertIn(words, quick)
+            self.assertIn(words, source(path))
+        for path in ('ios/App/V4/V4ModelSwitch.swift', android + 'chat/PromptModel.kt'):
+            with self.subTest(path=path):
+                words = source(path)
+                self.assertIn('Model and effort', words)
+                self.assertIn('Next message only', words)
+                self.assertIn('Drop question and switch now', words)
+
+    def test_android_board_actions(self):
+        base = 'android-native/app/src/main/kotlin/dev/switchboard/android/'
+        tabs = source(base + 'ui/Inbox.kt')
+        self.assertIn('Open tabs', tabs)
+        self.assertIn('Close tab', tabs)
+        for path in ('chat/ChatPage.kt', 'ui/SessionDetail.kt'):
+            self.assertIn('Star chat', source(base + path))
+            self.assertIn('Remove star', source(base + path))
+        lanes = source('android-native/core/src/main/kotlin/dev/switchboard/core/SubChats.kt')
+        for word in ('Warm', 'Cold', 'Quiet', 'Starred', 'Older', 'Group by computer'):
+            self.assertIn(word, lanes)
+            self.assertIn(word, source('ios/Shared/Core/SubChats.swift'))
+
     def test_message_search_names_its_scope(self):
         self.assertIn('Search chat messages', source('ios/App/Views/SearchView.swift'))
         for path in ('ios/App/Views/SaidSearchView.swift', 'native/crates/sb-desktop/src/said.rs'):

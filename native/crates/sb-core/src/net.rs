@@ -3627,6 +3627,10 @@ mod tests {
             check(200, br#"{"ok":false,"error":"machine is offline"}"#).unwrap_err().to_string(),
             "machine is offline"
         );
+        assert_eq!(
+            check(400, br#"{"ok":false,"error":"Offline: Work.","offline":["work"]}"#),
+            Err(CoreError::Server { status: 400, message: "Offline: Work.".into() })
+        );
         assert!(check(200, br#"{"ok":true}"#).is_ok());
         assert_eq!(enc("a b/c"), "a%20b%2Fc");
     }
