@@ -157,6 +157,41 @@ class CleanupTest(unittest.TestCase):
         self.assertEqual([x['sid'] for x in snap['cleanup']['stopped']], [sid(1)], 'stopped ones stay on the card, with Resume')
         self.assertEqual(snap['cleanup']['count'], 0)
 
+    def test_batch_checks_finish_before_parallel_stops_and_results_keep_order(self):
+        app = self.make()
+        self.m.sessions['desk'] = [bg(1, 'idle', 99), bg(2, 'idle', 99)]
+        app.fleet.poll()
+        items = [dict(machine='desk', sid=sid(i)) for i in (2, 1)]
+        checked = set()
+        checking, stopping = threading.Barrier(2, timeout=5), threading.Barrier(2, timeout=5)
+        original = app._call
+
+        def busy(name, chat):
+            checking.wait()
+            checked.add(chat)
+            return {'live': False}
+
+        def call(name, req, timeout=40):
+            if req['verb'] == 'stop':
+                self.assertEqual(checked, {sid(1), sid(2)})
+                stopping.wait()
+            return original(name, req, timeout)
+
+        app.busy, app._call = busy, call
+        result = app.post('/api/cleanup', {'action': 'stop', 'items': items})
+        self.assertEqual(result['failed'], [])
+        self.assertEqual(result['stopped'], ['desk/' + sid(i) for i in (2, 1)])
+        self.assertCountEqual([c['sid'] for c in self.calls('stop')], [sid(1), sid(2)])
+
+    def test_a_duplicate_chat_in_a_batch_is_stopped_only_once(self):
+        app = self.make()
+        self.m.sessions['desk'] = [bg(1, 'idle', 99)]
+        app.fleet.poll()
+        item = dict(machine='desk', sid=sid(1))
+        result = app.post('/api/cleanup', {'action': 'stop', 'items': [item, item], 'when': 'now'})
+        self.assertEqual(result['stopped'], ['desk/' + sid(1)])
+        self.assertEqual(len(self.calls('stop')), 1)
+
     def test_a_chat_used_since_is_skipped(self):
         app = self.make()
         self.m.sessions['desk'] = [bg(1, 'idle', 99)]

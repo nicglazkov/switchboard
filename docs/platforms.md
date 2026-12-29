@@ -27,6 +27,8 @@ Run `python3 scripts/check-platforms.py` locally before review. Use `--base COMM
 | Review imported pictures | Done | Done | Done | Done | Planned | Code | Import PNG files for a job report. Desktop compares side by side. |
 | Quick chat | Done | Done | Done | Done | Partial | Code | Press Command or Control with Shift and J on desktop. On iPhone use Command with Shift and J. With Auto, desktop and iPhone let you select files before choosing the destination computer. Android supports a quick message, uploads and More options. Auto file selection differs by client. |
 | Board by state | Done | Done | Done | Partial | Done | Code | Phones group chats in a list. Android also filters by state or star and groups by computer. |
+| Provider icons | Done | Done | Done | Done | Done | Code | Built-in letters and shapes are available without a downloaded icon set. |
+| Branch, changes and pull requests | Done | Done | Done | Done | Done | Code | Open a chat in a Git repository. Pull request details depend on the computer’s GitHub access. |
 | Chat states | Done | Done | Done | Done | Partial | Code | Android shows fewer agent details. |
 | Chats sent by agents | Done | Done | Done | Done | Done | Code | Expand a group to see its chats. |
 | Move to my chats | Done | Done | Done | Done | Planned | Code | Sent tasks only. The server must support takeover. |
@@ -57,8 +59,8 @@ Run `python3 scripts/check-platforms.py` locally before review. Use `--base COMM
 | Compact a thread | Done | Done | Done | Done | Planned | Code | Requires a supported agent. |
 | Account management | Done | Done | Done | Partial | Partial | Code | Phone sign-in options are limited. |
 | Choose an account | Done | Done | Done | Done | Partial | Code | Choose from accounts on the selected computer. Android lets you choose a Codex or Claude Code account for a new chat on a specific computer. |
-| Usage | Done | Done | Done | Done | Partial | Code | On either phone, open Usage to add an account or sign in. Verified Google accounts share one row across computers. Android shows usage and reset times when reported. |
-| Daily budget | Done | Done | Done | Done | Partial | Code | The server enforces the configured limit. |
+| Usage | Done | Done | Done | Done | Partial | Code | On either phone, open Usage to add an account or sign in. Verified Google accounts share one row across computers. Android shows usage and reset times when reported. Tap a signed-out row for Accounts. OpenCode and GitHub Copilot do not report limits. |
+| Daily budget | Done | Done | Done | Done | Partial | Code | The server enforces the configured limit. On Android, enabling a hard limit with both fields blank offers a daily cap of 20% of the weekly allowance. Prepaid credit has no plan budget. Android lacks iPhone’s saved pending changes. |
 | Cold chat warning | Done | Done | Done | Done | Done | Code | Review held messages before sending. |
 | Library | Done | Done | Done | Done | Partial | Code | Manage reusable tools and versions. Android lets you choose tools for a new Claude chat or save a change in chat details for the next launch. |
 | Library secrets | Done | Partial | Partial | Done | Partial | Code | Windows and Linux may show a command to run. |
@@ -81,7 +83,7 @@ Run `python3 scripts/check-platforms.py` locally before review. Use `--base COMM
 | Connect away from home | Done | Done | Done | Done | Done | Code | Pair devices first. |
 | Change home computer | Partial | Partial | Partial | Planned | Planned | Code | Moving and restoring a home require the command line. |
 | [Choose which computer stays home](features/move-or-replace-home.md) | Done | Done | Done | Done | Done | Code | If two computers claim the same home, connect to the one to keep and confirm the choice in Settings. |
-| Server settings and updates | Done | Done | Done | Done | Partial | Code | On iPhone, check disk space, copy server details, read logs, restart the server or update the server and model notes. |
+| Server settings and updates | Done | Done | Done | Done | Partial | Code | Android shows waiting helper and server updates on Chats and can put them off. On iPhone, check disk space, copy server details, read logs, restart the server or update the server and model notes. |
 | Appearance and text size | Done | Done | Done | Done | Partial | Code | Android has fewer themes. |
 | Chrome integration | Done | Done | Done | Done | Partial | Code | iPhone shows Chrome status across computers, sets the default Chrome computer and picks per chat. Android New chat can choose a Chrome computer. |
 | Computer use settings | Done | Done | Done | Partial | Planned | Code | On iPhone, choose a supported computer for Claude Code in New chat or open Options in a compatible chat. |
@@ -92,7 +94,7 @@ Run `python3 scripts/check-platforms.py` locally before review. Use `--base COMM
 | Codex details | Done | Done | Done | Done | Partial | Code | Desktop and iPhone can change approvals on restart for managed chats. Answer pending Codex questions in Terminal. |
 | Silk Compute accounts | Done | Done | Done | Done | Partial | Code | Account setup requires a supported client. |
 | Voice and dictation | Done | Done | Done | Done | Partial | Code | Desktop and iPhone have Talk on the board and in chats. Local speech supports slower replay. Desktop offers F6, F7 or F8. On Windows and Linux, speaking over a reply depends on the headset, echo cancellation and recognizer. You may need to repeat your words. Optional Board helper uses Claude Haiku on desktop and iPhone. Android Voice is new and has never been tried on a phone. It uses on-device English recognition on Android 12 or later and an installed offline voice. Calls end when you leave the app. Check countdown cancellation, speech over replies and long pauses on two phones. |
-| App links | Planned | Planned | Planned | Done | Partial | Code | Phone link handling varies by destination. |
+| App links | Partial | Partial | Partial | Done | Partial | Code | Desktop opens session and Needs you links. Test both cold launch and an open app after installation. Phone link handling varies by destination. |
 | Accessibility | Partial | Partial | Partial | Partial | Partial | Code | Full screen reader coverage still needs device checks. |
 | Keyboard shortcuts | Done | Partial | Partial | Partial | Partial | Code | On iPhone use Command with Shift and a bracket to step through Chats and open tabs. Terminal modifiers differ. |
 | Command palette and menus | Done | Done | Done | Partial | Partial | Code | The iPhone Actions list opens from Search or a chat. It includes Jobs, Waiting tasks, Activity, Schedules, Connections and Provider setup when available. Android offers contextual menus. |

@@ -184,6 +184,32 @@ class Alerts(GatewayCase):
                 call()
         self.assertEqual(FakeGateway.seen, [])
 
+    def test_one_home_routes_alerts_and_clears_to_both_phone_types(self):
+        import fleet
+        app = server.App(fleet.Fleet({}, None), state_dir=Path(tempfile.mkdtemp()),
+                         web_dir=Path(__file__).resolve().parents[1] / 'server' / 'web', pusher=lambda *a: None)
+        self.g.recipient = app.push_key
+        push = server.Pushers(self.g)
+        push.attach(app)
+        android = 'android:' + 'x' * 64
+        key = apns._b64(pushcrypto.x25519_public(PHONE))
+        for platform in (None, 'unknown'):
+            with self.assertRaises(server.HttpError):
+                app.post('/api/devices', {'token': android, 'platform': platform}, None)
+        app.post('/api/devices', {'token': TOKEN, 'can': ['clear']}, None)
+        result = app.post('/api/devices', {'token': android, 'platform': 'fcm', 'seal': key, 'can': ['clear']}, None)
+        self.assertTrue(result['push'])
+        self.assertEqual(app.devices()[android]['platform'], 'fcm')
+        push.alert('Question', 'Continue?', '/s/desk/S1', group='chat3-' + 'a' * 32)
+        push.clear('chat3-' + 'a' * 32, NOW)
+        sent = [row['body'] for row in FakeGateway.seen]
+        self.assertCountEqual([(r['token'], r['platform'], r['kind']) for r in sent],
+                              [(t, p, k) for t, p in [(TOKEN, 'apns'), (android, 'fcm')] for k in ('alert', 'clear')])
+        alert = next(r for r in sent if r['token'] == android and r['kind'] == 'alert')
+        self.assertNotIn('env', alert)
+        opened = pushcrypto.open_push(PHONE, self.g.public, unb64(alert['ciphertext']))
+        self.assertEqual(opened['body'], 'Continue?')
+
     def test_android_tokens(self):
         g = apns.Gateway(self.url, SEED, platform='fcm')
         tok = 'fGx-' + 'A1b2_C3:d4' * 14
@@ -352,6 +378,11 @@ class PhoneKey(unittest.TestCase):
         import fleet
         self.app = server.App(fleet.Fleet({}, None), state_dir=Path(tempfile.mkdtemp()),
                               web_dir=Path(__file__).resolve().parents[1] / 'server' / 'web', pusher=lambda *a: None)
+
+    def test_apple_only_setup_does_not_offer_android_push(self):
+        self.app.push_ready = True
+        registration = dict(token='android:' + 'x' * 64, platform='fcm')
+        self.assertFalse(self.app.post('/api/devices', registration, None)['push'])
 
     def test_the_key_is_kept_with_the_token(self):
         key = apns._b64(pushcrypto.x25519_public(PHONE))

@@ -333,6 +333,9 @@ class AgyServerTest(unittest.TestCase):
         jobs += [app.post('/api/message', {'machine': 'desk', 'sid': SID, 'text': t})['job'] for t in ('one', 'two')]
         for blocked in behind.values():
             self.assertTrue(blocked.wait(10))
+        for jid in jobs[1:]:
+            self.assertEqual(app.jobs[jid]['step'], 'waiting')
+            self.assertIn('model change', app.jobs[jid]['note'])
         gate.set()
         self.assertEqual(([self.wait(app, j)['state'] for j in jobs], order), (['done'] * 3, ['resume', 'one', 'two']))
 

@@ -1955,6 +1955,7 @@ pub fn normalize(raw: &ApiSessions, fetched_at: f64) -> Snapshot {
     // Server timestamps (cold_at, as_of, active) onto this computer's clock: local = server + (received - server now).
     // Whole seconds, so network delay jitter does not make every poll a new board.
     let offset = raw.now.filter(|n| *n > 0.0).map(|n| (fetched_at - n).round()).unwrap_or(0.0);
+    let private_todo = raw.features.iter().any(|f| f == "private_todo");
     let machines = raw
         .machines
         .iter()
@@ -1962,8 +1963,37 @@ pub fn normalize(raw: &ApiSessions, fetched_at: f64) -> Snapshot {
             let label = m.label.clone().filter(|l| !l.is_empty()).unwrap_or_else(|| m.name.clone());
             let root = m.root.clone().unwrap_or_default();
             let rl = root_label(&root);
-            let mut sessions: Vec<Session> =
-                m.sessions.iter().map(|s| session_at(s, m, &label, &rl, fetched_at, offset)).collect();
+            let mut sessions: Vec<Session> = m
+                .sessions
+                .iter()
+                .map(|s| {
+                    // An older home could turn a reminder into a waiting chat, or tag a real question
+                    // with its id. Ignore only the synthetic wait and keep genuine questions usable.
+                    let mut clean;
+                    let s = if s.ask.as_ref().is_some_and(|a| a.todo.is_some()) {
+                        clean = s.clone();
+                        if s.ask.as_ref().and_then(|a| a.source.as_deref()) == Some("todo") {
+                            clean.ask = None;
+                            if clean.needs.as_deref() == s.ask.as_ref().and_then(|a| a.summary.as_deref()) {
+                                clean.needs = None;
+                            }
+                            if clean.needs.is_none() && s.status.as_deref() != Some("waiting") && s.asks.is_empty() && s.held != Some(true) {
+                                clean.activity = Some("quiet".into());
+                            }
+                        } else if let Some(ask) = &mut clean.ask {
+                            ask.todo = None;
+                        }
+                        &clean
+                    } else {
+                        s
+                    };
+                    let mut row = session_at(s, m, &label, &rl, fetched_at, offset);
+                    if !private_todo {
+                        row.todo = None;
+                    }
+                    row
+                })
+                .collect();
             if raw.origins != Some(true) {
                 // An older server does not say who sent a chat. A name that still ends "(for <a machine>)" is a
                 // sent task; any other "(for ...)" is the person's own wording.
@@ -2863,6 +2893,25 @@ mod tests {
         assert!(!snap.session("studio:m1").unwrap().is_sent());
         // A server that keeps origins has the last word: a chat the person took over keeps its old name, not its mark.
         assert!(!fleet(&rows, true).session("studio:t1").unwrap().is_sent());
+    }
+
+    #[test]
+    fn an_old_checklist_cannot_make_a_chat_wait_or_hide_a_real_question() {
+        let mut raw: ApiSessions = serde_json::from_value(serde_json::json!({
+            "features": ["todo"], "machines": [{"name": "studio", "sessions": [
+                {"sid": "a", "activity": "needs", "status": "idle", "needs": "Old task",
+                 "ask": {"source": "todo", "todo": "1", "summary": "Old task"}, "todo": {"open": 1}},
+                {"sid": "b", "activity": "needs", "status": "waiting",
+                 "ask": {"kind": "open", "summary": "Choose", "todo": "2"}}
+            ]}]
+        })).unwrap();
+        let snap = normalize(&raw, NOW);
+        let a = snap.session("studio:a").unwrap();
+        assert!(a.todo.is_none() && a.ask.is_none() && a.needs.is_none() && !a.waiting);
+        let b = snap.session("studio:b").unwrap();
+        assert!(b.waiting && b.ask.as_ref().unwrap().todo.is_none());
+        raw.features.push("private_todo".into());
+        assert_eq!(normalize(&raw, NOW).session("studio:a").unwrap().todo.as_ref().unwrap().open, 1);
     }
 
     #[test]

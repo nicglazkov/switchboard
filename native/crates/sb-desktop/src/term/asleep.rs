@@ -1382,7 +1382,7 @@ mod tests {
         cx: &mut VisualTestContext,
     ) -> Entity<crate::foryou::ForYou> {
         cx.update(|_, cx| crate::view::bind_keys(cx));
-        let raw = json!({"machines": [{"name": "studio", "label": "Studio", "online": true, "sessions": [
+        let raw = json!({"features": ["private_todo"], "machines": [{"name": "studio", "label": "Studio", "online": true, "sessions": [
             {"sid": "a", "title": "One", "agent": "claude", "kind": "background", "status": "stopped",
              "active": 1791782300, "todo": {"open": 1, "rev": 1}, "asks": asks}]}]});
         let (app, list) = tab.read_with(cx, |t, cx| (t.app.clone(), t.for_you(cx)));

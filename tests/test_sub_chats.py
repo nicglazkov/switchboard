@@ -2660,6 +2660,9 @@ class HelperTest(unittest.TestCase):
         path, body = self.sent[-1]
         self.assertEqual((path, body['from']['sid'], body['agent'], body['account']), ('/api/subchats', FROM, 'codex', 'work'))
         self.assertNotIn('trust', body)
+        self.assertFalse(tool('run_on', {'task': 'check'})[1])
+        auto = self.sent[-1][1]
+        self.assertEqual((auto['machine'], auto['agent'], auto['account']), ('auto', 'codex', 'work'))
         self.assertEqual(tool('usage', {'account': 'other'}), ('Half left', False))
         self.assertEqual(self.sent[-1][0], '/api/budget?account=work')
         self.assertFalse(tool('library', {})[0]['tools'][0]['in_this_chat'])

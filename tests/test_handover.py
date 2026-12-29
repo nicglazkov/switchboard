@@ -1395,7 +1395,7 @@ class RecordTest(Old, ChatBase):
             return r
         with mock.patch.object(self.sb, '_handover_write', quoted):
             sid = self.over(f'  go on\n\n{cue}is what I typed \n')
-        self.assertIn(f'note: Not sent: go on\n\n{cue}is what I typed', self.unsent(sid))
+        self.assertIn(f'note: Not sent:   go on\n\n{cue}is what I typed', self.unsent(sid))
 
     def test_a_switch_without_a_message_that_is_not_sent(self):
         (self.fake / 'mode-stuck').touch()

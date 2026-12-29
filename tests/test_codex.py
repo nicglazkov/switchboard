@@ -942,6 +942,26 @@ class ChatsTest(CodexBase):
         resumed = sb.codex_run_get(launched[-1])
         self.assertEqual((resumed['resume'], resumed['cwd'], resumed['account']), (SID_X, rec['cwd'], 'personal'))
 
+    def test_codex_terminal_started_but_died_before_message_receipt(self):
+        sb = self.sb
+        def launch(run, cmd):
+            sb.codex_run_update(run, dict(win_ready=True, up=True, codex_pid=22, ended=NOW + 1, rc=1))
+        with mock.patch.object(sb, '_codex_launch_check'), mock.patch.object(sb, 'IS_WIN', True), \
+                mock.patch.object(sb, 'acp_spawn', side_effect=launch):
+            ticket = sb.codex_launch(dict(resume=SID_X, account='personal', cwd=str(self.tmp), prompt='Next'), NOW)
+        req = dict(id=ticket['job'])
+        run = sb.codex_runs()[0]['run']
+        for pending in (False, True):
+            if pending:
+                sb._jput(sb.paths_q()['queue'] / (ticket['job'] + '.result.json'),
+                         dict(state='running', pending_codex=run, started=NOW))
+            sb.codex_run_update(run, {'prompt_at': None})
+            result = sb.rpc_jobs('job', req, NOW + 2, lambda: [])
+            self.assertEqual(result['state'], 'error')
+            self.assertTrue(result['unclear'])
+            sb.codex_run_update(run, {'prompt_at': NOW})
+            self.assertEqual(sb.rpc_jobs('job', req, NOW + 2, lambda: [])['state'], 'done')
+
     def test_windows_unknown_does_not_stop_or_resume(self):
         sb = self.sb
         sb.IS_WIN = True
@@ -2288,6 +2308,17 @@ class ChatsTest(CodexBase):
             f.write(json.dumps({'id': first[1]['sid'], 'thread_name': 'Second'}) + '\n')
         rows, chats, names = reads()
         self.assertEqual((chats, names, next(x for x in rows if x['sid'] == first[1]['sid'])['title']), (0, 1, 'Second'))
+
+    def test_codex_resume_keeps_indentation_and_outer_blank_lines(self):
+        text = '\n    def run():\n        pass\n\n'
+        rec = dict(sid=SID_X, account='personal', cwd=str(self.tmp))
+        req = dict(sid=SID_X, relaunch=True, prompt=text, queue_if_busy=True)
+        with mock.patch.object(self.sb, 'codex_running', return_value=False), \
+                mock.patch.object(self.sb, 'any_account', return_value={'id': 'personal'}), \
+                mock.patch.object(self.sb, 'codex_ext_open', return_value=False), \
+                mock.patch.object(self.sb, 'codex_launch') as launch:
+            self.sb.rpc_codex('resume', req, NOW, rec, alive=set())
+            self.assertEqual(self.sb.codex_argv(launch.call_args.args[0], 'codex')[-1], text)
 
     def test_a_new_turn_during_delivery_never_gets_stopped(self):
         req = dict(sid=SID_X, relaunch=True, prompt='Next', queue_if_busy=True)

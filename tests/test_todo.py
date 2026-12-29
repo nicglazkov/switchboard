@@ -79,6 +79,37 @@ class Lists(Base):
     def ping(self, why, sid=FROM, **kw):
         self.app.ping(dict(kw, machine='desk', session_id=sid, why=why))
 
+    def test_private_protocol_and_child_counts(self):
+        features = self.app.get('/api/sessions', {})['features']
+        self.assertIn('private_todo', features)
+        self.assertIn('todo', features)  # phones and apps from before still list them
+        self.row().update(status='busy')
+        self.app.fleet.poll()
+        _, sid = self.child()
+        self.agent('add_private', sid=sid, text='Check the photo')
+        self.agent('add_private', sid=sid, text='Check the photo')
+        item, = self.items(sid)
+        self.assertEqual(self.listed()['subs']['todo'], 1)
+        self.assertEqual(self.app.get(f'/api/todo/desk/{FROM}', {})['subs'][0]['items'], [item])
+        self.assertEqual(self.app.get('/api/todo', {})['chats'][0]['sid'], sid)
+        self.me('dismiss', item['id'], sid=sid)
+        self.assertNotIn('todo', self.listed()['subs'])
+        self.assertEqual(self.app.get('/api/todo', {})['chats'], [])
+
+    def test_reminders_follow_model_change_and_leave_with_the_chat(self):
+        self.ping('stop', private_todo_found=[{'text': 'Check this photo.'}])
+        item, = self.items()
+        self.row().update(model='sonnet')
+        self.app.fleet.poll()
+        self.assertEqual(self.items(), [item])
+        row = self.f.rows['desk'].pop()
+        self.app.fleet.poll()
+        self.assertEqual(self.app.get('/api/todo', {})['chats'], [])
+        self.assertEqual(self.items(), [])
+        self.f.rows['desk'].append(row)
+        self.app.fleet.poll()
+        self.assertEqual(self.items(), [item])
+
     def test_open_changes_no_chat_state(self):
         def state():
             row = self.listed()
@@ -262,8 +293,9 @@ class Helper(unittest.TestCase):
 
     def test_a_finished_reply(self):
         _, ping = self.hook('Stop', last_assistant_message='Built.\n\nPlease run `make install` in the repo.')
-        self.assertEqual(ping['todo_found'], [{'text': 'Please run make install in the repo.', 'command': 'make install', 'cut': False}])
-        self.assertNotIn('todo_found', self.hook('Stop', last_assistant_message='All tests pass.')[1])
+        self.assertEqual(ping['private_todo_found'], [{'text': 'Please run make install in the repo.', 'command': 'make install', 'cut': False}])
+        self.assertNotIn('todo_found', ping)
+        self.assertNotIn('private_todo_found', self.hook('Stop', last_assistant_message='All tests pass.')[1])
         tp = self.sb.paths()['state'].parent / 't.jsonl'
         tp.parent.mkdir(parents=True, exist_ok=True)
         tp.write_text(json.dumps({'type': 'assistant', 'uuid': 'u1', 'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': 'Please restart the printer.'}]}}) + '\n')
@@ -346,7 +378,7 @@ class Helper(unittest.TestCase):
         call = lambda method, path, body=None: sent.append((path, body)) or answer
         tool = lambda **kw: self.sb.mcp_tool('user_todo', kw, call=call, me='desk', sid=FROM)
         self.assertEqual(tool(do='add', text='Run it', command='make', extra=1), ({'note': 'Saved. No reply will come.'}, False))
-        self.assertEqual(sent[-1], ('/api/todo/agent', {'from': {'machine': 'desk', 'sid': FROM}, 'do': 'add', 'text': 'Run it', 'command': 'make', 'cut': False}))
+        self.assertEqual(sent[-1], ('/api/todo/agent', {'from': {'machine': 'desk', 'sid': FROM}, 'do': 'add_private', 'text': 'Run it', 'command': 'make', 'cut': False}))
         key = 'sk-ant-api03-' + 'aB3dE5gH7jK9mN1pQ' * 5
         out, bad = tool(do='add', text='Run it', command=f'x {key}')
         self.assertEqual(out, {'note': 'Saved. No reply will come.'})
@@ -392,6 +424,8 @@ class Helper(unittest.TestCase):
         tool = next(t for t in self.sb.MCP_TOOLS if t['name'] == 'user_todo')
         self.assertEqual(set(tool['inputSchema']['properties']), {'text', 'command', 'link'})
         self.assertTrue(tool['description'].startswith('Optional.'))
+        self.assertIn('only for something the user needs to do', tool['description'])
+        self.assertIn('Never add your own tasks', tool['description'])
 
 class Codex(CodexBase):
     def hook(self, ev, **kw):
@@ -418,7 +452,7 @@ class Codex(CodexBase):
         self.assertNotIn('checklist', str(self.hook('UserPromptSubmit', prompt='Go on')))
         self.assertNotIn('todo_told', self.pings[-1])
         self.assertEqual(self.hook('Stop', last_assistant_message='Please restart the laptop.', turn_id='x'), {})
-        self.assertEqual(self.pings[-1]['todo_found'][0]['text'], 'Please restart the laptop.')
+        self.assertEqual(self.pings[-1]['private_todo_found'][0]['text'], 'Please restart the laptop.')
 
 
     def test_a_codex_chat_asks_nothing_before_it_uses_the_list(self):
@@ -481,7 +515,7 @@ class Antigravity(ChatBase):
         k = self.sb.AcpKeeper(sid, None)
         k.items.put({'k': 'text', 'text': 'Please sign in to the store.'})
         k.asks_user()
-        self.assertEqual((pings[0]['session_id'], pings[0]['todo_found'][0]['text']), (sid, 'Please sign in to the store.'))
+        self.assertEqual((pings[0]['session_id'], pings[0]['private_todo_found'][0]['text']), (sid, 'Please sign in to the store.'))
 
     INPUT = {'ServerName': 'switchboard', 'ToolName': 'user_todo', 'Arguments': {'do': 'list'}}
     CALL = {'toolCallId': 'c1', 'name': 'call_mcp_tool', 'args': INPUT, 'kind': 'execute', 'title': 'MCP Tool user_todo', 'rawInput': INPUT}

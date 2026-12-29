@@ -238,6 +238,67 @@ class Evidence(ChangesBase):
         self.assertEqual(self.op('start', ticket=ticket)['review'], review)
         self.launch.assert_not_called()
 
+    def test_damaged_pictures_can_be_removed_without_hiding_a_review(self):
+        root = self.sb.SB_HOME / 'chat-evidence' / SID
+        root.mkdir(parents=True, exist_ok=True)
+        path = root / 'pictures.json'
+        ticket = 'cd' * 16
+        review = dict(ticket=ticket, at=1, state='clean', reviewer='Claude Code', prompt='Review', answer='CLEAN')
+        self.sb.cfg_write(root / (ticket + '.json'), review)
+        path.write_bytes(b'{"before":')
+        status = self.op('status')
+        self.assertEqual(status['reviews'], [review])
+        self.assertIn("Couldn't read", status['pictureError'])
+        read = Path.read_bytes
+        def denied_read(file):
+            if file == path:
+                raise PermissionError()
+            return read(file)
+        with mock.patch.object(Path, 'read_bytes', denied_read):
+            denied = self.op('status')
+            self.assertIn("Couldn't read", denied['pictureError'])
+            self.assertNotIn('version', denied)
+            self.op('delete', version=status['version'], ok=False)
+        (self.top / 'preview.png').write_bytes(control(3, True))
+        self.op('before', source='preview.png', description='Button', ok=False)
+        self.op('delete', ok=False)
+        path.write_bytes(b'[]')
+        self.op('delete', version=status['version'], ok=False)
+        self.assertEqual(path.read_bytes(), b'[]')
+        self.op('delete', version=self.op('status')['version'])
+        self.assertFalse(path.exists())
+        self.assertEqual(self.op('status')['reviews'], [review])
+        self.launch.assert_not_called()
+
+    def test_old_pair_removal_clears_drafts_without_project_or_baseline(self):
+        root = self.sb.SB_HOME / 'chat-evidence' / SID
+        root.mkdir(parents=True, exist_ok=True)
+        path = root / 'pictures.json'
+        draft = root / ('ab' * 16 + '.pngdraft')
+        self.sb.cfg_write(path, dict(after=dict(png=base64.b64encode(control(3, True)).decode())))
+        self.sb.cfg_write(draft, dict(at=time.time()))
+        status = self.op('status')
+        self.assertIn('Before is missing', status['pictureError'])
+        self.assertIn('after', status)
+        self.op('delete', version='')
+        self.assertFalse(path.exists())
+        self.assertFalse(draft.exists())
+        self.launch.assert_not_called()
+
+    def test_replacing_a_damaged_after_clears_the_warning(self):
+        source = self.top / 'preview.png'
+        source.write_bytes(control(3, False))
+        args = dict(source=source.name, description='Button')
+        pair = self.op('save', ticket=self.op('before', **args)['ticket'])
+        path = self.sb.SB_HOME / 'chat-evidence' / SID / 'pictures.json'
+        self.sb.cfg_write(path, dict(before=pair['before'], after=False, version=pair['version']))
+        self.assertIn('pictureError', self.op('status'))
+        source.write_bytes(control(3, True))
+        saved = self.op('save', ticket=self.op('after', **args)['ticket'], version=pair['version'])
+        self.assertNotIn('pictureError', saved)
+        self.assertEqual(saved['before'], pair['before'])
+        self.assertEqual(saved['after'], self.op('status')['after'])
+
     def test_bad_draft_cannot_replace_a_saved_picture(self):
         source = self.top / 'preview.png'
         source.write_bytes(control(3, False))
@@ -379,8 +440,8 @@ class Evidence(ChangesBase):
     def test_pair_discard_wrong_chat_reconnect_and_delete(self):
         source = self.top / 'preview.png'
         args = dict(source=source.name, description='Button in dark mode')
-        self.op('after', ok=False, **args)
-        self.op('before', ok=False, **args)
+        self.assertIn('No Before picture', self.op('after', ok=False, **args)['error'])
+        self.assertIn('Preview missing', self.op('before', ok=False, **args)['error'])
         self.op('before', source='../preview.png', ok=False)
         source.write_bytes(control(3, False))
         ticket = self.op('before', **args)['ticket']
@@ -407,7 +468,8 @@ class Evidence(ChangesBase):
         (self.top / 'preview.png').write_bytes(control(2, True))
         for exc in (PermissionError(), OSError(28, 'Full')):
             with mock.patch.object(self.sb, 'cfg_write', side_effect=exc):
-                self.op('before', source='preview.png', description='Light', ok=False)
+                failed = self.op('before', source='preview.png', description='Light', ok=False)
+                self.assertIn('free space and folder access', failed['error'])
         self.assertNotIn('before', self.op('status'))
 
     def test_server_blocks_non_app_and_strips_untrusted_fields(self):

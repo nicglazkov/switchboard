@@ -458,7 +458,8 @@ impl ChatPage {
         let (machine, sid, id) = (self.machine.clone(), self.sid.clone(), id.to_string());
         cx.spawn(async move |this, cx| {
             let (client, mid) = (core.clone(), id.clone());
-            let Ok(job) = cx.background_executor().spawn(async move { client.lookup_message(&machine, &sid, &mid) }).await
+            let Ok(job) =
+                cx.background_executor().spawn(async move { client.lookup_message(&machine, &sid, &mid) }).await
             else {
                 return;
             };
@@ -467,7 +468,8 @@ impl ChatPage {
                 return;
             }
             let _ = this.update(cx, |p, cx| {
-                if p.here(cx) && !app.read(cx).delivering.contains(&id)
+                if p.here(cx)
+                    && !app.read(cx).delivering.contains(&id)
                     && p.page.out().iter().any(|s| s.id == id && s.state == SendState::Unsure)
                 {
                     p.was_sent(&id, how, cx);

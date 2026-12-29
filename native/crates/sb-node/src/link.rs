@@ -350,7 +350,7 @@ async fn link_for(
     let ws = match tokio::time::timeout(Duration::from_secs(15), connect).await {
         Err(_) => return Err(Err("timed out".into())),
         Ok(Err(tungstenite::Error::Http(r))) if r.status() == 401 => {
-            let why = "The hub doesn't know this machine's token any more.".to_string();
+            let why = "The hub doesn't know this computer's token any more.".to_string();
             return Err(Ok(Stop::Unpaired { why, linked: false }));
         }
         Ok(Err(tungstenite::Error::Http(r))) => return Err(Err(format!("the hub answered {}", r.status()))),
@@ -466,7 +466,7 @@ async fn link_for(
                     Some(Ok(Message::Close(f))) => {
                         let (code, why) = f.map(|f| (u16::from(f.code), f.reason.to_string())).unwrap_or((1005, String::new()));
                         if code == CLOSE_UNPAIRED {
-                            let why = if why.is_empty() { "The hub unlinked this machine.".into() } else { why };
+                            let why = if why.is_empty() { "The hub unlinked this computer.".into() } else { why };
                             break Err(Ok(Stop::Unpaired { why, linked: true }));
                         }
                         if code == CLOSE_REPLACED {

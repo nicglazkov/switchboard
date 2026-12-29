@@ -25,6 +25,29 @@ class AgentRecovery(unittest.TestCase):
         with self.assertRaises(self.sb.AcpGone):
             c._wait_for(n, 'session/prompt', 0)
 
+    def test_a_full_pipe_ends_a_stuck_prompt_but_a_long_reply_can_continue(self):
+        for flush in (False, True):
+            c = self.sb.AcpClient(['fake'], self.path)
+            c.p = mock.Mock()
+            c.p.poll.return_value = None
+            n = c._ask_for('session/prompt', {})
+            if flush:
+                c.out.put(None)
+                c._write()
+            with mock.patch.object(self.sb, '_acp_end_own') as end, \
+                    mock.patch.object(self.sb.time, 'monotonic', return_value=float('inf')), \
+                    mock.patch.object(self.sb.time, 'sleep', side_effect=StopIteration):
+                if flush:
+                    with self.assertRaises(StopIteration):
+                        c._watch()
+                    end.assert_not_called()
+                    self.assertIsNone(c.why)
+                else:
+                    c._watch()
+                    end.assert_called_once_with(c.p)
+                    with self.assertRaisesRegex(self.sb.AcpGone, 'Check the chat'):
+                        c._wait_for(n, 'session/prompt', None)
+
     def test_empty_config_update_retires_old_choices(self):
         c = self.sb.AcpClient(['fake'], self.path)
         c._set('s', {'configOptions': [{'id': 'model', 'currentValue': 'old', 'options': [{'value': 'old'}]}]})

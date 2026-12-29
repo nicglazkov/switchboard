@@ -564,6 +564,7 @@ class App:
         self.direct = keys_mod.Direct(self.state_dir / 'direct_seen.json', clock=clock)
         self.clear_pusher = None  # takes an alert off the phones' screens (Pushers.clear)
         self.live_pusher = None  # Live Activity pushes (main wires it to APNs)
+        self.fcm_ready = False
         self.push_ready = False  # main sets it when <config>/apns.json and its key load
         self.push_state = lambda: None  # Pushers.state, once attached: what the apps show about notifications
         self.push_test = None  # Pushers.test
@@ -644,7 +645,7 @@ class App:
         d = self.devices().get(tok)
         return d.get('seal') if isinstance(d, dict) and isinstance(d.get('seal'), str) else None
 
-    def _token_add(self, file, tok, name, keep, seal=None, owner=None, can=()):
+    def _token_add(self, file, tok, name, keep, seal=None, owner=None, can=(), platform=None):
         """A phone's push token joins devices.json or widget_tokens.json; the oldest beyond `keep` go. owner: whose
         it is (phones.claim); a token that comes without one stays with the device it was given by before."""
         with self.devices_lock:
@@ -652,6 +653,8 @@ class App:
             d = {k: v for k, v in d.items() if isinstance(v, dict)}
             was = {k: v for k, v in (d.get(tok) or {}).items() if k in ('device', 'paired')}
             d[tok] = dict({'name': str(name or 'iPhone')[:40], 'added': time.time()}, **(owner or was))
+            if platform:
+                d[tok]['platform'] = platform
             if seal:
                 d[tok]['seal'] = seal
             if can:
@@ -2840,6 +2843,9 @@ class App:
             return 'Waiting for the chat to be awake and idle.'
         return None
 
+    def _idle_send(self, name):
+        return 'idle_send' in ((self.fleet.state.get(name) or {}).get('features') or [])
+
     def _send_during_turn(self, jid, name, sid):
         machine = self.fleet.state.get(name) or {}
         row = next((r for r in machine.get('sessions') or [] if r.get('sid') == sid), {})
@@ -2907,7 +2913,9 @@ class App:
         cmds = self.jobs.get(jid, {}).get('wait_cmds')  # since when commands have been all that runs
         while True:
             asked, ended, was = self.clock(), self._ended.get((name, sid)), self._row_status(name, sid)
-            start = self.jobs.get(jid, {}).get('wait_from') or begun  # a newer request in its place starts it over
+            start = self.jobs.get(jid, {}).get('wait_from')
+            if start is None:
+                start = begun
             if self.jobs.get(jid, {}).get('cancel'):  # first: a called-off job never goes ahead
                 raise HttpError(409, 'Cancelled. Nothing was changed.')
             guarded = (self.jobs.get(jid, {}).get('plan') or {}).get('wait_awake')
@@ -2925,7 +2933,8 @@ class App:
             for previous in (self.jobs.get(jid, {}).get('plan') or {}).get('after_messages', []):
                 if self.jobs.get(previous, {}).get('state', 'done') not in ('done', 'error'):
                     predecessor = previous
-                    hold = 'Sending the previous message.'
+                    hold = {'compact': 'Waiting for the chat summary.', 'relaunch': 'Waiting for the chat to restart.'}.get(
+                        self.jobs.get(previous, {}).get('kind'), 'Sending the previous message.')
                     break
             switch_id = (self.jobs.get(jid, {}).get('plan') or {}).get('after_switch')
             if switch_id and not predecessor:
@@ -2978,8 +2987,11 @@ class App:
                 b = dict({'subagents': [], 'commands': [], 'pending': []}, **b)
                 cmds = None
                 b = dict(b, live=True, lasting=[], replying=True, summary='This chat is asking something. Answer it first.')
-            # A busy report can be newer than the board snapshot.
-            if try_attach and was != 'busy' and b.get('status') == 'busy' and self._send_during_turn(jid, name, sid):
+            # A busy report can be newer than the board snapshot. An idle chat with a command still running gets the
+            # message too: waiting for the command could take forever, and a restart of the chat would end it.
+            if (try_attach and was != 'busy' and b['live'] and not b.get('unknown')
+                    and (b.get('status') == 'busy' or b.get('status') == 'idle' and self._idle_send(name))
+                    and self._send_during_turn(jid, name, sid)):
                 return True
             if not b['live'] or (lasting_ok and self._stays_up(b)):
                 return self._go(jid)
@@ -3014,7 +3026,18 @@ class App:
                 ends = 'If that never ends (a dev server, a watcher), it starts anyway after 30 minutes.'
             else:
                 ends = 'It waits up to 4 hours.'
-            note = 'Sending.' if personal else f"{b['summary']} {ends}".strip()
+            reason = b.get('summary') or ''
+            if personal:
+                if hold:
+                    reason = hold
+                elif blind is not None:
+                    reason = 'Waiting for the computer to reconnect.'
+                elif reason not in ('The chat is starting.', 'This chat is asking something. Answer it first.'):
+                    if job.get('attach_at') and not job['plan'].get('tried_attach'):
+                        reason = 'Waiting for the terminal input to be clear.'
+                    else:
+                        reason = 'Waiting for the current reply.' if only_reply else 'Waiting for work in this chat to finish.'
+            note = f"{reason} {ends}".strip()
             self._set(jid, state='queued', step='waiting', note=note, wait_to=start + limit, wait_cmds=cmds, terminal_hold=terminal_hold)
             self._wait_on(jid, name, sid, asked, ended, was, prior if waiting_approval else predecessor)
 
@@ -3035,7 +3058,8 @@ class App:
                 return
             if j.get('cancel') or j.get('go'):
                 return
-            if j.get('attach_at') and now >= j['attach_at'] and self._row_status(name, sid) == 'busy' and not prior:
+            if j.get('attach_at') and now >= j['attach_at'] and not prior and (
+                    self._row_status(name, sid) == 'busy' or self._row_status(name, sid) == 'idle' and self._idle_send(name)):
                 return
             owned = any(t.get('owned_send') for t in (j.get('plan') or {}).get('said', []))
             current = self._row_status(name, sid) if was == 'busy' or owned else was
@@ -4331,12 +4355,16 @@ class App:
         for jid, j in self.jobs.items():
             if j.get('state') in ('done', 'error'):
                 continue
+            if isinstance(j.get('wait_from'), dict) and 'approval' in j['wait_from']:
+                j['wait_from'] = j['wait_from']['approval']
             if isinstance(j.get('inner'), str) and now - (num(j.get('inner_at')) or num(j.get('created'))) < WATCH_FOR:
                 self._resume.append((self._rewatch, jid))
                 continue
             if (status != durable.RECOVERED and j.get('kind') == 'message' and j.get('out', True) is None and not j.get('cancel')
                     and not j.get('inner') and 0 <= now - num(j.get('created')) < 86400
                     and any(isinstance(x, dict) and x.get('personal') for x in ((j.get('plan') or {}).get('said') or []))):
+                if not j.get('started'):
+                    j['plan'].pop('tried_attach', None)  # Enter was never pressed: it may go into the running turn after all
                 self._resume.append((self._drive, jid))
                 continue
             # _reach saves out before sending. Only a recent, explicitly unsent
@@ -4347,8 +4375,6 @@ class App:
                     and 0 <= now - num(j.get('created')) < ONCE_KEEP):
                 self._resume.append((self._drive, jid))
                 continue
-            if isinstance(j.get('wait_from'), dict) and 'approval' in j['wait_from']:
-                j['wait_from'] = j['wait_from']['approval']
             # wait_from is only there when the server that wrote it also wrote down `started` (_go)
             waited = (j.get('plan') or {}).get('wait_idle') and num(j.get('wait_from')) and not j.get('started') and not j.get('inner')
             if waited and not j.get('cancel') and now <= (num(j.get('wait_to')) or num(j['wait_from']) + CHILD_WAIT):
@@ -4711,6 +4737,7 @@ class App:
                 if p.get('in_turn') and (j.get('state') not in ('done', 'error') or k in changes) \
                         and self._chat_of(j['kind'], j['machine'], p) == chat:
                     before.append(k)
+        waiting = None
         for k in before:
             while True:
                 with self.jobs_lock:
@@ -4719,6 +4746,9 @@ class App:
                     raise HttpError(409, "Couldn't change the model. Your message wasn't sent. Choose a model and try again.")
                 if j.get('state') in ('done', 'error') or (j.get('inner') and k not in changes):
                     break
+                if waiting != k:
+                    self._set(jid, step='waiting', note='Waiting for the model change.' if k in changes else 'Sending the previous message.')
+                    waiting = k
                 self.sleep(min(self.poll_every, QUICK_POLL))
 
     def _reach(self, jid, name, req):
@@ -4852,6 +4882,8 @@ class App:
                 if e.code != 502:
                     return {'state': 'error', 'error': str(e), 'unclear': True}
                 # the machine dropped off for a moment; the launch carries on there, so keep watching
+                if self.jobs.get(jid, {}).get('kind') == 'message':
+                    self._set(jid, step='waiting', note='Waiting for the computer to confirm delivery.')
             if self.clock() > deadline:
                 return {'state': 'error', 'error': f'This is taking too long. Check {self._label(name)} in the list in a minute.',
                         'unclear': True}
@@ -4934,22 +4966,28 @@ class App:
                 req = self.feat.library.ready(name, plan, req, jid)  # tools the machine lacks go there first
                 if plan.get('wait_awake'):
                     req['wait_awake'] = True
-                if (req.get('verb') == 'resume' and plan.get('wait_idle') and not req.get('message')
+                if (req.get('verb') == 'resume' and plan.get('wait_idle')
+                        and (not req.get('message') or 'busy_send' in (self.fleet.state.get(name, {}).get('features') or []))
                         and req.get('prompt') and any(x.get('owned_send') for x in turns)):
                     req['queue_if_busy'] = True
+                raced = False
                 while True:
                     receipt = self._reach(jid, name, req)
                     inner = receipt.get('job')
                     if inner or not req.get('queue_if_busy') or receipt.get('still_busy') is not True:
                         break
-                    # Codex began a turn after the idle check. No stop or paste happened.
-                    if not self._set(jid, out=None):
+                    # Only a proven pre-send race can come back here: a turn began after the idle check.
+                    if not self._set(jid, out=None, step='waiting', note='Waiting for the current reply.'):
                         raise HttpError(507, 'Could not save the message.')
+                    if raced:
+                        self.sleep(self.poll_every)
+                    raced = True
                     self._wait_idle(jid, name, req['sid'])
             if inner is None:  # a verb that is done when it answers (stop)
                 res = {'state': 'done'}
             else:
-                self._set(jid, inner=inner, inner_at=self.clock(), machine=name, state='queued', step='queued')
+                self._set(jid, inner=inner, inner_at=self.clock(), machine=name, state='queued', step='queued',
+                          **({'note': 'Queued on the computer.'} if j['kind'] == 'message' else {}))
                 if spoken:
                     res = self._watch(jid, name, inner, voice=True)
                 else:
@@ -5423,6 +5461,8 @@ class App:
                     low = keep['error'].lower()
                     if not any(w in low for w in ('unchanged', 'still there', 'nothing is lost', 'nothing changed', 'nothing was moved')):
                         keep['error'] = keep['error'].rstrip() + ' The old chat is still there, unchanged and usable.'
+            if j.get('kind') == 'message':
+                j.pop('note', None)  # a waiting explanation is no longer true
             j.update(keep, state=state, step=state, finished=now)  # not the last watch's "queued"
             watched = now - j.get('watched', 0) <= WATCH_GRACE
             j = dict(j)
@@ -6141,12 +6181,19 @@ class App:
             return {'ok': True}
         if path == '/api/devices':
             tok = body.get('token')
-            if not isinstance(tok, str) or not TOKEN_RE.fullmatch(tok):
+            import apns as apns_mod
+            platform = body.get('platform', 'apns')
+            valid = apns_mod.FCM_TOKEN_RE if platform == 'fcm' else TOKEN_RE
+            if platform not in ('apns', 'fcm') or not isinstance(tok, str) or not valid.fullmatch(tok):
                 raise HttpError(400, 'bad device token')
             seal = body.get('seal')  # optional: the phone's key for sealed notifications (32 bytes, base64url)
             seal = seal if isinstance(seal, str) and re.fullmatch(r'[A-Za-z0-9_-]{43}', seal) else None
-            self._token_add('devices.json', tok, body.get('name'), DEVICES_MAX, seal, self.phones.claim(body.get('device'), tok),
+            name = body.get('name') or ('Android' if platform == 'fcm' else 'iPhone')
+            self._token_add('devices.json', tok, name, DEVICES_MAX, seal, self.phones.claim(body.get('device'), tok),
+                            platform=platform,
                             can=['clear'] if isinstance(body.get('can'), list) and 'clear' in body['can'] else ())
+            if platform == 'fcm' and not self.fcm_ready:
+                return {'ok': True, 'push': False, 'note': 'Android notifications need the push gateway.'}
             if not self.push_ready:  # the phone is kept, so pushes start once the server is set up
                 return {'ok': True, 'push': False, 'note': options_mod.push_view(False, self.push_state())['explain']}
             return {'ok': True, 'push': True}
@@ -6659,6 +6706,12 @@ class Pushers:
         self._use(apns)
 
     def _use(self, apns):
+        # Concurrent alerts must never change the Apple sender's platform.
+        self.fcm = None
+        if isinstance(apns, self.m.Gateway):
+            from copy import copy
+            self.fcm = copy(apns)
+            self.fcm.platform = 'fcm'
         self.router = self.m.Router(apns, self.sleep) if apns else None
         self.apns = apns
 
@@ -6669,6 +6722,7 @@ class Pushers:
 
     def _wire(self):
         self.app.push_ready = bool(self.apns)
+        self.app.fcm_ready = self.fcm is not None
         if self.apns:
             self.app.widget_pusher, self.app.live_pusher, self.app.clear_pusher = self.widgets, self.live, self.clear
 
@@ -6704,10 +6758,13 @@ class Pushers:
 
     def _alert_one(self, tok, title, body, url, kind, group, registration):
         """One alert to one phone: (outcome, why not). The token is forgotten when Apple says it is gone."""
+        sender = self.fcm if isinstance(registration, dict) and registration.get('platform') == 'fcm' else self.apns
+        if sender is None:
+            return self.m.FAILED, 'Android notifications need the push gateway.'
         seen = []
 
         def call(sb):
-            seen.append(self.apns.push(tok, title, body, url, thread=kind, collapse=group, sandbox=sb))
+            seen.append(sender.push(tok, title, body, url, thread=kind, collapse=group, sandbox=sb))
             return seen[-1]
         try:
             got = self.router.send(tok, call, lambda line: log(f'apns {kind} {line}'))
@@ -6771,7 +6828,10 @@ class Pushers:
             if not isinstance(d, dict) or 'clear' not in (d.get('can') or []) or tok not in self.app.devices():
                 continue
             try:
-                got = self.router.send(tok, lambda sb: self.apns.push_clear(tok, group, before, sandbox=sb), lambda line: log('clear push ' + line))
+                sender = self.fcm if d.get('platform') == 'fcm' else self.apns
+                if sender is None:
+                    continue
+                got = self.router.send(tok, lambda sb: sender.push_clear(tok, group, before, sandbox=sb), lambda line: log('clear push ' + line))
                 if got == self.m.GONE:
                     self.app.token_gone('devices.json', tok, d)
             except Exception as e:

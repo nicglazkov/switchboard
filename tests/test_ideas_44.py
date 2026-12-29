@@ -399,6 +399,49 @@ class WatchTest(unittest.TestCase):
         self.act('stop')
         self.assertFalse(self.service.watches)
 
+    def test_two_clients_keep_failed_fix_link_and_either_can_stop(self):
+        def phone(action):
+            return self.service.watch_action(dict(self.body, watch_action=action, event=self.token), 'iphone', None)
+
+        def events():
+            return self.service.watch_view(self.local, 'node', self.body['sid'])['watch_events']
+
+        desktop = events()
+        phone('watch')
+        self.batch['events'] += ['comment-9', 'comment-9']
+        self.service._scan_watch(self.url, self.watch)
+        self.assertEqual(len(events()), 2)
+        self.assertEqual(desktop[0]['id'], self.token)
+        phone('fix')
+        self.app.jobs['j'] = dict(state='error')
+        self.batch['events'].reverse()
+        with self.assertRaises(Refused):
+            self.act('fix', event=self.token)
+        for client in (events(), events()):
+            self.assertEqual(len(client), 2)
+            failed, = [event for event in client if event['id'] == self.token]
+            self.assertIn('failed', failed['result'])
+            self.assertEqual(failed['destination'], self.body['sid'])
+            self.assertFalse(failed['preview'])
+        phone('stop')
+        self.assertFalse(self.service.watch_view(self.local, 'node', self.body['sid']).get('watching'))
+        self.act('watch')
+        self.act('stop')
+        with self.assertRaises(Refused):
+            phone('fix')
+        self.app.message.assert_called_once()
+
+    def test_revoked_access_preserves_watch_until_reconnected(self):
+        self.service._ask.return_value = dict(gh='refused')
+        with self.assertRaises(Refused):
+            self.act('fix', event=self.token)
+        self.app.message.assert_not_called()
+        self.service._ask.return_value = dict(pr=self.pr, gh='ok', watch=self.batch)
+        self.service._scan_watch(self.url, self.watch)
+        self.assertEqual(self.watch['active'], [self.token])
+        self.act('fix', event=self.token)
+        self.app.message.assert_called_once()
+
     def test_sleep_changed_revision_and_resolved(self):
         self.service._row.return_value = dict(status='stopped')
         with self.assertRaises(Refused):

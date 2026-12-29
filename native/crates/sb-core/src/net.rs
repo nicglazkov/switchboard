@@ -2088,7 +2088,8 @@ impl Client {
             check(code, &raw)?;
             serde_json::from_slice::<serde_json::Value>(&raw).map_err(|e| CoreError::Bad(e.to_string()))
         });
-        if body["voice"] == true && self.base().as_deref() == Some(base)
+        if body["voice"] == true
+            && self.base().as_deref() == Some(base)
             && matches!(crate::talk::outcome(&response), crate::talk::Outcome::Unsure)
         {
             let key = serde_json::json!({"machine": body["machine"], "sid": body["sid"], "id": body["id"]});
@@ -3650,6 +3651,10 @@ mod tests {
 
     #[test]
     fn errors_read_like_the_web_app() {
+        assert_eq!(
+            check(400, br#"{"ok":false,"error":"Name contains a control"}"#).unwrap_err().to_string(),
+            "Name contains a control"
+        );
         assert_eq!(
             check(400, br#"{"ok":false,"error":"bad session id"}"#),
             Err(CoreError::Server { status: 400, message: "bad session id".into() })

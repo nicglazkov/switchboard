@@ -148,6 +148,15 @@ for line in sys.stdin:
         guide = (root / 'docs/release-by-hand.md').read_text(encoding='utf-8')
         self.assertIn('run `collect`, `check`, `rehearse`, `symbols`, `try` and `updates` again before publishing', guide)
 
+    def test_rollback_clears_alerts_before_the_server_changes(self):
+        guide = Path(__file__).resolve().parents[1] / 'docs/release-by-hand.md'
+        if not guide.is_file():
+            self.skipTest('Private release guide is absent from the export')
+        steps = guide.read_text(encoding='utf-8').split('## Going back', 1)[1]
+        self.assertLess(steps.index('Clear outstanding alerts'), steps.index('3. The home server.'))
+        self.assertIn('check Notification Center for stale notifications', steps)
+        self.assertIn('After going back, refresh again', steps)
+
     def test_by_hand_publication_requires_the_rehearsal_stamp(self):
         steps = Path(__file__).resolve().parents[1] / 'scripts/agents/release'
         if not steps.is_dir():

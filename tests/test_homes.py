@@ -37,6 +37,20 @@ class Homes(unittest.TestCase):
                 patch.object(sb.subprocess, 'check_output', side_effect=OSError):
             self.assertFalse(sb.external_power())
 
+    def test_linux_power_checks_other_supplies_and_falls_back_to_upower(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sb, 'IS_WIN', False), \
+                patch.object(sb.sys, 'platform', 'linux'), patch.object(sb.subprocess, 'check_output') as upower:
+            ac = Path(tmp)
+            (ac / 'type').write_text('Mains')
+            (ac / 'online').write_text('1')
+            with patch.object(Path, 'iterdir', return_value=iter([ac / 'gone', ac])):
+                self.assertTrue(sb.external_power())
+            upower.assert_not_called()
+            with patch.object(Path, 'iterdir', side_effect=FileNotFoundError):
+                for report, powered in [('on-battery: no', True), ('on-battery: yes', False), ('', False)]:
+                    upower.return_value = report
+                    self.assertEqual(sb.external_power(), powered)
+
     def test_inhibitor_that_exits_does_not_report_held(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(sb, 'IS_WIN', False), \
                 patch.object(sb, 'paths', return_value={'state': Path(tmp)}), \

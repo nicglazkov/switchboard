@@ -4427,6 +4427,26 @@ mod preview_tests {
     }
 
     #[gpui::test]
+    fn closing_a_reset_preview_keeps_the_unsent_draft(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        let w = cx.add_window(|window, cx| NewSheet::new(app, None, window, cx));
+        let path = crate::testdir::path("cancel-reset-preview").join("draft.json");
+        w.update(cx, |s, window, cx| {
+            s.draft_path = Some(path.clone());
+            s.account = Some("work".into());
+            s.msg.update(cx, |m, cx| m.set_value("Check the build", window, cx));
+            s.keep_draft(cx);
+            let before = Draft::load(&path, AppState::now()).unwrap();
+            s.timing = "five";
+            s.shown_reset = Some(("five", "work".into(), 1_800_000_060.));
+            s.save_on_close(cx);
+            assert!(!s.sending);
+            assert!(Draft::load(&path, AppState::now()).as_ref() == Some(&before));
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
     fn closing_an_unchanged_sheet_does_not_restore_a_sent_draft(cx: &mut gpui::TestAppContext) {
         let app = cx.update(crate::state::init_for_test);
         let w = cx.add_window(|window, cx| NewSheet::new(app, None, window, cx));

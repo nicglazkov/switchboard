@@ -282,8 +282,8 @@ os.read(0, 1)
     def test_busy_attach_never_answers_a_question_or_retypes_after_enter(self):
         for frames, questions, expected, writes in (
                 (['draft'], [], 'later', 0), ([None], [], 'later', 0),
-                ([''], [True], 'later', 0), (['', 'hello'], [False, True], 'queue', 1),
-                (['', None], [False], 'queue', 1), (['', 'hello', None], [False, False], 'unclear', 2),
+                ([''], [True], 'later', 0), (['', 'hello'], [False, True], 'later', 1),
+                (['', None], [False], 'later', 1), (['hello', None], [False, False], 'unclear', 1), (['', 'hello', None], [False, False], 'unclear', 2),
                 (['', 'hello', ''], [False, False], 'unclear', 2)):
             with self.subTest(frames=frames, questions=questions):
                 out = []
@@ -292,7 +292,7 @@ os.read(0, 1)
                     result = self.sb._attach_submit('sid', 'hello', old, mock.Mock(side_effect=frames),
                                                     out.append, lambda: None, clock=mock.Mock(side_effect=[0, 8]))
                 self.assertEqual((result, len(out)), (expected, writes))
-                self.assertEqual(out.count(b'\r'), int(writes == 2))
+                self.assertEqual(out.count(b'\r'), int(result == 'unclear'))
 
     def test_busy_rpc_attaches_to_a_busy_background_chat_also_with_a_view_open(self):
         sid = 'aaaaaaaa-1111-2222-3333-444444444444'
@@ -303,8 +303,9 @@ os.read(0, 1)
                 mock.patch.object(self.sb, 'attach_env', return_value={}) as env, \
                 mock.patch.object(self.sb, 'attached', return_value=True), \
                 mock.patch.object(self.sb.subprocess, 'run') as run:
-            for change in ({'status': 'waiting'}, {'kind': 'interactive'}):
-                self.assertEqual(self.sb.rpc(req, 100, agents=[dict(row, **change)])['delivery'], 'queue')
+            for change, expected in (({'status': 'waiting'}, 'later'), ({'status': 'idle', 'state': 'blocked'}, 'later'),
+                                     ({'kind': 'interactive'}, 'queue')):
+                self.assertEqual(self.sb.rpc(req, 100, agents=[dict(row, **change)])['delivery'], expected)
             run.assert_not_called()
             for text, asked in (('/compact', 0), ('!ls', 0), ('/Users/you/a photo.jpg look', 1)):
                 run.reset_mock()
@@ -317,6 +318,7 @@ os.read(0, 1)
                 self.assertNotIn('Hello', run.call_args.args[0])
                 self.assertEqual(json.loads(run.call_args.kwargs['input'])[2], 'Hello')
             env.assert_called_with('work')
+            self.assertEqual(self.sb.rpc(req, 100, agents=[dict(row, status='idle', state='done')])['delivery'], 'sent')
 
     def test_main_routes_on_ssh_original_command(self):
         with mock.patch.dict(os.environ, {'SSH_ORIGINAL_COMMAND': 'term c03ef0d9'}), \

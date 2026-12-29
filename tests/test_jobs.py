@@ -670,6 +670,15 @@ class LaunchHealthTest(JobBase):
         self.assertEqual(len(self.launched), 2)
         self.assertIn(['stop', '11111111'], self.calls)
 
+    def test_resume_keeps_the_first_lines_indentation(self):
+        self.transcript(SID_A, str(self.root / 'proj'), NOW - 60)
+        text = '\n    def run():\n        pass\n\n'
+        jid = self.job(dict(verb='resume', sid=SID_A, relaunch=True, message=True, prompt=text))
+        with mock.patch.object(self.sb, 'claude_agents', return_value=[]):
+            self.drain()
+        self.assertEqual(self.result(jid)['state'], 'done')
+        self.assertIn('    def run():\n        pass', self.launched[0]['argv'])
+
     def test_launch_that_never_comes_up_is_a_readable_error(self):
         jid = self.job({'verb': 'start', 'folder': 'proj', 'prompt': 'hi'})
         self.drain(runner=self.seq_runner(['11111111', '22222222']), live=lambda bg: 'stuck')

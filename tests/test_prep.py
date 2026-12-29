@@ -106,6 +106,14 @@ class ProjectPrepTests(unittest.TestCase):
         self.assertFalse(preview['can_carry'])
         self.assertIn(path, preview['reason'])
 
+    def test_incomplete_copy_names_the_missing_source(self):
+        app = FakeApp({'a': {}, 'b': {}}, {'b': {'online': True, 'features': ['project_prep']}}, None)
+        service = prep_mod.Prep(app, self.cfg_dir, FakeHttpError)
+        for source, words in [('a', 'computer and folder'), ({'machine': 'a'}, 'Choose the folder')]:
+            with self.assertRaisesRegex(FakeHttpError, words):
+                service.run(dict(machine='b', folder='app', approved=True, plan_hash='a' * 64,
+                                 approved_commands=[], copy_from=source))
+
     def test_copy_without_install_still_offers_approval(self):
         machines = {'personal': {}, 'work': {}}
         state = {k: {'online': True, 'features': ['project_prep', 'prep_copy', 'workspace_snap']} for k in machines}

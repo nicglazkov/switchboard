@@ -8,4 +8,4 @@ Choose **Done** when you finish a step or **Remove** if you don't need it. Both 
 
 Your chats can't read the list or see which reminders you finish or remove. Reminders never count toward **Needs you**, send a notification or start a chat. If you want to tell a chat something, write a message.
 
-Questions and permission requests still need their own answers. On desktop and iPhone you can also review matching permission requests in **For you**. Only the requests you select take part in that decision.
+Questions and permission requests still need their own answers. On desktop, choose **Review together** in **For you** to switch to a separate permission review. On iPhone, open matching permissions on the board. Only the requests you select take part in that decision.

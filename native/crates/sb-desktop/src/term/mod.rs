@@ -6118,7 +6118,7 @@ mod held_paste_tests {
         const KEY: &str = "studio:a1";
         let (tab, _rx) = attached_chat(cx);
         let app = tab.read_with(cx, |t, _| t.app.clone());
-        let raw = serde_json::json!({"machines": [{"name": "studio", "label": "Studio", "online": true, "sessions": [
+        let raw = serde_json::json!({"features": ["private_todo"], "machines": [{"name": "studio", "label": "Studio", "online": true, "sessions": [
             {"sid": "a1", "title": "Shop", "status": "idle", "todo": {"open": 1, "rev": 1}}]}]});
         app.update(cx, |a, _| a.snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), 1791782400.));
         let (v, cx) = cx.add_window_view(|window, cx| BoardView::new(None, window, cx));
@@ -6275,7 +6275,7 @@ mod held_paste_tests {
         tab.update(cx, |t, cx| {
             t.key = Some("studio:a1".into());
             t.phase = Phase::Failed("No answer.".into());
-            let raw = serde_json::json!({"machines": [{"name": "studio", "label": "Studio", "online": true, "sessions": [
+            let raw = serde_json::json!({"features": ["private_todo"], "machines": [{"name": "studio", "label": "Studio", "online": true, "sessions": [
                 {"sid": "a1", "title": "Shop", "status": "idle", "todo": {"open": 1, "rev": 1}}]}]});
             t.app.update(cx, |a, _| {
                 a.snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), 1791782400.)

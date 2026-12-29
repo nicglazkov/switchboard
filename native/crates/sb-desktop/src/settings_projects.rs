@@ -281,7 +281,7 @@ impl SettingsView {
                         text(&copy["label"]),
                         folder,
                         status,
-                        copy["branch"].as_str().map(|b| format!(" · {b}")).unwrap_or_default(),
+                        branch_label(copy),
                         date(&copy["chat_at"])
                     )));
                     let mut buttons = row();
@@ -378,6 +378,21 @@ fn split_payload_allows_multiple_folders_but_not_all_of_them() {
     assert_eq!(out["op"], "split");
     assert_eq!(out["project"], "p-1");
     assert_eq!(out["copies"].as_array().map(Vec::len), Some(2));
+}
+
+fn branch_label(copy: &Value) -> String {
+    match copy["branch"].as_str() {
+        Some(branch) if copy["unread"] == true => format!(" · Last known branch: {branch}"),
+        Some(branch) => format!(" · {branch}"),
+        None => String::new(),
+    }
+}
+
+#[test]
+fn unread_copy_does_not_claim_a_current_branch() {
+    assert_eq!(branch_label(&json!({"branch":"work","unread":true})), " · Last known branch: work");
+    assert_eq!(branch_label(&json!({"branch":"work"})), " · work");
+    assert_eq!(branch_label(&json!({"unread":true})), "");
 }
 
 fn copy_status(copy: &Value) -> &'static str {

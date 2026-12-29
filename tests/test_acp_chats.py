@@ -173,6 +173,38 @@ class RunTest(ChatBase):
         self.quiet(sid)
         self.assertEqual(self.lines(sid)[-2:], ['user: hello', 'text: You wrote: hello'])
 
+    def test_a_repeated_clock_keeps_the_order_of_three_submissions(self):
+        sid = self.start('')
+        stamp = time.time_ns()
+        with mock.patch.object(time, 'time_ns', return_value=stamp):
+            paths = [self.sb._acp_post(sid, 'say', text) for text in ('one', 'two', 'three')]
+        self.assertEqual([int(p.name[:20]) for p in paths], [stamp, stamp + 1, stamp + 2])
+        self.assertEqual([d['text'] for _, d in self.sb._acp_mail(sid)], ['one', 'two', 'three'])
+
+    def test_damaged_mail_cannot_keep_a_chat_busy_or_hide_the_next_message(self):
+        sid = self.start('')
+        bad = self.sb._acp_post(sid, 'say', None)
+        bad = bad.rename(bad.with_name('9' * 20 + '-aa.json'))
+        other = bad.with_name('broken.json')
+        other.write_text(json.dumps(dict(do='say', text='not a queue file')))
+        self.sb._acp_post(sid, 'say', 'deep').write_text('[' * 2000 + ']' * 2000)
+        self.assertFalse(self.sb.acp_busy(sid))
+        self.assertEqual(self.row(sid)['status'], 'stopped')
+        self.ok('say', sid=sid, text='hello')
+        self.quiet(sid)
+        self.assertEqual(self.lines(sid), ['user: hello', 'text: You wrote: hello'])
+        self.assertTrue(bad.exists() and other.exists())
+
+    def test_say_keeps_indentation_and_literal_prefixes(self):
+        sid = self.start('')
+        texts = ['    first\n\n\tsecond', '/path', '!literal', '# title', '@name']
+        for text in texts:
+            self.ok('say', sid=sid, text=text + '\n')
+        self.quiet(sid)
+        prompts = self.got('session/prompt')
+        self.assertEqual([p['params']['prompt'][0]['text'] for p in prompts], texts)
+        self.assertEqual([row['text'] for row in self.items(sid) if row['k'] == 'user'], texts)
+
     def test_messages_from_two_devices_go_in_the_order_they_came_each_once(self):
         sid = self.start('hello')
         texts = [f'm{i}' for i in range(12)]
@@ -624,6 +656,28 @@ class HandTest(ChatBase):
         with mock.patch.object(k, at, side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             k.send(*[(p, d['text']) for p, d in self.sb._acp_mail(sid)][0])
         return sid
+
+    def test_sender_retraction_names_the_unsent_words(self):
+        sid = self.start('')
+        keeper = self.sb.AcpKeeper(sid)
+        p = self.sb._acp_post(sid, 'say', 'first')
+        p.unlink()
+        with mock.patch.object(keeper, 'go') as go:
+            keeper.send(p, 'first')
+            go.assert_not_called()
+        self.assertEqual(self.lines(sid)[-1], 'note: Not sent: first')
+
+    def test_photo_only_missing_at_delivery_returns_path_and_next_message_can_go(self):
+        sid = self.start('')
+        keeper = self.sb.AcpKeeper(sid)
+        text = '"' + str(self.sb.uploads_root() / 'gone.png') + '"'
+        with mock.patch.object(keeper, 'go') as go:
+            keeper.send(self.sb._acp_post(sid, 'say', text), text)
+            go.assert_not_called()
+            self.assertTrue(self.lines(sid)[-1].endswith('Not sent: ' + text))
+            keeper.send(self.sb._acp_post(sid, 'say', 'next'), 'next')
+            go.assert_called_once_with(keeper.turn, 'next', None)
+        self.assertEqual(self.sb._acp_mail(sid), [])
 
     def test_killed_before_it_took_the_message_it_is_shown_once_and_sent(self):
         sid = self.killed('take')
@@ -1482,6 +1536,44 @@ class BusyRecordTest(ChatBase):
         sid = self.start('')
         with mock.patch.object(self.sb, 'IS_WIN', True), mock.patch.object(self.sb, 'acp_running', lambda sid: False), self.shut(sid, 5):
             self.assertIsNotNone(self.row(sid))
+
+    def test_a_reply_that_never_ends_returns_unclaimed_mail_only(self):
+        sid = self.start('')
+        keeper = self.sb.AcpKeeper(sid, client=mock.MagicMock())
+        with mock.patch.object(time, 'time_ns', return_value=time.time_ns() - (self.sb.GATE_HOLD + 1) * 10**9):
+            self.sb._acp_post(sid, 'say', 'old')
+        fresh = self.sb._acp_post(sid, 'say', 'fresh')
+        keeper.c = mock.MagicMock()
+        keeper.t = mock.MagicMock()
+        keeper.t.is_alive.return_value = True
+        with mock.patch.object(keeper, 'go'), mock.patch.object(keeper, 'look', side_effect=[None, StopIteration]), \
+                mock.patch.object(keeper, 'save'), mock.patch.object(time, 'sleep'):
+            with self.assertRaises(StopIteration):
+                keeper.loop()
+        self.assertEqual(self.lines(sid), ['note: Not sent: old'])
+        self.assertEqual([p for p, _ in self.sb._acp_mail(sid)], [fresh])
+        keeper.c.cancel.assert_not_called()
+
+    def test_permanent_record_failure_returns_queued_words_instead_of_spinning(self):
+        sid = self.start('')
+        keeper = self.sb.AcpKeeper(sid, client=mock.MagicMock())
+        first = self.sb._acp_post(sid, 'say', 'one')
+        self.sb._acp_post(sid, 'say', 'two')
+
+        def blocked():
+            keeper.send(first, 'one')
+            keeper.save_deadline = time.monotonic() - 1
+            keeper.send(first, 'one')
+            self.fail('still spinning')
+
+        with mock.patch.object(keeper, 'loop', blocked), mock.patch.object(keeper, 'save', return_value=False), \
+                mock.patch.object(self.sb, '_acp_under', return_value=[]), mock.patch.object(self.sb, '_acp_at'), \
+                mock.patch.object(keeper, 'go') as go:
+            keeper.run()
+        go.assert_not_called()
+        self.assertFalse(self.sb.acp_busy(sid))
+        self.assertIn('storage', self.lines(sid)[0])
+        self.assertEqual(self.lines(sid)[1:], ['note: Not sent: one', 'note: Not sent: two'])
 
     def test_the_keeper_saves_it_later(self):
         sid = self.start('')

@@ -9,6 +9,15 @@ from scripts.checks.tries.diagnostics import installer_reason
 
 
 class LeanChecks(unittest.TestCase):
+    def test_list_time_is_the_mean_of_ten_calls(self):
+        from unittest import mock
+        from scripts.checks.tries import run
+        result = mock.Mock(returncode=0, stdout='TRY_LIST_NS 12340000\nTRY_OK\n')
+        with mock.patch.object(run, 'child', return_value=result):
+            status, detail = run.python_checks(['example'], 'idle', 1)
+        self.assertEqual(status, 'PASS')
+        self.assertIn('ten list calls 12.34 ms, mean 1.234 ms per list', detail)
+
     def test_only_known_installer_reasons_leave_the_fixture(self):
         self.assertEqual(installer_reason('--- logs: /private/path [Errno 98] Address already in use'), 'address_in_use')
         self.assertEqual(installer_reason('Permission denied before logs: /private/path'), 'unknown')

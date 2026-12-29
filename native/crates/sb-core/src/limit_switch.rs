@@ -37,6 +37,10 @@ pub struct Candidate {
     pub week_reset: Option<f64>,
     #[serde(default, deserialize_with = "lenient_f64")]
     pub credits: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    pub plan_used: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    pub plan_reset: Option<f64>,
     #[serde(default)]
     pub at_limit: bool,
     #[serde(default)]
@@ -185,6 +189,8 @@ pub fn candidates_from_snapshot(snap: &Snapshot, s: &Session, now: f64) -> Vec<C
             week_pct,
             week_reset,
             credits,
+            plan_used: a.balance.as_ref().and_then(|b| b.plan_used),
+            plan_reset: a.balance.as_ref().and_then(|b| b.plan_reset),
             at_limit,
             available: why.is_none(),
             why,
@@ -238,6 +244,13 @@ pub fn limits_line(c: &Candidate, now: f64) -> String {
             s.push_str(&format!(" (resets {})", fmt::when_exact(r, now)));
         }
         parts.push(s);
+    }
+    if let Some(p) = c.plan_used.filter(|_| parts.is_empty() && c.plan_reset.is_none_or(|r| r > now)) {
+        let mut line = format!("Plan {}%", used(p));
+        if let Some(reset) = c.plan_reset {
+            line.push_str(&format!(" (resets {})", fmt::when_exact(reset, now)));
+        }
+        return line;
     }
     if parts.is_empty() { "Limits not reported yet".into() } else { parts.join(" · ") }
 }
@@ -335,6 +348,13 @@ mod tests {
         assert_eq!(limits_line(&c, 50.0), "Week 40%");
         c.week_reset = Some(51.0);
         assert_eq!(limits_line(&c, 52.0), "Limits not reported yet");
+    }
+
+    #[test]
+    fn plan_only_candidate_includes_reset_until_it_expires() {
+        let c: Candidate = serde_json::from_str(r#"{"plan_used":99.6,"plan_reset":1790007200}"#).unwrap();
+        assert!(limits_line(&c, 1790000000.).starts_with("Plan 99% (resets "));
+        assert_eq!(limits_line(&c, 1790007200.), "Limits not reported yet");
     }
 
     #[test]

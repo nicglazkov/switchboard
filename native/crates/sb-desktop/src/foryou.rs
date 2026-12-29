@@ -230,6 +230,10 @@ impl Todos {
     }
 
     fn act_on(&mut self, key: &str, id: &str, act: Act, rev: Rev, cx: &mut Context<Self>) {
+        // A click can arrive after switching back to an older server at this address.
+        if !self.app.read(cx).snap.features.iter().any(|f| f == "private_todo") {
+            return;
+        }
         let Some((m, sid)) = split(key) else { return };
         let Some(l) = self.lists.get_mut(key) else { return };
         cx.notify();
@@ -525,6 +529,9 @@ impl ForYou {
     /// The chats it shows: itself and its sub-chats, or all of them.
     fn keys(&self, cx: &App) -> Vec<String> {
         let snap = &self.app.read(cx).snap;
+        if !snap.features.iter().any(|f| f == "private_todo") {
+            return Vec::new();
+        }
         let has = snap.sessions().into_iter().filter(|s| s.todo.is_some());
         match &self.scope {
             None => Vec::new(),
@@ -546,8 +553,8 @@ impl ForYou {
         };
         match n.open - own.min(n.open) {
             0 => name,
-            1 => name.replacen(" for you", " for you, 1 of them from a sub-chat", 1),
-            subs => name.replacen(" for you", &format!(" for you, {subs} of them from sub-chats"), 1),
+            1 => format!("{name}, 1 from a sub-chat"),
+            subs => format!("{name}, {subs} from sub-chats"),
         }
     }
 
@@ -1130,6 +1137,9 @@ impl ForYou {
 
     /// What it shows, in order. Where every chat is listed, each chat's items are together.
     fn groups(&self, cx: &App) -> Vec<(Option<String>, Vec<Shown>)> {
+        if self.scope == Some(Scope::All) && !self.review.is_empty() {
+            return Vec::new();
+        }
         let todos = self.todos.read(cx);
         let sort = |mut l: Vec<Shown>| {
             l.sort_by(|a, b| todo::order(&a.item, &b.item));
@@ -1315,7 +1325,13 @@ impl ForYou {
     fn panel(&self, (win_w, win_h): (f32, f32), window: &Window, cx: &Context<Self>) -> AnyElement {
         let t = Theme::get(cx);
         let all = self.scope == Some(Scope::All);
-        let title = if all { "For you" } else { "Reminders" };
+        let title = if !all {
+            "Reminders"
+        } else if self.review.is_empty() {
+            "For you"
+        } else {
+            "Review permissions"
+        };
         let close = self
             .stop(ui::icon_btn(&t, "close", "close", 26.).aria_label("Close the list"), "close", None, cx)
             .on_click(self.press(false, cx, move |this, window, cx| this.close(window, cx)));
@@ -1702,7 +1718,7 @@ mod tests {
         let app = cx.update(crate::state::init_for_test);
         cx.update(crate::view::bind_keys);
         app.update(cx, |a, _| {
-            let raw = serde_json::json!({"machines": [{"name": "studio", "label": "Studio", "online": true, "sessions": [
+            let raw = serde_json::json!({"features": ["private_todo"], "machines": [{"name": "studio", "label": "Studio", "online": true, "sessions": [
                 {"sid": "a1", "title": "Shop", "status": "idle", "todo": {"open": 3, "blocking": 1, "rev": 1}},
                 {"sid": "b1", "title": "Icons", "status": "idle", "todo": {"open": 1, "rev": 1}, "started_by": "chat",
                  "parent": {"machine": "studio", "sid": "a1"}}]}]});
@@ -1790,6 +1806,56 @@ mod tests {
             f.toggle(window, cx);
             assert!(f.is_open());
             assert_eq!(f.count(cx).open, 2);
+        });
+    }
+
+    #[gpui::test]
+    fn one_press_removes_each_reminder_and_the_last_button(cx: &mut TestAppContext) {
+        let (f, todos, cx) = page(three(), cx);
+        f.update_in(cx, |f, window, cx| {
+            f.fill("studio:b1", serde_json::json!([{"id":"child","text":"Read this"}]), cx);
+            assert_eq!(f.count(cx).open, 4);
+            assert!(f.name(&f.count(cx), cx).contains("sub-chat"));
+            assert!(f.shows(cx));
+            f.set(Some(Scope::All), None);
+            assert_eq!(f.groups(cx).len(), 2);
+            f.review.push(sb_core::api::PermissionReview {
+                machine: "studio".into(),
+                sid: "a1".into(),
+                id: "1".into(),
+                title: "Build".into(),
+                command: "make".into(),
+                folder: "app".into(),
+                review: "r".into(),
+            });
+            assert!(f.groups(cx).is_empty());
+            f.review.clear();
+            assert_eq!(f.groups(cx).len(), 2);
+            for (key, id, action) in [
+                (KEY, "tick", Act::Done),
+                (KEY, "type", Act::Dismiss),
+                (KEY, "yes", Act::Done),
+                ("studio:b1", "child", Act::Dismiss),
+            ] {
+                let before = f.count(cx).open;
+                f.act((key, id, Rev::Null), action, false, window, cx);
+                assert_eq!(f.count(cx).open, before - 1);
+            }
+            assert!(!f.shows(cx));
+            assert!(f.groups(cx).is_empty());
+            assert!(todos.read(cx).shown(KEY).is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn downgrade_hides_cached_reminders_and_ignores_stale_actions(cx: &mut TestAppContext) {
+        let (f, todos, cx) = page(three(), cx);
+        let app = f.read_with(cx, |f, _| f.app.clone());
+        app.update(cx, |a, _| a.snap.features = vec!["todo".into()]);
+        assert!(!f.read_with(cx, |f, cx| f.shows(cx)));
+        todos.update(cx, |t, cx| {
+            t.act(KEY, "tick", Act::Done, cx);
+            assert!(!t.saving(KEY));
         });
     }
 

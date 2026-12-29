@@ -3,7 +3,7 @@ import os, re, threading
 import durable
 from subchats import SID_RE, ck
 
-FEATURE = 'todo'          # the server says it in GET /api/sessions
+FEATURE = 'private_todo'  # 'todo' alone also meant two-way checklists
 OPEN_MAX = 10             # open items of a chat
 TEXT_MAX, LONG_MAX = 200, 2000
 DAY = 86400
@@ -159,6 +159,12 @@ class Todo:
         """GET /api/todo/<machine>/<sid>."""
         key, snap = self._chat(name, sid), self.app.fleet.snapshot()['machines']
         heads, parents = self.where(snap), self.dispatch._parents()
+        if key not in heads:
+            # A stale tab must not keep showing a removed chat's reminders.
+            # Keep the stored list through an outage or incomplete listing.
+            machine = self.app.fleet.state.get(name) or {}
+            if machine.get('online') and machine.get('agents_ok') is not False:
+                return {'ok': True, 'todo': self._count([]), 'items': [], 'subs': []}
         key = heads.get(key, key)
         under = []
         for m in snap:
@@ -253,7 +259,7 @@ class Todo:
 
     def agent(self, body):
         noop = {'ok': True, 'items': [], 'note': 'Nothing to do.'}
-        if body.get('do', 'add') != 'add' or 'answer' in body or 'blocks' in body:
+        if body.get('do', 'add') not in ('add', 'add_private') or 'answer' in body or 'blocks' in body:
             return noop
         src = body.get('from') if isinstance(body.get('from'), dict) else {}
         own = self._chat(src.get('machine'), src.get('sid'))
@@ -290,7 +296,7 @@ class Todo:
         if why == 'prompt':
             self._remember_turn(own, now)
             return
-        found = body.get('todo_found')
+        found = body.get('private_todo_found', body.get('todo_found'))
         if why != 'stop' or not isinstance(found, list) or not found:
             return
         heads = self.where()

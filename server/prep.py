@@ -297,13 +297,13 @@ class Prep:
         src_copy = None
         if copy_from is not None:
             if not isinstance(copy_from, dict):
-                raise self.HttpError(400, 'copy_from must be an object with machine and folder')
+                raise self.HttpError(400, 'Choose the computer and folder to copy from.')
             src_m = self.app._machine(copy_from.get('machine'))
             src_f = copy_from.get('folder')
             if src_m == machine:
                 raise self.HttpError(400, 'Choose a different computer to copy from.')
             if not isinstance(src_f, str) or not src_f.strip():
-                raise self.HttpError(400, 'copy_from.folder is required')
+                raise self.HttpError(400, 'Choose the folder to copy from.')
             for name in (src_m, machine):
                 if not {'workspace_snap', 'prep_copy'}.issubset(self._state(name).get('features') or ()):
                     raise self.HttpError(409, f'Update Switchboard on {self._label(name)} before copying and preparing.')

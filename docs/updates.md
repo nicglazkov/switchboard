@@ -122,6 +122,24 @@ app reconnects automatically when the home computer is back. **What's new** open
     0.9.24 or newer from the app either: **Update server** fails. Run the install line below on it once. Later updates
     work from the app again.
 
+### Move a Linux home computer from a checkout to a release
+
+If Settings shows a checkout, keep its folder and service definitions for at least 24 hours
+of successful use after the move. The installer does not keep those for you.
+
+1. Record the running version, service names, user, startup settings and paths to settings and data.
+   Save the service files and their overrides outside the installation. Back up the home data privately.
+   Keep the checkout at its current revision.
+2. Stop the old services before starting the release. Use the same user and data folders.
+   Run the release installer below. Never run two servers against the same data.
+3. In Settings, open Server. Check the version and read the server, hub and downloads logs.
+   Check paired devices, settings, History and an existing chat. Restart from the app and check again.
+4. To go back, stop the release services and disable their automatic start. Save a separate copy
+   of the current data so later work is kept. Restore the original service files and overrides,
+   run `systemctl --user daemon-reload` for user services and restore their previous startup settings.
+   Start the original services from the saved checkout and repeat the checks. If an older version
+   cannot read the current data, stop it and keep both backups for recovery.
+
 ### Update the home computer by hand
 
 Updating by hand keeps your computers, settings and history.

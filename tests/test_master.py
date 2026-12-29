@@ -1364,6 +1364,11 @@ class MasterAgentServerTest(unittest.TestCase):
         self.assertEqual(mrow3['status'], 'waiting')
         self.assertIn('Approve database schema change?', mrow3['needs'])
 
+    def test_worker_tool_names_the_missing_computer_and_chat(self):
+        app = self.make()
+        with self.assertRaisesRegex(server.HttpError, 'computer and chat'):
+            app.feat.master.tool({'do': 'list'})
+
     def test_master_tools_claude_codex_idempotency_nested_and_replace(self):
         app = self.make()
         job = app.post('/api/master', {'goal': 'Multi-agent build', 'folder': 'repo', 'machine': 'studio'})['job']

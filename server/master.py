@@ -1059,7 +1059,7 @@ class MasterJobs(checks.Checks):
         src = body.get('from') if isinstance(body.get('from'), dict) else {}
         fm, fsid = src.get('machine'), src.get('sid')
         if not isinstance(fm, str) or not isinstance(fsid, str) or not SID_RE.fullmatch(fsid):
-            raise self.HttpError(400, 'from.machine and from.sid are required')
+            raise self.HttpError(400, 'Specify the computer and chat that sent this request.')
         caller_key = ck(fm, fsid)
         jid = body.get('job')
         with self.lock:

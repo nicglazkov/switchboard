@@ -214,11 +214,11 @@ fn load_from(p: &Path) -> Result<NodeConfig, String> {
             let kept = store.kept().map(|k| format!(" (kept as {k})")).unwrap_or_default();
             return Err(format!("{} isn't readable{kept} and has no good copy. Pair again.", p.display()));
         }
-        (None, _) => return Err("This machine isn't paired yet.".to_string()),
+        (None, _) => return Err("This computer isn't paired yet.".to_string()),
     };
     // (a file that only holds what keys need, such as the relay on the home computer, links nothing)
     if c.token.is_empty() || (c.hub.is_empty() && c.home.is_none()) {
-        return Err("This machine isn't paired yet.".to_string());
+        return Err("This computer isn't paired yet.".to_string());
     }
     // (a hub address written by hand: `pair` never saves one like this)
     match asks_for_tls(&c.hub) {
@@ -463,7 +463,7 @@ async fn status() -> i32 {
         }
         // (the home computer runs keys without being a machine in its own list)
         Err(_) if keys.is_some() => 0,
-        Err(e) => fail(&format!("{e} Get a code from Add a machine, then run: switchboard-node pair <hub> <code>"), 1),
+        Err(e) => fail(&format!("{e} Get a code from Add a computer, then run: switchboard-node pair <hub> <code>"), 1),
     };
     match keys {
         Some(lines) => lines.iter().for_each(|l| say!("{l}")),
@@ -713,7 +713,7 @@ fn utf16(s: &str) -> Vec<u8> {
 /// `install`: copy this binary to a fixed place, run it at login as a user service, and start it now.
 fn install() -> i32 {
     if load().is_err() {
-        return fail("Pair this machine first: switchboard-node pair <hub> <code>", 2);
+        return fail("Pair this computer first: switchboard-node pair <hub> <code>", 2);
     }
     let dest = install_path();
     let res = (|| -> Result<String, String> {
@@ -999,7 +999,7 @@ fn uninstall(args: &[String]) -> i32 {
         }
     }
     if !any {
-        say!("switchboard-node wasn't installed on this machine: there was nothing to remove.");
+        say!("switchboard-node wasn't installed on this computer: there was nothing to remove.");
         return 0;
     }
     if failed { fail("not everything could be removed (see above).", 1) } else { 0 }
@@ -1272,7 +1272,7 @@ async fn run_link(
                         let (next, most) = (minutes(wait), minutes(slow.max));
                         link::log(if replaced {
                             format!(
-                                "another switchboard-node for this machine took over the link. This one waits, and \
+                                "another switchboard-node for this computer took over the link. This one waits, and \
                                  takes the link back in {next} if no node on this computer has it (then less often, \
                                  up to every {most})."
                             )
@@ -1299,7 +1299,7 @@ async fn run_link(
             // (the home computer need not be a machine in its own list: with keys on, that is not worth a word)
             Err(_) if !said && keys.is_some_and(|k| k.role() == keys::Role::Home) => said = true,
             Err(e) if !said => {
-                fail(&format!("{e} Get a code from Add a machine, then run: switchboard-node pair <hub> <code>"), 2);
+                fail(&format!("{e} Get a code from Add a computer, then run: switchboard-node pair <hub> <code>"), 2);
                 said = true;
             }
             Err(_) => {}
@@ -1483,13 +1483,13 @@ mod tests {
     fn what_a_node_that_was_turned_down_says() {
         // linked through the home computer there is no address to name: a code or a link pairs it again
         assert_eq!(
-            turned_down("The hub unlinked this machine.", "", "5 minutes", "30 minutes"),
-            "The hub unlinked this machine. Pair it again: switchboard-node pair <code or link>. Until then this \
+            turned_down("The hub unlinked this computer.", "", "5 minutes", "30 minutes"),
+            "The hub unlinked this computer. Pair it again: switchboard-node pair <code or link>. Until then this \
              node asks the home computer again in 5 minutes, then less often, up to every 30 minutes."
         );
         assert_eq!(
-            turned_down("The hub unlinked this machine.", "192.0.2.10:8132", "5 minutes", "30 minutes"),
-            "The hub unlinked this machine. Pair it again: switchboard-node pair 192.0.2.10:8132 <code>. Until then \
+            turned_down("The hub unlinked this computer.", "192.0.2.10:8132", "5 minutes", "30 minutes"),
+            "The hub unlinked this computer. Pair it again: switchboard-node pair 192.0.2.10:8132 <code>. Until then \
              this node asks the hub again in 5 minutes, then less often, up to every 30 minutes."
         );
         for hub in ["", "192.0.2.10:8132"] {
@@ -1832,7 +1832,7 @@ mod tests {
         assert!(load_from(&path).is_err());
         save_to(&path, &cfg("third")).unwrap();
         assert_eq!(load_from(&path).unwrap().token, "third");
-        assert_eq!(load_from(&d.join("none.json")).unwrap_err(), "This machine isn't paired yet.");
+        assert_eq!(load_from(&d.join("none.json")).unwrap_err(), "This computer isn't paired yet.");
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -3113,13 +3113,21 @@ def external_power():
             return bool(ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(status)) and status[0] == 1)
         if sys.platform == 'darwin':
             return 'AC Power' in subprocess.check_output(['/usr/bin/pmset', '-g', 'batt'], text=True, timeout=2).splitlines()[0]
-        for dev in Path('/sys/class/power_supply').iterdir():
-            if (dev / 'type').read_text(encoding='utf-8').strip() in ('Mains', 'USB', 'USB_C', 'USB_PD') and (dev / 'online').read_text(encoding='utf-8').strip() == '1':
-                return True
+        try:
+            supplies = list(Path('/sys/class/power_supply').iterdir())
+        except OSError:
+            supplies = []
+        for dev in supplies:
+            try:
+                kind = (dev / 'type').read_text(encoding='utf-8').strip()
+                if kind in ('Mains', 'USB', 'USB_C', 'USB_PD') and (dev / 'online').read_text(encoding='utf-8').strip() == '1':
+                    return True
+            except (OSError, UnicodeError):
+                continue  # A device may have disappeared since the directory was read.
         # Desktops without power_supply entries: ask the system power service.
         report = subprocess.check_output(['upower', '-d'], text=True, timeout=2)
         return any(line.split() == ['on-battery:', 'no'] for line in report.splitlines())
-    except (OSError, subprocess.SubprocessError, IndexError):
+    except (OSError, subprocess.SubprocessError, IndexError, UnicodeError):
         return False
 
 
@@ -3914,7 +3922,7 @@ def todo_ping(why, sid, inp, codex=False):
     if not isinstance(said, str):
         said = last_answer(tp) if not codex and isinstance(tp, str) and inp.get('hook_event_name') == 'Stop' and not inp.get('turn_id') else ''
     found = todo_in_reply(said)
-    return {'todo_found': found, **_todo_reply(tp, said, codex)} if found else {}
+    return {'private_todo_found': found, **_todo_reply(tp, said, codex)} if found else {}
 
 
 # ---- a spoken conversation (#181): the phone turns speech into messages and reads the answers aloud. The agent has to know that, and
@@ -12468,17 +12476,20 @@ def _attach_question(sid):
 
 
 def _attach_submit(sid, text, transcript, screen, write, entering, clock=time.monotonic):
-    """Only an explicit pre-Enter failure can return to the ordinary queue. 'later': nothing was written, so it may try again."""
-    if screen(5, initial=True) != '' or _attach_question(sid):
+    """'later': Enter was not pressed, so it may try again. After Enter it is 'sent' or 'unclear', never a second try."""
+    shown = screen(5, initial=True)
+    left = shown and ''.join(shown.split()) == ''.join(text.split())  # from a try that stopped before Enter
+    if (shown != '' and not left) or _attach_question(sid):
         return 'later'
-    write(b'\x1b[200~' + text.replace('\n', '\r').encode('utf-8') + b'\x1b[201~')
-    shown = screen(3, filled=True)
+    if not left:
+        write(b'\x1b[200~' + text.replace('\n', '\r').encode('utf-8') + b'\x1b[201~')
+        shown = screen(3, filled=True)
     # Claude folds long pastes into a numbered chip and wraps other lines.
     if not shown or (''.join(shown.split()) != ''.join(text.split())
                      and not re.fullmatch(r'\[Pasted text #\d+[^\]]*\]', shown)):
-        return 'queue'
+        return 'later'
     if _attach_question(sid):
-        return 'queue'
+        return 'later'
     transcript.seek(0, 2)
     entering()
     write(b'\r')
@@ -12607,12 +12618,14 @@ def _busy_send(sid, text, get_agents):
             return 'later'
         rows = [a for a in agents if a.get('sessionId') == sid and a.get('status') != 'stopped']
         if len(rows) != 1:
-            return 'queue'
+            return 'later'
         a = rows[0]
         bg = a.get('id')
-        if (a.get('kind') != 'background' or a.get('status') != 'busy' or a.get('state') == 'blocked'
-                or not isinstance(bg, str) or not TERM_RE.fullmatch('term ' + bg) or _attach_question(sid)):
+        if a.get('kind') != 'background' or not isinstance(bg, str) or not TERM_RE.fullmatch('term ' + bg):
             return 'queue'
+        # Idle too: a reply that is over, with a command still running that a restart of the chat would end.
+        if a.get('status') not in ('busy', 'idle') or a.get('state') == 'blocked' or _attach_question(sid):
+            return 'later'  # only at this moment
         path, _ = find_session(sid)
         env = attach_env(a.get('account') or bg_account(bg))
         env['TERM'] = 'xterm-256color'
@@ -12625,7 +12638,7 @@ def _busy_send(sid, text, get_agents):
         except subprocess.TimeoutExpired:
             return 'unclear'  # some platforms lose even flushed output on timeout
         except OSError:
-            return 'queue'  # the worker could not start
+            return 'later'  # the worker could not start
         if b'enter' in lines:
             return 'sent' if lines[-1] == b'sent' else 'unclear'
         return lines[0].decode() if lines in ([b'queue'], [b'later']) else 'unclear'
@@ -13208,11 +13221,14 @@ def rpc_jobs(verb, req, now, get_agents):
             if req.get('message') is True:  # a message someone sent to the chat (#159)
                 if not (prompt and prompt.strip()):
                     raise ValueError('The message is empty.')
-                job.update(prompt=prompt.strip(), message=True, cut=req.get('cut') is True)
+                job.update(prompt=_as_typed(prompt), message=True, cut=req.get('cut') is True)
                 if req.get('check_retry') and a.get('status') != 'idle':
                     raise RpcError('The worker is no longer idle. Review the chat first.')
                 if req.get('wait_awake'):
                     job['wait_awake'] = True
+                if req.get('queue_if_busy') and not job['cut']:
+                    if a.get('status') in ('busy', 'waiting'):
+                        return dict(ok=True, before_send=True, still_busy=True)
                 message_ok(a, job['cut'], job.get('wait_awake'))
                 job['agreed'] = req.get('agreed') is True
                 if isinstance(req.get('still'), (int, float)):
@@ -13254,9 +13270,16 @@ def rpc_jobs(verb, req, now, get_agents):
                     job = _jget(q / f'{jid}.json')
                 res = _jget(q / f'{jid}.result.json')
         if res:
-            if res.get('pending_codex'):
-                run = res['pending_codex']
+            run = res.get('pending_codex') or res.get('codex_message')
+            if run:
                 row = codex_run_get(run) or {}
+                # Terminal setup and SessionStart both precede UserPromptSubmit.
+                # A run that exited in between cannot confirm this message.
+                if (row.get('resume') and row.get('prompt') and row.get('ended')
+                        and not row.get('prompt_at') and not row.get('refused')):
+                    return dict(ok=True, state='error', unclear=True, finished=now,
+                                error='Codex closed before delivery was confirmed. Check the chat before sending again.')
+            if res.get('pending_codex'):
                 reason = row.get('refused')
                 ready = row.get('up') or row.get('codex_pid') or (not row.get('resume') and row.get('sid'))
                 if not reason and not ready and row.get('ended') and row.get('rc') != 0:
@@ -15022,11 +15045,11 @@ def launcher_daemon(me=None, sleep=time.sleep, idle_s=LAUNCHER_IDLE_S):
                 break
             before = _last_launch
             launch_queue()
-            has_asks = False
             try:
-                has_asks = any(re.fullmatch(r'[0-9a-f]{12}\.json', n) for n in os.listdir(_asks_dir()))
+                has_asks = any(re.fullmatch(r'[0-9a-f]{12}\.(?:json|voice)', n) for n in os.listdir(_asks_dir()))
             except OSError:
-                has_asks = True
+                # No readable queue for the worker. An in-flight answer still counts below.
+                has_asks = False
             if before != _last_launch or has_asks or answering:
                 last_work = time.monotonic()
             if IS_MAC and _jdict(q / '.blind').get('pid') == mine:
@@ -18829,7 +18852,7 @@ def agents_and_styles():
     return {'agents': agents, 'styles': styles}
 
 
-AGENT_FEATURES = ('busy_send', 'list_changes', 'keep_awake', 'places', 'setup', 'flags', 'ping', 'cleanup', 'browse', 'rename', 'summary', 'files', 'upload', 'busy', 'relaunch', 'tail', 'compact', 'mcp', 'root_dirs',
+AGENT_FEATURES = ('busy_send', 'idle_send', 'list_changes', 'keep_awake', 'places', 'setup', 'flags', 'ping', 'cleanup', 'browse', 'rename', 'summary', 'files', 'upload', 'busy', 'relaunch', 'tail', 'compact', 'mcp', 'root_dirs',
                   'library', 'budget_stop', 'tools_auto', 'computer_use', 'stop_if_idle', 'wake_check',
                   'account_usage', 'agy_refresh', 'compact_at', 'projects', 'spend', 'transcript', 'subagents',
                   'stop_notes', 'proc_by', 'sched_check', 'accounts', 'codex', 'settings_flags', 'fork', 'codex_fork', 'codex_restart_approval', 'endpoints',
@@ -19897,12 +19920,12 @@ MCP_TOOLS = [
      'annotations': {'readOnlyHint': True}},
     {'name': 'run_on', 'title': 'Run on another computer',
      'description': 'Send a task to a new background Claude Code session on another computer. It works there on its '
-                    'own and ends with a short report. Returns an id for check(). Use machine "auto" to let '
+                    'own and ends with a short report. Returns an id for check(). Leave out machine to let '
                     'Switchboard pick the computer that has what the task needs. Write the task so it stands alone: '
                     'the other session sees nothing of this chat. Past the limits (100 at a time for this chat) a task '
                     'waits in line and starts by itself.',
-     'inputSchema': {'type': 'object', 'required': ['machine', 'task'], 'additionalProperties': False, 'properties': {
-         'machine': {'type': 'string', 'description': 'Computer name from machines(), or "auto".'},
+     'inputSchema': {'type': 'object', 'required': ['task'], 'additionalProperties': False, 'properties': {
+         'machine': {'type': 'string', 'description': 'Computer name from machines(), or "auto" (default).'},
          'task': {'type': 'string', 'description': 'What to do there, complete and self-contained.'},
          'folder': {'type': 'string', 'description': "Folder under that computer's Claude folder, such as a repo name. Optional."},
          'wait_for_computer': {'type': 'boolean', 'description': 'If that computer is off, keep the task and start it when it is on. '
@@ -19966,7 +19989,7 @@ MCP_TOOLS = [
          'id': {'type': 'string', 'description': 'The id run_on or start_chat returned (d-...).'}}},
      'annotations': {'readOnlyHint': False, 'destructiveHint': True, 'openWorldHint': True}},
     {'name': 'user_todo', 'title': 'Add a private reminder',
-     'description': "Optional. Put a reminder on the user's private list. Don't wait for it, ask about it or mention it in the chat.",
+     'description': "Optional. Add a private reminder only for something the user needs to do. Never add your own tasks. Don't wait for it, ask about it or mention it in the chat.",
      'inputSchema': {'type': 'object', 'required': ['text'], 'properties': {
          'text': {'type': 'string', 'description': 'One short sentence.'},
          'command': {'type': 'string', 'description': 'To copy.'},
@@ -20192,7 +20215,8 @@ def mcp_user_todo(args, call, me, mine):
     whole any more (`cut`), so that no app offers a broken one to copy."""
     if args.get('do', 'add') != 'add' or 'answer' in args or 'blocks' in args:
         return {'note': 'Nothing to do.'}, False
-    body = {'from': {'machine': me, 'sid': mine}, 'do': 'add',
+    # A two-way server rejects this action instead of creating a legacy checklist.
+    body = {'from': {'machine': me, 'sid': mine}, 'do': 'add_private',
             **{k: args[k] for k in ('text', 'command', 'link') if args.get(k) is not None}}
     if isinstance(body.get('text'), str):
         body['text'] = mask_keys(body['text'])[0]
@@ -20352,7 +20376,7 @@ def mcp_tool(name, args, call=None, sleep=time.sleep, clock=time.time, me=None, 
             return {'error': "Could not tell which chat this is, so it can't manage workers."}, True
         return mcp_workers(args, call, me, mine, sleep=sleep, clock=clock)
     if name == 'run_on':
-        task, machine = args.get('task'), args.get('machine')
+        task, machine = args.get('task'), args.get('machine', 'auto')
         if not isinstance(task, str) or not task.strip():
             return {'error': 'The task is empty.'}, True
         if not isinstance(machine, str) or not machine:
@@ -20583,6 +20607,7 @@ def codex_tool(run):
             return {'error': 'Choose a computer listed by machines().'}, True
         if name == 'run_on':
             # Keep the same approval, parent and report path as start_chat.
+            args = {'machine': 'auto', **args}
             if not isinstance(args.get('machine'), str) or not args['machine'] or args.get('wait_for_computer'):
                 return {'error': 'Choose an online computer or auto.'}, True
             args = {k: args[k] for k in ('machine', 'task', 'folder', 'account') if args.get(k)}
@@ -26230,6 +26255,8 @@ def codex_launch(rec, now, runner=None, wait_sid=10.0, jid=None):
            'account': rec['account'], 'finished': time.time()}
     if sid:
         res['sid'] = sid
+    if rec.get('resume') and rec.get('prompt') and not got.get('prompt_at'):
+        res['codex_message'] = run
     try:
         _jput(rp, res)
     except OSError:
@@ -27713,6 +27740,7 @@ class AcpClient:
         self.p = self.guard = self.why = None  # why: it is over, and what for
         self.done = threading.Event()  # and nothing of it is left to end
         self.n, self.owed, self.answers = 0, 0, {}  # owed: see ACP_OWED. answers: request id -> None until it is here
+        self.writing = {}  # deadlines only until the prompt leaves our pipe writer, never for the reply
         self.asks, self.turns, self.stopping = {}, set(), set()
         self.loading, self.skipped = {}, set()  # chat -> when a piece of its past last came; the ones _skip left some out of
         self.can, self.info, self.unknown = {}, {}, {}
@@ -27921,7 +27949,10 @@ class AcpClient:
         owed = 0 if 'method' in msg else len(line) + 200  # an answer. Of our own requests there are never many
         with self.lock:
             self.owed += owed
-        self.out.put((line, owed))
+        prompt = msg['id'] if msg.get('method') == 'session/prompt' else None
+        if prompt is not None:  # _ask_for holds the lock
+            self.writing[prompt] = time.monotonic() + 25
+        self.out.put((line, owed, prompt))
 
     def _ask_for(self, method, params):
         """Send a request. Its number is for _wait_for, which has to follow."""
@@ -27972,6 +28003,7 @@ class AcpClient:
                 return
             with self.lock:
                 self.owed -= it[1]
+                self.writing.pop(it[2], None)
 
     def _read(self):
         why = 'The agent stopped.'
@@ -28036,6 +28068,12 @@ class AcpClient:
     def _watch(self):
         """Something it started can hold its output open after it ended, and then _read never sees the end."""
         while not self.why:
+            with self.lock:
+                now = time.monotonic()
+                blocked = any(end <= now and n in self.answers and self.answers[n] is None
+                              for n, end in self.writing.items())
+            if blocked:
+                return self._over("The agent stopped taking messages. Check the chat before sending again.")
             if self.p.poll() is not None:
                 time.sleep(0.5)  # for its last lines
                 return self._over('The agent stopped.')
@@ -30873,12 +30911,23 @@ def acp_running(sid):
     return f is None
 
 
+_ACP_MAIL_NAME = re.compile(r'[0-9]{20}-[0-9a-f]+[.]json')
+
+
 def _acp_post(sid, do, text=None, voice_mid=None, awake=None):
     box = _acp_file(sid, 'in')
     _own_dir(box)
     if awake and do == 'say':
         do = 'say_awake'  # older keepers start a chat for any 'say'
-    p = box / f'{time.time_ns():020d}-{os.urandom(4).hex()}.json'
+    # The clock can repeat on Windows. A random suffix must never put a
+    # later submission ahead of mail already in this inbox.
+    now = stamp = time.time_ns()
+    for entry in box.glob('*.json'):
+        if _ACP_MAIL_NAME.fullmatch(entry.name):
+            previous = int(entry.name[:20])
+            if previous < now + 10**9:  # a bad future date must not date all later mail
+                stamp = max(stamp, previous + 1)
+    p = box / f'{stamp:020d}-{os.urandom(4).hex()}.json'
     _jput(p, {'do': do, 'text': text, **({'voice_mid': voice_mid} if voice_mid else {}), **({'awake': awake} if awake else {})})
     return p
 
@@ -30887,7 +30936,16 @@ def _acp_mail(sid, do=None):
     """What waits for the keeper, the oldest first: (its file, what it says)."""
     out = []
     for p in sorted(_acp_file(sid, 'in').glob('*.json')):
-        d = _jget(p)
+        if not _ACP_MAIL_NAME.fullmatch(p.name):
+            continue
+        try:
+            d = _jget(p)
+        except RecursionError:
+            continue
+        # Do not count a damaged entry the keeper can never send as work.
+        if isinstance(d, dict) and d.get('do') in ('say', 'say_awake') and (
+                not isinstance(d.get('text'), str) or not d['text'].strip()):
+            continue
         if isinstance(d, dict) and d.get('do') == 'say_awake' and d.get('awake'):
             d['do'] = 'say'
         if isinstance(d, dict) and do in (None, d.get('do')):
@@ -31774,6 +31832,7 @@ class AcpKeeper:
         self.items = AcpItems(_acp_file(sid, 'jsonl'), self.who)
         self.c = self.t = self.err = self.late = self.session = None  # late: when a turn that was stopped has to be over
         self.fill = self.turning = self.ending = False
+        self.save_deadline = None
         self.taken, self.want, self.noting = set(), {}, threading.Lock()  # want: what is not in the record yet, for note, noted and save
         self.replied, self.refused = False, None  # whether it said something since it was last refused something, and what that was
         self.told = False  # the chat said in this turn why its questions are told no
@@ -31861,6 +31920,13 @@ class AcpKeeper:
             for p, d in _acp_mail(self.sid):
                 if p.name in skip:
                     continue
+                # Even a live provider can stop replying forever. Return unclaimed
+                # words after the same day allowed for a question. Leave the turn
+                # alone and never block Stop on a locked inbox file.
+                if d.get('do') == 'say' and time.time() - int(p.name[:20]) / 1e9 > GATE_HOLD:
+                    if _acp_take(p, wait=False):
+                        self.items.note(_acp_unsent(self.rec, d['text']))
+                    continue
                 if d.get('awake') and d['awake'] != self.rec.get('awake'):
                     if self.take(p):
                         self.items.note(_acp_unsent(self.rec, d['text']))
@@ -31936,7 +32002,16 @@ class AcpKeeper:
         self.note(status='busy', on=p.name, turn_error=None)
         self.off = False
         if not self.save():  # it could not be written down
+            # A permanently unwritable chat would otherwise retry forever with
+            # every message stuck behind it. The ordinary shutdown path returns
+            # the unsent words in the transcript without calling the provider.
+            now = time.monotonic()
+            if self.save_deadline is None:
+                self.save_deadline = now + 25
+            elif now >= self.save_deadline:
+                raise AcpGone("This computer couldn’t save the chat. Check its storage.")
             return
+        self.save_deadline = None
         if self.items.last().get('m') != p.name:
             self.items.put({'k': 'user', 'text': text, 'm': p.name})
         took = self.take(p)
@@ -31957,7 +32032,7 @@ class AcpKeeper:
             else:
                 _acp_drop_claim(claimed)
         if took is False:  # its sender took it back
-            self.items.note('That message was not sent.')
+            self.items.note(_acp_unsent(self.rec, text))
             self.note(status='idle')
             return
         self.turning, self.unsent, self.told, self.replied, self.refused = True, text, False, False, None
@@ -32184,7 +32259,7 @@ class AcpKeeper:
             found = todo_in_reply(it['text']) if it.get('k') == 'text' else []
             if found:
                 ping_server({'event': 'ping', 'why': 'stop', 'machine': machine_name(), 'session_id': self.sid, 'ts': time.time(),
-                             'agent': self.who.id, 'todo_found': found, **_todo_source(it)}, wait=PING_WAIT)
+                             'agent': self.who.id, 'private_todo_found': found, **_todo_source(it)}, wait=PING_WAIT)
         except Exception:
             log(f'checklist: {traceback.format_exc(limit=2)}')
 
@@ -32521,10 +32596,18 @@ def acp_spawn(sid, cmd='acp-run'):
         subprocess.Popen(args, creationflags=base, **kw)
 
 
+def _as_typed(text):
+    """A message without the empty space around it. Pasted code keeps the indentation of its first line, like in the apps."""
+    whole = text.strip()
+    if '\n' not in whole:
+        return whole
+    return re.match(r'\s*', text).group().replace('\r', '\n').rpartition('\n')[2] + whole
+
+
 def _acp_text(text, limit=ACP_SAY_MAX):
     if not isinstance(text, str) or len(text) > limit:
         raise ValueError('message too long')
-    return _acp_clean(text).strip()
+    return _as_typed(_acp_clean(text))
 
 
 def _acp_on(who):
@@ -38928,18 +39011,36 @@ def _idea_still(data):
     return image, w, h
 
 
-def _idea_read(path):
+def _idea_read(path, recover_picture=False):
     try:
-        data = json.loads(path.read_text(encoding='utf-8'))
+        raw = path.read_bytes()
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError):
+    except OSError:
         if path.name == 'pictures.json':
             raise RpcError("Couldn't read the saved pictures. Check the file and try again.")
         return {}
-    if path.name == 'pictures.json' and not isinstance(data, dict):
-        raise RpcError("Couldn't read the saved pictures. Check the file and try again.")
-    return data if isinstance(data, dict) else {}
+    try:
+        data = json.loads(raw.decode('utf-8'))
+    except (ValueError, RecursionError):
+        data = None
+    if path.name != 'pictures.json':
+        return data if isinstance(data, dict) else {}
+    # Keep reviews and clips available when the picture record is damaged.
+    # Only status and explicit deletion may recover it. Never overwrite it on import.
+    pair = {k: data[k] for k in ('before', 'after') if isinstance(data.get(k), dict)} if isinstance(data, dict) else {}
+    if pair and isinstance(data.get('version', ''), str):
+        if 'version' in data:
+            pair['version'] = data['version']
+        if 'before' not in pair:
+            pair['pictureError'] = 'Before is missing. The chat is unchanged.'
+        elif 'after' in data and 'after' not in pair:
+            pair['pictureError'] = "Couldn't read After. The chat is unchanged."
+        return pair
+    if recover_picture:
+        return dict(pictureError="Couldn't read the saved pictures. The chat is unchanged.",
+                    version=hashlib.sha256(raw).hexdigest()[:32])
+    raise RpcError("Couldn't read the saved pictures. Check the file and try again.")
 
 
 def _folder_checks(req, own):
@@ -39032,7 +39133,11 @@ def _idea_chat(req, own):
                 row = _idea_receipt(file)
                 if row:
                     rows.append(row)
-        out = dict(ok=True, followups=True, reviews=sorted(rows, key=lambda r: r['at'], reverse=True), **_idea_read(path))
+        out = dict(ok=True, followups=True, reviews=sorted(rows, key=lambda r: r['at'], reverse=True))
+        try:
+            out.update(_idea_read(path, recover_picture=True))
+        except RpcError as e:
+            out['pictureError'] = str(e)
         out['clips'] = True
         try:
             out['clip'] = _clip_info(root / 'saved.clip') or None
@@ -39045,7 +39150,7 @@ def _idea_chat(req, own):
         with held(path) as claim:
             if not claim.got:
                 raise RpcError('Another picture is being saved. Refresh and try again.')
-            pair = _idea_read(path)
+            pair = _idea_read(path, recover_picture=op == 'delete')
             if pair.get('version', '') != req.get('version', ''):
                 raise RpcError('Pictures changed. Refresh before trying again.')
             if op == 'delete':
@@ -39072,6 +39177,7 @@ def _idea_chat(req, own):
                 pair = {}
             elif not pair.get('before'):
                 raise RpcError('Before is missing. The chat is unchanged.')
+            pair.pop('pictureError', None)
             pair[side] = shot
             pair['version'] = os.urandom(16).hex()
             cfg_write(path, pair)

@@ -195,17 +195,18 @@ class HandoverServerTest(unittest.TestCase):
         now = app.clock()
         req = dict(verb='resume', sid=SID, relaunch=True)
         for jid, plan in [('prior', dict(req=dict(req, codex={'approval': 'never'}))),
-                          ('next', dict(req=req, after_approval='prior'))]:
-            app.jobs[jid] = dict(kind='message' if jid == 'next' else 'relaunch', machine='desk',
+                          ('next', dict(req=req, after_approval='prior')),
+                          ('phone', dict(req=req, after_approval='prior', said=[dict(personal=True, text='Hello', id='phone-01')]))]:
+            app.jobs[jid] = dict(kind='message' if jid != 'prior' else 'relaunch', machine='desk',
                                  plan=dict(plan, wait_idle=True), state='queued', wait_from=now,
                                  created=now, out=None, title='chat')
         with app.jobs_lock:
             self.assertTrue(app._jobs_save())
             saved = json.loads((app.state_dir / 'jobs.json').read_text())
-            for jid in ('prior', 'next'):
+            for jid in ('prior', 'next', 'phone'):
                 self.assertNotIsInstance(saved[jid]['wait_from'], (float, int))
             app._take_jobs(saved, None)
-            for jid in ('prior', 'next'):
+            for jid in ('prior', 'next', 'phone'):
                 self.assertIn((app._drive, jid), app._resume)
                 self.assertEqual(app.jobs[jid]['wait_from'], now)
 

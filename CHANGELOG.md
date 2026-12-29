@@ -3,6 +3,30 @@
 Every user-visible change in each version of Switchboard, newest first. The app shows the same notes in
 About > What's new. Downloads are on the [releases page](https://github.com/nicglazkov/switchboard/releases).
 
+## 0.9.55 (2026-12-29)
+
+### Added
+
+- Android: At a plan limit you can move a chat to another account from the chat itself. You see what comes along first.
+- Android: The chat list can group chats by project and shows when an update is waiting.
+
+### Changed
+
+- A message that has to wait says what it’s waiting for.
+- Stopping many chats at once takes seconds instead of minutes.
+- Usage shows when a plan limit resets in more places.
+
+### Fixed
+
+- A message to a busy chat no longer waits until all work is done because it couldn’t go in at the first try.
+- A message to a chat that only has a command running in the background goes in at once. The command keeps running.
+- Pasted code keeps the indentation of its first line.
+- If a message couldn’t be delivered, its words come back so you can send them again.
+- iPhone and Android: Wide tables, nested lists, long file paths, long notes and diffs show in full.
+- iPhone: The note about a chat that didn’t start opens the message it’s about.
+- Android: Messages still go out when the phone’s storage is full or damaged.
+- Android: Tapping an old alert no longer replaces the chat you opened after it.
+
 ## 0.9.54 (2026-12-29)
 
 ### Changed

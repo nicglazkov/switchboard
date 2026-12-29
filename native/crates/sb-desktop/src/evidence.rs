@@ -86,6 +86,46 @@ fn text(v: &Value, key: &str) -> String {
     v[key].as_str().unwrap_or_default().to_owned()
 }
 
+fn check_report(data: &Value) -> Option<String> {
+    let rows = data["checks"].as_array()?.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?;
+    if rows.is_empty() || rows.iter().any(|row| row.trim().is_empty()) {
+        return None;
+    }
+    Some(format!("{} · {}\n{}", text(data, "project"), text(data, "date"), rows.join("\n")))
+}
+
+#[test]
+fn independent_checks_never_silently_drop_an_unknown_result() {
+    let mut data = json!({"project":"app","date":"today","checks":["one · passed","two · not checked"]});
+    assert_eq!(check_report(&data).unwrap(), "app · today\none · passed\ntwo · not checked");
+    for bad in [Value::Null, json!(" "), json!(5)] {
+        data["checks"][1] = bad;
+        assert!(check_report(&data).is_none());
+    }
+}
+
+fn has_saved_pictures(pair: &Value) -> bool {
+    pair["before"].is_object() || pair["after"].is_object() || !text(pair, "version").is_empty()
+}
+
+fn comparison_warning(pair: &Value) -> Option<&str> {
+    if let Some(error) = pair["pictureError"].as_str().filter(|s| !s.is_empty()) {
+        return Some(error);
+    }
+    let (before, after) = (&pair["before"], &pair["after"]);
+    if !after.is_object() {
+        None
+    } else if !before.is_object() {
+        Some("The Before picture is missing. There’s nothing to compare yet.")
+    } else if before["size"] != after["size"] {
+        Some("Different picture sizes. Check the viewport.")
+    } else if before["description"] != after["description"] {
+        Some("The descriptions differ. Check the view and theme.")
+    } else {
+        None
+    }
+}
+
 fn pictures(data: &Value) -> Vec<(String, Option<Arc<RenderImage>>)> {
     let mut out = Vec::new();
     for side in ["before", "after", "draft"] {
@@ -122,9 +162,16 @@ fn pictures(data: &Value) -> Vec<(String, Option<Arc<RenderImage>>)> {
 
 // A picture receipt contains only the pair. Keep review history if the next status request fails.
 fn replace_pair(saved: &mut Value, mut receipt: Value) {
+    if let Some(saved) = saved.as_object_mut() {
+        saved.remove("pictureError");
+    }
     for key in ["before", "after", "version"] {
         saved[key] = receipt[key].take();
     }
+}
+
+fn changed_since_open(saved: &Value, draft: &Value) -> bool {
+    draft["version"].as_str().is_some_and(|v| v != text(saved, "version"))
 }
 
 fn can_save_preview(images: &[(String, Option<Arc<RenderImage>>)]) -> bool {
@@ -403,21 +450,10 @@ impl Evidence {
                             }
                         }
                         "checks" => {
-                            let rows = data["checks"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(Value::as_str)
-                                .collect::<Vec<_>>();
-                            if rows.is_empty() {
-                                v.message = "Not checked. Update the helper and try again.".into();
+                            if let Some(report) = check_report(&data) {
+                                v.checks = report;
                             } else {
-                                v.checks = format!(
-                                    "{} · {}\n{}",
-                                    text(&data, "project"),
-                                    text(&data, "date"),
-                                    rows.join("\n")
-                                );
+                                v.message = "Not checked. Update the helper and try again.".into();
                             }
                         }
                         "line" => v.excerpt = text(&data, "excerpt"),
@@ -617,8 +653,8 @@ impl Render for Evidence {
                     .child(div().h(crate::ui::font(34.)).p(px(6.)).bg(t.bg).child(gpui_base::Input::new(&self.description))))
                 .when(!draft && p.is_null(), |d| d.child(row()
                     .child(button("before","Preview Before")).child(button("after","Preview After"))
-                    .when(!self.saved["before"].is_null() && !self.confirm_delete, |r| r.child(button("ask_delete","Delete saved pictures")))
-                    .when(!self.saved["before"].is_null() && self.confirm_delete, |r| r.child(button("delete","Confirm delete")).child(button("keep_pictures","Keep pictures"))))));
+                    .when(has_saved_pictures(&self.saved) && !self.confirm_delete, |r| r.child(button("ask_delete","Delete saved pictures")))
+                    .when(has_saved_pictures(&self.saved) && self.confirm_delete, |r| r.child(button("delete","Confirm delete")).child(button("keep_pictures","Keep pictures"))))));
         if !draft && p.is_null() {
             let mut picker = row().child(button("previews", "List PNG previews"));
             for (i, name) in self.previews.iter().enumerate() {
@@ -671,13 +707,15 @@ impl Render for Evidence {
             }
             page = page.child(panel);
         }
-        if self.saved["after"].is_object() && self.saved["before"]["size"] != self.saved["after"]["size"] {
-            page = page.child("Different picture sizes. Check the viewport.");
+        if let Some(warning) = comparison_warning(&self.saved) {
+            page = page.child(ui::wrap(warning.to_owned()));
         }
-        if draft && text(&self.pending["draft"], "side") == "before" && self.saved["before"].is_object() {
+        let stale = draft && changed_since_open(&self.saved, &self.pending["draft"]);
+        if stale {
+            page = page.child(ui::wrap("The saved pictures changed. Discard this preview to see them, then preview again."));
+        } else if draft && text(&self.pending["draft"], "side") == "before" && self.saved["before"].is_object() {
             page = page.child("Saving this picture replaces the saved pair.");
-        }
-        if draft && text(&self.pending["draft"], "side") == "after" {
+        } else if draft && text(&self.pending["draft"], "side") == "after" {
             let before = &self.saved["before"];
             let after = &self.pending["draft"];
             if before["size"] != after["size"] || before["description"] != after["description"] {
@@ -709,7 +747,7 @@ impl Render for Evidence {
             row()
                 .when(!visible.is_empty(), |d| d.child(button("zoom", if self.zoom { "Fit" } else { "Zoom" })))
                 .when(draft, |d| {
-                    d.when(can_save_preview(visible), |d| d.child(button("save", "Save picture")))
+                    d.when(!stale && can_save_preview(visible), |d| d.child(button("save", "Save picture")))
                         .child(button("discard", "Discard"))
                 })
                 .when(!draft, |d| d.child(button("status", "Check again"))),
@@ -864,9 +902,61 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_saved_pair_is_explained_and_removable_with_its_version() {
+        let mut saved = json!({"reviews":[],"pictureError":"Unreadable pictures"});
+        assert_eq!(comparison_warning(&saved), Some("Unreadable pictures"));
+        assert!(!has_saved_pictures(&saved));
+        saved["version"] = json!("old");
+        assert!(has_saved_pictures(&saved));
+        let receipt = review_reply("delete", &json!({"version":"old"}), json!({"ok":true})).unwrap();
+        replace_pair(&mut saved, receipt);
+        assert!(!has_saved_pictures(&saved));
+        assert_eq!(comparison_warning(&saved), None);
+        assert!(has_saved_pictures(&json!({"before":{"png":"broken"}})));
+    }
+
+    #[test]
+    fn a_preview_from_a_changed_pair_can_be_discarded_before_comparing() {
+        let saved = json!({"version":"old","before":{}});
+        assert!(changed_since_open(&saved, &json!({"version":"new"})));
+        assert!(changed_since_open(&saved, &json!({"version":""})));
+        assert!(!changed_since_open(&saved, &json!({"version":"old"})));
+        assert!(!changed_since_open(&saved, &json!({})));
+        let request = json!({"ticket":"one"});
+        assert!(review_reply("discard", &request, json!({"ok":true})).is_ok());
+        assert!(review_reply("discard", &request, json!({})).is_err());
+    }
+
+    #[test]
+    fn reopening_the_chat_decodes_both_toggle_states_in_order() {
+        // One switch, off then on, with two extra columns of padding on the right.
+        let off = "iVBORw0KGgoAAAANSUhEUgAAAA4AAAAICAIAAABGc1mbAAAAK0lEQVR4nGP4TDRggFA2AZl4EBal////J0rpfxggoPQ/KqCSqaS5lWAIAADH79UB5r+JSQAAAABJRU5ErkJggg==";
+        let on = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAICAIAAAB/FOjAAAAAK0lEQVR4nGP4TCJggFD8tQF4ELEa/v//T4KG/zBAlIb/qIAGNpDjB1yhBAA/5f0Ac8gwIgAAAABJRU5ErkJggg==";
+        let status = json!({"reviews":[],"version":"two",
+            "after":{"size":"16 × 8","description":"On","png":on},
+            "before":{"size":"14 × 8","description":"Off","png":off}});
+        let reloaded = review_reply("status", &json!({}), status).unwrap();
+        let images = pictures(&reloaded);
+        assert_eq!(images.len(), 2);
+        assert!(images.iter().all(|(_, image)| image.is_some()));
+        assert!(images[0].0.starts_with("Before · 14 × 8 · Off"));
+        assert!(images[1].0.starts_with("After · 16 × 8 · On"));
+        assert!(comparison_warning(&reloaded).unwrap().contains("sizes"));
+    }
+
+    #[test]
     fn pair_order_is_stable_and_a_missing_image_keeps_its_description() {
         let pair = json!({"after":{"size":"4 × 1","description":"Pressed","png":"bad"},
                           "before":{"size":"3 × 1","description":"Ready","png":"bad"}});
+        assert!(comparison_warning(&pair).unwrap().contains("sizes"));
+        let mut changed = pair.clone();
+        changed["before"]["size"] = json!("4 × 1");
+        assert!(comparison_warning(&changed).unwrap().contains("descriptions"));
+        changed["before"] = Value::Null;
+        assert!(has_saved_pictures(&changed));
+        assert!(!has_saved_pictures(&json!({})));
+        assert!(comparison_warning(&changed).unwrap().contains("missing"));
+        assert_eq!(comparison_warning(&json!({})), None);
         let rows = pictures(&pair);
         assert!(rows[0].0.starts_with("Before · 3 × 1 · Ready"));
         assert!(rows[1].0.starts_with("After · 4 × 1 · Pressed"));

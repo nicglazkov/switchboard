@@ -9,6 +9,14 @@ DESKTOP = ROOT / 'native' / 'crates' / 'sb-desktop' / 'src'
 
 
 class Views(unittest.TestCase):
+    @unittest.skipUnless((IOS / 'V4/V4Entries.swift').is_file(), 'iOS sources are absent from this export')
+    def test_table_width_scan_is_outside_the_row_loop(self):
+        block = (IOS / 'V4/V4Entries.swift').read_text(encoding='utf-8').split('struct TableBlock:', 1)[1]
+        table = block.split('private var table:', 1)[1].split('private func text(', 1)[0]
+        before_rows, per_row = table.split('ForEach', 1)
+        self.assertIn('let columns = max(1, rows.reduce', before_rows)
+        self.assertNotIn('rows.reduce', per_row)
+
     @unittest.skipUnless((IOS / 'Model/OpenTab.swift').is_file(), 'iOS sources are absent from this export')
     def test_new_target_drops_the_previous_account_and_diff(self):
         tab = (IOS / 'Model/OpenTab.swift').read_text(encoding='utf-8')
@@ -45,7 +53,23 @@ class Views(unittest.TestCase):
         self.assertIn('tileView(tile, position: index + 1)', page)
         self.assertIn(r'.accessibilityValue("\(position) of \(batch.tiles.count)")', page)
         note = (IOS / 'V4/V4Entries.swift').read_text(encoding='utf-8').split('struct NoteLine:', 1)[1]
-        self.assertIn('textSize.isAccessibilitySize', note)
+        self.assertNotIn('.lineLimit(', note)
+        self.assertIn('.fixedSize(horizontal: false, vertical: true)', note)
+
+    def test_android_chat_details_can_be_read_in_full(self):
+        app = ROOT / 'android-native/app/src/main/kotlin/dev/switchboard/android'
+        if not (app / 'chat/ChatEntries.kt').exists():
+            self.skipTest('Android sources are absent from this export')
+        entries = (app / 'chat/ChatEntries.kt').read_text(encoding='utf-8')
+        self.assertNotIn('maxLines', entries.split('fun NoteLine(', 1)[1].split('fun EntryView(', 1)[0])
+        self.assertIn('note is ChatNote.Error) p.red', entries)
+        self.assertIn('copyText(context, model, paste)', entries)
+        self.assertIn('if (stacked || open)', entries)
+        self.assertNotIn('Modifier.width(34.dp)', entries.split('fun DiffBlock(', 1)[1].split('fun ReadsLine(', 1)[0])
+        file_diff = (app / 'chat/ChatChanges.kt').read_text(encoding='utf-8').split('fun DiffLine(', 1)[1]
+        self.assertIn('widthIn(min = 44.dp)', file_diff)
+        tray = (app / 'terminal/TerminalScreen.kt').read_text(encoding='utf-8').split('fun AttachTray(', 1)[1]
+        self.assertIn('.verticalScroll(', tray.split('fun Suggestions(', 1)[0])
 
     def test_test_servers_exit_when_owner_is_gone(self):
         from tests.test_install_server import GOOD_SERVER

@@ -109,6 +109,18 @@ fn plasma_motion(output: &str) -> Option<bool> {
     (factor.is_finite() && factor >= 0.).then_some(factor == 0.)
 }
 
+#[cfg(any(windows, test))]
+fn windows_reduced_motion(read_ok: i32, animations: i32) -> bool {
+    read_ok != 0 && animations == 0
+}
+
+#[test]
+fn windows_animation_setting_only_counts_after_a_successful_read() {
+    assert!(windows_reduced_motion(1, 0));
+    assert!(!windows_reduced_motion(1, 1));
+    assert!(!windows_reduced_motion(0, 0));
+}
+
 #[cfg(target_os = "linux")]
 fn desktop_motion(less: Option<bool>) -> bool {
     less.unwrap_or(true)
@@ -212,7 +224,7 @@ fn read_reduce_motion() -> bool {
         let mut on: i32 = 1;
         // SAFETY: this action writes one BOOL to `out`, which outlives the call, and changes nothing.
         let ok = unsafe { SystemParametersInfoW(GET_CLIENT_AREA_ANIMATION, 0, (&raw mut on).cast(), 0) };
-        ok != 0 && on == 0
+        windows_reduced_motion(ok, on)
     }
     #[cfg(target_os = "linux")]
     {

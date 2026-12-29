@@ -2398,6 +2398,29 @@ mod tests {
     }
 
     #[gpui::test]
+    fn setup_checkpoint_keeps_choices_without_raw_connection_details(cx: &mut TestAppContext) {
+        let (v, _, cx) = in_setup(cx);
+        v.update(cx, |v, cx| {
+            let s = v.setup.as_mut().unwrap();
+            s.page = Page::Phone;
+            s.base = "https://example.invalid/private-address".into();
+            s.connection = Some("pasted-pairing-code".into());
+            s.err = Some("private-error".into());
+            s.other_ports = true;
+            v.remember_setup(cx);
+            let saved = v.app.read(cx).settings.setup_progress.clone().unwrap();
+            let encoded = serde_json::to_string(&saved).unwrap();
+            for transient in ["private-address", "pasted-pairing-code", "private-error"] {
+                assert!(!encoded.contains(transient));
+            }
+            let resumed: Progress = serde_json::from_str(&encoded).unwrap();
+            assert!(resumed.other_ports);
+            assert_eq!(resumed.page, Page::Phone);
+            assert!(resumed.connection.is_none());
+        });
+    }
+
+    #[gpui::test]
     fn start_over_clears_unfinished_choices_and_keeps_undo(cx: &mut TestAppContext) {
         let (v, _, cx) = in_setup(cx);
         picked(&v, cx);

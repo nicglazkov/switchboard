@@ -1104,16 +1104,24 @@ class Reaper:
             raise ValueError('too many items')
         return want
 
+    @staticmethod
+    def _batch(fn, rows):
+        # The phones allow 570 seconds at most. For 100 chats, five rounds of
+        # busy (30s), poll (15s) and stop (40s) fit. Keep the order of the request.
+        if len(rows) < 2:
+            return list(map(fn, rows))
+        with ThreadPoolExecutor(min(20, len(rows))) as pool:
+            return list(pool.map(fn, rows))
+
     def _stop_validated(self, want):
-        for name in {k.split('/', 1)[0] for k in want}:
-            self.app.fleet.poll_one(name)
+        self._batch(self.app.fleet.poll_one, {k.split('/', 1)[0] for k in want})
         with self.probe_lock:
             self._open = (NEVER, self._open[1])  # a terminal opened a moment ago counts
         now = self.app.clock()
         now_items = {self.key(d): d for d in self.decisions()}
         out = {'stopped': [], 'skipped': [], 'failed': []}
-        orphans = {}
-        for k in want:
+        orphans, chats = {}, []
+        for k in dict.fromkeys(want):
             d = now_items.get(k)
             if not d:
                 out['skipped'].append(k)  # used again since, kept, already gone, or never on the card
@@ -1122,15 +1130,25 @@ class Reaper:
             if d.get('pid'):
                 orphans.setdefault(d['machine'], []).append(d)
                 continue
+            chats.append(d)
+
+        def stop_chat(d):
             try:
                 self.app._call(d['machine'], {'verb': 'stop', 'sid': d['sid']}, timeout=40)
                 self.app.fleet.mark_stopped(d['machine'], d['sid'])
-                self._log({'at': now, 'machine': d['machine'], 'sid': d['sid'], 'title': d.get('title'), 'reason': d['reason'],
-                           'mb': d['mb'], 'idle_h': d['idle_h'], 'by': 'user'})
-                out['stopped'].append(k)
             except Exception as e:
-                self._log({'at': now, 'machine': d['machine'], 'sid': d['sid'], 'reason': d['reason'], 'error': str(e)[:160], 'by': 'user'})
-                out['failed'].append({'key': k, 'error': str(e)[:160]})
+                return str(e)[:160]
+            return None
+
+        for d, error in zip(chats, self._batch(stop_chat, chats)):
+            k = self.key(d)
+            entry = {'at': now, 'machine': d['machine'], 'sid': d['sid'], 'reason': d['reason'], 'by': 'user'}
+            if error is None:
+                self._log(dict(entry, title=d.get('title'), mb=d['mb'], idle_h=d['idle_h']))
+                out['stopped'].append(k)
+            else:
+                self._log(dict(entry, error=error))
+                out['failed'].append({'key': k, 'error': error})
         for name, ds in orphans.items():
             try:
                 req = {'verb': 'reap_orphans', 'min_age_h': ORPHAN_H, 'pids': [d['pid'] for d in ds]}
@@ -3419,7 +3437,7 @@ class Dispatch:
     def decorate(self, snap):
         self.mark(snap['machines'])
         snap['origins'] = True  # rows say who sent them: an app need not guess from "(for <machine>)" names
-        snap['features'] = [subchats_mod.FEATURE, todo_mod.FEATURE, 'move_whole', 'wait_awake']  # what an older server would leave out without a word
+        snap['features'] = [subchats_mod.FEATURE, todo_mod.FEATURE, 'todo', 'move_whole', 'wait_awake']  # what an older server would leave out without a word
 
     # ---- after each poll: follow the tasks nobody is checking, and stop the ones that are finished
     def after_poll(self):
@@ -5115,11 +5133,9 @@ class Features:
         self.reaper.validate(items)
         busy = []
         if when != 'now':
-            for it in items:
-                if isinstance(it, dict) and isinstance(it.get('sid'), str) and SID_RE.fullmatch(it['sid']):
-                    b = self.app.busy(it['machine'], it['sid'])
-                    if b['live']:
-                        busy.append((it, b))
+            chats = [it for it in items if it.get('sid')]
+            checks = self.reaper._batch(lambda it: self.app.busy(it['machine'], it['sid']), chats)
+            busy = [(it, b) for it, b in zip(chats, checks) if b['live']]
         if busy and when != 'idle':
             n = len(busy)
             lead = busy[0][1]['summary'] if n == 1 else f'{n} of these chats still have work running.'

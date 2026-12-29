@@ -50,6 +50,16 @@ class Changelog(unittest.TestCase):
         long = SOURCE.replace('The first version.', ' '.join(['word'] * 36) + '.')
         self.assertEqual(len(changelog.problems(self.read(long))), 1)
 
+    def test_release_notes_and_their_source_are_in_the_export(self):
+        manifest = os.path.join(ROOT, 'scripts', 'public', 'paths.txt')
+        if not os.path.isfile(manifest):
+            self.skipTest('The export has no private path list.')
+        with open(manifest, encoding='utf-8') as f:
+            paths = f.read().splitlines()
+        for path in ('CHANGELOG.md', 'scripts/changelog.py', 'native/crates/sb-desktop/src/about.rs'):
+            self.assertTrue(any(path == rule or (rule.endswith('/') and path.startswith(rule))
+                                for rule in paths), path)
+
     def test_the_real_notes_follow_the_rules_and_the_file_is_current(self):
         rel = changelog.releases()
         self.assertEqual(changelog.problems(rel), [])

@@ -574,6 +574,17 @@ class Mcp(unittest.TestCase):
             {'name': 'desk', 'label': 'Desk', 'online': True, 'can': 'iOS', 'running_chats': 1, 'this_machine': False},
             {'name': 'tower', 'label': 'Tower', 'online': False, 'can': '', 'running_chats': 0, 'this_machine': True}])
 
+    def test_run_on_defaults_to_auto(self):
+        schema = next(t['inputSchema'] for t in self.rpc('tools/list')['result']['tools'] if t['name'] == 'run_on')
+        self.assertEqual(schema['required'], ['task'])
+        posted = []
+        def call(method, path, body):
+            posted.append(body)
+            return {'ok': True, 'id': 'd-0123456789ab', 'machine': 'desk', 'job': 's-1'}
+        _, bad = self.sb.mcp_tool('run_on', {'task': 'Build it'}, call=call, me='desk', sid=FROM)
+        self.assertFalse(bad)
+        self.assertEqual(posted[0]['machine'], 'auto')
+
     def test_run_on_and_check(self):
         sent, states = [], iter(['starting', 'working', 'working', 'done'])
 

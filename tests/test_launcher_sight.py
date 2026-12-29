@@ -249,6 +249,30 @@ class DaemonTest(SightBase):
             self.daemon(drain, ticks=5)
         self.assertEqual(beats, [os.getpid()] * 3)
 
+    def test_voice_question_counts_as_work_but_its_result_does_not(self):
+        asks = self.sb._asks_dir()
+        question = asks / '012345abcdef.voice'
+        question.write_text('{}')
+        clock = [0.]
+
+        def drain():
+            if clock[0]:
+                question.rename(asks / '012345abcdef.result.json')
+            clock[0] += self.sb.LAUNCHER_IDLE_S + 1
+
+        with mock.patch.object(self.sb.time, 'monotonic', lambda: clock[0]):
+            self.assertEqual(self.daemon(drain, ticks=3), [1])
+
+    def test_unreadable_question_directory_does_not_keep_idle_launcher_alive(self):
+        clock = [0.]
+
+        def drain():
+            clock[0] += self.sb.LAUNCHER_IDLE_S + 1
+
+        with mock.patch.object(self.sb, '_asks_dir', side_effect=OSError), \
+                mock.patch.object(self.sb.time, 'monotonic', lambda: clock[0]):
+            self.assertEqual(self.daemon(drain, ticks=3), [])
+
     def test_claimed_question_keeps_launcher_alive_until_answered(self):
         sb = self.sb
         question = sb._asks_dir() / '012345abcdef.json'
